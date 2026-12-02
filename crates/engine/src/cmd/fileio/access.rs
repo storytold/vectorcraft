@@ -339,8 +339,13 @@ fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::R
         return vectorcraft_format::write_atomic_with(path, fill);
     }
     vectorcraft_format::write_atomic_checked(path, fill, |opened| {
-        let opened = opened.to_str().ok_or_else(|| std::io::Error::other(format!("{}: path is not valid UTF-8", opened.display())))?;
-        crate::file_access::check_write_unrecorded(opened).map_err(std::io::Error::other)
+        // On Unix `opened` is the open folder's real path with the file's name: compared as it is,
+        // without looking the folder up again. Elsewhere it is `path` itself.
+        #[cfg(unix)]
+        let checked = crate::file_access::check_write_real(opened);
+        #[cfg(not(unix))]
+        let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+        checked.map_err(std::io::Error::other)
     })
 }
 
@@ -764,6 +769,45 @@ mod tests {
         let inside = text(&a.join("x.svg"));
         assert_eq!(named(EngineError::Other(format!("{inside}: denied")), &inside), format!("{inside}: denied"));
         assert_eq!(naming_in_error(EngineError::Other(raw.clone()), &file).to_string(), raw);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The second check of a checked write compares the open folder's real path as it is: a folder
+    /// on that path replaced afterwards by a link into the write root does not make a place outside
+    /// the root pass.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_compares_the_open_folder_without_looking_it_up_again() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(out.join("x")).unwrap();
+        let real = out.join("x/doc.svg");
+        std::fs::remove_dir(out.join("x")).unwrap();
+        std::os::unix::fs::symlink(&root, out.join("x")).unwrap();
+        let roots = AutomationRoots::new(&[], &[root.as_path()]).unwrap();
+        assert!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real.to_string_lossy())).is_ok(), "looked up, it passes");
+        let checked = confine(roots.as_ref(), || crate::file_access::check_write_real(&real));
+        assert!(checked.is_err_and(|e| e.contains("outside the write root")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A checked write through a link to a folder whose name is not valid UTF-8, inside the write
+    /// root, is saved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checked_write_saves_into_a_folder_whose_name_is_not_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bytes = base.join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+        std::fs::create_dir_all(&bytes).unwrap();
+        std::os::unix::fs::symlink(&bytes, base.join("text")).unwrap();
+        let roots = AutomationRoots::new(&[], &[base.as_path()]).unwrap();
+        let path = base.join("text/doc.svg").to_string_lossy().into_owned();
+        confine(roots.as_ref(), || write_file(&path, b"new")).unwrap();
+        assert_eq!(std::fs::read(bytes.join("doc.svg")).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(base);
     }
 }
