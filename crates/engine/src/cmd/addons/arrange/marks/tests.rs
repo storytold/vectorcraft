@@ -328,6 +328,27 @@ fn marks_on_a_blend_key_or_compound_shape_operand_go_above_the_live_object() {
 }
 
 #[test]
+fn marks_on_a_dimension_part_go_above_the_live_object() {
+    let mut s = session();
+    let r = s.execute("dimension.create", &json!({"a": [0, 0], "b": [100, 0]})).unwrap();
+    let dimension = NodeId(r["id"].as_u64().unwrap());
+    let layer = parent(&s, dimension);
+    let parts = children(&s, dimension);
+    let before = node(&s, dimension);
+    select(&mut s, &[parts[0]]);
+    let r = s.execute(COMMAND, &json!({})).unwrap();
+    let mark = ids_of(&r)[0];
+    assert_eq!(children(&s, dimension), parts, "the dimension keeps its generated parts");
+    assert_eq!(node(&s, dimension), before);
+    assert_eq!(children(&s, layer), vec![dimension, mark]);
+
+    let before = node(&s, mark);
+    s.execute("dimension.update", &json!({"ids": [dimension.0], "offset": 40})).unwrap();
+    assert_eq!(children(&s, layer), vec![dimension, mark]);
+    assert_eq!(node(&s, mark), before, "updating the dimension preserves the mark");
+}
+
+#[test]
 fn flat_objects_get_lines_and_guides_and_empty_groups_none() {
     let mut s = session();
     let line = NodeId(s.execute("shape.line", &json!({"x1": 0, "y1": 50, "x2": 100, "y2": 50})).unwrap()["id"].as_u64().unwrap());

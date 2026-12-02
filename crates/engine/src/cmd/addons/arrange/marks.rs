@@ -36,7 +36,19 @@ pub fn specs() -> Vec<CommandSpec> {
         "Mark Bounds of Each",
         ["Object", "Plug-ins", "Arrange Tools"],
         None,
-        "{style?: \"corners\" (an L-shaped mark on each corner, its two legs running inward along the edges) | \"rectangle\" (a rectangle on the bounds) (\"corners\"), bounds?: \"geometric\" (strokes not counted) | \"visual\" (strokes, brush art and effects as drawn) (\"geometric\"), length?: pt 0.001..1000000 (10; corners: each leg's length, at most half the side it runs along), weight?: pt 0.01..1000 (1), color?: color (\"#ff0000\"; an RGB color takes the document's color mode)} draw marks on the bounds of each selected object (the top-level ones, at most 20000) as new art: a group of four corner marks, or one rectangle, with no fill and the stroke given, stacked directly above its object (above the outermost clip group, clipping sublayer or live object that holds it: a blend, compound path, compound shape, Shaper group, Objects on Path group, Live Paint group, graph, flare, envelope, mesh, repeat or intertwine, so the clip does not hide them and the live object does not take them in; in isolation mode, marks that would go outside the isolated art are an error). A clip group is measured by its clipping path and other groups by their members together. Guides, and objects without bounds such as empty groups, get no marks. The marks are selected; one undo step, and none when nothing gets marks (an error) → {ids: [the new marks…], count}",
+        "{style?: \"corners\" (an L-shaped mark on each corner, its two legs running inward along the edges) | \
+        \"rectangle\" (a rectangle on the bounds) (\"corners\"), bounds?: \"geometric\" (strokes not counted) | \
+        \"visual\" (strokes, brush art and effects as drawn) (\"geometric\"), length?: pt 0.001..1000000 \
+        (10; corners: each leg's length, at most half the side it runs along), weight?: pt 0.01..1000 (1), \
+        color?: color (\"#ff0000\"; an RGB color takes the document's color mode)} draw marks on the bounds of each selected object \
+        (the top-level ones, at most 20000) as new art: a group of four corner marks, or one rectangle, with no fill and the stroke given, \
+        stacked directly above its object (above the outermost clip group, clipping sublayer or live object that holds it: \
+        a blend, compound path, compound shape, Shaper group, Objects on Path group, Live Paint group, dimension, graph, flare, envelope, \
+        mesh, repeat or intertwine, so the clip does not hide them and the live object does not take them in; in isolation mode, \
+        marks that would go outside the isolated art are an error). A selected member of a compound path is marked as the whole compound path. \
+        A clip group is measured by its clipping path and other groups by their members together. Guides, and objects without bounds \
+        such as empty groups, get no marks. The marks are selected; one undo step, and none when nothing gets marks (an error) \
+        → {ids: [the new marks…], count}",
         has_selection,
         mark_bounds
     )]
@@ -77,7 +89,7 @@ fn corner_paths(r: Rect, length: f64) -> Vec<PathData> {
 
 /// Where the marks of object `id` go: directly above it, or above the outermost clip group,
 /// clipping sublayer or live object (a blend, compound path, compound shape, Shaper group, Objects on Path group,
-/// Live Paint group, graph, flare, envelope, mesh, repeat or intertwine) that holds it at any
+/// Live Paint group, dimension, graph, flare, envelope, mesh, repeat or intertwine) that holds it at any
 /// depth, which would otherwise clip them or take them in as one of its parts. A top-level layer
 /// with a clipping mask holds its marks too, since nothing lies outside it. `held` keeps each
 /// container's answer, so that siblings selected together look each container up once.
@@ -99,6 +111,7 @@ fn plain(n: &Node) -> bool {
         && !n.is_compound_shape()
         && n.extras().shaper.is_none()
         && n.extras().objects_on_path.is_none()
+        && n.extras().dimension.is_none()
         && n.extras().graph.is_none()
         && n.extras().flare.is_none()
         && !vectorcraft_tools::builder::is_live_paint(n)
