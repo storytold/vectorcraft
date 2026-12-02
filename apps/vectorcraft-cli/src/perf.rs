@@ -629,6 +629,7 @@ mod tests {
 
     /// On Windows `busy_cores` gives a number between 0 and the cores.
     #[cfg(windows)]
+    // test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
     #[test]
     fn windows_reads_how_many_cores_are_busy() {
         let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
@@ -639,6 +640,7 @@ mod tests {
     /// On Windows `rss_mb` gives this process's working set: more than 0 MB and less than
     /// 10,000 MB.
     #[cfg(windows)]
+    // test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
     #[test]
     fn windows_reads_the_working_set() {
         let mb = rss_mb().map(|(mb, _)| mb);
