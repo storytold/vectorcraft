@@ -409,4 +409,6 @@ pub struct Perf {
     pub frame_ms: f64,
     pub render_ms: f64,
     pub fps: f64,
+    /// Time plug-in event handlers took before the frame's UI pass, added to its `frame_ms`.
+    pub early_events_ms: f64,
 }

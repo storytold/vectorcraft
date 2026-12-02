@@ -730,8 +730,7 @@ fn a_temporary_file_starts_private() {
 
 /// A replaced sidecar that had no access ACL takes none from its folder's default ACL, whose named
 /// users the sidecar's group bits would let in. The default ACL is set through its extended
-/// attribute, so the test runs where the `acl` tools are not installed. (Skipped on a file system
-/// without ACLs.)
+/// attribute, so the test runs where the `acl` tools are not installed.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_replaced_sidecar_takes_no_inherited_acl() {
@@ -752,14 +751,8 @@ fn a_replaced_sidecar_takes_no_inherited_acl() {
         acl.extend(perm.to_le_bytes());
         acl.extend(id.to_le_bytes());
     }
-    match rustix::fs::setxattr(parent, "system.posix_acl_default", &acl, rustix::fs::XattrFlags::empty()) {
-        Ok(()) => {}
-        Err(e) if e == rustix::io::Errno::NOTSUP => {
-            let _ = std::fs::remove_dir_all(base);
-            return;
-        }
-        Err(e) => panic!("setting the default ACL: {e}"),
-    }
+    rustix::fs::setxattr(parent, "system.posix_acl_default", &acl, rustix::fs::XattrFlags::empty())
+        .unwrap_or_else(|e| panic!("setting the default ACL (the temporary folder's file system needs ACLs): {e}"));
     let mut buf = vec![0u8; 4096];
     let probe = parent.join("probe");
     std::fs::write(&probe, b"").unwrap();

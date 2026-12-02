@@ -439,14 +439,18 @@ impl Interp {
     /// [[HasProperty]] of `k` on `id`: for an object of a host class with an indexer, an array index,
     /// or a name that the object and its prototypes lack, is there when the indexer gives a value other
     /// than `undefined` for it.
-    pub(crate) fn has_property_indexed(&mut self, id: ObjId, k: &[u16]) -> JsResult<bool> {
-        let index = crate::value::array_index(k).is_some();
-        if (index || !self.has_property(id, k)?)
+    pub(crate) fn has_property_indexed(&mut self, id: ObjId, k: &Key) -> JsResult<bool> {
+        // The lookup runs once, so a proxy's `has` trap is asked once.
+        let found = if crate::value::array_index(k).is_some() { None } else { Some(self.has_property(id, k)?) };
+        if found != Some(true)
             && let Some(f) = self.host_indexer(id)?
         {
             return Ok(!matches!(self.host_index(&f, id, Self::indexer_key(k), true)?, Value::Undefined));
         }
-        self.has_property(id, k)
+        match found {
+            Some(found) => Ok(found),
+            None => self.has_property(id, k),
+        }
     }
 
     /// `d` as a JavaScript value, the objects of host classes in it made from their [`host_ref`].
@@ -458,15 +462,128 @@ impl Interp {
     }
 }
 
-/// Adds `classes` and the global objects `instances`, each made from the [`host_ref`] given.
+/// Adds `classes` and the global objects `instances`, each made from the [`host_ref`] given. Every
+/// class's name, parent and members are checked before any class is added, and a failure part way
+/// through removes the classes and globals this call added, so a failed call leaves the realm as it
+/// was.
 pub(crate) fn install(i: &mut Interp, classes: Vec<HostClass>, instances: Vec<(String, Data)>) -> JsResult<()> {
+    let members = match checked_members(&i.host_classes, &classes) {
+        Ok(m) => m,
+        Err(message) => return Err(i.throw(ErrorType::Type, &message)),
+    };
+    let mark = i.temp_roots.len();
+    let mut undo = Undo { classes: i.host_classes.len(), globals: Vec::new(), objects: Vec::new() };
+    let r = install_checked(i, classes, members, instances, &mut undo);
+    if r.is_err() {
+        undo.roll_back(i);
+    }
+    i.temp_roots.truncate(mark);
+    r
+}
+
+/// What [`install`] puts back when it fails part way.
+struct Undo {
+    /// How many classes the realm had before the call.
+    classes: usize,
+    /// Each global the call defined, with the property it replaced, in the order defined. The
+    /// replaced values stay in the interpreter's temporary roots until [`install`] returns, so a
+    /// collection during the call does not free them.
+    globals: Vec<(Key, Option<Prop>)>,
+    /// The class and prototype of each object made for a family and handle before the call. An
+    /// instance of the call can give such an object one of the call's classes.
+    objects: Vec<(MadeKey, ObjId, u32, Option<ObjId>)>,
+}
+
+impl Undo {
+    fn define_global(&mut self, i: &mut Interp, name: &str, prop: Prop) -> JsResult<()> {
+        let global = i.global;
+        let k = key(name);
+        let was = i.object(global)?.props.get(&k).cloned();
+        match &was {
+            Some(Prop::Data { value, .. }) => i.temp_roots.push(value.clone()),
+            Some(Prop::Accessor { get, set, .. }) => i.temp_roots.extend(get.iter().chain(set).map(|&f| Value::Object(f))),
+            None => {}
+        }
+        i.define(global, k.clone(), prop)?;
+        self.globals.push((k, was));
+        Ok(())
+    }
+
+    fn roll_back(self, i: &mut Interp) {
+        let global = i.global;
+        for (k, was) in self.globals.into_iter().rev() {
+            let Ok(o) = i.object_mut(global) else { break };
+            match was {
+                Some(prop) => {
+                    o.props.insert(k, prop);
+                }
+                None => {
+                    o.props.remove(&k);
+                    i.heap.bytes = i.heap.bytes.saturating_sub(crate::interp::binding_bytes(k.len()));
+                }
+            }
+        }
+        for (made, id, class, proto) in self.objects {
+            if is_made(&i.heap, &i.host_classes, id, &made)
+                && let Ok(o) = i.object_mut(id)
+                && let Class::Host(h) = &mut o.class
+            {
+                h.class = class;
+                o.proto = proto;
+            }
+        }
+        i.host_classes.truncate(self.classes);
+        forget_collected(&mut i.host_objects, &i.heap, &i.host_classes);
+    }
+}
+
+/// The members of each of `classes` as `reflect` lists them ([`reflected_members`]), once every
+/// class has a name that neither `existing` nor an earlier class of `classes` has, and a parent
+/// that one of them has. → the error's message for the first class that does not.
+fn checked_members(existing: &[Entry], classes: &[HostClass]) -> Result<Vec<Rc<[Reflected]>>, String> {
+    let mut names: HashSet<&str> = existing.iter().map(|e| &*e.name).collect();
+    let mut out = Vec::with_capacity(classes.len());
     for class in classes {
-        install_class(i, class)?;
+        if names.contains(class.name.as_str()) {
+            return Err(format!("the host class {} is defined twice", class.name));
+        }
+        if let Some(p) = &class.parent
+            && !names.contains(p.as_str())
+        {
+            return Err(format!("the host class {p} is not defined"));
+        }
+        out.push(reflected_members(class)?);
+        names.insert(&class.name);
+    }
+    Ok(out)
+}
+
+/// [`install`] once [`checked_members`] has passed, recording in `undo` what it changes.
+fn install_checked(
+    i: &mut Interp,
+    classes: Vec<HostClass>,
+    members: Vec<Rc<[Reflected]>>,
+    instances: Vec<(String, Data)>,
+    undo: &mut Undo,
+) -> JsResult<()> {
+    for (class, members) in classes.into_iter().zip(members) {
+        install_class(i, class, members, undo)?;
+    }
+    if !instances.is_empty() {
+        for (made, ids) in &i.host_objects {
+            for &id in ids {
+                if is_made(&i.heap, &i.host_classes, id, made)
+                    && let Ok(o) = i.object(id)
+                    && let Class::Host(h) = &o.class
+                {
+                    undo.objects.push((made.clone(), id, h.class, o.proto));
+                }
+            }
+        }
     }
     for (name, d) in instances {
         let v = i.write_hosted(d)?;
-        let global = i.global;
-        i.define(global, key(&name), Prop::Data { value: v, flags: 0 })?;
+        undo.define_global(i, &name, Prop::Data { value: v, flags: 0 })?;
     }
     Ok(())
 }
@@ -487,21 +604,15 @@ pub(crate) fn install_globals(i: &mut Interp, globals: Vec<(String, HostFunction
     Ok(())
 }
 
-fn install_class(i: &mut Interp, class: HostClass) -> JsResult<()> {
-    if i.host_classes.iter().any(|e| *e.name == *class.name) {
-        return Err(i.throw(ErrorType::Type, &format!("the host class {} is defined twice", class.name)));
-    }
+/// Adds `class`, which [`checked_members`] passed with `members`.
+fn install_class(i: &mut Interp, class: HostClass, members: Rc<[Reflected]>, undo: &mut Undo) -> JsResult<()> {
     let own = u32::try_from(i.host_classes.len()).unwrap_or(u32::MAX);
     let (parent, family, parent_class) = match &class.parent {
         None => (i.intrinsics.object_proto, own, None),
         Some(p) => match i.host_classes.iter().enumerate().find(|(_, e)| *e.name == **p) {
             Some((n, e)) => (e.proto, e.family, u32::try_from(n).ok()),
-            None => return Err(i.throw(ErrorType::Type, &format!("the host class {p} is not defined"))),
+            None => return Err(Abrupt::Internal(format!("the host class {p} was checked but is not defined"))),
         },
-    };
-    let members = match reflected_members(&class) {
-        Ok(m) => m,
-        Err(message) => return Err(i.throw(ErrorType::Type, &message)),
     };
     let proto = i.heap.alloc_object(Object::new(Class::Ordinary, Some(parent)));
     let mark = i.temp_roots.len();
@@ -523,8 +634,7 @@ fn install_class(i: &mut Interp, class: HostClass) -> JsResult<()> {
         unavailable: Rc::new(names(unavailable)),
         members,
     });
-    let global = i.global;
-    i.define(global, key(&class.name), Prop::Data { value: Value::Object(ctor), flags: crate::heap::HIDDEN })
+    undo.define_global(i, &class.name, Prop::Data { value: Value::Object(ctor), flags: crate::heap::HIDDEN })
 }
 
 /// The members of `class` as `reflect` lists them, each with its [`HostClass::info`] entry. → the

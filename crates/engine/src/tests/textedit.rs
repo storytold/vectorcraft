@@ -323,7 +323,8 @@ fn optical_set_format_clears_existing_pair_override() {
     let result = s.execute("text.setFormat", &json!({"ids": [id.0], "kerning": "optical"})).unwrap();
     assert_eq!(result["kerning"], "optical");
     let t = obj(&s, id);
-    assert!(t.runs.iter().all(|r| r.style.optical_kerning));
+    assert_eq!(t.plain_text(), "III");
+    assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.optical_kerning), "{:?}", t.runs);
     assert!(t.runs.iter().all(|r| r.style.kerning.is_none()), "choosing Optical clears the manual value");
 }
 
@@ -488,8 +489,10 @@ fn char_style_range_past_u32_styles_nothing() {
     let mut s = session();
     let id = text(&mut s, "Hello world");
     s.execute("charStyle.new", &json!({"name": "Big", "attrs": {"size": 40.0}})).unwrap();
+    let before = obj(&s, id);
+    assert!(!before.runs.is_empty() && before.runs.iter().all(|r| r.style.size == 20.0 && r.style.style_name.is_none()), "{:?}", before.runs);
     s.execute("charStyle.apply", &json!({"name": "Big", "id": id.0, "start": 1u64 << 32, "end": (1u64 << 32) + 5})).unwrap();
-    assert!(obj(&s, id).runs.iter().all(|r| r.style.size == 20.0 && r.style.style_name.is_none()), "{:?}", obj(&s, id).runs);
+    assert_eq!(obj(&s, id), before, "no character is styled");
 }
 
 #[test]
@@ -2008,7 +2011,8 @@ fn the_eyedropper_styles_the_whole_story_that_select_all_selected() {
     let r = s.execute("appearance.copyFrom", &json!({"source": source})).unwrap();
     assert_eq!(r, json!({"ids": [a.0, b.0]}));
     for id in [a, b] {
-        assert!(obj(&s, id).runs.iter().all(|r| (r.style.size - 30.0).abs() < 1e-9), "every character of frame {} takes the size", id.0);
+        let runs = obj(&s, id).runs;
+        assert!(!runs.is_empty() && runs.iter().all(|r| (r.style.size - 30.0).abs() < 1e-9), "every character of frame {} takes the size", id.0);
     }
 }
 
@@ -2223,7 +2227,8 @@ fn a_type_step_keeps_a_story_that_left_the_edited_frame_selected() {
     let c = selected_story_moved_into_a_new_frame(&mut s, a, b);
     // Alt+Right steps the tracking of the selected text, not the kerning at a caret.
     key(&mut s, ToolKey::Right, Mods { alt: true, ..Mods::default() });
-    assert!(obj(&s, c).runs.iter().all(|r| r.style.tracking > 0.0), "every character of the story takes the step");
+    let runs = obj(&s, c).runs;
+    assert!(!runs.is_empty() && runs.iter().all(|r| r.style.tracking > 0.0), "every character of the story takes the step: {runs:?}");
     // A key that does nothing leaves it selected as well.
     key(&mut s, ToolKey::BracketLeft, Mods::default());
     assert!(third_frame_highlighted(&mut s));
@@ -2567,6 +2572,7 @@ fn convert_to_text_in_one_frame_leaves_the_other_frames() {
     let (ta, tb) = (obj(&s, a), obj(&s, b));
     assert_eq!(ta.plain_text(), in_a, "the first frame's text is as it was");
     assert!(ta.para_at(0).list.is_some(), "the first frame stays a list");
+    assert!(tb.paragraph_count() > 1, "{:?}", tb.plain_text());
     assert!((0..tb.paragraph_count()).all(|k| tb.para_at(k).list.is_none()), "the edited frame leaves its list");
     assert!(tb.plain_text().contains("\u{2022}\t"), "the edited frame holds its bullets as characters");
 }
@@ -3765,7 +3771,7 @@ fn the_glyph_query_shapes_an_overflowing_character_in_its_paragraph_direction() 
 
         let boxed = create(&mut s, text, rtl, char_ltr, 30.0);
         let lay = vectorcraft_text::layout(db, &obj(&s, boxed));
-        assert!(lay.glyphs.iter().all(|g| g.byte < 2), "{text:?}: the second paragraph overflows");
+        assert!(!lay.glyphs.is_empty() && lay.glyphs.iter().all(|g| g.byte < 2), "{text:?}: only the first paragraph is laid out");
         let r = s.execute("text.glyphAlternates", &json!({"id": boxed.0, "start": at})).unwrap();
         assert_eq!(r["chosen"], json!(face.glyph_for(drawn)), "{text:?}: the glyph drawn when it fits");
     }

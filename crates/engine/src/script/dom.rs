@@ -982,9 +982,16 @@ pub(super) fn after_kept_command(h: &Host) {
 /// selection cannot be put back, the edit is undone too. The points the run read of the item's
 /// paths stay valid through the change ([`paths::see_all_points`]).
 fn edit_item(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Result<Data, HostError> {
+    edit_item_with(h, item, |h| command(h, id, params))
+}
+
+/// Runs `f` on the item's document as [`edit_item`] runs its command. `f` runs after the document
+/// is made active, so bounds it reads take in type that the switch measured again (in the
+/// document's own composite fonts, [`Session::set_active`]).
+fn edit_item_with<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
     paths::see_all_points(h);
     let kept = h.dom.editing.replace(Some(item));
-    let r = atomically(h, |h| on_doc(h, item.doc.uid, true, |h| command(h, id, params)));
+    let r = atomically(h, |h| on_doc(h, item.doc.uid, true, f));
     h.dom.editing.set(kept);
     r
 }
@@ -2477,8 +2484,12 @@ fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
 /// The item's geometric bounds (`visual`: its visible bounds) in document coordinates and the
 /// document's [`Frame`]. An object with nothing in it, such as an empty group or a compound path
 /// whose paths moved out, has no bounds: its bounds read as zeros, and moving or resizing it does
-/// nothing.
+/// nothing. Type in a document in the back that is not measured yet is measured first, as the
+/// switch to that document would measure it.
 fn item_rect(h: &Host, item: Item, visual: bool) -> std::result::Result<(Option<Rect>, Frame), HostError> {
+    if h.session.borrow().active_index() != Some(item.doc.index) && rests_on_type(h, item) {
+        h.session.borrow_mut().measure_back_type(item.doc.uid);
+    }
     with_doc(h, item.doc, |_, st| Ok((st.doc.bounds_of(&[item.id], visual), frame(st)?)))
 }
 
@@ -2550,20 +2561,45 @@ fn item_height(h: &Host, a: &[Data]) -> Answer {
     Ok(num(item_rect(h, item, false)?.0.map_or(0.0, |r| r.height())))
 }
 
+/// Whether the item's bounds can rest on laid-out type: it holds type, a symbol instance or a
+/// placed document. Such bounds in a document in the back may be laid out in another document's
+/// composite fonts, so the setters measure them only after the switch to the document.
+fn rests_on_type(h: &Host, item: Item) -> bool {
+    with_doc(h, item.doc, |_, st| {
+        st.doc.node(item.id).is_none_or(|n| {
+            let mut found = false;
+            n.walk(&mut |c| found |= matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)));
+            found
+        })
+    })
+}
+
 /// Moves the item so its top-left corner is at `x` and `y` in script coordinates (`None`: that one
 /// stays).
 fn move_to(h: &Host, a: &[Data], x: Option<f64>, y: Option<f64>) -> Answer {
     let item = this_item(h, a)?;
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
-    let (Some(r), f) = item_rect(h, item, false)? else { return Ok(Data::Undefined) };
-    let c = h.dom.coords.get();
-    let now = f.to_script(c, Point::new(r.x0, r.y0));
-    let to = f.to_document(c, [x.unwrap_or(now[0]), y.unwrap_or(now[1])]);
-    let (dx, dy) = (to.x - r.x0, to.y - r.y0);
-    if dx.abs() > 1e-9 || dy.abs() > 1e-9 {
-        edit_item(h, item, "object.move", &json!({"ids": [item.id.0], "dx": dx, "dy": dy}))?;
+    // The distance to move, or `None` when the item is already there or has no bounds.
+    let delta = |h: &Host| -> std::result::Result<Option<(f64, f64)>, HostError> {
+        let (Some(r), f) = item_rect(h, item, false)? else { return Ok(None) };
+        let c = h.dom.coords.get();
+        let now = f.to_script(c, Point::new(r.x0, r.y0));
+        let to = f.to_document(c, [x.unwrap_or(now[0]), y.unwrap_or(now[1])]);
+        let (dx, dy) = (to.x - r.x0, to.y - r.y0);
+        Ok((dx.abs() > 1e-9 || dy.abs() > 1e-9).then_some((dx, dy)))
+    };
+    // An item already in place stays, and its document stays in the back.
+    if h.session.borrow().active_index() != Some(item.doc.index) && !rests_on_type(h, item) && delta(h)?.is_none() {
+        return Ok(Data::Undefined);
     }
+    // Measured again once the document is active.
+    edit_item_with(h, item, |h| {
+        if let Some((dx, dy)) = delta(h)? {
+            command(h, "object.move", &json!({"ids": [item.id.0], "dx": dx, "dy": dy}))?;
+        }
+        Ok(())
+    })?;
     Ok(Data::Undefined)
 }
 
@@ -2597,18 +2633,29 @@ fn resize(h: &Host, a: &[Data], width: bool) -> Answer {
     }
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
-    let (Some(r), _) = item_rect(h, item, false)? else { return Ok(Data::Undefined) };
-    let now = if width { r.width() } else { r.height() };
-    if now <= 0.0 {
-        return Err(HostError::Error(format!("the object has no {what} to scale")));
-    }
-    if (now - size).abs() < 1e-9 {
+    // The bounds to scale and the percentage, or `None` when the item already has that size or has
+    // no bounds.
+    let scale = |h: &Host| -> std::result::Result<Option<(Rect, f64)>, HostError> {
+        let (Some(r), _) = item_rect(h, item, false)? else { return Ok(None) };
+        let now = if width { r.width() } else { r.height() };
+        if now <= 0.0 {
+            return Err(HostError::Error(format!("the object has no {what} to scale")));
+        }
+        Ok(((now - size).abs() >= 1e-9).then_some((r, size / now * 100.0)))
+    };
+    // An item already that size stays, and its document stays in the back.
+    if h.session.borrow().active_index() != Some(item.doc.index) && !rests_on_type(h, item) && scale(h)?.is_none() {
         return Ok(Data::Undefined);
     }
-    let pct = size / now * 100.0;
-    let (sx, sy) = if width { (pct, 100.0) } else { (100.0, pct) };
-    let p = json!({"ids": [item.id.0], "sx": sx, "sy": sy, "origin": [r.x0, r.y0], "basis": "page"});
-    edit_item(h, item, "object.scale", &p)?;
+    // Measured again once the document is active, so the ratio applies to the bounds the scale
+    // works on.
+    edit_item_with(h, item, |h| {
+        if let Some((r, pct)) = scale(h)? {
+            let (sx, sy) = if width { (pct, 100.0) } else { (100.0, pct) };
+            command(h, "object.scale", &json!({"ids": [item.id.0], "sx": sx, "sy": sy, "origin": [r.x0, r.y0], "basis": "page"}))?;
+        }
+        Ok(())
+    })?;
     Ok(Data::Undefined)
 }
 
