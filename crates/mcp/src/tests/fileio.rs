@@ -53,6 +53,27 @@ fn headless_opens_pdf_ai_and_templates() {
 }
 
 #[test]
+fn headless_open_of_an_open_file_brings_it_to_the_front_with_its_edits() {
+    let dir = TempFolder::new("fileio-reopen");
+    let mut h = two_boards();
+    let path = tmp(&dir, "a.vectorcraft");
+    text(&call_tool(&mut h, "save_file", &json!({"path": path})));
+    // An edit that is not saved, then another document in front.
+    h.call("engine.execute", json!({"command": "shape.ellipse", "params": {"x": 50, "y": 10, "width": 20, "height": 20}})).unwrap();
+    let edited = h.call("document.json", json!({})).unwrap();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 10, "height": 10}})).unwrap();
+    // The same file, also spelled another way.
+    let other = format!("{}/./a.vectorcraft", dir.file("").to_string_lossy().trim_end_matches('/'));
+    for given in [&path, &other] {
+        let r = text(&call_tool(&mut h, "open_file", &json!({"path": given})));
+        assert_eq!(r["activated"], true, "{r}");
+        assert_eq!(h.session.documents().len(), 2, "no second copy of the file: {r}");
+        assert_eq!(h.call("document.json", json!({})).unwrap(), edited, "the open document, edits and all, is in front");
+        h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 1}})).unwrap();
+    }
+}
+
+#[test]
 fn export_tool_lists_engine_formats_and_options() {
     let tools = tool_definitions();
     let export = tools.iter().find(|t| t["name"] == "export").unwrap();
