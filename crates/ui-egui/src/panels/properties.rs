@@ -29,6 +29,10 @@ pub struct PropertiesUi {
     quick_actions: Option<(u64, Vec<QuickAction>)>,
     /// The [`content_key`] the sections were last shown for.
     content: Option<u64>,
+    /// The document (uid, revision) the sections were last shown for.
+    revision: Option<(u64, u64)>,
+    /// An edit made during a drag whose sections are not measured yet.
+    measure_pending: bool,
 }
 
 /// The key of [`PropertiesUi::edited_profiled`]: (document uid, revision, active Appearance row).
@@ -66,7 +70,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let guides = super::transform::selected_guides(app);
     let header = heading(first.as_deref(), n_sel, editing_artboards, guides.is_some());
     let content = content_key(app);
-    let changed = app.ui.properties_panel.content.replace(content) != Some(content);
+    let revision = app.session.active().map(|st| (st.uid, st.revision));
+    let content_changed = app.ui.properties_panel.content.replace(content) != Some(content);
+    let edited = std::mem::replace(&mut app.ui.properties_panel.revision, revision) != revision;
+    // A drag on the canvas, or a scrubbed field, moves the revision on every pointer move without changing which
+    // sections show: the sections are measured again for an edit once the drag ends, not on each move. The edit stays
+    // pending until then, also when the release itself does not move the revision.
+    let dragging = app.session.active().is_some_and(|st| st.interaction.is_some() || st.undo_group.is_some());
+    let pending = app.ui.properties_panel.measure_pending || edited;
+    let changed = content_changed || (pending && !dragging);
+    app.ui.properties_panel.measure_pending = pending && !changed;
     let mut sections = |ui: &mut Ui, _: &mut BodyCx<'_>| {
         // The reference panel's labels end in a colon beside fields that keep their own width.
         Stack::new().fill_width().labels(LabelScheme::Form).show(ui, |ui, _| {
@@ -87,19 +100,21 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut panel = Panel::new(header).titled().strength(HeaderStrength::Quiet).labels(LabelScheme::Inspector).pad(Pad::None);
     panel = panel.id_salt(egui::IdSalt::new(key));
     if changed {
+        #[cfg(test)]
+        SECTION_MEASURES.with(|n| n.set(n.get() + 1));
         let _ = panel.measure_in(ui, Proposal::Size(ui.available_size()), &mut sections);
     }
     panel.show(ui, sections);
 }
 
-/// What the sections show: the document and its revision, the selection, the tool and isolation mode.
+/// What the sections show besides the document's revision: the document, the selection, the tool and isolation mode.
 fn content_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.session.tool_id().hash(&mut h);
     if let Some(st) = app.session.active() {
         let selection = &st.selection;
-        (st.uid, st.revision, st.isolation, &selection.objects, selection.key, selection.target, &selection.slices).hash(&mut h);
+        (st.uid, st.isolation, &selection.objects, selection.key, selection.target, &selection.slices).hash(&mut h);
         for (id, anchors) in &selection.anchors {
             (id, anchors.len()).hash(&mut h);
         }
@@ -223,6 +238,8 @@ fn quick_actions_key(app: &VectorcraftApp) -> u64 {
 thread_local! {
     /// How many times this thread has listed the Quick Actions.
     pub(crate) static QUICK_ACTION_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times this thread has measured the panel's sections before showing them.
+    pub(crate) static SECTION_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`quick_actions`], listed again only when [`quick_actions_key`] changed.

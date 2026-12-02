@@ -231,6 +231,47 @@ fn the_footer_menu_buttons_report_that_they_open_a_menu() {
     }
 }
 
+/// Every footer action is announced as a button named by its label. Swatch Libraries and Show Swatch Kinds also
+/// announce a pressed state that follows the panel: Show Swatch Kinds is pressed while a kind other than All shows, and
+/// Swatch Libraries while a swatch library panel is open. The other actions announce no pressed state.
+#[test]
+fn the_footer_buttons_are_buttons_and_only_the_stateful_ones_announce_pressed() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut panel = Panel::new(app(), show);
+    for name in [SwatchLibraries::MENU, "Show Swatch Kinds", "Swatch Options", "Delete Swatch", "New Swatch", "New Color Group"] {
+        assert!(panel.shows_role(name, Role::BUTTON), "{name} is a button");
+    }
+    for name in ["Swatch Options", "Delete Swatch", "New Swatch", "New Color Group"] {
+        assert_eq!(panel.toggled(name), None, "{name} announces no pressed state");
+    }
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(false)), "every kind shows");
+    assert_eq!(panel.toggled(SwatchLibraries::MENU), Some(Mixed::Same(false)), "no library is open");
+
+    // Space on the focused footer button opens its menu; the footer sits below the harness's room.
+    let pick = |panel: &mut Panel, kind: &str| {
+        panel.focus("Show Swatch Kinds");
+        panel.key(Key::Space, Modifiers::NONE);
+        panel.frame();
+        panel.click_role(kind, Role::MENU_ITEM_RADIO);
+        panel.frame();
+    };
+    pick(&mut panel, "Show Color Swatches");
+    assert_eq!(panel.app().ui.swatches_panel.kind, Kind::Color);
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(true)), "a kind filter is on");
+    pick(&mut panel, "Show All Swatches");
+    assert_eq!(panel.app().ui.swatches_panel.kind, Kind::All);
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(false)), "the filter is off again");
+
+    let id = library_panel::tests::menu_library_ids::<SwatchLibraries>(&panel.app()).into_iter().next().expect("a swatch library");
+    panel.app().run("window.swatchLibrary", json!({"library": id})).unwrap();
+    panel.frame();
+    assert_eq!(panel.toggled(SwatchLibraries::MENU), Some(Mixed::Same(true)), "a library panel is open");
+}
+
 /// The footer reads the panel's selection while the browser holds the panel's model: with one swatch selected, Swatch
 /// Options and Delete Swatch are enabled.
 #[test]

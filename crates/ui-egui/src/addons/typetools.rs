@@ -12,6 +12,8 @@ use crate::VectorcraftApp;
 use crate::addons::dialogs::{self, Spec};
 use crate::menus::{c, cp};
 
+pub mod numbers;
+
 /// The command the dialog runs.
 pub const COMMAND: &str = "addon.type.textTweaker";
 /// An attribute: (param, label, unit, decimals, values taken, default start and end), as the
@@ -40,7 +42,11 @@ pub const RELEASE_MODES: &[(&str, &str)] = &[("Text and Path", "both"), ("Path O
 
 /// Object › Plug-ins › Type Tools.
 pub fn menu() -> Vec<Node> {
-    vec![c("Text Tweaker…", COMMAND), cp("Release Type on a Path…", RELEASE, json!({"mode": "both", "keepOriginal": false}))]
+    vec![
+        c("Text Tweaker…", COMMAND),
+        cp("Release Type on a Path…", RELEASE, json!({"mode": "both", "keepOriginal": false})),
+        c("Make Numbers Sequence…", numbers::COMMAND),
+    ]
 }
 
 /// The attribute row of param `key` (the first, Font Size, for an unknown one).

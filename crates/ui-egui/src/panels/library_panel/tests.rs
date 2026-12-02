@@ -183,6 +183,42 @@ fn modifier_clicks_select_and_add_to_swatches_adds_the_selection() {
 }
 
 #[test]
+fn library_item_menu_adds_the_target_or_its_selection_without_applying_paint() {
+    for view in ["smallList", "smallThumb"] {
+        for target in ["Clay 1", "Clay 3"] {
+            let mut app = app();
+            let ctx = context();
+            app.run("window.swatchLibrary", json!({"library": "earth-tones"})).unwrap();
+            let panel = shown(&app);
+            app.run("ui.libraryPanel", json!({"panel": panel, "view": view})).unwrap();
+            click(&mut app, &ctx, "Clay 1", Modifiers::COMMAND, 0.0);
+            click(&mut app, &ctx, "Clay 2", Modifiers::COMMAND, 1.0);
+            let paint = app.session.paint.fill.clone();
+            let undo = undo_len(&app);
+            let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
+            let (_, at) = control(&mut app, &ctx, &draw, target);
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            draw_frame(&mut app, &ctx, &draw, vec![Event::PointerMoved(at)]);
+            draw_frame(&mut app, &ctx, &draw, vec![button(true)]);
+            draw_frame(&mut app, &ctx, &draw, vec![button(false)]);
+            draw_frame(&mut app, &ctx, &draw, vec![]);
+            let out = draw_frame(&mut app, &ctx, &draw, vec![]);
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            let (_, row) = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some("Add to Swatches")).unwrap();
+            let bounds = row.bounds().unwrap();
+            assert_eq!(undo_len(&app), undo, "opening the item menu must not edit the drawing");
+            let expected = if target == "Clay 1" { vec!["Clay 1", "Clay 2"] } else { vec!["Clay 3"] };
+            assert_eq!(selected_names(&app, &panel), expected);
+            click_at(&mut app, &ctx, &draw, Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5));
+            for name in ["Clay 1", "Clay 2", "Clay 3"] {
+                assert_eq!(app.session.doc().unwrap().doc.swatch(name).is_some(), expected.contains(&name), "{view}: {target}: {name}");
+            }
+            assert_eq!(app.session.paint.fill, paint);
+        }
+    }
+}
+
+#[test]
 fn adding_selected_library_items_requires_an_open_drawing() {
     let mut app = app();
     let ctx = context();
@@ -486,13 +522,14 @@ fn persistent_panels_reopen_at_startup_with_their_settings() {
     assert_eq!((r["persistent"].as_bool(), r["view"].as_str(), r["showFind"].as_bool()), (Some(true), Some("largeList"), Some(false)));
     app.run("ui.libraryPanel", json!({"panel": brand, "persistent": true})).unwrap();
     app.run("window.panel.float", json!({"panel": pastels, "x": 40, "y": 90})).unwrap();
+    let saved = docking(&app).floating.iter().find(|g| g.contains(&pastels)).unwrap().rect;
     // A persistent panel reopens even when it was closed.
     app.run("window.panel.close", json!({"panel": brand})).unwrap();
     let next = restarted(&app);
     assert!(is_open(&next.ui, &pastels) && is_open(&next.ui, &brand), "{}", next.ui.status);
     assert!(!is_open(&next.ui, &brights), "a panel that isn't persistent closed with the app");
     let group = docking(&next).floating.iter().find(|g| g.contains(&pastels)).unwrap();
-    assert_eq!(group.rect.min, Pos2::new(40.0, 90.0), "where it was");
+    assert_eq!(group.rect.min, saved.min, "where it was");
     let s = settings(&next.ui, "swatches", "pastels").unwrap();
     assert_eq!((s.view, s.hide_find, s.persistent), (Some(View::LargeList), true, true));
     let (_, id) = parse(&brand).unwrap();
@@ -711,11 +748,12 @@ fn previous_and_next_show_the_neighbouring_library_in_the_same_panel() {
     let first = panel_of(app.run("window.swatchLibrary", json!({"library": "pastels"})).unwrap());
     app.run("window.panel.float", json!({"panel": first, "x": 50, "y": 60})).unwrap();
     app.run("ui.libraryPanel", json!({"panel": first, "persistent": true, "view": "smallList"})).unwrap();
+    let saved = docking(&app).floating.iter().find(|g| g.contains(&first)).unwrap().rect;
     step::<SwatchLibraries>(&mut app, "pastels", 1);
     let next = panel_id("swatches", SWATCH_IDS[5]);
     assert!(!is_open(&app.ui, &first) && is_open(&app.ui, &next), "{}", app.ui.status);
     let group = docking(&app).floating.iter().find(|g| g.contains(&next)).unwrap();
-    assert_eq!((group.panels().count(), group.rect.min), (1, Pos2::new(50.0, 60.0)), "in its place");
+    assert_eq!((group.panels().count(), group.rect.min), (1, saved.min), "in its place");
     let s = settings(&app.ui, "swatches", SWATCH_IDS[5]).unwrap();
     assert_eq!((s.view, s.persistent), (Some(View::SmallList), true), "the panel keeps its settings");
     assert!(settings(&app.ui, "swatches", "pastels").is_none());

@@ -527,33 +527,22 @@ fn a_background_scan_serves_the_first_lookup() {
 #[test]
 fn the_menu_family_list_now_does_not_wait_for_the_scan() {
     let dir = font_dir("held-scan");
-    // The scan reports that it has started, then waits in its file lister until the calls below
-    // have returned and the sender is dropped. Every later scan proceeds with the sender disconnected.
-    // The gate CI runs has no test timeout, so a list that waited for the scan would hang its shard:
-    // after 120 s the lister lets the scan go on and records it, and the test fails on that record.
-    // A passing run never reaches the bound.
-    const BOUND: std::time::Duration = std::time::Duration::from_secs(120);
-    let (started, scanning) = std::sync::mpsc::channel::<()>();
-    let (returned, waiting) = std::sync::mpsc::channel::<()>();
-    let held = std::sync::Mutex::new((started, waiting));
-    let gave_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let gave_up_in_scan = gave_up.clone();
-    let hold = move || {
-        if let Ok(held) = held.lock() {
-            let _ = held.0.send(());
-            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = held.1.recv_timeout(BOUND) {
-                gave_up_in_scan.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-    };
-    let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs_and_scan_hook(vec![dir], hold)));
+    // The scan calls this lister before it reads the folder, and the lister waits there until the
+    // test drops `release`, once the calls below have returned. A list that waited for the scan
+    // would then hold the installed fonts. The lister gives up after 10 s, so such a list fails
+    // the test instead of hanging it. Later scans find `release` dropped and don't wait.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let hold: craft::font_catalog::Lister = Arc::new(move || {
+        let _ = held.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10));
+        Vec::new()
+    });
+    let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs_and_lister(vec![dir], hold)));
     let generation = db.generation();
     db.scan_in_background();
-    scanning.recv_timeout(BOUND).expect("the background scan started");
     let ready = db.installed_fonts_ready();
     let listed = db.menu_family_list_now();
-    drop(returned);
-    assert!(!gave_up.load(std::sync::atomic::Ordering::SeqCst), "the list waited for the held scan");
+    drop(release);
     assert!(!ready && !has(&listed, FAMILY), "before the scan ends, only the fonts already loaded");
     // Waits for the scan.
     assert!(has(&db.menu_family_list(), FAMILY));
@@ -811,6 +800,7 @@ fn a_resource_fork_gives_up_its_font_files() {
 /// Office's fonts: a file with nothing in it but a resource fork holding the fonts, named
 /// without an extension. Only macOS keeps a resource fork in a file.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn the_scan_reads_suitcase_fonts() {
     let dir = font_dir("suitcase");
@@ -1017,6 +1007,7 @@ fn a_search_reads_at_most_its_share_of_a_font_file() {
 /// A search reads a suitcase font only when its whole resource fork fits in the 8 MB a search reads
 /// of one file.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_search_reads_a_suitcase_font_only_within_its_share() {
     use crate::fontdb::file_face_names_within;
@@ -1042,6 +1033,7 @@ fn a_search_reads_a_suitcase_font_only_within_its_share() {
 /// A suitcase font read for one search (Retype) is read no further than one byte past the limit,
 /// and the bytes read are counted.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_suitcase_font_read_for_a_search_counts_the_bytes_of_its_fork() {
     let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-unloaded-suitcase", std::process::id()));
