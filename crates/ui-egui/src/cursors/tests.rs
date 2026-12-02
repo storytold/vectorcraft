@@ -1,15 +1,5 @@
 use super::*;
 
-/// A hotspot is data a typo moves off the glyph: every painted tool cursor's lies in its icon's box.
-#[test]
-fn every_tool_cursors_hotspot_lies_inside_its_icon_box() {
-    for c in GLYPHS {
-        if let cb::Cursor::Painted(PaintedCursor::Tool { hotspot, .. }) = tool_cursor(c) {
-            assert!((0.0..=24.0).contains(&hotspot.x) && (0.0..=24.0).contains(&hotspot.y), "{c:?}: {hotspot:?}");
-        }
-    }
-}
-
 /// A click lands where the glyph points: in every painted tool cursor's image, the icon's own
 /// mark color (not only its halo) covers the hotspot pixel or one next to it.
 #[test]
@@ -17,7 +7,7 @@ fn every_tool_cursors_hotspot_is_on_its_glyph() {
     use craft::ui::primitives::{painted_image, register_app_icons};
     use craft::ui::runtime::env::Env;
     use craft::ui::style::rgba_color;
-    register_app_icons(&crate::icons::APP_ICONS);
+    crate::icons::register();
     register_app_icons(&CURSOR_ICONS);
     let mut missed = Vec::new();
     crate::testing::ui_context()

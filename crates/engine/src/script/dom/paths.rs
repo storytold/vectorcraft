@@ -15,7 +15,9 @@
 //! - `Document.pathItems` lists the document's paths in the order of `pageItems`, paths inside
 //!   groups and compound paths included.
 //! - A change to the geometry or paint of a path that is hidden or locked, or that is in a hidden
-//!   or locked layer or group, throws `Cannot edit` with nothing changed.
+//!   or locked layer or group, or that is on a locked artboard, throws `Cannot edit` with nothing
+//!   changed, and `pathItems.removeAll()` deletes nothing when one of the paths is on a locked
+//!   artboard.
 //! - A path in a compound path or compound shape reads that owner's paint, which the paint
 //!   commands change in its place, and a gradient that `filled = true` gives it is placed on that
 //!   owner's bounds. A paint or stroke change leaves the paint for new art, the active proxy and
@@ -104,6 +106,18 @@ pub(super) fn install_enums(realm: &mut Realm) -> std::result::Result<(), RunErr
 
 fn cannot_edit(id: NodeId) -> HostError {
     HostError::Error(format!("Cannot edit PathItem {}: it, or a layer or group it is in, is hidden or locked", id.0))
+}
+
+/// Refuses a change to the path `id` that is hidden or locked, is in a hidden or locked layer or
+/// group ([`cannot_edit`]), or is on a locked artboard, as the PageItem setters refuse one.
+fn refuse_path_edit(h: &super::Host, st: &DocState, id: NodeId) -> std::result::Result<(), HostError> {
+    if !editable(&st.doc, id) {
+        return Err(cannot_edit(id));
+    }
+    if super::on_locked_artboard(h, st, id) {
+        return Err(HostError::Error(format!("Cannot edit PathItem {}: it is on a locked artboard", id.0)));
+    }
+    Ok(())
 }
 
 /// The path `d` names, which must still be in its document.
@@ -234,8 +248,9 @@ fn read_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&[SubPath]) -> T) 
 /// Changes the subpaths of the path of `item` with `f`. The change waits in [`super::State`] with
 /// the path's other point changes until [`flush`] writes them. The first change of a path writes
 /// the waiting changes of another path first, and throws `Cannot edit` when the path is hidden or
-/// locked, unless it changes nothing. A path that is aligned to the pixel grid, or is in an object
-/// that is, is written at once, so that its points read as the grid snaps them.
+/// locked or is on a locked artboard ([`refuse_path_edit`]), unless it changes nothing. A path
+/// that is aligned to the pixel grid, or is in an object that is, is written at once, so that its
+/// points read as the grid snaps them.
 fn edit_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&mut Vec<SubPath>) -> T) -> std::result::Result<T, HostError> {
     forget_waiting_starts(h);
     if let Some((waiting, subs)) = &mut *h.dom.pending.borrow_mut()
@@ -246,15 +261,13 @@ fn edit_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&mut Vec<SubPath>)
     flush(h)?;
     let mut subs = read_path(h, item, |_, _, pd| pd.subpaths.clone())?;
     let r = f(&mut subs);
-    let (same, ok, aligned) = read_path(h, item, |st, _, pd| {
+    let (same, refused, aligned) = read_path(h, item, |st, _, pd| {
         let d = &st.doc;
         let aligned = d.ancestry(item.id).is_some_and(|a| a.iter().chain([&item.id]).any(|i| d.node(*i).is_some_and(|n| n.extras().pixel_aligned)));
-        (pd.subpaths == subs, editable(d, item.id), aligned)
+        (pd.subpaths == subs, refuse_path_edit(h, st, item.id), aligned)
     })?;
     if !same {
-        if !ok {
-            return Err(cannot_edit(item.id));
-        }
+        refused?;
         *h.dom.pending.borrow_mut() = Some((item, subs));
         if aligned {
             flush(h)?;
@@ -337,15 +350,12 @@ fn drawing_normally<T>(h: &super::Host, f: impl FnOnce() -> T) -> T {
 }
 
 /// Runs `id` with `params` and `ids: [item]` (unless `params` names its `ids`) on the item, which
-/// must be one the user could edit.
+/// must be one the user could edit ([`refuse_path_edit`]).
 /// The paint for new art, the active Fill or Stroke proxy, the last color and gradient and the
 /// recent colors, which `paint.setFill`, `paint.setStroke` and `stroke.set` also set, are put
 /// back afterwards, so the edit changes only the path.
 fn edit_path(h: &super::Host, item: Item, id: &str, mut params: Value) -> std::result::Result<Data, HostError> {
-    let ok = with_doc(h, item.doc, |_, st| editable(&st.doc, item.id));
-    if !ok {
-        return Err(cannot_edit(item.id));
-    }
+    with_doc(h, item.doc, |_, st| refuse_path_edit(h, st, item.id))?;
     if let Some(o) = params.as_object_mut() {
         o.entry("ids").or_insert_with(|| json!([item.id.0]));
     }
@@ -464,7 +474,7 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
 
 /// `pathItems.removeAll()`: deletes every path of the document in one command. A hidden or locked
 /// path, one in a hidden or locked layer or group, or one on a locked artboard stops it before
-/// anything is deleted, as `pageItems.removeAll()` is stopped.
+/// anything is deleted, as `PageItems.removeAll()` does.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
     let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {

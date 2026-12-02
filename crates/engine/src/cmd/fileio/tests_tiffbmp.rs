@@ -104,8 +104,15 @@ fn bmp_options_reach_the_file() {
     assert_eq!(i32::from_le_bytes(flipped[22..26].try_into().unwrap()), -40, "top-down rows");
     let os2 = bmp(&mut s, json!({"fileFormat": "os2", "depth": 4}));
     assert_eq!(u32::from_le_bytes(os2[14..18].try_into().unwrap()), 12, "OS/2 core header");
-    let gray = image::load_from_memory_with_format(&bmp(&mut s, json!({"colorModel": "gray", "depth": 8})), image::ImageFormat::Bmp).unwrap();
-    assert!(gray.to_rgb8().pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+    // A red square, whose gray is neither black nor white.
+    let red = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 40})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [red], "color": "#ff0000"})).unwrap();
+    let gray =
+        image::load_from_memory_with_format(&bmp(&mut s, json!({"colorModel": "gray", "depth": 8})), image::ImageFormat::Bmp).unwrap().to_rgb8();
+    assert_eq!(gray.dimensions(), (60, 40));
+    assert!(gray.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+    let [r, _, _] = gray.get_pixel(5, 20).0;
+    assert!(r > 0 && r < 255, "red is a middle gray: {r}");
     for bad in [
         json!({"depth": 2}),
         json!({"depth": 24, "rle": true}),

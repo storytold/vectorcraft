@@ -169,14 +169,26 @@ fn date_to_primitive(interp: &mut Interp, this: Value, args: &[Value], _: bool) 
 fn get_own_property_symbols(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let o = interp.to_object(&arg(args, 0))?;
     interp.rooted(&[Value::Object(o)], |interp| {
-        let syms = interp.own_symbols(o)?;
-        let a = new_array(interp, 0)?;
-        interp.rooted(&[Value::Object(a)], |interp| {
-            for (i, s) in syms.into_iter().enumerate() {
-                interp.use_fuel()?;
-                create_at(interp, a, i as f64, Value::Symbol(s))?;
-            }
-            Ok(Value::Object(a))
+        // A proxy's list stays counted against the heap until the array holds its Symbols.
+        let (syms, _held) = if interp.is_proxy(o) {
+            let keys = interp.proxy_own_keys(o)?;
+            (keys.syms, keys.held)
+        } else {
+            let syms = interp.own_symbols(o)?;
+            let mut held = crate::interp::HeldBytes::new(interp);
+            held.add(interp, syms.len().saturating_mul(crate::interp::KEY_ENTRY_BYTES))?;
+            (syms, held)
+        };
+        let roots: Vec<Value> = syms.iter().cloned().map(Value::Symbol).collect();
+        interp.rooted(&roots, |interp| {
+            let a = new_array(interp, 0)?;
+            interp.rooted(&[Value::Object(a)], |interp| {
+                for (i, s) in syms.into_iter().enumerate() {
+                    interp.use_fuel()?;
+                    create_at(interp, a, i as f64, Value::Symbol(s))?;
+                }
+                Ok(Value::Object(a))
+            })
         })
     })
 }

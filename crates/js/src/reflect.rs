@@ -100,6 +100,9 @@ fn reflect(interp: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<V
         Value::Symbol(_) => (interp.symbols.objects.map_or(interp.intrinsics.object_proto, |o| o.symbol_proto), Some("Symbol")),
         Value::Object(o) => (*o, None),
     };
+    if interp.is_proxy(id) {
+        return Err(interp.type_error("reflect does not support proxy objects"));
+    }
     let (name, properties, methods) = match interp.host_class_members(id)? {
         Some((name, members)) if primitive.is_none() => {
             let (properties, methods) = host_infos(interp, &members)?;
