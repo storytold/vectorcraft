@@ -458,7 +458,7 @@ pub fn poll(app: &mut VectorcraftApp) {
     poll_checks(app);
     let mut i = 0;
     while let Some(r) = app.plugin_runs.running.get(i) {
-        let dialog = app.any_dialog_open() || app.session.script_running();
+        let dialog = app.asking_dialog_open() || app.session.script_running();
         let ended = match &r.backend {
             Backend::Thread(_) if dialog => None,
             Backend::Worker(..) if dialog => watch_worker(app, i),

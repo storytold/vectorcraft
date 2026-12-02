@@ -37,14 +37,20 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
     ("Folder.prototype.remove", "var d = new Folder(p); d.remove();", "filesWritten"),
     ("Folder.prototype.rename", "var d = new Folder(p); d.rename(q);", "filesWritten"),
     ("Folder.prototype.execute", "var d = new Folder(p); d.execute();", "filesOpened"),
+    ("Document.prototype.print", "var o = new PrintOptions(); o.jobOptions.file = new File(p); app.activeDocument.print(o);", "filesWritten"),
     ("Document.prototype.exportVariables", "app.activeDocument.exportVariables(f);", "filesWritten"),
     ("ExternalObject", "var lib = new ExternalObject(n);", "nativeCode"),
+    ("Document.prototype.saveAs", "app.activeDocument.saveAs(f);", "filesWritten"),
+    ("Document.prototype.exportFile", "app.activeDocument.exportFile(f, ExportType.PNG24);", "filesWritten"),
+    ("SaveOptions.SAVECHANGES", "app.activeDocument.close(SaveOptions.SAVECHANGES);", "filesWritten"),
 ];
 
 /// The names the host adds that stay inside the document and the run, by the object that has them.
 /// Reading a file or a folder, a file dialog, a message to the person and a ScriptUI dialog do not
 /// change anything outside it. The document model (`app`, its classes and the enumerations) acts on
-/// the open documents; `Document.saveAs` and `close` throw "not available yet".
+/// the open documents; `Document.close` closes a document, and saves it to its own file only when it
+/// is given `SaveOptions.SAVECHANGES`, which has its row above. `Document.fullName` and
+/// `Document.path` only name its file and folder. `app.open` reads the file it is given.
 const INSIDE: &[(&str, &str)] = &[
     ("", "$ File Folder UnitValue Window alert confirm localize prompt toSource"),
     ("Window.", "alert confirm length prompt prototype"),
@@ -91,8 +97,9 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "Application.prototype.",
         "activeDocument activeDocument= beep beep= constructor coordinateSystem coordinateSystem= documents doScript \
-         executeMenuCommand getIsFileOpen loadAction loadAction= redo redraw selection selection= textFonts toString typename \
-         undo unloadAction unloadAction=",
+         executeMenuCommand getIsFileOpen loadAction loadAction= open PPDFileList printPresetsList printerList redo redraw \
+         selection selection= selectTool textFonts toString typename undo unloadAction unloadAction= userInteractionLevel \
+         userInteractionLevel=",
     ),
     ("DocumentPreset.", "prototype"),
     (
@@ -103,18 +110,18 @@ const INSIDE: &[(&str, &str)] = &[
          toString transparencyGrid transparencyGrid= typename units units= width width=",
     ),
     ("Documents.", "prototype"),
-    ("Documents.prototype.", "add addDocument constructor getByName index length parent toString typename"),
+    ("Documents.prototype.", "add addDocument addDocumentNoUI constructor getByName index length parent toString typename"),
     ("Document.", "prototype"),
     (
         "Document.prototype.",
-        "activeLayer activeLayer= artboards artboards= characterStyles close close= constructor convertCoordinate \
+        "activeLayer activeLayer= artboards artboards= characterStyles close constructor convertCoordinate \
          defaultFillColor defaultFillColor= defaultFillOverprint defaultFillOverprint= defaultFilled defaultFilled= \
          defaultStrokeCap defaultStrokeCap= defaultStrokeColor defaultStrokeColor= defaultStrokeDashOffset \
          defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
-         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace groupItems \
-         groupItems= height layers layers= name pageItems paragraphStyles parent pathItems rulerOrigin \
-         rulerOrigin= rulerUnits saveAs saveAs= scaleFactor selection selection= stories swatches swatches= \
+         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace fullName groupItems \
+         groupItems= height layers layers= name pageItems paragraphStyles parent path pathItems rulerOrigin \
+         rulerOrigin= rulerUnits saved saved= scaleFactor selection selection= stories swatches swatches= \
          symbols symbols= tags textFrames toString typename views width",
     ),
     ("Views.", "prototype"),
@@ -184,6 +191,140 @@ const INSIDE: &[(&str, &str)] = &[
     ("StrokeJoin.", "BEVELENDJOIN MITERENDJOIN ROUNDENDJOIN"),
     ("Transformation.", "BOTTOM BOTTOMLEFT BOTTOMRIGHT CENTER DOCUMENTORIGIN LEFT RIGHT TOP TOPLEFT TOPRIGHT"),
     ("ZOrderMethod.", "BRINGFORWARD BRINGTOFRONT SENDBACKWARD SENDTOBACK"),
+    // The enumerations of saving, exporting and opening.
+    (
+        "",
+        "ColorConversion ColorDestination ColorProfile Compatibility CompressionQuality DownsampleMethod EPSPostScriptLevelEnum \
+         EPSPreview ExportType MonochromeCompression OutputFlattening PDFBoxType PDFChangesAllowedEnum PDFCompatibility \
+         PDFOverprint PDFPrintAllowedEnum PDFTrimMarkWeight PDFXStandard PageMarksTypes SVGCSSPropertyLocation SVGDTDVersion \
+         SVGDocumentEncoding SVGFontSubsetting SVGFontType SaveOptions UserInteractionLevel",
+    ),
+    ("ColorConversion.", "COLORCONVERSIONREPURPOSE COLORCONVERSIONTODEST None"),
+    (
+        "ColorDestination.",
+        "COLORDESTINATIONDOCCMYK COLORDESTINATIONDOCRGB COLORDESTINATIONPROFILE COLORDESTINATIONWORKINGCMYK \
+         COLORDESTINATIONWORKINGRGB None",
+    ),
+    ("ColorProfile.", "INCLUDEALLPROFILE INCLUDEDESTPROFILE INCLUDERGBPROFILE LEAVEPROFILEUNCHANGED None"),
+    (
+        "CompressionQuality.",
+        "AUTOMATICJPEG2000HIGH AUTOMATICJPEG2000LOSSLESS AUTOMATICJPEG2000LOW AUTOMATICJPEG2000MAXIMUM AUTOMATICJPEG2000MEDIUM \
+         AUTOMATICJPEG2000MINIMUM AUTOMATICJPEGHIGH AUTOMATICJPEGLOW AUTOMATICJPEGMAXIMUM AUTOMATICJPEGMEDIUM AUTOMATICJPEGMINIMUM \
+         JPEG2000HIGH JPEG2000LOSSLESS JPEG2000LOW JPEG2000MAXIMUM JPEG2000MEDIUM JPEG2000MINIMUM JPEGHIGH JPEGLOW JPEGMAXIMUM \
+         JPEGMEDIUM JPEGMINIMUM None ZIP4BIT ZIP8BIT",
+    ),
+    ("DownsampleMethod.", "AVERAGEDOWNSAMPLE BICUBICDOWNSAMPLE NODOWNSAMPLE SUBSAMPLE"),
+    ("MonochromeCompression.", "CCIT3 CCIT4 MONOZIP None RUNLENGTH"),
+    ("OutputFlattening.", "PRESERVEAPPEARANCE PRESERVEPATHS"),
+    (
+        "PDFChangesAllowedEnum.",
+        "CHANGE128ANYCHANGES CHANGE128COMMENTING CHANGE128EDITPAGE CHANGE128FILLFORM CHANGE128NONE CHANGE40ANYCHANGES \
+         CHANGE40COMMENTING CHANGE40NONE CHANGE40PAGELAYOUT",
+    ),
+    ("PDFPrintAllowedEnum.", "PRINT128HIGHRESOLUTION PRINT128LOWRESOLUTION PRINT128NONE PRINT40HIGHRESOLUTION PRINT40NONE"),
+    ("PDFTrimMarkWeight.", "TRIMMARKWEIGHT0125 TRIMMARKWEIGHT025 TRIMMARKWEIGHT05"),
+    ("PDFXStandard.", "PDFX1A2001 PDFX1A2003 PDFX32002 PDFX32003 PDFX42007 PDFXNONE"),
+    ("PageMarksTypes.", "Japanese Roman"),
+    ("SVGCSSPropertyLocation.", "ENTITIES PRESENTATIONATTRIBUTES STYLEATTRIBUTES STYLEELEMENTS"),
+    ("SVGDTDVersion.", "SVG1_0 SVG1_1 SVGBASIC1_1 SVGTINY1_1 SVGTINY1_1PLUS SVGTINY1_2"),
+    ("SVGDocumentEncoding.", "ASCII UTF16 UTF8"),
+    ("SVGFontSubsetting.", "ALLGLYPHS COMMONENGLISH COMMONROMAN GLYPHSUSED GLYPHSUSEDPLUSENGLISH GLYPHSUSEDPLUSROMAN None"),
+    ("SVGFontType.", "CEFFONT OUTLINEFONT SVGFONT"),
+    (
+        "Compatibility.",
+        "ILLUSTRATOR10 ILLUSTRATOR11 ILLUSTRATOR12 ILLUSTRATOR13 ILLUSTRATOR14 ILLUSTRATOR15 ILLUSTRATOR16 ILLUSTRATOR17 \
+         ILLUSTRATOR19 ILLUSTRATOR8 ILLUSTRATOR9 JAPANESEVERSION3",
+    ),
+    ("EPSPostScriptLevelEnum.", "LEVEL2 LEVEL3"),
+    ("EPSPreview.", "BWTIFF COLORTIFF None TRANSPARENTCOLORTIFF"),
+    ("ExportType.", "AutoCAD FLASH GIF JPEG PNG24 PNG8 SVG TIFF"),
+    ("PDFBoxType.", "PDFARTBOX PDFBLEEDBOX PDFBOUNDINGBOX PDFCROPBOX PDFMEDIABOX PDFTRIMBOX"),
+    ("PDFCompatibility.", "ACROBAT4 ACROBAT5 ACROBAT6 ACROBAT7 ACROBAT8"),
+    ("PDFOverprint.", "DISCARDPDFOVERPRINT PRESERVEPDFOVERPRINT"),
+    ("SaveOptions.", "DONOTSAVECHANGES PROMPTTOSAVECHANGES"),
+    ("UserInteractionLevel.", "DISPLAYALERTS DONTDISPLAYALERTS"),
+    // The print option classes and the enumerations of printing.
+    (
+        "",
+        "FontSubstitutionPolicy PageMarksTypes PostScriptImageCompressionType PrintArtworkDesignation PrintColorIntent \
+         PrintColorManagementOptions PrintColorProfile PrintColorSeparationMode PrintColorSeparationOptions \
+         PrintCoordinateOptions PrintFlattenerOptions PrintFontDownloadMode PrintFontOptions PrintJobOptions PrintOptions \
+         PrintOrientation PrintPageMarksOptions PrintPaperOptions PrintPosition PrintPostScriptOptions PrintTiling \
+         Printer PrinterPostScriptLevelEnum PrintingBounds",
+    ),
+    ("Printer.", "prototype"),
+    ("Printer.prototype.", "constructor name printerInfo printerInfo= typename"),
+    ("PrintOptions.", "prototype"),
+    (
+        "PrintOptions.prototype.",
+        "PPDName PPDName= colorManagementOptions colorManagementOptions= colorSeparationOptions colorSeparationOptions= \
+         constructor coordinateOptions coordinateOptions= flattenerOptions flattenerOptions= flattenerPreset \
+         flattenerPreset= fontOptions fontOptions= jobOptions jobOptions= pageMarksOptions pageMarksOptions= paperOptions \
+         paperOptions= postScriptOptions postScriptOptions= printPreset printPreset= printerName printerName= typename",
+    ),
+    ("PrintJobOptions.", "prototype"),
+    (
+        "PrintJobOptions.prototype.",
+        "artboardRange artboardRange= bitmapResolution bitmapResolution= collate collate= constructor copies copies= \
+         designation designation= file file= name name= printAllArtboards printAllArtboards= printArea printArea= \
+         printAsBitmap printAsBitmap= reversePages reversePages= typename",
+    ),
+    ("PrintColorManagementOptions.", "prototype"),
+    ("PrintColorManagementOptions.prototype.", "colorProfileMode colorProfileMode= constructor intent intent= name name= typename"),
+    ("PrintColorSeparationOptions.", "prototype"),
+    (
+        "PrintColorSeparationOptions.prototype.",
+        "colorSeparationMode colorSeparationMode= constructor convertSpotColors convertSpotColors= inkList inkList= \
+         overPrintBlack overPrintBlack= typename",
+    ),
+    ("PrintCoordinateOptions.", "prototype"),
+    (
+        "PrintCoordinateOptions.prototype.",
+        "constructor emulsion emulsion= fitToPage fitToPage= horizontalScale horizontalScale= orientation orientation= \
+         position position= tiling tiling= typename verticalScale verticalScale=",
+    ),
+    ("PrintFlattenerOptions.", "prototype"),
+    (
+        "PrintFlattenerOptions.prototype.",
+        "clipComplexRegions clipComplexRegions= constructor convertStrokesToOutlines convertStrokesToOutlines= \
+         convertTextToOutlines convertTextToOutlines= flatteningBalance flatteningBalance= gradientResolution \
+         gradientResolution= overprint overprint= rasterizationResolution rasterizationResolution= typename",
+    ),
+    ("PrintFontOptions.", "prototype"),
+    ("PrintFontOptions.prototype.", "constructor downloadFonts downloadFonts= fontSubstitution fontSubstitution= typename"),
+    ("PrintPageMarksOptions.", "prototype"),
+    (
+        "PrintPageMarksOptions.prototype.",
+        "bleedOffsetRect bleedOffsetRect= colorBars colorBars= constructor marksOffsetRect marksOffsetRect= pageInfoMarks \
+         pageInfoMarks= pageMarksType pageMarksType= registrationMarks registrationMarks= trimMarks trimMarks= \
+         trimMarksWeight trimMarksWeight= typename",
+    ),
+    ("PrintPaperOptions.", "prototype"),
+    ("PrintPaperOptions.prototype.", "constructor height height= name name= offset offset= transverse transverse= typename width width="),
+    ("PrintPostScriptOptions.", "prototype"),
+    (
+        "PrintPostScriptOptions.prototype.",
+        "binaryPrinting binaryPrinting= compatibleShading compatibleShading= constructor forceContinuousTone \
+         forceContinuousTone= imageCompression imageCompression= negativePrinting negativePrinting= postScriptLevel \
+         postScriptLevel= shadingResolution shadingResolution= typename",
+    ),
+    ("FontSubstitutionPolicy.", "SUBSTITUTEDEVICE SUBSTITUTEOBLIQUE SUBSTITUTETINT"),
+    ("PageMarksTypes.", "Japanese Roman"),
+    ("PostScriptImageCompressionType.", "IMAGECOMPRESSIONNONE JPEG RLE"),
+    ("PrintArtworkDesignation.", "ALLLAYERS VISIBLELAYERS VISIBLEPRINTABLELAYERS"),
+    ("PrintColorIntent.", "ABSOLUTECOLORIMETRIC PERCEPTUALINTENT RELATIVECOLORIMETRIC SATURATIONINTENT"),
+    ("PrintColorProfile.", "CUSTOMPROFILE OLDSTYLEPROFILE PRINTERPROFILE SOURCEPROFILE"),
+    ("PrintColorSeparationMode.", "COMPOSITE HOSTBASEDSEPARATION INRIPSEPARATION"),
+    ("PrintFontDownloadMode.", "DOWNLOADCOMPLETE DOWNLOADNONE DOWNLOADSUBSET"),
+    ("PrintOrientation.", "AUTOROTATE LANDSCAPE PORTRAIT REVERSELANDSCAPE REVERSEPORTRAIT"),
+    (
+        "PrintPosition.",
+        "TRANSLATEBOTTOM TRANSLATEBOTTOMLEFT TRANSLATEBOTTOMRIGHT TRANSLATECENTER TRANSLATELEFT TRANSLATERIGHT TRANSLATETOP \
+         TRANSLATETOPLEFT TRANSLATETOPRIGHT",
+    ),
+    ("PrintTiling.", "TILEFULLPAGES TILEIMAGEABLEAREAS TILESINGLEFULLPAGE"),
+    ("PrinterPostScriptLevelEnum.", "PSLEVEL1 PSLEVEL2 PSLEVEL3"),
+    ("PrintingBounds.", "ARTBOARDBOUNDS ARTWORKBOUNDS"),
     (
         "",
         "CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
@@ -314,10 +455,11 @@ const INSIDE: &[(&str, &str)] = &[
 ];
 
 /// The classes the host adds with nothing but a prototype and its constructor: the page item types
-/// other than `PathItem`, and the color classes.
+/// other than `PathItem`, the color classes, and the save and export option classes.
 const BARE_CLASSES: &str = "BlendItem CMYKColor CompoundPathItem EnvelopeItem GradientColor GraphItem GrayColor GroupItem \
      IntertwineItem LabColor MeshItem NoColor PatternColor PlacedDocumentItem PlacedItem RGBColor RasterItem RepeatItem SpotColor \
-     SymbolItem cmykColor";
+     SymbolItem cmykColor EPSSaveOptions ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions \
+     PDFSaveOptions";
 
 /// The name the checker does not read, which also stands for its members: `vc` is VectorCraft's
 /// own API, and what `vc.run` does depends on the command it runs.

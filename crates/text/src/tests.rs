@@ -1028,6 +1028,7 @@ fn whitespace_the_primary_font_lacks_takes_the_fallback_face() {
     assert!((width - 60.0).abs() < 0.01, "あ　あ sets at 3 em: {:?}", l.glyphs.iter().map(|g| g.advance).collect::<Vec<_>>());
     assert_ne!(l.glyphs[1].font_id, primary.id());
     let l = layout(db(), &point("a\tb", style(20.0)));
+    assert_eq!(l.glyphs.len(), 3, "{:?}", l.glyphs);
     assert!(l.glyphs.iter().all(|g| g.font_id == primary.id()));
 }
 
@@ -2651,6 +2652,8 @@ fn thai_loanwords_stay_whole() {
     let lines: Vec<&str> = l.lines.iter().map(|ln| &text[ln.start..ln.end]).collect();
     // No line ends inside the word, whatever the Thai font's widths put beside it.
     let word = text.find("โปรแกรม").unwrap();
+    assert!(lines.len() > 1, "70 pt wraps the sentence: {lines:?}");
+    assert!(lines.iter().any(|ln| ln.contains("โปรแกรม")), "one line holds the word: {lines:?}");
     assert!(l.lines.iter().all(|ln| ln.end <= word || ln.end >= word + "โปรแกรม".len()), "{lines:?}");
 }
 
