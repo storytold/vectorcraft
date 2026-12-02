@@ -323,7 +323,8 @@ fn start(
     let available = driver_support(app);
     let driver = driver(available, &state.settings.destination, mode, false);
     if available == DriverControls::Properties && mode == PrintMode::Print {
-        header.push(Param::custom("__properties", "", |ui, fields, _| Text::new(fields.text("__properties").unwrap_or_default()).show(ui)));
+        header
+            .push(Param::custom("__properties", "", |ui, fields, _| Text::new(fields.text("__properties").unwrap_or_default().to_owned()).show(ui)));
     }
     let printer = printer_of(&state.settings.destination);
     let (papers, papers_pending) = papers_of(app, mode, &printer, true);
