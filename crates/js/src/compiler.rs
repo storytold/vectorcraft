@@ -124,6 +124,9 @@ struct FnCompiler<'a> {
 struct Hoisted {
     vars: Vec<Key>,
     fun_decls: Vec<(Key, u32)>,
+    /// The names of block functions (Annex B.3.3) that are neither a `var` nor a function at the
+    /// top of the body.
+    annex_vars: Vec<Key>,
 }
 
 fn key_of(name: &str) -> Key {
@@ -273,7 +276,8 @@ impl<'a> FnCompiler<'a> {
     /// hoisted; one in a block is instantiated when the block is entered, and outside strict mode
     /// code its name is also a variable (Annex B.3.3) unless that clashes with a parameter or with
     /// a `let` or a `const` of the body or of a block or loop around the declaration, or with a
-    /// function of a block around the one that holds it.
+    /// function of a block around the one that holds it. Such a name that the body does not also
+    /// declare with `var` or as a function at its top goes in [`Hoisted::annex_vars`].
     fn hoist(&mut self, body: &[StmtId], params: &[Key]) -> CResult<Hoisted> {
         let mut out = Hoisted::default();
         let mut seen = HashSet::new();
@@ -290,6 +294,7 @@ impl<'a> FnCompiler<'a> {
             }
         };
         let mut annex: Vec<(Key, usize, StmtId)> = Vec::new();
+        let mut annex_seen = HashSet::new();
         while let Some((id, nested, scope)) = work.pop() {
             let Some(stmt) = self.ast.stmt(id) else { return internal("statement out of range") };
             let inner = self.es2015;
@@ -301,13 +306,15 @@ impl<'a> FnCompiler<'a> {
                 Stmt::Var(decls) => decls.iter().flat_map(|d| self.ast.bound_names(&d.target)).for_each(|n| add_var(&mut out, key_of(&n.name))),
                 Stmt::Lexical(..) | Stmt::Class(_) => {}
                 Stmt::FunctionDecl(fid) => {
-                    let Some((name, generator)) = self.ast.function(*fid).and_then(|f| Some((f.name.as_ref()?, f.generator))) else {
+                    let Some(f) = self.ast.function(*fid) else { return internal("function out of range") };
+                    let Some(name) = f.name.as_ref() else {
                         return internal("function declaration without a name");
                     };
                     let k = key_of(&name.name);
                     if self.es2015 && nested {
-                        // Annex B.3.3 gives plain function declarations only a var binding too.
-                        if !self.strict && !generator {
+                        // Annex B.3.3 gives plain function declarations a variable, not generator
+                        // or async ones.
+                        if !self.strict && !f.generator && !f.is_async {
                             annex.push((k, scope, id));
                         }
                     } else {
@@ -415,7 +422,9 @@ impl<'a> FnCompiler<'a> {
             }
             if !clash {
                 self.annex.insert(id);
-                add_var(&mut out, k);
+                if !seen.contains(&k) && !out.fun_decls.iter().any(|(name, _)| *name == k) && annex_seen.insert(k.clone()) {
+                    out.annex_vars.push(k);
+                }
             }
         }
         Ok(out)
@@ -1395,6 +1404,11 @@ impl<'a> FnCompiler<'a> {
             Expr::NewTarget => {
                 self.uses_new_target = true;
                 self.emit(Op::NewTarget);
+            }
+            Expr::Await(arg) => {
+                self.expr(*arg)?;
+                self.at(self.ast.expr_span(id).start);
+                self.emit(Op::Await);
             }
             Expr::Update { op, prefix, target } => self.update(*op, *prefix, *target)?,
             Expr::Unary { .. } => self.unary(id)?,
@@ -2400,6 +2414,7 @@ impl<'a> FnCompiler<'a> {
             params: meta.params,
             vars: hoisted.vars,
             fun_decls: hoisted.fun_decls,
+            annex_vars: hoisted.annex_vars,
             uses_arguments: self.uses_arguments,
             source: self.source.clone(),
             span: meta.span,
@@ -2419,6 +2434,7 @@ impl<'a> FnCompiler<'a> {
             own_name: meta.own_name,
             method: meta.method,
             generator: self.generator,
+            is_async: meta.is_async,
             supers: self.supers,
         };
         code.max_stack = verify(&code).map_err(CompileFail::Internal)?;
@@ -2443,6 +2459,7 @@ struct Meta {
     pattern_names: Vec<Key>,
     own_name: Option<Key>,
     method: bool,
+    is_async: bool,
 }
 
 fn len_u32(n: usize) -> u32 {
@@ -2478,7 +2495,10 @@ pub(crate) fn compile_function(
     let rest = f.rest.as_ref().map(|r| param_key(&c, f.params.len(), r));
     let pattern_names: Vec<Key> = f.params.iter().chain(&f.rest).filter(|p| matches!(p, Binding::Pattern(_))).flat_map(|p| c.bound_keys(p)).collect();
     let all_params: Vec<Key> = f.params.iter().chain(&f.rest).flat_map(|p| c.bound_keys(p)).collect();
-    let hoisted = c.hoist(&f.body, &all_params)?;
+    let mut hoisted = c.hoist(&f.body, &all_params)?;
+    // A function's block functions always have their variable (Annex B.3.3.1).
+    let annex = std::mem::take(&mut hoisted.annex_vars);
+    hoisted.vars.extend(annex);
     let top_scope = c.list_scope(&f.body, false)?;
     // Default values are expressions (ContainsExpression, ECMA-262 2015 section 14.1.5), and a
     // destructured parameter is bound by code of its own: a rest parameter alone leaves the
@@ -2551,6 +2571,7 @@ pub(crate) fn compile_function(
         }),
         method: (f.home && !f.is_class_constructor())
             || (es2015 && matches!(f.kind, FunctionKind::Method | FunctionKind::Getter | FunctionKind::Setter)),
+        is_async: f.is_async,
     };
     c.finish(hoisted, meta)
 }
