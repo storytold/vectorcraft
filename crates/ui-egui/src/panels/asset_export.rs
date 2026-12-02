@@ -34,8 +34,8 @@ use craft::theme::Variant;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, CollectionEvent, Entry, Props as _, RowAlign, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, TooltipSpec, clicked,
-    request_rename,
+    Bind, CollectionEvent, Entry, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, TooltipSpec,
+    clicked, request_rename,
 };
 use craft::ui::dialog::StackDialog as _;
 use craft::ui::display::{Divider, Shade, Text};
@@ -524,13 +524,22 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (selection, saving) = (&mut model.selection, &mut model.saving);
     let (mut export_clicked, mut footer, mut screens) = (false, None, false);
     // The grid takes the room the settings, Export and the footer bar leave.
+    // The settings scroll in at most half the panel's height, so a long list of format rows stays reachable.
+    // The preset name row stays below them, in view when Save As Preset opens it.
+    let settings_room = ui.available_height() / 2.0;
+    let settings_id = ui.scope_id().with(("asset-export-settings", uid));
     let footed = Stack::new().fill().footer(|ui, _| {
-        crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
-            let (change, files_each) = settings(ui, st);
-            (seen.change, seen.files_each) = (change, files_each);
-            seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
-            seen.save = save_row(ui, saving);
-        });
+        Stack::new().id(settings_id).label(tl!("Export Settings")).fill_width().scroll(Scroll::vertical()).room_height(settings_room).show(
+            ui,
+            |ui, _| {
+                crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
+                    let (change, files_each) = settings(ui, st);
+                    (seen.change, seen.files_each) = (change, files_each);
+                    seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
+                });
+            },
+        );
+        seen.save = save_row(ui, saving);
         Row::new().fill_width().align(RowAlign::End).show(ui, |ui, _| {
             let label = if shown_sel.is_empty() || shown_sel.len() == all.len() {
                 tl!("Export").to_string()

@@ -1,5 +1,4 @@
 //! Path fill hit testing follows the visible paint stack while transparent paint remains selectable.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 
