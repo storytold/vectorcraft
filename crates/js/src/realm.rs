@@ -209,6 +209,17 @@ impl Realm {
         Self::with_options(Options::default(), Limits::default())
     }
 
+    /// A realm whose `Math.random` starts from the seed made of `os`, as if the OS random source
+    /// had returned it. The realm is made by [`Realm::new`], so its seed comes through the same
+    /// path as any other realm's.
+    #[cfg(test)]
+    pub(crate) fn with_os_random(os: Result<u64, getrandom::Error>) -> Self {
+        crate::interp::TEST_OS_RANDOM.with(|c| c.set(Some(os)));
+        let realm = Self::new();
+        crate::interp::TEST_OS_RANDOM.with(|c| c.set(None));
+        realm
+    }
+
     /// A realm whose scripts (and the source given to `eval` and `Function`) are read with
     /// `options`; [`Options::max_source_units`] caps the source parsed in one run, all of it
     /// counted together.
