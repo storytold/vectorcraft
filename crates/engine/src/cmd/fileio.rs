@@ -87,6 +87,7 @@ pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;
 pub(crate) use load::is_placeholder;
+pub(crate) use load::is_raster_image;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::source;
 pub use load::{
@@ -146,6 +147,8 @@ mod commands;
 mod export_names;
 mod formats;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use access::FILES_READ;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
 #[cfg(all(test, not(target_arch = "wasm32")))]
