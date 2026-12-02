@@ -476,6 +476,7 @@ fn turned_horizontal_dimensions_stay_horizontal() {
     let mut ys = [d.a.y.round(), d.b.y.round()];
     ys.sort_by(f64::total_cmp);
     assert_eq!(ys, [180.0, 280.0]);
+    assert_eq!(path_ends(&s, id)[2].len(), 2, "{:?}", path_ends(&s, id));
     assert!(path_ends(&s, id)[2].iter().all(|(_, y)| (y - 130.0).abs() < 1e-6), "{:?}", path_ends(&s, id));
     let line = run(&mut s, "shape.line", json!({"x1":100,"y1":400,"x2":200,"y2":400}))["id"].as_u64().unwrap();
     let anchor = |anchor: u64| json!({"node":line,"subpath":0,"anchor":anchor});

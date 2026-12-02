@@ -898,3 +898,18 @@ fn optimize_to_file_size_starts_at_the_size_of_the_art_as_it_is_now() {
     let bytes = fields(&app)["optimizeK"].as_f64().unwrap() * 1024.0;
     assert!(bytes >= after as f64 && bytes < after as f64 + 2.0, "{bytes} for {after}");
 }
+
+/// `file.saveForWeb` without settings opens the dialog whose `key` its params text names, as `ui.inspect` lists it.
+#[test]
+fn params_text_names_the_dialog_key_ui_inspect_lists() {
+    const COMMAND: &str = "file.saveForWeb";
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
+    let dir = vectorcraft_testkit::temp_dir("sfw-dialog-key");
+    let (mut app, _) = app(&dir, false);
+    app.run(COMMAND, json!({})).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let ui = crate::control::inspect(&app, &ctx);
+    let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+    assert_eq!(key, "save-for-web");
+    assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
+}

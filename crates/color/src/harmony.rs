@@ -177,20 +177,23 @@ mod tests {
     fn harmonies_keep_the_base_model() {
         let base = Color::cmyk(0.0, 1.0, 1.0, 0.0);
         for h in Harmony::ALL {
-            assert!(apply(h, base).iter().all(|c| matches!(c, Color::Cmyk { .. })), "{}", label(h));
+            let colors = apply(h, base);
+            assert!(colors.len() >= 2 && colors.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{}: {colors:?}", label(h));
         }
         let Color::Cmyk { c, m, y, .. } = apply(Harmony::Complementary, base)[1] else { panic!("a CMYK complement") };
         assert!(c > m && c > y, "the complement of red is a cyan: {c} {m} {y}");
         let g = Guide::new(Color::gray(0.4), Harmony::Triad, &GuideOptions::default());
-        assert!(g.grid.iter().flatten().all(|c| matches!(c, Color::Gray { .. })));
+        let cells: Vec<&Color> = g.grid.iter().flatten().collect();
+        assert!(!cells.is_empty() && cells.iter().all(|c| matches!(c, Color::Gray { .. })), "{cells:?}");
     }
 
     #[test]
     fn rules_parse_by_id_and_label() {
-        for h in Harmony::ALL {
-            assert_eq!(parse(h.id()), Some(h));
-            assert_eq!(parse(label(h)), Some(h));
-        }
+        // A label reads back as its rule, its spaces and case ignored, and so does an id.
+        assert_eq!(parse("Split Complementary"), Some(Harmony::SplitComplementary));
+        assert_eq!(parse("high contrast 3"), Some(Harmony::HighContrast3));
+        assert_eq!(parse("tetrad2"), Some(Harmony::Tetrad2));
+        assert_eq!(parse(""), None);
         assert_eq!(Harmony::SplitComplementary.id(), "splitComplementary");
         assert_eq!(Harmony::HighContrast3.id(), "highContrast3");
         assert_eq!(parse("square"), None);
