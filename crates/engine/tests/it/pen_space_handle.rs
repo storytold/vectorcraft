@@ -1,6 +1,4 @@
 //! Pen lends Direct Selection for one handle gesture; Space repositions that handle's owner.
-// Integration tests may unwrap and panic (AGENTS.md, Robustness).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::json;
 use vectorcraft_doc::NodeId;

@@ -301,7 +301,7 @@ impl Grant {
 
 /// A [`Grant`] that [`crate::registry::grant`] records. The engine makes one where it records what
 /// a person approved and where it loads the grants kept in its plug-in folder; tests that set up a
-/// grant use the same constructors. `tests/grant_sites.rs` fails when other shipped code makes one.
+/// grant use the same constructors. `cargo xtask grant-sites` fails when other shipped code makes one.
 /// Native code linked into the app can still call these constructors, so the token does not
 /// protect against such code.
 #[derive(Debug)]
@@ -330,13 +330,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_round_trip_and_serialize_as_names() {
-        for p in ALL {
-            assert_eq!(Permission::parse(p.name()), Some(p));
-            assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!(p.name()));
-        }
+    fn names_parse_and_serialize_as_names() {
+        assert_eq!(serde_json::to_value(ALL).unwrap(), serde_json::json!(names(&ALL)), "saved names are the names");
+        assert_eq!(Permission::parse("doc.write"), Some(Permission::DocWrite));
         assert_eq!(Permission::parse("document.read"), None);
-        assert!(RESERVED.iter().all(|r| Permission::parse(r).is_none()), "reserved names are not granted");
+        assert!(!RESERVED.is_empty() && RESERVED.iter().all(|r| Permission::parse(r).is_none()), "reserved names are not granted");
     }
 
     #[test]

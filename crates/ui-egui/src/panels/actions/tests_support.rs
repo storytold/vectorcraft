@@ -20,9 +20,14 @@ use crate::VectorcraftApp;
 /// An app with the built-in set, in a window whose dialog host the tests drive and which has drawn its first frame, so
 /// the window's keymap holds the app's commands.
 pub(crate) fn new_app() -> VectorcraftApp {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    let ctx = app.ui_ctx.clone().expect("a window");
-    crate::testing::app_frame(&mut app, &ctx, Default::default());
+    new_app_in(&crate::testing::window_context())
+}
+
+/// [`new_app`] in the window of `ctx` ([`crate::testing::window_context`]), which a test can reuse for a new app at
+/// each step.
+pub(crate) fn new_app_in(ctx: &egui::Context) -> VectorcraftApp {
+    let mut app = crate::testing::windowed_in(VectorcraftApp::new(Session::new(), Default::default()), ctx);
+    crate::testing::app_frame(&mut app, ctx, Default::default());
     app
 }
 
@@ -251,7 +256,11 @@ pub(crate) fn cancel_dialog<D: StackDialog>(app: &mut VectorcraftApp) {
 /// A document with one rectangle selected and the set "Moves" with one action that moves it
 /// right three times, by 1, 2 and 4 pt → (the app, the rectangle's left edge as it moves).
 pub(crate) fn app_with_three_moves() -> (VectorcraftApp, impl Fn(&VectorcraftApp) -> f64) {
-    let mut app = new_app();
+    three_moves_in(new_app())
+}
+
+/// [`app_with_three_moves`] made from `app`, a new app such as [`new_app_in`] gives.
+pub(crate) fn three_moves_in(mut app: VectorcraftApp) -> (VectorcraftApp, impl Fn(&VectorcraftApp) -> f64) {
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     let id =
         vectorcraft_doc::NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());

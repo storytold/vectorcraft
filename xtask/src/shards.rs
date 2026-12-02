@@ -70,7 +70,8 @@ pub static UI_EGUI: Split = Split {
     ],
 };
 
-/// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length.
+/// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length, and its
+/// `shard-members` names each shard's crates.
 pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),
@@ -364,9 +365,106 @@ pub fn run() -> Result<Vec<Shard>, String> {
     Ok(shards)
 }
 
+/// The shard `cargo xtask ci warm` builds alone, as an index into [`GROUPS`], from the gate's
+/// `GATE_SHARD` and `GATE_SHARDS`: `None` (every shard) when neither is set. Setting only one,
+/// a value that is not a number, a count other than the number of shards, or a shard out of range
+/// is an error.
+pub fn warm_only(shard: Option<&str>, count: Option<&str>) -> Result<Option<usize>, String> {
+    let (shard, count) = match (shard, count) {
+        (None, None) => return Ok(None),
+        (Some(shard), Some(count)) => (shard, count),
+        _ => return Err("ci warm: GATE_SHARD and GATE_SHARDS are set together or not at all".into()),
+    };
+    let number =
+        |key: &str, value: &str| -> Result<usize, String> { value.trim().parse().map_err(|_| format!("ci warm: {key} is `{value}`, not a number")) };
+    let (shard, count) = (number("GATE_SHARD", shard)?, number("GATE_SHARDS", count)?);
+    if count != GROUPS.len() {
+        return Err(format!(
+            "ci warm: GATE_SHARDS is {count}, and xtask/src/shards.rs has {} shards (test-shards in .github/workflows/ci.yml)",
+            GROUPS.len()
+        ));
+    }
+    if !(1..=count).contains(&shard) {
+        return Err(format!("ci warm: GATE_SHARD is {shard}, not 1 to {count}"));
+    }
+    Ok(Some(shard - 1))
+}
+
+/// What `cargo xtask ci warm` builds of `shards`: the indices of the test shards whose tests it
+/// builds, and whether it runs the checks shard's builds. With `only` (from [`warm_only`]) it
+/// builds that shard alone, and without it every shard. A split's later parts build nothing: they
+/// build the same tests as part 1, whose leg puts them in the cache.
+pub fn warm_plan(shards: &[Shard], only: Option<usize>) -> (Vec<usize>, bool) {
+    let mut tests = Vec::new();
+    let mut checks = false;
+    for (i, shard) in shards.iter().enumerate() {
+        if only.is_some_and(|k| k != i) {
+            continue;
+        }
+        match shard {
+            Shard::Checks => checks = true,
+            Shard::Tests(_, part) if part.is_some_and(|p| !p.is_first()) => {}
+            Shard::Tests(..) => tests.push(i),
+        }
+    }
+    (tests, checks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_builds_every_shard_unless_the_gate_names_one() {
+        let n = GROUPS.len().to_string();
+        assert_eq!(warm_only(None, None), Ok(None));
+        assert_eq!(warm_only(Some("1"), Some(&n)), Ok(Some(0)));
+        assert_eq!(warm_only(Some(&n), Some(&n)), Ok(Some(GROUPS.len() - 1)));
+        for (shard, count) in [(Some("1"), None), (None, Some(n.as_str())), (Some("0"), Some(n.as_str())), (Some("x"), Some(n.as_str()))] {
+            assert!(warm_only(shard, count).is_err(), "{shard:?} of {count:?}");
+        }
+        let past = (GROUPS.len() + 1).to_string();
+        assert!(warm_only(Some(&past), Some(&n)).is_err());
+        assert!(warm_only(Some("1"), Some(&past)).is_err());
+    }
+
+    #[test]
+    fn warm_builds_each_shard_of_the_plan() {
+        let ws = [m("a"), m("b")];
+        let shards = assign(&[Group::Part(&SPLIT, 1), Group::Part(&SPLIT, 2), Group::Rest, Group::Checks], &ws).unwrap();
+        assert_eq!(warm_plan(&shards, None), (vec![0, 2], true));
+        assert_eq!(warm_plan(&shards, Some(0)), (vec![0], false));
+        assert_eq!(warm_plan(&shards, Some(1)), (vec![], false));
+        assert_eq!(warm_plan(&shards, Some(2)), (vec![2], false));
+        assert_eq!(warm_plan(&shards, Some(3)), (vec![], true));
+        // The real plan: every leg the gate names builds its own shard (a split's later part
+        // builds nothing), and the legs together, like a full warm, build every crate's tests
+        // once and the checks.
+        let real = assign(GROUPS, &members(&crate::metadata().unwrap()).unwrap()).unwrap();
+        let mut owned: Vec<&str> = real.iter().flat_map(owners).collect();
+        owned.sort_unstable();
+        let (mut legs, mut leg_checks) = (Vec::new(), 0);
+        for i in 0..GROUPS.len() {
+            let n = GROUPS.len().to_string();
+            let only = warm_only(Some(&(i + 1).to_string()), Some(&n)).unwrap();
+            let (tests, checks) = warm_plan(&real, only);
+            let want = match &real[i] {
+                Shard::Checks => (vec![], true),
+                Shard::Tests(_, Some(p)) if !p.is_first() => (vec![], false),
+                Shard::Tests(..) => (vec![i], false),
+            };
+            assert_eq!((tests.clone(), checks), want, "shard {}", i + 1);
+            legs.extend(tests);
+            leg_checks += usize::from(checks);
+        }
+        let (tests, checks) = warm_plan(&real, None);
+        assert!(checks);
+        assert_eq!(leg_checks, 1);
+        assert_eq!(tests, legs);
+        let mut built: Vec<&str> = tests.iter().flat_map(|&i| crates(&real[i])).collect();
+        built.sort_unstable();
+        assert_eq!(built, owned);
+    }
 
     fn m(name: &str) -> Member {
         Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true }
@@ -585,5 +683,30 @@ geom v0.1.0 (/w/geom)|
             feature_differences(4, &[m("lib")], &workspace, &BTreeMap::new()),
             ["lib: features absent in shard 4, [default,synth] with the whole workspace"]
         );
+    }
+
+    /// The lines of the `shard-members: |` block in `workflow`, trimmed.
+    fn shard_members(workflow: &str) -> Vec<&str> {
+        let mut lines = workflow.lines().skip_while(|l| l.trim() != "shard-members: |");
+        let Some(key) = lines.next() else { return Vec::new() };
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        lines.take_while(|l| !l.trim().is_empty() && indent(l) > indent(key)).map(str::trim).collect()
+    }
+
+    #[test]
+    fn ci_names_the_crates_of_every_shard_for_test_selection() {
+        // The shared gate runs only the shards that test a crate a pull request reaches, by these lines.
+        let expected: Vec<String> = GROUPS
+            .iter()
+            .map(|g| match g {
+                Group::Crates(crates) => crates.join(" "),
+                Group::Part(split, _) => split.crates.join(" "),
+                Group::Rest => "(rest)".to_owned(),
+                Group::Checks => "(always)".to_owned(),
+            })
+            .collect();
+        assert_eq!(shard_members(include_str!("../../.github/workflows/ci.yml")), expected, "shard-members in .github/workflows/ci.yml");
+        assert_eq!(shard_members("    shard-members: |\n      a b\n      (rest)\n    next: 1\n"), ["a b", "(rest)"]);
+        assert!(shard_members("test-shards: 6\n").is_empty());
     }
 }
