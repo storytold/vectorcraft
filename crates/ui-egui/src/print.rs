@@ -75,16 +75,71 @@ pub trait PrintService {
     /// `fresh` is set when the dialog opens or the printer changes: the driver is read again,
     /// and a lookup still running from an earlier choice is dropped.
     fn papers(&mut self, _printer: &str, _fresh: bool) -> Papers {
-        Papers::Ready(Vec::new())
+        Papers::Ready(PaperCatalog::default())
     }
 }
 
 /// A driver's paper sizes, or a lookup still running on a worker.
 pub enum Papers {
     /// The lookup finished; an empty list uses the dialog's sizes.
-    Ready(Vec<Paper>),
+    Ready(PaperCatalog),
     /// Poll again on a later frame.
     Pending,
+}
+
+/// The fixed sizes and optional custom media supported by one queue.
+#[derive(Default)]
+pub struct PaperCatalog {
+    /// Driver forms within the limits of the paper editor.
+    pub sizes: Vec<Paper>,
+    #[cfg(unix)]
+    cups: craft::print::cups::MediaCatalog,
+}
+
+impl From<Vec<Paper>> for PaperCatalog {
+    fn from(sizes: Vec<Paper>) -> Self {
+        Self { sizes, ..Self::default() }
+    }
+}
+
+impl PaperCatalog {
+    /// Apply the editor's size limits while retaining the driver's separate custom media ranges.
+    #[cfg(unix)]
+    pub fn from_cups(mut catalog: craft::print::cups::MediaCatalog) -> Self {
+        let sizes = std::mem::take(&mut catalog.sizes);
+        let sizes = cups_driver_papers(sizes.into_iter().map(|size| (size.key, size.label, size.width, size.height)));
+        Self { sizes, cups: catalog }
+    }
+
+    pub(crate) fn offers_custom_media(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.cups.custom_ranges.iter().any(|range| {
+                range.min_width <= *PAPER_SIDE.end()
+                    && range.max_width >= *PAPER_SIDE.start()
+                    && range.min_height <= *PAPER_SIDE.end()
+                    && range.max_height >= *PAPER_SIDE.start()
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn custom_media(&self, width: f64, height: f64) -> Option<String> {
+        if !PAPER_SIDE.contains(&width) || !PAPER_SIDE.contains(&height) {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            self.cups.custom_media(width, height)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
 }
 
 /// A paper size a printer's driver offers.

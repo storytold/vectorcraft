@@ -13271,7 +13271,10 @@ driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the
 not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper.
 For CUPS queues, the system's CUPS clients select the scheduler, including its configured port. VectorCraft reads
 local PPD dimensions, queue options from `lpoptions -l`, and IPP media for driverless queues. For remote schedulers
-the installed `ipptool` client can supplement the queue options over TLS.
+the installed `ipptool` client can supplement the queue options over TLS. The Print dialog offers
+**Custom (printer)** when the queue accepts variable media within the editor's size limits. That choice sends the
+entered dimensions as a CUPS media keyword if they fit one advertised range. **Custom** sets the PDF dimensions and
+keeps the queue's paper setting.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}

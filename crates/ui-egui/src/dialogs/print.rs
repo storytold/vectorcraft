@@ -46,7 +46,7 @@ use vectorcraft_pdf::{
 };
 
 use super::form;
-use crate::print::{Paper, Papers};
+use crate::print::{Paper, PaperCatalog, Papers};
 use crate::{VectorcraftApp, graphics};
 
 pub(crate) const SECTIONS: [&str; 7] = ["General", "Marks and Bleed", "Output", "Graphics", "Color Management", "Advanced", "Summary"];
@@ -114,7 +114,7 @@ struct Open {
     driver: DriverControls,
     /// The printer the Media list was made for, and the paper sizes its driver offers (while its lookup runs, the sizes
     /// of the printer before it).
-    papers: (String, Vec<Paper>),
+    papers: (String, PaperCatalog),
     /// Whether the chosen printer still has a lookup running.
     papers_pending: bool,
     /// The ids of the Size choices the dialog was last given.
@@ -154,7 +154,7 @@ struct Lists {
 }
 
 impl Lists {
-    fn of(app: &VectorcraftApp, papers: &[Paper], media: &str) -> Self {
+    fn of(app: &VectorcraftApp, papers: &PaperCatalog, media: &str) -> Self {
         Self {
             profiles: vectorcraft_color::cms::profiles().iter().map(|p| p.name.clone()).collect(),
             flatteners: app.session.flattener_presets().iter().map(|p| p.name.clone()).collect(),
@@ -165,6 +165,8 @@ impl Lists {
 
 /// The prefix of a Size choice that is one of the printer's own paper sizes (`printer:CR80`).
 const PRINTER_PAPER: &str = "printer:";
+/// An explicit custom-size request for a driver which offers variable media.
+const QUEUE_CUSTOM: &str = "queue-custom";
 
 /// The dialog's own papers, as (id, label).
 fn own_media() -> Vec<(String, String)> {
@@ -175,7 +177,8 @@ fn own_media() -> Vec<(String, String)> {
 /// the dialog's own papers. A paper the dialog has itself, by size, keeps the dialog's id (so `letter` stays `letter`)
 /// under the driver's name; the others are `printer:<keyword>`. Custom is always offered. No papers: the dialog's own
 /// list.
-fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
+fn media_choices(catalog: &PaperCatalog, current: &str) -> Vec<(String, String)> {
+    let papers = &catalog.sizes;
     let mut out = if papers.is_empty() {
         own_media()
     } else {
@@ -189,7 +192,10 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
         out.push((Media::Custom.id().to_string(), tl!(Media::Custom.label()).to_string()));
         out
     };
-    if !current.is_empty() && !current.starts_with(PRINTER_PAPER) && out.iter().all(|(i, _)| i != current) {
+    if catalog.offers_custom_media() {
+        out.push((QUEUE_CUSTOM.to_string(), tl!("Custom (printer)").to_string()));
+    }
+    if !current.is_empty() && current != QUEUE_CUSTOM && !current.starts_with(PRINTER_PAPER) && out.iter().all(|(i, _)| i != current) {
         // A built-in paper the printer doesn't list stays chosen until it is changed.
         let label = Media::from_name(current).map_or_else(|| current.trim_start_matches(PRINTER_PAPER).to_string(), |m| tl!(m.label()).to_string());
         out.push((current.to_string(), label));
@@ -203,11 +209,13 @@ fn own_media_of(p: &Paper) -> Option<Media> {
     Media::ALL.iter().copied().find(|m| m.size().is_some_and(|(mw, mh)| (mw.min(mh) - w).abs() <= 0.5 && (mw.max(mh) - h).abs() <= 0.5))
 }
 
-/// [`own_media_of`] `p`, unless another of `papers` with a different size matches the same size: both then stay
-/// the printer's own papers.
+/// Keep the built-in id for the first choice at a matching size, and keep additional
+/// keywords selectable. If the matching forms differ in size, each keeps its exact dimensions.
 fn own_media_choice(p: &Paper, papers: &[Paper]) -> Option<Media> {
     let own = own_media_of(p)?;
-    (!papers.iter().any(|q| own_media_of(q) == Some(own) && (q.width, q.height) != (p.width, p.height))).then_some(own)
+    let mut matching = papers.iter().filter(|q| own_media_of(q) == Some(own));
+    let first = matching.next()?;
+    (p.key == first.key && matching.all(|q| (q.width, q.height) == (p.width, p.height))).then_some(own)
 }
 
 /// The printer's paper the Size row names (`printer:CR80`), when it is one of `papers`.
@@ -244,14 +252,14 @@ fn settings_with_paper(fields: &DialogFields, papers: &[Paper]) -> Value {
 
 /// The paper sizes the driver of `printer` offers (none for preset editing, the default printer and PDF File). `fresh`
 /// starts a new lookup: the dialog opened or the printer changed.
-fn papers_of(app: &mut VectorcraftApp, mode: PrintMode, printer: &str, fresh: bool) -> (Vec<Paper>, bool) {
+fn papers_of(app: &mut VectorcraftApp, mode: PrintMode, printer: &str, fresh: bool) -> (PaperCatalog, bool) {
     if mode == PrintMode::PresetEditor || printer.is_empty() || printer == PDF_FILE {
-        return (Vec::new(), false);
+        return (PaperCatalog::default(), false);
     }
     match app.services.print.as_mut().map(|s| s.papers(printer, fresh)) {
         Some(Papers::Ready(papers)) => (papers, false),
-        Some(Papers::Pending) => (Vec::new(), true),
-        None => (Vec::new(), false),
+        Some(Papers::Pending) => (PaperCatalog::default(), true),
+        None => (PaperCatalog::default(), false),
     }
 }
 
@@ -443,7 +451,7 @@ pub(super) fn settings(fields: &DialogFields) -> Value {
         p.remove(k);
     }
     // A printer's own paper prints as a custom size: the pump keeps Width and Height at its size.
-    if p.get("media").and_then(Value::as_str).is_some_and(|m| m.starts_with(PRINTER_PAPER)) {
+    if p.get("media").and_then(Value::as_str).is_some_and(|m| m == QUEUE_CUSTOM || m.starts_with(PRINTER_PAPER)) {
         p.insert("media".into(), json!(Media::Custom.id()));
     }
     Value::Object(nested(p))
@@ -504,15 +512,27 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     // hold it.
     let mut media = on(dialogs, |p| p.fields().text("media").map(str::to_string)).flatten().unwrap_or_default();
     let printer_changed = d.printer != open.papers.0;
+    if printer_changed && media == QUEUE_CUSTOM {
+        // A custom-media request belongs to the queue that advertised the range. Keep
+        // the composed size when changing printers and leave the new queue's media alone.
+        media = Media::Custom.id().to_owned();
+        on(dialogs, |p| p.fields_mut().set("media", Media::Custom.id()));
+    }
+    if printer_changed
+        && let Some(answer) = &mut d.ok
+        && answer.fields.text("media") == Some(QUEUE_CUSTOM)
+    {
+        answer.fields.set("media", Media::Custom.id());
+    }
     let mut papers_changed = false;
     // The paper chosen from the previous list, read before the list is replaced.
-    let chosen = on(dialogs, |p| printer_paper(p.fields(), &open.papers.1).cloned()).flatten();
+    let chosen = on(dialogs, |p| printer_paper(p.fields(), &open.papers.1.sizes).cloned()).flatten();
     if printer_changed || open.papers_pending {
         let (papers, pending) = papers_of(app, open.mode, &d.printer, printer_changed);
         // The held answer still names a paper from the previous list.
         if let Some(answer) = &mut d.ok
-            && let Some(paper) = printer_paper(&answer.fields, &open.papers.1)
-            && (pending || !printer_paper(&answer.fields, &papers).is_some_and(|new| same_size(paper, new)))
+            && let Some(paper) = printer_paper(&answer.fields, &open.papers.1.sizes)
+            && (pending || !printer_paper(&answer.fields, &papers.sizes).is_some_and(|new| same_size(paper, new)))
         {
             answer.fields.set("width", paper.width);
             answer.fields.set("height", paper.height);
@@ -537,10 +557,10 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         && media.starts_with(PRINTER_PAPER)
         && let Some((id, s)) = on(dialogs, |p| {
             let fields = p.fields_mut();
-            if let Some(new) = printer_paper(fields, &open.papers.1)
+            if let Some(new) = printer_paper(fields, &open.papers.1.sizes)
                 && chosen.as_ref().is_none_or(|old| same_size(old, new))
             {
-                let own = own_media_choice(new, &open.papers.1)?;
+                let own = own_media_choice(new, &open.papers.1.sizes)?;
                 fields.set("media", own.id());
                 return Some((own.id().to_string(), settings(fields)));
             }
@@ -563,7 +583,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         ctx.request_repaint();
     }
     // One of the printer's papers: Width and Height hold its size, which is what prints.
-    let papers = &open.papers.1;
+    let papers = &open.papers.1.sizes;
     if let Some(s) = on(dialogs, |p| {
         let fields = p.fields_mut();
         let paper = printer_paper(fields, papers)?;
@@ -685,7 +705,7 @@ fn apply_preset_event(app: &mut VectorcraftApp, dialogs: &WindowDialogs, open: &
         }
         NamedPresetEvent::Create { name, .. } => {
             // A printer's paper chosen this pass is saved at its size, which the dialog shows once the pump has run.
-            let saved = on(dialogs, |p| settings_with_paper(p.fields(), &open.papers.1)).unwrap_or_else(|| settings.clone());
+            let saved = on(dialogs, |p| settings_with_paper(p.fields(), &open.papers.1.sizes)).unwrap_or_else(|| settings.clone());
             match app.run("print.presets.save", json!({ "name": name, "preset": DEFAULT_PRESET, "settings": saved })) {
                 Ok(r) => open.preset = r["name"].as_str().unwrap_or(&name).to_string(),
                 Err(e) => app.status(e),
@@ -718,7 +738,7 @@ fn drags(moves: EditEvents<egui::Pos2>) -> Vec<(f64, f64)> {
 fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &str) -> Result<(), String> {
     // The answer holds the fields as they were when OK was pressed, which can be before the pump set a printer's
     // paper's size.
-    let settings = settings_with_paper(&answer.fields, &open.papers.1);
+    let settings = settings_with_paper(&answer.fields, &open.papers.1.sizes);
     if open.mode == PrintMode::PresetEditor {
         return save_preset(app, open, name, settings);
     }
@@ -728,15 +748,28 @@ fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &st
     };
     let direct_pdf = answer.fields.bool("directPdf").unwrap_or(false);
     let applies_paper = !to_file && !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.applies_paper());
-    if matches!(answer.finish, PrintFinish::Print) && applies_paper && (open.papers_pending || open.papers.0 != printer) {
-        return Err("The printer's paper sizes are still loading; try Print again in a moment.".into());
-    }
+    let paper = if matches!(answer.finish, PrintFinish::Print) && applies_paper {
+        if open.papers_pending || open.papers.0 != printer {
+            return Err("The printer's paper sizes are still loading; try Print again in a moment.".into());
+        }
+        if answer.fields.text("media") == Some(QUEUE_CUSTOM) {
+            let custom = answer.fields.number("width").zip(answer.fields.number("height"));
+            Some(
+                custom
+                    .and_then(|(width, height)| open.papers.1.custom_media(width, height))
+                    .ok_or_else(|| tl!("This printer does not support custom paper at the entered width and height.").to_string())?,
+            )
+        } else {
+            driver_paper_key(&answer.fields, &open.papers.1.sizes).map(str::to_owned)
+        }
+    } else {
+        None
+    };
     // Laid out first, so a bad range or overlap is refused before anything is kept.
     app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string())?;
     app.run("print.setup", json!({ "settings": settings }))?;
     match answer.finish {
         PrintFinish::Print => {
-            let paper = if applies_paper { driver_paper_key(&answer.fields, &open.papers.1) } else { None };
             let job = json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf, "paper": paper });
             crate::print::run(app, &job).map(|_| ())
         }
@@ -930,8 +963,8 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         flag("skipBlank", tl!("Skip Blank Artboards")).enabled_when_in("artboards", [PrintArtboards::All.id(), PrintArtboards::Range.id()]),
         Param::section(tl!("Media")),
         Param::new("media", tl!("Size:"), ParamKind::choice(media.into_iter().map(|(i, l)| (i, l.into())).collect(), None)),
-        length("width", tl!("Width:")).enabled_when("media", "custom"),
-        length("height", tl!("Height:")).enabled_when("media", "custom"),
+        length("width", tl!("Width:")).enabled_when_in("media", [Media::Custom.id(), QUEUE_CUSTOM]),
+        length("height", tl!("Height:")).enabled_when_in("media", [Media::Custom.id(), QUEUE_CUSTOM]),
         Param::section(tl!("Orientation")),
         flag("autoRotate", tl!("Auto-Rotate (turn the paper to each artboard)")),
         pick::<Orientation>("orientation", tl!("Orientation:")).enabled_when("autoRotate", false),

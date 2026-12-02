@@ -1,7 +1,7 @@
 //! Desktop printer transport. VectorCraft composes every page and copy before submission;
 //! craft-print owns discovery and spooling.
 use std::process::Command;
-use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer};
+use vectorcraft_ui_egui::print::{PaperCatalog, Papers, PrintJob, PrintService, Printer};
 
 mod direct_pdf;
 
@@ -45,7 +45,7 @@ impl PrintService for SystemPrint {
 }
 
 /// A paper-size read that waits for the worker before it.
-type PaperRead = Box<dyn FnOnce(String) -> Vec<Paper> + Send>;
+type PaperRead = Box<dyn FnOnce(String) -> PaperCatalog + Send>;
 
 /// How long the newest still-running worker runs before a waiting read may start beside it, and how long a read waits
 /// when no worker may start before its printer is given no paper sizes.
@@ -59,7 +59,7 @@ const PAPER_WORKERS: usize = 4;
 /// the newest still-running worker has run [`PAPER_WAIT`] and fewer than [`PAPER_WORKERS`] are alive.
 #[derive(Default)]
 struct PaperLookup {
-    current: Option<(String, std::sync::mpsc::Receiver<Vec<Paper>>)>,
+    current: Option<(String, std::sync::mpsc::Receiver<PaperCatalog>)>,
     waiting: Option<(String, PaperRead, std::time::Instant)>,
     started: Vec<(std::time::Instant, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -81,7 +81,7 @@ impl PaperLookup {
     /// waiting read starts, when the workers allow it at `now`. Each new or replacement read begins waiting at `now`.
     /// Finished workers do not delay a waiting read. A read that has waited [`PAPER_WAIT`] while
     /// [`PAPER_WORKERS`] workers stall is dropped, and the printer gets no paper sizes.
-    fn poll(&mut self, printer: &str, fresh: bool, now: std::time::Instant, read: impl FnOnce(String) -> Vec<Paper> + Send + 'static) -> Papers {
+    fn poll(&mut self, printer: &str, fresh: bool, now: std::time::Instant, read: impl FnOnce(String) -> PaperCatalog + Send + 'static) -> Papers {
         let wanted = self.waiting.as_ref().map(|(p, ..)| p).or(self.current.as_ref().map(|(p, _)| p));
         if fresh || wanted.is_none_or(|p| p != printer) {
             self.current = None;
@@ -104,7 +104,7 @@ impl PaperLookup {
                 let _ = send.send(papers);
             });
             if spawned.is_err() {
-                return Papers::Ready(Vec::new());
+                return Papers::Ready(PaperCatalog::default());
             }
             self.started.push((now, running));
             self.current = Some((name, receive));
@@ -114,12 +114,12 @@ impl PaperLookup {
                 return Papers::Pending;
             }
             self.waiting = None;
-            return Papers::Ready(Vec::new());
+            return Papers::Ready(PaperCatalog::default());
         }
         let result = match self.current.as_ref().map(|(_, receive)| receive.try_recv()) {
             Some(Ok(papers)) => Papers::Ready(papers),
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Papers::Pending,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => Papers::Ready(Vec::new()),
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => Papers::Ready(PaperCatalog::default()),
         };
         self.current = None;
         result
@@ -127,9 +127,9 @@ impl PaperLookup {
 }
 
 /// Look up only an installed printer's own name.
-fn installed_papers(printer: &str) -> Vec<Paper> {
+fn installed_papers(printer: &str) -> PaperCatalog {
     if printer.is_empty() || !system::printers().iter().any(|p| p.name == printer) {
-        return Vec::new();
+        return PaperCatalog::default();
     }
     system::papers(printer)
 }
@@ -144,26 +144,25 @@ fn sent(title: &str, printer: Option<&str>, note: &str) -> String {
 }
 
 mod system {
-    use super::{Command, Paper, PrintJob, Printer};
+    use super::{Command, PaperCatalog, PrintJob, Printer};
     pub fn printers() -> Vec<Printer> {
         craft::print::printers().into_iter().map(Printer::from).collect()
     }
     /// The paper sizes of an installed printer, discovered on the worker by craft-print.
-    pub fn papers(printer: &str) -> Vec<Paper> {
+    pub fn papers(printer: &str) -> PaperCatalog {
         #[cfg(windows)]
         {
             let forms = craft::print::printer_papers(printer);
-            vectorcraft_ui_egui::print::windows_driver_papers(forms.into_iter().map(|form| (form.name, form.width, form.height)))
+            vectorcraft_ui_egui::print::windows_driver_papers(forms.into_iter().map(|form| (form.name, form.width, form.height))).into()
         }
         #[cfg(unix)]
         {
-            let catalog = craft::print::cups::media_catalog(printer);
-            vectorcraft_ui_egui::print::cups_driver_papers(catalog.sizes.into_iter().map(|size| (size.key, size.label, size.width, size.height)))
+            PaperCatalog::from_cups(craft::print::cups::media_catalog(printer))
         }
         #[cfg(not(any(unix, windows)))]
         {
             let _ = printer;
-            Vec::new()
+            PaperCatalog::default()
         }
     }
     pub fn print(job: &PrintJob) -> Result<String, String> {
@@ -259,10 +258,10 @@ mod tests {
 #[cfg(test)]
 mod paper_lookup_tests {
     use super::PaperLookup;
-    use vectorcraft_ui_egui::print::{Paper, Papers};
+    use vectorcraft_ui_egui::print::{Paper, PaperCatalog, Papers};
 
-    fn paper(key: &str) -> Vec<Paper> {
-        vec![Paper { key: key.into(), label: key.into(), width: 100.0, height: 200.0 }]
+    fn paper(key: &str) -> PaperCatalog {
+        vec![Paper { key: key.into(), label: key.into(), width: 100.0, height: 200.0 }].into()
     }
 
     /// The test clock: `secs` seconds after a fixed start.
@@ -275,7 +274,7 @@ mod paper_lookup_tests {
     fn settle(lookup: &mut PaperLookup, printer: &str, now: std::time::Instant) -> Vec<Paper> {
         loop {
             match lookup.poll(printer, false, now, |_| panic!("polling starts no lookup")) {
-                Papers::Ready(papers) => return papers,
+                Papers::Ready(papers) => return papers.sizes,
                 Papers::Pending => std::thread::yield_now(),
             }
         }
@@ -284,13 +283,13 @@ mod paper_lookup_tests {
     /// Start a fresh lookup of `printer` that answers `key`, and poll it until it answers.
     fn answer(lookup: &mut PaperLookup, printer: &str, key: &'static str) -> Vec<Paper> {
         match lookup.poll(printer, true, at(0), move |_| paper(key)) {
-            Papers::Ready(papers) => papers,
+            Papers::Ready(papers) => papers.sizes,
             Papers::Pending => settle(lookup, printer, at(0)),
         }
     }
 
     /// A read that answers `key` once `gate` lets it.
-    fn gated(key: &'static str) -> (std::sync::mpsc::Sender<()>, impl FnOnce(String) -> Vec<Paper> + Send + 'static) {
+    fn gated(key: &'static str) -> (std::sync::mpsc::Sender<()>, impl FnOnce(String) -> PaperCatalog + Send + 'static) {
         let (open, gate) = std::sync::mpsc::channel::<()>();
         (open, move |_| {
             let _ = gate.recv();
@@ -308,12 +307,12 @@ mod paper_lookup_tests {
         let _ = open.send(());
         let _ = other.send(());
         // Back on the card printer.
-        assert_eq!(answer(&mut lookup, "Card", "New"), paper("New"));
+        assert_eq!(answer(&mut lookup, "Card", "New"), paper("New").sizes);
         // The dialog opens again on the card printer while a lookup of it is still running.
         let (open, read) = gated("Stale");
         assert!(matches!(lookup.poll("Card", true, at(0), read), Papers::Pending));
         let _ = open.send(());
-        assert_eq!(answer(&mut lookup, "Card", "Newer"), paper("Newer"));
+        assert_eq!(answer(&mut lookup, "Card", "Newer"), paper("Newer").sizes);
     }
 
     #[test]
@@ -334,7 +333,7 @@ mod paper_lookup_tests {
         }
         let _ = open.send(());
         // Only the newest choice is read, once the stalled worker ends.
-        assert_eq!(settle(&mut lookup, "Plotter", at(2)), paper("Changed"));
+        assert_eq!(settle(&mut lookup, "Plotter", at(2)), paper("Changed").sizes);
         assert_eq!(started.load(Ordering::SeqCst), 1);
     }
 
@@ -352,7 +351,7 @@ mod paper_lookup_tests {
         assert!(matches!(lookup.poll("Office", false, at(15), |_| panic!("polling starts no lookup")), Papers::Pending));
         assert_eq!(lookup.workers.load(Ordering::SeqCst), 2, "the waiting read starts beside the stalled worker");
         let _ = office.send(());
-        assert_eq!(settle(&mut lookup, "Office", at(15)), paper("Office"));
+        assert_eq!(settle(&mut lookup, "Office", at(15)), paper("Office").sizes);
         // The worker that answered counts itself down once its thread ends.
         while lookup.workers.load(Ordering::SeqCst) > 1 {
             std::thread::yield_now();
@@ -370,7 +369,7 @@ mod paper_lookup_tests {
         assert_eq!(lookup.workers.load(Ordering::SeqCst), 2, "the next read starts without another wait");
         began.recv().expect("the next read started");
         let _ = open.send(());
-        assert_eq!(settle(&mut lookup, "Next", at(16)), paper("Next"));
+        assert_eq!(settle(&mut lookup, "Next", at(16)), paper("Next").sizes);
         drop(card);
     }
 
@@ -394,17 +393,17 @@ mod paper_lookup_tests {
         assert!(matches!(lookup.poll("Photo", false, at(91), |_| panic!("no worker may start")), Papers::Pending));
         assert!(matches!(lookup.poll("Photo", false, at(105), |_| panic!("polling starts no lookup")), Papers::Pending));
         match lookup.poll("Photo", false, at(106), |_| panic!("polling starts no lookup")) {
-            Papers::Ready(papers) => assert_eq!(papers, []),
+            Papers::Ready(papers) => assert!(papers.sizes.is_empty()),
             Papers::Pending => panic!("the wait for the stalled workers did not end"),
         }
         assert!(lookup.workers.load(Ordering::SeqCst) <= super::PAPER_WORKERS);
         // Once the stalled workers end, the next choice is read again.
         drop(stalls);
         let papers = match lookup.poll("Photo", true, at(107), |_| paper("Ready")) {
-            Papers::Ready(papers) => papers,
+            Papers::Ready(papers) => papers.sizes,
             Papers::Pending => settle(&mut lookup, "Photo", at(107)),
         };
-        assert_eq!(papers, paper("Ready"));
+        assert_eq!(papers, paper("Ready").sizes);
     }
 }
 
@@ -436,9 +435,12 @@ mod job_settings_tests {
 
     #[test]
     fn the_chosen_paper_goes_to_cups_as_media() {
-        let args = craft::print::lp_args(&settings(&job(Some("CR80"))));
-        assert!(args.windows(2).any(|w| w == ["-o", "media=CR80"]), "{args:?}");
-        assert!(args.windows(2).any(|w| w == ["-d", "Card"]), "{args:?}");
+        for key in ["CR80", "ISOB5", "B5", "Custom.432x648"] {
+            let args = craft::print::lp_args(&settings(&job(Some(key))));
+            let expected = format!("media={key}");
+            assert!(args.windows(2).any(|w| w == ["-o", &expected]), "{args:?}");
+            assert!(args.windows(2).any(|w| w == ["-d", "Card"]), "{args:?}");
+        }
     }
 
     #[test]

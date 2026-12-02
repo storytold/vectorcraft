@@ -252,10 +252,13 @@ impl PrintService for PaperPrint {
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         self.1.borrow_mut().push(printer.to_string());
         let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height };
-        Papers::Ready(match printer {
-            "Card" => vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)],
-            _ => vec![],
-        })
+        Papers::Ready(
+            match printer {
+                "Card" => vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)],
+                _ => vec![],
+            }
+            .into(),
+        )
     }
 }
 
@@ -417,7 +420,7 @@ impl PrintService for CardPrinters {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let (width, height) = if printer == "Badge" { (200.0, 300.0) } else { (153.0, 243.0) };
-        Papers::Ready(vec![crate::print::Paper { key: "CR80".into(), label: "CR80 Card".into(), width, height }])
+        Papers::Ready(vec![crate::print::Paper { key: "CR80".into(), label: "CR80 Card".into(), width, height }].into())
     }
 }
 
@@ -458,7 +461,7 @@ impl PrintService for NearLetter {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let width = if printer == "Far" { 611.6 } else { 611.2 };
-        Papers::Ready(vec![crate::print::Paper { key: "Wide".into(), label: "Wide".into(), width, height: 792.0 }])
+        Papers::Ready(vec![crate::print::Paper { key: "Wide".into(), label: "Wide".into(), width, height: 792.0 }].into())
     }
 }
 
@@ -678,7 +681,7 @@ impl PrintService for KeywordPrint {
             return Papers::Pending;
         }
         let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height };
-        Papers::Ready(vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)])
+        Papers::Ready(vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)].into())
     }
 }
 
@@ -730,7 +733,7 @@ impl PrintService for WindowsForms {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let out = if printer == "Reverse" { self.0.lines().rev().collect::<Vec<_>>().join("\n") } else { self.0.to_string() };
-        Papers::Ready(crate::print::windows_papers(&out))
+        Papers::Ready(crate::print::windows_papers(&out).into())
     }
 }
 
@@ -768,6 +771,92 @@ fn the_job_asks_the_queue_for_the_driver_paper_chosen() {
     }
     assert!(app.run("file.print", json!({"toFile": true, "paper": "Letter"})).is_err());
     assert_eq!(sent.borrow().len(), 4, "no refused job was sent");
+}
+
+#[cfg(unix)]
+struct RollPrint(SentPapers);
+
+#[cfg(unix)]
+impl PrintService for RollPrint {
+    fn applies_paper(&self) -> bool {
+        true
+    }
+
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Roll").is_default(true), Printer::new("Other")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        self.0.borrow_mut().push(job.paper.map(str::to_string));
+        Ok("Sent".into())
+    }
+
+    fn papers(&mut self, _printer: &str, _fresh: bool) -> Papers {
+        use craft::print::cups::{CustomMediaRange, MediaCatalog, MediaSize};
+        let letter = |key: &str| MediaSize { key: key.into(), label: key.into(), width: 612.0, height: 792.0 };
+        let catalog = MediaCatalog {
+            sizes: vec![letter("Letter"), letter("LetterAlternate")],
+            custom_ranges: vec![
+                CustomMediaRange { min_width: 288.0, max_width: 288.0, min_height: 216.0, max_height: 432.0 },
+                CustomMediaRange { min_width: 432.0, max_width: 432.0, min_height: 216.0, max_height: 864.0 },
+            ],
+            ..Default::default()
+        };
+        Papers::Ready(crate::print::PaperCatalog::from_cups(catalog))
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_cups_ranges_apply_only_for_an_explicit_supported_size() {
+    let sent = SentPapers::default();
+    let services = Services { print: Some(Box::new(RollPrint(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("queue-custom"));
+    set(&mut app, "width", json!(288.0));
+    set(&mut app, "height", json!(648.0));
+    confirm(&mut app);
+    assert!(is_open(&app), "the longer length only fits the wider roll");
+    assert!(sent.borrow().is_empty());
+
+    set(&mut app, "width", json!(432.0));
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(sent.borrow().as_slice(), [Some("Custom.432x648".into())]);
+
+    // The composed dimensions survive a reopen, with the per-queue selection reset.
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    assert_eq!(fields(&app)["media"], "custom");
+    assert_eq!(fields(&app)["height"].as_f64(), Some(648.0));
+
+    set(&mut app, "media", json!("queue-custom"));
+    set(&mut app, "printer", json!("Other"));
+    pump(&mut app);
+    assert_eq!(fields(&app)["media"], "custom");
+    confirm(&mut app);
+    assert_eq!(sent.borrow().last(), Some(&None));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_cups_forms_with_the_same_dimensions_keep_distinct_job_keywords() {
+    let sent = SentPapers::default();
+    let services = Services { print: Some(Box::new(RollPrint(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    for (choice, key) in [("letter", "Letter"), ("printer:LetterAlternate", "LetterAlternate")] {
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "media", json!(choice));
+        confirm(&mut app);
+        assert!(!is_open(&app));
+        assert_eq!(sent.borrow().last().cloned().flatten().as_deref(), Some(key));
+    }
 }
 
 #[test]
