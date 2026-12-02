@@ -301,7 +301,7 @@ impl Grant {
 
 /// A [`Grant`] that [`crate::registry::grant`] records. The engine makes one where it records what
 /// a person approved and where it loads the grants kept in its plug-in folder; tests that set up a
-/// grant use the same constructors. `tests/grant_sites.rs` fails when other shipped code makes one.
+/// grant use the same constructors. `cargo xtask grant-sites` fails when other shipped code makes one.
 /// Native code linked into the app can still call these constructors, so the token does not
 /// protect against such code.
 #[derive(Debug)]
