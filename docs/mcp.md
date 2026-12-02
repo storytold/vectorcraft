@@ -3354,7 +3354,7 @@ through `$`:
   `print` starts from. `print` throws before anything is written when an assigned `artboardRange` names an
   artboard the document does not have, also with `printAllArtboards` true, when `printPreset` or `flattenerPreset`
   is not a preset's name (any case), when `colorManagementOptions.name` is not an RGB or CMYK profile's name (any
-  case), when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
+  case) or `colorProfileMode` is assigned `CUSTOMPROFILE` without a `name`, when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
   and `width` or `height` is assigned above 0. An assigned name that is empty or only spaces, or holds `/`, `\` or
   a control character (also at either end), throws too, and each checked name is sent without the spaces around it.
   `PPDName` takes only `""`. A listed option that is not mapped, or a value that is not mapped such as
