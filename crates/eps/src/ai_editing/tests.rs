@@ -3262,7 +3262,7 @@ fn a_pattern_whose_art_reaches_past_its_tile_is_written_as_its_tiles() {
 }
 
 /// An image in a pattern's tile reads back where it was: the tile's images are written about the
-/// canvas point of art space's origin, the space the reader takes them in.
+/// canvas point of art space's origin, and the header marks them so the reader takes them that way.
 #[test]
 fn an_image_in_a_pattern_tile_reads_back_in_its_tile() {
     let mut doc = Document::new(200.0, 100.0);

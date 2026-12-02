@@ -17,7 +17,8 @@
 //!   1/10 of their size), `%AI9_ColorModel` (1 RGB, 2 CMYK),
 //!   `%AI5_ArtFlags`, `%AI5_TargetResolution`, `%AI5_NumLayers`, `%AI5_OpenViewLayers` (a digit for
 //!   each layer, 7 shown and 6 hidden), `%AI7_GridSettings` (§2.1.1), and the version comment
-//!   `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]).
+//!   `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]); with patterns, `%%VectorCraftPatternRasterSpace:
+//!   CanvasOrigin` ([`PATTERN_RASTER_CANVAS`]).
 //! - Setup: the gradients the art uses as `n Bn` and a definition of each (§3.5: `%AI5_BeginGradient:
 //!   (name)`, `(name) type stops Bd`, `[`, each stop on a `%_` line as `color style opacity 6 midpoint
 //!   rampPoint Bs`, `BD`, `%AI5_EndGradient`), those only the swatches use in a non-printing block
@@ -261,6 +262,11 @@ const GRID_GRAY: f64 = 200.0 / 255.0;
 /// own in `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]). The reader reads the symbols of data with
 /// this creator at their own size, as [`export_ai_editing`] writes them on a large canvas.
 pub(crate) const CREATOR_TEXT: &str = "VectorCraft, editing data for Illustrator"; // brand-ok: the creator line VectorCraft writes
+
+/// The header comment (after the `%` the reader's lexer takes off) that marks VectorCraft's data
+/// whose pattern tiles' images are written about the canvas point of art space's origin, as
+/// Illustrator writes them. Data VectorCraft wrote without it has them in the tile's own space.
+pub(crate) const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: CanvasOrigin";
 
 /// The first line of a PostScript file (the DSC version comment).
 const PS_HEADER: &str = "%!PS-Adobe-3.0"; // brand-ok: the PostScript header comment
@@ -637,6 +643,9 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     s.push('\n');
     let _ = writeln!(s, "%%Creator: {CREATOR_TEXT}");
     let _ = writeln!(s, "%%AI8_CreatorVersion: {CREATOR_VERSION}");
+    if !doc.patterns.is_empty() {
+        let _ = writeln!(s, "%{PATTERN_RASTER_CANVAS}");
+    }
     // The user and the organization (§2.1.1).
     let _ = writeln!(s, "%%For: {} ()", ps::bytes(doc.metadata.author.as_bytes()));
     let _ = writeln!(s, "%%Title: {}", ps::bytes(o.title.as_bytes()));
