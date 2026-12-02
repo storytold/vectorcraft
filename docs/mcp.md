@@ -13340,6 +13340,9 @@ prints at most that many pages, copies counted; with more, `file.print` composes
 its raster effects are rendered. In the app, `file.print` with no params opens the Print
 dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
 default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
+In the desktop Print dialog, installed printers appear once the background lookup has returned and the dialog has
+applied the list. `ui.dialog.set` accepts a named `printer` once it appears in that list. PDF File is available at once.
+The dialog shows and announces printer discovery. Physical Print is disabled until the list is applied; PDF File and Done remain available.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}
