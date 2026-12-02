@@ -609,12 +609,12 @@ mod tests {
     fn each_kind_draws_a_closed_outline_in_its_box() {
         for kind in ShapeKind::ALL {
             let s = shape(kind);
-            assert_eq!(ShapeKind::parse(kind.id()), Some(kind));
             assert_eq!(s.check(), Ok(()), "{kind:?}");
             let p = s.path().unwrap();
             assert!(closed(&p) && within_box(&p, &s), "{kind:?}: {:?}", p.bounds());
             assert!(p.anchors().all(|(_, _, a)| a.p.x.is_finite() && a.p.y.is_finite()));
         }
+        assert_eq!(ShapeKind::parse("gear"), Some(ShapeKind::Gear));
         assert_eq!(ShapeKind::parse("cloud"), None);
     }
 

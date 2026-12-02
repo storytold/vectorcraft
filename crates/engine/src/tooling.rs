@@ -581,6 +581,7 @@ impl Session {
                 }
             }
         }
+        prefs.mark_tool_settings_current();
     }
 
     /// Keep the active tool's persistent options for the next time it, or a tool sharing them, is
@@ -1822,6 +1823,7 @@ impl Session {
     }
 
     /// Apply tool actions. Errors from previews are reported but keep the interaction alive.
+    /// Headless sessions deliver plug-in events after the outer actions finish.
     pub fn apply_actions(&mut self, acts: Vec<Action>) -> Result<Vec<UiRequest>> {
         // The tool acts on its own interaction, which a command from outside it may have set aside.
         if !acts.is_empty() {
@@ -1850,6 +1852,7 @@ impl Session {
         self.back_to_painter = outer_painter;
         if !outer && self.depth == 0 {
             self.trim_histories();
+            self.plugin_events_after_command();
         }
         r
     }

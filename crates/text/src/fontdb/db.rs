@@ -24,14 +24,14 @@ impl FontDb {
     /// A database holding the bundled fonts, whose system font scan reads `font_dirs` (folders,
     /// read with their subfolders, and font files) and nothing else.
     pub fn with_font_dirs(font_dirs: Vec<PathBuf>) -> Self {
-        // No platform folders, font store or font service.
-        let catalog = Catalog::new(FontEnv { os: Os::None, ..FontEnv::default() }).with_font_service(false);
-        // A path that isn't a folder is a font file named by itself, read whatever its name (font
-        // services keep fonts in files without an extension); one that becomes a folder is read as one.
-        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = font_dirs.into_iter().partition(|p| p.is_dir());
-        let catalog = catalog.with_lister(Arc::new(move || files.clone()));
-        catalog.set_app_dirs(folders);
-        Self::new(catalog)
+        Self::new(font_dirs_catalog(font_dirs))
+    }
+
+    /// [`FontDb::with_font_dirs`] whose every scan also calls `lister` before it reads a folder,
+    /// for tests that hold a scan until they let it go on.
+    #[cfg(test)]
+    pub(crate) fn with_font_dirs_and_lister(font_dirs: Vec<PathBuf>, lister: craft::font_catalog::Lister) -> Self {
+        Self::new(font_dirs_catalog(font_dirs).with_lister(lister))
     }
 
     /// Same scan paths as [`FontDb::global`] (platform lister and font folders), for tests.
@@ -417,4 +417,16 @@ impl FontDb {
         #[cfg(target_arch = "wasm32")]
         false
     }
+}
+
+/// [`FontDb::with_font_dirs`]'s catalog: it reads `font_dirs` (folders with their subfolders, and
+/// font files) and no platform folders, font store or font service.
+fn font_dirs_catalog(font_dirs: Vec<PathBuf>) -> Catalog {
+    let catalog = Catalog::new(FontEnv { os: Os::None, ..FontEnv::default() }).with_font_service(false);
+    // A path that isn't a folder is a font file named by itself, read whatever its name (font
+    // services keep fonts in files without an extension); one that becomes a folder is read as one.
+    let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = font_dirs.into_iter().partition(|p| p.is_dir());
+    let catalog = catalog.with_lister(Arc::new(move || files.clone()));
+    catalog.set_app_dirs(folders);
+    catalog
 }

@@ -490,6 +490,15 @@ pub struct ContextSpelling {
     pub suggestions: Vec<String>,
 }
 
+/// The main window as saved in the UI preferences through 0.24.1. Positions are desktop pixels.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct LegacyWindow {
+    pub pos: Option<[i32; 2]>,
+    pub size: [f32; 2],
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 /// Two states are equal when they save the same: the settings store writes only a changed saved form,
 /// and the panels' session state is no change to save.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -500,6 +509,9 @@ pub struct UiState {
     /// it is never written back.
     #[serde(rename = "language", skip_serializing)]
     pub legacy_language: Option<String>,
+    /// Used until the shared window store has recorded the main window.
+    #[serde(rename = "window", skip_serializing)]
+    pub legacy_window: Option<LegacyWindow>,
     pub brightness: Brightness,
     /// The panel arrangement: docks, floating windows, closed panels and where each goes back. One
     /// `Arc` the dock area keeps across frames; writers change it through `Arc::make_mut`.
@@ -735,6 +747,9 @@ pub struct UiState {
     /// as they are ([`crate::plugin_runs::show_notice`]). Not saved.
     #[serde(skip)]
     pub status_kept: Option<(String, String, String)>,
+    /// The status and structured plug-in event failure translated when shown. Not saved.
+    #[serde(skip)]
+    pub status_plugin_event: Option<(String, vectorcraft_engine::plugin_events::Notice)>,
     pub palette_open: bool,
     pub palette_query: String,
     /// Set when the palette's shortcut, its command or the search icon opens or closes the palette,
@@ -1448,6 +1463,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             legacy_language: None,
+            legacy_window: None,
             brightness: Brightness::MediumDark,
             dock_workspace: std::sync::Arc::new(crate::panel_docking::default_workspace(&[])),
             tools_last_used: Default::default(),
@@ -1517,6 +1533,7 @@ impl Default for UiState {
             status_notes: None,
             startup_notes: Vec::new(),
             status_kept: None,
+            status_plugin_event: None,
             palette_open: false,
             palette_query: String::new(),
             palette_toggled: false,

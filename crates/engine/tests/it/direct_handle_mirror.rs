@@ -1,5 +1,4 @@
 //! Temporary Cmd/Control symmetry while Direct Selection drags an existing handle.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId};
