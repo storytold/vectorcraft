@@ -343,6 +343,26 @@ fn matrix_functions_give_new_records() {
 }
 
 #[test]
+fn reflect_reports_the_matrix_argument_defaults() {
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        "function d(f, a) { return String(app.reflect.find(f).arguments[a].defaultValue); }\
+         vc.log([d('getScaleMatrix', 'scaleX'), d('concatenateScaleMatrix', 'scaleX'), d('getTranslationMatrix', 'deltaX'),\
+         d('concatenateTranslationMatrix', 'deltaY'), d('getRotationMatrix', 'angle'), d('concatenateRotationMatrix', 'angle'),\
+         d('getScaleMatrix', 'scaleY'), d('concatenateMatrix', 'matrix')]);\
+         vc.log(app.reflect.find('getScaleMatrix').arguments.scaleY.description);",
+    );
+    assert_eq!(
+        out,
+        vec![
+            json!(["100", "100", "0", "0", "0", "0", "undefined", "undefined"]),
+            json!("The vertical scale; when it is left out, the horizontal scale."),
+        ]
+    );
+}
+
+#[test]
 fn concatenation_applies_the_first_matrix_first() {
     let mut s = Session::new();
     // As PDF `cm` operators compose (ISO 32000-1, 8.3.4): [x y 1] × M × N.

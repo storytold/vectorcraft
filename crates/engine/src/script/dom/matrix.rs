@@ -19,7 +19,7 @@
 //! - An argument that is not a finite number, or a matrix with a value that is not one, throws a
 //!   `TypeError`; a result with a value too large for a number throws a `RangeError`.
 
-use vectorcraft_js::{Data, HostError};
+use vectorcraft_js::{Data, HostError, MemberInfo};
 
 use super::{Answer, Described, Host, Link, arg, method, named, num, returns, text};
 
@@ -54,6 +54,24 @@ pub(super) fn app_members(link: &Link) -> Vec<Described> {
         ("isEqualMatrix", method(l, is_equal), returns("boolean", &[("matrix", "Matrix"), ("secondMatrix", "Matrix")])),
         ("isSingularMatrix", method(l, is_singular), returns("boolean", &[("matrix", "Matrix")])),
     ])
+    .into_iter()
+    .map(|(name, member, info)| (name, member, with_defaults(info)))
+    .collect()
+}
+
+/// `info` with the defaults of its left-out number arguments, which `reflect` reports: 0 for a
+/// translation and an angle, 100 for a horizontal scale. A left-out vertical scale is the
+/// horizontal one, so it has no fixed default and its description says so.
+fn with_defaults(mut info: MemberInfo) -> MemberInfo {
+    for a in &mut info.arguments {
+        match a.name.as_str() {
+            "deltaX" | "deltaY" | "angle" => a.default = Some(num(0.0)),
+            "scaleX" => a.default = Some(num(100.0)),
+            "scaleY" => a.description = Some("The vertical scale; when it is left out, the horizontal scale.".into()),
+            _ => {}
+        }
+    }
+    info
 }
 
 /// The record for `m`, or a `RangeError` when a value is not finite.
