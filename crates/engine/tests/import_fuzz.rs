@@ -2884,9 +2884,9 @@ proptest! {
     #[test]
     fn mutated_jpeg2000_files_do_not_panic(raw in any::<bool>(), cut in 0usize..300, edits in prop::collection::vec((0usize..300, any::<u8>()), 0..8)) {
         let (name, mut bytes) = if raw {
-            ("a.j2k", include_bytes!("../fixtures/jpeg2000/checker-raw.j2k").to_vec())
+            ("a.j2k", include_bytes!("fixtures/jpeg2000/checker-raw.j2k").to_vec())
         } else {
-            ("a.jp2", include_bytes!("../fixtures/jpeg2000/checker.jp2").to_vec())
+            ("a.jp2", include_bytes!("fixtures/jpeg2000/checker.jp2").to_vec())
         };
         for (at, byte) in edits {
             if let Some(slot) = bytes.get_mut(at) { *slot = byte; }
@@ -2909,11 +2909,11 @@ proptest! {
     #[test]
     fn mutated_heif_files_do_not_panic(which in 0usize..4, cut in 0usize..1300, edits in prop::collection::vec((0usize..1300, any::<u8>()), 0..8)) {
         let mut bytes = match which {
-            0 => include_bytes!("../fixtures/heif/quadrants.heic").to_vec(),
-            1 => include_bytes!("../fixtures/heif/quadrants-alpha.heic").to_vec(),
-            2 => include_bytes!("../fixtures/heif/quadrants-grid.heic").to_vec(),
+            0 => include_bytes!("fixtures/heif/quadrants.heic").to_vec(),
+            1 => include_bytes!("fixtures/heif/quadrants-alpha.heic").to_vec(),
+            2 => include_bytes!("fixtures/heif/quadrants-grid.heic").to_vec(),
             // Its stream's VUI gives the color description.
-            _ => include_bytes!("../fixtures/heif/tones-p3-icc-only.heic").to_vec(),
+            _ => include_bytes!("fixtures/heif/tones-p3-icc-only.heic").to_vec(),
         };
         for (at, byte) in edits {
             if let Some(slot) = bytes.get_mut(at) { *slot = byte; }
@@ -3456,7 +3456,7 @@ proptest! {
 }
 
 /// The TrueType font [`type42_composite_eps`] carries.
-const TYPE42_FONT: &[u8] = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
+const TYPE42_FONT: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
 
 /// An EPS showing glyph `gid` of TrueType font `font` through a Type 42 font and a composite font
 /// over it, and measuring and outlining it.
