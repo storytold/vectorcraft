@@ -804,10 +804,9 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
         } else if !q.is_empty() {
             p.insert("options".into(), Value::Object(q));
         }
-    } else {
-        let format = crate::cmd::fileio::format_for_name(path).map_or_else(|| super::with_doc(h, doc, |_, st| st.format), |f| f.id);
-        p.insert("format".into(), json!(format));
     }
+    // Without options, the format of the file name as the platform reads it (on Windows, without
+    // trailing dots and spaces), else the document's own.
     if !p.contains_key("format") {
         let format = named_format.unwrap_or_else(|| super::with_doc(h, doc, |_, st| st.format));
         p.insert("format".into(), json!(format));
@@ -1183,7 +1182,11 @@ mod save_format_tests {
         for name in ["drawing", "drawing. . ", "drawing.svg\t", "drawing.svg\u{a0}", "folder.svg/drawing", "folder.svg\\drawing"] {
             assert!(save_format_for_name(name, true).is_none(), "{name}");
         }
+        // Production passes `cfg!(windows)`; a Windows host still splits this name at the backslash.
+        #[cfg(unix)]
         assert_eq!(save_format_for_name("proof\\.svg", false).map(|f| f.id), Some("svg"));
+        #[cfg(windows)]
+        assert!(save_format_for_name("proof\\.svg", false).is_none());
         for windows in [false, true] {
             assert_eq!(save_format_for_name(".pdf", windows).map(|f| f.id), Some("pdf"));
             assert!(save_format_for_name(".svg", windows).is_none());

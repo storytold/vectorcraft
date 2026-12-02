@@ -449,6 +449,17 @@ impl Interp {
     /// Calls host function `f`: reads its arguments as `how` says, runs it, and gives its result to
     /// the script.
     pub(crate) fn call_data(&mut self, f: &crate::heap::DataFn, name: &Rc<str>, this: &Value, args: &[Value], how: &ArgRead) -> JsResult<Value> {
+        // The receiver and the arguments may be held only here (an `apply` of an array-like): they
+        // stay rooted while the files sync, the host runs and the assigned File is kept.
+        let mark = self.temp_roots.len();
+        self.temp_roots.push(this.clone());
+        self.temp_roots.extend(args.iter().cloned());
+        let r = self.call_data_rooted(f, name, this, args, how);
+        self.temp_roots.truncate(mark);
+        r
+    }
+
+    fn call_data_rooted(&mut self, f: &crate::heap::DataFn, name: &Rc<str>, this: &Value, args: &[Value], how: &ArgRead) -> JsResult<Value> {
         if how.hosted() {
             self.sync_host_files()?;
         }
@@ -471,9 +482,21 @@ impl Interp {
                 self.keep_host_file(id, name.clone(), file)?;
             } else if matches!(how, ArgRead::HostedFileGet)
                 && let Class::Host(h) = &self.object(id)?.class
-                && let Some((_, file, _)) = h.files.iter().find(|(n, _, _)| n == name)
+                && let Some((_, file, kept)) = h.files.iter().find(|(n, _, _)| n == name)
+                && let Ok(d) = &result
             {
-                return Ok(file.clone());
+                // The assigned File keeps its identity while the getter still names its file;
+                // otherwise the host changed the property, and the getter's value is given.
+                let (file, kept, d) = (file.clone(), kept.clone(), d.clone());
+                let (same, got) = self.names_file(d, &kept)?;
+                if same {
+                    return Ok(file);
+                }
+                self.keep_host_file(id, name.clone(), Value::Undefined)?;
+                return match got {
+                    Some(got) => Ok(got),
+                    None => Ok(Value::Undefined),
+                };
             }
         }
         match result {
@@ -516,26 +539,62 @@ impl Interp {
         Ok(())
     }
 
+    /// Whether the host's value `d` is a File for `path`, compared as the File the script receives
+    /// for it; with the File made to compare it, when one was made.
+    fn names_file(&mut self, d: Data, path: &str) -> JsResult<(bool, Option<Value>)> {
+        if crate::file_ref_path(&d) == Some(path) {
+            return Ok((true, None));
+        }
+        let got = self.write_hosted(d)?;
+        let same = match got.as_object() {
+            Some(g) => crate::file_classes::file_path(self, g)?.as_deref() == Some(path),
+            None => false,
+        };
+        Ok((same, Some(got)))
+    }
+
     fn sync_host_files(&mut self) -> JsResult<()> {
         let mut updates = Vec::new();
         for id in self.host_file_objects.clone() {
             self.use_fuel()?;
             let Some(object) = self.heap.object(id) else { continue };
             let Class::Host(h) = &object.class else { continue };
-            let Some(class) = self.host_classes.get(h.class as usize) else { continue };
+            let class = h.class;
             for (name, file, previous) in &h.files {
                 let Some(file_id) = file.as_object() else { continue };
                 if crate::file_classes::file_path(self, file_id)?.as_ref() != Some(previous)
-                    && let Some((_, set)) = class.file_setters.iter().find(|(n, _)| n == name)
+                    && let Some((get, set)) = self.file_accessors(class, name)
                 {
-                    updates.push((id, name.clone(), file.clone(), set.clone()));
+                    updates.push((id, name.clone(), file.clone(), previous.clone(), get, set));
                 }
             }
         }
-        for (id, name, file, set) in updates {
+        for (id, name, file, previous, get, set) in updates {
             self.use_fuel()?;
+            // A property the host changed since the assignment no longer holds this File: it is
+            // not tracked any more, and the host's value stays.
+            let this = self.read_args(&name, Some(&Value::Object(id)), &[], &ArgRead::Hosted)?;
+            let same = match get(this) {
+                Ok(d) => self.names_file(d, &previous).map(|(same, _)| same),
+                Err(error) => Err(self.host_error(error).unwrap_or_else(|e| e)),
+            };
+            match same {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.keep_host_file(id, name, Value::Undefined)?;
+                    continue;
+                }
+                Err(e) => {
+                    // A getter that fails stops tracking too, so the error is thrown once.
+                    self.keep_host_file(id, name, Value::Undefined)?;
+                    return Err(e);
+                }
+            }
             let data = self.read_args(&name, Some(&Value::Object(id)), std::slice::from_ref(&file), &ArgRead::Hosted)?;
             if let Err(error) = set(data) {
+                // The host refused the new path: the File is no longer tracked, so the error is
+                // thrown once and a later assignment can replace it.
+                self.keep_host_file(id, name, Value::Undefined)?;
                 return Err(self.host_error(error)?);
             }
             self.keep_host_file(id, name, file)?;

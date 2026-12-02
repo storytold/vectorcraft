@@ -209,6 +209,17 @@ impl Realm {
         Self::with_options(Options::default(), Limits::default())
     }
 
+    /// A realm whose `Math.random` starts from the seed made of `os`, as if the OS random source
+    /// had returned it. The realm is made by [`Realm::new`], so its seed comes through the same
+    /// path as any other realm's.
+    #[cfg(test)]
+    pub(crate) fn with_os_random(os: Result<u64, getrandom::Error>) -> Self {
+        crate::interp::TEST_OS_RANDOM.with(|c| c.set(Some(os)));
+        let realm = Self::new();
+        crate::interp::TEST_OS_RANDOM.with(|c| c.set(None));
+        realm
+    }
+
     /// A realm whose scripts (and the source given to `eval` and `Function`) are read with
     /// `options`; [`Options::max_source_units`] caps the source parsed in one run, all of it
     /// counted together.
@@ -380,6 +391,7 @@ impl Realm {
         interp.host_abort = None;
         interp.waiting = false;
         interp.waiting_hosted = false;
+        interp.answer_throws = false;
         interp.constructing = false;
         interp.resuming = None;
         interp.again = None;
@@ -426,6 +438,7 @@ impl Realm {
         interp.join_stack.clear();
         interp.waiting = false;
         interp.waiting_hosted = false;
+        interp.answer_throws = false;
         interp.constructing = false;
         interp.resuming = None;
         interp.again = None;
@@ -566,8 +579,10 @@ impl Realm {
     /// Gives the call that waits ([`crate::HostError::Wait`]) its result `d`; the next
     /// [`Realm::advance`] goes on from there. When a built-in such as `File.openDialog` made the
     /// call, the built-in takes `d` first and gives its own result, and what it throws is thrown
-    /// at its call. A result past the heap limit ends the run with that
-    /// limit, and with no call waiting this gives an internal error.
+    /// at its call. A result that cannot be read as a value, such as one nested too deep, is
+    /// thrown at the call as an immediate result would be, and the built-in does not get it. A
+    /// result past the heap limit ends the run with that limit, and with no call waiting this gives
+    /// an internal error.
     pub fn answer(&mut self, d: crate::Data) -> Result<(), RunError> {
         let interp = &mut self.interp;
         if !interp.waiting {
@@ -584,10 +599,28 @@ impl Realm {
         let hosted = std::mem::take(&mut interp.waiting_hosted);
         // The value on top of the stack stood in for the result.
         let written = if hosted { interp.write_hosted(d) } else { interp.write_data(d, 0, false) };
-        let r = written.and_then(|v| {
-            interp.stack.pop();
-            interp.push(v)
-        });
+        let r = match written {
+            // An answer that cannot be read as a value (too deep, too many entries, a stale host
+            // reference) is thrown at the call, where the script can catch it, and a built-in
+            // that waited with the call does not get it: it fails as when its host call throws. A
+            // stop its failure gives (an Abort from the host) ends the run before the error is
+            // thrown.
+            Err(Abrupt::Throw(thrown)) => {
+                interp.stack.pop();
+                let stop = match interp.resuming.take() {
+                    Some(r) => r.fail(interp, &thrown),
+                    None => Ok(()),
+                };
+                stop.and_then(|()| {
+                    interp.answer_throws = true;
+                    interp.push(thrown)
+                })
+            }
+            written => written.and_then(|v| {
+                interp.stack.pop();
+                interp.push(v)
+            }),
+        };
         match r {
             Ok(()) => Ok(()),
             Err(e) => self.outcome(Err(e)).map(drop),

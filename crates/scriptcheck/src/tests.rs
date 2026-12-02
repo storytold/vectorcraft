@@ -63,6 +63,7 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("file.read", "var all = folder.getFiles();", "var all = folder.files;"),
     ("file.read", "var s = File(p).read();", "var s = Cache(p).read();"),
     ("file.write", "var f = new File(p); f.open('w');", "var f = new File(p); f.open('r');"),
+    ("file.write", "var app = new File(p); app.open('w');", "var app = new File(p); app.open('r');"),
     ("file.write", "var f = File.saveDialog(); f.write(s);", "var f = picker(); f.write(s);"),
     ("file.write", "new File(p).remove();", "new Thing(p).remove();"),
     ("file.write", "var a = new File(p); var b = a; b.remove();", "var a = new File(p); var b = a.parent; b.remove();"),
@@ -645,9 +646,40 @@ fn save_as_and_export_file_in_brackets_write_a_file() {
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3, 4][..])]);
 }
 
+/// `app.open` reads the file it is given, called by name or with its name as a string literal in
+/// brackets, also through a variable that holds the application; a document has no `open` method, and
+/// a property or a variable named `app` is not the application.
+#[test]
+fn app_open_reads_a_file() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var d = app.open(f);\n",
+        "app['open'](f);\n",
+        "app.activeDocument['open'](f);\n",
+        "x.app.open(f);\n",
+        "x.app['open'](f);\n",
+        "var a = app; a.open(f);\n",
+        "a['open'](f);\n",
+        "var b = x.app; b.open(f); b['open'](f);\n",
+    ));
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[2, 3, 7, 8][..]));
+    assert!(r.outside.is_empty());
+    let r = report("var app = {};\napp.open(f);\napp['open'](f);\n");
+    assert!(feature(&r, "file.read").is_none());
+    // A short echo limit cuts the member chains the report lists, not what the check finds.
+    let short = Limits { echo: 4, ..Limits::default() };
+    let src =
+        "app.open(f);\napp['open'](f);\nvar a = app; a.open(f);\nvar d = app['open'](f); d.print(o);\napp.documents.addDocumentNoUI('P').print(o);\n";
+    let r = check("t.jsx", src.as_bytes(), None, &short);
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[1, 2, 3, 4][..]));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 5][..]));
+    assert!(!r.members.is_empty());
+    assert!(r.members.iter().all(|m| m.name.chars().count() <= short.echo));
+}
+
 /// A document's `print` writes the file its options' `jobOptions.file` names, called with a dot or
-/// with its name in brackets, on a document (also one `add`, `addDocument` or `addDocumentNoUI`
-/// returns) or a variable that holds one; reading the method without
+/// with its name in brackets, on a document (also one `add`, `addDocument`, `addDocumentNoUI`, `getByName`,
+/// `index` or `app.open`, with or without brackets, returns) or a variable that holds one; reading the method without
 /// calling it, and a `print` method of another object, do not.
 #[test]
 fn print_writes_a_file() {
@@ -666,17 +698,24 @@ fn print_writes_a_file() {
         "app.documents.addDocument('Print', s, false).print(o);\n",
         "documents.addDocumentNoUI('Print').print(o);\n",
         "app.documents.addDocumentNoUI('Print').print(o);\n",
-        "documents.index(0).print(o);\n",
-        "app.documents.index('Untitled-1').print(o);\n",
+        "var g = app['open'](new File(p)); g.print(o);\n",
+        "var h = app['activeDocument'](new File(p)); h.print(o);\n",
+        "app.documents.index(0).print(o);\n",
+        "documents.index('Print')['print'](o);\n",
+        "var i = app.documents.index(1); i.print(o);\n",
+        "app.documents['index'](0).print(o);\n",
+        "var j = documents['getByName']('Print'); j['print'](o);\n",
+        "app.documents['length'](0).print(o);\n",
     ));
-    let lines = &[2, 3, 5, 9, 10, 11, 12, 13, 14, 15, 16][..];
+    let lines = &[2, 3, 5, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21][..];
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines));
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)]);
 }
 
 /// A document reached with its member names in brackets prints to a file as one reached with dots
 /// does, and so does one a collection looks up by its name; a bracketed name that is not a
-/// document's member, and a computed one, do not. The report still shows the chains as written.
+/// document's member, and a computed one, do not. The report shows a member named in brackets
+/// after a dot.
 #[test]
 fn print_on_bracketed_document_chains_writes_a_file() {
     let r = report(concat!(
@@ -706,11 +745,26 @@ fn print_on_bracketed_document_chains_writes_a_file() {
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines));
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)]);
     assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[8][..]));
-    assert!(r.members.iter().any(|m| m.name == "app[].print()"));
-    assert!(r.members.iter().all(|m| m.name != "app.activeDocument.print()"));
+    assert!(r.members.iter().any(|m| m.name == "app.activeDocument.print()"));
 }
 
-/// A bracketed document chain keeps its document-model form across scans and included files.
+/// The document `app.open` returns prints to a file when `open` is named in brackets too, and the
+/// call reads the opened file.
+#[test]
+fn print_on_a_document_app_open_returns_writes_a_file() {
+    let r = report(concat!(
+        "var o = new PrintOptions(); o.jobOptions.file = new File(p);\n",
+        "app['open'](new File(p)).print(o);\n",
+        "app.open(new File(p))['print'](o);\n",
+        "app[\"open\"](new File(p))[\"print\"](o);\n",
+    ));
+    let lines = &[2, 3, 4][..];
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)]);
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(lines));
+}
+
+/// A bracketed document chain keeps its member names across scans and included files.
 #[test]
 fn print_on_bracketed_document_chains_in_included_files_writes_a_file() {
     for order in [["doc.jsxinc", "alias.jsxinc"], ["alias.jsxinc", "doc.jsxinc"]] {
@@ -722,8 +776,27 @@ fn print_on_bracketed_document_chains_in_included_files_writes_a_file() {
         assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)], "{order:?}");
         let mut members: Vec<&str> = r.members.iter().map(|m| m.name.as_str()).collect();
         members.sort_unstable();
-        assert_eq!(members, ["app[]", "app[].print()"], "{order:?}");
+        assert_eq!(members, ["app.activeDocument", "app.activeDocument.print()"], "{order:?}");
     }
+}
+
+/// A string literal in brackets that names `activeDocument` or `documents` reads that property, so the
+/// `print` of the document it gives writes a file; any other name in the brackets, a name that is not
+/// a property's, and a computed name do not give a document.
+#[test]
+fn print_on_a_document_named_in_brackets_writes_a_file() {
+    let r = report(concat!(
+        "var o = new PrintOptions(); o.jobOptions.file = new File(p);\n",
+        "app['activeDocument'].print(o);\n",
+        "app[\"documents\"][0].print(o);\n",
+        "var d = app['documents'][1]; d.print(o);\n",
+        "app['documents']['add']().print(o);\n",
+        "app['preferences'].print(o); app['activeDocuments'].print(o); app['documents[]'].print(o);\n",
+        "app['documents'].print(o); app[k].print(o); x.app['activeDocument'].print(o);\n",
+    ));
+    let lines = &[2, 3, 4, 5][..];
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)]);
 }
 
 /// `saveAs` and `exportFile` called on an object literal of the script's own that defines them write

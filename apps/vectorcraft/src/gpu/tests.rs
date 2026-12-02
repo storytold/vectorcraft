@@ -602,15 +602,52 @@ fn only_a_graphics_failure_while_starting_up_restarts_without_the_adapter() {
 fn a_normal_exit_or_another_failure_does_not_restart() {
     let startup = Startup::default();
     assert_eq!(finish(Ok(Ok(())), &startup), Ok(()));
-    // No adapter was picked (none can show the window): the error is returned, nothing restarts.
-    let none = eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::CustomNativeAdapterSelectionError("no graphics adapter can show the window".into()));
-    assert_eq!(
-        finish(Ok(Err(none)), &startup),
-        Err(format!("WGPU error: Adapter selection failed: no graphics adapter can show the window ({HELP})"))
-    );
     let _ = startup.adapter.set("Vulkan:1002:164e".into());
     GRAPHICS_PANIC.store(false, Ordering::Relaxed);
     assert_eq!(finish(Err("a bug".into()), &startup), Err("a bug".into()));
+    // The same, decided without starting anything.
+    let amd = Some("Vulkan:1002:164e");
+    for software in [Software::Possible, Software::Tried, Software::Unavailable] {
+        assert_eq!(next(None, false, 0, amd, vec![], software), Next::Done);
+        assert_eq!(next(Some("a bug".into()), false, 0, None, vec![], software), Next::Stop("a bug".into()));
+        // A failure after start-up, or on an adapter already left out, is not the start's.
+        assert_eq!(next(Some("lost".into()), true, STARTUP_FRAMES, amd, vec![], software), Next::Stop(format!("lost ({HELP})")));
+        let skip = vec!["Vulkan:1002:164e".to_string()];
+        assert_eq!(next(Some("lost".into()), true, 0, amd, skip, software), Next::Stop(format!("lost ({HELP})")));
+    }
+    // An adapter that failed while starting up is left out, never with the software renderer.
+    assert_eq!(
+        next(Some("lost".into()), true, 0, amd, vec!["Gl:8086:0046".into()], Software::Possible),
+        Next::Restart { skip: vec!["Gl:8086:0046".into(), "Vulkan:1002:164e".into()], software: false }
+    );
+}
+
+/// #2654: on a ThinkPad T510 with Intel's Ironlake graphics, whose driver offers neither Vulkan
+/// nor OpenGL 3.3 or OpenGL ES 3.0, wgpu started no backend, so the window's surface failed before
+/// any adapter was listed and the app ended; started with `LIBGL_ALWAYS_SOFTWARE=1`, it ran on
+/// llvmpipe. With no adapter picked, Linux starts once more on Mesa's software renderer, keeping
+/// the adapters already left out, and the error after that says what the driver needs.
+#[test]
+fn a_start_no_adapter_can_show_tries_the_software_renderer_once() {
+    let surface = "WGPU error: Failed to create surface for any enabled backend: {}";
+    let skip = vec!["Vulkan:8086:0046".to_string()];
+    assert_eq!(next(Some(surface.into()), true, 0, None, skip.clone(), Software::Possible), Next::Restart { skip: skip.clone(), software: true });
+    // No adapter left that can show the window, after restarts without each.
+    let none = "WGPU error: Adapter selection failed: no graphics adapter can show the window";
+    assert_eq!(next(Some(none.into()), true, 0, None, skip.clone(), Software::Possible), Next::Restart { skip: skip.clone(), software: true });
+    // Already on the software renderer: the app ends, saying what the window needs.
+    let Next::Stop(tried) = next(Some(surface.into()), true, 0, None, skip.clone(), Software::Tried) else {
+        panic!("a start already on the software renderer starts again")
+    };
+    assert!(tried.starts_with(surface), "{tried}");
+    assert!(tried.contains("not even Mesa's software renderer") && tried.contains(NEEDS) && tried.contains(HELP), "{tried}");
+    // Windows, macOS or a backend the user chose: no software renderer to start on.
+    let Next::Stop(unavailable) = next(Some(surface.into()), true, 0, None, skip, Software::Unavailable) else {
+        panic!("a start without the software renderer starts again")
+    };
+    assert!(unavailable.contains(NEEDS) && unavailable.contains(HELP) && !unavailable.contains("Mesa"), "{unavailable}");
+    // A failure outside the graphics never starts again.
+    assert_eq!(next(Some("a bug".into()), false, 0, None, vec![], Software::Possible), Next::Stop("a bug".into()));
 }
 
 /// A log folder of its own for each test.

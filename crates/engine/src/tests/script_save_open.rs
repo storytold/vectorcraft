@@ -111,13 +111,22 @@ fn svg_save_and_export_refuse_resolved_destination_collisions() {
     assert_eq!(images.len(), 1);
     std::fs::remove_file(&images[0]).unwrap();
     std::os::unix::fs::symlink(&svg, &images[0]).unwrap();
-    for call in [export, format!("app.activeDocument.saveAs(new File({}));", quoted(&svg))] {
+    for call in [export.clone(), format!("app.activeDocument.saveAs(new File({}));", quoted(&svg))] {
         std::fs::write(&svg, "original").unwrap();
         let error = failure(&mut s, &base, &format!("Folder.userData; {call}"));
         assert!(error.contains("resolve to the same file"), "{error}");
         assert_eq!(std::fs::read(&svg).unwrap(), b"original");
         assert!(std::fs::symlink_metadata(&images[0]).unwrap().file_type().is_symlink());
     }
+    // With no primary file yet, the image's link leads nowhere but still names the primary.
+    std::fs::remove_file(&svg).unwrap();
+    let error = s.execute("file.saveAs", &json!({"path": svg.to_string_lossy(), "format": "svg", "images": "link"})).unwrap_err().to_string();
+    assert!(error.contains("resolve to the same file"), "{error}");
+    assert!(!svg.exists());
+    // A script may not write through a link that leads nowhere at all.
+    let error = failure(&mut s, &base, &format!("Folder.userData; {export}"));
+    assert!(error.contains("resolve to the same file") || error.contains("access denied"), "{error}");
+    assert!(!svg.exists());
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -852,6 +861,24 @@ fn a_link_out_of_the_granted_folder_is_refused() {
     assert!(e.contains(DENIED), "{e}");
     assert!(std::fs::read_dir(base.join("outside")).unwrap().count() == 1, "nothing is written outside");
     assert_eq!(s.documents().len(), 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Without options, `saveAs` takes the format from the path the script names, not from the file a
+/// link at that path leads to.
+#[cfg(unix)]
+#[test]
+fn save_as_takes_the_format_of_the_named_path_through_a_link() {
+    let base = folder("link-format");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    std::fs::write(dir.join("target.pdf"), "old").unwrap();
+    std::os::unix::fs::symlink(dir.join("target.pdf"), dir.join("drawing.svg")).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&dir.join("drawing.svg"))));
+    let written = std::fs::read(dir.join("target.pdf")).unwrap();
+    assert!(!written.starts_with(b"%PDF"), "the named .svg path writes SVG, not PDF");
+    assert!(String::from_utf8_lossy(&written).contains("<svg"), "an SVG file");
     let _ = std::fs::remove_dir_all(base);
 }
 

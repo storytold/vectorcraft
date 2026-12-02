@@ -51,7 +51,6 @@ pub(crate) struct IncludeRef {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Known {
     pub bound: HashMap<String, String>,
-    pub bound_dom: HashMap<String, String>,
     pub files: HashSet<String>,
     pub folders: HashSet<String>,
     /// A file gives names values the analysis doesn't read ([`Declared::unsure`]): no object counts
@@ -60,11 +59,10 @@ pub(crate) struct Known {
 }
 
 impl Known {
-    /// The names known, a chain's document-model form counting as one more and a name that may hold
-    /// a File object counting twice: a Folder that becomes a possible File object ([`Known::add`])
-    /// changes it too.
+    /// The names known, a name that may hold a File object counting twice: a Folder that becomes a
+    /// possible File object ([`Known::add`]) changes it too.
     pub fn len(&self) -> usize {
-        self.bound.len() + self.bound_dom.len() + self.files.len().saturating_mul(2).saturating_sub(self.folders.len()) + usize::from(self.unsure)
+        self.bound.len() + self.files.len().saturating_mul(2).saturating_sub(self.folders.len()) + usize::from(self.unsure)
     }
 
     /// No variable holds a member chain or a File or Folder object. [`Known::unsure`] may be set.
@@ -78,13 +76,8 @@ impl Known {
     pub fn add(&mut self, other: Known, entries: usize) {
         self.unsure |= other.unsure;
         for (name, chain) in other.bound {
-            if self.bound.len() < entries
-                && let std::collections::hash_map::Entry::Vacant(entry) = self.bound.entry(name.clone())
-            {
-                if let Some(dom) = other.bound_dom.get(&name) {
-                    self.bound_dom.insert(name, dom.clone());
-                }
-                entry.insert(chain);
+            if self.bound.len() < entries || self.bound.contains_key(&name) {
+                self.bound.entry(name).or_insert(chain);
             }
         }
         for name in other.files {
@@ -346,7 +339,7 @@ impl ObjectValue {
 /// What a value the check follows holds: a member chain, or a File or Folder object (`folder` when it
 /// is a Folder object whatever the path names: [`Operand::file_step`]).
 enum Held {
-    Chain { path: String, dom: Option<String> },
+    Chain(String),
     File { folder: bool },
 }
 
@@ -480,22 +473,16 @@ struct Chain {
     assign: Option<String>,
     /// The grouped value ([`Group::id`]) whose operand starts with the chain.
     group: Option<usize>,
-    /// The chain as the document model reads it, for telling which method is called on what: as
-    /// `path`, without the echo limit, but with a string literal in brackets that names a member
-    /// written as that member (`app['activeDocument']` is `app.activeDocument`). `None` once it
-    /// passes [`DOM_KEY_MAX`] characters.
-    dom: Option<String>,
 }
 
-/// The most characters [`Chain::dom`] holds.
-const DOM_KEY_MAX: usize = 256;
+/// Characters a member chain holds at least, more than the longest chain the checks compare
+/// (`app.documents.addDocumentNoUI().print()` has 39).
+const CHAIN_CHARS: usize = 64;
 
 impl Chain {
     fn new(root: String, bare: bool, line: usize) -> Self {
         let (chars, cut) = (root.chars().count(), root.ends_with('…'));
-        let dom = (!cut && chars <= DOM_KEY_MAX).then(|| root.clone());
         Chain {
-            dom,
             path: root,
             chars,
             cut,
@@ -527,23 +514,10 @@ impl Chain {
         }
     }
 
-    /// Adds `s` to [`Chain::dom`], which ends when it would pass [`DOM_KEY_MAX`] characters.
-    fn append_dom(&mut self, s: &str) {
-        if let Some(dom) = &mut self.dom {
-            if dom.chars().count() + s.chars().count() > DOM_KEY_MAX {
-                self.dom = None;
-            } else {
-                dom.push_str(s);
-            }
-        }
-    }
-
     fn member(&mut self, name: &str, cap: usize) {
         self.segments += 1;
         self.append(".", cap);
         self.append(name, cap);
-        self.append_dom(".");
-        self.append_dom(name);
         self.last_change = name.starts_with("set") || name.starts_with("remove");
     }
 
@@ -552,28 +526,47 @@ impl Chain {
         self.change_call |= call && self.last_change;
         self.last_change = false;
         self.append(if call { "()" } else { "[]" }, cap);
-        self.append_dom(if call { "()" } else { "[]" });
     }
 
-    /// The index `[]` just closed held only the string literal `name`, read whole. When `name` is
-    /// an identifier and the index is not one of a collection (`documents['Draft']` looks a
-    /// document up by its name), [`Chain::dom`] reads `.name` there, as a member reached with a
-    /// dot does. The shown `path` keeps `[]`.
-    fn named_index(&mut self, name: &str) {
-        let mut chars = name.chars();
-        let identifier = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-        let Some(dom) = &mut self.dom else { return };
-        let Some(before) = dom.strip_suffix("[]") else { return };
-        let collection = before.rsplit('.').next().unwrap_or(before);
-        let lookup = !catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
-            && catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && !members.contains(&name));
-        if !identifier || lookup {
+    /// The index that ends the chain is of the member `name`, which a string literal in brackets
+    /// named: `[]` becomes `.name` when one of [`catalog::DOM_DOCUMENTS`] reads that member as a
+    /// property (`app['activeDocument']`, `app['documents'][0]`), and when `name` is a member every
+    /// collection inherits or one the collection lists (`app.documents['length']`), so the index is
+    /// not read as a lookup by name. Any other name keeps the index.
+    fn name_index(&mut self, name: &str, cap: usize) {
+        let Some(base) = self.path.strip_suffix("[]").filter(|_| !self.cut) else { return };
+        let property = |d: &&str| {
+            d.strip_prefix(base)
+                .and_then(|m| m.strip_prefix('.'))
+                .and_then(|m| m.strip_prefix(name))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+        };
+        let collection = base.rsplit('.').next().unwrap_or(base);
+        let member = catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
+            || catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && members.contains(&name));
+        let ident = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+        if !ident || !(member || catalog::DOM_DOCUMENTS.iter().any(property)) {
             return;
         }
-        dom.truncate(before.len());
-        self.append_dom(".");
-        self.append_dom(name);
+        self.path.truncate(self.path.len() - 2);
+        self.chars = self.chars.saturating_sub(2);
+        self.last_change = false;
+        for s in [".", name] {
+            self.append(s, cap);
+        }
+    }
+
+    /// The call that ends the chain is of the member `name`, which a string literal in brackets
+    /// named: `[]()` becomes `.name()`.
+    fn name_call(&mut self, name: &str, cap: usize) {
+        if self.cut || !self.path.ends_with("[]()") {
+            return;
+        }
+        self.path.truncate(self.path.len() - 4);
+        self.chars = self.chars.saturating_sub(4);
+        for s in [".", name, "()"] {
+            self.append(s, cap);
+        }
     }
 }
 
@@ -606,8 +599,6 @@ struct Catch {
 struct Saved {
     /// The member chain assigned to it.
     chain: Option<String>,
-    /// The document-model form of the saved chain when it differs from the shown path.
-    dom: Option<String>,
     /// It held a File or Folder object.
     file: bool,
     /// It held a Folder object.
@@ -687,9 +678,6 @@ struct Analyzer<'s, 'a, 'l> {
     shadowed: [bool; 4],
     /// Variables assigned from a member chain, and the chain.
     bound: HashMap<String, String>,
-    /// For a variable in `bound`, the chain as the document model reads it ([`Chain::dom`]) when it
-    /// differs from the chain shown.
-    bound_dom: HashMap<String, String>,
     /// Variables holding a File or Folder object.
     files: HashSet<String>,
     /// The variables in `files` holding a Folder object whatever the path names ([`Held::File`]).
@@ -790,7 +778,6 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             suspend: false,
             shadowed: [false; 4],
             bound: known.bound.clone(),
-            bound_dom: known.bound_dom.clone(),
             files: known.files.clone(),
             folders: known.folders.clone(),
             // A variable of the same name as a property a member assignment writes may be that
@@ -920,10 +907,16 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
     // ---------- member chains ----------
 
+    /// The most characters a member chain holds while it is read: [`crate::Limits::echo`], and at least
+    /// [`CHAIN_CHARS`], so a short echo limit cuts only the chains the report lists.
+    fn chain_cap(&self) -> usize {
+        self.acc.limits.echo.max(CHAIN_CHARS)
+    }
+
     /// Whether the active chain takes `t` (a `.`, a member's name, `[` or `(`); any other token ends
     /// it.
     fn continue_chain(&mut self, t: &Sig<'s>) -> bool {
-        let cap = self.acc.limits.echo;
+        let cap = self.chain_cap();
         let Some(c) = self.active.as_mut() else { return false };
         if c.after_dot {
             c.after_dot = false;
@@ -958,11 +951,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         } else {
             return false;
         };
-        let mut c = Chain::new(root, bare, t.line);
-        if let Some(dom) = self.bound_dom.get(t.text).filter(|_| self.bound.contains_key(t.text)) {
-            c.dom = Some(dom.clone());
-        }
-        self.active = Some(c);
+        self.active = Some(Chain::new(root, bare, t.line));
         true
     }
 
@@ -1000,28 +989,23 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             && g.id == id
             && matches!(g.operand, Operand::Chain)
         {
-            g.operand = Operand::Done(Held::Chain { path: c.path.clone(), dom: c.dom.clone() });
+            g.operand = Operand::Done(Held::Chain(c.path.clone()));
         }
         if let Some(name) = c.assign {
             let ends = ending.is_none_or(ends_value);
             if ends && !key {
-                self.bind(name, c.path, c.dom);
+                self.bind(name, c.path);
             } else {
                 self.unbind(&name);
             }
         }
     }
 
-    /// `name` holds the chain `path`, which the document model reads as `dom` when that differs.
-    fn bind(&mut self, name: String, path: String, dom: Option<String>) {
+    fn bind(&mut self, name: String, path: String) {
         self.files.remove(&name);
         self.folders.remove(&name);
         self.writers.remove(&name);
-        self.bound_dom.remove(&name);
         if self.bound.contains_key(&name) || self.acc.room(self.bound.len()) {
-            if let Some(dom) = dom.filter(|d| *d != path) {
-                self.bound_dom.insert(name.clone(), dom);
-            }
             self.bound.insert(name, path);
         }
     }
@@ -1029,7 +1013,6 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// `name` holds a File or Folder object (`folder` for a Folder object whatever the path names).
     fn hold_file(&mut self, name: String, folder: bool) {
         self.bound.remove(&name);
-        self.bound_dom.remove(&name);
         self.folders.remove(&name);
         self.writers.remove(&name);
         if !folder && !self.maybe_files.contains(&name) {
@@ -1149,7 +1132,6 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         let shadowed = catalog::DOM_ROOTS.iter().position(|r| *r == name).and_then(|i| self.shadowed.get(i).copied());
         Saved {
             chain: self.bound.get(name).cloned(),
-            dom: self.bound_dom.get(name).cloned(),
             file: self.files.contains(name),
             folder: self.folders.contains(name),
             maybe_file: self.maybe_files.contains(name),
@@ -1163,12 +1145,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// `name` holds `saved` again.
     fn restore(&mut self, name: String, saved: Saved) {
         self.acc.steps = self.acc.steps.saturating_add(1);
-        self.bound_dom.remove(&name);
         match saved.chain {
             Some(chain) => {
-                if let Some(dom) = saved.dom {
-                    self.bound_dom.insert(name.clone(), dom);
-                }
                 self.bound.insert(name.clone(), chain);
             }
             None => {
@@ -1250,7 +1228,6 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     fn empty(&mut self, name: &str) {
         self.make_own(name);
         self.bound.remove(name);
-        self.bound_dom.remove(name);
         self.files.remove(name);
         self.folders.remove(name);
         self.writers.remove(name);
@@ -1336,17 +1313,14 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                     }
                     if self.suspended.last().is_some_and(|c| c.wait == self.depth()) {
                         self.active = self.suspended.pop();
-                        // `app['activeDocument']` reads as `app.activeDocument` in the chain's
-                        // `dom`. A key longer than `DOM_KEY_MAX` characters is not read whole.
+                        // `app['activeDocument']`: a string literal in the brackets names a member.
                         if t.text == "]"
                             && is(self.h[1], "[")
-                            && let Some(s) = self.h[0].filter(|s| s.kind == T::Str)
+                            && let Some(name) = self.h[0].filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 32))
                         {
-                            let name = unquote(s.text, DOM_KEY_MAX + 1);
-                            if name.chars().count() <= DOM_KEY_MAX
-                                && let Some(c) = self.active.as_mut()
-                            {
-                                c.named_index(&name);
+                            let cap = self.chain_cap();
+                            if let Some(c) = self.active.as_mut() {
+                                c.name_index(&name, cap);
                             }
                         }
                     }
@@ -1454,7 +1428,6 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         let Some(c) = self.catches.get_mut(i) else { return };
         let empty = Saved {
             chain: None,
-            dom: None,
             file: false,
             folder: false,
             maybe_file: false,
@@ -1799,7 +1772,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     fn settle(&mut self, g: Group, ends: bool) {
         let complete = (g.closed || g.bare) && ends;
         match g.operand {
-            Operand::Done(Held::Chain { path, dom }) if complete => self.bind(g.name, path, dom),
+            Operand::Done(Held::Chain(path)) if complete => self.bind(g.name, path),
             Operand::Done(Held::File { folder }) | Operand::FileName { new: true, folder } if complete => self.hold_file(g.name, folder),
             _ => self.unbind(&g.name),
         }
@@ -1887,13 +1860,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         // A variable that any assignment gave a value that may be a File object leaves as one.
         let folders = self.folders.iter().filter(|name| self.folder(name)).cloned().collect();
-        let known = Known {
-            bound: std::mem::take(&mut self.bound),
-            bound_dom: std::mem::take(&mut self.bound_dom),
-            files: std::mem::take(&mut self.files),
-            folders,
-            unsure: self.unsure,
-        };
+        let known = Known { bound: std::mem::take(&mut self.bound), files: std::mem::take(&mut self.files), folders, unsure: self.unsure };
         (std::mem::take(&mut self.includes), module, known)
     }
 }

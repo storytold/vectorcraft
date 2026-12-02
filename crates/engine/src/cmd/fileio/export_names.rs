@@ -110,16 +110,55 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
     Ok(merge(out, extra))
 }
 
+/// An error when two of `paths` are the same file. A link that leads nowhere is compared by the file
+/// its write creates; another path whose real path cannot be found (a folder that may not be read)
+/// is compared as written, and its write then reports its own error.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut targets = std::collections::HashSet::new();
     for path in paths {
-        let real = crate::file_access::resolve(path).map_err(EngineError::Other)?;
+        let real = crate::file_access::resolve(path)
+            .ok()
+            .or_else(|| dangling_target(path))
+            .or_else(|| std::path::absolute(path).ok())
+            .unwrap_or_else(|| std::path::PathBuf::from(path));
         if !targets.insert(real) {
             return Err(EngineError::Other("output destinations resolve to the same file".into()));
         }
     }
     Ok(())
+}
+
+/// The file a write to `path` creates when `path` is a link (or a chain of at most 40 links) that
+/// leads to a file that does not exist yet.
+#[cfg(not(target_arch = "wasm32"))]
+fn dangling_target(path: &str) -> Option<std::path::PathBuf> {
+    let mut at = std::path::PathBuf::from(path);
+    let mut followed = false;
+    for _ in 0..40 {
+        if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            break;
+        }
+        let next = std::fs::read_link(&at).ok()?;
+        at = match at.parent() {
+            Some(parent) if next.is_relative() => parent.join(next),
+            _ => next,
+        };
+        followed = true;
+    }
+    if !followed {
+        return None;
+    }
+    // Resolved as the primary destination is; a name that is not UTF-8 keeps its bytes, with its
+    // folder's links followed.
+    match at.to_str() {
+        Some(text) => crate::file_access::resolve(text).ok(),
+        None => {
+            let folder = std::fs::canonicalize(at.parent()?).ok()?;
+            Some(folder.join(at.file_name()?))
+        }
+    }
+    .or_else(|| std::path::absolute(&at).ok())
 }
 
 /// `a` with the fields of `b`.

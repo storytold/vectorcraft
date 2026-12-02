@@ -10,3 +10,7 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
+
+# The files of other crates that this crate compiles, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/text/build/web_fonts.rs"]

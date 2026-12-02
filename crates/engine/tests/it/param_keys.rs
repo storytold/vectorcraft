@@ -170,7 +170,8 @@ fn effect_params_no_longer_taken_still_replay_and_open() {
 }
 
 /// An effect's `color` that the effect can't read (a string `Color::from_hex` doesn't read, an
-/// `[r, g, b]` without three numbers, an object that isn't a color, `null`) is refused by
+/// `[r, g, b]` without three numbers, an object that isn't a color, `null`, a color with a component
+/// too large to store) is refused by
 /// `effect.apply`, `appearance.addEffect` and `effect.setParams` themselves, not only by the check,
 /// and the document and its undo history stay as they were. The forms the effect reads pass. A
 /// document saved with an unreadable color still opens with it.
@@ -186,7 +187,16 @@ fn an_effect_color_it_cannot_draw_is_refused() {
     };
     let before = state(&s);
     let why = "`color` must be a #rrggbb color";
-    for bad in [json!("not-a-color"), json!("#ff00"), json!([1, 0]), json!(["#ff0000", 0, 0]), json!({"gray": 50}), json!(null)] {
+    for bad in [
+        json!("not-a-color"),
+        json!("#ff00"),
+        json!([1, 0]),
+        json!(["#ff0000", 0, 0]),
+        json!({"gray": 50}),
+        json!(null),
+        json!([1e300, 0, 0]),
+        json!({"model": "rgb", "r": 0, "g": 1e300, "b": 0}),
+    ] {
         for (cmd, params) in [
             ("effect.setParams", json!({"index": 0, "params": {"color": bad}})),
             ("effect.apply", json!({"effect": "stylize.outerGlow", "params": {"color": bad}})),
