@@ -739,6 +739,8 @@ fn linked_pages_read_the_file_once_and_a_blank_page_keeps_its_crop_box() {
     let art = || PdfPage::new(100.0, 50.0, "1 0 0 rg 10 10 20 20 re f");
     write(&src, &pdf(&[art(), PdfPage::new(80.0, 40.0, ""), art()], None));
     let mut s = Session::new();
+    // A freed buffer that had the blob's address may have been read before, in another test.
+    let mark = vectorcraft_pdf::read_mark();
     s.execute("document.open", &json!({"path": src, "linkPages": true, "cropTo": "bounding"})).unwrap();
     let d = &s.doc().unwrap().doc;
     let boards: Vec<Rect> = d.artboards.iter().map(|a| a.rect).collect();
@@ -748,7 +750,7 @@ fn linked_pages_read_the_file_once_and_a_blank_page_keeps_its_crop_box() {
     // The pages are read from the one copy every page's blob keeps: a page that read the file
     // again would count here.
     let blob = d.images.values().next().map(|b| b.bytes.clone()).unwrap();
-    assert_eq!(vectorcraft_pdf::reads_of(&blob), 0, "the pages are read from the file read once");
+    assert_eq!(vectorcraft_pdf::reads_of_since(&blob, mark), 0, "the pages are read from the file read once");
 }
 
 #[test]

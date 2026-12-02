@@ -59,6 +59,12 @@ pub(crate) fn copy_value(ui: &mut Ui, label: &str, value: &str, mono: bool) -> b
 /// The same guarded full-value copy for an already shown readout. An elided path remains
 /// static text: selection indices must describe the text actually shown by the framework.
 pub(crate) fn copy_shown(ui: &mut Ui, shown: &egui::Response, value: &str) -> bool {
+    // A container's measuring run shows the readout in an invisible sizing pass before the frame's real run, with the
+    // same id and the same input. It neither copies nor reads or clears the remembered press: clearing it there would
+    // leave the real run's release without its press.
+    if ui.is_sizing_pass() {
+        return false;
+    }
     // The click's own position and keys: a move or a key change after the release in the same
     // frame leaves the pointer and the held keys elsewhere. A frame with more than one release
     // copies nothing, since the click flags below do not say which release they describe.
@@ -944,7 +950,7 @@ mod tests {
             app.canvas.doc_info.clone().unwrap().1
         };
         let all = shown(&mut app, "");
-        assert!(all["pathArea"].as_f64().is_some_and(|a| a > 0.0), "{}", all["pathArea"]);
+        assert!(all["pathArea"].as_f64().is_some_and(|a| (a - 200.0).abs() < 1e-6), "{}", all["pathArea"]);
         assert!(Arc::ptr_eq(&all, &shown(&mut app, "objects")), "Objects reuses All Categories' result");
         for category in ["document", "fonts"] {
             let other = shown(&mut app, category);

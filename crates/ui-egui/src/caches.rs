@@ -81,6 +81,9 @@ pub struct CanvasCache {
     /// The Hand, Zoom and Rotate View tools the Space key and its chords lend the canvas, between
     /// passes; the tool adapter takes it out for its call and puts it back.
     pub momentary: Option<craft::ui::canvas::Momentary>,
+    pub hand: Option<craft::ui::canvas::HandTool>,
+    /// The selected Zoom tool keeps its press and drag rectangle between canvas passes.
+    pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
     /// Measure Type by Glyph Bounds).
     pub selection_box: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<vectorcraft_doc::OrientedBox>)>,

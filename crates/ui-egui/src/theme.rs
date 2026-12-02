@@ -166,10 +166,14 @@ const SIZES: &[u8] = br#"{
         "size.page.button_side": 16,
         "size.page.link": 24
     },
+    "comfortable": {
+        "size.icon.lg": 26
+    },
     "compact": {
         "size.control.md": 26,
         "size.button": 24,
         "size.icon.glyph_md": 16,
+        "size.icon.lg": 24,
         "size.rail.width": 38,
         "size.dock.column": 310,
         "size.bar.column": 14,
@@ -214,13 +218,16 @@ pub fn mono(size: f32) -> FontId {
 mod tests {
     use super::*;
 
-    /// The saved strings are what Preferences and old settings files hold.
+    /// Preferences saves a brightness by its id, and old settings files hold its label, in any
+    /// case; any other text is not a brightness.
     #[test]
-    fn brightness_roundtrip() {
-        for b in Brightness::ALL {
-            assert_eq!(Brightness::parse(b.id()), Some(b));
-            assert_eq!(Brightness::parse(b.label()), Some(b));
-        }
+    fn brightness_reads_saved_ids_and_old_labels() {
+        assert_eq!(Brightness::MediumDark.id(), "mediumDark", "the id Preferences saves");
+        assert_eq!(Brightness::parse("mediumDark"), Some(Brightness::MediumDark));
+        assert_eq!(Brightness::parse("Medium Light"), Some(Brightness::MediumLight));
+        assert_eq!(Brightness::parse("LIGHT"), Some(Brightness::Light));
+        assert_eq!(Brightness::parse("medium"), None);
+        assert_eq!(Brightness::parse(""), None);
     }
 
     /// A size `app_sizes` cannot read is only logged and dropped, which brings the pill buttons back unnoticed.
