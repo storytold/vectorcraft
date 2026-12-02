@@ -770,6 +770,24 @@ fn windows_paper_sizes_that_share_a_name_are_all_listed() {
 
 struct WindowsForms(&'static str);
 
+#[test]
+fn shared_driver_forms_keep_preset_keys_and_distinguish_precise_sizes() {
+    let rows = [("Custom", 288.0, 432.0), ("Custom", 361.15, 648.0), ("Card", 288.11, 432.0), ("Card", 288.32, 432.0)];
+    let choices =
+        |rows: &[(&str, f64, f64)]| crate::print::windows_driver_papers(rows.iter().map(|&(label, width, height)| (label.to_owned(), width, height)));
+    let papers = choices(&rows);
+    assert_eq!(papers.len(), 4);
+    assert_eq!(papers[0].key, "Custom\t400x600");
+    assert_eq!(papers[1].key, "Custom\t502x900");
+    assert_ne!(papers[2].key, papers[3].key);
+    let mut reversed = rows;
+    reversed.reverse();
+    let reordered = choices(&reversed);
+    for (a, b) in papers.iter().zip(reordered.iter().rev()) {
+        assert_eq!(a.key, b.key);
+    }
+}
+
 impl PrintService for WindowsForms {
     fn printers(&mut self) -> Vec<Printer> {
         vec![Printer::new("Forward").is_default(true), Printer::new("Reverse")]

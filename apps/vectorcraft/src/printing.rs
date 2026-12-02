@@ -152,15 +152,8 @@ mod system {
     pub fn papers(printer: &str) -> Vec<Paper> {
         #[cfg(windows)]
         {
-            // The name goes in as an environment variable, never into the script's text.
-            const SCRIPT: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Drawing; $s = New-Object System.Drawing.Printing.PrinterSettings; \
-                $s.PrinterName = $env:VC_PRINTER; foreach ($p in $s.PaperSizes) { \"$($p.RawKind)`t$($p.PaperName)`t$($p.Width)`t$($p.Height)\" }";
-            use std::os::windows::process::CommandExt as _;
-            // CREATE_NO_WINDOW: no console window opens over the app.
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let mut command = Command::new("powershell.exe");
-            command.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]).env("VC_PRINTER", printer).creation_flags(CREATE_NO_WINDOW);
-            paper_output(&mut command).map(|out| vectorcraft_ui_egui::print::windows_papers(&String::from_utf8_lossy(&out))).unwrap_or_default()
+            let forms = craft::print::printer_papers(printer);
+            vectorcraft_ui_egui::print::windows_driver_papers(forms.into_iter().map(|form| (form.name, form.width, form.height)))
         }
         #[cfg(not(windows))]
         {
@@ -258,6 +251,7 @@ mod system {
         })
     }
     /// Drain output while polling the child, and stop discovery after ten seconds.
+    #[cfg(not(windows))]
     fn paper_output(command: &mut Command) -> Option<Vec<u8>> {
         use std::io::Read as _;
         use std::process::Stdio;

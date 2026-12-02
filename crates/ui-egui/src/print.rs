@@ -153,26 +153,41 @@ pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
 /// listed again with another size stays in the list, keyed by its name and size, and every size of that name
 /// shows its size in inches after the name; one listed again with the same size is left out.
 pub fn windows_papers(out: &str) -> Vec<Paper> {
-    let mut papers: Vec<Paper> = Vec::new();
-    for line in out.lines() {
+    let forms = out.lines().filter_map(|line| {
         let fields: Vec<&str> = line.trim_end_matches('\r').split('\t').map(str::trim).collect();
-        let [key, label, w, h] = fields[..] else { continue };
-        let (Ok(w), Ok(h)) = (w.parse::<f64>(), h.parse::<f64>()) else { continue };
-        if !key.is_empty() {
-            let label = if label.is_empty() { key } else { label };
-            let (width, height) = (w * 0.72, h * 0.72);
-            let key = format!("{label}\t{w}x{h}");
-            push_paper(&mut papers, Paper { key, label: label.into(), width, height });
-        }
+        let [kind, label, width, height] = fields[..] else { return None };
+        let width = width.parse::<f64>().ok()? * 0.72;
+        let height = height.parse::<f64>().ok()? * 0.72;
+        let label = if label.is_empty() { kind } else { label };
+        (!kind.is_empty()).then(|| (label.to_owned(), width, height))
+    });
+    windows_driver_papers(forms)
+}
+
+/// Convert named driver forms in points into the choices shown by the Windows print dialog.
+pub fn windows_driver_papers(forms: impl IntoIterator<Item = (String, f64, f64)>) -> Vec<Paper> {
+    let mut papers = Vec::new();
+    for (label, width, height) in forms {
+        let key = format!("{label}\t{width}x{height}");
+        push_paper(&mut papers, Paper { key, label, width, height });
     }
     // Sizes that share a name show their size in inches after it.
     // A shown name that is still another paper's gets a number after it.
-    let names: Vec<String> = papers.iter().map(|p| p.key.split('\t').next().unwrap_or_default().to_string()).collect();
+    let names: Vec<String> = papers.iter().map(|p| p.key.rsplit_once('\t').map_or(p.label.as_str(), |(name, _)| name).to_owned()).collect();
+    // Older presets identify same-name forms by dimensions in hundredths of an inch.
+    let legacy_keys: Vec<String> =
+        papers.iter().zip(&names).map(|(p, name)| format!("{name}\t{}x{}", (p.width / 0.72).round(), (p.height / 0.72).round())).collect();
     let inches = |pt: f64| (pt / 0.72).round() / 100.0;
     for i in 0..papers.len() {
         if names.iter().filter(|n| **n == names[i]).count() < 2 {
             papers[i].key = names[i].clone();
             continue;
+        }
+        if legacy_keys.iter().filter(|key| **key == legacy_keys[i]).count() == 1 {
+            papers[i].key = legacy_keys[i].clone();
+        } else {
+            // Distinct forms can round to the same legacy size. Keep their precise point dimensions.
+            papers[i].key.push_str("pt");
         }
         let p = &papers[i];
         let suffix = format!(" ({} x {} {})", inches(p.width), inches(p.height), tl!("in"));
