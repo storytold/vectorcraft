@@ -444,6 +444,42 @@ fn a_paper_keyword_another_printer_lists_at_another_size_becomes_a_custom_size()
     assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(153.0), Some(243.0)), "{f}");
 }
 
+/// Two printers list a paper named Wide: Near at 611.2 × 792 points, Far at 611.6 × 792, within half a point of Letter.
+struct NearLetter;
+
+impl PrintService for NearLetter {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Near").is_default(true), Printer::new("Far")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(Jobs::default()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        let width = if printer == "Far" { 611.6 } else { 611.2 };
+        Papers::Ready(vec![crate::print::Paper { key: "Wide".into(), label: "Wide".into(), width, height: 792.0 }])
+    }
+}
+
+#[test]
+fn a_kept_paper_the_new_printer_lists_at_a_built_in_size_becomes_that_size() {
+    let services = Services { print: Some(Box::new(NearLetter)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Wide"));
+    pump(&mut app);
+    // Far's Wide is within half a point of Near's and of Letter, and its Size list offers it as Letter.
+    set(&mut app, "printer", json!("Far"));
+    pump(&mut app);
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "letter", "{f}");
+    assert!(try_set(&mut app, "media", json!("printer:Wide")).is_err(), "the Size list offers Letter in its place");
+}
+
 /// Card lists a CR80 card; Twin's driver answers with the same CR80 once `ready` is set.
 struct PendingTwin(Rc<Cell<bool>>);
 

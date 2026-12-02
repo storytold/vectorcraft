@@ -512,24 +512,29 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         ctx.request_repaint();
     }
     // A paper the new printer doesn't list, or lists under the same keyword at another size, becomes a custom size of
-    // the same Width and Height.
+    // the same Width and Height. One the new printer lists at the size of one of the dialog's own papers becomes that
+    // paper, the choice the new list offers for it.
     if papers_changed
         && media.starts_with(PRINTER_PAPER)
-        && let Some(s) = on(dialogs, |p| {
+        && let Some((id, s)) = on(dialogs, |p| {
             let fields = p.fields_mut();
-            if printer_paper(fields, &open.papers.1).is_some_and(|new| chosen.as_ref().is_none_or(|old| same_size(old, new))) {
-                return None;
+            if let Some(new) = printer_paper(fields, &open.papers.1)
+                && chosen.as_ref().is_none_or(|old| same_size(old, new))
+            {
+                let own = own_media_of(new)?;
+                fields.set("media", own.id());
+                return Some((own.id().to_string(), settings(fields)));
             }
             if let Some(paper) = &chosen {
                 fields.set("width", paper.width);
                 fields.set("height", paper.height);
             }
             fields.set("media", Media::Custom.id());
-            Some(settings(fields))
+            Some((Media::Custom.id().to_string(), settings(fields)))
         })
         .flatten()
     {
-        media = Media::Custom.id().to_string();
+        media = id;
         d.settings = s;
     }
     if papers_changed || (!media.is_empty() && !open.media.contains(&media)) {
