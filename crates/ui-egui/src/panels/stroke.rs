@@ -411,6 +411,7 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let editor = StrokeEditor::new(tl!("Stroke"), Bind::given(style.clone()))
         .sections(StrokeSections::PANEL | StrokeSections::DASH_ALIGN)
         .closed(mixed.can_align)
+        .caps_on_closed(true)
         .mixed(&mixed_of(&mixed))
         .host_labels(true);
     let output = editor.show(ui);
