@@ -3106,9 +3106,9 @@ fn classes(link: &Link) -> Vec<HostClass> {
     document.extend(text::styles::doc_members(l));
     document.extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer"].into_iter().map(|m| later(l, "Document", m)));
     document.extend(variables::document_members(l));
-    document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
     document.extend(save_open::document_members(l));
     document.extend(print::document_members(l));
+    document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
     classes.push(class("Document", None, document, None));
     classes.push(class(
         "Views",

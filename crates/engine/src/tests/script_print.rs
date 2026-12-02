@@ -684,18 +684,6 @@ fn options_that_are_not_available_throw() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// `reflect` lists the options a script can set and leaves out the ones that take only their default.
-#[test]
-fn reflect_leaves_out_options_that_are_not_available() {
-    let base = folder("reflect");
-    let mut s = session(&base);
-    let script = "var o = new PrintOptions(), j = new PrintJobOptions(); \
-                  vc.log(String(o.reflect.find('printerName'))); vc.log(String(j.reflect.find('name'))); \
-                  vc.log(String(o.reflect.find('printPreset') != null)); vc.log(String(j.reflect.find('copies') != null));";
-    assert_eq!(logged(&mut s, &base, script), json!(["null", "null", "true", "true"]));
-    let _ = std::fs::remove_dir_all(base);
-}
-
 /// A panic while `print` has the fence open for `file.print` closes it again for the next run.
 #[test]
 fn a_panic_while_printing_leaves_the_fence_closed() {

@@ -1238,11 +1238,7 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
                 create(&h, index)
             });
             let mut members = vec![("typename".to_string(), super::typename_of(c.name), typed("string"))];
-            // `reflect` leaves out a property that is not mapped: it takes only its default.
-            members.extend(c.fields.iter().enumerate().map(|(i, field)| {
-                let info = MemberInfo { unavailable: !field.mapped, ..field_info(field) };
-                (field.name.to_string(), property(link, index, i), info)
-            }));
+            members.extend(c.fields.iter().enumerate().map(|(i, field)| (field.name.to_string(), property(link, index, i), field_info(field))));
             HostClass { construct: Some(construct), ..class(c.name, None, members, None) }
         })
         .collect();
