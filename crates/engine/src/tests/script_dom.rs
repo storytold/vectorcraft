@@ -186,6 +186,58 @@ fn page_item_size_and_position_setters_measure_type_in_a_back_document_after_the
     assert_eq!(s.active().unwrap().uid, front, "the front document stays in front");
 }
 
+/// The getters measure type in a document in the back as the setters do, so assigning an item's
+/// own width, height, left, top or position back to it changes nothing and makes no undo step,
+/// and for an object without type the document is not switched to.
+#[test]
+fn page_item_geometry_read_from_a_back_document_assigns_back_without_a_change() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    rect(&mut s, 200.0, 20.0, 30.0, 40.0);
+    let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Wide type here", "size": 40})).unwrap()["id"].as_u64().unwrap());
+    let uid = s.active().unwrap().uid;
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let front = s.active().unwrap().uid;
+    let back = |s: &Session| s.documents().iter().find(|d| d.uid == uid).map_or(0, |d| d.history.undo.len());
+    let steps = back(&s);
+    let sets = ["t.width = t.width;", "t.height = t.height;", "t.left = t.left;", "t.top = t.top;", "t.position = t.position;"];
+    for (kind, set) in sets.iter().flat_map(|set| [("TextFrame", set), ("PathItem", set)]) {
+        let st = s.document_mut(uid).unwrap();
+        if let Some(NodeKind::Text(t)) = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).map(|n| &mut n.kind) {
+            t.cached_bounds = None;
+            t.cached_baselines.clear();
+        }
+        // A switch to the back document and back again would stamp the front document anew.
+        let stamp = s.active().unwrap().activated;
+        let out = log(
+            &mut s,
+            &format!(
+                "var p = app.documents[1].pageItems, t = p[0].typename == '{kind}' ? p[0] : p[1];\
+                 var w = t.width, x = t.left; {set} vc.log(t.width - w); vc.log(t.left - x);"
+            ),
+        );
+        assert_eq!(out.len(), 2, "{kind} {set}");
+        for d in &out {
+            assert!(d.as_f64().unwrap().abs() < 1e-6, "{kind} {set} moved or resized the item by {d}");
+        }
+        assert_eq!(back(&s), steps, "{kind} {set} made an undo step");
+        if kind == "PathItem" {
+            assert_eq!(s.active().unwrap().activated, stamp, "{set} switched documents");
+        }
+    }
+    assert_eq!(s.active().unwrap().uid, front, "the front document stays in front");
+    let st = s.document_mut(uid).unwrap();
+    if let Some(NodeKind::Text(t)) = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).map(|n| &mut n.kind) {
+        t.cached_bounds = None;
+        t.cached_baselines.clear();
+    }
+    let in_back = log(&mut s, "vc.log(app.documents[1].pageItems[0].width);");
+    let index = s.documents().iter().position(|d| d.uid == uid).unwrap();
+    s.execute("document.activate", &json!({"index": index})).unwrap();
+    let in_front = log(&mut s, "vc.log(app.activeDocument.pageItems[0].width);");
+    assert_eq!(in_back, in_front, "the width read in the back is the width read in front");
+}
+
 /// `controlBounds` holds a curve's handles, which reach past the curve; for a rectangle it is the
 /// visible bounds.
 #[test]
