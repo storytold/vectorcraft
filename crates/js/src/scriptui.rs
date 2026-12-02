@@ -1944,6 +1944,12 @@ fn deliver(i: &mut Interp, answer: Value) -> JsResult<Value> {
             if !live_in(i, &desc, at)? {
                 return Ok(Value::Undefined);
             }
+            // A getter read later in the description may have disabled or hidden the control or a
+            // container above it after the description recorded it: read the states again without
+            // running a getter, and drop the event unless they are all live.
+            if !live_now(i, &desc, &held, at)? || !still_takes(i, win, ev, None)? || !holds_value(i, win, &held, at)? {
+                return Ok(Value::Undefined);
+            }
             set_slot(i, ev, "id", Value::Number(at as f64))?;
             take_event(i, win, nodes, ev, &event, None)?;
         }
@@ -1972,6 +1978,47 @@ fn live_in(i: &Interp, desc: &Value, at: usize) -> JsResult<bool> {
         };
     }
     Ok(false)
+}
+
+/// Whether the control at `at` in `held` (the description's controls, in its order) and every
+/// container above it, by the parents in `desc`, are enabled and visible as they are now, read
+/// without running a getter ([`plain_state`]).
+fn live_now(i: &Interp, desc: &Value, held: &[Value], at: usize) -> JsResult<bool> {
+    let Some(d) = desc.as_object() else { return Ok(false) };
+    let Some(nodes) = slot(i, d, "nodes")?.as_object() else { return Ok(false) };
+    let nodes = list_values(i, nodes)?;
+    let mut n = Some(at);
+    for _ in 0..=nodes.len() {
+        let Some(k) = n else { return Ok(true) };
+        let (Some(node), Some(o)) = (nodes.get(k).and_then(Value::as_object), held.get(k).and_then(Value::as_object)) else {
+            return Ok(false);
+        };
+        if !plain_state(i, o, "enabled")? || !plain_state(i, o, "visible")? {
+            return Ok(false);
+        }
+        n = match slot(i, node, "parent")? {
+            Value::Number(p) if p >= 0.0 && p < k as f64 => Some(p as usize),
+            _ => None,
+        };
+    }
+    Ok(false)
+}
+
+/// The state `name` of `o`, its own or the one its prototypes give, read without running a getter;
+/// `false` when a getter gives it or nothing does.
+fn plain_state(i: &Interp, o: ObjId, name: &str) -> JsResult<bool> {
+    Ok(match i.find_property(o, &key(name))? {
+        Some(Prop::Data { value, .. }) => value.truthy(),
+        _ => false,
+    })
+}
+
+/// Whether the palette `win` still holds the control at `at` in `held`.
+fn holds_value(i: &mut Interp, win: ObjId, held: &[Value], at: usize) -> JsResult<bool> {
+    match held.get(at).and_then(Value::as_object) {
+        Some(c) => holds(i, win, c),
+        None => Ok(false),
+    }
 }
 
 /// Whether the window `win` still takes the event `ev`: a dialog (`keep` is `Some`) always does,
@@ -2476,6 +2523,7 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
             stack.push((kid, index, depth + 1));
         }
     }
+    let in_palette = order.first().is_some_and(|(_, kind, _)| kind == "palette");
     let objects: Vec<Value> = order.iter().map(|(o, ..)| Value::Object(*o)).collect();
     i.temp_roots.extend(objects.iter().cloned());
     let mut nodes = Vec::with_capacity(order.len());
@@ -2506,8 +2554,13 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
             ("name".into(), Data::String(name.clone())),
             ("text".into(), Data::String(text.clone())),
         ];
-        let enabled = get(i, o, "enabled")?.truthy();
-        let visible = get(i, o, "visible")?.truthy();
+        // In a palette, the states are read without running a getter, and a state that a getter
+        // gives counts as off, as when an event for the control is delivered ([`plain_state`]).
+        let (enabled, visible) = if in_palette {
+            (plain_state(i, o, "enabled")?, plain_state(i, o, "visible")?)
+        } else {
+            (get(i, o, "enabled")?.truthy(), get(i, o, "visible")?.truthy())
+        };
         // A control is enabled and visible only while every container above it is.
         let (above_enabled, above_visible) = if *parent >= 0.0 { live.get(*parent as usize).copied().unwrap_or((true, true)) } else { (true, true) };
         live.push((enabled && above_enabled, visible && above_visible));
@@ -2605,19 +2658,47 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
         snapshot.push(listed);
         selections.push(selected);
     }
-    let target = |i: &mut Interp, name: &str, word: &str| -> JsResult<f64> {
-        let given = get(i, win, name)?;
-        if let Some(n) = objects.iter().position(|o| same(o, &given)) {
-            return Ok(n as f64);
+    // The default and cancel elements are read before the states below, since their getters may
+    // also change a control's state.
+    let given_def = get(i, win, "defaultElement")?;
+    i.temp_roots.push(given_def.clone());
+    let given_cancel = get(i, win, "cancelElement")?;
+    i.temp_roots.push(given_cancel.clone());
+    // A palette's states are read again once every getter above has run, since one may have
+    // changed a control's state after it was read.
+    if in_palette {
+        let mut live: Vec<(bool, bool)> = Vec::with_capacity(order.len());
+        for (n, (o, kind, parent)) in order.iter().enumerate() {
+            let (enabled, visible) = (plain_state(i, *o, "enabled")?, plain_state(i, *o, "visible")?);
+            let (above_enabled, above_visible) =
+                if *parent >= 0.0 { live.get(*parent as usize).copied().unwrap_or((true, true)) } else { (true, true) };
+            live.push((enabled && above_enabled, visible && above_visible));
+            if let Some(entry) = names.get_mut(n) {
+                entry.0 = kind == "button" && enabled && visible && above_enabled && above_visible;
+            }
+            if let Some(Data::Object(d)) = nodes.get_mut(n) {
+                for (field, value) in d.iter_mut() {
+                    match field.as_str() {
+                        "enabled" => *value = Data::Bool(enabled),
+                        "visible" => *value = Data::Bool(visible),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let target = |given: &Value, word: &str| -> f64 {
+        if let Some(n) = objects.iter().position(|o| same(o, given)) {
+            return n as f64;
         }
         if !matches!(given, Value::Undefined | Value::Null) {
-            return Ok(-1.0);
+            return -1.0;
         }
         let button = |by_name: bool| names.iter().position(|(c, n, t)| *c && (if by_name { n } else { t }).to_lowercase() == word);
-        Ok(button(true).or_else(|| button(false)).map_or(-1.0, |n| n as f64))
+        button(true).or_else(|| button(false)).map_or(-1.0, |n| n as f64)
     };
-    let def = target(i, "defaultElement", "ok")?;
-    let cancel = target(i, "cancelElement", "cancel")?;
+    let def = target(&given_def, "ok");
+    let cancel = target(&given_cancel, "cancel");
     if !lists_unchanged(i, &order, &snapshot, &selections)? || !tree_unchanged(i, &order, &tree)? || !texts_unchanged(i, &item_texts)? {
         return Ok(None);
     }

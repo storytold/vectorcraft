@@ -850,6 +850,39 @@ fn a_palette_click_is_dropped_when_a_getter_read_for_it_disables_its_button_or_a
 }
 
 #[test]
+fn a_palette_click_is_dropped_when_a_getter_read_after_its_button_disables_the_button_or_a_group_above() {
+    for disable in ["b.enabled = false;", "g.enabled = false;", "g.visible = false;"] {
+        let (mut r, _) = palette_realm(vec![palette_event(1.0, click(2))]);
+        r.run(&format!(
+            "var armed = false, log = []; var p = new Window('palette'); \
+             var g = p.add('group'); var b = g.add('button', undefined, 'Go'); b.onClick = function () {{ log.push('click'); }}; \
+             var label = p.add('statictext', undefined, 'L'); \
+             Object.defineProperty(label, 'text', {{get: function () {{ if (armed) {{ armed = false; {disable} }} return 'L'; }}}}); \
+             p.show(); armed = true;"
+        ))
+        .unwrap();
+        assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("".into()), "{disable}");
+    }
+    // A getter that gives the button's state, and disables it while it says the button is visible.
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(2))]);
+    r.run(
+        "var armed = false, log = []; var p = new Window('palette'); var g = p.add('group'); var b = g.add('button', undefined, 'Go'); \
+         b.onClick = function () { log.push('click'); }; p.add('statictext', undefined, 'L'); p.show(); \
+         Object.defineProperty(b, 'visible', {get: function () { b.enabled = false; return true; }}); b.enabled = true;",
+    )
+    .unwrap();
+    assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("".into()));
+    // Without a getter that disables anything, the same click runs its handler.
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(2))]);
+    r.run(
+        "var log = []; var p = new Window('palette'); var g = p.add('group'); var b = g.add('button', undefined, 'Go'); \
+         b.onClick = function () { log.push('click'); }; p.add('statictext', undefined, 'L'); p.show();",
+    )
+    .unwrap();
+    assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("click".into()));
+}
+
+#[test]
 fn a_palette_list_change_throws_when_an_item_s_text_comes_from_a_getter() {
     let (mut r, _) = palette_realm(vec![seen_list_change(0.0), seen_list_change(0.0)]);
     // The first item's getter gives `label`, which the second item's getter changes after the

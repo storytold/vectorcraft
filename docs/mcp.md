@@ -4090,7 +4090,9 @@ the same controls, handlers and limits:
   or close waits under what its scope and all the texts it commits allow. A text edited in several scopes
   goes under what all of them allow. A waiting click or change, and a text typed in a field, stay with their control when a
   run adds controls before it. A waiting event whose control is gone, or that its control can no longer take
-  because a handler disabled or hid it, is dropped. A list's change is dropped, with no error and no handler run,
+  because a handler, or a getter read while the palette is described for the event, disabled or hid it or a group
+  above it, is dropped. A palette's control or group whose `enabled`
+  or `visible` state a getter gives is shown disabled or hidden, and its events are dropped. A list's change is dropped, with no error and no handler run,
   when a script added or removed the list's items after the person chose and before the app put the change in
   line. Once the change waits in line, it ends its run with an error when a script added or removed the list's
   items, even if the list again holds the same texts, and when an item's text comes from a getter rather than a
