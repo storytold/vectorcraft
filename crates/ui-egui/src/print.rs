@@ -171,12 +171,14 @@ pub fn script_printers(app: &mut VectorcraftApp) -> Option<Printers> {
     Some(Printers::new(service.printers().into_iter().map(|p| (p.name, p.default)), for_printer))
 }
 
-/// Runs the engine command `id`. A `script.run` or `script.startup.run` started here lists the
-/// printers its first run may print to ([`script_printers`]), and only that run lists them; the
-/// runs `script.startup.run` queues list the same printers as they start
-/// ([`crate::script_runs::poll`]).
+/// Runs the engine command `id`. A `script.run`, or a `script.startup.run` whose reason is not
+/// `launch`, started here lists the printers its first run may print to ([`script_printers`]), and
+/// only that run lists them; the runs `script.startup.run` queues list the same printers as they
+/// start ([`crate::script_runs::poll`]). The startup scripts run at launch list no printers, so the
+/// first window does not wait on the print service.
 pub(crate) fn execute_listing_printers(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<Value, String> {
-    let listed = if matches!(id, "script.run" | "script.startup.run") { script_printers(app) } else { None };
+    let lists = id == "script.run" || (id == "script.startup.run" && params.get("reason").and_then(Value::as_str) != Some("launch"));
+    let listed = if lists { script_printers(app) } else { None };
     app.session.script_printers = listed.clone();
     let r = app.session.execute(id, params).map_err(|e| e.to_string());
     app.session.script_printers = None;
@@ -188,6 +190,9 @@ pub(crate) fn execute_listing_printers(app: &mut VectorcraftApp, id: &str, param
 
 /// The error for a script's jobs when the print service does not let scripts print.
 const NO_SCRIPT_PRINTING: &str = "Printing from scripts is not available here: the script's print jobs were not sent";
+
+/// The start of the status line for a script's print jobs that the desktop's worker failed to send.
+const SCRIPT_PRINT_FAILED: &str = "Printing from a script failed";
 
 /// Sends the jobs a script prepared, which the person approved, each to its printer. Every printer
 /// must still be one the service lists, by its exact name, or no job is sent. → `{sent}`, or
@@ -207,8 +212,24 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
             None,
             move |_| send_each(&mut |job| submit(job), &jobs).map(|notes| json!({ "notes": notes })),
             move |app, result| {
-                let notes = result?;
-                app.status(notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default());
+                let notes = result.inspect_err(|e| {
+                    let failure = format!("{SCRIPT_PRINT_FAILED}: {e}");
+                    let mut kept = app
+                        .ui
+                        .status_notes
+                        .take()
+                        .filter(|(status, notes)| *status == app.ui.status || notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)))
+                        .map(|(_, notes)| notes)
+                        .unwrap_or_default();
+                    kept.insert(0, failure.clone());
+                    io::show_with_notes(app, failure, kept);
+                })?;
+                let failed = app.ui.status_notes.clone().filter(|(_, notes)| notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)));
+                if let Some((status, kept)) = failed {
+                    io::show_with_notes(app, status, kept);
+                } else if !app.ui.status.starts_with(SCRIPT_PRINT_FAILED) {
+                    app.status(notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default());
+                }
                 Ok(json!({ "sent": count }))
             },
         );
