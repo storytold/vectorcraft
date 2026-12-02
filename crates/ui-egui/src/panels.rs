@@ -973,7 +973,7 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
                     // nothing else has written the status line since.
                     if shown_cmd != cmd {
                         app.ui.live_warning = Some((shown_cmd, sets, text));
-                    } else if app.ui.status_sets == sets &&app.ui.status == text {
+                    } else if app.ui.status_sets == sets && app.ui.status == text {
                         app.ui.status.clear();
                     }
                 }
