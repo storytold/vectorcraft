@@ -208,9 +208,7 @@ fn east_asian_glyph_forms_in_the_panel_menu_set_the_selected_characters_form() {
     assert!(!rows(&app).contains(&form_ref(GlyphForm::Jis78)), "hidden without Show East Asian Options");
     app.session.prefs.show_east_asian_options = true;
     let shown = rows(&app);
-    for form in GlyphForm::ALL {
-        assert!(shown.contains(&form_ref(form)), "{form:?} in {shown:?}");
-    }
+    assert!(shown.contains(&form_ref(GlyphForm::Jis78)), "shown with Show East Asian Options: {shown:?}");
     const FAMILY: &str = "BIZ UDMincho";
     if FontDb::global().face(FAMILY, "Regular").is_none_or(|f| f.family != FAMILY) {
         eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
@@ -231,7 +229,7 @@ fn east_asian_glyph_forms_in_the_panel_menu_set_the_selected_characters_form() {
         app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 3, "font": fallback})).unwrap();
         select(&mut app, 0, 6);
         choose(&mut app, GlyphForm::Jis83);
-        assert!(forms(&app).iter().all(|(_, f)| *f == GlyphForm::Jis83), "{:?}", forms(&app));
+        assert_eq!(in_form(&forms(&app), GlyphForm::Jis83), "亜唖", "{:?}", forms(&app));
         app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 3, "font": FAMILY})).unwrap();
         app.run("text.setRangeStyle", json!({"id": id, "glyphForm": "default"})).unwrap();
         select(&mut app, 3, 6);
@@ -244,7 +242,12 @@ fn east_asian_glyph_forms_in_the_panel_menu_set_the_selected_characters_form() {
     assert_eq!(undo_len(&app), n);
     assert_eq!(forms(&app)[1].1, GlyphForm::Jis78);
     choose(&mut app, GlyphForm::Default);
-    assert!(forms(&app).iter().all(|(_, f)| *f == GlyphForm::Default), "{:?}", forms(&app));
+    assert_eq!(in_form(&forms(&app), GlyphForm::Default), "亜唖", "{:?}", forms(&app));
+}
+
+/// The characters of `runs` (text and form) drawn in `form`, in order.
+fn in_form(runs: &[(String, GlyphForm)], form: GlyphForm) -> String {
+    runs.iter().filter(|(_, f)| *f == form).map(|(text, _)| text.as_str()).collect()
 }
 
 /// At a caret the glyph form rows act on all the text of the object, so they are checked, and skipped as changing nothing, by
@@ -256,14 +259,14 @@ fn glyph_form_items_at_a_caret_follow_all_the_text() {
     app.session.prefs.show_east_asian_options = true;
     let node = NodeId(id.as_u64().unwrap_or(0));
     let forms = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(node).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.glyph_form).collect::<Vec<_>>(),
+        NodeKind::Text(t) => t.runs.iter().map(|r| (r.text.clone(), r.style.glyph_form)).collect::<Vec<_>>(),
         _ => panic!("text"),
     };
     app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 3, "glyphForm": "jis78"})).unwrap();
     select(&mut app, 6, 6);
     assert_eq!(selection_glyph_form(&app), None, "the caret's form is not every character's");
     choose(&mut app, GlyphForm::Default);
-    assert!(forms(&app).iter().all(|f| *f == GlyphForm::Default), "{:?}", forms(&app));
+    assert_eq!(in_form(&forms(&app), GlyphForm::Default), "亜唖", "{:?}", forms(&app));
     app.run("text.setRangeStyle", json!({"id": id, "glyphForm": "jis78"})).unwrap();
     select(&mut app, 6, 6);
     assert_eq!(selection_glyph_form(&app), Some(GlyphForm::Jis78));

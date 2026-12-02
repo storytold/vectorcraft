@@ -2217,7 +2217,8 @@ mod tests {
         let ap = styled(&image, &look, &st, &paints).expect("an image takes one Warp");
         let ids: Vec<&str> = ap.effects.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["warp.arc"]);
-        assert!(ap.items.iter().all(|i| i.paint().is_none()), "{ap:?}");
+        // The image's own look: none of the look's fills and strokes.
+        assert!(ap.items.is_empty(), "{ap:?}");
         // Not on a path, nor on an image with an opacity mask.
         assert!(styled(&square(3, Paint::None), &look, &st, &paints).is_none());
         let mut masked = image.clone();
