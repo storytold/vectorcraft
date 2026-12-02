@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
 use vectorcraft_geom::{PathData, Point, Rect, SubPath, shapes};
 use vectorcraft_render::drawn_bounds_with;
 
@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Mark Bounds of Each",
         ["Object", "Plug-ins", "Arrange Tools"],
         None,
-        "{style?: \"corners\" (an L-shaped mark on each corner, its two legs running inward along the edges) | \"rectangle\" (a rectangle on the bounds) (\"corners\"), bounds?: \"geometric\" (strokes not counted) | \"visual\" (strokes, brush art and effects as drawn) (\"geometric\"), length?: pt 0.001..1000000 (10; corners: each leg's length, at most half the side it runs along), weight?: pt 0.01..1000 (1), color?: color (\"#ff0000\"; an RGB color takes the document's color mode)} draw marks on the bounds of each selected object (the top-level ones, at most 20000) as new art: a group of four corner marks, or one rectangle, with no fill and the stroke given, stacked directly above its object (above the outermost clip group or clipping sublayer that holds it, so the clip does not hide them). A clip group is measured by its clipping path and other groups by their members together. Guides, and objects without bounds such as empty groups, get no marks. The marks are selected; one undo step, and none when nothing gets marks (an error) → {ids: [the new marks…], count}",
+        "{style?: \"corners\" (an L-shaped mark on each corner, its two legs running inward along the edges) | \"rectangle\" (a rectangle on the bounds) (\"corners\"), bounds?: \"geometric\" (strokes not counted) | \"visual\" (strokes, brush art and effects as drawn) (\"geometric\"), length?: pt 0.001..1000000 (10; corners: each leg's length, at most half the side it runs along), weight?: pt 0.01..1000 (1), color?: color (\"#ff0000\"; an RGB color takes the document's color mode)} draw marks on the bounds of each selected object (the top-level ones, at most 20000) as new art: a group of four corner marks, or one rectangle, with no fill and the stroke given, stacked directly above its object (above the outermost clip group, clipping sublayer or live object that holds it: a blend, compound path, compound shape, Shaper group, Objects on Path group, Live Paint group, graph, flare, envelope, mesh, repeat or intertwine, so the clip does not hide them and the live object does not take them in; in isolation mode, marks that would go outside the isolated art are an error). A clip group is measured by its clipping path and other groups by their members together. Guides, and objects without bounds such as empty groups, get no marks. The marks are selected; one undo step, and none when nothing gets marks (an error) → {ids: [the new marks…], count}",
         has_selection,
         mark_bounds
     )]
@@ -75,18 +75,33 @@ fn corner_paths(r: Rect, length: f64) -> Vec<PathData> {
         .collect()
 }
 
-/// Where the marks of object `id` go: directly above it, or above the outermost clip group or
-/// clipping sublayer that holds it at any depth, which would otherwise clip them. A top-level layer
-/// with a clipping mask holds its marks too, since nothing lies outside it.
-fn anchor(d: &Document, id: NodeId) -> NodeId {
+/// Where the marks of object `id` go: directly above it, or above the outermost clip group,
+/// clipping sublayer or live object (a blend, compound path, compound shape, Shaper group, Objects on Path group,
+/// Live Paint group, graph, flare, envelope, mesh, repeat or intertwine) that holds it at any
+/// depth, which would otherwise clip them or take them in as one of its parts. A top-level layer
+/// with a clipping mask holds its marks too, since nothing lies outside it. `held` keeps each
+/// container's answer, so that siblings selected together look each container up once.
+fn anchor(d: &Document, id: NodeId, held: &mut HashMap<NodeId, bool>) -> NodeId {
     let (mut at, mut outermost) = (id, id);
     while let Some(up) = d.parent_of(at) {
-        if d.node(up).is_some_and(|n| n.clips()) && d.parent_of(up).is_some() {
+        let holds = *held.entry(up).or_insert_with(|| d.node(up).is_some_and(|n| n.clips() || !plain(n)) && d.parent_of(up).is_some());
+        if holds {
             outermost = up;
         }
         at = up;
     }
     outermost
+}
+
+/// Whether `n` is a layer or a group with no live role, which keeps new art as an ordinary member.
+fn plain(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
+        && !n.is_compound_shape()
+        && n.extras().shaper.is_none()
+        && n.extras().objects_on_path.is_none()
+        && n.extras().graph.is_none()
+        && n.extras().flare.is_none()
+        && !vectorcraft_tools::builder::is_live_paint(n)
 }
 
 fn mark_bounds(s: &mut Session, p: &Value) -> Result<Value> {
@@ -100,14 +115,21 @@ fn mark_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     if roots.len() > MAX_OBJECTS {
         return Err(bad(C, "too many objects selected (at most 20000)"));
     }
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let (d, isolation) = (&st.doc, st.isolation);
     let symbols = d.symbol_boxes();
     let mut marked: Vec<(NodeId, Rect)> = Vec::with_capacity(roots.len());
+    let mut held: HashMap<NodeId, bool> = HashMap::new();
     for id in roots {
         let Some(n) = d.node(id).filter(|n| !n.is_guide()) else { continue };
         let bounds = if visual { drawn_bounds_with(&symbols, n) } else { n.geometric_bounds_with(&symbols) };
         if let Some(r) = bounds.filter(|r| r.width() > FLAT || r.height() > FLAT) {
-            marked.push((anchor(d, id), r));
+            let at = anchor(d, id, &mut held);
+            // Marks placed outside the isolated art could not be selected or edited there.
+            if isolation.is_some_and(|iso| iso == at || !d.ancestry(at).is_some_and(|a| a.contains(&iso))) {
+                return Err(bad(C, "the marks would go outside the isolated art: exit isolation mode first"));
+            }
+            marked.push((at, r));
         }
     }
     if marked.is_empty() {

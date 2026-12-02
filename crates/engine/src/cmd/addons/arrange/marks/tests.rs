@@ -289,6 +289,45 @@ fn marks_go_outside_a_clipping_sublayer_but_stay_in_a_clipping_top_layer() {
 }
 
 #[test]
+fn marks_on_a_blend_key_or_compound_shape_operand_go_above_the_live_object() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let b = rect(&mut s, 60.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    s.execute("object.blend.make", &json!({})).unwrap();
+    let blend = s.doc().unwrap().selection.objects[0];
+    let layer = parent(&s, blend);
+    select(&mut s, &[a]);
+    let r = s.execute(COMMAND, &json!({})).unwrap();
+    let mark = ids_of(&r)[0];
+    assert_eq!(children(&s, blend), vec![a, b], "the blend keeps its keys");
+    assert_eq!(children(&s, layer), vec![blend, mark]);
+    assert!(near(marks_bounds(&s, mark), (0.0, 0.0, 20.0, 20.0)), "the key's own bounds");
+
+    let c = rect(&mut s, 100.0, 100.0, 30.0, 30.0);
+    let d = rect(&mut s, 110.0, 100.0, 30.0, 30.0);
+    select(&mut s, &[c, d]);
+    s.execute("object.compoundShape.make", &json!({"mode": "subtract"})).unwrap();
+    let shape = s.doc().unwrap().selection.objects[0];
+    select(&mut s, &[d]);
+    let r = s.execute(COMMAND, &json!({"style": "rectangle"})).unwrap();
+    let mark = ids_of(&r)[0];
+    assert_eq!(children(&s, shape), vec![c, d], "the compound shape keeps its operands");
+    let stack = children(&s, parent(&s, shape));
+    assert_eq!(stack.iter().position(|id| *id == mark), stack.iter().position(|id| *id == shape).map(|i| i + 1), "{stack:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // With the compound shape isolated, the marks could only go outside the isolated art: refused.
+    s.execute("object.isolate", &json!({"id": shape.0})).unwrap();
+    select(&mut s, &[d]);
+    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let refused = s.execute(COMMAND, &json!({})).unwrap_err().to_string();
+    assert!(refused.contains("outside the isolated art"), "{refused}");
+    assert_eq!(steps(&s), n, "no undo step");
+    assert!(*s.doc().unwrap().doc == *before);
+}
+
+#[test]
 fn flat_objects_get_lines_and_guides_and_empty_groups_none() {
     let mut s = session();
     let line = NodeId(s.execute("shape.line", &json!({"x1": 0, "y1": 50, "x2": 100, "y2": 50})).unwrap()["id"].as_u64().unwrap());
