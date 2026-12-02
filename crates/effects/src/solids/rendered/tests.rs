@@ -345,7 +345,8 @@ fn unshaded_surfaces_show_their_paint() {
     assert!(!lighting.shade);
     let image = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
     let center = pixel(&image, image.cols / 2, image.rows / 2);
-    assert!(center[..3].iter().zip([51u8, 128, 204]).all(|(a, b)| a.abs_diff(b) <= 1), "{center:?}");
+    let worst = center[..3].iter().zip([51u8, 128, 204]).map(|(a, b)| a.abs_diff(b)).max();
+    assert!(matches!(worst, Some(0..=1)), "{center:?}");
 }
 
 /// A face turned toward the light is lit more than one turned away from it, and a light straight
