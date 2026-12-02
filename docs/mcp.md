@@ -18169,7 +18169,7 @@ Result: `{ok, blanks, panels, hinges, holes, issues: [{severity, code, message, 
 no issue is an error. `message` is in English, and the Fold Lines panel shows it in the interface language. `ids` names
 the objects each issue is about. With `select: true`, those objects become the selection; when no issue names an
 object, the selection stays as it is. The Fold Lines panel's Check button runs the same check, shows a summary line
-(panels, hinges, errors and warnings) and lists the issues; clicking an issue or its Select button selects its objects.
+(panels, hinges, errors and warnings) and lists the issues; clicking an issue or choosing Select Affected Objects from its row menu selects its objects. Copy Finding copies the displayed message, including for issues that name no objects.
 The list is shown until the document changes.
 
 ```json
