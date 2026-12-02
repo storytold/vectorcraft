@@ -157,7 +157,8 @@ pub(crate) fn open_from_menu(app: &mut VectorcraftApp, id: &str) -> Option<Resul
     let open: fn(&mut VectorcraftApp) -> Result<Value, String> = match id {
         pathtools::set_corners::COMMAND => pathtools::set_corners::open,
         pathtools::dashes::COMMAND => pathtools::dashes::open,
-        pathtools::bridge::COMMAND => pathtools::bridge::open,
+        pathtools::COMMON_TANGENTS => pathtools::tangents::open,
+        pathtools::tangents::BRIDGE => pathtools::tangents::open_connected,
         pathtools::tangent_circle::COMMAND => pathtools::tangent_circle::open,
         typetools::COMMAND => typetools::open,
         typetools::font_sheet::COMMAND => typetools::font_sheet::open,
