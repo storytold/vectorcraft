@@ -1884,9 +1884,15 @@ fn remembered_layers(d: &Document, sources: &[Option<SourceLayer>], marks: &[boo
 /// it still where they were (by id) are kept. Below them, and in another document from the top,
 /// each name is matched among the layers inside the one above (the topmost of the same name whose
 /// layers match the most names, a shown and unlocked one first). The names left unmatched are
-/// made. A matched layer that is hidden or locked, or inside one that is, is an error, except the
-/// marks layer for a screen print marks group (`marks`).
+/// made. A matched layer that is hidden or locked, or inside one that is, is an error. A screen
+/// print marks group (`marks`) goes into the document's marks layer, locked or hidden as it is,
+/// when the document has one.
 fn remembered_layer(d: &Document, src: &SourceLayer, marks: bool, same_doc: bool) -> Result<Remembered> {
+    // A marks group goes into the document's marks layer when it has one, not into an ordinary
+    // layer of the same name.
+    if marks && let Some(l) = super::addons::screen_marks_layer(d) {
+        return Ok(Remembered::Layer(l));
+    }
     let held = |id: &NodeId| d.node(*id).is_some_and(|n| n.is_layer() && n.name.as_ref() == src.names.last());
     let kept = if same_doc && src.ids.last().is_some_and(held) {
         src.ids.len()
@@ -1901,7 +1907,6 @@ fn remembered_layer(d: &Document, src: &SourceLayer, marks: bool, same_doc: bool
     let rest = &src.names[kept..];
     let (end, matched, _) = named_chain(d, kept.checked_sub(1).map(|j| src.ids[j]), rest);
     if let Some(l) = end
-        && !(marks && matched == rest.len() && super::addons::screen_marks_layer(d) == Some(l))
         && !d.ancestry(l).is_some_and(|a| a.iter().all(|i| d.node(*i).is_some_and(|n| n.visible && !n.locked)))
     {
         return Err(EngineError::Other("the target layer is locked or hidden".into()));

@@ -384,6 +384,37 @@ fn marks_copied_with_an_artboard_paste_back_into_their_locked_layer() {
 }
 
 #[test]
+fn marks_pasted_into_another_document_go_into_its_marks_layer_not_a_layer_of_the_same_name() {
+    let mut s = session();
+    run(&mut s, json!({}));
+    s.execute("artboard.copy", &json!({"index": 0, "art": true, "lockedAndHidden": true})).unwrap();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let r = run(&mut s, json!({}));
+    let layer = NodeId(r["layer"].as_u64().unwrap());
+    let plain = NodeId(s.execute("layer.new", &json!({"name": LAYER_NAME})).unwrap()["id"].as_u64().unwrap());
+    s.execute("edit.paste", &json!({})).unwrap();
+    let kids = |s: &Session, l: NodeId| s.doc().unwrap().doc.node(l).map(|l| (l.locked, l.children().map_or(0, |k| k.len())));
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 2);
+    assert_eq!(kids(&s, layer), Some((true, 2)), "the pasted marks go into the locked marks layer");
+    assert_eq!(kids(&s, plain), Some((false, 0)), "the ordinary layer of the same name stays empty");
+}
+
+#[test]
+fn marks_lying_off_an_artboard_go_with_its_copy_made_by_moving_it() {
+    let mut s = session();
+    let r = run(&mut s, json!({"positions": ["right"], "inset": -200}));
+    let b = bounds(&node(&s, r["ids"][0].as_u64().unwrap()));
+    assert!(b.x0 >= 600.0, "the marks lie wholly off the artboard: {b:?}");
+    let p = json!({"index": 0, "dy": 500, "copy": true, "moveArt": true, "lockedAndHidden": true});
+    s.execute("artboard.move", &p).unwrap();
+    let kids = |s: &Session| s.doc().unwrap().doc.layers[0].children().unwrap().len();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 2);
+    assert_eq!(kids(&s), 2, "the copy carries a copy of the marks");
+    run(&mut s, json!({"artboard": 1, "positions": ["right"], "inset": -200, "size": 30}));
+    assert_eq!(kids(&s), 2, "marking the copy replaces the copied marks");
+}
+
+#[test]
 fn other_art_copied_with_an_artboard_does_not_paste_into_a_locked_layer() {
     let mut s = session();
     run(&mut s, json!({}));

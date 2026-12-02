@@ -685,16 +685,9 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
     if !copy {
         super::panelcmds::refuse_locked(&s.doc()?.doc, &indices)?;
     }
-    // Each artboard's art, an object counted once (artboards can overlap).
-    let mut arts: Vec<(usize, Vec<NodeId>)> = vec![];
-    for &i in &indices {
-        let art = super::panelcmds::artboard_art(s, i, move_art, locked_art, !copy)?;
-        let art = art.into_iter().filter(|id| !arts.iter().any(|(_, a)| a.contains(id))).collect();
-        arts.push((i, art));
-    }
-    if copy {
-        arts = super::panelcmds::marks_with_owners(&s.doc()?.doc, arts);
-    }
+    // Each artboard's art, an object counted once (artboards can overlap). A copy also takes each
+    // copied artboard's screen print marks group, wherever the group lies.
+    let arts = super::panelcmds::artboards_art(s, &indices, move_art, locked_art, !copy)?;
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
     let (index, moved) = s.edit(if copy { "Duplicate Artboard" } else { "Move Artboard" }, |d, _| {
