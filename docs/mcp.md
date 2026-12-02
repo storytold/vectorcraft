@@ -2951,10 +2951,14 @@ checks that read a target descriptor also throw `ReferenceError` for an uninitia
 The function returned as `Proxy.revocable(...).revoke` has an own empty-string `name` and a `length` of zero;
 both properties are nonwritable, nonenumerable and configurable. Its first call clears the revoker's reference
 to the proxy. Later calls return `undefined` without revoking another object. A
-`.jsx` file and a `source` string read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
+`.jsx` file and a `source` string run as scripts read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
 `yield` is a name like any other. A `.js` file
 `.jsx` file and a `source` string read ES5.1 when run as scripts. With `module: true`, they run as modules and
-accept the ECMAScript 2015 forms listed here. A `.js` file
+accept the ECMAScript 2015 forms listed here. A
+`.js` file also has `Promise` (described below), and so does a `.jsx` file or a `source` string run with
+`module: true`; a `.jsx` file and a `source` string run as scripts do not, except that a named engine
+(`#targetengine`) has `Promise` from the first `.js` run that names it and keeps it for every later run, as it keeps
+its globals. A `.js` file
 also reads two ECMAScript 2020 forms (https://262.ecma-international.org/11.0/): optional chains (`a?.b`, `a?.[key]`,
 `f?.(args)`), which give `undefined` and skip the rest of the chain when the value before `?.` is `undefined` or
 `null`, and `??`, which evaluates its right side only when its left side is `undefined` or `null`. Mixing `??` with `&&`
@@ -3728,6 +3732,19 @@ are not defined. A `.js` script that starts a new engine has them, through the J
 has them only when a `.js` script started it, and then a later `.jsx` run in it has them too while it reads ES5.1 only.
 In such a `.jsx` run, `Object.prototype.toString` gives the ES5.1 result, `[object Object]` or another class name,
 and does not read `Symbol.toStringTag`.
+
+A `.js` script, and a `.jsx` file or a `source` string run with `module: true`, also read async functions and `await` as ECMA-262 2017 section 25.5 defines them
+(https://262.ecma-international.org/8.0/#sec-async-function-objects): `async function` declarations and expressions,
+async arrow functions and async methods in object literals. A call returns a `Promise` that the function's `return`
+resolves and an uncaught exception rejects. `await` suspends the function until its operand settles, and the function
+goes on in a promise job with the value, or with the rejection thrown at the `await`, so `try`, `catch` and `finally`
+work around it. Async functions cannot be called with `new` and have no `prototype` property. `AsyncFunction` is
+reached through `Object.getPrototypeOf(async function () {}).constructor` and is not a global. In script code
+outside an async function `await` is an ordinary name; module code does not accept `await` as a name. In a `.jsx`
+file or a `source` string run as a script, `async` and `await` are ordinary names and an async function is a syntax
+error. These are VectorCraft's own rules: each time a function resumes
+counts as a job and takes 1 unit of fuel, and a function still waiting when no job is left stays suspended, and the
+run ends.
 
 Before any of the script runs, its preprocessor lines are read. The help page
 https://extendscript.docsforadobe.dev/extendscript-tools-features/preprocessor-directives/ describes these lines, and
