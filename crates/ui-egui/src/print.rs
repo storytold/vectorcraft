@@ -171,14 +171,18 @@ pub fn script_printers(app: &mut VectorcraftApp) -> Option<Printers> {
     Some(Printers::new(service.printers().into_iter().map(|p| (p.name, p.default)), for_printer))
 }
 
-/// Runs the engine command `id`. A `script.run` started here lists the printers it may print to
-/// ([`script_printers`]), and only that run lists them.
+/// Runs the engine command `id`. A `script.run` or `script.startup.run` started here lists the
+/// printers its first run may print to ([`script_printers`]), and only that run lists them; the
+/// runs `script.startup.run` queues list the same printers as they start
+/// ([`crate::script_runs::poll`]).
 pub(crate) fn execute_listing_printers(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<Value, String> {
-    if id == "script.run" {
-        app.session.script_printers = script_printers(app);
-    }
+    let listed = if matches!(id, "script.run" | "script.startup.run") { script_printers(app) } else { None };
+    app.session.script_printers = listed.clone();
     let r = app.session.execute(id, params).map_err(|e| e.to_string());
     app.session.script_printers = None;
+    if id == "script.startup.run" && r.is_ok() {
+        app.queued_script_printers = listed.filter(|_| app.session.script_running());
+    }
     r
 }
 

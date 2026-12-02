@@ -327,6 +327,80 @@ fn a_script_cannot_print_to_a_printer_without_a_service_that_allows_it() {
     assert!(app.session.script_printers.is_none());
 }
 
+/// With startup scripts on, the chosen script starts after them, in a later frame, and still lists
+/// the service's printers: its job asks the person as it does without startup scripts.
+#[test]
+fn a_script_chosen_after_startup_scripts_may_print() {
+    let (mut app, sent, _) = print_app(true);
+    app.session.set_script_listing_clock(vectorcraft_engine::script::folder::Clock::Fixed(std::time::Duration::ZERO));
+    let dir = std::env::temp_dir().join(format!("vc-script-print-startup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.jsx"), "vc.log(1);").unwrap();
+    app.session.attach_startup_scripts_dir(dir.clone());
+    app.run("prefs.set", json!({"key": "runStartupScripts", "value": true})).unwrap();
+    run(&mut app, PRINT_TO_LAB);
+    assert!(!app.ui.status.contains("not available here"), "{}", app.ui.status);
+    assert_eq!(objects(&app), 1, "the chosen script ran");
+    assert!(asking(&app), "its job waits for the person");
+    assert!(app.session.script_printers.is_none());
+    assert!(sent.borrow().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A startup script's jobs are asked about before the chosen script starts, so that script may
+/// print too.
+#[test]
+fn a_startup_scripts_jobs_are_asked_about_before_the_chosen_script_starts() {
+    let (mut app, sent, _) = print_app(true);
+    app.session.set_script_listing_clock(vectorcraft_engine::script::folder::Clock::Fixed(std::time::Duration::ZERO));
+    let dir = std::env::temp_dir().join(format!("vc-script-print-startup-jobs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.jsx"), "var o = new PrintOptions(); o.printerName = 'Office'; app.activeDocument.print(o);").unwrap();
+    app.session.attach_startup_scripts_dir(dir.clone());
+    app.run("prefs.set", json!({"key": "runStartupScripts", "value": true})).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": PRINT_TO_LAB, "name": "p.js" })).unwrap().unwrap();
+    script_run::with_host(&app, |host, _| host.open(script_run::RunQuestion(craft::ui::dialog::StandardPrompt::custom("Blocked")))).unwrap();
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if app.session.script_prints_waiting() {
+            break;
+        }
+    }
+    assert!(app.session.script_prints_waiting());
+    assert!(!asking(&app), "the print question waits for the other dialog");
+    script_runs::poll(&mut app);
+    assert!(script_runs::waiting_for_print(&app));
+    assert!(app.session.script_running() && app.session.script_name().is_none(), "the chosen script waits under another dialog");
+    assert_eq!(objects(&app), 0);
+    script_run::forget::<script_run::RunQuestion>(&app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = craft::ui::dialog::JobProgress::new("Placing", "Reading").show(ui);
+    });
+    out.textures_delta.clear();
+    assert!(app.any_dialog_open());
+    assert!(!app.asking_dialog_open());
+    script_runs::poll(&mut app);
+    assert!(asking(&app), "the startup script's job is asked about");
+    assert!(app.session.script_running() && app.session.script_name().is_none(), "the chosen script waits");
+    click_after_delay(&mut app, 10.0, "Print");
+    assert_eq!(sent.borrow().iter().map(|(p, ..)| p.clone()).collect::<Vec<_>>(), [Some("Office".to_string())]);
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if !app.session.script_running() {
+            break;
+        }
+    }
+    assert!(!app.session.script_running());
+    assert_eq!(objects(&app), 1, "the chosen script ran: {}", app.ui.status);
+    script_runs::poll(&mut app);
+    assert!(asking(&app), "the chosen script's job is asked about");
+    assert!(app.queued_script_printers.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Space on Print, once Tab gave it the keyboard focus after [`PRINT_ENABLE_DELAY_SECS`], prints:
 /// a keyboard user can approve the jobs without a mouse.
 #[test]
