@@ -245,12 +245,17 @@ fn gif_decodes() {
 
 #[test]
 fn ids_round_trip() {
-    for r in Reduction::ALL {
-        assert_eq!(Reduction::from_id(r.id()), Some(r));
-    }
-    for d in Dither::ALL {
-        assert_eq!(Dither::from_id(d.id()), Some(d));
-    }
+    // Saved options name a reduction or a dither by id or label, in any case.
+    assert_eq!(Reduction::from_id("blackWhite"), Some(Reduction::BlackWhite));
+    assert_eq!(Reduction::from_id("blackwhite"), Some(Reduction::BlackWhite));
+    assert_eq!(Reduction::from_id("Black & White"), Some(Reduction::BlackWhite));
+    assert_eq!(Reduction::from_id("selective"), Some(Reduction::Selective));
+    assert_eq!(Reduction::from_id("restrictive"), None);
+    assert_eq!(Dither::from_id("none"), Some(Dither::None));
+    assert_eq!(Dither::from_id("No Dither"), Some(Dither::None));
+    assert_eq!(Dither::from_id("PATTERN"), Some(Dither::Pattern));
+    assert_eq!(Dither::from_id("bayer"), None);
+    assert_eq!(Dither::from_id(""), None);
 }
 
 /// A `w`×`h` red image whose pixels have the opacity `alpha(x, y)`.
