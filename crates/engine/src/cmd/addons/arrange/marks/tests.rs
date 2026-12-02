@@ -326,6 +326,28 @@ fn flat_objects_get_lines_and_guides_and_empty_groups_none() {
 }
 
 #[test]
+fn an_object_too_small_for_corner_legs_gets_no_empty_group() {
+    let mut s = session();
+    // Wider than the flat limit, but each leg (half the side at most) is shorter than it.
+    let tiny = NodeId(s.execute("shape.line", &json!({"x1": 0, "y1": 50, "x2": 1.5e-9, "y2": 50})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[tiny]);
+    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let refused = s.execute(COMMAND, &json!({})).unwrap_err().to_string();
+    assert!(refused.contains("nothing to mark") && refused.contains("too small for corner marks"), "{refused}");
+    assert_eq!(steps(&s), n, "no undo step");
+    assert!(*s.doc().unwrap().doc == *before);
+    // The rectangle style still marks it, and a real object beside it gets its corner marks alone.
+    let r = s.execute(COMMAND, &json!({"style": "rectangle"})).unwrap();
+    assert_eq!(r["count"], 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let a = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+    select(&mut s, &[tiny, a]);
+    let r = s.execute(COMMAND, &json!({})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert!(near(marks_bounds(&s, ids_of(&r)[0]), (100.0, 100.0, 120.0, 120.0)));
+}
+
+#[test]
 fn bad_params_are_refused_and_it_is_off_without_a_selection() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 20.0, 10.0);
