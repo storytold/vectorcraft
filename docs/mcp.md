@@ -13921,6 +13921,8 @@ that document is active. Confirming after a document switch closes the dialog wi
 Canceling or replacing that dialog does not cancel an interaction in another document. A supplied `__doc` must be
 an unsigned integer; omitting it preserves the command dialog's existing behavior.
 
+MCP clients must reopen Placement Options before confirming again after Undo, Redo, or a revert in the document where it opened.
+
 
 ## Justification options
 
