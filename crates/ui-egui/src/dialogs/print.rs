@@ -218,12 +218,13 @@ fn settings_with_paper(fields: &DialogFields, papers: &[Paper]) -> Value {
     out
 }
 
-/// The paper sizes the driver of `printer` offers (none for preset editing, the default printer and PDF File).
-fn papers_of(app: &mut VectorcraftApp, mode: PrintMode, printer: &str) -> (Vec<Paper>, bool) {
+/// The paper sizes the driver of `printer` offers (none for preset editing, the default printer and PDF File). `fresh`
+/// starts a new lookup: the dialog opened or the printer changed.
+fn papers_of(app: &mut VectorcraftApp, mode: PrintMode, printer: &str, fresh: bool) -> (Vec<Paper>, bool) {
     if mode == PrintMode::PresetEditor || printer.is_empty() || printer == PDF_FILE {
         return (Vec::new(), false);
     }
-    match app.services.print.as_mut().map(|s| s.papers(printer)) {
+    match app.services.print.as_mut().map(|s| s.papers(printer, fresh)) {
         Some(Papers::Ready(papers)) => (papers, false),
         Some(Papers::Pending) => (Vec::new(), true),
         None => (Vec::new(), false),
@@ -296,7 +297,7 @@ fn start(
     let named = editing.clone();
     let driver = driver(has_setup(app), &state.settings.destination);
     let printer = printer_of(&state.settings.destination);
-    let (papers, papers_pending) = papers_of(app, mode, &printer);
+    let (papers, papers_pending) = papers_of(app, mode, &printer, true);
     if papers_pending {
         ctx.request_repaint();
     }
@@ -491,7 +492,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             answer.fields.set("height", paper.height);
             answer.fields.set("media", Media::Custom.id());
         }
-        let (papers, pending) = papers_of(app, open.mode, &d.printer);
+        let (papers, pending) = papers_of(app, open.mode, &d.printer, printer_changed);
         papers_changed = printer_changed || !pending;
         open.papers = (d.printer.clone(), papers);
         open.papers_pending = pending;

@@ -7,8 +7,8 @@ mod direct_pdf;
 
 #[derive(Default)]
 pub struct SystemPrint {
-    /// Channels for pending paper-size lookups, removed when each worker answers or disconnects.
-    papers: std::collections::HashMap<String, std::sync::mpsc::Receiver<Vec<Paper>>>,
+    /// The paper-size lookup in flight, dropped when its worker answers or disconnects.
+    papers: PaperLookup,
 }
 
 impl PrintService for SystemPrint {
@@ -36,21 +36,33 @@ impl PrintService for SystemPrint {
     fn scripts_may_print(&self) -> bool {
         true
     }
-    fn papers(&mut self, printer: &str) -> Papers {
-        let receive = self.papers.entry(printer.to_string()).or_insert_with(|| {
+    fn papers(&mut self, printer: &str, fresh: bool) -> Papers {
+        self.papers.poll(printer, fresh, |printer| installed_papers(&printer))
+    }
+}
+
+/// The paper-size lookup in flight: the printer it reads and its worker's channel.
+#[derive(Default)]
+struct PaperLookup(Option<(String, std::sync::mpsc::Receiver<Vec<Paper>>)>);
+
+impl PaperLookup {
+    /// Poll the lookup of `printer`. A new lookup runs `read` on a worker when `fresh` is set, when the one in flight
+    /// reads another printer, or when none is in flight; the earlier one's answer is dropped.
+    fn poll(&mut self, printer: &str, fresh: bool, read: impl FnOnce(String) -> Vec<Paper> + Send + 'static) -> Papers {
+        if fresh || self.0.as_ref().is_none_or(|(p, _)| p != printer) {
             let (send, receive) = std::sync::mpsc::channel();
-            let printer = printer.to_string();
+            let name = printer.to_string();
             let _ = std::thread::Builder::new().name("printer-papers".into()).spawn(move || {
-                let _ = send.send(installed_papers(&printer));
+                let _ = send.send(read(name));
             });
-            receive
-        });
-        let result = match receive.try_recv() {
-            Ok(papers) => Papers::Ready(papers),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Papers::Ready(Vec::new()),
-            Err(std::sync::mpsc::TryRecvError::Empty) => return Papers::Pending,
+            self.0 = Some((printer.to_string(), receive));
+        }
+        let result = match self.0.as_ref().map(|(_, receive)| receive.try_recv()) {
+            Some(Ok(papers)) => Papers::Ready(papers),
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Papers::Pending,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => Papers::Ready(Vec::new()),
         };
-        self.papers.remove(printer);
+        self.0 = None;
         result
     }
 }
@@ -230,6 +242,55 @@ mod tests {
         assert_eq!(cmd.get_program(), "explorer");
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(args, ["ms-settings:printers"]);
+    }
+}
+
+#[cfg(test)]
+mod paper_lookup_tests {
+    use super::PaperLookup;
+    use vectorcraft_ui_egui::print::{Paper, Papers};
+
+    fn paper(key: &str) -> Vec<Paper> {
+        vec![Paper { key: key.into(), label: key.into(), width: 100.0, height: 200.0 }]
+    }
+
+    /// Start a fresh lookup of `printer` that answers `key`, and poll it until it answers.
+    fn answer(lookup: &mut PaperLookup, printer: &str, key: &'static str) -> Vec<Paper> {
+        let mut polled = lookup.poll(printer, true, move |_| paper(key));
+        loop {
+            match polled {
+                Papers::Ready(papers) => return papers,
+                Papers::Pending => std::thread::yield_now(),
+            }
+            polled = lookup.poll(printer, false, |_| panic!("polling starts no lookup"));
+        }
+    }
+
+    /// A read that answers `key` once `gate` lets it.
+    fn gated(key: &'static str) -> (std::sync::mpsc::Sender<()>, impl FnOnce(String) -> Vec<Paper> + Send + 'static) {
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        (open, move |_| {
+            let _ = gate.recv();
+            paper(key)
+        })
+    }
+
+    #[test]
+    fn a_fresh_lookup_drops_the_answer_of_an_earlier_one() {
+        let mut lookup = PaperLookup::default();
+        let (open, read) = gated("Old");
+        assert!(matches!(lookup.poll("Card", true, read), Papers::Pending));
+        let (other, read) = gated("Office");
+        assert!(matches!(lookup.poll("Office", true, read), Papers::Pending));
+        let _ = open.send(());
+        let _ = other.send(());
+        // Back on the card printer.
+        assert_eq!(answer(&mut lookup, "Card", "New"), paper("New"));
+        // The dialog opens again on the card printer while a lookup of it is still running.
+        let (open, read) = gated("Stale");
+        assert!(matches!(lookup.poll("Card", true, read), Papers::Pending));
+        let _ = open.send(());
+        assert_eq!(answer(&mut lookup, "Card", "Newer"), paper("Newer"));
     }
 }
 

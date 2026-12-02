@@ -65,7 +65,9 @@ pub trait PrintService {
     }
     /// The driver's paper sizes, in its order, without waiting for a program. The dialog polls
     /// pending lookups and offers its own sizes until the driver returns a nonempty list.
-    fn papers(&mut self, _printer: &str) -> Papers {
+    /// `fresh` is set when the dialog opens or the printer changes: the driver is read again,
+    /// and a lookup still running from an earlier choice is dropped.
+    fn papers(&mut self, _printer: &str, _fresh: bool) -> Papers {
         Papers::Ready(Vec::new())
     }
 }

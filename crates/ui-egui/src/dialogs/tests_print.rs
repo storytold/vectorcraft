@@ -249,7 +249,7 @@ impl PrintService for PaperPrint {
         MockPrint(self.0.clone()).print(job)
     }
 
-    fn papers(&mut self, printer: &str) -> Papers {
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         self.1.borrow_mut().push(printer.to_string());
         let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height };
         Papers::Ready(match printer {
@@ -271,9 +271,49 @@ impl PrintService for PendingPaperPrint {
         self.0.print(job)
     }
 
-    fn papers(&mut self, printer: &str) -> Papers {
-        if self.1.get() < 2 { Papers::Pending } else { self.0.papers(printer) }
+    fn papers(&mut self, printer: &str, fresh: bool) -> Papers {
+        if self.1.get() < 2 { Papers::Pending } else { self.0.papers(printer, fresh) }
     }
+}
+
+/// The lookups the dialog asked for, as (printer, fresh).
+type Lookups = Rc<RefCell<Vec<(String, bool)>>>;
+
+/// Two printers whose drivers never answer.
+struct SlowPaperPrint(Jobs, Lookups);
+
+impl PrintService for SlowPaperPrint {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Office").is_default(true), Printer::new("Card")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(self.0.clone()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, fresh: bool) -> Papers {
+        self.1.borrow_mut().push((printer.to_string(), fresh));
+        Papers::Pending
+    }
+}
+
+#[test]
+fn choosing_a_printer_again_starts_a_new_paper_lookup() {
+    let lookups = Lookups::default();
+    let services = Services { print: Some(Box::new(SlowPaperPrint(Jobs::default(), lookups.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Card"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Office"));
+    pump(&mut app);
+    pump(&mut app);
+    let log = lookups.borrow();
+    let fresh: Vec<&str> = log.iter().filter(|(_, f)| *f).map(|(p, _)| p.as_str()).collect();
+    assert_eq!(fresh, ["Office", "Card", "Office"], "the opening and each printer change start a lookup: {log:?}");
+    assert_eq!(log.last(), Some(&("Office".to_string(), false)), "later frames poll the lookup in flight: {log:?}");
 }
 
 #[test]
