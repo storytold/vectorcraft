@@ -12,6 +12,11 @@ use crate::VectorcraftApp;
 use crate::dialogs::script_run::{self, GrowthQuestion, ScriptFiles, ScriptNotice};
 use crate::dialogs::script_window;
 
+/// Between two queued runs, the next one waits until the last run's print jobs are approved or canceled.
+pub(crate) fn waiting_for_print(app: &VectorcraftApp) -> bool {
+    app.session.script_name().is_none() && (app.session.script_prints_waiting() || script_run::asking_to_print(app))
+}
+
 /// Advances the running script by one slice, or asks what its growth needs asked.
 pub fn poll(app: &mut VectorcraftApp) {
     startup_failures(app);
@@ -27,14 +32,26 @@ pub fn poll(app: &mut VectorcraftApp) {
     if app.session.script_name().is_none() && (script_run::asking_to_close(app) || script_run::answer_close_between_runs(app)) {
         return;
     }
+    if waiting_for_print(app) {
+        return;
+    }
     let name = app.session.script_name().unwrap_or_default();
     let startup = app.session.startup_script_running();
     let shared = share_views(app);
     // A slice may delete an artboard; the one an open Create Font Sheet dialog uses is refused.
     let guard = crate::addons::dialogs::artboard_deletion_guard(app);
     let previous_guard = std::mem::replace(&mut app.session.artboard_deletion_guard, guard);
+    // Between two queued runs, this pump starts the next one: it lists the printers listed when the
+    // runs were queued.
+    if app.session.script_name().is_none() {
+        app.session.script_printers = app.queued_script_printers.clone();
+    }
     let pumped = app.session.script_pump();
+    app.session.script_printers = None;
     app.session.artboard_deletion_guard = previous_guard;
+    if !app.session.script_running() {
+        app.queued_script_printers = None;
+    }
     take_views(app, &shared);
     let Some(result) = pumped else {
         // A pump that started the next queued run shows the runs before it that could not start
