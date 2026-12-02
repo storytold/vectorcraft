@@ -257,9 +257,7 @@ fn hebrew_marks_stay_with_base_clusters() {
     // Each glyph's source starts at one of the four letters, never at a point after one.
     let starts: std::collections::BTreeSet<usize> = l.glyphs.iter().map(|g| g.byte).collect();
     assert_eq!(starts, [0, 6, 8, 12].into(), "{:?}", l.glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>());
-    for g in &l.glyphs {
-        assert!(s.get(g.byte..g.byte + g.len).is_some());
-    }
+    assert_source_coverage(s, &l);
     assert!(l.glyphs.iter().all(|g| g.rtl));
 }
 
