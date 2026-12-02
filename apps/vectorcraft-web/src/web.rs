@@ -562,8 +562,7 @@ fn blob_url(bytes: &[u8], mime: &str) -> Result<String, String> {
     web_sys::Url::create_object_url_with_blob(&blob).map_err(js_err)
 }
 
-/// File → Print in the browser: the job's PDF in a hidden frame, printed through the browser's
-/// print dialog (which picks the printer).
+/// Hands File → Print's composed PDF to the shared browser workflow.
 struct BrowserPrint;
 
 impl PrintService for BrowserPrint {
@@ -574,6 +573,6 @@ impl PrintService for BrowserPrint {
 
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
         craft::print::browser::print_pdf(job.pdf)?;
-        Ok(format!("Printing “{}”: pick the printer in the browser's print dialog", job.title))
+        Ok(format!("“{}” is ready to print in the browser", job.title))
     }
 }
