@@ -201,6 +201,23 @@ fn shuffle_with_an_end_can_number_any_object() {
     assert_eq!(numbered, [true; 6], "every object is numbered for some seed");
 }
 
+#[test]
+fn the_same_seed_numbers_and_removes_the_same_objects() {
+    let run = || {
+        let mut s = session();
+        let ids: Vec<NodeId> = (0..8).map(|i| text_at(&mut s, 40.0, 40.0 + 40.0 * f64::from(i), "x")).collect();
+        let all = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+        let out = s.execute(C, &json!({"ids": all, "shuffle": true, "seed": 11, "end": 4, "removeUnused": true})).unwrap();
+        let texts: Vec<Option<String>> = ids.iter().map(|id| s.doc().unwrap().doc.node(*id).map(|_| plain(&s, *id))).collect();
+        let removed: Vec<usize> =
+            out["removed"].as_array().unwrap().iter().map(|r| ids.iter().position(|id| Some(id.0) == r.as_u64()).unwrap()).collect();
+        (texts, removed)
+    };
+    let (texts, removed) = run();
+    assert_eq!(removed.len(), 4);
+    assert_eq!(run(), (texts, removed), "seed 11 gives each object the same number and removes the same ones");
+}
+
 fn group_of(s: &mut Session, ids: &[NodeId]) -> NodeId {
     s.execute("select.set", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
     s.execute("object.group", &json!({})).unwrap();
