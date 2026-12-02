@@ -9,8 +9,10 @@
 //! without a password; `null` until it is checked or cleared, when it follows the pages picked: on
 //! for All, off for a range; picking the other of All and Range sets it back to `null`; `linksOn`
 //! is the effective flag, `__linkable` is false for a file `linkPages` does not take, such as one
-//! over its size limit), `cropTo`, `textAs` (`text` | `outlines`; it starts from the `pdfTextAs`
-//! preference for a PDF (`__pdf`; Editable for a `.ai` or `.ait` file), or from the `textAs` a place
+//! over its size limit), `cropTo` (when opening, it starts on `trim` for a file with editing data,
+//! else `crop`; OK names the box only when it differs from the box it started on, so a file with
+//! the starting box opens as it does without the dialog), `textAs` (`text` | `outlines`; it starts
+//! from the `pdfTextAs` preference for a PDF (`__pdf`; Editable for a `.ai` or `.ait` file), or from the `textAs` a place
 //! gives (`__textAsGiven`), and OK keeps a PDF's choice there; a linked place shows the file's own
 //! text, so placing linked leaves it as it is, and Outlines clears Import PDF Pages as Links) and
 //! `password`. `__locked` is set until the password is accepted: OK then unlocks the file, and with
@@ -146,6 +148,9 @@ struct State {
     pages: Vec<usize>,
     link_pages: Option<bool>,
     crop: CropTo,
+    /// The box Crop To started on ([`opening_crop`] when opening). OK names the box only when
+    /// it differs from this box.
+    start_crop: CropTo,
     text_as: TextAs,
     pdf: bool,
     password: String,
@@ -212,10 +217,17 @@ impl State {
     /// Reads the file with the typed password. `Ok(true)` when the file has pages to pick; `Ok(false)` when OK
     /// goes straight on to open or place it.
     fn unlock(&mut self) -> Result<bool, String> {
-        let info = vectorcraft_pdf::info(&self.file.bytes, self.password().as_deref()).map_err(|e| e.to_string())?;
+        let opened = vectorcraft_pdf::open_pdf(&self.file.bytes, self.password().as_deref()).map_err(|e| e.to_string())?;
         self.locked = false;
-        self.page_count = info.pages.len();
-        Ok(info.pages.len() > 1 && !self.password_only)
+        self.page_count = opened.page_count();
+        if self.place.is_none() {
+            let start_crop = opening_crop(Some(&opened));
+            if self.crop == self.start_crop {
+                self.crop = start_crop;
+            }
+            self.start_crop = start_crop;
+        }
+        Ok(self.page_count > 1 && !self.password_only)
     }
 
     /// The Text choice the preview renders with (a linked place: as editable text).
@@ -506,6 +518,12 @@ fn pick_pages(ui: &mut egui::Ui, s: &mut State, count: usize, current: usize) {
     }
 }
 
+/// The box Crop To starts on when opening the file `opened`: Trim Box for a file with editing
+/// data, which opens on its trim boxes when no box is named, else Crop Box.
+fn opening_crop(opened: Option<&vectorcraft_pdf::Opened>) -> CropTo {
+    if opened.is_some_and(vectorcraft_pdf::Opened::has_illustrator_data) { CropTo::Trim } else { CropTo::default() }
+}
+
 /// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when the
 /// file is a PDF (or `.ai`/`.ait`) with several pages or a password; false when there's nothing to
 /// ask (the caller goes on), including, when opening, a file that carries its VectorCraft document
@@ -528,6 +546,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
     if place.is_none() && opened.as_ref().is_ok_and(|o| o.editing().is_some() || (format != "pdf" && o.has_illustrator_data())) {
         return false;
     }
+    let crop = if place.is_none() { opening_crop(opened.as_ref().ok()) } else { CropTo::default() };
     let (pages, locked) = match opened.map(|o| o.page_count()) {
         Ok(count) if count > 1 => (count, false),
         Err(PdfError::NeedsPassword) => (0, true),
@@ -544,7 +563,8 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         all_pages: true,
         pages: Vec::new(),
         link_pages: None,
-        crop: CropTo::default(),
+        crop,
+        start_crop: crop,
         // The PDF Text preference is for PDFs: a `.ai` or `.ait` file starts from Editable, as it
         // opens or is placed without the dialog.
         text_as: if format == "pdf" { preferred_text_as(app) } else { TextAs::Text },
@@ -702,7 +722,12 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         }
         crate::place::run_for_user(app, &p).map(|_| ())
     } else {
-        let mut p = json!({"cropTo": s.crop.id(), "password": s.password(), "textAs": s.text_as.id()});
+        let mut p = json!({"password": s.password(), "textAs": s.text_as.id()});
+        // A box left as it starts ([`opening_crop`]) is not named: a file with editing data then
+        // opens on its trim boxes, from its editing layers where it can, as without the dialog.
+        if s.crop != s.start_crop {
+            p["cropTo"] = json!(s.crop.id());
+        }
         // An empty range under Range opens every page.
         if !s.all_pages && !s.pages.is_empty() {
             p["pages"] = json!(format_pages(&s.pages));
