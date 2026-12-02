@@ -6722,8 +6722,13 @@ fn designs_and_markers_survive_save_and_open() {
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
     let marks = s0.children().unwrap();
-    assert!(!marks.is_empty(), "the series still has its markers");
     assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 5.0)).count(), 1, "a default square at the one data point");
+}
+
+/// Whether `n` is a square `side` points across (a default point marker is 5, a default legend swatch 8).
+fn sized(n: &vectorcraft_doc::Node, side: f64) -> bool {
+    n.geometric_bounds().is_some_and(|b| (b.width() - side).abs() < 1e-6 && (b.height() - side).abs() < 1e-6)
 }
 
 #[test]
@@ -6777,8 +6782,10 @@ fn designs_too_big_for_a_graph_are_refused_and_drawn_as_squares() {
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
     let marks = s0.children().unwrap();
-    assert!(!marks.is_empty(), "the series still has its markers");
     assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 5.0)).count(), 200, "a default square at each of the 200 points");
+    let line = marks.iter().filter(|n| n.geometric_bounds().is_some_and(|b| b.width() > 100.0)).count();
+    assert_eq!(line, 1, "the series line is drawn as well");
     // Too many objects for one design.
     let ids: Vec<u64> = (0..2001)
         .map(|i| s.execute("shape.rectangle", &json!({"x": i % 40, "y": i / 40, "width": 1, "height": 1})).unwrap()["id"].as_u64().unwrap())
@@ -7163,8 +7170,11 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
     let marks = s0.children().unwrap();
-    assert!(!marks.is_empty(), "the series still has its markers");
     assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 8.0)).count(), 1, "a default square as the legend swatch");
+    let columns: Vec<_> = marks.iter().filter(|n| !sized(n, 8.0)).collect();
+    assert_eq!(columns.len(), 1, "one plain column for the one value");
+    assert!(columns[0].geometric_bounds().is_some_and(|b| b.height() > 8.0), "the column has the value's height");
     // Columns of 0 on a value axis from 10,000 to 10,001 run 2,000,000 points from the clamped zero line: a copy each
     // 0.1 is past the budget too.
     let far = one_series(&mut s, "column", &[0.0, 0.0]);
