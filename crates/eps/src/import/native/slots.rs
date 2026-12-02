@@ -268,6 +268,19 @@ fn text_ids(nodes: &[Arc<Node>], out: &mut Vec<NodeId>) {
     }
 }
 
+/// Puts `parts`, when there are several, in a group that shows and locks as the slot did
+/// (`visible`, `locked`). Whether it made one.
+fn group_parts(doc: &mut Document, parts: &mut Vec<Arc<Node>>, visible: bool, locked: bool) -> bool {
+    if parts.len() < 2 {
+        return false;
+    }
+    let mut group = Node::group(doc.alloc_id(), std::mem::take(parts));
+    group.visible = visible;
+    group.locked = locked;
+    parts.push(Arc::new(group));
+    true
+}
+
 /// Replace the text slots in `nodes` with what `content` has for each, in order (a slot given none is
 /// left out): the page's type takes its place as it is, made type keeps the slot's name. Made type
 /// takes the slot's opacity, blend mode, isolation and knockout. The page's type takes them too when
@@ -359,26 +372,14 @@ pub(super) fn fill_slots(
                     // The slot's opacity mask masks the page's type as one: on the one part, or on a group
                     // of the parts. A part the page draws with a mask of its own keeps it, and the slot's goes.
                     if let Some(mask) = mask.filter(|_| !own_mask) {
-                        if parts.len() > 1 {
-                            let mut group = Node::group(doc.alloc_id(), std::mem::take(&mut parts));
-                            group.visible = visible;
-                            group.locked = locked;
-                            parts.push(Arc::new(group));
-                            wrapped = true;
-                        }
+                        wrapped |= group_parts(doc, &mut parts, visible, locked);
                         for p in &mut parts {
                             Arc::make_mut(p).extras_mut().mask = Some(mask.clone());
                         }
                     }
                     // A wrap object stays one: the page's parts of it in a group, when there are several.
                     if wrap.is_some() {
-                        if parts.len() > 1 {
-                            let mut group = Node::group(doc.alloc_id(), std::mem::take(&mut parts));
-                            group.visible = visible;
-                            group.locked = locked;
-                            parts.push(Arc::new(group));
-                            wrapped = true;
-                        }
+                        wrapped |= group_parts(doc, &mut parts, visible, locked);
                         for p in &mut parts {
                             Arc::make_mut(p).extras_mut().wrap = wrap;
                         }
