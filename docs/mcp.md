@@ -4315,7 +4315,9 @@ carriage returns and the two together break lines, and other control characters 
 Pictures. The console keeps at most 2,048 lines and 1 MiB of text and drops the oldest lines past that. A line longer
 than 4,096 bytes, and a script's name longer than 256 bytes, is cut with `…`. When the console has dropped or cut any lines, a note at the top counts them. The panel lays out only the
 rows in view. Click a line to select it and Shift-click to extend the selection. Clear, Copy Selected and Copy All are
-at the bottom of the panel and in its menu. Output goes on while the panel is closed.
+at the bottom of the panel and in its menu. Right-click a selected line to keep the range. Choose Copy Line
+to copy just that line, or Copy Selected to copy from the first selected line through the last. Right-clicking
+an unselected line selects it. Output goes on while the panel is closed.
 
 - `script.console {}` returns `{lines: [{run, name, kind, text}], droppedLines, truncatedLines}`. `run` is the
   run's number in the session, and `kind` is `start`, `output`, `log`, `error`, `end` or `report`. An end line's text
