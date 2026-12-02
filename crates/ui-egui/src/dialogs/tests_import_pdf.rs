@@ -409,6 +409,52 @@ fn opening_an_ai_with_editing_data_reads_it_without_asking() {
     assert!(!is_open(&app));
 }
 
+/// A PDF with editing data opens on its trim boxes when no box is named. Opening one, Crop To starts
+/// on Trim Box, also once a password unlocks it, and OK with it left so names no box: the pages open
+/// on their trim boxes, as without the dialog. Picking Crop Box opens the crop boxes, and a place
+/// starts on Crop Box.
+#[test]
+fn opening_a_pdf_with_editing_data_keeps_its_trim_boxes_unless_a_box_is_picked() {
+    let trimmed = |password: Option<&str>| {
+        let mut first = PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f");
+        first.entries = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into();
+        first.trim = Some([10.0, 10.0, 90.0, 90.0]);
+        let mut second = PdfPage::new(200.0, 100.0, "1 0 0 rg 0 0 30 30 re f");
+        second.trim = Some([10.0, 10.0, 190.0, 90.0]);
+        pdf(&[first, second], password)
+    };
+    let mut app = app();
+    assert!(import_pdf::offer(&mut app, "two.pdf", &trimmed(None), None, None));
+    assert_eq!(field(&app, "cropTo"), "trim");
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [80.0, 180.0], "the trim boxes");
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "two.pdf", &trimmed(None), None, None));
+    set(&mut app, "cropTo", json!("crop"));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [100.0, 200.0], "an explicit crop box");
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "locked.pdf", &trimmed(Some("pw")), None, None));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "cropTo")), (json!(false), json!("trim")), "unlocked");
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "locked.pdf", &trimmed(Some("pw")), None, None));
+    set(&mut app, "cropTo", json!("media"));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    set(&mut app, "cropTo", json!("crop"));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [100.0, 200.0]);
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "two.pdf", &trimmed(None), None, Some(&json!({}))));
+    assert_eq!(field(&app, "cropTo"), "crop", "a place");
+}
+
 /// A `.ai` whose editing data can't be read asks nothing either, and every page opens from the PDF
 /// part. Asking at that point is #6134.
 #[test]

@@ -1208,11 +1208,12 @@ mod tests {
             d.pending = Some(Action::ChangeAll);
         });
         pump_now(&mut app);
-        assert!(fonts(&mut app).iter().all(|f| f["family"] == "Source Serif 4"), "the document changed");
-        let d = opened(&app);
         let now = fonts(&mut app);
+        let families: Vec<&Value> = now.iter().map(|f| &f["family"]).collect();
+        assert_eq!(families, [&json!("Source Serif 4")], "the document changed");
+        let d = opened(&app);
         assert_eq!(d.rows, replacement_rows(&app, "document", &now), "the rows follow the document");
-        assert!(d.rows.iter().all(|r| r.family == "Source Serif 4"), "{:?}", d.rows);
+        assert_eq!(d.rows.iter().map(|r| r.family.as_str()).collect::<Vec<_>>(), ["Source Serif 4"], "{:?}", d.rows);
         assert!(d.pending.is_none(), "the press was taken");
     }
 
