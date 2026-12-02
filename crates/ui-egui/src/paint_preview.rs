@@ -300,11 +300,16 @@ mod tests {
     fn freeform_chip_shows_the_points_opacity() {
         use vectorcraft_color::{Freeform, FreeformPoint};
         use vectorcraft_geom::kurbo::Point;
-        let mut gp = paint(GradientKind::Freeform, 0.0);
-        let clear = FreeformPoint { opacity: 0.0, ..FreeformPoint::new(Point::new(10.0, 10.0), Color::BLACK) };
-        gp.freeform = Some(Freeform { points: vec![clear], ..Default::default() });
-        let chip = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
-        assert!(chip.iter().all(|c| c.a() == 0), "{chip:?}");
+        let chip = |opacity: f32| {
+            let mut gp = paint(GradientKind::Freeform, 0.0);
+            let point = FreeformPoint { opacity, ..FreeformPoint::new(Point::new(10.0, 10.0), Color::BLACK) };
+            gp.freeform = Some(Freeform { points: vec![point], ..Default::default() });
+            gradient_chip_colors(&gp, 20.0, 20.0, 4, 4)
+        };
+        let (clear, opaque) = (chip(0.0), chip(1.0));
+        assert_eq!((clear.len(), opaque.len()), (25, 25), "a color at each corner of the 4 by 4 cells");
+        assert!(clear.iter().all(|c| c.a() == 0), "{clear:?}");
+        assert!(opaque.iter().all(|c| *c == Color32::BLACK), "{opaque:?}");
     }
 
     /// A Holographic glow's chip is clear at the corners and nearly opaque at the center; a foil's
@@ -320,6 +325,7 @@ mod tests {
         assert!([0, 4, 20, 24].iter().all(|&i| glow[i].a() == 0), "{glow:?}");
         assert!(glow[2 * 5 + 2].a() >= 240, "{glow:?}");
         let foil = chip("Prism Veil");
+        assert_eq!(foil.len(), glow.len(), "the same 5 by 5 corners");
         assert!(foil.iter().all(|c| c.a() == 255), "{foil:?}");
     }
 

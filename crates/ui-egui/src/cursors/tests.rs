@@ -1,15 +1,5 @@
 use super::*;
 
-/// A hotspot is data a typo moves off the glyph: every painted tool cursor's lies in its icon's box.
-#[test]
-fn every_tool_cursors_hotspot_lies_inside_its_icon_box() {
-    for c in GLYPHS {
-        if let cb::Cursor::Painted(PaintedCursor::Tool { hotspot, .. }) = tool_cursor(c) {
-            assert!((0.0..=24.0).contains(&hotspot.x) && (0.0..=24.0).contains(&hotspot.y), "{c:?}: {hotspot:?}");
-        }
-    }
-}
-
 /// A click lands where the glyph points: in every painted tool cursor's image, the icon's own
 /// mark color (not only its halo) covers the hotspot pixel or one next to it.
 #[test]

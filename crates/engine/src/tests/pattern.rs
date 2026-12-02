@@ -1087,13 +1087,17 @@ fn delete_and_rename_reach_a_graphs_stored_paints() {
     let mut s = session();
     make_dots(&mut s);
     let g = graph_painted_with(&mut s, "Dots");
+    assert_eq!(stored_graph_paints(&s, g).len(), 4, "the series fill and stroke and the value labels' fill and stroke");
     s.execute("pattern.options", &json!({"name": "Dots", "newName": "Spots"})).unwrap();
-    assert!(stored_graph_paints(&s, g).iter().all(|p| is_pattern(p, "Spots")), "the rename reaches the graph");
+    let renamed = stored_graph_paints(&s, g);
+    assert!(renamed.len() == 4 && renamed.iter().all(|p| is_pattern(p, "Spots")), "the rename reaches the graph: {renamed:?}");
     s.execute("edit.undo", &json!({})).unwrap();
-    assert!(stored_graph_paints(&s, g).iter().all(|p| is_pattern(p, "Dots")));
+    let back = stored_graph_paints(&s, g);
+    assert!(back.len() == 4 && back.iter().all(|p| is_pattern(p, "Dots")), "{back:?}");
     let v = s.execute("pattern.delete", &json!({"name": "Dots"})).unwrap();
     assert_eq!(v["unpainted"], 4, "the series fill and stroke and the value labels' fill and stroke");
-    assert!(stored_graph_paints(&s, g).iter().all(Paint::is_none));
+    let cleared = stored_graph_paints(&s, g);
+    assert!(cleared.len() == 4 && cleared.iter().all(Paint::is_none), "{cleared:?}");
     s.execute("graph.setData", &json!({"id": g.0, "rows": [[2], [4]]})).unwrap();
     assert_eq!(pattern_uses(doc(&s), "Dots"), 0, "the redrawn graph holds no paint of the deleted pattern");
 }
