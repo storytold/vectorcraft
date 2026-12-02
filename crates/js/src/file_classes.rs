@@ -130,10 +130,11 @@ fn message(i: &mut Interp, name: &str) -> JsResult<Value> {
 }
 
 /// The field `name` of a record the host gave: its own data property, `undefined` when it has none,
-/// so that a property a script put on `Object.prototype` is not read as part of it.
+/// so that a property a script put on `Object.prototype` is not read as part of it. A proxy's traps
+/// do not run: a proxy has no such property.
 fn field(i: &mut Interp, v: &Value, name: &str) -> JsResult<Value> {
     match v.as_object() {
-        Some(o) => Ok(match i.get_own_property(o, &key(name))? {
+        Some(o) => Ok(match i.ordinary_own_property(o, &key(name))? {
             Some(Prop::Data { value, .. }) => value,
             _ => Value::Undefined,
         }),
