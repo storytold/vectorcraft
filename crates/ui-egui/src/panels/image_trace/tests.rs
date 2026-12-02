@@ -1280,11 +1280,7 @@ fn a_trace_off_the_ui_thread_is_adopted_when_it_lands() {
     assert_eq!(undo(&panel.app()), steps, "not traced yet");
     {
         let mut app = panel.app();
-        let t0 = std::time::Instant::now();
-        while !app.trace_runs.running.is_empty() && t0.elapsed() < std::time::Duration::from_secs(30) {
-            crate::trace_runs::poll(&mut app);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        crate::trace_runs::finish_all(&mut app);
         assert_eq!(undo(&app), steps + 1, "one undo step");
         assert_eq!(param(&app, "strokes"), Some(json!(true)));
         let st = &app.ui.image_trace_panel.shown;

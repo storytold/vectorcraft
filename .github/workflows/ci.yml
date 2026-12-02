@@ -26,7 +26,7 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       # Same craft-fonts commit as release.yml.
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       # A cold `cache warm` leg (the nightly run, or any run after a toolchain or lockfile change)
       # took 90 minutes to reach its last three steps on 2026-11-27 and was canceled there; with
       # those steps and the save it needs about two hours.
