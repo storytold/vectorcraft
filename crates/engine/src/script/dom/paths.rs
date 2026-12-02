@@ -477,6 +477,9 @@ fn items_named(h: &super::Host, doc: Doc, name: &str) -> Answer {
 }
 
 fn items_index(h: &super::Host, a: &[Data]) -> Answer {
+    if super::layers::is_scoped(a, "PathItems") {
+        return super::layers::scoped_index(h, a);
+    }
     match arg(a, 1) {
         Data::String(_) => items_by_name(h, a),
         Data::Number(n) => {
