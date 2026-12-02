@@ -13221,7 +13221,8 @@ and, with copies per sheet, each copy's artboard on the page (`copies`), plus `t
 `inks` of a separation and `warnings`. `file.print {settings?, path?}` writes the job as a print-ready PDF (one page per
 sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
 prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
-`{pages, format}`. In the app, `file.print` with no params opens the Print
+`{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
+its raster effects are rendered. In the app, `file.print` with no params opens the Print
 dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
 default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
 
