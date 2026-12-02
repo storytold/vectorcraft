@@ -185,6 +185,89 @@ fn a_run_that_ends_with_awaits_pending_ends_cleanly() {
 }
 
 #[test]
+fn async_function_prototype_has_its_to_string_tag() {
+    let src = "var AFP = Object.getPrototypeOf(async function () {});\n\
+               var d = Object.getOwnPropertyDescriptor(AFP, Symbol.toStringTag);\n\
+               log.push(d.value, d.writable, d.enumerable, d.configurable, Object.prototype.toString.call(async function () {}));";
+    assert_eq!(log(src), "AsyncFunction false false true [object AsyncFunction]");
+}
+
+#[test]
+fn an_await_stays_within_the_heap_limit() {
+    // The activation, its two reactions, the derived promise and the suspended frame's bytes all
+    // fit in the heap limit, or the run stops at the `await`. The frame waits with 40 operands on
+    // a promise that never settles, so its bytes stay charged after the run. A suspension that
+    // went past the limit would be stopped only later, at the end of the run, so the largest
+    // heap that still stops the run must stop it at the `await`.
+    let operands: String = (0..40).map(|i| format!("{i}, ")).collect();
+    let setup =
+        format!("var gate = new Promise(function () {{}}); function g() {{ return 0; }} async function f() {{ return g({operands}await gate); }} 0");
+    let setup = setup.as_str();
+    let await_column = setup.find("await gate").map(|i| i + 1);
+    let run = "f(); 0";
+    let mut measure = realm();
+    assert_eq!(measure.run(setup), Ok(JsValue::Number(0.0)));
+    let base = measure.collect_garbage();
+    assert_eq!(measure.run(run), Ok(JsValue::Number(0.0)));
+    let need = measure.interp().settled_heap_bytes().saturating_sub(base) + 1024;
+    let mut last_stop = None;
+    let mut over = Vec::new();
+    for spare in (0..=need).step_by(4) {
+        let mut r = realm();
+        assert_eq!(r.run(setup), Ok(JsValue::Number(0.0)));
+        let heap_bytes = r.collect_garbage() + spare;
+        r.set_limits(Limits { heap_bytes, ..Limits::default() });
+        let out = r.run(run);
+        match &out {
+            Ok(JsValue::Number(_)) => {}
+            Err(e) if e.kind == RunErrorKind::Limit(LimitKind::Heap) => last_stop = Some((spare, e.line, e.column)),
+            other => panic!("{spare}: {other:?}"),
+        }
+        let bytes = r.interp().settled_heap_bytes();
+        if out.is_ok() && bytes > heap_bytes {
+            over.push((spare, bytes - heap_bytes));
+        }
+    }
+    assert!(over.is_empty(), "runs that suspended past the limit (spare bytes, bytes over): {over:?}");
+    let Some((spare, line, column)) = last_stop else { panic!("no limit stopped the run") };
+    assert_eq!((line, usize::try_from(column).ok()), (1, await_column), "the run with {spare} spare bytes stopped away from the await");
+}
+
+/// The fewest frames with which `src` runs to its end.
+fn fewest_frames(src: &str) -> usize {
+    for frames in 1..64 {
+        let mut r = Realm::with_options(Options { es2017: true, ..Options::default() }, Limits { frames, ..Limits::default() });
+        if r.run(src).is_ok() {
+            return frames;
+        }
+    }
+    panic!("{src} did not run");
+}
+
+#[test]
+fn a_then_getter_on_a_returned_value_runs_after_the_async_frame_ends() {
+    let setup = "function rec(n) { return n ? rec(n - 1) : 0; }\n\
+                 var o = { get then() { rec(5); return undefined; } };\n";
+    let direct = fewest_frames(&format!("{setup}o.then; 0"));
+    let returned = fewest_frames(&format!("{setup}async function f() {{ return o; }} f(); 0"));
+    assert_eq!(returned, direct);
+    // Returning the function's own promise rejects it with a TypeError.
+    let own = "async function f() { await 0; return p; } var p = f(); p.catch(function (e) { log.push(e instanceof TypeError); });";
+    assert_eq!(log(own), "true");
+}
+
+#[test]
+fn an_async_arrow_head_reads_patterns_with_defaults_and_rejects_a_shorthand_await() {
+    let src = "var f = async ({a = 1}) => a; var g = async ({await: x}) => x; var h = async ([b = 2]) => b;\n\
+               Promise.all([f({}), g({ await: 3 }), h([])]).then(function (r) { log.push(r.join(',')); });";
+    assert_eq!(log(src), "1,3,2");
+    let mut r = realm();
+    syntax_error(&mut r, "var async = function () {}; async({a = 1});");
+    syntax_error(&mut r, "async ({await}) => 0");
+    syntax_error(&mut r, "async ({a = await}) => 0");
+}
+
+#[test]
 fn each_resume_takes_fuel() {
     let mut r = realm();
     r.set_limits(Limits { fuel: 20_000, ..Limits::default() });

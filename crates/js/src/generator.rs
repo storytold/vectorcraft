@@ -18,7 +18,7 @@ use crate::LimitKind;
 use crate::builtins::iterator::iter_result;
 use crate::bytecode::Code;
 use crate::heap::{Class, EnvId, OBJECT_BYTES, ObjId, Object, key};
-use crate::interp::{Abrupt, Frame, Interp, JsResult, Prepared, ThrowSite, internal};
+use crate::interp::{Abrupt, AnnexOff, Frame, Interp, JsResult, Prepared, ThrowSite, internal};
 use crate::value::Value;
 
 /// How a generator is resumed: by `next`, `throw` or `return` (sections 25.4.1.3 and 25.4.1.4).
@@ -306,7 +306,7 @@ impl Interp {
             boundary,
             generator: Some(generator),
             async_promise: None,
-            annex_off: Vec::new(),
+            annex_off: AnnexOff::new(),
             chained: false,
             pending_module: false,
         });

@@ -186,6 +186,10 @@ impl Parser<'_> {
         {
             let name = name.clone();
             self.check_identifier(&self.tok, &name)?;
+            // A shorthand `await` counts as one in an async arrow function's head, as a name does.
+            if name == "await" {
+                self.awaits = self.awaits.saturating_add(1);
+            }
             let token = self.bump()?;
             let target = self.ast.push_expr(Expr::Ident(name.clone()), token.span);
             let value = if self.at(Punct::Eq) {

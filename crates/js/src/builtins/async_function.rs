@@ -4,7 +4,7 @@
 //! reaches through it. `AsyncFunction` is not a global.
 
 use super::{create_dynamic_function, data, native};
-use crate::heap::{CONFIGURABLE, Class, NativeKind, Object};
+use crate::heap::{CONFIGURABLE, Class, NativeKind, Object, Prop};
 use crate::interp::{Interp, JsResult};
 use crate::value::Value;
 
@@ -25,7 +25,13 @@ pub(crate) fn install(interp: &mut Interp) -> JsResult<()> {
     data(interp, ctor, "prototype", Value::Object(proto), 0)?;
     // Configurable and not writable (section 25.5.3.1), unlike the `constructor` of the ordinary
     // built-in prototypes.
-    data(interp, proto, "constructor", Value::Object(ctor), CONFIGURABLE)
+    data(interp, proto, "constructor", Value::Object(ctor), CONFIGURABLE)?;
+    // `AsyncFunction.prototype[@@toStringTag]` is "AsyncFunction", configurable only (section
+    // 25.5.3.2).
+    if let Some(tag) = interp.well_known(|w| &w.to_string_tag) {
+        interp.define_sym(proto, tag, Prop::Data { value: Value::str("AsyncFunction"), flags: CONFIGURABLE })?;
+    }
+    Ok(())
 }
 
 /// `AsyncFunction(p1, …, body)` and `new AsyncFunction(…)` (section 25.5.1.1).

@@ -1789,7 +1789,10 @@ impl<'s> Parser<'s> {
                     let async_head = news.is_empty() && self.async_ident.is_some_and(|a| a == expr);
                     let line_break = self.tok.newline_before;
                     let awaits = self.awaits;
-                    let (args, trailing_comma) = self.arguments()?;
+                    // The arguments of a possible async arrow function's head may be patterns
+                    // such as `{a = 1}`; they are checked as expressions once no `=>` follows.
+                    let mark = self.cover_inits.len();
+                    let (args, trailing_comma) = self.arguments(async_head)?;
                     let span = Span::new(self.ast.expr_span(expr).start, self.prev_end);
                     expr = match news.pop() {
                         Some(new) => self.ast.push_expr(Expr::New { callee: expr, args }, Span::new(new.start, self.prev_end)),
@@ -1797,6 +1800,8 @@ impl<'s> Parser<'s> {
                     };
                     if async_head && self.at(Punct::Arrow) {
                         self.heads.insert(expr, Head { line_break, awaits: self.awaits != awaits, trailing_comma });
+                    } else if async_head {
+                        self.check_cover(mark)?;
                     }
                 }
                 TokenKind::Punct(Punct::QuestionDot) => {
@@ -1944,16 +1949,20 @@ impl<'s> Parser<'s> {
     }
 
     fn parse_arguments(&mut self) -> Result<Vec<ExprId>> {
-        Ok(self.arguments()?.0)
+        Ok(self.arguments(false)?.0)
     }
 
-    /// An argument list, and whether a comma follows its last argument.
-    fn arguments(&mut self) -> Result<(Vec<ExprId>, bool)> {
+    /// An argument list, and whether a comma follows its last argument. With `cover`, the
+    /// arguments may hold initializers such as `{a = 1}`, which the caller checks.
+    fn arguments(&mut self, cover: bool) -> Result<(Vec<ExprId>, bool)> {
         self.expect(Punct::LParen)?;
         let mut args = Vec::new();
         let mut trailing_comma = false;
         if !self.at(Punct::RParen) {
             loop {
+                if cover {
+                    self.cover_ok = true;
+                }
                 args.push(self.parse_element()?);
                 // A comma may follow the last argument (ECMAScript 2017, section 12.3).
                 if !self.eat(Punct::Comma)? {

@@ -211,6 +211,9 @@ impl Intrinsics {
     }
 }
 
+/// The names of [`Frame::annex_off`], looked up once for each block function a frame assigns.
+pub(crate) type AnnexOff = std::collections::HashSet<Key>;
+
 pub(crate) struct Frame {
     pub(crate) code: Rc<Code>,
     pub(crate) pc: usize,
@@ -245,7 +248,7 @@ pub(crate) struct Frame {
     pub(crate) async_promise: Option<ObjId>,
     /// The block functions of script or eval code ([`Code::annex_vars`]) whose variable was not
     /// declared: [`Op::AnnexB`] leaves them alone.
-    pub(crate) annex_off: Vec<Key>,
+    pub(crate) annex_off: AnnexOff,
     /// The frame runs a module that another module of the same run waits under (ECMA-262 2015
     /// section 15.2.1.16.5): its completion value is dropped when it returns, and an exception
     /// that leaves it ends the run at the boundary frame without stopping in the frames between.
@@ -1365,20 +1368,26 @@ impl Interp {
             Some(_) => crate::builtins::iterator::iter_result(self, v, true)?,
             None => v,
         };
-        // An async function's return resolves its promise, while the frame is still on top, and
-        // the call gives the promise.
-        let v = match self.async_promise() {
-            Some(p) => {
-                self.settle_async(p, Ok(v))?;
-                Value::Object(p)
-            }
-            None => v,
-        };
         let Some(frame) = self.pop_frame() else { return internal("return without a frame") };
         self.stack.truncate(frame.base);
-        self.end_generator(frame.generator);
         // A `return` in a finally block leaves the block, and the value takes its exception's slot.
         self.drop_left_finally_sites(frame.base);
+        // An async function's return resolves its promise after the frame is off the frames, so
+        // a `then` getter the resolution reads runs without it, and the call gives the promise.
+        // Settling roots the promise and the value, and a rejection for returning the promise
+        // itself is reported at the return. When settling fails, the frame goes back on top, so
+        // the error is reported at the return and ends the frames down to its boundary.
+        let v = match frame.async_promise {
+            Some(p) => match self.resolve_async_return(p, v, Some((frame.code.clone(), frame.pc.saturating_sub(1)))) {
+                Ok(()) => Value::Object(p),
+                Err(e) => {
+                    self.frames.push(frame);
+                    return Err(e);
+                }
+            },
+            None => v,
+        };
+        self.end_generator(frame.generator);
         let v = match frame.construct {
             Some(o) if !matches!(v, Value::Object(_)) => Value::Object(o),
             _ => v,
@@ -3914,7 +3923,7 @@ impl Interp {
                 boundary,
                 generator: None,
                 async_promise: None,
-                annex_off: Vec::new(),
+                annex_off: AnnexOff::new(),
                 chained: false,
                 pending_module: false,
             });
@@ -4339,7 +4348,7 @@ impl Interp {
     /// [`Self::instantiate_global`] with `code` and its environment `env` kept reachable, and the
     /// code counted against the heap, until its frame holds them: the scopes and functions it
     /// makes can collect.
-    fn instantiate_pending(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, Vec<Key>)> {
+    fn instantiate_pending(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, AnnexOff)> {
         let mark = self.temp_envs.len();
         self.temp_envs.push(env);
         self.temp_codes.push(code.clone());
@@ -4518,7 +4527,7 @@ impl Interp {
             boundary,
             generator: None,
             async_promise: None,
-            annex_off: Vec::new(),
+            annex_off: AnnexOff::new(),
             chained: false,
             pending_module: false,
         });
@@ -4651,7 +4660,7 @@ impl Interp {
     /// option on or off, so it also meets the names that earlier runs of a kept realm declared.
     /// Also gives the names of [`Code::annex_vars`] that [`Self::annex_var_declarable`] did not
     /// declare.
-    fn instantiate_global(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, Vec<Key>)> {
+    fn instantiate_global(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, AnnexOff)> {
         // Strict eval code's own environment is in no frame yet, so it is a root while the
         // declarations reserve heap.
         let mark = self.temp_envs.len();
@@ -4662,7 +4671,7 @@ impl Interp {
     }
 
     /// [`Self::instantiate_global`] with `env` and `var_env` in [`Self::temp_envs`].
-    fn instantiate_global_rooted(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, Vec<Key>)> {
+    fn instantiate_global_rooted(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, AnnexOff)> {
         let configurable = if is_eval { CONFIGURABLE } else { 0 };
         if is_eval && !code.strict {
             self.check_eval_vars(code, env, var_env)?;
@@ -4709,7 +4718,7 @@ impl Interp {
         (env, lex): (EnvId, EnvId),
         var_env: EnvId,
         configurable: u8,
-    ) -> JsResult<Vec<Key>> {
+    ) -> JsResult<AnnexOff> {
         // Functions close over the code's own environment with ES2015's scoping, and over its
         // variable environment otherwise (ECMA-262 5.1 section 13). When that is the global
         // object's, they close over the global scope inside it, which also holds the scripts'
@@ -4740,11 +4749,11 @@ impl Interp {
             self.declare(var_env, v, None, configurable)?;
             self.note_global_var(on_global, v)?;
         }
-        let mut annex_off = Vec::new();
+        let mut annex_off = AnnexOff::new();
         for v in &code.annex_vars {
             self.use_fuel()?;
             if !self.annex_var_declarable(v, env, var_env)? {
-                annex_off.push(v.clone());
+                annex_off.insert(v.clone());
                 continue;
             }
             self.declare(var_env, v, None, configurable)?;

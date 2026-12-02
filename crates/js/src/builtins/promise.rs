@@ -609,6 +609,21 @@ impl Interp {
         }
     }
 
+    /// Resolves the promise of an async function whose frame has returned `v` and is already off
+    /// the frames. Returning the promise itself rejects it with a `TypeError` at `site`, the
+    /// return.
+    pub(crate) fn resolve_async_return(&mut self, p: ObjId, v: Value, site: Option<Site>) -> JsResult<()> {
+        if matches!(v, Value::Object(o) if o == p) {
+            return scoped(self, |interp| {
+                root(interp, &Value::Object(p));
+                let e = error_value(interp, ErrorType::Type, "a promise cannot be resolved with itself");
+                root(interp, &e);
+                reject_promise(interp, p, e, site)
+            });
+        }
+        resolve_promise(self, p, v)
+    }
+
     /// A new pending promise for the async function call whose frame is on top.
     pub(crate) fn new_async_promise(&mut self) -> JsResult<ObjId> {
         new_promise(self)
@@ -639,6 +654,11 @@ impl Interp {
             let derived = new_promise(interp)?;
             root(interp, &Value::Object(derived));
             promise_data(interp, derived)?.handled = true;
+            // The allocations above used up the room checked for at the start, so the reaction or
+            // job and the frame's bytes are checked again, with the frame still on top, before the
+            // awaited promise gets its reaction.
+            let then_bytes = if promise_data(interp, p)?.state == State::Pending { REACTION_BYTES } else { JOB_BYTES };
+            interp.reserve_heap(then_bytes.saturating_add(bytes))?;
             perform_then(interp, p, on_fulfilled, on_rejected, derived)?;
             let (a, boundary) = interp.suspend_frame()?;
             let promise = a.promise;

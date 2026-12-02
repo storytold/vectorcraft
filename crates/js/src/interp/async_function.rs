@@ -167,7 +167,7 @@ impl Interp {
             boundary: true,
             generator: None,
             async_promise: Some(a.promise),
-            annex_off: Vec::new(),
+            annex_off: super::AnnexOff::new(),
             chained: false,
             pending_module: false,
         });
