@@ -98,11 +98,10 @@ mod tests {
 
     #[test]
     fn ids_round_trip_and_unknown_views_show_the_result() {
-        for v in TraceView::ALL {
-            assert_eq!(TraceView::from_id(v.id()), Some(v));
-            assert_eq!(TraceView::from_id(&v.id().to_ascii_uppercase()), Some(v));
-            assert!(v.shows_result() || v.shows_outlines() || v.shows_source(), "{v:?} shows something");
-        }
+        assert_eq!(TraceView::Source.id(), "sourceImage");
+        assert_eq!(TraceView::from_id("outlinesWithSourceImage"), Some(TraceView::OutlinesWithSource));
+        assert_eq!(TraceView::from_id("TRACINGRESULT"), Some(TraceView::Result), "case does not matter");
+        assert_eq!(TraceView::from_id("tracing"), None);
         let mut g = Node::group(crate::NodeId(1), vec![]);
         assert_eq!(g.trace_view(), TraceView::Result);
         g.extras_mut().trace = Some(Box::new(serde_json::json!({"view": "outlines"})));

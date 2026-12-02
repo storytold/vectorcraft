@@ -739,7 +739,9 @@ fn separations_preview_compares_the_visible_plates_as_a_set() {
     assert_eq!(sep(&mut s, json!({"plates": ["Cyan", "Magenta", "Yellow", "Black"]})), all, "every plate in plate order");
     sep(&mut s, json!({"plates": ["Cyan", "Cyan"]}));
     let r = s.execute("view.separationsPreview", &json!({"toggle": "Cyan"})).unwrap();
-    assert!(r["plates"].as_array().unwrap().iter().all(|p| p["visible"] == false), "{r}");
+    let plates = r["plates"].as_array().unwrap();
+    assert_eq!(plates.len(), 4, "{r}");
+    assert!(plates.iter().all(|p| p["visible"] == false), "{r}");
 }
 
 /// Each plate's visibility in a `view.separationsPreview` or `color.plates` reply, in plate order.

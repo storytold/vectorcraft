@@ -1247,10 +1247,13 @@ fn pasted_brushed_art_brings_the_patterns_its_brush_art_uses() {
     run(&mut s, "brush.apply", json!({"name": "Dotted Band", "ids": [line]}));
     run(&mut s, "select.set", json!({"ids": [line]}));
     run(&mut s, "edit.copy", json!({}));
+    let (brush, dots) = (vectorcraft_brush::find(doc(&s), "Dotted Band"), doc(&s).pattern("Dots").cloned());
     run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    assert_eq!((vectorcraft_brush::find(doc(&s), "Dotted Band"), doc(&s).pattern("Dots")), (None, None), "a new document has neither");
     run(&mut s, "edit.paste", json!({}));
-    assert!(vectorcraft_brush::find(doc(&s), "Dotted Band").is_some());
-    assert!(doc(&s).pattern("Dots").is_some(), "the brush's art is filled with it");
+    assert_eq!(vectorcraft_brush::find(doc(&s), "Dotted Band"), brush);
+    assert_eq!(doc(&s).pattern("Dots").cloned(), dots, "the brush's art is filled with it");
+    assert!(dots.is_some());
 }
 
 #[test]

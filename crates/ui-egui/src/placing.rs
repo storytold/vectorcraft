@@ -445,7 +445,7 @@ fn spawn_labeled(
 /// the file is placed unless the tool has a preview open (the Flare tool after its center drag).
 pub fn poll(app: &mut VectorcraftApp) {
     settle_swatch_paste(app);
-    while !app.any_dialog_open()
+    while !app.asking_dialog_open()
         && !app.session.in_interaction()
         && !(app.session.tool_busy() && app.session.pointer_held())
         && let Some(p) = app.placing.pending.first()

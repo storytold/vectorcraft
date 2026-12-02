@@ -3752,7 +3752,8 @@ fn the_eraser_drag_area_matches_the_release_when_pressure_or_a_mode_starts_durin
     press(&mut t, upright, 0.5, PointerKind::Drag, 150.0);
     near(bounds(&t), (40.0, 147.5, 160.0, 152.5));
     let released = t.stroke_json();
-    assert!(released.as_array().is_some_and(|a| a.iter().all(|p| p.as_array().is_some_and(|p| p.len() == 3))), "{released}");
+    // One entry per press so far (the press and two drags), each of three numbers.
+    assert!(released.as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|p| p.as_array().is_some_and(|p| p.len() == 3))), "{released}");
     press(&mut t, upright, 0.5, PointerKind::Up, 150.0);
 }
 
