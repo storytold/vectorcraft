@@ -293,6 +293,7 @@ fn a_touchpad_steps_once_per_wheel_line() {
 // test-lint: allow never-run touchpad gesture phases reach the app only on macOS
 #[cfg(target_os = "macos")]
 #[test]
+// test-lint: allow never-run egui reports touchpad gesture phases only on macOS
 fn keys_held_during_a_touchpad_gesture_count_until_it_ends() {
     let mut app = app();
     on_canvas(&mut app, |rig| {
