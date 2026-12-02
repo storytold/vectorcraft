@@ -488,6 +488,111 @@ fn marks_lying_on_another_copied_artboard_go_with_their_own_artboards_copy() {
     assert_eq!(run(&mut s, p)["changed"], json!(false), "the first artboard's marks are unchanged");
 }
 
+/// `target` (`index` or `indices`) with the parameters each artboard copy command takes: an
+/// Alt-drag for `artboard.move`, and the artboards' art for the others.
+fn copy_params(command: &str, target: Value) -> Value {
+    let mut p = match command {
+        "artboard.move" => json!({"moveArt": true, "copy": true, "dy": 500, "lockedAndHidden": true}),
+        _ => json!({"art": true, "lockedAndHidden": true}),
+    };
+    if let (Some(p), Some(t)) = (p.as_object_mut(), target.as_object()) {
+        p.extend(t.clone());
+    }
+    p
+}
+
+#[test]
+fn overlapping_artboard_copies_keep_one_marks_group_per_owner() {
+    for command in ["artboard.duplicate", "artboard.move", "artboard.copy"] {
+        let mut s = session();
+        s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 600, "height": 400})).unwrap();
+        let first = run(&mut s, json!({"artboard": 0, "positions": ["right"]}));
+        let second = run(&mut s, json!({"artboard": 1, "positions": ["left"]}));
+        let before = s.doc().unwrap().doc.clone();
+        let originals = [node(&s, first["ids"][0].as_u64().unwrap()), node(&s, second["ids"][0].as_u64().unwrap())];
+        let p = copy_params(command, json!({"indices": [0, 1]}));
+        s.execute(command, &p).unwrap();
+        if command == "artboard.copy" {
+            s.execute("edit.paste", &json!({})).unwrap();
+        }
+        let d = &s.doc().unwrap().doc;
+        let groups = d.layers[0].children().unwrap();
+        assert_eq!(groups.len(), 4, "{command}");
+        for (source, original) in originals.iter().enumerate() {
+            assert!(d.node(original.id).unwrap() == original, "{command}");
+            let copied_board = &d.artboards[source + 2];
+            let copies: Vec<_> = groups.iter().filter(|g| super::owner(g) == Some(copied_board.id)).collect();
+            assert_eq!(copies.len(), 1, "{command}: owner {source}");
+            let offset = copied_board.rect.origin() - d.artboards[source].rect.origin();
+            assert_eq!(bounds(copies[0]), bounds(original) + offset, "{command}: owner {source}");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc == before, "{command}: one undo restores both artboards and marks");
+    }
+}
+
+#[test]
+fn off_board_marks_follow_artboard_copies_and_cuts_by_owner() {
+    for command in ["artboard.duplicate", "artboard.move", "artboard.copy", "artboard.cut"] {
+        let mut s = session();
+        s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 600, "height": 400})).unwrap();
+        let r = run(&mut s, json!({"artboard": 0, "positions": ["top"], "inset": -200}));
+        let original = node(&s, r["ids"][0].as_u64().unwrap());
+        let other = run(&mut s, json!({"artboard": 1, "positions": ["left"], "inset": -200}));
+        let foreign = node(&s, other["ids"][0].as_u64().unwrap());
+        assert!(bounds(&original).y1 < 0.0);
+        assert!(s.doc().unwrap().doc.artboards[0].rect.contains_rect(bounds(&foreign)));
+        let before = s.doc().unwrap().doc.clone();
+        let p = copy_params(command, json!({"index": 0}));
+        let reply = s.execute(command, &p).unwrap();
+        if command == "artboard.cut" {
+            assert_eq!(reply["copied"], json!(1));
+            assert!(s.doc().unwrap().doc.node(original.id).is_none());
+        }
+        if matches!(command, "artboard.copy" | "artboard.cut") {
+            s.execute("edit.paste", &json!({})).unwrap();
+        }
+        let d = &s.doc().unwrap().doc;
+        let copied_board = d.artboards.last().unwrap();
+        let copies: Vec<_> = d.layers[0].children().unwrap().iter().filter(|g| super::owner(g) == Some(copied_board.id)).collect();
+        assert_eq!(copies.len(), 1, "{command}");
+        assert!(d.node(foreign.id).unwrap() == &foreign, "{command}: another artboard's marks stay unchanged");
+        let offset = copied_board.rect.origin() - before.artboards[0].rect.origin();
+        assert_eq!(bounds(copies[0]), bounds(&original) + offset, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        if command == "artboard.cut" {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert!(s.doc().unwrap().doc == before, "{command}");
+    }
+}
+
+#[test]
+fn moving_an_artboard_uses_marks_ownership_instead_of_containment() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 600, "height": 400})).unwrap();
+    let outside = run(&mut s, json!({"artboard": 0, "positions": ["top"], "inset": -200}));
+    let other = run(&mut s, json!({"artboard": 1, "positions": ["left"], "inset": -200}));
+    let own = node(&s, outside["ids"][0].as_u64().unwrap());
+    let foreign = node(&s, other["ids"][0].as_u64().unwrap());
+    assert!(bounds(&own).y1 < 0.0);
+    assert!(s.doc().unwrap().doc.artboards[0].rect.contains_rect(bounds(&foreign)));
+    let before = s.doc().unwrap().doc.clone();
+    for (move_art, all) in [(false, true), (true, false)] {
+        s.execute("artboard.move", &json!({"index": 0, "dy": 500, "moveArt": move_art, "lockedAndHidden": all})).unwrap();
+        assert!(node(&s, own.id.0) == own);
+        assert!(node(&s, foreign.id.0) == foreign);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc == before);
+    }
+    s.execute("artboard.move", &json!({"index": 0, "dy": 500, "moveArt": true, "lockedAndHidden": true})).unwrap();
+    assert_eq!(bounds(&node(&s, own.id.0)), bounds(&own) + vectorcraft_geom::Vec2::new(0.0, 500.0));
+    assert!(node(&s, foreign.id.0) == foreign);
+    assert_eq!(super::owner(&node(&s, own.id.0)), super::owner(&own));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc == before);
+}
+
 #[test]
 fn marks_lying_on_another_artboard_go_with_their_own_artboards_copy_alone() {
     let mut s = session();

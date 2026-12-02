@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut Artboard",
             [],
             None,
-            "{index? | indices?, selectedArtboards?, art?, lockedAndHidden?} put the artboards and the art fully inside each on the clipboard (leaving oversized or overhanging art on the canvas and off the clipboard), then delete the artboards and that art in one undo step (one artboard is always left: the cut fails when it names every artboard, or a locked one; art also on another locked artboard stays, and is left off the clipboard, unless lockedAndHidden); edit.cut runs this while the Artboard tool is chosen → {copied: objects}",
+            "{index? | indices?, selectedArtboards?, art?, lockedAndHidden?} put the artboards and the art fully inside each on the clipboard (leaving oversized or overhanging art on the canvas and off the clipboard), then delete the artboards and that art in one undo step (one artboard is always left: the cut fails when it names every artboard, or a locked one; art also on another locked artboard stays, and is left off the clipboard, unless lockedAndHidden). With art, screen print marks go with their recorded owner artboard even outside its bounds, subject to lockedAndHidden; edit.cut runs this while the Artboard tool is chosen → {copied: objects}",
             has_doc,
             |s, p| {
                 boards_and_art_noted(s, p, "artboard.cut")?;
@@ -309,7 +309,7 @@ pub(crate) fn artboard_art(s: &Session, i: usize, art: bool, all: bool, moving: 
 /// `arts` (artboard indices with their art) with each artboard's screen print marks group in its
 /// own artboard's entry: another artboard's group lying on one of them goes with its own artboard
 /// when that one is among `arts`, and is left out when it is not. Only the groups on the marks
-/// layer count; a group whose artboard was deleted stays where it is. Copies and cuts of artboards.
+/// layer count; a group whose artboard was deleted stays where it is.
 pub(crate) fn marks_with_owners(d: &vectorcraft_doc::Document, arts: Vec<(usize, Vec<NodeId>)>) -> Vec<(usize, Vec<NodeId>)> {
     let owners = super::addons::screen_marks_owners(d);
     if owners.is_empty() {
@@ -343,17 +343,14 @@ pub(crate) fn marks_with_owners(d: &vectorcraft_doc::Document, arts: Vec<(usize,
 }
 
 /// Each of `indices` with the art that goes with it when `art` ([`artboard_art`]), an object
-/// counted once, with the first of them it is on (artboards can overlap). A copy also takes each
-/// copied artboard's own screen print marks group, wherever the group lies.
+/// counted once, with the first of them it is on (artboards can overlap). With `art`, each
+/// artboard takes its own eligible screen print marks group, wherever the group lies.
 pub(crate) fn artboards_art(s: &Session, indices: &[usize], art: bool, all: bool, moving: bool) -> Result<Vec<(usize, Vec<NodeId>)>> {
     let mut seen = std::collections::HashSet::new();
     let mut arts = vec![];
     for &i in indices {
-        let art = artboard_art(s, i, art, all, moving)?.into_iter().filter(|id| seen.insert(*id)).collect();
+        let art: Vec<NodeId> = artboard_art(s, i, art, all, moving)?.into_iter().filter(|id| seen.insert(*id)).collect();
         arts.push((i, art));
-    }
-    if moving {
-        return Ok(arts);
     }
     let d = &s.doc()?.doc;
     if art {
@@ -418,8 +415,6 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
     if cut {
         refuse_locked(&st.doc, &indices)?;
     }
-    // A cut leaves the screen print marks of an artboard it does not take where they are.
-    let arts = if cut { marks_with_owners(&st.doc, arts) } else { arts };
     let art = st.doc.paint_order(arts.into_iter().flat_map(|(_, a)| a));
     let boards: Vec<_> = indices.iter().filter_map(|i| st.doc.artboards.get(*i).cloned()).collect();
     let clip = Clipboard { source_artboard: boards.first().map(|a| a.rect), artboards: boards, ..Clipboard::copy(st, &art, false) };
