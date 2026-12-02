@@ -87,7 +87,7 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
             for (p, _) in &files {
-                super::may_write(p)?;
+                super::access::may_write_file(p)?;
             }
         }
         for (p, bytes) in &files {

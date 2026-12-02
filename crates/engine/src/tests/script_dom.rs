@@ -193,6 +193,46 @@ fn control_bounds_of_a_clip_group_come_from_its_clipping_path() {
     assert_eq!(out[2], out[1], "{out:?}");
 }
 
+/// `controlBounds` takes in the Bézier handles of a path, which can reach past what it draws.
+#[test]
+fn page_item_control_bounds_take_in_the_handles() {
+    let (mut s, _, _) = doc();
+    let anchors = json!([{"x": 0, "y": 100, "out": [0, 0]}, {"x": 100, "y": 100, "in": [100, 0]}]);
+    s.execute("path.create", &json!({"anchors": anchors})).unwrap();
+    let out = log(&mut s, "var i = app.activeDocument.pageItems[0]; vc.log(i.visibleBounds); vc.log(i.controlBounds);");
+    let b = |v: &Value| -> Vec<f64> { v.as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect() };
+    let (visible, control) = (b(&out[0]), b(&out[1]));
+    assert!(visible[1] < 290.0, "the curve stays well under its handles: {visible:?}");
+    assert!((control[1] - 300.0).abs() < 1e-9, "the handles reach the top of the page: {control:?}");
+    assert!(control[0] <= visible[0] && control[2] >= visible[2] && control[3] <= visible[3], "{visible:?} {control:?}");
+}
+
+#[test]
+fn control_bounds_include_handles_inside_live_containers() {
+    for command in ["object.blend.make", "object.envelope.makeWithMesh", "object.repeat.grid", "object.intertwine.make"] {
+        let (mut s, _, _) = doc();
+        let path = s
+            .execute("path.create", &json!({"anchors": [{"x": 200, "y": 0, "out": [200, -100]}, {"x": 300, "y": 0, "in": [300, -100]}]}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let other = rect(&mut s, 210.0, 10.0, 10.0, 10.0);
+        s.execute("select.set", &json!({"ids": [path, other.0]})).unwrap();
+        let params = match command {
+            "object.blend.make" => json!({"steps": 2}),
+            "object.envelope.makeWithMesh" | "object.repeat.grid" => json!({"rows": 1, "cols": 1}),
+            _ => json!({}),
+        };
+        s.execute(command, &params).unwrap();
+        let out = log(
+            &mut s,
+            "app.coordinateSystem = CoordinateSystem.ARTBOARDCOORDINATESYSTEM; var p = app.activeDocument.selection[0];\
+             vc.log(p.controlBounds[1] < p.visibleBounds[1]);",
+        );
+        assert_eq!(out, [json!(true)], "{command}");
+    }
+}
+
 #[test]
 fn page_item_size_setters_on_a_rotated_object_give_the_page_aligned_size() {
     let (mut s, a, b) = doc();
@@ -1620,7 +1660,7 @@ fn assigning_the_selection_selects_a_symbol_or_on_path_group_as_a_whole() {
 }
 
 #[test]
-fn a_held_image_stays_the_same_object_when_it_is_embedded() {
+fn a_held_image_is_stale_when_it_is_embedded() {
     let dir = super::links::Folder::new("dom-embed");
     let photo = dir.file("photo.png");
     super::links::write(&photo, &super::links::png(20, 10, [255, 0, 0]));
@@ -1630,11 +1670,12 @@ fn a_held_image_stays_the_same_object_when_it_is_embedded() {
         &mut s,
         &format!(
             "var i = app.activeDocument.pageItems[0]; vc.log(i.typename); vc.run('links.embed', {{ids: [{}]}});\
-             var j = app.activeDocument.pageItems[0]; vc.log([i === j, i.typename, i instanceof RasterItem, i instanceof PlacedItem]);",
+             var j = app.activeDocument.pageItems[0], m = ''; try {{ i.typename; }} catch (e) {{ m = e.message; }}\
+             vc.log([i === j, m, j.typename, j instanceof RasterItem, i instanceof PlacedItem]);",
             id.0
         ),
     );
-    assert_eq!(out, vec![json!("PlacedItem"), json!([true, "RasterItem", true, false])]);
+    assert_eq!(out, vec![json!("PlacedItem"), json!([false, "Stale page item", "RasterItem", true, true])]);
 }
 
 #[test]
