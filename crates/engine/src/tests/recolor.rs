@@ -250,7 +250,8 @@ fn used_colors_give_no_swatch_for_a_stop_that_mixes_its_ink_with_process_inks() 
     assert_eq!(entry("cmyk 0 50 30 0")["swatch"], "Ink", "{r}");
     // recolor.colors keeps the swatch it lists.
     let listed = run(&mut s, "recolor.colors", json!({}));
-    assert!(listed["colors"].as_array().unwrap().iter().all(|c| c["swatch"] == "Ink"), "{listed}");
+    let colors = listed["colors"].as_array().unwrap();
+    assert!(!colors.is_empty() && colors.iter().all(|c| c["swatch"] == "Ink"), "{listed}");
 }
 
 #[test]
@@ -446,7 +447,9 @@ fn limit_to_library_snaps_new_colours() {
         let c = color_value(k).unwrap();
         c.to_rgb().iter().all(|v| ((v * 5.0).round() - v * 5.0).abs() < 1e-3)
     };
-    assert!(r["map"].as_array().unwrap().iter().all(|row| web(&row["to"])), "{r}");
+    let map = r["map"].as_array().unwrap();
+    assert_eq!(map.len(), 2, "a row for each color: {r}");
+    assert!(map.iter().all(|row| web(&row["to"])), "{r}");
     run(&mut s, "recolor.apply", json!({"map": {"#f01020": "#f01020"}, "limitTo": "Web Safe 216"}));
     let hexes: Vec<Value> = run(&mut s, "recolor.colors", json!({}))["colors"].as_array().unwrap().iter().map(|c| c["hex"].clone()).collect();
     assert!(hexes.contains(&json!("#ff0033")) && !hexes.contains(&json!("#f01020")), "{hexes:?}");
@@ -1333,10 +1336,11 @@ fn document_model_converts_the_colours_of_a_group_too() {
         g.swatches.iter().filter_map(|w| w.paint.color()).collect()
     };
     // Group-only edit from the rows, and with explicit group colours.
+    let cmyk = |cs: &[Color]| cs.len() == 1 && cs.iter().all(|c| c.model() == vectorcraft_color::cms::Model::Cmyk);
     run(&mut s, "recolor.apply", json!({"map": {"cmyk 0 0 0 50": "#ff0000"}, "group": "Theme", "model": "document"}));
-    assert!(group(&s).iter().all(|c| c.model() == vectorcraft_color::cms::Model::Cmyk), "{:?}", group(&s));
+    assert!(cmyk(&group(&s)), "{:?}", group(&s));
     run(&mut s, "recolor.apply", json!({"map": [], "group": "Theme", "groupColors": ["#00ff00"], "model": "document"}));
-    assert!(group(&s).iter().all(|c| c.model() == vectorcraft_color::cms::Model::Cmyk), "{:?}", group(&s));
+    assert!(cmyk(&group(&s)), "{:?}", group(&s));
 }
 
 fn stroke(s: &Session, id: NodeId) -> Color {
@@ -1620,7 +1624,7 @@ fn theme_picker_leaves_out_clear_pixels_and_unreadable_images() {
     let cut = super::menucmds::place_undecodable_png(&mut s);
     let cb = s.doc().unwrap().doc.node(cut).unwrap().visual_bounds().unwrap();
     let r = run(&mut s, "recolor.pickTheme", json!({"picks": [{"rect": [cb.x0, cb.y0, cb.x1, cb.y1]}]}));
-    assert!(r["colors"].as_array().unwrap().iter().all(|k| k == "rgb 255 0 0"), "the undecodable image adds nothing: {r}");
+    assert_eq!(r["colors"], json!(["rgb 255 0 0"]), "the undecodable image adds nothing to the red under it: {r}");
 }
 
 /// A large image is read through about 65,536 pixels: its palette still holds both halves.
