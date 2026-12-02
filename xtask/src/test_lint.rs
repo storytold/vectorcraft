@@ -2593,18 +2593,25 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
         }
         let prefix = b[head..open].trim_ascii();
         // A loop label (`'outer: for …`, `'été: for …`) comes before the keyword.
-        let prefix = prefix
+        let labeled = prefix
             .strip_prefix(b"'")
             .map(|rest| rest.split_at(rest.iter().take_while(|&&c| is_ident(c) || !c.is_ascii()).count()))
-            .and_then(|(label, rest)| rest.trim_ascii_start().strip_prefix(b":").filter(|r| !label.is_empty() && r.first() != Some(&b':')))
-            .map_or(prefix, <[u8]>::trim_ascii_start);
+            .and_then(|(label, rest)| {
+                rest.trim_ascii_start()
+                    .strip_prefix(b":")
+                    .filter(|r| !label.is_empty() && r.first() != Some(&b':'))
+                    .map(|r| (label, r.trim_ascii_start()))
+            });
+        let label = labeled.map(|(label, _)| label);
+        let prefix = labeled.map_or(prefix, |(_, rest)| rest);
         let nested_for = prefix.starts_with(b"for") && prefix.get(3).is_some_and(u8::is_ascii_whitespace);
         if prefix.ends_with(b"||") || prefix.ends_with(b"&&") {
             if !runs_with_assertion_within(b, from, to, open, &active) {
                 return false;
             }
-        } else if nested_for && literal_source_yields(prefix) != Some(true) {
-            // A nested `for` body runs only when its source yields an item.
+        } else if nested_for && (literal_source_yields(prefix) != Some(true) || skips_rest_of_iteration(b, open, start, label)) {
+            // A nested `for` body runs only when its source yields an item, and its later statements
+            // only when no earlier `continue` skips them.
             return false;
         } else if !prefix.ends_with(b"|")
             && !nested_for
@@ -2749,15 +2756,24 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
         }
         // An async closure's future runs when it is passed straight to `block_on` or awaited. A `|`
         // before `block_on` may open a closure around it (`let _saved = || block_on(…);`) that
-        // never runs.
-        let outer = (stmt..open.saturating_sub(1)).rev().find(|&i| !b[i].is_ascii_whitespace());
-        let blocked = matching(b, call).is_some_and(|call_close| {
-            outer.is_some_and(|o| {
-                b[o] == b'('
-                    && !b[stmt..o].contains(&b'|')
-                    && ends_with_block_on(&b[..o])
-                    && matching(b, o).is_some_and(|c| matches!(b[call_close + 1..c].trim_ascii(), b"" | b","))
-            })
+        // never runs. Grouping parentheses around the call (`block_on(((async || …)()))`) are skipped.
+        let before = |end: usize| (stmt..end).rev().find(|&i| !b[i].is_ascii_whitespace());
+        let blocked = matching(b, call).is_some_and(|mut inner| {
+            let mut outer = before(open.saturating_sub(1));
+            loop {
+                let Some((o, c)) = outer.filter(|&o| b[o] == b'(' && !b[stmt..o].contains(&b'|')).and_then(|o| matching(b, o).map(|c| (o, c))) else {
+                    break false;
+                };
+                let rest = b[inner + 1..c].trim_ascii();
+                if ends_with_block_on(&b[..o]) {
+                    break matches!(rest, b"" | b",");
+                }
+                if !rest.is_empty() {
+                    break false;
+                }
+                inner = c;
+                outer = before(o);
+            }
         });
         if !asynchronous || blocked {
             return true;
@@ -2767,6 +2783,64 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
     };
     let Some(name) = pattern_names(binding).last() else { return false };
     closure_calls(b, &name, skip_ws(b, stmt), end, to, asynchronous).into_iter().any(|at| runs_with_assertion_within(b, from, to, at, &active))
+}
+
+/// Whether a `continue` in the loop body that opens at `open` comes before `start` and skips the
+/// rest of that loop's iteration: one with the loop's `label`, or one without a label that is not
+/// inside a nested `for`, `while` or `loop` body. A labeled `continue` inside a nested loop with the
+/// same label targets that nested loop. Only a `continue` that starts an expression counts, not one
+/// inside a macro's tokens (`stringify!(continue)`) or a raw identifier (`r#continue`). A `break` in
+/// the body already rules out a census hit, so only `continue` is read here.
+fn skips_rest_of_iteration(b: &[u8], open: usize, start: usize, label: Option<&[u8]>) -> bool {
+    let label_at = |at: usize| {
+        let name = &b[at..];
+        &name[..name.iter().take_while(|&&c| is_ident(c) || !c.is_ascii()).count()]
+    };
+    // The labels of the nested loops whose bodies hold `at` (`None` for a loop without a label).
+    let nested_loops = |at: usize| -> Vec<Option<&[u8]>> {
+        (open + 1..at)
+            .filter(|&k| b[k] == b'{' && matching(b, k).is_some_and(|close| at < close))
+            .filter_map(|k| {
+                // Groups in the head (`for _ in (0..2).filter(|_| { true })`) are skipped whole.
+                let mut head_start = k;
+                while head_start > open + 1 {
+                    head_start -= 1;
+                    match b[head_start] {
+                        b')' | b']' => head_start = (open + 1..head_start).rev().find(|&i| matching(b, i) == Some(head_start))?,
+                        b';' | b'{' | b'}' => {
+                            head_start += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let lead = k - b[head_start..k].trim_ascii_start().len();
+                let head = b[lead..k].trim_ascii_end();
+                // A loop label (`'inner: for …`) comes before the keyword.
+                let (inner, head) = match head.strip_prefix(b"'") {
+                    Some(rest) => {
+                        let name = label_at(lead + 1);
+                        let after = rest[name.len()..].trim_ascii_start().strip_prefix(b":")?;
+                        (Some(name), after.trim_ascii_start())
+                    }
+                    None => (None, head),
+                };
+                [b"for".as_slice(), b"while", b"loop"].iter().any(|kw| words(head, kw, 0, head.len()).first() == Some(&0)).then_some(inner)
+            })
+            .collect()
+    };
+    words(b, b"continue", open + 1, start).into_iter().any(|at| {
+        if !b[open + 1..at].trim_ascii_end().last().is_some_and(|&c| matches!(c, b'{' | b'}' | b';' | b'>')) {
+            return false;
+        }
+        let nested = nested_loops(at);
+        let quote = skip_ws(b, at + b"continue".len());
+        if b.get(quote) == Some(&b'\'') {
+            let name = label_at(quote + 1);
+            return label == Some(name) && !nested.contains(&Some(name));
+        }
+        nested.is_empty()
+    })
 }
 
 /// The head before a closure's parameters with a trailing `move` and `async` removed, and whether
@@ -10431,6 +10505,46 @@ mod tests {
         );
         assert_eq!(census("for _ in &[1] { app.run(c); } assert!(menu(c).is_some());"), [], "a borrowed array literal with one item runs its body");
         assert_eq!(census("'inner: for _ in (&[1]) { app.run(c); } assert!(menu(c).is_some());"), [], "a parenthesized borrowed array runs its body");
+        assert_eq!(
+            census("for _ in &[1] { if skip { continue; } app.run(c); } assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an earlier continue may skip the call"
+        );
+        assert_eq!(
+            census("'outer: for _ in 0..3 { for _ in 0..1 { continue 'outer; } app.run(c); } assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a labeled continue in a nested loop may skip the call"
+        );
+        assert_eq!(
+            census("for _ in &[1] { for _ in 0..2 { if skip { continue; } } app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a continue that targets a nested loop does not skip the call"
+        );
+        assert_eq!(
+            census("for _ in &[1] { for _ in (0..2).filter(|_| { true }) { continue; } app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a nested loop with a block in its head holds its continue"
+        );
+        assert_eq!(
+            census("'outer: for _ in 0..3 { 'outer: for _ in 0..1 { continue 'outer; } app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a labeled continue targets the nearest loop with that label"
+        );
+        assert_eq!(
+            census("for _ in &[1] { let _k = stringify!(continue); let r#continue = 1; app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a continue token in a macro or a raw identifier does not skip the call"
+        );
+        assert_eq!(
+            census("block_on(((async || app.run(c))())); assert!(menu(c).is_some());"),
+            [],
+            "an inline async closure call in grouping parentheses passed to block_on runs"
+        );
+        assert_eq!(
+            census("discard_block_on(((async || app.run(c))())); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an inline async closure call passed to a callee that only ends in block_on does not run"
+        );
         assert_eq!(
             census("let run = async || app.run(c); block_on(run().into_stream().take(0).count()); assert!(menu(c).is_some());"),
             [(2, "census")],
