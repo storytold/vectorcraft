@@ -149,7 +149,9 @@ pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
 }
 
 /// The paper sizes in tab-separated lines of number, name, width and height (hundredths of an inch), as Windows'
-/// printer settings list them (`PrinterSettings.PaperSizes`). The same limits as [`ppd_papers`] apply.
+/// printer settings list them (`PrinterSettings.PaperSizes`). The same limits as [`ppd_papers`] apply. A name
+/// listed again with another size stays in the list, keyed by its name and size, and every size of that name
+/// shows its size in inches after the name; one listed again with the same size is left out.
 pub fn windows_papers(out: &str) -> Vec<Paper> {
     let mut papers: Vec<Paper> = Vec::new();
     for line in out.lines() {
@@ -158,8 +160,36 @@ pub fn windows_papers(out: &str) -> Vec<Paper> {
         let (Ok(w), Ok(h)) = (w.parse::<f64>(), h.parse::<f64>()) else { continue };
         if !key.is_empty() {
             let label = if label.is_empty() { key } else { label };
-            push_paper(&mut papers, Paper { key: label.into(), label: label.into(), width: w * 0.72, height: h * 0.72 });
+            let (width, height) = (w * 0.72, h * 0.72);
+            let key = format!("{label}\t{w}x{h}");
+            push_paper(&mut papers, Paper { key, label: label.into(), width, height });
         }
+    }
+    // Sizes that share a name show their size in inches after it.
+    // A shown name that is still another paper's gets a number after it.
+    let names: Vec<String> = papers.iter().map(|p| p.key.split('\t').next().unwrap_or_default().to_string()).collect();
+    let inches = |pt: f64| (pt / 0.72).round() / 100.0;
+    for i in 0..papers.len() {
+        if names.iter().filter(|n| **n == names[i]).count() < 2 {
+            papers[i].key = names[i].clone();
+            continue;
+        }
+        let p = &papers[i];
+        let suffix = format!(" ({} x {} {})", inches(p.width), inches(p.height), tl!("in"));
+        let with_suffix = |suffix: &str| {
+            let name: String = names[i].chars().take(MAX_PAPER_LABEL.saturating_sub(suffix.chars().count())).collect();
+            format!("{name}{suffix}")
+        };
+        let shown = |label: &str| {
+            papers.iter().enumerate().any(|(j, q)| j != i && q.label.chars().take(MAX_PAPER_LABEL).eq(label.chars().take(MAX_PAPER_LABEL)))
+        };
+        let mut label = with_suffix(&suffix);
+        let mut n = 2;
+        while shown(&label) && n < MAX_PAPERS + 2 {
+            label = with_suffix(&format!("{suffix} {n}"));
+            n += 1;
+        }
+        papers[i].label = label.chars().take(MAX_PAPER_LABEL).collect();
     }
     papers
 }
@@ -179,19 +209,28 @@ pub fn script_printers(app: &mut VectorcraftApp) -> Option<Printers> {
     Some(Printers::new(service.printers().into_iter().map(|p| (p.name, p.default)), for_printer))
 }
 
-/// Runs the engine command `id`. A `script.run` started here lists the printers it may print to
-/// ([`script_printers`]), and only that run lists them.
+/// Runs the engine command `id`. A `script.run`, or a `script.startup.run` whose reason is not
+/// `launch`, started here lists the printers its first run may print to ([`script_printers`]), and
+/// only that run lists them; the runs `script.startup.run` queues list the same printers as they
+/// start ([`crate::script_runs::poll`]). The startup scripts run at launch list no printers, so the
+/// first window does not wait on the print service.
 pub(crate) fn execute_listing_printers(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<Value, String> {
-    if id == "script.run" {
-        app.session.script_printers = script_printers(app);
-    }
+    let lists = id == "script.run" || (id == "script.startup.run" && params.get("reason").and_then(Value::as_str) != Some("launch"));
+    let listed = if lists { script_printers(app) } else { None };
+    app.session.script_printers = listed.clone();
     let r = app.session.execute(id, params).map_err(|e| e.to_string());
     app.session.script_printers = None;
+    if id == "script.startup.run" && r.is_ok() {
+        app.queued_script_printers = listed.filter(|_| app.session.script_running());
+    }
     r
 }
 
 /// The error for a script's jobs when the print service does not let scripts print.
 const NO_SCRIPT_PRINTING: &str = "Printing from scripts is not available here: the script's print jobs were not sent";
+
+/// The start of the status line for a script's print jobs that the desktop's worker failed to send.
+const SCRIPT_PRINT_FAILED: &str = "Printing from a script failed";
 
 /// Sends the jobs a script prepared, which the person approved, each to its printer. Every printer
 /// must still be one the service lists, by its exact name, or no job is sent. → `{sent}`, or
@@ -211,8 +250,24 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
             None,
             move |_| send_each(&mut |job| submit(job), &jobs).map(|notes| json!({ "notes": notes })),
             move |app, result| {
-                let notes = result?;
-                app.status(notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default());
+                let notes = result.inspect_err(|e| {
+                    let failure = format!("{SCRIPT_PRINT_FAILED}: {e}");
+                    let mut kept = app
+                        .ui
+                        .status_notes
+                        .take()
+                        .filter(|(status, notes)| *status == app.ui.status || notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)))
+                        .map(|(_, notes)| notes)
+                        .unwrap_or_default();
+                    kept.insert(0, failure.clone());
+                    io::show_with_notes(app, failure, kept);
+                })?;
+                let failed = app.ui.status_notes.clone().filter(|(_, notes)| notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)));
+                if let Some((status, kept)) = failed {
+                    io::show_with_notes(app, status, kept);
+                } else if !app.ui.status.starts_with(SCRIPT_PRINT_FAILED) {
+                    app.status(notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default());
+                }
                 Ok(json!({ "sent": count }))
             },
         );
@@ -247,8 +302,9 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let postscript = s("format").as_deref() == Some("postscript") || s("path").is_some_and(|path| fileio::extension(&path) == "ps");
     let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || s("path").is_some() || postscript;
     let mut q = json!({});
-    for k in ["preset", "settings", "format", "level", "flattenerPreset"] {
-        if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
+    for k in ["preset", "settings", "format", "level", "flattenerPreset", "maxPages"] {
+        // An explicit null `maxPages` goes on, so the engine rejects it instead of printing every page.
+        if let Some(v) = p.get(k).filter(|v| !v.is_null() || k == "maxPages") {
             q[k] = v.clone();
         }
     }
@@ -274,6 +330,10 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         q["forPrinter"] = json!(true);
     }
     let mut v = app.session.execute("file.print", &q).map_err(|e| e.to_string())?;
+    // A job past `maxPages` is not composed: the reply is `{pages, format}` and nothing is sent.
+    if q.get("maxPages").is_some() && v.get("dataBase64").is_none() {
+        return Ok(v);
+    }
     let data = v.as_object_mut().and_then(|o| o.remove("dataBase64"));
     let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
