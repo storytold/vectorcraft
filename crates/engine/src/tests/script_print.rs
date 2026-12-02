@@ -661,6 +661,7 @@ fn print_refuses_profile_paper_and_blank_preset_names() {
         ("c.name = 'No Such Profile';", profile),
         ("c.colorProfileMode = PrintColorProfile.SOURCEPROFILE; c.name = '../cmyk.icc';", profile),
         ("c.name = '   ';", "PrintColorManagementOptions.name must name a color profile"),
+        ("c.colorProfileMode = PrintColorProfile.CUSTOMPROFILE;", "PrintColorManagementOptions.name must name a color profile for CUSTOMPROFILE"),
         ("p.name = '../letter';", paper),
         ("p.name = 'let\\u0007ter';", paper),
         ("p.name = '\\tA4\\n';", paper),
