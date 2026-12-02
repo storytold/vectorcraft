@@ -865,6 +865,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   `Document.pathItems` makes paths and reads and changes their points, colors, stroke options and transforms.
   Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile` and `app.open`, read a
   document's `fullName`, `path` and `saved`, and close it with `Document.close`.
+  Scripts also have each document's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
+  and `RasterItem`), and trace them with `trace()`, which gives the Image Trace object as a `PluginItem` with its
+  `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for, rasterizing and capturing
+  images are still missing.
   File › Scripts › Other Script… and `script.run` run JavaScript files over the command registry, `#targetengine`
   runs a script in a named engine whose globals last between runs,
   File › Scripts lists the scripts of the Scripts folder, and

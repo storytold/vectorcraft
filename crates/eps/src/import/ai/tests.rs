@@ -3154,6 +3154,35 @@ fn a_reduced_separation_image_keeps_its_ink_and_its_alpha_as_a_mask() {
     assert!(r.doc.images[&im.key].gray_source().is_some_and(|g| !g.alpha), "no alpha in the pixels");
 }
 
+/// Images come in as PNGs written with fast compression, which keeps a file with large images
+/// quick to open: an RGB image with an alpha channel, and a Separation image with its opacity
+/// mask, at full size and reduced to fit the limits.
+#[test]
+fn images_and_their_masks_are_stored_with_fast_compression() {
+    let pngs = |doc: &Document| {
+        let fast = |n: &Node| {
+            let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+            let blob = &doc.images[&im.key];
+            assert_eq!(blob.mime, "image/png");
+            crate::import::tests::fastest_png(&blob.bytes)
+        };
+        let a = art(doc);
+        let mut out = vec![fast(&a[0])];
+        out.extend(a[0].extras().mask.as_ref().map(|m| fast(&m.art)));
+        out
+    };
+    let rgb = image("[ 10 0 0 10 50 90 ]", (2, 1), ("DeviceRGB", 3, 1), &[255, 0, 0, 0, 255, 0, 255, 128], 10);
+    assert_eq!(pngs(&read(&rgb).unwrap().doc), [true], "the RGB image");
+    let black = "1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]";
+    let ink = ink_image(black, 8, 1, 2, &[0, 255, 255, 64]);
+    assert_eq!(pngs(&read(&ink).unwrap().doc), [true, true], "the Separation image and its mask");
+    let samples = [255u8; 16].iter().chain([0u8; 16].iter()).copied().collect::<Vec<_>>();
+    let ink = ink_image(black, 8, 1, 16, &samples);
+    let r = super::with_image_limits(4, 1 << 31, 512 << 20, || read(&ink).unwrap());
+    assert!(r.warnings.iter().any(|w| w.contains("was reduced")), "{:?}", r.warnings);
+    assert_eq!(pngs(&r.doc), [true, true], "the reduced Separation image and its mask");
+}
+
 #[test]
 fn images_with_alpha_channels() {
     // RGB samples, then the alpha channel (not counted in the data's size).
