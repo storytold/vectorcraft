@@ -94,6 +94,7 @@ mod tests {
     use super::*;
 
     /// Files queue until the UI takes them; URLs that aren't files are left out.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn opened_files_wait_for_the_ui() {
         let web = NSURL::URLWithString(&NSString::from_str("https://example.com/a.svg")).unwrap();

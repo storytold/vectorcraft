@@ -562,6 +562,8 @@ fn scene(
         vertices,
         indices,
         opaque_count,
+        // Read only by the renderers with auxiliary outputs, which this one does not use.
+        part_ids: vec![],
         materials,
         textures: vec![],
         texels: vec![],
