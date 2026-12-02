@@ -389,8 +389,15 @@ fn concat(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult
             let mut n = 0u64;
             for e in std::iter::once(Value::Object(o)).chain(args.iter().cloned()) {
                 interp.use_fuel()?;
-                // A proxy whose target is an array is spread too (ECMA-262 2020 section 22.1.3.1.1).
-                let spread = if interp.is_array(&e)? { e.as_object() } else { None };
+                // Code run without the ECMAScript 2015 option reads no such Symbol, even in a realm
+                // that has it from an earlier run.
+                let spreadable = if interp.options.es2015 { interp.well_known(|w| &w.is_concat_spreadable) } else { None };
+                let override_spread = match (e.as_object(), spreadable) {
+                    (Some(_), Some(sym)) => interp.get_value_sym(&e, &sym)?,
+                    _ => Value::Undefined,
+                };
+                let spread = if matches!(override_spread, Value::Undefined) { interp.is_array(&e)? } else { override_spread.truthy() };
+                let spread = if spread { e.as_object() } else { None };
                 let Some(e) = spread else {
                     if n >= 9_007_199_254_740_991 {
                         return Err(interp.type_error("concat exceeds the maximum safe length"));

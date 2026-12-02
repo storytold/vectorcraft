@@ -2882,6 +2882,8 @@ Existing globals with either name are preserved. If a missing global cannot be a
 is nonextensible, sealed or frozen, the run fails with an installation error before the script executes.
 An empty-handler proxy forwards construction of built-ins, including bound built-ins such as `Map.bind(null)`
 and bound typed-array constructors, and reads the proxy's `prototype` for the constructed object.
+Typed-array `from` and `of` accept proxy constructors and run their `construct` traps.
+A proxy constructor must return a typed array with at least the requested length; otherwise the method throws `TypeError`.
 `Reflect.construct` also accepts a distinct constructor
 as `newTarget` for `Map`, `Set`, `WeakMap`, `WeakSet` and typed arrays and uses its `prototype` for the new object.
 `Map`, `Set`, `WeakMap` and `WeakSet` initialize iterable arguments through the requested prototype's
@@ -2902,20 +2904,25 @@ A conversion or syntax error throws before that prototype getter runs.
 membership checks use host collection indexers, including numeric indices and named items.
 `JSON.stringify` uses `ToLength` for proxy array lengths and proxy replacer-array lengths, so negative lengths
 become zero and fractional lengths are truncated. It checks run limits before allocating array traversal keys
-or iterating either list. Array traversal keys count against the heap limit until their writing frame is dropped.
+or iterating either list. Array traversal keys count against the heap limit until their writing frame is dropped,
+and each distinct name a replacer array keeps counts against it until the call returns.
 Its `toJSON` lookup skips host collection indexers through empty-handler proxies
 and calls an explicit `get` trap when present.
 `concat` and `JSON.parse` reviver traversal also use `ToLength` for proxy arrays. They check lengths before
 walking indices or allocating traversal keys. `concat` throws `TypeError` if the combined length exceeds
 the maximum safe integer. Reviver traversal keys count against the heap limit until their traversal frame is dropped.
+`concat` reads `Symbol.isConcatSpreadable` through proxy `get` traps. A defined value controls whether the object
+is spread; an undefined value uses the array check.
 In E4X mode, a bare call resolves each scope once. An object binding still checks property membership again
 when reading its value; a binding removed between those checks does not select an outer function.
 The legacy `Object.prototype.reflect` getter throws `TypeError` for a proxy receiver without enumerating
-its properties or calling descriptor traps. Symbol property reads, writes, deletion, descriptor operations
+its properties or calling descriptor traps. Its `find` method reads a receiver's own properties without
+calling proxy traps, so a proxy receiver throws `TypeError`. Symbol property reads, writes, deletion, descriptor operations
 and symbol enumeration on a revoked proxy also throw `TypeError`.
 A Symbol key on a proxy goes through the same traps as a string key (`get`, `set`, `has`, `deleteProperty`,
 `defineProperty` and `getOwnPropertyDescriptor`), which receive the Symbol itself; without a trap the operation
 reaches the target. `Reflect`'s functions take Symbol keys too.
+`Object.keys` and `Object.getOwnPropertyNames` keep the target's key order through empty-handler proxies.
 For an ordinary object, `Reflect.ownKeys` returns the string keys, then the Symbols in insertion order. Ordinary
 targets list array-index keys in ascending order, then other strings in insertion order; an array's `length` precedes
 its other non-index strings. A proxy's `ownKeys` trap determines its key order, with strings and Symbols mixed as the
@@ -2924,12 +2931,15 @@ the same key twice (two Symbols are the same key only when they are the same Sym
 result is checked against the target's non-configurable keys of both kinds. A `for-in` prototype walk keeps the current proxy reachable
 through key collection and its `getPrototypeOf` call, even if `ownKeys` removes it from the receiver's prototype chain.
 A `for-in` loop checks each proxy candidate's descriptor
-when iteration reaches that name, and asks only the proxies whose `ownKeys` trap returned the name, wherever they sit
-on the chain then; a typed array without the element a name gives does not hide that name on its prototypes. An `ownKeys` result is read and its elements are validated before duplicate
+when iteration reaches that name, and asks only the proxies whose `ownKeys` trap returned the name, or a new proxy of
+the same target that the same `getPrototypeOf` trap returns in its place (such a trap may return a new proxy on each call), wherever they sit on the chain then; a typed array without the element a name gives does not hide that name on its prototypes. An `ownKeys` result is read and its elements are validated before duplicate
 names are rejected; a later getter's exception takes precedence over the duplicate-name error.
 Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
 trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
 reachable during proxy callbacks, including callbacks that revoke a nested target proxy.
+A `with` scope checks `Symbol.unscopables` after finding a property. If that lookup returns an object whose
+property for the binding name is truthy, resolution continues in the outer scope. Each read calls a proxy's `get` trap
+when its receiver is a proxy.
 `Reflect.set` and ordinary assignment ignore invalid numeric indices found on a typed-array prototype
 without creating a property on the receiver; when that typed array is the receiver, the value is converted to a
 number first. `Object.freeze`, `Object.seal`, `Object.isFrozen` and `Object.isSealed` include a proxy's Symbol
@@ -3070,10 +3080,12 @@ through `$`:
   `transparencyGrid` also take `null` and can be assigned, but `addDocument` throws an error that says they are not available yet when
   the preset it is given holds one of them with a value other than `null`, and makes no document. A
   `presetSettings` that is omitted, `undefined` or `null` gives the preset's settings unchanged; any other value
-  that is not a `DocumentPreset` (a plain object such as `{width: 500}` included) throws a `TypeError`. A script's `file.new` reads the profile's file in the profiles folder as the person's does, under the
+  that is not a `DocumentPreset` (a plain object such as `{width: 500}` included) throws a `TypeError`. A script's `file.new` reads the profile's file in the profiles folder, and the files its symbols, patterns and brushes link to, as the person's does, under the
   automation roots in force; when `file.new` reports a `profileError`, `addDocument` throws an error that names the
   profile and the reason, and makes no document. Each warning from reading the profile's file (a color profile in it
   that cannot be used, for example) goes to the Script Console as a line `addDocument: <warning>`. A `previewMode` of
+  `DocumentPreviewMode.OverprintPreview` turns Overprint Preview on when the run ends; a run that fails does not turn
+  it on. A `previewMode` of
   `DocumentPreviewMode.PixelPreview` throws an error that says it is not available yet, and no document is made.
   `showOptionsDialog` true throws `Dialog unavailable` with no document made. `addDocumentNoUI(startupPreset)`
   makes the document `addDocument(startupPreset)` makes and ignores any further arguments. A `DocumentPreset` kept
@@ -3107,9 +3119,12 @@ through `$`:
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), set with `object.setProps`; `COLORBLEND` and `SATURATIONBLEND` are the Color and Saturation modes, and any other value
   throws `blendingMode needs a BlendModes value`), `position`, `left`, `top`, `width`, `height`, `geometricBounds`, `visibleBounds`, `controlBounds` (the
   visible bounds together with the anchors and direction points of the paths in the object; a clipping group counts
-  its clipping path only, and a blend, envelope or other live object gives its visible bounds), `editable` (false
-  for an object that is hidden or locked, in a hidden or locked layer or group, or on a locked artboard),
-  `zOrderPosition`, `duplicate(relativeObject?, insertionLocation?)`,
+  its clipping path only, and a blend, envelope or other live object gives its visible bounds; in a document in the
+  back, type not measured yet is measured first, as the switch to that document would measure it; a valid
+  `position`, `left`, `top`, `width` or `height` equal to the value an object that holds no type, symbol instance
+  or placed document already has is not applied, and its document stays in the back), `editable` (false for an
+  object that is hidden or locked, in a hidden or locked layer or group, or on a locked artboard), `zOrderPosition`,
+  `duplicate(relativeObject?, insertionLocation?)`,
   `move(relativeObject, insertionLocation?)`, `remove()` and `zOrder(method)`
   (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/). `move` runs `node.move` unless the object is already in
   the place it names. `duplicate` runs `edit.duplicate`, and with a relative object it then runs `node.move` on the
@@ -3325,7 +3340,7 @@ through `$`:
   and leaves the document open when the document has no file (a converted or recovered document included) or when
   the save would omit artboards. These refusals occur before writing any files. An SVG or SVGZ save of several
   artboards requires Preserve Editing Capabilities to close with `SaveOptions.SAVECHANGES`. A PDF last saved with
-  `useArtboards: false` omits artboards; a native file saved with `separateArtboards` and a `.ai` or `.ait` file other
+  `useArtboards: false` omits artboards; a native file (its `range` names only the separate files of `separateArtboards`) and a `.ai` or `.ait` file other
   than a version 7 `.ai` file keep every artboard whatever their range names. An SVG file saved with Preserve
   Editing Capabilities carries the native document with every artboard, so `close(SaveOptions.SAVECHANGES)` does not
   refuse it for omitted artboards. The SVG drawing still shows one artboard, or the art bounds with
@@ -3396,7 +3411,7 @@ through `$`:
   `print` starts from. `print` throws before anything is written when an assigned `artboardRange` names an
   artboard the document does not have, also with `printAllArtboards` true, when `printPreset` or `flattenerPreset`
   is not a preset's name (any case), when `colorManagementOptions.name` is not an RGB or CMYK profile's name (any
-  case), when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
+  case) or `colorProfileMode` is assigned `CUSTOMPROFILE` without a `name`, when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
   and `width` or `height` is assigned above 0. An assigned name that is empty or only spaces, or holds `/`, `\` or
   a control character (also at either end), throws too, and each checked name is sent without the spaces around it.
   `PPDName` takes only `""`. A listed option that is not mapped, or a value that is not mapped such as
@@ -3407,8 +3422,11 @@ through `$`:
   the Script Console as a line that starts with `Document.print: `. `vc.run` still cannot run `file.print` or
   `print.*`.
 - `Document.pathItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItems/) lists the document's paths in the
-  order of `pageItems`, paths inside groups and compound paths included, with `length`, `[i]`, `index(key)`,
-  `getByName(name)`, `removeAll()`, `add()` (a path with no points, from `path.create`, painted as new art; when new
+  order of `pageItems`, paths inside groups and compound paths included, with `length`, `[i]`, `[name]` (read as
+  `pageItems["name"]` is read), `index(key)`,
+  `getByName(name)`, `removeAll()` (it deletes nothing and throws `cannot delete hidden or locked paths` when any path is
+  hidden or locked or is inside a hidden or locked object, and otherwise `cannot delete objects on a locked artboard`
+  when any path is on a locked artboard; each message is followed by a colon and the ids of up to 20 of those paths), `add()` (a path with no points, from `path.create`, painted as new art; when new
   art has no fill and no stroke, the path has neither), and the shape creators
   `rectangle(top, left, width, height, reversed?)`, `roundedRectangle(top, left, width, height, horizontalRadius = 15,
   verticalRadius = 20, reversed?)`, `ellipse(top = 100, left = 100, width = 50, height = 100, reversed?, inscribed?)`,
@@ -3484,8 +3502,10 @@ through `$`:
   `changeStrokePattern` given as different values throw an error, and `changeFillGradients` false and `ellipse` with
   `inscribed` true throw an error that says they are not available yet. A change to the geometry or paint of a path
   that is hidden or locked, that is in a hidden or locked layer or group, or that is on a locked artboard throws
-  `Cannot edit` with nothing changed, and `pathItems.removeAll()` when any path is on a locked artboard throws
-  `cannot delete objects on a locked artboard` and deletes nothing. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
+  `Cannot edit` with nothing changed. `pathItems.removeAll()` deletes nothing and throws an error when any path is
+  hidden or locked or is inside a hidden or locked layer, group, compound path or other object (`cannot delete hidden or locked paths`), and otherwise
+  when any path is on a locked artboard (`cannot delete objects on a locked artboard`), each followed by a colon and
+  the ids of up to 20 of those paths. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
   shape, which the paint commands paint in its place. A change to a path's paint or stroke leaves the paint for new
   art, the active Fill or Stroke proxy and Recent Colors as they were. `transform`, `polarity` and the gradient stops
   are not available yet.
@@ -4568,7 +4588,11 @@ disabled, truncated, unreadable}`, with `then` holding `script.run`'s reply. In 
 reply is `{reason, skipped: false, running, queued, failed, disabled, truncated, unreadable}`, with `failed` naming
 the runs that could not start before the first one did. Each run then reports as a `script.run` in the app does, the
 next one starts at the frame after, and a later run that cannot start, the chosen script included, is named in the
-status bar. Stop (`script.stop`) asked for between two runs stops the run that starts next. In the app, stopping the runs from
+status bar. A queued run also waits while the jobs the previous run prepared for a printer wait for Print or Cancel.
+Each queued run lists the printers listed when the runs were queued; the runs with reason `launch` list no
+printers, so they cannot print to a printer. A job that fails to spool is reported in the status bar even when a
+later run or a later job's note took it.
+Stop (`script.stop`) asked for between two runs stops the run that starts next. In the app, stopping the runs from
 the prompt shown on quitting, between two runs, drops the runs not yet started, and the status bar says so. While that prompt is open, the next run does not start. Under `--automation-read-root` it reads the folder only when the folder lies inside a
 read root. With the preference on, `ui.runScript` and `ui.runInstalledScript` still return `script.run`'s reply,
 or its error when the chosen script cannot start, and add `startup` holding the `script.startup.run` reply. While a
@@ -13266,7 +13290,8 @@ and, with copies per sheet, each copy's artboard on the page (`copies`), plus `t
 `inks` of a separation and `warnings`. `file.print {settings?, path?}` writes the job as a print-ready PDF (one page per
 sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
 prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
-`{pages, format}`. In the app, `file.print` with no params opens the Print
+`{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
+its raster effects are rendered. In the app, `file.print` with no params opens the Print
 dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
 default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
 
@@ -15607,7 +15632,16 @@ while it runs, through `vc_call`: the calls and its output are one undo step, an
 fails leaves the documents, selections and history as they were. Without `doc.read` every call fails. A command that
 reads or writes files, uses the clipboard, changes preferences or the view, runs a script, an action or a plug-in,
 switches documents or undoes is never called; `plugin.install` refuses a manifest that lists one, and `plugin.inspect` lists such ids as
-`refusedCommands` and ids no command has as `unknownCommands` (`plugin.install` lists those too). A live-effect plug-in is an effect with
+`refusedCommands` and ids no command has as `unknownCommands`; `plugin.install` also lists the `unknownCommands`. A plug-in
+at API level 2 whose manifest lists the `events` permission and `events` (in its `plugin.list` entry) is given the events
+of the kinds its `events` list names, from `selection.changed`, `document.opened`, `document.saved` and `layer.changed`,
+through `vc_event` once the change has finished. Headless tool gestures deliver events after their actions finish.
+An open drag, including one temporarily set aside by a command, holds events until it ends. Documents created or
+opened in a batch are compared with their state when added, and background plug-in loads record the event baseline
+when they install, or after the drag ends if one is open. Each UI frame calls at most four event handlers across
+background delivery and all UI passes; runnable recipients still queued request another frame, even without notices.
+The handler only reads, and `plugin.info` gives `eventsOff` and `lastEventError` (see `docs/plugins.md`).
+Both reset when a module is installed under the plug-in's id again, including the same module. A live-effect plug-in is an effect with
 id `plugin.<id>`: `effect.apply`, `effect.setParams` and `effect.expandAppearance` work as for built-in effects, and
 `effect.list` lists it. One whose manifest declares `paintOutput` (at plug-in API level 2; `plugin.list` gives `api`
 and `paintOutput: true`) draws the pieces it returns with paints of their own, and `effect.expandAppearance` writes them

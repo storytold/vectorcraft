@@ -41,8 +41,8 @@
 //! are not the dialog's default. `selectDlg` opens the host's folder picker in its own folder.
 //!
 //! The jobs a script prepared for a printer (`Document.print` without a file) wait for the dialog of
-//! kind `scriptPrint`, which opens once the run has ended and its changes are kept, when no other
-//! dialog is open and no text field or text being typed on the canvas has the keyboard. Its fields
+//! kind `scriptPrint`, which opens once the run has ended and its changes are kept, when no question
+//! or popup is open and no text field or text being typed on the canvas has the keyboard. Its fields
 //! are `jobs` (each job's `document`, `printer` and `pages`, read from the jobs when it opens; no
 //! field sets them) and `answer`. Only the person at the keyboard prints them, with a click on its
 //! Print button or Space once Tab gave it the focus: the button takes no click for
@@ -518,6 +518,11 @@ pub(crate) fn with_host<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost,
 /// Whether the question asked on quitting with a script running is open.
 pub(crate) fn asking_to_close(app: &VectorcraftApp) -> bool {
     with_host(app, |host, _| host.is_open::<CloseQuestion>()).unwrap_or(false)
+}
+
+/// Whether the question before a script's print jobs are sent is open.
+pub(crate) fn asking_to_print(app: &VectorcraftApp) -> bool {
+    with_host(app, |host, _| host.is_open::<ScriptPrint>()).unwrap_or(false)
 }
 
 /// Whether a dialog is open or waits to open: a script's dialog opens only over nothing.
@@ -1013,10 +1018,13 @@ fn choose(app: &mut VectorcraftApp) {
 pub(crate) const PRINT_ENABLE_DELAY_SECS: f64 = 1.0;
 
 /// Opens the question before the jobs a script prepared for a printer are sent, once the run has
-/// ended, no other dialog is open and nothing is being typed: while a text field or text on the
+/// ended, no question or popup is open and nothing is being typed: while a text field or text on the
 /// canvas has the keyboard it waits, and a later poll opens it.
 pub(crate) fn ask_print(app: &mut VectorcraftApp) {
-    if app.session.script_running() || !app.session.script_prints_waiting() || busy(app) {
+    // Between two queued runs, the jobs the ended run prepared are asked about before the next starts.
+    let between_runs = app.session.script_name().is_none();
+    let blocked = app.asking_dialog_open() || with_host(app, |host, _| !host.is_empty()).unwrap_or(false);
+    if (app.session.script_running() && !between_runs) || !app.session.script_prints_waiting() || blocked {
         return;
     }
     let typing = app.ui_ctx.as_ref().is_some_and(egui::Context::text_edit_focused) || app.session.tool_wants_text();
