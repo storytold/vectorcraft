@@ -62,9 +62,10 @@
 //! gives `paletteClose` the id; a `close()` while `onClose` runs does nothing more. The realm keeps
 //! each palette the host shows until it closes. `Window.__vcPaletteEvent()` takes an event from the
 //! host's `paletteEvent` (`{palette, event, id, value, element}`, or `null`, with `element` the id
-//! of the control), gives it to that palette as a
-//! dialog takes one, and then gives `paletteUpdate` each palette's description; `add()` on a shown
-//! palette does the same for that palette, so the host's list of its controls stays in step.
+//! of the control), and gives it to that palette as a dialog takes one, without giving
+//! `paletteUpdate` any description: the host gets the palettes' controls when the run ends
+//! ([`crate::Realm::refresh_script_ui`]). `add()` on a shown palette gives `paletteUpdate` that
+//! palette's description, so the host's list of its controls stays in step.
 //! `update()` on a shown palette, or on a `group` or a `panel` in one, takes each event that waits
 //! for a palette of the run's engine from the host's `paletteTake` (as `paletteEvent` gives it, or
 //! `null`) and gives it to its palette, while the host's `palettePending` says one waits, giving
@@ -134,6 +135,9 @@ const LIST: &str = "__vcList";
 const PALETTE_ID: &str = "__vcPaletteId";
 const SHOWN: &str = "__vcShown";
 const IN_CLOSE: &str = "__vcInClose";
+/// How many times a palette was hidden: an event it took before a hide is not its event after a
+/// later `show()`.
+const HIDES: &str = "__vcHides";
 /// How many times a list's items were added or removed: a palette's waiting change of the list is
 /// for the items it had then.
 const REVISION: &str = "__vcRevision";
@@ -1263,13 +1267,31 @@ fn dispatch(i: &mut Interp, target: ObjId, ty: &str, callback: &str) -> JsResult
 /// always takes it.
 type Taker = Option<(ObjId, ObjId, ObjId)>;
 
-/// Does the palette of `taker` still take its event and hold its control? Always true for a
-/// dialog.
+/// Does the palette of `taker` still take its event and hold its control, with the control and
+/// every container above it enabled and visible as they are now, read without running a getter
+/// ([`plain_state`])? Always true for a dialog.
 fn takes(i: &mut Interp, taker: Taker) -> JsResult<bool> {
     match taker {
-        Some((win, ev, c)) => Ok(still_takes(i, win, ev, None)? && holds(i, win, c)?),
+        Some((win, ev, c)) => Ok(still_takes(i, win, ev, None)? && holds(i, win, c)? && live_up(i, win, c)?),
         None => Ok(true),
     }
+}
+
+/// Whether `c` and each container above it, up to and including `top`, are enabled and visible,
+/// read without running a getter ([`plain_state`]).
+fn live_up(i: &Interp, top: ObjId, c: ObjId) -> JsResult<bool> {
+    let mut at = c;
+    for _ in 0..=MAX_DEPTH + 1 {
+        if !plain_state(i, at, "enabled")? || !plain_state(i, at, "visible")? {
+            return Ok(false);
+        }
+        if at == top {
+            return Ok(true);
+        }
+        let Some(p) = object_slot(i, at, PARENT)? else { return Ok(false) };
+        at = p;
+    }
+    Ok(false)
 }
 
 /// [`dispatch`] for the event a palette takes (`taker`): no handler or listener runs once a getter,
@@ -1636,6 +1658,8 @@ fn hide(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
         let f = host_fn(i, "paletteHide")?;
         i.call(&f, &Value::Undefined, &[Value::Number(id)])?;
         set_slot(i, o, SHOWN, Value::Bool(false))?;
+        let hides = number_slot(i, o, HIDES)? + 1.0;
+        set_slot(i, o, HIDES, Value::Number(hides))?;
         i.put(o, key("visible"), Value::Bool(false), true)?;
     }
     Ok(Value::Undefined)
@@ -1892,6 +1916,9 @@ fn deliver(i: &mut Interp, answer: Value) -> JsResult<Value> {
             }
         }
         let Some(win) = win else { return Ok(Value::Undefined) };
+        // A hide from here on, even one a later show() follows, ends the palette's hold on the event.
+        let hides = number_slot(i, win, HIDES)?;
+        set_slot(i, ev, HIDES, Value::Number(hides))?;
         let event = match slot(i, ev, "event")? {
             Value::String(s) => s.to_rust_string(),
             _ => String::new(),
@@ -2022,13 +2049,14 @@ fn holds_value(i: &mut Interp, win: ObjId, held: &[Value], at: usize) -> JsResul
 }
 
 /// Whether the window `win` still takes the event `ev`: a dialog (`keep` is `Some`) always does,
-/// and a palette only while the host shows it under the id the event names. A getter or a handler
-/// run for the event may have closed or hidden the palette.
+/// and a palette only while the host shows it under the id the event names and it has not been
+/// hidden since it took the event. A getter or a handler run for the event may have closed or
+/// hidden the palette, and shown it again.
 fn still_takes(i: &mut Interp, win: ObjId, ev: ObjId, keep: Option<&[Value]>) -> JsResult<bool> {
     if keep.is_some() {
         return Ok(true);
     }
-    if !slot(i, win, SHOWN)?.truthy() {
+    if !slot(i, win, SHOWN)?.truthy() || number_slot(i, ev, HIDES)? != number_slot(i, win, HIDES)? {
         return Ok(false);
     }
     let id = slot(i, ev, "palette")?;

@@ -1224,6 +1224,51 @@ fn a_palette_event_does_not_run_a_handler_whose_getter_hid_the_palette() {
 }
 
 #[test]
+fn a_palette_event_does_not_run_a_handler_once_a_listener_hid_and_showed_the_palette_again() {
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(1))]);
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var clicks = 0, heard = 0; \
+         p.addEventListener('click', function () { heard++; p.hide(); p.show(); }, true); \
+         b.onClick = function () { clicks++; }; p.show();",
+    )
+    .unwrap();
+    r.run("Window.__vcPaletteEvent();").unwrap();
+    assert_eq!(
+        r.run("[heard, clicks, p.visible].join()").unwrap(),
+        JsValue::String("1,0,true".into()),
+        "a click the palette took before a hide is not its click after the palette shows again"
+    );
+}
+
+#[test]
+fn a_palette_event_does_not_run_a_handler_once_a_capturing_listener_disabled_its_group() {
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(2))]);
+    r.run(
+        "var p = new Window('palette'); var g = p.add('group'); var b = g.add('button', undefined, 'Go'); var clicks = 0, heard = 0; \
+         g.addEventListener('click', function () { heard++; g.enabled = false; }, true); \
+         b.onClick = function () { clicks++; }; p.show();",
+    )
+    .unwrap();
+    r.run("Window.__vcPaletteEvent();").unwrap();
+    assert_eq!(r.run("[heard, clicks].join()").unwrap(), JsValue::String("1,0".into()), "a control in a disabled group takes no click");
+}
+
+#[test]
+fn a_palette_refresh_that_fails_reports_no_rejection() {
+    let (mut r, _) = palette_realm(Vec::new());
+    r.add_es2015();
+    r.run(
+        "var armed = false; var p = new Window('palette'); p.add('button', undefined, 'Go'); \
+         Object.defineProperty(p, 'text', {get: function () { if (armed) { throw new Error('getter'); } return 'P'; }}); \
+         p.show(); Promise.reject(new Error('early')); armed = true;",
+    )
+    .unwrap();
+    assert_eq!(r.unhandled_rejection_count(), 1, "the run left the rejection unhandled");
+    assert!(r.refresh_script_ui().is_err());
+    assert_eq!((r.unhandled_rejections().len(), r.unhandled_rejection_count()), (0, 0), "a failed refresh reports no rejection");
+}
+
+#[test]
 fn a_palette_list_change_runs_no_on_change_once_an_item_s_text_getter_removed_the_list() {
     let (mut r, _) = palette_realm(vec![seen_list_change(1.0)]);
     // The second read of the first item's text, which compares it with the items the person saw,

@@ -2988,6 +2988,12 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
                 }
                 Ok(progress)
             });
+            // A limit that ends a palette's handler which `update()` took leaves the handler's
+            // actions in place of the run's: once the run ends, the refresh's getters play the
+            // run's own.
+            if !matches!(progress, Ok(Progress::Paused)) {
+                *host.palette_actions.borrow_mut() = None;
+            }
             match progress {
                 // The palettes of a named engine show the controls as the run left them. A getter
                 // the refresh reads may change points, which are written before the run ends.

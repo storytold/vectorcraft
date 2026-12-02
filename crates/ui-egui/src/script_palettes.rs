@@ -405,8 +405,9 @@ fn give(
             }
             Err(error) => {
                 if let Some((i, text)) = change {
+                    // A text typed after the refused one stays in the field.
                     if let Some((n, text)) = p.dialog.nodes.get(i).zip(text) {
-                        drafts.insert(n.id, text);
+                        drafts.entry(n.id).or_insert(text);
                     }
                     *change_refused = true;
                 }

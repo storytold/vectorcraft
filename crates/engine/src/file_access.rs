@@ -290,11 +290,6 @@ impl ScopeHandle {
         Self(Some(scope), GATE.with(|g| g.borrow().clone()), GATE_READS_EXEMPT.with(std::cell::Cell::get))
     }
 
-    /// Whether this scope allows everything the calling thread's scope allows ([`ScopeHandle::covers`]).
-    pub(crate) fn covers_current(&self) -> bool {
-        self.covers(&Self::capture())
-    }
-
     /// Whether this scope allows everything `other` allows: its roots are none, or each root of
     /// `other` lies inside one of its roots of the same kind, and its script gate is none or the
     /// same gate.
@@ -304,12 +299,25 @@ impl ScopeHandle {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (Some(_), None) => false,
         };
-        let roots = match (self.roots(), other.roots()) {
+        gate && self.roots_cover(other)
+    }
+
+    /// Whether this scope's roots are none, or each root of `other` lies inside one of its roots
+    /// of the same kind.
+    fn roots_cover(&self, other: &Self) -> bool {
+        match (self.roots(), other.roots()) {
             (None, _) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(&a, &b) || a.contains(&b),
             (Some(_), None) => false,
-        };
-        gate && roots
+        }
+    }
+
+    /// Whether this scope allows everything the calling thread's scope allows
+    /// ([`ScopeHandle::covers`]) and the calling thread's roots cover this scope's roots too, so
+    /// work run in the calling thread's scope reaches the same files this scope reaches.
+    pub(crate) fn matches_current(&self) -> bool {
+        let current = Self::capture();
+        self.covers(&current) && current.roots_cover(self)
     }
 
     /// Whether this scope and `other` allow the same: each covers the other, and reads are exempt

@@ -4135,8 +4135,8 @@ the same controls, handlers and limits:
   `update()` on the palette, or on a group or panel in it, first runs the handlers of the clicks, changes and
   closes that wait for the palettes of the run's engine, oldest first, so a Cancel button's `onClick` can stop
   a loop that calls `update()` (https://extendscript.docsforadobe.dev/user-interface-tools/window-object/).
-  `update()` takes eligible events oldest first. Events whose recorded file access scopes do not cover the run's
-  scope stay queued for runs of their own, while later eligible events for the same engine can run. Events within
+  `update()` takes eligible events oldest first. Events whose recorded file access scopes do not reach the same
+  files as the run's scope stay queued for runs of their own, while later eligible events for the same engine can run. Events within
   one scope keep their order. A desktop event keeps the scope in force when the widget records it, even if the app
   hands it to the engine under different automation roots. Each deferred event runs in its recorded scope within
   the scope in force when its run starts. Each one is checked against the palette as the script and the
@@ -4174,9 +4174,9 @@ the same controls, handlers and limits:
   or `visible` state a getter gives is shown disabled or hidden, and its events are dropped. A list's change is dropped, with no error and no handler run,
   when a script added or removed the list's items after the person chose and before the app put the change in
   line. Once the change waits in line, it ends its run with an error when a script added or removed the list's
-  items, even if the list again holds the same texts, and when an item's text comes from a getter rather than a
-  plain value. A text typed in a palette's field that is longer than 16 KiB stays in the field with the error in the status bar, and a click or close waits
-  until it is fixed. An error in a handler that ends its run fails that run like any failed run, puts the
+  items or changed an item's text, even if the list again holds the same texts, and when an item's text comes from a getter rather than a
+  plain value. A text typed in a palette's field that is longer than 16 KiB stays in the field with the error in the status bar, and the click or close
+  given with it is dropped: correct the text, then click or close again. An error in a handler that ends its run fails that run like any failed run, puts the
   documents back, and leaves the palette open. A handler that a palette's `update()` runs throws its error from
   that `update()` call: when the script catches it, the run goes on and keeps the handler's changes. In the app, `alert`, `confirm`, `prompt` and a dialog's `show()` throw inside a
   handler; with nobody to ask, a handler's run has no `answers` and ends at the first of them.

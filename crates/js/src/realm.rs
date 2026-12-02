@@ -751,8 +751,15 @@ impl Realm {
                 self.rejections = self.interp.unhandled();
                 Ok(())
             }
-            Err(Abrupt::Limit(LimitKind::Fuel)) if total > cap => self.outcome(Err(Abrupt::Limit(LimitKind::Unbroken))).map(drop),
-            Err(e) => self.outcome(Err(e)).map(drop),
+            // A refresh that fails reports no rejection, as after any failed run.
+            Err(Abrupt::Limit(LimitKind::Fuel)) if total > cap => {
+                self.rejections = (Vec::new(), 0);
+                self.outcome(Err(Abrupt::Limit(LimitKind::Unbroken))).map(drop)
+            }
+            Err(e) => {
+                self.rejections = (Vec::new(), 0);
+                self.outcome(Err(e)).map(drop)
+            }
         }
     }
 

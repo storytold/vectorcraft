@@ -389,7 +389,7 @@ fn repeated_clicks_and_closes_merge_after_the_last_change_of_their_palette() {
 }
 
 #[test]
-fn update_takes_events_whose_roots_grant_all_the_run_s_roots_grant() {
+fn update_takes_only_events_whose_roots_grant_what_the_run_s_roots_grant() {
     let mut s = one_doc();
     run_in_app(
         &mut s,
@@ -403,12 +403,20 @@ fn update_takes_events_whose_roots_grant_all_the_run_s_roots_grant() {
     let wide = crate::file_access::AutomationRoots::new(&[&base], &[]).unwrap().unwrap();
     let same = crate::file_access::AutomationRoots::new(&[&base], &[]).unwrap().unwrap();
     let narrow = crate::file_access::AutomationRoots::new(&[&inner], &[]).unwrap().unwrap();
-    for (run_roots, what) in [(same, "the same roots made again"), (narrow, "roots inside the event's roots")] {
-        assert_eq!(crate::file_access::confine(Some(&wide), || s.script_palette_event(id, UiEvent::Click(1))), Ok(Waiting::Added));
-        let report = crate::file_access::confine(Some(&run_roots), || run_in_app(&mut s, "#targetengine contain\np.update(); vc.log('after');"));
-        assert_eq!(report["log"], json!(["clicked", "after"]), "{what}: {report}");
-        assert_eq!(s.script_palette_events_waiting(), 0, "{what}");
-    }
+    assert_eq!(crate::file_access::confine(Some(&wide), || s.script_palette_event(id, UiEvent::Click(1))), Ok(Waiting::Added));
+    let report = crate::file_access::confine(Some(&same), || run_in_app(&mut s, "#targetengine contain\np.update(); vc.log('after');"));
+    assert_eq!(report["log"], json!(["clicked", "after"]), "the same roots made again: {report}");
+    assert_eq!(s.script_palette_events_waiting(), 0);
+    // A run whose roots lie inside the event's roots would run the handler with less access than
+    // the event was given: the event waits for a run of its own.
+    assert_eq!(crate::file_access::confine(Some(&wide), || s.script_palette_event(id, UiEvent::Click(1))), Ok(Waiting::Added));
+    let report = crate::file_access::confine(Some(&narrow), || run_in_app(&mut s, "#targetengine contain\np.update(); vc.log('after');"));
+    assert_eq!(report["log"], json!(["after"]), "roots inside the event's roots: {report}");
+    assert_eq!(s.script_palette_events_waiting(), 1);
+    crate::file_access::confine(Some(&wide), || {
+        assert!(s.script_palette_start().expect("the click starts its run").is_ok());
+        assert_eq!(pump(&mut s).expect("the handler ended").unwrap()["log"], json!(["clicked"]));
+    });
     let _ = std::fs::remove_dir(inner);
 }
 
@@ -716,6 +724,22 @@ fn after_a_handler_that_update_runs_throws_the_run_plays_its_own_actions() {
         .clone();
     assert_eq!(log, json!(["broken", "there is no action set “Set”"]));
     assert_eq!(objects(&s), before);
+}
+
+#[test]
+fn after_a_limit_ends_a_handler_that_update_runs_the_refresh_plays_the_run_s_own_actions() {
+    let mut s = one_doc();
+    let (id, _) = acts_palette(&mut s, "for (;;) {}");
+    run(
+        &mut s,
+        "#targetengine acts\nvar played = 'none'; Object.defineProperty(p, 'text', {get: function () { \
+         try { app.doScript('Box', 'Set'); played = 'palette'; } catch (e) { played = 'own'; } return 'P'; }});",
+    )
+    .unwrap();
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+    assert!(run(&mut s, "#targetengine acts\nplayed = 'none'; p.update();").is_err(), "the handler's loop ends the run");
+    let log = run(&mut s, "#targetengine acts\nvc.log(played);").unwrap()["log"].clone();
+    assert_eq!(log, json!(["own"]), "the refresh after the limit plays the run's own actions, not the palette's");
 }
 
 #[test]

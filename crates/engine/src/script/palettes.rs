@@ -293,9 +293,11 @@ impl Palettes {
     }
 
     /// The place of the oldest event for a palette of `engine`, when a palette's `update()` in a
-    /// run of that engine may take it ([`Palettes::next_of`]).
+    /// run of that engine may take it ([`Palettes::next_of`]): the run reaches the same files the
+    /// event's scope reaches, so the handler runs with neither more nor less access than in a run
+    /// of its own. Any other event waits for a run of its own.
     fn oldest_for(&self, engine: &str) -> Option<usize> {
-        self.waiting.iter().position(|q| q.scope.covers_current() && self.list.iter().any(|p| p.id == q.palette && p.engine == engine))
+        self.waiting.iter().position(|q| q.scope.matches_current() && self.list.iter().any(|p| p.id == q.palette && p.engine == engine))
     }
 }
 
