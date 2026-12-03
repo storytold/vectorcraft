@@ -848,7 +848,7 @@ const COMB_SCALE: f64 = 2000.0;
 /// [`vectorcraft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
 /// number of segments, so a large selection gets fewer teeth everywhere.
 pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64) -> Vec<Overlay> {
-    use vectorcraft_geom::curvature::{MAX_COMB_TEETH, curvature_comb};
+    use vectorcraft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
     let Some(st) = app.session.active() else { return vec![] };
     if !(zoom.is_finite() && zoom > 0.0) {
         return vec![];
@@ -886,9 +886,8 @@ pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64
             }
         }
         // A closed subpath combed all the way round ends where it starts: the line closes there.
-        let unbroken = teeth.iter().filter(|t| t.start).count() == 1;
-        if let (true, true, Some(first), Some(last)) = (sp.closed, unbroken, teeth.first(), teeth.last())
-            && first.at.distance(last.at) < 1e-9
+        if let Some(first) = teeth.first()
+            && comb_closes(sp, &teeth)
         {
             envelope.line_to(first.tip);
         }
