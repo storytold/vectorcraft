@@ -3924,7 +3924,8 @@ through `$`:
   writes a blank image of that area. `rasterize` takes one page item or a list of at most 10,000; an object of another
   document, one listed twice, one inside another listed one, a path of a compound path, and one that is locked or in
   a locked layer or group or on a locked artboard, and one that is hidden or in a hidden layer or group throw an
-  error, and nothing changes. An object containing locked descendants also throws an error.
+  error, and nothing changes. An object containing locked descendants also throws an error, as do objects whose
+  nearest clip group or clipped layer is not the same one (or none for all).
   Clip dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional
   dimensions round up. `rasterize` and `imageCapture` send command warnings to the Script Console with the method name.
   `rasterize` keeps the selection, less the art it replaces. With
@@ -3934,7 +3935,8 @@ through `$`:
   `transparency` the image keeps its transparency; otherwise it is drawn on `matteColor` with `matte`, and on white
   without. `matteColor` is a record with `red`, `green` and `blue` from 0 to 255. The file is checked as a `File`
   opened for writing is checked, and a path that is an open document's file or a file one of them links throws an
-  error, also when that file is missing. The linked files are every place opening the document looks for a link's
+  error, also when that file is missing or when the path is another hard link to it. On Unix a path to a file that
+  has other hard links also throws an error. The linked files are every place opening the document looks for a link's
   file (its stored path, its relative path from the file the document was read from, and its name in those files' folders), with a DCS
   image's plate files beside each. Paths rejected by the document's path restrictions, and paths outside both the
   automation read and write roots, are left out of the comparison. Open documents and linked files that only
@@ -11942,7 +11944,8 @@ without the objects it replaced. An object inside another listed one is left out
 listed twice, a layer, a path of a compound path or a part of another object that is not a group, a clip group's
 clipping path (give the clip group's id instead), a clipped layer's clipping path, and an object that is locked or
 in a locked layer or group or on a locked artboard, and an object that is hidden or in a hidden layer or group, are
-refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
+refused, and nothing changes. The nearest clip group or clipped layer around each object must be the same one, or
+none for all of them; objects clipped differently are refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
 keeps only the part of the art's area inside that rectangle; a rectangle that misses the art is refused.
 Dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional dimensions
 round up. The result's
@@ -12772,8 +12775,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
 - `separateArtboards: true` also writes each artboard of `range` (`"1-3, 5"`, default `"all"`) to
   `<name>-<artboard>.<ext>` beside the file: that artboard and the art touching it. The result's `files` lists every
   file written, the master file first (without a path: `files: [{name, dataBase64}]`). 3 artboards give 4 files.
-  The save checks every destination before writing. If any destination is a directory, an existing read-only file, or access is refused,
-  it leaves every file unwritten. The same check applies to EPS saves that write multiple files.
+  The save checks every destination before writing. If any destination is a directory, an existing read-only file, or
+  one the file-access policy refuses, it leaves every file unwritten. The same check applies to EPS saves that write
+  multiple files. A write that the operating system refuses later can still leave some of the files written.
 - `includeLinked: true` keeps linked images' own pixels in the file (they stay linked), not just the previews. Linked
   images in the art of the stored brushes count as those in the layers do, and an image key that the layers or a
   brush's art shows embedded keeps its pixels either way. A `version` older than the current one saves the placed

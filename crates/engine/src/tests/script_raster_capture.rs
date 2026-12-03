@@ -201,6 +201,46 @@ fn script_rasterize_rejects_a_clipping_path() {
     s.execute("object.rasterize", &json!({"ids": [a.0]})).unwrap();
 }
 
+/// The new `RasterItem` is bound to the image's exact id, also for an id above 2^53, which a
+/// script number does not hold exactly.
+#[test]
+fn script_rasterize_binds_an_image_id_above_two_to_the_53() {
+    let (mut s, a, _) = doc();
+    let big = (1u64 << 53) + 1;
+    s.active_mut().unwrap().change_unsaved(|d| std::sync::Arc::make_mut(d).raise_next_id(big));
+    let out = log(&mut s, &format!("{RASTERIZE_A} var r = d.rasterize(a); vc.log(r.typename); r.name = 'img';"));
+    assert_eq!(out, [json!("RasterItem")]);
+    let st = s.active().unwrap();
+    assert!(st.doc.node(a).is_none(), "the source art is replaced");
+    let mut named = Vec::new();
+    st.doc.walk(|n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            named.push((n.id, n.name.clone()));
+        }
+    });
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].0.0 > 1u64 << 53, "{named:?}");
+    assert_eq!(named[0].1.as_deref(), Some("img"), "the item names the image itself");
+}
+
+/// The image takes the place of the last object, so objects in different clipping contexts are
+/// refused before anything changes.
+#[test]
+fn script_rasterize_rejects_sources_clipped_differently() {
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 200.0, 20.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let undo = undo_steps(&s);
+    let e = s.execute("object.rasterize", &json!({"ids": [c.0, a.0]})).unwrap_err().to_string();
+    assert!(e.contains("is clipped differently"), "{e}");
+    assert!(*before == *s.active().unwrap().doc, "a refused call leaves the document as it was");
+    assert_eq!(undo_steps(&s), undo);
+    assert!(s.active().unwrap().doc.node(c).is_some(), "the unclipped object stays");
+}
+
 #[test]
 fn script_rasterize_disposes_several_sources_in_one_step() {
     let (mut s, a, b) = doc();
@@ -624,6 +664,44 @@ fn capture_rejects_bad_options_and_names() {
         assert!(e.contains(message), "{case}: {e}");
     }
     assert_eq!(std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some())).count(), 0, "nothing written");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A second hard link to an open document's file names the same file, so a capture to it is refused.
+#[test]
+fn capture_refuses_a_hard_link_to_an_open_document() {
+    let base = folder("hard-link");
+    let (mut s, dir) = capture_doc(&base);
+    let source = dir.join("source.vectorcraft");
+    std::fs::write(&source, b"kept").unwrap();
+    let alias = dir.join("alias.png");
+    if std::fs::hard_link(&source, &alias).is_err() {
+        // The volume has no hard links.
+        let _ = std::fs::remove_dir_all(base);
+        return;
+    }
+    s.active_mut().unwrap().path = Some(source.to_string_lossy().into_owned());
+    let e = file_failure(&mut s, &base, &format!("Folder.userData; app.activeDocument.imageCapture(new File({}));", quoted(&alias)));
+    assert!(e.contains("cannot write over an open document"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"kept");
+    assert_eq!(std::fs::read(&alias).unwrap(), b"kept");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// On Unix a capture never writes over a file with other hard links, which an in-place write would
+/// change under every name.
+#[cfg(unix)]
+#[test]
+fn capture_refuses_a_file_with_other_hard_links() {
+    let base = folder("other-links");
+    let (mut s, dir) = capture_doc(&base);
+    let other = dir.join("other.bin");
+    std::fs::write(&other, b"kept").unwrap();
+    let alias = dir.join("alias.png");
+    std::fs::hard_link(&other, &alias).unwrap();
+    let e = file_failure(&mut s, &base, &format!("Folder.userData; app.activeDocument.imageCapture(new File({}));", quoted(&alias)));
+    assert!(e.contains("other hard links"), "{e}");
+    assert_eq!(std::fs::read(&other).unwrap(), b"kept");
     let _ = std::fs::remove_dir_all(base);
 }
 

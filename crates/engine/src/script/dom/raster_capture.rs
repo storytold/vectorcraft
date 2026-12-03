@@ -25,8 +25,10 @@
 //!   `transparency` the image keeps its transparency; otherwise it is drawn on `matteColor` with
 //!   `matte`, and on white without. `matteColor` is a record with `red`, `green` and `blue` from 0
 //!   to 255. The file is written only where the script's `File` objects may write, and never over
-//!   an open document's file or a file one of them links.
-//!   Source paths outside the automation read roots are excluded before filesystem probes.
+//!   an open document's file or a file one of them links, under any of its names (a hard link
+//!   included); on Unix it is never written over a file that has other hard links. Source paths
+//!   outside both the automation read and write roots are excluded before
+//!   filesystem probes.
 //! - An image of more than 64 megapixels or 32,768 pixels a side throws an error before anything is
 //!   drawn; the resolution is never lowered to make it fit.
 //! - `windowCapture` throws an error that says it is not available yet.
@@ -38,8 +40,8 @@ use vectorcraft_geom::Rect;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
 use super::{
-    Answer, Described, Doc, Host, Link, MAX_LISTED, STALE_ITEM, arg, boolean, class, command, coordinate, current, frame, given, item_of, item_ref,
-    later, method, named, num, on_doc, returns, text, this_doc, with_doc,
+    Answer, Described, Doc, Host, Link, MAX_LISTED, STALE_ITEM, arg, boolean, class, command, command_value, coordinate, current, frame, given,
+    item_of, item_ref, later, method, named, num, on_doc, returns, text, this_doc, with_doc,
 };
 
 /// The lowest resolution the option classes take, in pixels per inch.
@@ -222,16 +224,14 @@ fn doc_rasterize(h: &Host, a: &[Data]) -> Answer {
     if let Some(r) = clip {
         p.insert("clipBounds".into(), json!([r.x0, r.y0, r.x1, r.y1]));
     }
-    let r = on_doc(h, doc.uid, true, |h| command(h, "object.rasterize", &Value::Object(p)))?;
+    // The image's id is read from the command's own result inside the run's savepoint, so an id
+    // that a script number cannot hold exactly still names the image, and a missing one undoes the edit.
+    let (r, image) = on_doc(h, doc.uid, true, |h| {
+        let (r, value) = command_value(h, "object.rasterize", &Value::Object(p))?;
+        let image = value.get("imageId").and_then(Value::as_u64).ok_or_else(|| HostError::Error("the image was not made".into()))?;
+        Ok((r, image))
+    })?;
     super::save_open::command_warnings(h, "rasterize", &r);
-    let image = match &r {
-        Data::Object(o) => o.iter().find_map(|(k, v)| match (k.as_str(), v) {
-            ("imageId", Data::Number(n)) => super::whole(*n),
-            _ => None,
-        }),
-        _ => None,
-    };
-    let image = image.ok_or_else(|| HostError::Error("the image was not made".into()))?;
     let s = h.session.borrow();
     let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
     Ok(item_ref(h, st, crate::NodeId(image)))
@@ -343,6 +343,42 @@ fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
     false
 }
 
+/// Whether two existing paths name one file on disk, such as two hard links to it: the same device
+/// and file number on Unix, or the same volume and file index on Windows. `false` when either is
+/// missing.
+fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if (x.dev(), x.ino()) == (y.dev(), y.ino()))
+    }
+    #[cfg(windows)]
+    {
+        same_file::is_same_file(a, b).unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+/// Whether the existing file at `p` has more than one name on Unix: writing into it in place, when
+/// its folder refuses a replacement, would change the file under its other names too. Always
+/// `false` off Unix, where [`same_identity`] compares the protected files instead.
+fn has_other_links(p: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.nlink() > 1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        false
+    }
+}
+
 /// Whether `other`, a spelling of `entry` in other letter case, finds `entry` itself and not a
 /// symbolic link or another file.
 fn finds_same(entry: &std::path::Path, other: &std::path::Path) -> bool {
@@ -418,8 +454,11 @@ fn doc_image_capture(h: &Host, a: &[Data]) -> Answer {
     check_size(region, ppi)?;
     let real = h.disk.borrow().save_target(path).map_err(|m| HostError::Error(format!("{m}: {path}")))?;
     let target = placed(&real);
-    if target.is_some_and(|t| sources_on_disk(h).iter().any(|s| same_file(&t, s))) {
+    if target.is_some_and(|t| sources_on_disk(h).iter().any(|s| same_file(&t, s) || same_identity(&real, &s.0.join(&s.1)))) {
         return Err(HostError::Error(format!("imageCapture cannot write over an open document or a file it links: {path}")));
+    }
+    if has_other_links(&real) {
+        return Err(HostError::Error(format!("imageCapture cannot write over a file that has other hard links: {path}")));
     }
     let p = json!({
         "path": crate::cmd::findfiles::plain(real).to_string_lossy(),

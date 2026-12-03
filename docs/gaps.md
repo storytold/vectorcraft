@@ -868,8 +868,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   document's `fullName`, `path` and `saved`, and close it with `Document.close`.
   Scripts also have each document's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
   and `RasterItem`), and trace them with `trace()`, which gives the Image Trace object as a `PluginItem` with its
-  `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for, rasterizing and capturing
-  images are still missing.
+  `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for are still missing.
+  `Document.rasterize` and `Document.imageCapture` are there; `RasterizeOptions.convertSpotColors`,
+  `convertTextToOutlines` and `includeLayers` set to true, and `Document.windowCapture`, still throw an error that
+  says they are not available yet.
   File › Scripts › Other Script… and `script.run` run JavaScript files over the command registry, `#targetengine`
   runs a script in a named engine whose globals last between runs,
   File › Scripts lists the scripts of the Scripts folder, and
