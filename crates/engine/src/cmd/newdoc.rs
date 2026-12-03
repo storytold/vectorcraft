@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, Background, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit};
 use vectorcraft_geom::{Point, Rect};
 
-use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or};
+use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -860,10 +860,34 @@ pub fn find(s: &Session, name: &str) -> Option<DocSettings> {
 
 /// The preset the `preset` param of `cmd` names, looked up in the category `presetCategory` names
 /// when it is given ([`category`]) and with [`find`] otherwise; the starting settings without
-/// `preset`.
+/// `preset`. A `preset` or `presetCategory` that is not a string, a `presetCategory` that names no
+/// category, and a `presetCategory` without a `preset` are errors, except in a replay, which reads
+/// a saved step as earlier versions did: such a value is left out, and an unknown category finds no
+/// preset.
 fn preset_param(s: &Session, p: &Value, cmd: &str) -> Result<DocSettings> {
-    let Some(name) = str_param(p, "preset") else { return Ok(s.default_settings()) };
-    let found = match str_param(p, "presetCategory") {
+    if s.replaying() {
+        let Some(name) = str_param(p, "preset") else { return Ok(s.default_settings()) };
+        let found = match str_param(p, "presetCategory") {
+            Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
+            None => find(s, name),
+        };
+        return found.ok_or_else(|| bad(cmd, format!("no preset called `{name}` (see file.newPresets)")));
+    }
+    let name = text_param(p, "preset", cmd)?;
+    let wanted = text_param(p, "presetCategory", cmd)?
+        .map(|c| {
+            category_names()
+                .find(|n| n.eq_ignore_ascii_case(c))
+                .ok_or_else(|| bad(cmd, format!("unknown category `{c}` ({})", category_names().collect::<Vec<_>>().join(", "))))
+        })
+        .transpose()?;
+    let Some(name) = name else {
+        return match wanted {
+            Some(_) => Err(bad(cmd, "presetCategory needs a preset")),
+            None => Ok(s.default_settings()),
+        };
+    };
+    let found = match wanted {
         Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
         None => find(s, name),
     };
