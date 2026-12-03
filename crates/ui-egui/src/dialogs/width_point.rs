@@ -527,7 +527,7 @@ impl StackDialog for WidthPointDialog {
             .alt_resets(false)
             .accept_stays_open(true)
             .ok_enabled(!waiting)
-            .extra_buttons([FooterButton::new(word(tl!("Delete")), DialogRole::Other).enabled(!waiting)])
+            .extra_buttons([FooterButton::new(word(tl!("Delete")), DialogRole::Other).enabled(!waiting).stays_open(true)])
             .show(ui, |ui, cx, form| {
                 // A measuring run closes nothing: the real run of the pass makes the close.
                 if finish && !craft::ui::runtime::measure::active(ui.ctx()) {
