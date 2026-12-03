@@ -1383,6 +1383,28 @@ fn collect_library_params(v: &Value, ids: &mut std::collections::BTreeSet<String
     }
 }
 
+/// Verify that the desktop confines reads and writes to the caller's limits.
+fn verify_automation_roots(app: &VectorcraftApp, params: &Value) -> Result<Value, String> {
+    use std::path::PathBuf;
+    use vectorcraft_engine::file_access::Access;
+
+    let actual = app.automation_roots.as_ref().ok_or("desktop has no automation roots")?;
+    let (read, write): (Vec<PathBuf>, Vec<PathBuf>) =
+        serde_json::from_value(params.clone()).map_err(|_| "expected read and write automation root lists")?;
+    if read.is_empty() || write.is_empty() || [Access::Read, Access::Write].into_iter().any(|kind| actual.paths(kind).next().is_none()) {
+        return Err("desktop and HTTP MCP must both configure read and write automation roots".into());
+    }
+    if read.iter().chain(&write).any(|path| !path.is_absolute()) {
+        return Err("automation root limits must be absolute paths".into());
+    }
+    // The bridge canonicalized its limits at startup. Only compare names here, so
+    // the verification never probes a caller-supplied path on the desktop's filesystem.
+    if !actual.is_within(&read, &write) {
+        return Err("desktop automation roots are broader than the HTTP MCP limits".into());
+    }
+    Ok(Value::Bool(true))
+}
+
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
@@ -1396,6 +1418,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
             wrap(app.run(id, params))
         }
+        "automation.verifyRoots" => wrap(verify_automation_roots(app, p)),
         "engine.commands" => ok(all_commands(app)),
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),
         "ui.inspect" => ok(inspect(app, ctx)),

@@ -8877,10 +8877,13 @@ dependencies = [
  "craft",
  "craft-image-codecs",
  "image",
+ "libc",
  "log",
  "proptest",
  "serde_json",
  "socket2",
+ "subtle",
+ "tempfile",
  "vectorcraft-doc",
  "vectorcraft-engine",
  "vectorcraft-format",
@@ -8889,6 +8892,7 @@ dependencies = [
  "vectorcraft-svg",
  "vectorcraft-testkit",
  "vectorcraft-tools",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

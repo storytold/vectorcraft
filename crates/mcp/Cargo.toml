@@ -13,6 +13,8 @@ default = ["bundled-fonts"]
 # The fonts vectorcraft-text bundles for documents, through the engine's `bundled-fonts`, as
 # vectorcraft-ui-egui's. Off, for an embedder that supplies every document font at run time.
 bundled-fonts = ["vectorcraft-engine/bundled-fonts"]
+# Local transport prototype; excluded from ordinary builds and from wasm.
+http = ["dep:subtle", "dep:libc", "dep:windows-sys"]
 
 [dependencies]
 vectorcraft-engine = { workspace = true }
@@ -29,7 +31,17 @@ log = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+subtle = { version = "2.6", optional = true }
+
+[target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"], optional = true }
+
 [dev-dependencies]
+tempfile = "3"
 vectorcraft-testkit = { workspace = true }
 proptest = { workspace = true }
 socket2 = { workspace = true }

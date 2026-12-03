@@ -151,6 +151,21 @@ impl AutomationRoots {
         Arc::new(Self { read: both(&self.read, &other.read), write: both(&self.write, &other.write) })
     }
 
+    /// Canonical folders for a peer that must check its own automation authority.
+    pub fn paths(&self, access: Access) -> impl Iterator<Item = &Path> {
+        let roots = match access {
+            Access::Read => &self.read,
+            Access::Write => &self.write,
+        };
+        roots.iter().map(|root| root.resolved.as_path())
+    }
+
+    /// Compare the actual folders with already canonicalized limits, without accessing the filesystem.
+    pub fn is_within(&self, read: &[PathBuf], write: &[PathBuf]) -> bool {
+        self.paths(Access::Read).all(|path| read.iter().any(|root| inside(path, root)))
+            && self.paths(Access::Write).all(|path| write.iter().any(|root| inside(path, root)))
+    }
+
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
     pub fn describe(&self) -> String {
         let list = |roots: &[Root]| {

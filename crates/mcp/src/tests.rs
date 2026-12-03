@@ -1479,6 +1479,55 @@ fn accept_sign_in(reader: &mut impl BufRead, mut out: impl Write) {
     writeln!(out, "{}", json!({"id": auth["id"], "ok": true})).unwrap();
 }
 
+/// A deferred HTTP backend verifies the desktop scope before it sends any operation.
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[test]
+fn deferred_remote_authenticates_on_first_call() {
+    use vectorcraft_engine::file_access::AutomationRoots;
+
+    let temp = tempfile::tempdir().unwrap();
+    let roots = AutomationRoots::new(&[temp.path()], &[temp.path()]).unwrap().unwrap();
+    let canonical = temp.path().canonicalize().unwrap();
+    for allowed in [true, false] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut remote = Remote::deferred(listener.local_addr().unwrap(), TOKEN, &roots).unwrap();
+        assert!(!remote.is_usable(), "discovery needs no control connection");
+        let expected = json!([[canonical], [canonical]]);
+        let desktop = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            accept_sign_in(&mut reader, &out);
+
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let verify: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(verify["method"], "automation.verifyRoots");
+            assert_eq!(verify["params"], expected);
+            writeln!(out, "{}", json!({"id": verify["id"], "ok": true, "result": allowed})).unwrap();
+
+            line.clear();
+            let received = reader.read_line(&mut line).unwrap();
+            if allowed {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "document.inspect");
+                writeln!(out, "{}", json!({"id": request["id"], "ok": true, "result": {"objects": 1}})).unwrap();
+            } else {
+                assert_eq!(received, 0, "an unverified desktop must receive no operation");
+            }
+        });
+        let result = remote.call("document.inspect", json!({}));
+        if allowed {
+            assert_eq!(result, Ok(json!({"objects": 1})));
+        } else {
+            assert!(result.unwrap_err().contains("no operation was sent"));
+        }
+        drop(remote);
+        desktop.join().unwrap();
+    }
+}
+
 /// A `Remote` connected to `listener`, and the app's end of its connection: a thread takes the
 /// connection and answers its sign-in, which `Remote::connect` waits for.
 fn signed_in(listener: &std::net::TcpListener) -> (Remote, std::net::TcpStream) {

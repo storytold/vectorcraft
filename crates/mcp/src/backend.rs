@@ -45,9 +45,33 @@ pub struct Remote {
     token: String,
     client: Option<ControlClient>,
     connect: Connect,
+    #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+    root_limit: Option<Value>,
 }
 
 impl Remote {
+    /// Prepare an authenticated desktop backend without connecting until the first tool call.
+    /// Metadata discovery can run while the desktop is closed.
+    #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+    pub fn deferred(sock: SocketAddr, token: &str, roots: &vectorcraft_engine::file_access::AutomationRoots) -> Result<Self, String> {
+        use vectorcraft_engine::file_access::Access;
+
+        let [read, write] = [Access::Read, Access::Write].map(|access| roots.paths(access).collect::<Vec<_>>());
+        if read.is_empty() || write.is_empty() {
+            return Err("HTTP MCP requires both --automation-read-root and --automation-write-root".into());
+        }
+        // Serialize canonical paths losslessly or fail before listening.
+        let root_limit = serde_json::to_value((read, write)).map_err(|e| format!("cannot encode automation roots: {e}"))?;
+        Ok(Self {
+            addr: sock.to_string(),
+            sock,
+            token: token.to_string(),
+            client: None,
+            connect: ControlClient::connect,
+            root_limit: Some(root_limit),
+        })
+    }
+
     /// Connect to `addr` (e.g. `127.0.0.1:7979`) with the app's control `token`, failing fast when
     /// nothing is listening.
     pub fn connect(addr: &str, token: &str) -> std::io::Result<Self> {
@@ -59,7 +83,15 @@ impl Remote {
         let sock =
             addr.to_socket_addrs()?.next().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {addr}")))?;
         let client = connect(sock, token).map_err(std::io::Error::other)?;
-        Ok(Self { addr: addr.to_string(), sock, token: token.to_string(), client: Some(client), connect })
+        Ok(Self {
+            addr: addr.to_string(),
+            sock,
+            token: token.to_string(),
+            client: Some(client),
+            connect,
+            #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+            root_limit: None,
+        })
     }
 
     pub fn addr(&self) -> &str {
@@ -87,7 +119,20 @@ impl Remote {
 impl Backend for Remote {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let addr = self.addr.clone();
+        #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+        let root_limit = self.root_limit.clone();
         let client = self.open_client(method)?;
+        // Verify the desktop's actual execution scope on the same authenticated connection
+        // that will carry the operation. This also covers reconnecting to a restarted desktop.
+        #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+        if let Some(limit) = root_limit {
+            let verified = client
+                .call("automation.verifyRoots", limit)
+                .map_err(|e| format!("Cannot verify desktop automation roots: {e}; no operation was sent"))?;
+            if verified != Value::Bool(true) {
+                return Err("Desktop automation roots could not be verified; no operation was sent".into());
+            }
+        }
         // The app can't stop what it runs, but a cancelled call stops waiting for it.
         let cancellable = vectorcraft_engine::cancel::is_cancellable();
         let result =
