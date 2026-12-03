@@ -686,11 +686,15 @@ fn an_image_of_more_data_than_the_reader_holds_keeps_only_the_rows_it_reads() {
 /// reader holds) is left out, and its data is skipped: when a procedure reads it, the procedure
 /// is called until the data ends; when its first filter decompresses to more than the reader
 /// holds (and can't be read a row at a time), the compressed data (Flate, LZW or run-length) is
-/// measured without keeping it.
+/// measured without keeping it. The reader holds 1 MiB here, and each filter's data decompresses
+/// to 2 MiB: Flate and LZW data is measured in full (run-length data is measured by its run
+/// lengths, without decoding it).
 #[test]
 fn the_data_of_an_image_too_large_to_hold_is_skipped() {
+    const LIMIT: usize = 1 << 20;
+    const DECODED: usize = 2 * LIMIT;
     let after = "0 0 1 setrgbcolor 10 10 80 80 rectfill";
-    let zeros = crate::ps::deflate(&vec![0u8; 300 << 20]);
+    let zeros = crate::ps::deflate(&vec![0u8; DECODED]);
     // Predicted rows aren't decoded a row at a time: such an image is left out.
     let mut flate =
         b"10000 10000 8 [1 0 0 1 0 0] currentfile << /Predictor 15 /Colors 3 /Columns 10000 >> /FlateDecode filter false 3 colorimage\n".to_vec();
@@ -699,7 +703,7 @@ fn the_data_of_an_image_too_large_to_hold_is_skipped() {
     // The same through LZW, which counts the codes up to its end-of-data code.
     let mut lzw =
         b"10000 10000 8 [1 0 0 1 0 0] currentfile << /Predictor 15 /Colors 3 /Columns 10000 >> /LZWDecode filter false 3 colorimage\n".to_vec();
-    lzw.extend(craft_stream_codecs::lzw::encode(&vec![0u8; 300 << 20], true));
+    lzw.extend(craft_stream_codecs::lzw::encode(&vec![0u8; DECODED], true));
     lzw.extend(format!("\n{after}").as_bytes());
     // Run-length data isn't decoded a row at a time either: a literal run of three bytes, runs of
     // 128 bytes, and the end-of-data byte (128) after which the art follows. The literal ends in
@@ -707,24 +711,29 @@ fn the_data_of_an_image_too_large_to_hold_is_skipped() {
     // run's length and stays off by one.
     let mut run_length = b"10000 10000 8 [1 0 0 1 0 0] currentfile /RunLengthDecode filter false 3 colorimage\n".to_vec();
     run_length.extend([2, 200, 200, 200]);
-    run_length.extend([129u8, 200].repeat((300 << 20) / 128));
+    run_length.extend([129u8, 200].repeat(DECODED / 128));
     run_length.push(128);
     run_length.extend(format!("\n{after}").as_bytes());
-    for program in [
-        format!(
-            "/F currentfile 0 (%%EndData) /SubFileDecode filter def \
-             10000 10000 8 [1 0 0 1 0 0] {{ F 4096 string readstring pop }} false 3 colorimage\n@@@@ not PostScript @@@@\n%%EndData\n{after}"
-        )
-        .into_bytes(),
-        flate,
-        lzw,
-        run_length,
+    for (program, measured) in [
+        (
+            format!(
+                "/F currentfile 0 (%%EndData) /SubFileDecode filter def \
+                 10000 10000 8 [1 0 0 1 0 0] {{ F 4096 string readstring pop }} false 3 colorimage\n@@@@ not PostScript @@@@\n%%EndData\n{after}"
+            )
+            .into_bytes(),
+            0,
+        ),
+        (flate, DECODED as u64),
+        (lzw, DECODED as u64),
+        (run_length, 0),
     ] {
         let text = String::from_utf8_lossy(program.get(..120).unwrap_or(&program)).into_owned();
         let mut file = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n".to_vec();
         file.extend(&program);
         file.extend(b"\nshowpage\n%%EOF\n");
-        let r = import(&file).unwrap();
+        let before = crate::import::data::measured();
+        let r = crate::import::data::with_data_limit(LIMIT, || import(&file)).unwrap();
+        assert_eq!(crate::import::data::measured() - before, measured, "{text}");
         assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{text}: {:?}", r.warnings);
         let o = super::tests::objects(&r.document);
         assert_eq!(o.len(), 1, "{text}: {:?}", r.warnings);
