@@ -3326,10 +3326,10 @@ through `$`:
   `ExportType.AUTOCAD`) takes `new ExportOptionsAutoCAD()` (https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsAutoCAD/)
   and writes a DXF file, as `document.export {format: dxf}` does, with `exportFileFormat`, `version`
   (`AutoCADRelease13`, `14`, `15`, `18`, `21` and `24` as the R13, R14, 2000, 2004, 2007 and 2010 formats), `unit`,
-  `unitScaleRatio` (the drawing units for one `unit`, more than 0 and at most 1000), `colors`, `rasterFormat`,
+  `unitScaleRatio` (a percentage: at 100 one `unit` is one drawing unit; at least 0.0001 and at most 1000), `colors`, `rasterFormat`,
   `exportOption`, `alterPathsForAppearance`, `convertTextToOutlines`, `exportSelectedArtOnly` and `scaleLineweights`.
   An option the object leaves out takes its help page's default; `colors`, `rasterFormat`, `unit` and
-  `unitScaleRatio`, which have none there, default to true colors, PNG, millimeters and 1, VectorCraft's own values.
+  `unitScaleRatio`, which have none there, default to true colors, PNG, millimeters and 100, VectorCraft's own values.
   `AutoCADRelease13`, `14` and `15` hold no true color: with them `colors` defaults to `Max256Colors`, and
   `AutoCADColors.TrueColors` throws an error.
   `AutoCADExportFileFormat.DWG`, the help page's default, throws an error that says DWG is not available, so an

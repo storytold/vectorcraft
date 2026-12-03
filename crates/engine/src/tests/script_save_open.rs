@@ -578,9 +578,9 @@ fn an_autocad_export_writes_a_dxf_with_its_options() {
              var o = new ExportOptionsAutoCAD(); vc.log([o.typename, o.exportFileFormat, o.version, ExportType.AUTOCAD === ExportType.AutoCAD]);\n\
              try {{ d.exportFile(new File(dir + '/w'), ExportType.AutoCAD, o); }} catch (e) {{ vc.log(String(e)); }}\n\
              o.exportFileFormat = AutoCADExportFileFormat.DXF; o.version = AutoCADCompatibility.AutoCADRelease15;\n\
-             o.unit = AutoCADUnit.Inches; o.unitScaleRatio = 25.4; o.colors = AutoCADColors.Max256Colors; o.rasterFormat = AutoCADRasterFormat.JPEG;\n\
+             o.unit = AutoCADUnit.Inches; o.unitScaleRatio = 1000; o.colors = AutoCADColors.Max256Colors; o.rasterFormat = AutoCADRasterFormat.JPEG;\n\
              d.exportFile(new File(dir + '/a'), ExportType.AutoCAD, o);\n\
-             o.unitScaleRatio = 1; d.exportFile(new File(dir + '/b.DXF'), ExportType.AUTOCAD, o);\n\
+             o.unitScaleRatio = 100; d.exportFile(new File(dir + '/b.DXF'), ExportType.AUTOCAD, o);\n\
              o.unit = AutoCADUnit.Picas; d.exportFile(new File(dir + '/p'), ExportType.AutoCAD, o);\n\
              var u = new ExportOptionsAutoCAD(); u.exportFileFormat = AutoCADExportFileFormat.DXF; u.version = undefined; d.exportFile(new File(dir + '/u'), ExportType.AutoCAD, u);\n\
              d.exportFile(new File(dir + '/c'), ExportType.AutoCAD, {{typename: 'ExportOptionsAutoCAD', exportFileFormat: AutoCADExportFileFormat.DXF, version: undefined}});"
@@ -594,7 +594,8 @@ fn an_autocad_export_writes_a_dxf_with_its_options() {
     assert!(!dir.join("b.DXF.dxf").exists(), "a name that ends with the extension keeps it");
     assert_eq!(dxf_header(&a, "$ACADVER").as_deref(), Some("AC1015"), "AutoCADRelease15 is the 2000 format");
     assert_eq!(dxf_header(&b, "$INSUNITS").as_deref(), Some("1"), "inches, one drawing unit each");
-    assert!(dxf_widest(&a) > dxf_widest(&b) * 20.0, "unitScaleRatio scales the drawing: {} and {}", dxf_widest(&a), dxf_widest(&b));
+    // The DXF writes six decimals.
+    assert!((dxf_widest(&a) - dxf_widest(&b) * 10.0).abs() < 1e-4, "unitScaleRatio scales the drawing: {} and {}", dxf_widest(&a), dxf_widest(&b));
     for name in ["c.dxf", "u.dxf"] {
         let dxf = std::fs::read_to_string(dir.join(name)).unwrap();
         assert_eq!(dxf_header(&dxf, "$ACADVER").as_deref(), Some("AC1024"), "{name}: an option left out or undefined is AutoCADRelease24");
@@ -603,6 +604,34 @@ fn an_autocad_export_writes_a_dxf_with_its_options() {
     }
     let p = std::fs::read_to_string(dir.join("p.dxf")).unwrap();
     assert!(dxf_widest(&p) > dxf_widest(&b) * 5.0, "a pica is a sixth of an inch: {} and {}", dxf_widest(&p), dxf_widest(&b));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// `unitScaleRatio` is a percentage: 100 writes the drawing at the size an option left out gives,
+/// and 200 writes it twice as wide.
+#[test]
+fn an_autocad_unit_scale_ratio_is_a_percentage() {
+    let base = folder("autocad-ratio");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let d = quoted(&dir);
+    logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var dir = {d}, d = app.documents.add(DocumentColorSpace.RGB, 200, 100);\n\
+             vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}});\n\
+             var o = new ExportOptionsAutoCAD(); o.exportFileFormat = AutoCADExportFileFormat.DXF;\n\
+             d.exportFile(new File(dir + '/n'), ExportType.AutoCAD, o);\n\
+             o.unitScaleRatio = 100; d.exportFile(new File(dir + '/h'), ExportType.AutoCAD, o);\n\
+             o.unitScaleRatio = 200; d.exportFile(new File(dir + '/t'), ExportType.AutoCAD, o);\n\
+             vc.log(1);"
+        ),
+    );
+    let width = |name: &str| dxf_widest(&std::fs::read_to_string(dir.join(name)).unwrap());
+    let (n, h, t) = (width("n.dxf"), width("h.dxf"), width("t.dxf"));
+    assert!((h - n).abs() < 1e-6, "100 is full size: {h} and {n}");
+    assert!((t - 2.0 * n).abs() < 1e-5, "200 is twice the size: {t} and {n}");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -1070,6 +1099,12 @@ fn bad_arguments_are_refused_with_an_error() {
                 "var o = new ExportOptionsAutoCAD(); o.exportFileFormat = AutoCADExportFileFormat.DXF; o.unitScaleRatio = 2000; app.activeDocument.exportFile({f}, ExportType.AutoCAD, o);"
             ),
             "at most 1000",
+        ),
+        (
+            format!(
+                "var o = new ExportOptionsAutoCAD(); o.exportFileFormat = AutoCADExportFileFormat.DXF; o.unitScaleRatio = 0.00001; app.activeDocument.exportFile({f}, ExportType.AutoCAD, o);"
+            ),
+            "ExportOptionsAutoCAD.unitScaleRatio must be at least 0.0001",
         ),
         (
             format!(
