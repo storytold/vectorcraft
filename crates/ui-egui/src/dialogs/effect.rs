@@ -1173,6 +1173,29 @@ mod tests {
     }
 
     #[test]
+    fn a_new_graphics_context_rolls_back_the_old_effect_preview_and_keeps_the_new_opening() {
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        standalone_effect_source(&mut app);
+        effect_frame(&mut app);
+        assert_eq!(params(&app, node)["size"], 16.0);
+        let history = steps(&app);
+
+        app.adopt_context(&crate::testing::ui_context());
+        effect_frame(&mut app);
+        assert!(!app.session.in_interaction(), "the old context's effect preview is still running");
+        assert!(app.effect_dialogs.effect.is_none());
+        assert!(app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects.is_empty());
+
+        standalone_effect_source(&mut app);
+        effect_frame(&mut app);
+        assert!(app.effect_dialogs.effect.is_some(), "the old opening's Cancel removed the new opening");
+        ok(&mut app);
+        assert_eq!(params(&app, node)["size"], 16.0);
+        assert_eq!(steps(&app), history + 1);
+    }
+
+    #[test]
     fn standalone_effect_ok_cannot_change_the_reloaded_drawing() {
         let mut app = app();
         app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
