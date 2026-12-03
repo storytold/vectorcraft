@@ -110,15 +110,14 @@ fn percent_slider(
 }
 
 /// What the Steps, Distance, Ramp and Shift fields edit, as their edit target: the document, how many times File › Revert replaced
-/// its content, the selected objects (or the object targeted in the Layers panel) and the selected symbol part. A
+/// its content, and the selected objects, whose blends `object.blend.info` and `object.blend.options` read and change. A
 /// field drops an unfinished value when this changes, even where the new blend has the same value.
-type EditTarget = Option<(u64, u64, Vec<NodeId>, Option<(NodeId, Vec<u32>)>)>;
+type EditTarget = Option<(u64, u64, Vec<NodeId>)>;
 
 /// The [`EditTarget`] of the active document.
 fn edit_target(app: &VectorcraftApp) -> EditTarget {
     let st = app.session.active()?;
-    let part = st.selection.symbol_part.as_ref().map(|p| (p.instance, p.path.clone()));
-    Some((st.uid, st.reverts, st.selection.subjects().to_vec(), part))
+    Some((st.uid, st.reverts, st.selection.objects.clone()))
 }
 
 /// Spacing and Orientation, as `object.blend.info` reports them; a change runs

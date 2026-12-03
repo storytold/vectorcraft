@@ -366,3 +366,68 @@ fn an_unfinished_steps_value_stays_with_its_blend_and_document() {
     p.key(Key::Enter, Modifiers::NONE);
     assert_eq!((steps(&mut p, 0), steps(&mut p, 1)), (BlendSpacing::Steps(5), BlendSpacing::Steps(1)), "the other document takes 1 step");
 }
+
+#[test]
+fn an_unfinished_steps_value_is_dropped_when_a_targeted_layer_loses_a_blend() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    // Blend `a` on the first artboard and `b` on the second, both at 5 steps, with their layer targeted.
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300, "artboards": 2})).unwrap();
+    let blend_at = |app: &mut VectorcraftApp, board: usize| {
+        let at = app.session.active().unwrap().doc.artboards[board].rect;
+        let ids: Vec<Value> = [0.0, 200.0]
+            .map(|x| app.run("shape.rectangle", json!({"x": at.x0 + x, "y": at.y0, "width": 20, "height": 20})).unwrap()["id"].clone())
+            .into();
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        NodeId(app.run("object.blend.make", json!({"spacing": "steps", "steps": 5})).unwrap()["id"].as_u64().unwrap())
+    };
+    let a = blend_at(&mut app, 0);
+    let b = blend_at(&mut app, 1);
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("layer.target", json!({"id": layer.0})).unwrap();
+    let mut p = Panel::new(app, show);
+    p.click_role("Steps:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("3+");
+
+    // Locking the first artboard deselects `a`; the layer stays targeted.
+    p.app().run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
+    {
+        let app = p.app();
+        let sel = &app.session.active().unwrap().selection;
+        assert_eq!((sel.objects.clone(), sel.subjects().to_vec()), (vec![b], vec![layer]), "only b is selected, under the targeted layer");
+    }
+    p.frame();
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    let app = p.app();
+    assert_eq!((spec(&app, a).spacing, spec(&app, b).spacing), (BlendSpacing::Steps(5), BlendSpacing::Steps(1)), "b takes 1 step, not 3+1");
+}
+
+#[test]
+fn an_unfinished_steps_value_is_dropped_by_file_revert() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, id) = blended();
+    app.run("object.blend.options", json!({"spacing": "steps", "steps": 5})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("blend-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Blend.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the blend as saved.
+    app.run("shape.rectangle", json!({"x": 100, "y": 200, "width": 20, "height": 20})).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut p = Panel::new(app, show);
+    p.click_role("Steps:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("3+");
+
+    // The restored document has the same blend and, selected again, the same selection.
+    p.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    p.app().run("select.set", json!({"ids": [id.0]})).unwrap();
+    p.frame();
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Steps(1), "Revert drops the unfinished value");
+}
