@@ -325,6 +325,25 @@ fn start(
     } else {
         vec![]
     };
+    if mode == PrintMode::Print && app.services.print.as_ref().is_some_and(|s| s.applies_job_options()) {
+        let choices =
+            |entries: &[(&str, &str)]| ParamKind::choice(entries.iter().map(|(key, label)| (key.to_string(), label.to_string())).collect(), None);
+        header.push(Param::new(
+            "driverColor",
+            tl!("Color:"),
+            choices(&[("", tl!("Printer default")), ("color", tl!("Color")), ("monochrome", tl!("Grayscale"))]),
+        ));
+        header.push(Param::new(
+            "driverDuplex",
+            tl!("Sides:"),
+            choices(&[
+                ("", tl!("Printer default")),
+                ("oneSided", tl!("One-sided")),
+                ("longEdge", tl!("Two-sided, long edge")),
+                ("shortEdge", tl!("Two-sided, short edge")),
+            ]),
+        ));
+    }
     header.push(Param::custom("__discovery", "", |ui, fields, _| {
         let text = if fields.bool("__discovery") == Some(true) { tl!("Finding printers. PDF File and Done are available.") } else { "" };
         Text::new(text).show(ui)
@@ -884,7 +903,12 @@ fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &st
     match answer.finish {
         PrintFinish::Print => {
             let paper = if applies_paper { driver_paper_key(&answer.fields, &open.papers.1) } else { None };
-            let job = json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf, "paper": paper });
+            let choice = |name| answer.fields.text(name).filter(|value| !value.is_empty());
+            let driver_options = (!to_file && !direct_pdf).then(|| json!({ "color": choice("driverColor"), "duplex": choice("driverDuplex") }));
+            let job = json!({
+                "settings": settings, "printer": printer, "toFile": to_file,
+                "directPdf": direct_pdf, "paper": paper, "driverOptions": driver_options
+            });
             crate::print::run_with_driver_settings(app, &job, properties).map(|_| ())
         }
         // Done only keeps the settings.

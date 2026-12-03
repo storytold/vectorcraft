@@ -12,7 +12,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
+use vectorcraft_engine::script::printing::{JobOptions, OutputColor, PreparedPrint, Printers};
 use vectorcraft_pdf::Media;
 
 use crate::{VectorcraftApp, io};
@@ -35,6 +35,10 @@ pub struct PrintJob<'a> {
     pub direct_pdf: bool,
     /// Opaque per-job settings returned by the selected queue's Properties dialog.
     pub driver_settings: Option<&'a DriverSettings>,
+    /// Choices supplied for this job through the native print driver.
+    pub options: JobOptions,
+    /// VectorCraft's composition used the grayscale composite mode.
+    pub grayscale_composed: bool,
 }
 
 /// Submission callable from the desktop background worker.
@@ -51,6 +55,10 @@ pub trait PrintService {
     fn print(&mut self, job: &PrintJob) -> Result<String, String>;
     /// Whether the service applies the job's paper keyword when printing through the driver.
     fn applies_paper(&self) -> bool {
+        false
+    }
+    /// Whether this service accepts explicit job colour and duplex choices.
+    fn applies_job_options(&self) -> bool {
         false
     }
     /// Desktop services can submit on the existing background worker; browser services stay
@@ -368,6 +376,9 @@ const SCRIPT_PRINT_FAILED: &str = "Printing from a script failed";
 /// `{background: true}` while the desktop's worker sends them.
 pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPrint>) -> Result<Value, String> {
     let service = app.services.print.as_mut().filter(|s| s.scripts_may_print()).ok_or(NO_SCRIPT_PRINTING)?;
+    if jobs.iter().any(|job| job.options != JobOptions::default()) && !service.applies_job_options() {
+        return Err(tl!("This print service cannot apply per-job colour or duplex choices").into());
+    }
     let listed: Vec<String> = service.printers().into_iter().map(|p| p.name).collect();
     if let Some(gone) = jobs.iter().find(|j| !listed.contains(&j.printer)) {
         return Err(format!("The printer {} is no longer installed: the script's print jobs were not sent", gone.printer));
@@ -420,6 +431,8 @@ fn send_each(submit: &mut dyn FnMut(&PrintJob<'_>) -> Result<String, String>, jo
             paper: None,
             direct_pdf: false,
             driver_settings: None,
+            options: job.options,
+            grayscale_composed: job.grayscale_composed,
         }) {
             Ok(note) => notes.push(note),
             Err(e) if sent == 0 => return Err(e),
@@ -461,6 +474,15 @@ pub(crate) fn run_with_driver_settings(app: &mut VectorcraftApp, p: &Value, driv
     let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || s("path").is_some() || postscript;
     let paper = paper_param(p)?;
     let direct_pdf = p.get("directPdf").and_then(Value::as_bool).unwrap_or(false);
+    let mut options = p
+        .get("driverOptions")
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value::<JobOptions>(value.clone()).map_err(|error| error.to_string()))
+        .transpose()?
+        .unwrap_or_default();
+    if options != JobOptions::default() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_job_options())) {
+        return Err(tl!("This print service cannot apply per-job colour or duplex choices").into());
+    }
     if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
         return Err("The print service cannot apply a paper keyword for this job.".into());
     }
@@ -479,6 +501,9 @@ pub(crate) fn run_with_driver_settings(app: &mut VectorcraftApp, p: &Value, driv
         if let Some(v) = p.get(k).filter(|v| !v.is_null() || k == "maxPages") {
             q[k] = v.clone();
         }
+    }
+    if let Some(color) = options.color {
+        q["compositeGrayscale"] = json!(color == OutputColor::Monochrome);
     }
     if postscript {
         // The path is taken off before the engine runs: it can't tell the format from it.
@@ -510,6 +535,10 @@ pub(crate) fn run_with_driver_settings(app: &mut VectorcraftApp, p: &Value, driv
     let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
     let service = app.services.print.as_mut().ok_or("no print service")?;
+    let grayscale_composed = v["compositeGrayscale"] == true;
+    if grayscale_composed && options.color.is_none() && service.applies_job_options() && !direct_pdf {
+        options.color = Some(OutputColor::Monochrome);
+    }
     if let Some(submit) = service.shared_print() {
         let pending_printer = printer.clone();
         let mut pending = crate::background::run(
@@ -525,6 +554,8 @@ pub(crate) fn run_with_driver_settings(app: &mut VectorcraftApp, p: &Value, driv
                     paper: paper.as_deref(),
                     direct_pdf,
                     driver_settings: driver_settings.as_ref(),
+                    options,
+                    grayscale_composed,
                 })
                 .map(|note| json!({ "note": note, "printer": printer }))
             },
@@ -554,6 +585,8 @@ pub(crate) fn run_with_driver_settings(app: &mut VectorcraftApp, p: &Value, driv
         paper: paper.as_deref(),
         direct_pdf,
         driver_settings: driver_settings.as_ref(),
+        options,
+        grayscale_composed,
     })?;
     app.status(done);
     v["printer"] = json!(printer);

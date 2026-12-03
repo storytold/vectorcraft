@@ -88,6 +88,38 @@ impl Printers {
     }
 }
 
+/// A choice for the printer's output colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputColor {
+    /// Ask for colour even when the queue defaults to monochrome.
+    Color,
+    /// Request monochrome.
+    Monochrome,
+}
+
+/// A choice for the printer's sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Sides {
+    /// Print on one side of each sheet.
+    OneSided,
+    /// Flip two-sided sheets on their long edge.
+    LongEdge,
+    /// Flip two-sided sheets on their short edge.
+    ShortEdge,
+}
+
+/// Optional per-job requests for the native driver. Unset values keep the queue or Properties choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobOptions {
+    /// The requested output colour, if any.
+    pub color: Option<OutputColor>,
+    /// The requested simplex or duplex mode, if any.
+    pub duplex: Option<Sides>,
+}
+
 /// A job a run prepared for a printer: a print-ready PDF, every copy in it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreparedPrint {
@@ -98,4 +130,8 @@ pub struct PreparedPrint {
     pub pdf: Vec<u8>,
     /// The sheets of paper it prints, every copy counted.
     pub sheets: u64,
+    /// Only applied if the approved job reaches the native print service.
+    pub options: JobOptions,
+    /// The engine composed a grayscale composite, rather than a plate separation.
+    pub grayscale_composed: bool,
 }

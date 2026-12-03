@@ -253,6 +253,9 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     let too_many = |pages: usize| max_pages.is_some_and(|m| pages as u64 > m);
     let doc = &s.doc()?.doc;
     let mut set = preset_or_saved(PRINT, s, doc, p)?;
+    if let Some(gray) = p.get("compositeGrayscale").and_then(Value::as_bool) {
+        set.color.grayscale = gray;
+    }
     if postscript {
         // PostScript has no transparency: `flattenerPreset`, else the Advanced preset, else medium.
         let given = str_param(p, "flattenerPreset").filter(|n| !n.trim().is_empty());
@@ -319,7 +322,11 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         // What the job loses comes first, then the notes on the options.
         r.warnings.extend(typed);
         r.warnings.extend(r.setting_notes);
-        return write_or_return(path, &r.bytes, json!({ "pages": r.pages, "format": "pdf", "warnings": r.warnings }));
+        let mut reply = json!({ "pages": r.pages, "format": "pdf", "warnings": r.warnings });
+        if grayed.is_some() {
+            reply["compositeGrayscale"] = json!(true);
+        }
+        return write_or_return(path, &r.bytes, reply);
     }
     // What the job loses, then the notes on the options: a reply lists them in that order.
     let (mut warnings, mut setting_notes) = (vec![], vec![]);

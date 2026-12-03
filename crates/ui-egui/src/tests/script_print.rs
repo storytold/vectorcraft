@@ -9,14 +9,15 @@ use craft::ui::dialog::DialogResult;
 use egui::{Pos2, Rect, vec2};
 use serde_json::json;
 use vectorcraft_engine::Session;
+use vectorcraft_engine::script::printing::{JobOptions, OutputColor, Sides};
 
 use super::script_dialogs::{cancel, confirm, fields, is_open, pump, set};
 use crate::dialogs::script_run::{self, PRINT_BY_PERSON, PRINT_ENABLE_DELAY_SECS, PRINT_KIND, PRINTS_DROPPED, PrintAnswer, ScriptPrint};
 use crate::print::{PrintJob, PrintService, Printer};
 use crate::{Services, VectorcraftApp, menus, script_runs};
 
-/// What the service was sent: (printer, title, bytes).
-type Sent = Rc<RefCell<Vec<(Option<String>, String, Vec<u8>)>>>;
+/// The service's recorded printer, title, PDF and explicit options.
+type Sent = Rc<RefCell<Vec<(Option<String>, String, Vec<u8>, JobOptions)>>>;
 
 /// A print service that records the jobs it is sent, with the printers `names` (the first one the
 /// default), which lets scripts print when `scripts` is true.
@@ -38,12 +39,16 @@ impl PrintService for Spool {
     }
 
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        self.sent.borrow_mut().push((job.printer.map(str::to_string), job.title.to_string(), job.pdf.to_vec()));
+        self.sent.borrow_mut().push((job.printer.map(str::to_string), job.title.to_string(), job.pdf.to_vec(), job.options));
         Ok(format!("Sent to {}", job.printer.unwrap_or("the default printer")))
     }
 
     fn scripts_may_print(&self) -> bool {
         self.scripts
+    }
+
+    fn applies_job_options(&self) -> bool {
+        true
     }
 
     fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
@@ -184,6 +189,26 @@ fn a_scripts_print_job_is_sent_only_when_the_person_clicks_print() {
     }
     assert_eq!(sent.borrow().len(), 1, "a job is sent once");
     assert!(!asking(&app));
+}
+
+#[test]
+fn approved_script_jobs_keep_separate_color_and_duplex_choices() {
+    let (mut app, sent, _) = print_app(true);
+    run(
+        &mut app,
+        "var o = new PrintOptions(); o.printerName = 'Lab';
+         o.driverColor = 'monochrome'; o.driverDuplex = 'longEdge'; app.activeDocument.print(o);
+         o.driverColor = 'color'; o.driverDuplex = 'oneSided'; app.activeDocument.print(o);
+         app.activeDocument.print();",
+    );
+    assert!(asking(&app));
+    assert!(sent.borrow().is_empty());
+    click_after_delay(&mut app, 10.0, "Print");
+    let sent = sent.borrow();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].3, JobOptions { color: Some(OutputColor::Monochrome), duplex: Some(Sides::LongEdge) });
+    assert_eq!(sent[1].3, JobOptions { color: Some(OutputColor::Color), duplex: Some(Sides::OneSided) });
+    assert_eq!(sent[2].3, JobOptions::default());
 }
 
 /// Enter does not print, and Print takes no click until [`PRINT_ENABLE_DELAY_SECS`] after the

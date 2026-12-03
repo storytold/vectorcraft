@@ -51,6 +51,9 @@ impl PrintService for SystemPrint {
     fn applies_paper(&self) -> bool {
         !cfg!(windows)
     }
+    fn applies_job_options(&self) -> bool {
+        true
+    }
     fn turns_landscape(&self) -> bool {
         // macOS's `lp` doesn't turn a landscape page to the paper: it cuts it off on upright
         // paper. craft-print turns each sheet to its own orientation on Windows.
@@ -390,7 +393,7 @@ mod system {
                 .printer
                 .as_deref()
                 .filter(|printer| craft::print::xps_driver(printer) == Some(false))
-                .and_then(|_| super::legacy_spool_copy::flatten(job.pdf, settings.grayscale));
+                .and_then(|_| super::legacy_spool_copy::flatten(job.pdf, settings.grayscale, job.grayscale_composed));
             let pdf = prepared.map_or_else(|| job.pdf.to_vec(), |flat| flat.pdf);
             submit_driver(pdf, settings)
         }
@@ -418,6 +421,11 @@ mod system {
     /// its physical sheet size and the queue's duplex default without printing copies twice. The driver's paper
     /// keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
     pub(crate) fn settings(job: &PrintJob) -> Result<craft::print::Job, String> {
+        use vectorcraft_engine::script::printing::{JobOptions, OutputColor, Sides};
+
+        if job.direct_pdf && job.options != JobOptions::default() {
+            return Err("Per-job colour and duplex require the printer driver".into());
+        }
         let options = job.paper.map(|paper| ("media".to_string(), paper.to_string())).into_iter().collect();
         let mut settings = craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), options, ..Default::default() };
         if let Some(properties) = job.driver_settings {
@@ -428,6 +436,19 @@ mod system {
             settings.grayscale = choices.grayscale.unwrap_or(false);
             settings.duplex = choices.duplex;
             settings.driver_settings = Some(properties.clone());
+        }
+        if let Some(color) = job.options.color {
+            settings.set_output_color(Some(match color {
+                OutputColor::Color => craft::print::OutputColor::Color,
+                OutputColor::Monochrome => craft::print::OutputColor::Monochrome,
+            }));
+        }
+        if let Some(duplex) = job.options.duplex {
+            settings.duplex = Some(match duplex {
+                Sides::OneSided => craft::print::Duplex::Off,
+                Sides::LongEdge => craft::print::Duplex::LongEdge,
+                Sides::ShortEdge => craft::print::Duplex::ShortEdge,
+            });
         }
         Ok(settings)
     }
@@ -522,6 +543,8 @@ mod tests {
             paper: None,
             direct_pdf: false,
             driver_settings: Some(&properties),
+            options: Default::default(),
+            grayscale_composed: false,
         };
         let request = super::system::settings(&job).unwrap();
         assert_eq!(request.printer.as_deref(), Some("Proofer"));
@@ -529,6 +552,14 @@ mod tests {
         assert!(request.grayscale);
         assert_eq!(request.duplex, Some(craft::print::Duplex::ShortEdge));
         assert!(request.driver_settings == Some(properties.clone()));
+        use vectorcraft_engine::script::printing::{OutputColor, Sides};
+        job.options.color = Some(OutputColor::Color);
+        job.options.duplex = Some(Sides::OneSided);
+        let explicitly_color = super::system::settings(&job).unwrap();
+        assert_eq!(explicitly_color.output_color(), Some(craft::print::OutputColor::Color));
+        assert_eq!(explicitly_color.duplex, Some(craft::print::Duplex::Off));
+        assert_eq!(explicitly_color.driver_settings, Some(properties.clone()));
+        job.options = Default::default();
         job.printer = Some("Office");
         assert!(super::system::settings(&job).is_err());
         job.printer = Some("Proofer");
@@ -776,7 +807,16 @@ mod job_settings_tests {
     use vectorcraft_ui_egui::print::PrintJob;
 
     fn job(paper: Option<&str>) -> PrintJob<'_> {
-        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", paper, direct_pdf: false, driver_settings: None }
+        PrintJob {
+            printer: Some("Card"),
+            title: "Badge",
+            pdf: b"%PDF",
+            paper,
+            direct_pdf: false,
+            driver_settings: None,
+            options: Default::default(),
+            grayscale_composed: false,
+        }
     }
 
     #[test]
