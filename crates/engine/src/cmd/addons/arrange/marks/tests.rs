@@ -289,6 +289,228 @@ fn marks_go_outside_a_clipping_sublayer_but_stay_in_a_clipping_top_layer() {
 }
 
 #[test]
+fn marks_on_envelope_sources_follow_the_drawn_bounds_once_per_live_object() {
+    for nested in [false, true] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let b = rect(&mut s, 20.0, 0.0, 20.0, 20.0);
+        let top = rect(&mut s, 180.0, 120.0, 100.0, 60.0);
+        select(&mut s, &[a, b, top]);
+        let r = s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap();
+        let envelope = NodeId(r["id"].as_u64().unwrap());
+        let outermost = if nested {
+            let r = s.execute("object.repeat.grid", &json!({"ids": [envelope.0], "rows": 2, "cols": 2})).unwrap();
+            NodeId(r["id"].as_u64().unwrap())
+        } else {
+            envelope
+        };
+        let layer = parent(&s, outermost);
+        let before = node(&s, outermost);
+        let d = &s.doc().unwrap().doc;
+        let drawn = vectorcraft_render::drawn_bounds(d, d.node(outermost).unwrap()).unwrap();
+        assert!(drawn.x0 > marks_bounds(&s, b).x1, "the visible art is away from its sources");
+        for selected in [vec![a], vec![a, b], vec![a, envelope]] {
+            for style in ["corners", "rectangle"] {
+                for bounds in ["geometric", "visual"] {
+                    select(&mut s, &selected);
+                    let n = steps(&s);
+                    let r = s.execute(COMMAND, &json!({"style": style, "bounds": bounds})).unwrap();
+                    let marks = ids_of(&r);
+                    assert_eq!(r["count"], 1, "one set of marks for the live object");
+                    assert_eq!(marks.len(), 1);
+                    assert_eq!(children(&s, layer), vec![outermost, marks[0]]);
+                    assert_eq!(node(&s, outermost), before);
+                    assert!(near(marks_bounds(&s, marks[0]), (drawn.x0, drawn.y0, drawn.x1, drawn.y1)), "{nested}, {style}, {bounds}");
+                    assert_eq!(steps(&s), n + 1);
+                    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), marks);
+                    s.execute("edit.undo", &json!({})).unwrap();
+                    assert_eq!(children(&s, layer), vec![outermost]);
+                    assert_eq!(node(&s, outermost), before);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn marks_on_a_blend_key_or_compound_shape_operand_go_above_the_live_object() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let b = rect(&mut s, 60.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    s.execute("object.blend.make", &json!({})).unwrap();
+    let blend = s.doc().unwrap().selection.objects[0];
+    let layer = parent(&s, blend);
+    select(&mut s, &[a]);
+    let r = s.execute(COMMAND, &json!({})).unwrap();
+    let mark = ids_of(&r)[0];
+    assert_eq!(children(&s, blend), vec![a, b], "the blend keeps its keys");
+    assert_eq!(children(&s, layer), vec![blend, mark]);
+    assert!(near(marks_bounds(&s, mark), (0.0, 0.0, 20.0, 20.0)), "the key's own bounds");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    for stored_spine in [false, true] {
+        s.execute("object.blend.options", &json!({"id": blend.0, "orientation": if stored_spine { "page" } else { "path" }})).unwrap();
+        if stored_spine {
+            s.execute("object.blend.spine.reshapeSegment", &json!({"id": blend.0, "segment": 0, "t": 0.5, "dx": 0, "dy": 60})).unwrap();
+        }
+        let before = node(&s, blend);
+        let vectorcraft_doc::NodeKind::Blend { children: keys, spec } = &before.kind else { panic!("a blend") };
+        let drawn = vectorcraft_doc::live::blend_expand(keys, spec).iter().filter_map(Node::visual_bounds).reduce(|a, b| a.union(b)).unwrap();
+        select(&mut s, &[a, b]);
+        let r = s.execute(COMMAND, &json!({"bounds": "visual"})).unwrap();
+        let marks = ids_of(&r);
+        assert_eq!(r["count"], 1, "repositioned keys are measured as one live object");
+        assert_eq!(marks.len(), 1);
+        assert_eq!(children(&s, layer), vec![blend, marks[0]]);
+        assert_eq!(node(&s, blend), before);
+        assert!(near(marks_bounds(&s, marks[0]), (drawn.x0, drawn.y0, drawn.x1, drawn.y1)));
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+
+    let c = rect(&mut s, 100.0, 100.0, 30.0, 30.0);
+    let d = rect(&mut s, 110.0, 100.0, 30.0, 30.0);
+    select(&mut s, &[c, d]);
+    s.execute("object.compoundShape.make", &json!({"mode": "subtract"})).unwrap();
+    let shape = s.doc().unwrap().selection.objects[0];
+    select(&mut s, &[d]);
+    let r = s.execute(COMMAND, &json!({"style": "rectangle"})).unwrap();
+    let mark = ids_of(&r)[0];
+    assert_eq!(children(&s, shape), vec![c, d], "the compound shape keeps its operands");
+    assert!(near(marks_bounds(&s, mark), (110.0, 100.0, 140.0, 130.0)), "the operand's own bounds");
+    let stack = children(&s, parent(&s, shape));
+    assert_eq!(stack.iter().position(|id| *id == mark), stack.iter().position(|id| *id == shape).map(|i| i + 1), "{stack:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // With the compound shape isolated, the marks could only go outside the isolated art: refused.
+    s.execute("object.isolate", &json!({"id": shape.0})).unwrap();
+    select(&mut s, &[d]);
+    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let refused = s.execute(COMMAND, &json!({})).unwrap_err().to_string();
+    assert!(refused.contains("outside the isolated art"), "{refused}");
+    assert_eq!(steps(&s), n, "no undo step");
+    assert!(*s.doc().unwrap().doc == *before);
+}
+
+#[test]
+fn marks_on_an_outlined_glyph_stay_directly_above_it_inside_the_outlines_group() {
+    for isolated in [false, true] {
+        let mut s = session();
+        let text =
+            s.execute("text.create", &json!({"x": 20, "y": 60, "text": "AB", "size": 24, "font": "Source Sans 3", "style": "Regular"})).unwrap();
+        select(&mut s, &[NodeId(text["id"].as_u64().unwrap())]);
+        let outlines = ids_of(&s.execute("type.createOutlines", &json!({})).unwrap())[0];
+        let glyphs = children(&s, outlines);
+        if isolated {
+            s.execute("object.isolate", &json!({"id": outlines.0})).unwrap();
+        }
+        select(&mut s, &[glyphs[0]]);
+        let bounds = marks_bounds(&s, glyphs[0]);
+        let mark = ids_of(&s.execute(COMMAND, &json!({})).unwrap())[0];
+        assert_eq!(parent(&s, mark), outlines);
+        let mut expected = glyphs;
+        expected.insert(1, mark);
+        assert_eq!(children(&s, outlines), expected);
+        assert!(near(marks_bounds(&s, mark), (bounds.x0, bounds.y0, bounds.x1, bounds.y1)));
+    }
+}
+
+#[test]
+fn marks_measure_blend_keys_and_steps_placed_on_a_diagonal_spine() {
+    let mut s = session();
+    let a = rect(&mut s, 20.0, 30.0, 40.0, 10.0);
+    let b = rect(&mut s, 120.0, 130.0, 20.0, 40.0);
+    select(&mut s, &[a, b]);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 8})).unwrap();
+    s.execute("object.blend.make", &json!({"spacing": "steps", "steps": 3, "orientation": "path"})).unwrap();
+    let blend = s.doc().unwrap().selection.objects[0];
+    let before = node(&s, blend);
+    let vectorcraft_doc::NodeKind::Blend { children: keys, spec } = &before.kind else { panic!("a blend") };
+    let placed = vectorcraft_doc::live::blend_expand(keys, spec);
+    assert!(placed.len() > keys.len());
+    let geometry = placed.iter().map(|n| n.path_data().unwrap().bounds().unwrap()).reduce(|a, b| a.union(b)).unwrap();
+    let visual = placed.iter().map(|n| n.visual_bounds().unwrap()).reduce(|a, b| a.union(b)).unwrap();
+    let stored = before.geometric_bounds().unwrap();
+    assert!(geometry.y0 < stored.y0 || geometry.y1 > stored.y1);
+    assert!(visual.x0 < geometry.x0 && visual.y0 < geometry.y0 && visual.x1 > geometry.x1 && visual.y1 > geometry.y1);
+
+    for selected in [vec![a], vec![a, b], vec![blend]] {
+        for style in ["corners", "rectangle"] {
+            for (bounds, expected) in [("geometric", geometry), ("visual", visual)] {
+                select(&mut s, &selected);
+                let n = steps(&s);
+                let r = s.execute(COMMAND, &json!({"style": style, "bounds": bounds})).unwrap();
+                let marks = ids_of(&r);
+                assert_eq!(r["count"], 1);
+                assert_eq!(marks.len(), 1);
+                let actual = marks_bounds(&s, marks[0]);
+                assert!(
+                    near(actual, (expected.x0, expected.y0, expected.x1, expected.y1)),
+                    "{selected:?}, {style}, {bounds}: {actual:?}, {expected:?}"
+                );
+                for shape in &placed {
+                    let r = if bounds == "visual" { shape.visual_bounds().unwrap() } else { shape.path_data().unwrap().bounds().unwrap() };
+                    assert!(actual.x0 <= r.x0 + 1e-6 && actual.y0 <= r.y0 + 1e-6 && actual.x1 >= r.x1 - 1e-6 && actual.y1 >= r.y1 - 1e-6);
+                }
+                assert_eq!(node(&s, blend), before);
+                assert_eq!(steps(&s), n + 1);
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(node(&s, blend), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn marks_on_a_dimension_part_go_above_the_live_object() {
+    let mut s = session();
+    let r = s.execute("dimension.create", &json!({"a": [0, 0], "b": [100, 0]})).unwrap();
+    let dimension = NodeId(r["id"].as_u64().unwrap());
+    let layer = parent(&s, dimension);
+    let parts = children(&s, dimension);
+    let before = node(&s, dimension);
+    select(&mut s, &[parts[0]]);
+    let r = s.execute(COMMAND, &json!({})).unwrap();
+    let mark = ids_of(&r)[0];
+    assert_eq!(children(&s, dimension), parts, "the dimension keeps its generated parts");
+    assert_eq!(node(&s, dimension), before);
+    assert_eq!(children(&s, layer), vec![dimension, mark]);
+
+    let before = node(&s, mark);
+    s.execute("dimension.update", &json!({"ids": [dimension.0], "offset": 40})).unwrap();
+    assert_eq!(children(&s, layer), vec![dimension, mark]);
+    assert_eq!(node(&s, mark), before, "updating the dimension preserves the mark");
+}
+
+#[test]
+fn marks_on_an_image_trace_part_go_above_the_live_object() {
+    let mut s = session();
+    let art = rect(&mut s, 20.0, 30.0, 60.0, 40.0);
+    select(&mut s, &[art]);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    let r = s.execute("imageTrace.make", &json!({"params": {"ignoreWhite": true}})).unwrap();
+    let trace = NodeId(r["id"].as_u64().unwrap());
+    let layer = parent(&s, trace);
+    let parts = children(&s, trace);
+    let before = node(&s, trace);
+    let part = before.children().unwrap().iter().find(|n| n.path_data().is_some()).unwrap().id;
+    select(&mut s, &[part]);
+    let r = s.execute(COMMAND, &json!({})).unwrap();
+    let mark = ids_of(&r)[0];
+    assert_eq!(children(&s, trace), parts, "the trace keeps its generated parts");
+    assert_eq!(node(&s, trace), before);
+    assert_eq!(children(&s, layer), vec![trace, mark]);
+
+    let before = node(&s, mark);
+    let r = s.execute("imageTrace.make", &json!({"id": trace.0, "params": {"ignoreWhite": true, "threshold": 100}})).unwrap();
+    let retraced = NodeId(r["id"].as_u64().unwrap());
+    assert_eq!(children(&s, layer), vec![retraced, mark]);
+    assert_eq!(node(&s, mark), before, "retracing preserves the mark");
+}
+
+#[test]
 fn flat_objects_get_lines_and_guides_and_empty_groups_none() {
     let mut s = session();
     let line = NodeId(s.execute("shape.line", &json!({"x1": 0, "y1": 50, "x2": 100, "y2": 50})).unwrap()["id"].as_u64().unwrap());

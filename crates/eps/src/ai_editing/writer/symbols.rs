@@ -1,7 +1,7 @@
 //! Symbols: their definitions, the symbol list and their instances (see [`crate::ai_editing`] for
 //! the form).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use vectorcraft_color::Paint;
@@ -20,6 +20,11 @@ pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
 pub(crate) const DYNAMIC_KEY: &str = "VectorCraftDynamicSymbol";
 pub(crate) const OVERRIDES_KEY: &str = "VectorCraftSymbolOverrides";
 const MAX_OVERRIDES_BYTES: usize = 1 << 20;
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::ai_editing) static OVERRIDE_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) || s.len() / 2 > MAX_OVERRIDES_BYTES {
@@ -64,10 +69,73 @@ pub(super) fn redrawn(n: &Node) -> bool {
     }
 }
 
+/// What leaving out a group's paths and compound paths without anchors ([`Writer::shape`]) does to
+/// it in the editing data, worked out once for each group of a symbol's art.
+pub(super) struct OmissionFacts {
+    /// The first omitted child's index. Overrides targeting this child or later children are unsafe.
+    first: Option<usize>,
+    /// A symbol root group with an omitted child and one kept child is treated as collapsing,
+    /// regardless of its state.
+    root_collapses: bool,
+}
+
+impl OmissionFacts {
+    fn of(n: &Node) -> Self {
+        fn omitted(c: &Node) -> bool {
+            match &c.kind {
+                NodeKind::Path { path, .. } => path.is_empty(),
+                NodeKind::Compound { .. } => c.children().is_none_or(|k| k.iter().filter_map(|m| m.path_data()).all(|p| p.is_empty())),
+                _ => false,
+            }
+        }
+        let mut first = None;
+        let mut kept_count = 0;
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            if omitted(c) {
+                first.get_or_insert(i);
+            } else {
+                kept_count += 1;
+            }
+        }
+        let root_collapses = first.is_some() && kept_count == 1 && matches!(n.kind, NodeKind::Group { .. });
+        Self { first, root_collapses }
+    }
+}
+
+/// Returns serialized changes within the reader's limit when their targets remain safe after import.
+fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omissions: &mut HashMap<*const Node, OmissionFacts>) -> Option<Vec<u8>> {
+    fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
+        n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
+    }
+    #[cfg(test)]
+    OVERRIDE_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
+    let json = serde_json::to_vec(overrides).ok()?;
+    if json.len() > MAX_OVERRIDES_BYTES {
+        return None;
+    }
+    for o in overrides {
+        if omissions.entry(std::ptr::from_ref(art)).or_insert_with(|| OmissionFacts::of(art)).root_collapses {
+            return None;
+        }
+        let mut n = art;
+        for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
+            let Some(kids) = group_kids(n) else { break };
+            let Some(c) = kids.get(i as usize) else { break };
+            let facts = omissions.entry(std::ptr::from_ref(n)).or_insert_with(|| OmissionFacts::of(n));
+            if facts.first.is_some_and(|f| f <= i as usize) {
+                return None;
+            }
+            n = c;
+        }
+    }
+    Some(json)
+}
+
 impl Writer<'_> {
     /// Whether instance `n` of symbol `symbol`, placed by `xf`, is written as an instance: not on the
     /// layers of a large canvas, in a pattern's tile or in art cut to a clipping object, without a
-    /// fill or appearance changes of its own (which stain or change the art it draws) and without
+    /// fill or appearance changes of its own (which stain or change the art it draws; a dynamic
+    /// symbol's instance keeps its changes only when [`changes_kept`] returns their bytes) and without
     /// isolation, knockout or knockout shape of its own (which an instance's transparency doesn't
     /// hold), of a symbol without 9-slice guides and without pattern paint in its art (the canvas
     /// keeps an instance's pattern tiles where the document puts them, and a definition's art moves
@@ -75,8 +143,11 @@ impl Writer<'_> {
     /// that keeps the art's area as it is written and scales it as the definition allows
     /// ([`Self::keeps_scale`]).
     pub(super) fn live_instance(&mut self, n: &Node, symbol: &str, xf: Affine) -> bool {
-        let dynamic = self.symbol_doc.symbols.iter().any(|s| s.name == symbol && s.dynamic);
-        let own = vectorcraft_brush::stain(n).is_some() || (!dynamic && !n.extras().symbol_overrides.is_empty());
+        let doc = self.symbol_doc;
+        let sym = doc.symbols.iter().find(|s| s.name == symbol);
+        let dynamic = sym.is_some_and(|s| s.dynamic);
+        let overrides = &n.extras().symbol_overrides;
+        let own = vectorcraft_brush::stain(n).is_some() || (!dynamic && !overrides.is_empty());
         let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
         // The matrix as written (to ten decimals) must still keep the art's area.
         let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
@@ -91,6 +162,13 @@ impl Writer<'_> {
             && self.define_symbol(symbol)
             && !self.symbol_paints_pattern(symbol)
             && self.keeps_scale(symbol, xf)
+            && (overrides.is_empty()
+                || sym.is_some_and(|s| {
+                    let Some(json) = changes_kept(&s.art, overrides, &mut self.symbol_omissions) else { return false };
+                    let e = format!("%_{} /String ({OVERRIDES_KEY}) ,\n", ps::bytes(hex_encode(&json).as_bytes()));
+                    self.instance_entries = Some((n.id, e));
+                    true
+                }))
     }
 
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the
@@ -175,13 +253,7 @@ impl Writer<'_> {
     /// /RTransformMatrix` (to ten decimals), `;`, then its state block as a group's: `Xy`, `0 0 Xd`
     /// and `6 () XW` when it has transparency, else `9 () XW`. Its dictionary goes between the two.
     pub(super) fn symbol_instance(&mut self, n: &Node, symbol: &str, xf: Affine, xy: Xy) {
-        let o = &n.extras().symbol_overrides;
-        if !o.is_empty()
-            && let Ok(json) = serde_json::to_vec(o)
-            && json.len() <= MAX_OVERRIDES_BYTES
-        {
-            let e = format!("%_{} /String ({OVERRIDES_KEY}) ,\n", ps::bytes(hex_encode(&json).as_bytes()));
-            self.instance_entries = Some((n.id, e));
+        if self.instance_entries.as_ref().is_some_and(|(id, _)| *id == n.id) {
             self.warn(SYMBOL_CHANGES);
         }
         let m = self.instance_space * xf;

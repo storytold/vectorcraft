@@ -467,6 +467,30 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Vec<NodeId> {
     placed
 }
 
+/// The Objects on Path groups in object `id` and inside it, outer ones first; empty when it holds
+/// none.
+pub(crate) fn groups_in(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    fn walk(n: &Node, out: &mut Vec<NodeId>) {
+        if is_objects_on_path(n) {
+            out.push(n.id);
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, out);
+        }
+    }
+    let mut out = vec![];
+    if let Some(n) = doc.node(id) {
+        walk(n, &mut out);
+    }
+    out
+}
+
+/// Put the objects of `groups` (outer ones first, from [`groups_in`]) back on their paths, inner
+/// groups first, as [`refresh`] does. Returns the groups that placing changed.
+pub(crate) fn place_groups(doc: &mut Document, groups: &[NodeId]) -> Vec<NodeId> {
+    groups.iter().rev().copied().filter(|id| place_in(doc, *id)).collect()
+}
+
 /// Members of the group `id` that the edit replaced with new art at the same index keep their
 /// place on the path ([`ObjectsOnPath::follow_replacements`]).
 fn follow_replacements(before: &Document, doc: &mut Document, id: NodeId) {

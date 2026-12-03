@@ -884,7 +884,8 @@ art too large at that scale) keeps the dialog open.
 Placement Options: the Links panel's flyout (or `ui.placementOptionsDialog {ids?}` for agents) opens the
 `placementOptions` dialog for the selected images (fields `ids`, `preserve`: `transforms`/`bounds`/`fileDimensions`/
 `fit`/`fill`, `align`: `topLeft` … `bottomRight`, `clip`). `ui.dialog.confirm` runs `links.placementOptions` with them as
-one undo step, on the images the dialog opened on even when the selection has changed since.
+one undo step, on the images the dialog opened on even when the selection has changed since. After that document is
+reverted, or after an Undo or Redo in it, the confirm is refused and the dialog stays open; reopen it to continue.
 
 Relink: the Links panel's Relink… button and flyout item (or `ui.relinkDialog {ids?}` for agents) open the `relink`
 dialog for the selected images and placed documents (fields `ids`, `links`: `[{name, ids}]`, one row per linked file,
@@ -1077,8 +1078,10 @@ Colour adjustment effects (Effect → Color Adjustments) open the `effect` dialo
 `channel` for Curves and Levels, `points` for Curves, `color` for Shift to Color) and they preview live; set them with
 `ui.dialog.set` and `ui.dialog.confirm` to apply (Curves also has a graph: drag its points). Object → Vector
 Halftone… (`engine.execute {command: "ui.menuDialog", params: {command: "object.vectorHalftone"}}`) opens the
-`object.vectorHalftone` dialog (fields `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`, `keepOriginal`,
-`preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one undo step.
+`object.vectorHalftone` dialog (fields `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`,
+`keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one undo step.
+The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, and `gridDotsAngle`. A named style hides
+Shape and Angle, which apply only with Custom.
 
 Tool options last: `tool.setOption {key, value}` or `{values: {…}}` (and `tool` to set another tool's) sets them, and
 the options a tool keeps (Liquify brush and tool options, Mirror & Cut, Puppet Warp, Symbolism, drawing tools) stay

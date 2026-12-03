@@ -73,8 +73,9 @@ commands:
                   and built-in tests its interpreter supports and the String, Number, RegExp
                   and Date built-ins tests, printing the counts; then fetch json2.js into
                   corpus/json2 (sha256 verified) and run it
-  web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site (the Trunk
-                  post_build hook; a no-op without CRAFT_FONTS_DIR)
+  web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, the
+                  interface's startup and demand faces also under fonts/ui/ (the Trunk post_build
+                  hook; a no-op without CRAFT_FONTS_DIR)
 ";
 
 fn main() -> ExitCode {

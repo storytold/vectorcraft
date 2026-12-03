@@ -862,7 +862,7 @@ fn path_set_guides(h: &super::Host, a: &[Data]) -> Answer {
     if clipping {
         return Err(HostError::Error(format!("Cannot make PathItem {} a guide: it is a clipping path", item.id.0)));
     }
-    see_all_points(h);
+    see_all_points(h)?;
     let kept = h.dom.editing.replace(Some(item));
     let r = on_doc(h, item.doc.uid, true, |h| {
         command(h, "select.set", &json!({"ids": [item.id.0]}))?;
@@ -1236,6 +1236,20 @@ pub(super) fn resized_stroke_weight(h: &super::Host, item: Item, percent: f64, c
     Ok(((new_width - width).abs() > 1e-9).then_some(new_width))
 }
 
+/// The largest stroke weight in the path `item`'s own appearance, in points.
+pub(super) fn largest_stroke_weight(h: &super::Host, item: Item) -> std::result::Result<f64, HostError> {
+    read_path(h, item, |_, n, _| {
+        n.appearance
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                vectorcraft_doc::AppearanceItem::Stroke(stroke) => Some(stroke.width),
+                vectorcraft_doc::AppearanceItem::Fill(_) => None,
+            })
+            .fold(0.0, f64::max)
+    })
+}
+
 /// Whether `item` is a path, so [`resized_stroke_weight`] applies to it.
 pub(super) fn is_path(h: &super::Host, item: Item) -> bool {
     with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })))
@@ -1376,38 +1390,67 @@ fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
 /// change that a later command reverses still makes the points stale. Paths under the object that
 /// the object model is changing ([`super::State`]), or that object itself, take the change as the
 /// object model's own, and their points stay valid. A document that is the one the run last looked
-/// at is skipped, as are its paths.
-pub(super) fn see_all_points(h: &super::Host) {
-    let keys: Vec<(u64, u64)> = {
+/// at is skipped, as are its paths. The look is charged by the objects it looks at.
+pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostError> {
+    let (keys, looked_at): (Vec<(u64, u64)>, u64) = {
         let s = h.session.borrow();
         let mut docs = h.dom.point_docs.borrow_mut();
         let seen = h.dom.point_nodes.borrow();
         let mut keys = Vec::new();
+        let mut looked_at = 0u64;
         docs.retain(|uid, before| {
             let after = s.documents().iter().find(|d| d.uid == *uid).map(|st| &st.doc);
             if after.is_some_and(|after| Arc::ptr_eq(before, after)) {
                 return true;
             }
+            // A document none of whose paths the run still holds points of is not looked at; reading
+            // points again keeps it as it is then.
+            if seen.get(uid).is_none_or(std::collections::HashMap::is_empty) {
+                return false;
+            }
             // Editing a path in an Objects on Path group can move the other paths in the group, so
             // the outermost such group is looked at in place of the path.
+            // Each node is paired with the node of the same id under the same parent now, so that no
+            // node is searched for through the whole document.
             let mut todo: Vec<_> = match h.dom.editing.get().filter(|item| item.doc.uid == *uid) {
                 Some(item) => {
                     let group = before
                         .ancestry(item.id)
                         .and_then(|a| a.into_iter().find(|g| before.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)));
-                    node_arc(before, group.unwrap_or(item.id)).into_iter().collect()
+                    let id = group.unwrap_or(item.id);
+                    node_arc(before, id).map(|n| (n, after.and_then(|d| node_arc(d, id)))).into_iter().collect()
                 }
-                None => before.layers.iter().collect(),
+                None => paired(&before.layers, after.map(|d| &d.layers), &mut looked_at),
             };
-            while let Some(node) = todo.pop() {
-                if after.and_then(|d| node_arc(d, node.id)).is_some_and(|n| Arc::ptr_eq(node, n)) {
+            // A group that moved to another parent keeps its node, so a node with children that is
+            // not found under its old parent is looked for among all the nodes now, listed once.
+            let mut all: Option<std::collections::HashMap<NodeId, &Arc<crate::doc::Node>>> = None;
+            while let Some((node, mut now)) = todo.pop() {
+                looked_at += 1;
+                if now.is_none()
+                    && node.children().is_some()
+                    && let Some(d) = after
+                {
+                    let all = all.get_or_insert_with(|| {
+                        let mut m = std::collections::HashMap::new();
+                        let mut stack: Vec<&Arc<crate::doc::Node>> = d.layers.iter().collect();
+                        while let Some(n) = stack.pop() {
+                            m.insert(n.id, n);
+                            stack.extend(n.children().into_iter().flatten());
+                        }
+                        looked_at += m.len() as u64;
+                        m
+                    });
+                    now = all.get(&node.id).copied();
+                }
+                if now.is_some_and(|n| Arc::ptr_eq(node, n)) {
                     continue;
                 }
                 if seen.get(uid).is_some_and(|paths| paths.contains_key(&node.id.0)) {
                     keys.push((*uid, node.id.0));
                 }
                 if let Some(children) = node.children() {
-                    todo.extend(children);
+                    todo.extend(paired(children, now.and_then(|n| n.children()), &mut looked_at));
                 }
             }
             if let Some(after) = after {
@@ -1417,8 +1460,11 @@ pub(super) fn see_all_points(h: &super::Host) {
                 false
             }
         });
-        keys
+        (keys, looked_at)
     };
+    if looked_at > 0 {
+        h.charge_call(looked_at)?;
+    }
     let editing = h.dom.editing.get();
     for (uid, id) in keys {
         let own = || match editing {
@@ -1431,6 +1477,20 @@ pub(super) fn see_all_points(h: &super::Host) {
         };
         see_points(h, (uid, id), own);
     }
+    Ok(())
+}
+
+/// Pairs each node of `before` with the node of the same id in `after`, adding to `looked_at` the
+/// nodes of `after` it looks at.
+fn paired<'a>(
+    before: &'a [Arc<crate::doc::Node>],
+    after: Option<&'a Vec<Arc<crate::doc::Node>>>,
+    looked_at: &mut u64,
+) -> Vec<(&'a Arc<crate::doc::Node>, Option<&'a Arc<crate::doc::Node>>)> {
+    let after = after.map_or(&[][..], Vec::as_slice);
+    *looked_at += after.len() as u64;
+    let now: std::collections::HashMap<NodeId, &Arc<crate::doc::Node>> = after.iter().map(|n| (n.id, n)).collect();
+    before.iter().map(|n| (n, now.get(&n.id).copied())).collect()
 }
 
 fn points_at(h: &super::Host, a: &[Data]) -> Answer {
