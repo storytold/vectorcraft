@@ -857,9 +857,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G6 Automation and scripting
 
-- **Missing:** the rest of the document object model for scripts (layers, artboards, gradient stops and the other classes)
-  and the `#engine` script directive (#1183 is open). Scripts have `app`, the open
-  documents, new documents, each document's selection and its page items, its text frames with their text ranges and
+- **Missing:** the rest of the document object model for scripts (gradient stops and the other classes) and the
+  `#engine` script directive (#1183 is open). Scripts have `app`, the open documents, new documents, each document's
+  selection, its page items, layers, groups, compound paths and artboards, its text frames with their text ranges and
   character and paragraph attributes, their links to each other and the stories they form, its character and
   paragraph styles, the installed fonts, each document's variables, data sets and variable libraries, and its
   linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem` and `RasterItem`); tracing,

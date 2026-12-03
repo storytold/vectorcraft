@@ -28,7 +28,8 @@
 //!   still uses the first artboard's bottom-left corner; other named points use the origin.
 //!   Its linked opacity mask, strokes, effects and patterns transform with the same options.
 //! - A locked or hidden object, one inside a locked or hidden layer or group, a group that holds a
-//!   locked object, and an object on a locked artboard are refused with nothing changed, and so are
+//!   locked object, an object on a locked artboard and a guide while guides are locked are refused
+//!   with nothing changed, and so are
 //!   a scale of 0, a matrix whose determinant is 0 and a transformation that would take the object
 //!   past the canvas.
 
@@ -44,6 +45,9 @@ const ON_LOCKED_ARTBOARD: &str = "cannot transform objects on a locked artboard"
 
 /// The error for a locked object.
 const LOCKED: &str = "cannot transform locked objects";
+
+/// The error for a guide while guides are locked.
+const GUIDES_LOCKED: &str = "cannot transform a guide while guides are locked";
 
 /// The error for a hidden object.
 const HIDDEN: &str = "cannot transform hidden objects";
@@ -226,6 +230,9 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
     }
     if on_locked {
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {}", item.id.0)));
+    }
+    if h.session.borrow().menu.guides_locked && with_doc(h, item.doc, |_, st| crate::is_guide_path(&st.doc, item.id)) {
+        return Err(HostError::Error(format!("{GUIDES_LOCKED}: {}", item.id.0)));
     }
     // The identity acts the same about every point for any object.
     let o = match (about, bounds) {
