@@ -19,8 +19,9 @@
 //! commands may use.
 //!
 //! VectorCraft's own rules, which the help pages do not state:
-//! - `saveAs` without options saves in the format the path's extension names; it writes the file
-//!   at the path as given. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
+//! - `saveAs` without options selects the format from the script's file name before resolving
+//!   symbolic links. A name without a recognized extension uses the document's current format.
+//!   Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
 //!   `exportFile` as PNG24, JPEG or SVG use the defaults a new options object of that class holds.
 //!   `exportFile` adds the format's extension unless the name already ends
 //!   with it (`.png`, `.jpg` or `.jpeg`, `.gif`, `.tif` or `.tiff`, `.svg`, `.svgz`), and writes
@@ -876,6 +877,24 @@ pub(super) fn exactly<T>(h: &Host, f: impl FnOnce() -> Result<T, HostError>) -> 
     let r = f();
     h.disk.borrow_mut().exact = false;
     r
+}
+
+/// Writes each warning in a command's answer `result` to the console after `method`'s name.
+pub(super) fn command_warnings(h: &Host, method: &str, result: &Data) {
+    if let Data::Object(items) = result {
+        for (key, value) in items {
+            let warnings: &[Data] = match (key.as_str(), value) {
+                ("warning", Data::String(_)) => std::slice::from_ref(value),
+                ("warnings", Data::Array(warnings)) => warnings,
+                _ => continue,
+            };
+            for warning in warnings {
+                if let Data::String(warning) = warning {
+                    super::super::each_line(&format!("{method}: {warning}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+                }
+            }
+        }
+    }
 }
 
 /// Runs command `id` with `p` and writes each warning it gives to the console after `method`'s

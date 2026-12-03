@@ -2756,7 +2756,7 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   assign or declare `Folder`; a variable whose name a member assignment writes counts as one that may hold a File
   object; the same objects left out are not counted for the File-only functions `open`, `read`, `readch`,
   `readln`, `write`, `writeln`, `copy`, `createAlias`, `openDlg` and `saveDlg`, which a Folder object does not
-  have; a document's `saveAs`, `exportFile` or `exportVariables` counts too, and so do `print` called on
+  have; a document's `saveAs`, `exportFile`, `imageCapture` or `exportVariables` counts too, and so do `print` called on
   `app.activeDocument`, `app.documents[i]`, `documents.add()`, `documents.getByName()` or `app.open()`, or on a
   variable that holds one of them, and `SaveOptions.SAVECHANGES` wherever the script reads it, since `close` given
   it saves the document to its file), `filesOpened` (files opened in other apps), `network`,
@@ -3415,7 +3415,8 @@ through `$`:
   `file` is a `File`. `new IllustratorSaveOptions()`, `new EPSSaveOptions()` and `new PDFSaveOptions()` pick the
   format (https://ai-scripting.docsforadobe.dev/jsobjref/IllustratorSaveOptions/,
   https://ai-scripting.docsforadobe.dev/jsobjref/EPSSaveOptions/, https://ai-scripting.docsforadobe.dev/jsobjref/PDFSaveOptions/);
-  without options the path's extension picks it. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
+  without options the name supplied by the script picks the format before symbolic links are resolved, and a name
+  without a recognized extension uses the document's current format. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
   `exportFile` as `PNG24`, `JPEG` or `SVG` use the defaults a new options object of that class holds. `saveAs` maps `compressed`, `pdfCompatible`, `embedICCProfile` and
   `compatibility` (`ILLUSTRATOR17` and `ILLUSTRATOR19`), `saveMultipleArtboards` and `artboardRange` of `.ai`;
   `cmykPostScript`, `includeDocumentThumbnails`, `postScript`, `preview`, `overprint`, `compatibility`,
@@ -3471,7 +3472,9 @@ through `$`:
   `compressed`), and writes one file: the active artboard with `artBoardClipping`, otherwise the bounds of the
   visible art. An SVG with `embedRasterImages` false also writes the document's embedded images beside it, and a
   DXF of a drawing with placed raster images writes each image it exports beside it as a PNG file, or a JPEG
-  file with `rasterFormat` `AutoCADRasterFormat.JPEG`; those files must travel with the DXF. When the script's folders refuse one of those files, none of them is written; a write that fails once the
+  file with `rasterFormat` `AutoCADRasterFormat.JPEG`; those files must travel with the DXF. When the script's
+  folders refuse one of those files, or one is a folder or an existing read-only file, none of them is written; a
+  write that fails once the
   first file is in place leaves the files written before it. A listed option that is not mapped is accepted at its help page's default, and any other value throws
   an error that says it is not available yet, as does `ExportType.FLASH`. A property the help
   pages do not list throws an error that names it (`PDFFileOptions` also accepts its read-only `typename` and
@@ -3946,6 +3949,47 @@ through `$`:
   on `add()`; `add()` gives a tag with an empty name and value; `getByName` gives the first tag with the name;
   `name` and `value` take strings of at most 65,536 bytes, and an object has at most 64 tags. A tag that was deleted
   throws `Stale tag`, and one whose page item was deleted throws `Stale page item`.
+- `Document.rasterize(sourceArt, clipBounds?, options?)` runs `object.rasterize` with the source art's `ids` and gives
+  the new `RasterItem`; the source art is replaced in one undo step and its objects throw `Stale page item` after.
+  `Document.imageCapture(imageFile, clipBounds?, options?)` runs `document.export` of a PNG of the art inside
+  `clipBounds`, or of all the visible art when it is left out, and gives `undefined`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Document/). `new RasterizeOptions()` starts with
+  `antiAliasingMethod` `ARTOPTIMIZED`, `backgroundBlack`, `clippingMask`, `convertSpotColors`,
+  `convertTextToOutlines`, `includeLayers` and `transparency` false, `colorModel` `DEFAULTCOLORMODEL`, `padding` 0
+  and `resolution` 300 (https://ai-scripting.docsforadobe.dev/jsobjref/RasterizeOptions/); `new
+  ImageCaptureOptions()` starts with `antiAliasing`, `matte` and `transparency` false, `matteColor` white and
+  `resolution` 150 (https://ai-scripting.docsforadobe.dev/jsobjref/ImageCaptureOptions/). Both resolutions take 72 to
+  2400 pixels per inch. Every option goes to the command at that value when the script leaves it out, so the
+  document's raster effects settings do not change the result. The enumerations `AntiAliasingMethod` and
+  `RasterizationColorModel` (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/) hold strings such
+  as `"AntiAliasingMethod.TYPEOPTIMIZED"`.
+  VectorCraft's own rules: `clipBounds` is `[left, top, right, bottom]` in the run's script coordinates, as
+  `geometricBounds` gives them, and bounds whose right edge is not right of the left one, or whose bottom edge is not
+  below the top one, throw an error. For bounds that miss all the art, `rasterize` throws an error and `imageCapture`
+  writes a blank image of that area. `rasterize` takes one page item or a list of at most 10,000; an object of another
+  document, one listed twice, one inside another listed one, a path of a compound path, and one that is locked or in
+  a locked layer or group or on a locked artboard, and one that is hidden or in a hidden layer or group throw an
+  error, and nothing changes. An object containing locked descendants also throws an error, as do objects whose
+  nearest clip group or clipped layer is not the same one (or none for all).
+  In `rasterize`, clip dimensions within floating-point error of a whole pixel use that whole pixel count, and other
+  fractional dimensions round up. `imageCapture` rounds each dimension to the nearest whole pixel. `rasterize` and `imageCapture` send command warnings to the Script Console with the method name.
+  `rasterize` keeps the selection, less the art it replaces. With
+  `clippingMask` the `RasterItem` is the image inside its clip group. `transparency` wins over `backgroundBlack`, and
+  `padding` takes 0 to 1,000 points. `convertSpotColors`, `convertTextToOutlines` and `includeLayers` true throw an
+  error that says they are not available yet. `imageCapture` writes a PNG, and the file's name must end with `.png`. With
+  `transparency` the image keeps its transparency; otherwise it is drawn on `matteColor` with `matte`, and on white
+  without. `matteColor` is a record with `red`, `green` and `blue` from 0 to 255. The file is checked as a `File`
+  opened for writing is checked, and a path that is an open document's file or a file one of them links throws an
+  error, also when that file is missing or when the path is another hard link to it. On Unix a path to a file that
+  has other hard links also throws an error. The linked files are every place opening the document looks for a link's
+  file (its stored path, its relative path from the file the document was read from, and its name in those files' folders), with a DCS
+  image's plate files beside each. Paths rejected by the document's path restrictions, and paths outside both the
+  automation read and write roots, are left out of the comparison. Open documents and linked files that only
+  a write root covers are still compared, and the error names only the requested path. The documents count whether they were open when the run started or were
+  opened while it was paused. A name that differs from it only in letter case throws the same error in a
+  folder whose names ignore case, and in a folder where that cannot be told. An image of more than 64 megapixels or
+  32,768 pixels a side throws an error before anything is drawn or written, and the resolution is never lowered to
+  make it fit. `Document.windowCapture` throws an error that says it is not available yet.
 - `$.write(...values)` writes the values to the Script Console with no separator, each as `String(value)` gives it, and
   `$.writeln(...values)` does the same and ends the line. Each call counts as a host call.
 - `$.evalFile(path, timeout?)` runs the file `path` names, relative to the file being run, in the same global
@@ -11942,6 +11986,17 @@ without it, and their results carry the `warning` that Flatten Transparency give
 of threaded text that it rasterizes out of its thread with the text it shows, as `type.createOutlines` does (see
 Threading text from the in and out ports), and the other frames keep the text they hold. `object.rasterize`
 refuses an image larger than 64 million pixels or longer than 32,768 pixels a side, and the art stays as it was.
+With `ids`, `object.rasterize` rasterizes those objects instead of the selection and leaves the selection as it was,
+without the objects it replaced. An object inside another listed one is left out, as it is from a selection. An id
+listed twice, a layer, a path of a compound path or a part of another object that is not a group, a clip group's
+clipping path (give the clip group's id instead), a clipped layer's clipping path, and an object that is locked or
+in a locked layer or group or on a locked artboard, and an object that is hidden or in a hidden layer or group, are
+refused, and nothing changes. The nearest clip group or clipped layer around each object must be the same one, or
+none for all of them; objects clipped differently are refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
+keeps only the part of the art's area inside that rectangle; a rectangle that misses the art is refused.
+Dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional dimensions
+round up. The result's
+`imageId` is the image, which is `id` itself unless `clippingMask` put the image in a clip group.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.rasterEffectsSettings","params":{"resolution":"high","background":"white","addAround":36}}}
@@ -12767,6 +12822,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
 - `separateArtboards: true` also writes each artboard of `range` (`"1-3, 5"`, default `"all"`) to
   `<name>-<artboard>.<ext>` beside the file: that artboard and the art touching it. The result's `files` lists every
   file written, the master file first (without a path: `files: [{name, dataBase64}]`). 3 artboards give 4 files.
+  The save checks every destination before writing. If any destination is a directory, an existing read-only file, or
+  one the file-access policy refuses, it leaves every file unwritten. The same check applies to EPS saves that write
+  multiple files. A write that the operating system refuses later can still leave some of the files written.
 - `includeLinked: true` keeps linked images' own pixels in the file (they stay linked), not just the previews. Linked
   images in the art of the stored brushes count as those in the layers do, and an image key that the layers or a
   brush's art shows embedded keeps its pixels either way. A `version` older than the current one saves the placed

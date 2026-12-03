@@ -8741,6 +8741,7 @@ dependencies = [
  "skrifa 0.47.0",
  "thiserror 2.0.21",
  "tiff",
+ "unicode-normalization",
  "vectorcraft-affinity",
  "vectorcraft-apischema",
  "vectorcraft-brush",

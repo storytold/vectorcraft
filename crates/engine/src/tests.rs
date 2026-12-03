@@ -196,6 +196,7 @@ mod script_include;
 mod script_io;
 mod script_modules;
 mod script_print;
+mod script_raster_capture;
 mod script_run;
 mod script_save_open;
 mod script_scriptui;
