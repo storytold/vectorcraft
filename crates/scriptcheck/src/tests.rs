@@ -1175,6 +1175,70 @@ fn a_captured_or_labelled_own_save_as_writes_a_file() {
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4, 10][..]));
 }
 
+/// A property assignment in a loop may give the global variable of that name another value on the
+/// next pass, so a call on it in the same loop may write a file.
+#[test]
+fn a_property_assignment_in_a_loop_ends_the_own_save_as() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var local = {saveAs: function () {}};\n",
+        "for (var i = 0; i < 2; i++) {\n",
+        "    local.saveAs(f);\n",
+        "    $.global.local = app.activeDocument;\n",
+        "}\n",
+        "var other = {saveAs: function () {}};\n",
+        "for (var j = 0; j < 2; j++) {\n",
+        "    other.saveAs(f);\n",
+        "    $.global['other'] = app.activeDocument;\n",
+        "}\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 9][..]));
+    // The property names the global variable, not a function's own variable of the same name.
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "function g() {\n",
+        "    var local = {saveAs: function () {}};\n",
+        "    for (var i = 0; i < 2; i++) { local.saveAs(f); $.global.local = app.activeDocument; }\n",
+        "}\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), None);
+    // A key with an escape may name the variable.
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var local = {saveAs: function () {}};\n",
+        "for (var i = 0; i < 2; i++) { local.saveAs(f); $.global['lo\\u0063al'] = app.activeDocument; }\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3][..]));
+}
+
+/// A function that replaces a method through the global object's property (`$.global.local.saveAs`)
+/// changes the variable's methods, as `local.saveAs = …` does.
+#[test]
+fn a_method_replaced_through_the_global_object_ends_the_own_save_as() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "function install() {\n",
+        "    $.global.local.saveAs = function (f) {\n",
+        "        app.activeDocument.saveAs(f);\n",
+        "    };\n",
+        "}\n",
+        "var local = {saveAs: function () {}};\n",
+        "install();\n",
+        "local.saveAs(f);\n",
+        "var mine = {saveAs: function () {}};\n",
+        "globalThis.mine.saveAs = w;\n",
+        "mine.saveAs(f);\n",
+        "function install2() { var kept; $.global.kept.saveAs = w; }\n",
+        "var kept = {saveAs: function () {}};\n",
+        "install2();\n",
+        "kept.saveAs(f);\n",
+        "var safe = {saveAs: function () {}};\n",
+        "holder.global.safe.saveAs = w;\n",
+        "safe.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 9, 12, 16][..]));
+}
+
 /// Only a `var` statement directly in a function body or the global code that gives its first name
 /// the literal as its whole value makes the literal's `saveAs` the script's own, from the end of the
 /// statement. A literal given in a branch, one the value goes on from, one given by an assignment

@@ -716,6 +716,9 @@ struct Analyzer<'s, 'a, 'l> {
     global_indexes: Vec<usize>,
     /// The last token was the `]` that closes an index of the global object.
     global_index_closed: bool,
+    /// The offset of the last name read as a property of the global object (`local` in
+    /// `$.global.local`, `globalThis.local` or `this.local`).
+    global_member: Option<usize>,
     /// The `with` statement whose head is being read: the bracket depth of its `with`, and whether
     /// its `)` was read.
     with_head: Option<(usize, bool)>,
@@ -819,6 +822,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             index_stable: false,
             global_indexes: vec![],
             global_index_closed: false,
+            global_member: None,
             with_head: None,
             withs: vec![],
             withs_full: false,

@@ -261,6 +261,26 @@ impl<'s> Declarations<'s, '_, '_> {
         {
             self.looped(name.text);
         }
+        // `o.local = …` or `o['local'] = …` in a loop: the object may be the global object
+        // ([`Declared::rebound`]), so the global variable of that name may get another value on each
+        // pass. A key with an escape may spell any name: any variable may be assigned in a loop.
+        if t.is("=") && !self.loops.is_empty() {
+            let property = if member_mark(h1) {
+                h0.filter(|s| s.kind == T::Ident).map(|s| s.text)
+            } else if is(h0, "]") && is(self.h[2], "[") {
+                let key = h1.filter(|s| s.kind == T::Str);
+                if key.is_some_and(|s| s.text.contains('\\')) {
+                    self.out.looped_full = true;
+                }
+                key.filter(|s| s.text.len() >= 2 && !s.text.contains('\\')).and_then(|s| s.text.get(1..s.text.len() - 1))
+            } else {
+                None
+            };
+            if let Some(name) = property {
+                let id = self.out.loop_spans.len().saturating_sub(1);
+                self.keep_looped(None, name, vec![id]);
+            }
+        }
         if let Some(after_new) = self.assign.take() {
             if t.word("new") && !after_new {
                 self.assign = Some(true);

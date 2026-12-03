@@ -509,8 +509,14 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// in a way that may change or share it ([`Analyzer::shared_early`]). With no room left for the
     /// name, no literal's methods are the script's own from then on.
     pub(super) fn share_early(&mut self, name: &str) {
+        self.share_early_as(name, false);
+    }
+
+    /// [`Analyzer::share_early`], and with `global` set, for the global variable `name` read through
+    /// the global object (`$.global.local`) even when the body declares a variable of that name.
+    fn share_early_as(&mut self, name: &str, global: bool) {
         let Some(body) = self.scopes.last() else { return };
-        if body.saved.contains_key(name) || self.writers.contains_key(name) {
+        if (body.saved.contains_key(name) && !global) || self.writers.contains_key(name) {
             return;
         }
         if self.shared_early.contains_key(name) || self.acc.room(self.shared_early.len()) {
@@ -564,6 +570,13 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     fn writer_use(&mut self, t: &Sig<'s>) {
         let [h0, h1, h2, h3] = self.h;
         let global_index_closed = std::mem::take(&mut self.global_index_closed);
+        if t.kind == T::Ident
+            && is(h0, ".")
+            && ((word(h1, "global") && is(h2, ".") && word(h3, "$") && !member_mark(self.h4))
+                || ((word(h1, "this") || word(h1, "globalThis")) && !member_mark(h2)))
+        {
+            self.global_member = Some(t.start);
+        }
         if t.is("[") {
             let global = (word(h0, "global") && is(h1, ".") && word(h2, "$") && !member_mark(h3))
                 || ((word(h0, "this") || word(h0, "globalThis")) && !member_mark(h1));
@@ -594,6 +607,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             }
         }
         let h4 = self.h4;
+        // `$.global.local`, `globalThis.local` or `this.local`: `h2` names the global variable `local`.
+        let global_member = h2.is_some_and(|s| self.global_member == Some(s.start));
         let writer = |s: Option<Sig<'s>>, before: Option<Sig<'s>>| s.filter(|s| self.writer_bits(Some(*s), before, None) != 0).map(|s| s.text);
         let escape = |writer: &dyn Fn(Option<Sig<'s>>, Option<Sig<'s>>) -> Option<&'s str>| -> Option<&'s str> {
             if word(h0, "delete") {
@@ -603,8 +618,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 // `local` followed by anything but a member, its own assignment or an object key's `:`.
                 (!t.is(".") && !t.is("[") && !t.is("=") && !key).then_some(name)
             } else if is(h1, ".") && changes && h0.is_some_and(|m| catalog::DOM_FILE_WRITES.contains(&m.text)) {
-                // `local.saveAs = …`
-                writer(h2, h3)
+                // `local.saveAs = …` or `$.global.local.saveAs = …`
+                writer(h2, if global_member { None } else { h3 })
             } else if is(h0, "[") {
                 // `local[k]` with a key that is not a string literal.
                 writer(h1, h2).filter(|_| t.kind != T::Str)
@@ -648,10 +663,10 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         if let Some(r) = h0.filter(|r| r.kind == T::Ident && !member_mark(h1) && !RESERVED.contains(&r.text) && !t.is(".")) {
             self.share_early(r.text);
         }
-        if let Some(r) = h2.filter(|r| is(h1, ".") && r.kind == T::Ident && !member_mark(h3) && !RESERVED.contains(&r.text)) {
+        if let Some(r) = h2.filter(|r| is(h1, ".") && r.kind == T::Ident && (!member_mark(h3) || global_member) && !RESERVED.contains(&r.text)) {
             let own_property = t.is("=") && h0.is_some_and(|m| m.kind == T::Ident && !catalog::DOM_FILE_WRITES.contains(&m.text));
             if !own_property {
-                self.share_early(r.text);
+                self.share_early_as(r.text, global_member);
             }
         }
         if changes {
