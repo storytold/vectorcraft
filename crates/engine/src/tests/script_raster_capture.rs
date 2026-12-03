@@ -728,11 +728,7 @@ fn capture_refuses_a_file_with_other_hard_links() {
     let other = dir.join("other.bin");
     std::fs::write(&other, b"kept").unwrap();
     let alias = dir.join("alias.png");
-    if std::fs::hard_link(&other, &alias).is_err() {
-        // The volume has no hard links.
-        let _ = std::fs::remove_dir_all(base);
-        return;
-    }
+    std::fs::hard_link(&other, &alias).unwrap();
     let e = file_failure(&mut s, &base, &format!("Folder.userData; app.activeDocument.imageCapture(new File({}));", quoted(&alias)));
     assert!(e.contains("other hard links"), "{e}");
     assert_eq!(std::fs::read(&other).unwrap(), b"kept");
@@ -917,15 +913,11 @@ fn capture_to_a_missing_links_path_writes_nothing() {
     } else {
         script(&mut s, &base, &text);
         assert!(upper.exists() && !gone.exists(), "a different file on a volume that keeps case");
-        // Two names for one file that differ only in case show that the folder keeps case. A
-        // volume without hard links skips this part.
+        // Two names for one file that differ only in case show that the folder keeps case.
         let sub = dir.join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("probe.txt"), b"x").unwrap();
-        if std::fs::hard_link(sub.join("probe.txt"), sub.join("PROBE.TXT")).is_err() {
-            let _ = std::fs::remove_dir_all(base);
-            return;
-        }
+        std::fs::hard_link(sub.join("probe.txt"), sub.join("PROBE.TXT")).unwrap();
         s.edit("Place", |d, _| {
             let id = d.alloc_id();
             let link = Some(vectorcraft_doc::LinkInfo { path: "sub/gone.png".into(), relative: Some("sub/gone.png".into()), ..Default::default() });

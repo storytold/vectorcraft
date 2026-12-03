@@ -265,15 +265,19 @@ pub fn write_atomic_checked(
     }
 }
 
-/// See the Unix version.
+/// See the Unix version. Here `allowed(path)` runs before the file is written and again after it is
+/// filled, right before it is put in place; a refusal then removes the temporary file and leaves
+/// `path` unchanged.
 #[cfg(not(unix))]
 pub fn write_atomic_checked(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
-    allowed: impl FnOnce(&Path) -> io::Result<()>,
+    allowed: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     allowed(path)?;
-    write_atomic_with(path, fill)
+    let replacing = path.exists();
+    let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
+    write_atomic_staged(path, fill, create, || allowed(path), |tmp, target| std::fs::rename(tmp, target))
 }
 
 /// The path folder `dir` has now, which `parent` named when it was opened: `parent` with its links
@@ -405,6 +409,18 @@ fn write_atomic_stepping(
     create: impl FnOnce(&Path) -> io::Result<File>,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_atomic_staged(path, fill, create, || Ok(()), rename)
+}
+
+/// [`write_atomic_stepping`], with `check` run after the temporary file is filled and right before
+/// it is put in place. An error from `check` removes the temporary file and leaves `path` unchanged.
+fn write_atomic_staged(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    create: impl FnOnce(&Path) -> io::Result<File>,
+    check: impl Fn() -> io::Result<()>,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let target = resolve_link(path)?;
     let beside = temp_path(&target)?;
     // `refused`: why the folder takes no temporary file (it is in the system's folder then).
@@ -420,7 +436,7 @@ fn write_atomic_stepping(
     };
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
-    if let Err(e) = filled {
+    if let Err(e) = filled.and_then(|()| check()) {
         // Best effort: the temporary file is all there is to clean up.
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -435,7 +451,7 @@ fn write_atomic_stepping(
             e
         }
     };
-    write_over(&tmp, &target, refused)
+    write_over(&tmp, &target, refused, &check)
 }
 
 /// The content of `tmp`, which is whole and flushed, copied into `target` itself, and `tmp`
@@ -443,8 +459,8 @@ fn write_atomic_stepping(
 /// writing it is untouched: `tmp` is removed and `refused` returned. When what it holds can't be
 /// copied aside first ([`keep_old`]) it is untouched too: `tmp` stays and the error names it. When
 /// the copy into `target` fails it is damaged: `tmp` and the copy of the old content stay and the
-/// error says where they are.
-fn write_over(tmp: &Path, target: &Path, refused: io::Error) -> io::Result<()> {
+/// error says where they are. `check` runs again right before `target` is overwritten.
+fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     let old = tmp.with_extension("old");
     let over = Over {
         tmp: &|| tmp.to_path_buf(),
@@ -461,7 +477,7 @@ fn write_over(tmp: &Path, target: &Path, refused: io::Error) -> io::Result<()> {
         #[cfg(unix)]
         create_target: &|| create_new(target),
         synced: &|| sync_written_parent(target),
-        still_allowed: &|| Ok(()),
+        still_allowed: check,
     };
     write_over_in(&over, refused)
 }
@@ -1750,6 +1766,64 @@ mod tests {
         let r = write_atomic_stepping(&path, |f| f.write_all(b"lost"), |_| Err(io::Error::from(io::ErrorKind::NotFound)), |_, _| Ok(()));
         assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A check that refuses after the file is filled keeps the old file, removes the temporary file
+    /// and tries no rename, whether the folder takes the temporary file or not.
+    #[test]
+    fn a_check_refused_after_the_fill_keeps_the_file() {
+        let d = dir("staged-check");
+        let path = d.join("staged-check.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        let renamed = std::cell::Cell::new(false);
+        let rename = |_: &Path, _: &Path| {
+            renamed.set(true);
+            Ok(())
+        };
+        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), create_new, || Err(io::Error::other("moved away")), rename);
+        assert_eq!(r.unwrap_err().to_string(), "moved away");
+        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), |_| denied(), || Err(io::Error::other("moved away")), rename);
+        assert_eq!(r.unwrap_err().to_string(), "moved away");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert!(!renamed.get() && leftovers(&d, "staged-check.vectorcraft").is_empty());
+        // A folder that refuses the rename: the check runs again before the file is written over.
+        let calls = std::cell::Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            if calls.get() > 1 { Err(io::Error::other("moved away")) } else { Ok(()) }
+        };
+        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), create_new, check, |_, _| denied());
+        assert!(r.is_err_and(|e| e.to_string().contains("moved away")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert!(leftovers(&d, "staged-check.vectorcraft").is_empty());
+        let staged = format!(".staged-check.vectorcraft.{}-", std::process::id());
+        let in_system = std::fs::read_dir(std::env::temp_dir()).unwrap().filter_map(Result::ok);
+        assert!(!in_system.into_iter().any(|e| e.file_name().to_string_lossy().starts_with(&staged)), "the system's folder keeps no staging file");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Off Unix the check runs again after the file is filled: a refusal at that point keeps the
+    /// old file and leaves no temporary file.
+    #[cfg(not(unix))]
+    #[test]
+    fn a_checked_write_checks_again_before_the_file_is_put_in_place() {
+        let d = dir("checked-twice");
+        let path = d.join("doc.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let r = write_atomic_checked(
+            &path,
+            |f| f.write_all(b"new"),
+            |_| {
+                calls.set(calls.get() + 1);
+                if calls.get() > 1 { Err(io::Error::other("no longer allowed")) } else { Ok(()) }
+            },
+        );
+        assert_eq!(r.unwrap_err().to_string(), "no longer allowed");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert!(leftovers(&d, "doc.vectorcraft").is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 
