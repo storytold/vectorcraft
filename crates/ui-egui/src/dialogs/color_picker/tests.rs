@@ -608,3 +608,25 @@ fn gradient_picker_edits_active_appearance_fill_row() {
     assert_eq!(row_hexes(0), vec!["#112233", "#ff0000"], "lower active fill row updated");
     assert_eq!(row_hexes(2), vec!["#0000ff", "#00ff00"], "topmost fill row stayed untouched");
 }
+
+#[test]
+fn gradient_picker_preserves_other_stops_changed_while_open() {
+    let (mut app, ctx) = app();
+    app.run(
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}}),
+    )
+    .unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+
+    // Another edit changes stop 0 while the picker stays open.
+    app.run("paint.editGradient", json!({"stops": [{"offset": 0, "color": "#223344"}, {"offset": 1, "color": "#000000"}]})).unwrap();
+
+    set_hex(&mut app, &ctx, "#ff0000");
+    assert_eq!(gradient_stop_hexes(&app, false), vec!["#223344", "#ff0000"], "preview keeps stop 0's new colour");
+    ok(&mut app, &ctx);
+    assert_eq!(gradient_stop_hexes(&app, false), vec!["#223344", "#ff0000"], "OK keeps stop 0's new colour");
+}

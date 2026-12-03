@@ -45,7 +45,7 @@ pub(crate) enum Target {
     /// The stroke proxy of the document it opened in (`None` with no document open).
     Stroke { document: Option<u64>, reverts: u64 },
     /// The active stop of the gradient in the fill or stroke proxy.
-    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, stops: Vec<GradientStop>, index: usize },
+    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, index: usize },
     /// The active point of the freeform gradient in the fill or stroke proxy.
     FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, index: usize },
     /// The background colour of this artboard.
@@ -124,7 +124,7 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool) -> (Target, Color) {
             let index = app.session.selected_stop().unwrap_or(0).min(g.gradient.stops.len() - 1);
             let owner = app.session.proxy_source_id(stroke);
             let color = g.gradient.stops[index].color;
-            (Target::GradientStop { document, reverts, stroke, owner, stops: g.gradient.stops.clone(), index }, color)
+            (Target::GradientStop { document, reverts, stroke, owner, index }, color)
         }
         Paint::Gradient(_) | Paint::None | Paint::Pattern { .. } => (fallback, app.session.last_solid),
     }
@@ -358,14 +358,27 @@ fn set_owner(params: &mut Value, owner: Option<(NodeId, Option<usize>)>) {
     }
 }
 
+/// Current stops of the gradient targeted by the picker, so edits to other stops while the picker
+/// is open are preserved on preview and OK.
+fn current_gradient_stops(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>) -> Option<Vec<GradientStop>> {
+    let paint = owner.and_then(|(id, item)| app.session.active()?.doc.node(id)?.appearance.paint_at(item, !stroke).cloned()).unwrap_or_else(|| {
+        let (f, s) = crate::panels::current_paints(app);
+        if stroke { s } else { f }
+    });
+    match paint {
+        Paint::Gradient(g) if !g.gradient.stops.is_empty() => Some(g.gradient.stops),
+        _ => None,
+    }
+}
+
 /// The command that applies colour `c` to the picker's target, and its params.
-fn paint_command(target: &Target, c: Color) -> (&'static str, Value) {
+fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static str, Value) {
     match target {
         Target::Artboard { index, .. } => ("artboard.setProps", json!({ "index": index, "color": color_json(&c) })),
         Target::Stroke { .. } => ("paint.setStroke", json!({ "color": color_json(&c) })),
         Target::Fill { .. } | Target::Answer { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
-        Target::GradientStop { stroke, owner, stops, index, .. } => {
-            let mut updated = stops.clone();
+        Target::GradientStop { stroke, owner, index, .. } => {
+            let mut updated = current_gradient_stops(app, *stroke, *owner).unwrap_or_default();
             if let Some(s) = updated.get_mut(*index) {
                 s.set_color(c, None);
             }
@@ -399,7 +412,7 @@ fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
     if matches!(open.target, Target::Answer { .. }) || !open.target.in_active_document(app) {
         return;
     }
-    let (cmd, params) = paint_command(&open.target, in_document_model(app, color_of(picked)));
+    let (cmd, params) = paint_command(app, &open.target, in_document_model(app, color_of(picked)));
     let untouched = !app.session.in_interaction() && picked.color == open.start;
     let artboard = matches!(open.target, Target::Artboard { .. });
     let selected = artboard || app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
@@ -422,7 +435,7 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
         return Ok(());
     }
     let c = in_document_model(app, color_of(picked));
-    let (cmd, params) = paint_command(&open.target, c);
+    let (cmd, params) = paint_command(app, &open.target, c);
     preview.commit(app, cmd, params)?;
     // A color picked for the fill or stroke also becomes the Color Guide's base color.
     if !matches!(open.target, Target::Artboard { .. }) {
