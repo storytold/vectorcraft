@@ -1,6 +1,6 @@
 # Localization parity
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-02 · **Change:** minor (numeric and unit fields in dialogs and commands read Devanagari, Gujarati and other Unicode digits; previously patch: Arabic (`ar`): preparatory registration and 6-form CLDR plural routing; UI not exposed pending upstream `storytold/craft-i18n` catalog; Hindi catalog draft complete under the translation tests; contributor loanword terminology reviewed; wider proofreading welcome; Brazilian Portuguese: 154 rows for the strings the sibling catalogs translate — smart-filter and print presets, dimension lines, swatches, canvas messages; previously minor: Bosnian (`bs`): complete catalog; previously minor: Vietnamese text: stacked diacritics tested and attach in every form, #4491; previously: Catalan (`ca`) catalog added, complete under the tests)
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-02 · **Change:** minor (command parameters and the dialog fields VectorCraft parses itself read Devanagari, Gujarati and other Unicode digits; shared craft number fields (panels, some dialog rows) still lack Gujarati and Bengali; previously patch: Arabic (`ar`): preparatory registration and 6-form CLDR plural routing; UI not exposed pending upstream `storytold/craft-i18n` catalog; Hindi catalog draft complete under the translation tests; contributor loanword terminology reviewed; wider proofreading welcome; Brazilian Portuguese: 154 rows for the strings the sibling catalogs translate — smart-filter and print presets, dimension lines, swatches, canvas messages; previously minor: Bosnian (`bs`): complete catalog; previously minor: Vietnamese text: stacked diacritics tested and attach in every form, #4491; previously: Catalan (`ca`) catalog added, complete under the tests)
 
 Per-language status of VectorCraft's interface. How the catalogs work and how to add a language:
 [`development.md` › Localisation](development.md#localisation). Part of
@@ -94,11 +94,15 @@ translated.
 
 ## Number input
 
-Dialog number and unit fields, and command parameters given as text (MCP, the control channel), read digits in any
-script (Devanagari `१२ mm`, Gujarati `૪૫*૨`, Bengali, Arabic-Indic, full-width), with the same units, arithmetic and
-decimal comma as ASCII digits (`vectorcraft_doc::units`, on craft-i18n's digit data; storytold/craft-libs#198
-track 5). One number mixing digit sets (`1२`) is refused. The panels' number fields read through the shared craft
-reader, which reads Devanagari but not yet Gujarati or Bengali digits: that is a craft-libs change.
+Command parameters given as text (MCP, the control channel, `addon.units.convert`) and the dialog fields whose text
+VectorCraft reads itself through `vectorcraft_doc::units` read digits in any script (Devanagari `१२ mm`, Gujarati
+`૪૫*૨`, Bengali, Arabic-Indic, full-width). Units, arithmetic and the decimal comma work as they do with ASCII digits
+(on craft-i18n's digit data; storytold/craft-libs#198 track 5). One number mixing digit sets (`1२`) is refused.
+
+Number fields built on the shared craft number field read through its own reader, which at the pinned craft-libs
+revision reads Devanagari but not Gujarati or Bengali digits. That covers the panels and some dialog rows, such as
+Character Style Options › Tsume, so `૫` is refused there while `5` works. storytold/craft-libs#4872 widens that
+reader; VectorCraft picks it up with a craft-libs revision bump.
 
 ## Not done in any language
 
@@ -109,7 +113,7 @@ font for the web build.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-02 | minor | Number input: dialog and command number and unit fields read Devanagari, Gujarati and other Unicode digits; a number mixing digit sets is refused (storytold/craft-libs#198 track 5); panel number fields still need the shared craft reader to learn Gujarati and Bengali digits; scores and estimates unchanged |
+| 2026-12-02 | minor | Number input: command parameters given as text and the dialog fields VectorCraft parses itself (`vectorcraft_doc::units`) read Devanagari, Gujarati and other Unicode digits; a number mixing digit sets is refused (storytold/craft-libs#198 track 5); fields on the shared craft number field (panels, some dialog rows such as Character Style Options › Tsume) need storytold/craft-libs#4872 and a revision bump for Gujarati and Bengali; scores and estimates unchanged |
 | 2026-11-25 | patch | Arabic (`ar`): preparatory registration and 6-form CLDR plural routing; kept unavailable to users pending upstream `storytold/craft-i18n` catalog |
 | 2026-11-14 | minor | Gujarati (#6613): contributor proofreading completed for all 387 additions, with 11 wording corrections; 4,673 reviewed catalog rows. Status/error messages remain partial; web selection requires a bundled Gujarati face. Scores and estimates unchanged. |
 | 2026-11-12 | minor | Gujarati (`gu`): reviewed by a native speaker; zero/one singular plurals (CLDR); Gujarati craft-fonts faces join the UI fonts; strings added on main since branching translated (4,286 rows) |
