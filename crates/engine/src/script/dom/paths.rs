@@ -540,7 +540,7 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
 /// path, one in a hidden or locked layer or group, or one on a locked artboard stops it before
 /// anything is deleted, as `PageItems.removeAll()` does. So does the clipping path of a group or
 /// layer that keeps other objects, or a compound path or group that clips one and would be left
-/// empty.
+/// with no visible path or text.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     if super::layers::is_scoped(a, "PathItems") {
         return super::layers::scoped_remove_all(h, a);
@@ -579,7 +579,9 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
             if kids.iter().any(|k| affected.contains(&k.id)) {
                 affected.insert(n.id);
             }
-            if (matches!(n.kind, NodeKind::Path { .. }) && !going.contains(&n.id)) || kids.iter().any(|k| geometry.contains(&k.id)) {
+            if (matches!(n.kind, NodeKind::Path { .. } | NodeKind::Text(_)) && n.visible && !going.contains(&n.id))
+                || kids.iter().any(|k| k.visible && geometry.contains(&k.id))
+            {
                 geometry.insert(n.id);
             }
             if n.clips()
