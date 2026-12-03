@@ -1043,7 +1043,24 @@ fn printed(line: &str, from: usize) -> bool {
     let pipeline_end = separators.iter().find(|s| s.start >= from && !s.pipe).map_or(line.len(), |s| s.start);
     let command = &line.as_bytes()[command_start..from];
     let prints = ["echo", "printf"].iter().any(|w| !words(command, w.as_bytes(), 0, command.len()).is_empty());
-    prints && !line[pipeline_start..pipeline_end].contains("GITHUB_ENV")
+    prints && !writes_env_file(&line[pipeline_start..pipeline_end])
+}
+
+/// Whether a pipeline writes to `$GITHUB_ENV`: the file is the target of a `>` or `>>` redirect or
+/// an argument of a command that writes files (`tee`, PowerShell's `Out-File`), not a word that an
+/// `echo` prints.
+fn writes_env_file(pipeline: &str) -> bool {
+    const WRITERS: [&str; 5] = ["tee", "tee-object", "out-file", "add-content", "set-content"];
+    pipeline.match_indices("GITHUB_ENV").any(|(at, _)| {
+        let before = &pipeline[..at];
+        let before = before.strip_suffix("env:").unwrap_or(before).trim_end_matches(['$', '{', '"', '\'']).trim_end();
+        // A redirect (`>`, `>>`, `>|`) outside quotes; a quoted `">$GITHUB_ENV"` is printed text.
+        let operator = before.strip_suffix('|').unwrap_or(before);
+        let redirect = operator.ends_with('>') && open_quote(pipeline, operator.len() - 1).is_none();
+        let command = before.rsplit('|').next().unwrap_or(before);
+        let program = command.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+        redirect || WRITERS.contains(&program.as_str())
+    })
 }
 
 /// A shell control operator outside quotes: its byte range, and whether it is a pipe (`|`) rather
@@ -1363,14 +1380,19 @@ fn matching(m: &[u8], open: usize) -> Option<usize> {
 /// The ranges of the top-level comma-separated parts of `m[from..to]`.
 fn split_args(m: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
     let (mut out, mut depth, mut start) = (vec![], 0i32, from);
-    let mut angles = 0usize;
+    // The delimiter depth at which each open generic argument list started: a `<` or `>` inside a
+    // const argument's braces (`N::<{1 << 2}>`) is an operator there, not an angle bracket.
+    let mut angles: Vec<i32> = vec![];
     for (j, &ch) in m.iter().enumerate().take(to).skip(from) {
+        let in_angle = angles.last() == Some(&depth);
         match ch {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
-            b'<' if angles > 0 || opens_angle(&m[from..j]) => angles += 1,
-            b'>' if angles > 0 => angles -= 1,
-            b',' if depth == 0 && angles == 0 => {
+            b'<' if in_angle || opens_angle(&m[from..j]) => angles.push(depth),
+            b'>' if in_angle => {
+                angles.pop();
+            }
+            b',' if depth == 0 && angles.is_empty() => {
                 out.push((start, j));
                 start = j + 1;
             }
@@ -1423,16 +1445,23 @@ fn norm_values(b: &[u8]) -> String {
         &[b"u8", b"u16", b"u32", b"u64", b"u128", b"usize", b"i8", b"i16", b"i32", b"i64", b"i128", b"isize", b"f32", b"f64", b"bool", b"char"];
     let mut text = norm_words(b).into_bytes();
     let mut from = 0;
-    while let Some(at) = text[from..].windows(4).position(|w| w == b" as ").map(|p| p + from) {
+    // `as` as a whole word: after a space, or right after a closing delimiter (`(Kind::A)as u8`,
+    // since [`norm_words`] keeps a space only between two identifier characters).
+    let cast_at = |text: &[u8], from: usize| {
+        (from..text.len().saturating_sub(2))
+            .find(|&p| text[p..].starts_with(b"as ") && p > 0 && (text[p - 1] == b' ' || matches!(text[p - 1], b')' | b']' | b'}')))
+    };
+    while let Some(word) = cast_at(&text, from) {
+        let at = if text[word - 1] == b' ' { word - 1 } else { word };
         let start = receiver_start(&text, at);
-        let ty = at + 4;
+        let ty = word + 3;
         let end = ty + text[ty..].iter().take_while(|&&c| is_ident(c)).count();
         if start < at && PRIMITIVES.contains(&&text[ty..end]) {
             let element: Vec<u8> = [&b"["[..], &text[start..at], b"][0]"].concat();
             from = start + element.len();
             text.splice(start..end, element);
         } else {
-            from = at + 1;
+            from = word + 1;
         }
     }
     text.retain(|c| !c.is_ascii_whitespace());
@@ -2006,13 +2035,40 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
             let unrun = closure || (is_async && m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == end));
             // A value bound to `_` is dropped; one bound to a name the rest of the test never
             // mentions is never called or awaited.
-            let dropped = wild || words(m, &m[name..name_end], end, t.close).is_empty();
+            // Calling an async closure only makes a future, so one whose futures are all dropped
+            // never runs either.
+            let dropped = wild
+                || words(m, &m[name..name_end], end, t.close).is_empty()
+                || (is_async && closure && futures_dropped(m, &m[name..name_end], end, t.close));
             if unrun && dropped && end < t.close {
                 blank(&mut out, at, end + 1);
             }
         }
     }
     out
+}
+
+/// Whether every mention of the async closure `name` in `m[from..to]` calls it and drops the
+/// future: a statement `name();`, `let _ = name();`, or a `let` of a name the rest never mentions.
+fn futures_dropped(m: &[u8], name: &[u8], from: usize, to: usize) -> bool {
+    words(m, name, from, to).into_iter().all(|p| {
+        let open = skip_ws(m, p + name.len());
+        let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() else { return false };
+        let semi = skip_ws(m, close + 1);
+        if m.get(semi) != Some(&b';') {
+            return false;
+        }
+        let before = m[..p].trim_ascii_end();
+        if before.last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')) {
+            return true;
+        }
+        let Some(lhs) = before.strip_suffix(b"=").map(<[u8]>::trim_ascii_end) else { return false };
+        let n = lhs.iter().rev().take_while(|&&c| is_ident(c)).count();
+        let (head, bound) = lhs.split_at(lhs.len() - n);
+        let head = head.trim_ascii_end();
+        let is_let = head.strip_suffix(b"let").is_some_and(|h| !h.last().copied().is_some_and(is_ident));
+        n > 0 && is_let && (bound == b"_" || words(m, bound, semi + 1, to).is_empty())
+    })
 }
 
 /// `(line, rule)` of each exemption comment that names a rule and a reason.
@@ -2389,12 +2445,13 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
         })
     });
     let sizes = Sizes { file: &v.file.m, consts: OnceCell::new(), src: v.file.src, open: v.t.open, cond: RefCell::default() };
-    if checked || first_item_guard(&body, &sizes) {
+    if checked {
         return vec![];
     }
     v.asserts
         .iter()
         .filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str()))
+        .filter(|a| !first_item_guard(&body, &sizes, a.at - v.t.open))
         .filter(|a| {
             let at = a.at - v.t.open;
             !direct.iter().any(|(name, to)| *to >= at || !may_shrink(&body[..at], name.as_bytes(), *to))
@@ -3832,9 +3889,11 @@ fn strip_all_predicates(body: &mut [u8]) {
 }
 
 /// Whether test code accesses an item in a way that fails on an empty collection: a first item, or
-/// an index written as a number.
-fn first_item_guard(body: &[u8], sizes: &Sizes) -> bool {
+/// an index written as a number, which guards the assertion at `until` in `body`.
+fn first_item_guard(body: &[u8], sizes: &Sizes, until: usize) -> bool {
     let compact = norm(body);
+    // Where each byte of `compact` sits in `body`.
+    let spots: Vec<usize> = body.iter().enumerate().filter(|(_, c)| !c.is_ascii_whitespace()).map(|(i, _)| i).collect();
     let unwrapped = [".first().unwrap()", ".first().expect(", ".next().unwrap()", ".next().expect("];
     let indexed = compact.match_indices('[').any(|(at, _)| {
         let digits = compact[at + 1..].bytes().take_while(u8::is_ascii_digit).count();
@@ -3860,7 +3919,13 @@ fn first_item_guard(body: &[u8], sizes: &Sizes) -> bool {
         }
         let calls = &compact[end + 1..chain];
         let all_over_item = [".iter()", ".into_iter()"].iter().any(|m| calls.starts_with(m)) && calls.ends_with('.');
-        !all_over_item && array_literal_len(&compact[..=end], sizes).is_none_or(|n| n == 0)
+        // The access shows items only until code before the assertion at `until` may shrink or
+        // replace the local it indexes (`let _item = xs[1]; xs.clear();`). That is checked on the
+        // masked text, where `let xs` and `&mut xs` keep their spaces.
+        let receiver = &b[receiver_start(b, at)..at];
+        let after_access = spots.get(chain).copied().unwrap_or(body.len());
+        let shrunk = std::str::from_utf8(receiver).is_ok_and(plain_local) && may_shrink(&body[..until.max(after_access)], receiver, after_access);
+        !all_over_item && !shrunk && array_literal_len(&compact[..=end], sizes).is_none_or(|n| n == 0)
     });
     indexed || unwrapped.iter().any(|g| compact.contains(g)) || panicking_first_binding(body)
 }
@@ -3966,15 +4031,32 @@ fn pinned_source(receiver: &str, body: &[u8], sizes: &Sizes) -> bool {
             // or a local it passes as a selector (`r.items(active)`) from the binding on.
             let read = !plain_local(r)
                 && plain_local(pinned)
-                && init(pinned, a.at).is_some_and(|(text, at)| {
+                && init(pinned, a.at).is_some_and(|(_, at)| {
                     let bound = statement_end(body, at);
                     let root = root_local(r);
                     let root_from = let_init(body, root, at).map_or(0, |(_, pos)| statement_end(body, pos));
-                    keeping_base(&text, true) == r
+                    // The initializer as written, compared in the receiver's whitespace-free form;
+                    // its selectors are read where words stay apart (`i as usize` names `i`).
+                    let eq = body[at..bound.min(body.len())].iter().position(|&c| c == b'=').map_or(bound, |p| at + p + 1);
+                    let raw = &body[eq..bound.min(body.len())];
+                    let raw = &raw[..raw.iter().rposition(|&c| c != b';' && !c.is_ascii_whitespace()).map_or(0, |p| p + 1)];
+                    let worded = norm_words(raw);
+                    let mut kept = 0;
+                    let base_words: String = worded
+                        .chars()
+                        .take_while(|c| {
+                            let more = kept < r.len();
+                            if more && *c != ' ' {
+                                kept += c.len_utf8();
+                            }
+                            more
+                        })
+                        .collect();
+                    keeping_base(&norm(raw), true) == r
                         && sizes.receiver_literals(r).is_some_and(|want| sizes.literals(let_value(body, at, bound), bound).starts_with(&want))
                         && !touched_after(&body[..a.at], pinned, bound, pinned)
                         && !touched_after(body, root, bound, r)
-                        && selector_locals(r).into_iter().all(|s| s == root || !selector_touched(body, s, bound))
+                        && selector_locals(&base_words).into_iter().all(|s| s == root || !selector_touched(body, s, bound))
                         && !gives_alias(&body[..at], root, root_from)
                 });
             // The assertion compares the same call the receiver is bound to (`gaps(&word)`), so its
@@ -4964,10 +5046,12 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
         };
         // A local that already holds a `&mut` reborrows it when passed to a function or method
         // (`std::mem::take(xs)`), which can change it; a macro such as `assert_eq!` only reads it.
+        // Grouping parentheses are skipped: `reset((xs))` passes `xs`, and `(xs).len()` reads it.
+        let outer_before = body[..start].trim_ascii_end();
         let passed = mut_ref
-            && (before.ends_with(b"(") || before.ends_with(b","))
-            && matches!(after.first(), Some(b')' | b','))
-            && enclosing_open(body, p).is_some_and(|open| {
+            && (outer_before.ends_with(b"(") || outer_before.ends_with(b","))
+            && matches!(body.get(end), Some(b')' | b','))
+            && enclosing_open(body, start).is_some_and(|open| {
                 body[open] == b'(' && body[..open].trim_ascii_end().last().is_some_and(|&c| is_ident(c) || matches!(c, b')' | b']' | b'}' | b'>'))
             });
         assigned || borrowed || called || passed
@@ -5148,8 +5232,12 @@ fn bindings(body: &[u8]) -> Vec<Binding> {
             let stmt = norm(&body[end..stop]);
             let init = stmt.split_once('=').map_or("", |(_, init)| init);
             let counts = SIZE_CHECKS.iter().any(|g| init.contains(g));
-            let ident = init.bytes().take_while(|&c| is_ident(c)).count();
-            let source = (ident > 0 && init[ident..].starts_with('.')).then(|| init.as_bytes()[..ident].to_vec());
+            // Grouping parentheses are skipped: `(xs.len())` and `((xs).len())` read `xs`.
+            let grouped = init.trim_start_matches('(');
+            let ident = grouped.bytes().take_while(|&c| is_ident(c)).count();
+            let opened = init.len() - grouped.len();
+            let closed = grouped[ident..].bytes().take_while(|&c| c == b')').count();
+            let source = (ident > 0 && closed <= opened && grouped[ident + closed..].starts_with('.')).then(|| grouped.as_bytes()[..ident].to_vec());
             let scope_end = enclosing_block(body, at).and_then(|(open, _)| matching(body, open)).unwrap_or(body.len());
             Some(Binding { name: body[start..end].to_vec(), end: stop, counts, source, scope_end })
         })
@@ -5168,7 +5256,11 @@ fn reads_counted_local(body: &[u8], all: &[Binding], from: usize, to: usize) -> 
             }
             let reaching = all.iter().rfind(|o| o.name == b.name && o.end <= p && p < o.scope_end);
             reaching
-                .is_some_and(|r| r.counts && !may_shrink(&body[..p], &r.name, r.end) && r.source.as_ref().is_none_or(|s| !may_shrink(body, s, r.end)))
+                // A count whose collection is unknown (`let n = { let n = xs.len(); xs.clear(); n };`)
+                // cannot be shown to still hold.
+                .is_some_and(|r| {
+                    r.counts && !may_shrink(&body[..p], &r.name, r.end) && r.source.as_ref().is_some_and(|s| !may_shrink(body, s, r.end))
+                })
         })
     })
 }
@@ -6853,8 +6945,7 @@ fn for_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
         // A block expression as the iterator (`for n in { … } { … }`) comes before the loop body.
         let iter = skip_ws(body, kw + 2);
         let iter = if body.get(iter) == Some(&b'{') { matching(body, iter).map_or(iter, |close| close + 1) } else { iter };
-        let Some((open, close)) = block_after(body, iter) else { return false };
-        open < before && before < close && pattern_binds(body, name.as_bytes(), at + 3, kw)
+        loop_body(body, iter).is_some_and(|(open, close)| open < before && before < close && pattern_binds(body, name.as_bytes(), at + 3, kw))
     })
 }
 
@@ -7056,6 +7147,24 @@ fn bracket_depth(b: &[u8]) -> isize {
             _ => 0,
         })
         .sum()
+}
+
+/// The braces of a `for` loop's body, given where its iterator expression starts. Blocks that belong
+/// to that expression (`if … { … } else { … }`, `match … { … }`, `unsafe { … }`) come first.
+fn loop_body(body: &[u8], iter: usize) -> Option<(usize, usize)> {
+    const OPENERS: [&[u8]; 6] = [b"if", b"else", b"match", b"unsafe", b"async", b"loop"];
+    let mut from = iter;
+    loop {
+        let (open, close) = block_after(body, from)?;
+        let part = &body[from..open];
+        // Only a keyword outside the expression's own delimiters (not the `if` inside a closure
+        // passed to `filter(…)`) opens a block that belongs to the iterator.
+        let opens = OPENERS.iter().any(|k| words(part, k, 0, part.len()).into_iter().any(|at| bracket_depth(&part[..at]) == 0));
+        if !opens {
+            return Some((open, close));
+        }
+        from = close + 1;
+    }
 }
 
 /// The braces of the block that follows an expression starting at `from`: the first `{` outside
@@ -9704,6 +9813,105 @@ mod tests {
             assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
         }
         assert_eq!(upper_words("  printf '%s;' 'MY_SAMPLES=fixtures' >> \"$GITHUB_ENV\"").collect::<Vec<_>>(), ["MY_SAMPLES"]);
+    }
+
+    #[test]
+    fn only_a_redirect_or_tee_to_the_environment_file_writes_it() {
+        for line in ["  echo \"MY_SAMPLES=fixtures\" \"GITHUB_ENV\"", "  echo MY_SAMPLES=x GITHUB_ENV", "  echo MY_SAMPLES=x | grep GITHUB_ENV"] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
+        }
+        for line in ["  echo MY_SAMPLES=x >>\"${GITHUB_ENV}\"", "  echo MY_SAMPLES=x | tee \"$GITHUB_ENV\""] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+    }
+
+    #[test]
+    fn split_args_counts_shifts_inside_const_arguments_apart() {
+        let m = b"N::<{1<<2}>, b";
+        assert_eq!(split_args(m, 0, m.len()), [(0, 11), (12, 14)]);
+        let m = b"f::<A, B>(x), (y < z, w)";
+        assert_eq!(split_args(m, 0, m.len()), [(0, 12), (13, 24)]);
+    }
+
+    #[test]
+    fn a_cast_of_a_parenthesized_operand_is_a_primitive_value() {
+        assert_eq!(norm_values(b"(Kind::A) as u8 + 1"), "[(Kind::A)][0]+1");
+        assert_eq!(norm_values(b"x.f() as u8"), "[x.f()][0]");
+        assert_eq!(norm_values(b"alias"), "alias");
+    }
+
+    #[test]
+    fn a_grouped_argument_passes_the_mutable_reference_on() {
+        let body = "let xs = &mut v; reset((xs));";
+        assert!(may_shrink(body.as_bytes(), b"xs", body.find(';').unwrap_or(0) + 1));
+        let read = "let xs = &mut v; let n = (xs).len();";
+        assert!(!may_shrink(read.as_bytes(), b"xs", read.find(';').unwrap_or(0) + 1));
+    }
+
+    #[test]
+    fn a_future_made_and_dropped_runs_no_assertion() {
+        let made = "#[test]\nfn t() {\n    let run = async || { assert_eq!(f(), 1); };\n    let _future = run();\n}\n";
+        assert_eq!(hits(made), [(2, "no-assertion")], "a future bound to a name never used");
+        assert_eq!(hits(&made.replace("let _future = run();", "let _ = run();")), [(2, "no-assertion")], "a future bound to `_`");
+        assert_eq!(hits(&made.replace("let _future = run();", "run();")), [(2, "no-assertion")], "a future made as a statement");
+        assert_eq!(hits(&made.replace("let _future = run();", "run().await;")), [], "an awaited future");
+        assert_eq!(hits(&made.replace("let _future = run();", "block_on(run());")), [], "a future passed on");
+        assert_eq!(hits(&made.replace("let _future = run();", "let future = run();\n    block_on(future);")), [], "a bound future passed on");
+    }
+
+    #[test]
+    fn a_length_saved_from_a_block_is_not_a_known_count() {
+        let src = "#[test]\nfn t() {\n    let xs = f();\n    let len = { let n = xs.len(); xs.clear(); n }; assert_eq!(len, 3);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(hits(src), [(5, "all-unguarded")]);
+    }
+
+    #[test]
+    fn an_indexed_item_guards_only_until_the_collection_shrinks() {
+        let src = "#[test]\nfn t() {\n    let mut xs = f();\n    let _item = xs[1];\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(hits(src), []);
+        let cleared = src.replace("    assert!(xs", "    xs.clear();\n    assert!(xs");
+        assert_eq!(hits(&cleared), [(6, "all-unguarded")]);
+        let after = src.replace("> 0));\n", "> 0));\n    xs.clear();\n");
+        assert_eq!(hits(&after), [], "a collection cleared after the assertion the access guards");
+        let lent = "#[test]\nfn t() {\n    let xs = &mut items();\n    let _item = xs[1];\n    std::mem::take(xs);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(hits(lent), [(6, "all-unguarded")], "a mutable reference passed on after the access");
+    }
+
+    #[test]
+    fn a_grouped_saved_length_still_names_its_collection() {
+        let src =
+            "#[test]\nfn t() {\n    let xs = f();\n    let len = (xs.len());\n    assert_eq!(len, 3);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(hits(src), []);
+        assert_eq!(hits(&src.replace("(xs.len())", "((xs).len())")), []);
+    }
+
+    #[test]
+    fn quoted_redirects_and_nested_keywords_are_not_what_they_look_like() {
+        assert_eq!(upper_words("  echo MY_SAMPLES=x \">$GITHUB_ENV\"").collect::<Vec<_>>(), Vec::<String>::new());
+        assert_eq!(upper_words("  echo MY_SAMPLES=x >| \"$GITHUB_ENV\"").collect::<Vec<_>>(), ["MY_SAMPLES"]);
+        let body = b"for n in results().filter(|n| if ready() { *n > 0 } else { false }) { use_it(n) }";
+        let before = body.windows(6).position(|w| w == b"use_it").unwrap_or(0);
+        assert_eq!(for_binding(body, "n", before), Some(0));
+    }
+
+    #[test]
+    fn a_cast_selector_changed_after_the_snapshot() {
+        let local = "#[test]\nfn t() {\n    let mut i = 1;\n    let got: Vec<u32> = r.items(i as usize).iter().map(|j| j.n).collect();\n    assert_eq!(got, vec![1]);\n    assert!(r.items(i as usize).iter().all(|j| j.ok));\n}\n";
+        assert_eq!(hits(local), [], "an unchanged cast selector");
+        let changed = local.replace("    assert!(r.items", "    i = 0;\n    assert!(r.items");
+        assert_eq!(hits(&changed), [(7, "all-unguarded")], "a cast selector changed after the snapshot");
+        let grouped = local.replace("i as usize", "(i) as usize");
+        assert_eq!(hits(&grouped), [], "an unchanged grouped cast selector");
+        assert_eq!(hits(&grouped.replace("    assert!(r.items", "    i = 0;\n    assert!(r.items")), [(7, "all-unguarded")]);
+    }
+
+    #[test]
+    fn a_loop_body_follows_the_branches_of_an_if_iterator() {
+        let body = b"for n in if flag() { a } else { b } { use_it(n) }";
+        let before = body.windows(6).position(|w| w == b"use_it").unwrap_or(0);
+        assert_eq!(for_binding(body, "n", before), Some(0));
+        let inner = body.windows(3).position(|w| w == b"{ a").unwrap_or(0) + 2;
+        assert_eq!(for_binding(body, "n", inner), None);
     }
 
     #[test]
