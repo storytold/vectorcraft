@@ -201,14 +201,21 @@ mod alias_tests {
         let info = FileFontInfo { family: "Fallback Size Limit Regression".into(), style: "Regular".into(), ..Default::default() };
         let glyph = FileGlyph { ch: pua, outline: kurbo::Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
         let font = build_file_font(&info, &[glyph]).unwrap();
+        // Removes the folder when dropped, so a panic part way through does not leave the 41 MiB file behind.
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let search = |name: &str, bytes: &[u8]| {
-            let dir = std::env::temp_dir().join(format!("vc-fallback-size-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir(&dir).unwrap();
-            std::fs::write(dir.join("Pua.ttf"), bytes).unwrap();
-            let db = FontDb::with_font_dirs(vec![dir.clone()]);
+            let dir = TempDir(std::env::temp_dir().join(format!("vc-fallback-size-{}-{name}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            std::fs::create_dir(&dir.0).unwrap();
+            std::fs::write(dir.0.join("Pua.ttf"), bytes).unwrap();
+            let db = FontDb::with_font_dirs(vec![dir.0.clone()]);
             let found = db.system_fallback(pua);
-            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::remove_dir_all(&dir.0).unwrap();
             found
         };
         assert!(search("small", &font), "a font at its own length is loaded");
