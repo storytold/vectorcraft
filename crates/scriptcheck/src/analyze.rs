@@ -27,7 +27,10 @@ use crate::catalog::{self, FeatureId};
 use crate::directives;
 use crate::lex::{Lexer, T, Token, expr_after};
 use crate::report::{self, Acc, OutsideId};
-use sig::{COMPOUND, LineBreaks, NEWER, Read, Sig, ends_value, exact_unquote, for_in, goes_on_after, goes_on_with, is, member_mark, newer_number, unquote, word};
+use sig::{
+    COMPOUND, LineBreaks, NEWER, Read, Sig, ends_value, exact_unquote, for_in, goes_on_after, goes_on_with, is, member_mark, newer_number, unquote,
+    word,
+};
 
 mod declared;
 mod features;

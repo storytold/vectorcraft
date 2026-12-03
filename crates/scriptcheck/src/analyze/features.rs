@@ -1,6 +1,8 @@
 //! The platform features, menu commands and later syntax the analysis recognises.
 
-use super::{Analyzer, COMPOUND, FeatureId, NEWER, OutsideId, Pending, Sig, T, catalog, exact_unquote, is, member_mark, newer_number, report, unquote, word};
+use super::{
+    Analyzer, COMPOUND, FeatureId, NEWER, OutsideId, Pending, Sig, T, catalog, exact_unquote, is, member_mark, newer_number, report, unquote, word,
+};
 
 /// Words that start or continue a statement or an expression, never a variable's name.
 const RESERVED: [&str; 24] = [
