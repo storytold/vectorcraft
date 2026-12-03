@@ -27,7 +27,9 @@ use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, Entry, MemoKey, MemoProps, SelectMode, Show as _, ShowContainer as _, Trigger};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
-use craft::ui::patterns::presets::{PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetView};
+use craft::ui::patterns::presets::{
+    CellShape, PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetView,
+};
 use craft::ui::primitives::{ContentPainterCx, IconSpec};
 use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
@@ -138,6 +140,8 @@ pub(crate) trait LibraryKind {
     const ADD: &'static str;
     /// The view a panel shows until another is picked.
     const VIEW: View = View::MediumThumb;
+    /// Multiplier on the grid view's thumbnail zoom (1.0 by default; brushes use wider strips).
+    const GRID_ZOOM: f64 = 1.0;
     /// A library's contents, cheap to clone.
     type Lib: Clone + std::ops::Deref<Target = Self::Items> + 'static;
     type Items: Sync + ?Sized;
@@ -145,6 +149,10 @@ pub(crate) trait LibraryKind {
     /// What the thumbnails paint with besides each item (a panel setting, the documents a library's patterns come
     /// from); `()` for nothing.
     type Thumbs: MemoProps + Send;
+    /// The shape of a thumbnail cell in `view` (square by default).
+    fn cell_shape(_view: PresetView) -> CellShape {
+        CellShape::Square
+    }
     /// Every library, in menu order.
     fn list(app: &VectorcraftApp) -> Vec<LibraryRef>;
     /// Library `id`: its name and contents.
@@ -749,7 +757,7 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     let panel = panel_id(K::KIND, id);
     let (view, hide_find) = settings(&app.ui, K::KIND, id).map_or((K::VIEW, false), |s| (s.view.unwrap_or(K::VIEW), s.hide_find));
     let Built { build, rows, items, context_items } = built_rows::<K>(&app.ui, &panel, id, &lib);
-    let fns = PresetFns::new(|shown: &Shown<'_, K>, _| shown.rows.to_vec()).thumb(|shown, cx, rect, info| {
+    let fns = PresetFns::new(|shown: &Shown<'_, K>, _| shown.rows.to_vec()).can_rename(|_, _| false).thumb(|shown, cx, rect, info| {
         if let Some(item) = shown.items.get(info.key.name.as_str()).and_then(|&index| K::item_at(shown.lib, index)) {
             K::thumb(&shown.thumbs, cx, rect, item);
         }
@@ -759,7 +767,10 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     // The search text and the open groups are the browser's; the view is the panel's setting.
     let state_id = egui::Id::unique(("library-panel-state", &panel));
     let mut state: PresetState<LibraryKey> = ui.data(|d| d.get_temp(state_id)).unwrap_or_default();
-    (state.view, state.zoom) = view.preset();
+    let (preset_view, base_zoom) = view.preset();
+    let zoom_scale = if preset_view == PresetView::Grid { K::GRID_ZOOM } else { 1.0 };
+    (state.view, state.zoom) = (preset_view, base_zoom * zoom_scale);
+    let cell_shape = K::cell_shape(preset_view);
     let title = library_name(id, &name).to_string();
     // The footer stays under the browser, which scrolls in the room left above it.
     let footer_out = RefCell::new(None);
@@ -771,6 +782,7 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         .show(ui, |ui, _| {
             PresetBrowser::new(title.clone(), Bind::bound(&mut state), &source)
                 .thumb_range(TileZoom::bounded(View::SmallThumb.preset().1, 5.0, 1.0 / 12.0, 1.0))
+                .cell_shape(cell_shape)
                 .toolbar(true)
                 .search(!hide_find)
                 .select(SelectMode::Multi)
@@ -798,7 +810,8 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
             _ => {}
         }
     }
-    let picked = saved_view(state.view, state.zoom);
+    let unscaled = if state.view == PresetView::Grid && preset_view == PresetView::Grid { state.zoom / K::GRID_ZOOM } else { state.zoom };
+    let picked = saved_view(state.view, unscaled);
     ui.data_mut(|d| d.insert_temp(state_id, state));
     if picked != view {
         set(app, &panel, json!({ "view": picked }));

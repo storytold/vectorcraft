@@ -1469,3 +1469,63 @@ fn object_options_follow_targeted_layers_selected_objects() {
         assert_eq!(app.run("brush.objectOptions", json!({})).is_ok(), available);
     }
 }
+
+/// Art Brush Options' Width and Pattern Brush Options' Scale expose an editable percentage field
+/// even in Fixed mode, so a user can lower 100 % to 50 % and 10 % and see the stroke thin
+/// proportionally; all art-based brush option dialogs also include a live stroke preview row.
+#[test]
+fn fixed_art_width_and_pattern_scale_can_be_lowered_below_100_percent() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    for ty in ["art", "scatter", "pattern"] {
+        let keys = rows(ty, false, None, UnitKind::Points).into_iter().map(|row| row.key).collect::<Vec<_>>();
+        assert!(keys.iter().any(|k| k == "preview"), "{ty} Brush Options includes a live stroke preview: {keys:?}");
+    }
+
+    let mut app = app();
+    let (taper_id, h100) = brushed(&mut app, "Tapered Stroke");
+    let (pattern_id, p100) = brushed(&mut app, "Diamonds");
+    let mut panel = Panel::new(app, draw_hosted_options);
+    panel.room(egui::vec2(1000.0, 1000.0));
+
+    // Lower Tapered Stroke from 100% -> 50% -> 10% in Fixed mode via the Width field.
+    let mut heights = vec![h100];
+    for typed in ["50", "10"] {
+        open(&mut panel.app(), "Tapered Stroke");
+        panel.frame();
+        assert_eq!(fields_of(&panel.app()).text("widthMode"), Some("fixed"));
+        panel.click_role("Width", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(typed);
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        assert!(!is_open(&panel.app()));
+        let def = panel.app().run("brush.get", json!({"name": "Tapered Stroke"})).unwrap();
+        assert_eq!(def["width"], json!(typed.parse::<f64>().unwrap()));
+        assert!(def.get("width_mode").is_none(), "stays in Fixed mode: {def}");
+        heights.push(drawn_height(&panel.app(), taper_id));
+    }
+    let [h100, h50, h10] = [heights[0], heights[1], heights[2]];
+    assert!(h100 > h50 && h50 > h10 && h10 > 0.0, "100%={h100}, 50%={h50}, 10%={h10}");
+    assert!((h50 / h100 - 0.5).abs() < 0.02, "50% is half of 100%: {h50} / {h100}");
+    assert!((h10 / h100 - 0.1).abs() < 0.02, "10% is a tenth of 100%: {h10} / {h100}");
+
+    // Lower Diamonds Pattern Brush from 100% -> 50% in Fixed mode via the Scale field.
+    open(&mut panel.app(), "Diamonds");
+    panel.frame();
+    assert_eq!(fields_of(&panel.app()).text("scaleMode"), Some("fixed"));
+    panel.click_role("Scale", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("50");
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.click("OK");
+    panel.frame();
+    panel.frame();
+    assert!(!is_open(&panel.app()));
+    let p50 = drawn_height(&panel.app(), pattern_id);
+    assert!((p50 / p100 - 0.5).abs() < 0.02, "50% pattern scale halves height: {p50} / {p100}");
+}

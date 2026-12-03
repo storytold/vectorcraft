@@ -881,7 +881,7 @@ fn a_style_brush_or_symbol_held_across_file_revert_is_not_dropped_on_the_canvas(
 
     fn beside_canvas(app: &mut VectorcraftApp, ui: &mut egui::Ui, panel: fn(&mut VectorcraftApp, &mut egui::Ui)) {
         app.sync_views();
-        egui::Panel::top("source panel").exact_size(220.0).show(ui, |ui| panel(app, ui));
+        egui::Panel::top("source panel").exact_size(560.0).show(ui, |ui| panel(app, ui));
         canvas::show(app, ui);
     }
     fn styles(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
