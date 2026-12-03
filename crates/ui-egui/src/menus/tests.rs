@@ -164,6 +164,50 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
 }
 
+/// The Window menu keeps one check column: the labels of checked and unchecked panels, of plain
+/// commands and of submenus all start at the same x.
+#[test]
+fn window_menu_labels_start_in_one_column() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+    use craft::ui::contract::Role;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let labels: Vec<String> = {
+        let ctx = crate::testing::ui_context();
+        model::refresh(&mut app, &ctx);
+        let window = app.menus.bar.menus.iter().find(|m| m.title == "Window").unwrap();
+        command_rows(&window.children).into_iter().filter(|(_, id, _)| *id == "window.panel").map(|(label, ..)| label.to_string()).collect()
+    };
+    let mut menu = Panel::new(app, draw);
+    menu.click("Window");
+    menu.frame();
+    // A row that is on and one that is off, by the state of their drawn check marks.
+    let state = |on: bool| labels.iter().find(|l| menu.shows(l) && menu.toggled(l) == Some(Mixed::Same(on))).cloned();
+    let (on, off) = (state(true).expect("a checked Window panel"), state(false).expect("an unchecked Window panel"));
+    let x = |label: &str, role: Role| {
+        let row = menu.rect_role(label, role);
+        menu.painted(label)
+            .into_iter()
+            .find(|r| row.contains(r.center()))
+            .map(|r| r.min.x)
+            .unwrap_or_else(|| panic!("{label} missing from its Window menu row in {:?}", menu.texts()))
+    };
+    let column = x(&on, Role::MENU_ITEM_CHECK_BOX);
+    for (label, role) in
+        [(off.as_str(), Role::MENU_ITEM_CHECK_BOX), ("New Window", Role::MENU_ITEM), ("Arrange", Role::MENU_ITEM), ("Workspace", Role::MENU_ITEM)]
+    {
+        let at = x(label, role);
+        assert!((at - column).abs() < 0.5, "{label:?} starts at {at}, the checked {on:?} at {column}");
+    }
+}
+
 /// An app with a new document whose installed fonts are cataloged, after the frames that build its first menus and the
 /// window's keymap. It runs in a process of its own ([`crate::testing::in_own_process`]): the menus' key holds the
 /// installed plug-ins' revision and the fonts' generation, which are the whole process's, so a plug-in that another test
