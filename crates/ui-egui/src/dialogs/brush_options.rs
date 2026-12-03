@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Picture, PictureSize};
-use craft::ui::form::{Field, SliderField, SliderFieldLayout};
+use craft::ui::form::{Field, FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
@@ -516,7 +516,7 @@ fn rows(ty: &str, object: bool, doc: Option<Arc<Document>>, unit: UnitKind) -> V
     match ty {
         "bristle" => rows.extend(bristle_rows(doc, unit)),
         "calligraphic" => rows.extend(calligraphic_rows(doc)),
-        _ => rows.extend(brush_art_options::rows(ty, object)),
+        _ => rows.extend(brush_art_options::rows(ty, object, doc)),
     }
     rows
 }
@@ -530,25 +530,70 @@ fn calligraphic_rows(doc: Option<Arc<Document>>) -> Vec<Param> {
     std::iter::once(preview_row(doc, "calligraphic")).chain(values).collect()
 }
 
-/// The Bristle rows: Shape, Size in the document's unit, the five sliders, then the stroke preview.
+/// The Bristle rows: Shape (with a stroke preview per tip shape in its menu), Size in the
+/// document's unit, the five sliders, then the stroke preview.
 fn bristle_rows(doc: Option<Arc<Document>>, unit: UnitKind) -> Vec<Param> {
-    let shapes = SHAPES.into_iter().map(|(id, label)| (id.to_string(), Label::from(tl!(label)))).collect();
     let (lo, hi) = Bristle::SIZE_RANGE;
-    let mut rows = vec![
-        Param::new("shape", tl!("Shape:"), ParamKind::choice(shapes, Some("roundPoint".into()))),
-        Param::new("size", tl!("Size:"), ParamKind::number(Some(lo), Some(hi), lo, 1.0, 1)).unit(unit),
-    ];
+    let mut rows = vec![bristle_shape_row(), Param::new("size", tl!("Size:"), ParamKind::number(Some(lo), Some(hi), lo, 1.0, 1)).unit(unit)];
     rows.extend(BRISTLE.into_iter().map(|(key, label, range)| bristle_slider(key, tl!(label), range)));
     rows.push(preview_row(doc, "bristle"));
     rows
+}
+
+/// The Bristle Shape menu: each tip shape entry shows a miniature bristle stroke preview beside its
+/// name in the dropdown and on the closed field.
+fn bristle_shape_row() -> Param {
+    let entries: Vec<Entry<String>> = SHAPES.into_iter().map(|(id, label)| Entry::new(id.to_string(), tl!(label))).collect();
+    Param::custom("shape", tl!("Shape:"), move |ui, d, _| {
+        let current = string(d, "shape");
+        let shown = Select::new(tl!("Shape:"), Bind::given(current), &entries)
+            .picture(|shape, cx, rect| {
+                stroke_preview(
+                    cx,
+                    rect,
+                    None,
+                    "bristle",
+                    json!({
+                        "shape": shape,
+                        "size": 10.0,
+                        "length": 100.0,
+                        "density": 50.0,
+                        "thickness": 50.0,
+                        "opacity": 75.0,
+                        "stiffness": 50.0,
+                    }),
+                );
+            })
+            .picture_aspect(ThumbAspect::new(3, 1))
+            .id_salt("shape")
+            .show(ui);
+        if let Some(picked) = shown.events.committed() {
+            d.set("shape", picked.as_str());
+        }
+        shown.response.clone()
+    })
+    .opens_with("roundPoint")
+    .on_set(|f: &mut DialogFields, key: &str, value: Value| {
+        let Some(id) = value.as_str().filter(|id| SHAPES.iter().any(|(s, _)| s == id)) else {
+            return Err(craft::ui::dialog::FieldRefusal::Rejects(&value).message(key));
+        };
+        f.set(key, id);
+        Ok(())
+    })
 }
 
 /// A Bristle slider, kept within `range` while typed or dragged. A custom row: a value set by command
 /// outside the range is kept and clamped on OK ([`params`]), not refused.
 fn bristle_slider(key: &'static str, label: &'static str, range: (f64, f64)) -> Param {
     Param::custom(key, label, move |ui, d, _| {
-        let shown =
-            SliderField::new(label, Bind::given(clamped(d, key, range)), range.0..=range.1).layout(SliderFieldLayout::Inline).id_salt(key).show(ui);
+        let shown = SliderField::new(label, Bind::given(clamped(d, key, range)), range.0..=range.1)
+            .layout(SliderFieldLayout::Inline)
+            .step(1.0)
+            .typed_decimals(0)
+            .unit_kind(UnitKind::Percent)
+            .field_decimals(FieldDecimals::Fixed(0))
+            .id_salt(key)
+            .show(ui);
         if let Some(v) = shown.edit.events.landed() {
             d.set(key, *v);
         }

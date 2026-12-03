@@ -162,6 +162,19 @@ pub(crate) fn doc_image(size_px: [usize; 2], build: impl FnOnce(f64, f64) -> Opt
     Some(crate::canvas::color_image(&img))
 }
 
+/// A small document of `size_pt` points rendered at `scale` pixels per point, transparent where
+/// nothing paints. Keeps brush stroke weights visually consistent across tile sizes and HiDPI.
+pub(crate) fn scaled_doc_image(
+    size_pt: [f64; 2],
+    scale: f64,
+    build: impl FnOnce(f64, f64) -> Option<vectorcraft_doc::Document>,
+) -> Option<egui::ColorImage> {
+    let (w, h) = (size_pt[0].max(1.0), size_pt[1].max(1.0));
+    let doc = build(w, h)?;
+    let img = RENDERER.with(|r| r.borrow_mut().render_region(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, w, h), scale.max(0.1), false));
+    Some(crate::canvas::color_image(&img))
+}
+
 /// `region` of `doc` rendered on white, its longest side `px` pixels (artboard and page
 /// thumbnails).
 pub(crate) fn region_image(doc: &vectorcraft_doc::Document, region: vectorcraft_geom::Rect, px: u32) -> egui::ColorImage {

@@ -489,3 +489,57 @@ fn a_canceled_fidelity_drag_or_typed_value_leaves_the_dialog_and_the_tool() {
     panel.release();
     assert_eq!(draft_fidelity(&panel), Some(50.0), "Escape puts back a Fidelity above the slider's end");
 }
+
+/// Paintbrush Tool Options: toggling Edit selected paths turns editWithin off (0) and restores the
+/// previous distance when re-enabled; the Reset footer button restores the tool's defaults without
+/// closing the dialog.
+#[test]
+fn paintbrush_options_toggle_edit_selected_paths_and_reset_defaults() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers, vec2};
+
+    let mut app = app();
+    app.run("tool.setOption", json!({"tool": "paintbrush", "values": {"fidelity": 6.0, "fill": true, "keepSelected": false, "editWithin": 14.0}}))
+        .unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1000.0, 1200.0));
+    crate::toolbar::open_options(&mut panel.app(), "paintbrush").unwrap();
+    panel.frame();
+
+    let draft = |panel: &crate::tests::panel_harness::Panel| {
+        panel.app().dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().map(|d| d.fields().clone()))
+    };
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(14.0));
+
+    // Unchecking Edit selected paths sets editWithin to 0; checking again restores 14 px.
+    panel.click_role("Edit selected paths", Role::CHECK_BOX);
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(0.0));
+    panel.click_role("Edit selected paths", Role::CHECK_BOX);
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(14.0));
+
+    // Editing Fidelity and clicking Reset restores factory defaults without closing the dialog.
+    panel.click_role("Fidelity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("9");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(draft(&panel).unwrap().number("fidelity"), Some(9.0));
+
+    panel.click("Reset");
+    panel.frame();
+    let reset = draft(&panel).expect("Reset keeps Paintbrush Options open");
+    assert_eq!(reset.number("fidelity"), Some(1.5));
+    assert_eq!(reset.bool("fill"), Some(false));
+    assert_eq!(reset.bool("keepSelected"), Some(true));
+    assert_eq!(reset.number("editWithin"), Some(12.0));
+    assert_eq!(reset.number("closeWithin"), Some(15.0));
+
+    panel.click("OK");
+    panel.frame();
+    panel.frame();
+    assert!(draft(&panel).is_none(), "OK closes the dialog");
+    let opts = panel.app().session.tool_options_of("paintbrush");
+    assert_eq!(opts["fidelity"], json!(1.5));
+    assert_eq!(opts["fill"], json!(false));
+    assert_eq!(opts["keepSelected"], json!(true));
+    assert_eq!(opts["editWithin"], json!(12.0));
+}

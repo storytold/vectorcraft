@@ -239,6 +239,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::swatch_options::pump,
         super::new_swatch::pump,
         super::brush_options::pump,
+        super::freehand::pump,
         super::brush_delete::pump,
         super::failed_plugins::pump,
         super::brush_replace_art::pump,
