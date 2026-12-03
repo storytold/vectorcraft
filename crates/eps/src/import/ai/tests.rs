@@ -2799,6 +2799,43 @@ fn ai_variable_library_without_the_layers() {
     assert_eq!(variables(stream(&square).as_bytes()), read::VariableRead::default());
 }
 
+/// A library whose `variableSets` node writes its children and attributes before its name is
+/// still found on its own when reading stops before it.
+#[test]
+fn a_variable_library_named_after_its_children_is_read_when_reading_stops_early() {
+    use vectorcraft_doc::DataValue;
+    use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_text};
+    let square = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    let value = xml_element("Team", &[], &[xml_element("p", &[], &[xml_text(XmlValue::Unicode("Home Team"))])]);
+    let set = xml_element(
+        "variableSet",
+        &[("locked", "none"), ("varSetName", "binding1")],
+        &[
+            xml_element("variables", &[], &[xml_element("variable", &[("trait", "textcontent"), ("varName", "Team")], &[])]),
+            xml_element(
+                "v:sampleDataSets",
+                &[("xmlns", "&ns_custom;"), ("xmlns:v", "&ns_vars;")],
+                &[xml_element("v:sampleDataSet", &[("dataSetName", "Home")], &[value])],
+            ),
+        ],
+    );
+    let named_first = xml_element("variableSets", &[("xmlns", "&ns_vars;")], &[set]);
+    // Move the name line from the top of the node to just before the line that closes it.
+    let name = "%_(variableSets) /String (xmlnode-nodename) ,\n";
+    let body = named_first.strip_prefix(&format!("%_/XMLNode :\n{name}")).and_then(|b| b.strip_suffix("%_;\n")).unwrap_or_default();
+    assert!(!body.is_empty(), "{named_first}");
+    let named_last = format!("%_/XMLNode :\n{body}{name}%_;\n");
+    let early = stream(&format!("LB\n{}{square}", variable_library_data(&named_last)));
+    assert!(read(early.as_bytes()).is_err());
+    let found = variables(early.as_bytes(), &mut Names::default());
+    assert!(found.present);
+    let names: Vec<&str> = found.variables.variables.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["Team"]);
+    assert_eq!(found.variables.datasets.len(), 1);
+    assert_eq!(found.variables.datasets[0].name, "Home");
+    assert_eq!(found.variables.datasets[0].values.get("Team"), Some(&DataValue::Text("Home Team".into())));
+}
+
 #[test]
 fn a_drawn_look_stands_for_its_object() {
     // The look (a group, with a part on `%_` lines for newer readers), then the object on `%_`
