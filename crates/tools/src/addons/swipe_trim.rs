@@ -256,7 +256,9 @@ impl Tool for TrimTool {
                 vec![]
             }
             PointerKind::Up => {
-                if !self.active() {
+                // Only a drag ends here: a release left over from a track Escape canceled leaves a
+                // keyboard line, and its instruction, as they are.
+                if self.track.is_empty() {
                     return vec![];
                 }
                 self.follow(cx, ev);
@@ -516,6 +518,8 @@ mod tests {
         assert_eq!(t.key(&cx, ToolKey::Escape, Mods::default()), vec![Action::Status(String::new())]);
         assert!(!t.busy(), "Escape drops a keyboard line");
         t.key(&cx, ToolKey::Enter, shift);
+        assert!(t.pointer(&cx, &ev(PointerKind::Up, 5.0, 5.0)).is_empty() && t.busy(), "a stray release keeps the line");
+        assert_eq!(t.key(&cx, ToolKey::Enter, Mods::default()), vec![Action::Status(PLACE_END.into())], "and its placement goes on");
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, 5.0, 5.0)), vec![Action::Status(String::new())], "a press drops it and its status");
         assert!(t.pointer(&cx, &ev(PointerKind::Down, 5.0, 5.0)).is_empty(), "a press with no keyboard line leaves the status");
     }
