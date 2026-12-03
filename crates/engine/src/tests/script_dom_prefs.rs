@@ -163,7 +163,7 @@ fn no_to_the_confirm_or_stop_leaves_the_warning_on() {
 #[test]
 fn the_confirm_cannot_be_skipped() {
     let mut s = Session::new();
-    framed(&mut s, &format!("try {{ app.userInteractionLevel = 'DONTDISPLAYALERTS'; }} catch (e) {{}} {ASK_OFF}"));
+    framed(&mut s, &format!("app.userInteractionLevel = UserInteractionLevel.DONTDISPLAYALERTS; {ASK_OFF}"));
     assert_eq!(s.script_dialog().map(|d| d.message), Some(WARNING_OFF_QUESTION.to_string()));
     assert!(s.script_answer(DialogAnswer::Confirm(false)));
     assert!(pump(&mut s).unwrap().is_ok());
@@ -349,7 +349,7 @@ fn a_run_merges_its_keys_with_keys_the_app_changed_meanwhile() {
     assert!(s.script_running());
     s.prefs.script_preferences.insert("theirs".into(), ScriptPreference::Boolean(true));
     s.prefs.script_preferences.insert("kept".into(), ScriptPreference::Integer(3));
-    while s.script_pump().is_none() {}
+    pump(&mut s).unwrap().unwrap();
     let keys: Vec<(&str, &ScriptPreference)> = s.prefs.script_preferences.iter().map(|(k, v)| (k.as_str(), v)).collect();
     assert_eq!(
         keys,
@@ -384,6 +384,26 @@ fn matrix_functions_give_new_records() {
     let r = log(&mut s, "var m = app.getRotationMatrix(30); vc.log([m.mValueA, m.mValueB, m.mValueC, m.mValueD]);");
     let (c, sn) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
     assert_eq!(r, vec![json!([c, sn, -sn, c])]);
+}
+
+#[test]
+fn reflect_reports_the_matrix_argument_defaults() {
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        "function d(f, a) { return String(app.reflect.find(f).arguments[a].defaultValue); }\
+         vc.log([d('getScaleMatrix', 'scaleX'), d('concatenateScaleMatrix', 'scaleX'), d('getTranslationMatrix', 'deltaX'),\
+         d('concatenateTranslationMatrix', 'deltaY'), d('getRotationMatrix', 'angle'), d('concatenateRotationMatrix', 'angle'),\
+         d('getScaleMatrix', 'scaleY'), d('concatenateMatrix', 'matrix')]);\
+         vc.log(app.reflect.find('getScaleMatrix').arguments.scaleY.description);",
+    );
+    assert_eq!(
+        out,
+        vec![
+            json!(["100", "100", "0", "0", "0", "0", "undefined", "undefined"]),
+            json!("The vertical scale; when it is left out, the horizontal scale."),
+        ]
+    );
 }
 
 #[test]
@@ -524,6 +544,53 @@ fn a_turn_just_short_of_a_negative_quarter_turn_is_not_rounded_to_it() {
          vc.log(v(app.getRotationMatrix(-90))); vc.log(v(app.getRotationMatrix(-180))); vc.log(v(app.getRotationMatrix(-450)));",
     );
     assert_eq!(out, vec![json!(true), json!(-1), json!([0, -1, 1, 0]), json!([-1, 0, 0, -1]), json!([0, -1, 1, 0])]);
+}
+
+#[test]
+fn an_inverse_translation_next_to_the_overflow_midpoint_rounds_once() {
+    let mut s = Session::new();
+    // The x-translation's numerator is MAX + 2^970, the overflow midpoint. With b = 2^-53 the
+    // determinant is 1 + 2^-53, so the exact quotient is MAX - 2^970 + about 2^917, which rounds
+    // to MAX, while the rounded determinant 1 gives infinity. With b = 0 the quotient is the
+    // midpoint itself, which rounds to infinity. With a = 1 + 2^-51 and the numerator
+    // 2^1024 + 3·2^971, the rounded quotient overflows while the exact one is MAX - 2^971 and a
+    // little more, which rounds to the number below MAX. With b = -2^-54 and ty = -2^969 the rounded
+    // quotient is MAX, while the exact one is past the overflow midpoint.
+    let out = log(
+        &mut s,
+        "function mat(v) { return {mValueA: v[0], mValueB: v[1], mValueC: v[2], mValueD: v[3], mValueTX: v[4], mValueTY: v[5]}; }\
+         var i = app.invertMatrix(mat([1, Math.pow(2, -53), -1, 1, -Number.MAX_VALUE, -Math.pow(2, 970)]));\
+         vc.log(i.mValueTX === Number.MAX_VALUE);\
+         try { app.invertMatrix(mat([1, 0, -1, 1, -Number.MAX_VALUE, -Math.pow(2, 970)])); vc.log('finite'); }\
+         catch (e) { vc.log(e.name); }\
+         var j = app.invertMatrix(mat([1 + Math.pow(2, -51), Math.pow(2, -53), -1, 1, -Math.pow(2, 1023), -(Math.pow(2, 1023) + 3 * Math.pow(2, 971))]));\
+         vc.log(j.mValueTX === Number.MAX_VALUE - Math.pow(2, 971));\
+         try { app.invertMatrix(mat([1, -Math.pow(2, -54), -1, 1, -Number.MAX_VALUE, -Math.pow(2, 969)])); vc.log('finite'); }\
+         catch (e) { vc.log(e.name); }",
+    );
+    assert_eq!(out, vec![json!(true), json!("RangeError"), json!(true), json!("RangeError")]);
+}
+
+#[test]
+fn an_inverse_translation_next_to_half_the_smallest_number_rounds_once() {
+    let mut s = Session::new();
+    // The x-translation's numerator is 2^-1021 + 2^-1075 and the determinant 2^54, so the exact
+    // quotient is 2^-1075 + 2^-1129, just past half the smallest number, which rounds to it. The
+    // rounded numerator 2^-1021 gives 2^-1075, which rounds to 0. With c = 0 the quotient is 2^-1075
+    // itself, which rounds to 0. With both translations negated, the x-translation rounds to minus
+    // the smallest number.
+    let out = log(
+        &mut s,
+        "function mat(v) { return {mValueA: v[0], mValueB: v[1], mValueC: v[2], mValueD: v[3], mValueTX: v[4], mValueTY: v[5]}; }\
+         var t = Math.pow(2, -1021), big = Math.pow(2, 54), small = Math.pow(2, -54);\
+         var i = app.invertMatrix(mat([big, 0, small, 1, -t, t]));\
+         vc.log([i.mValueTX === Number.MIN_VALUE, i.mValueTY === -t]);\
+         var j = app.invertMatrix(mat([big, 0, 0, 1, -t, t]));\
+         vc.log([j.mValueTX, 1 / j.mValueTX > 0]);\
+         var k = app.invertMatrix(mat([big, 0, small, 1, t, -t]));\
+         vc.log([k.mValueTX === -Number.MIN_VALUE, k.mValueTY === t]);",
+    );
+    assert_eq!(out, vec![json!([true, true]), json!([0, true]), json!([true, true])]);
 }
 
 #[test]

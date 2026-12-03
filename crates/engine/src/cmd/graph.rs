@@ -41,14 +41,12 @@ pub use data::{MAX_GRAPH_DATA_FILE, graph_cell_text, graph_data_from_grid, graph
 pub(crate) use data::{apply_csv, graph_csv_from_file, parse_csv};
 #[cfg(test)]
 use data::{fmt_value, to_csv};
-pub(crate) use designs::{holds_designs, redraw_detached, redraw_symbols_with_designs, redraw_with_designs, refresh_graphs};
+pub(crate) use designs::{holds_designs, redraw_detached, redraw_symbols_with_designs, redraw_with_designs, refresh_graphs, series_drawn_designs};
 pub use edit::{GraphTypeSubject, graph_type_subject};
 pub(crate) use edit::{edit_graph_art, graphs_holding, keep_placed};
 pub use generate::calculated_axes;
 #[cfg(test)]
 use generate::generate;
-#[cfg(test)]
-use series::default_series_color;
 pub(crate) use series::{
     LabelTextChange, RowWrites, capture_label_anti_alias, capture_label_changes, capture_label_kind_rows, capture_label_object_opacity,
     capture_label_paragraphs, capture_label_rows, capture_label_styles, capture_label_styles_given, capture_label_text, capture_line_changes,
@@ -57,6 +55,8 @@ pub(crate) use series::{
     is_graph_line, is_series_group, label_object_opacity_differs, label_rows, labels_in, paint_targets, plain_labels, series_group_marks,
     series_group_marks_where, series_groups_among, series_marks_in, series_object_opacity_differs, shown_paint, wedge_shades,
 };
+#[cfg(test)]
+use series::{WEDGE_BUDGET, default_series_color, legend_on_dark};
 
 #[cfg(test)]
 mod tests;

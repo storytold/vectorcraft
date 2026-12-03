@@ -25,6 +25,9 @@ impl PrintService for SystemPrint {
     fn shared_print(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintFn> {
         Some(std::sync::Arc::new(|job| system::print(job).map(|note| sent(job.title, job.printer, &note))))
     }
+    fn applies_paper(&self) -> bool {
+        !cfg!(windows)
+    }
     fn turns_landscape(&self) -> bool {
         // macOS's `lp` doesn't turn a landscape page to the paper: it cuts it off on upright
         // paper. craft-print turns each sheet to its own orientation on Windows.
@@ -173,17 +176,177 @@ mod system {
             if printer.contains(['/', '\\']) || printer.starts_with('.') {
                 return Vec::new();
             }
-            const PPD_CAP: u64 = 16 << 20;
-            let mut bytes = Vec::new();
-            let read = std::fs::File::open(format!("/etc/cups/ppd/{printer}.ppd")).and_then(|f| f.take(PPD_CAP).read_to_end(&mut bytes));
-            if read.is_err() {
-                return Vec::new();
+            let named = cups_server();
+            let sockets = local_sockets();
+            // A local PPD describes a local queue. With a remote scheduler the job goes to that server's queue,
+            // so its sizes come from the server.
+            if scheduler_is_local(named.as_deref(), &sockets, real_path) {
+                const PPD_CAP: u64 = 16 << 20;
+                let mut bytes = Vec::new();
+                let read = std::fs::File::open(format!("/etc/cups/ppd/{printer}.ppd")).and_then(|f| f.take(PPD_CAP).read_to_end(&mut bytes));
+                let papers = if read.is_ok() { vectorcraft_ui_egui::print::ppd_papers(&craft::print::ppd_text(&bytes)) } else { Vec::new() };
+                if !papers.is_empty() {
+                    return papers;
+                }
             }
-            vectorcraft_ui_egui::print::ppd_papers(&craft::print::ppd_text(&bytes))
+            // A driverless or remote queue has no PPD here: `lpoptions` asks the queue's server for its sizes.
+            let mut command = Command::new("lpoptions");
+            command.args(["-p", printer, "-l"]);
+            let papers = paper_output(&mut command)
+                .map(|out| vectorcraft_ui_egui::print::lpoptions_papers(&String::from_utf8_lossy(&out)))
+                .unwrap_or_default();
+            if !papers.is_empty() {
+                return papers;
+            }
+            // A queue whose server has no PPD either: its IPP `media-supported` attribute, from the scheduler CUPS uses.
+            let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
+            let server = ipp_server(named, |s| std::path::Path::new(s).exists(), real_path);
+            let Some(uri) = vectorcraft_ui_egui::print::ipp_queue_uri(server.as_deref(), port, printer) else { return papers };
+            use std::io::Write as _;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let test_path =
+                std::env::temp_dir().join(format!("vectorcraft-printer-papers-{}-{}.test", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let Ok(mut test) = std::fs::File::options().write(true).create_new(true).open(&test_path) else { return papers };
+            let written = test.write_all(
+                b"{\n\
+                VERSION 1.1\n\
+                OPERATION Get-Printer-Attributes\n\
+                GROUP operation-attributes-tag\n\
+                ATTR charset attributes-charset utf-8\n\
+                ATTR language attributes-natural-language en\n\
+                ATTR uri printer-uri $uri\n\
+                ATTR keyword requested-attributes media-supported\n\
+                STATUS successful-ok\n\
+                }\n",
+            );
+            drop(test);
+            if written.is_err() {
+                let _ = std::fs::remove_file(&test_path);
+                return papers;
+            }
+            let mut command = Command::new("ipptool");
+            command.args(["-T", "10", "-tv", &uri]).arg(&test_path);
+            let output = paper_output(&mut command);
+            let _ = std::fs::remove_file(&test_path);
+            output.map(|out| vectorcraft_ui_egui::print::ipp_papers(&String::from_utf8_lossy(&out))).unwrap_or_default()
         }
     }
+    /// CUPS's own domain sockets, where the local scheduler listens next to `localhost:631`.
+    #[cfg(not(windows))]
+    const CUPS_SOCKETS: [&str; 3] = ["/private/var/run/cupsd", "/run/cups/cups.sock", "/var/run/cups/cups.sock"];
+    /// The real path of a socket path, through symbolic links (`/var/run/cupsd` is `/private/var/run/cupsd` on macOS).
+    #[cfg(not(windows))]
+    pub(super) fn real_path(path: &str) -> Option<String> {
+        std::fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned())
+    }
+    /// The domain sockets of the local scheduler: CUPS's own, and those the `Listen` lines of `/etc/cups/cupsd.conf` add.
+    #[cfg(not(windows))]
+    pub(super) fn local_sockets() -> Vec<String> {
+        use std::io::Read as _;
+        let mut text = String::new();
+        let read = std::fs::File::open("/etc/cups/cupsd.conf").and_then(|f| f.take(1 << 20).read_to_string(&mut text));
+        cupsd_listen_sockets(if read.is_ok() { &text } else { "" })
+    }
+    /// CUPS's own domain sockets and the socket paths of the `Listen` lines of a `cupsd.conf`.
+    #[cfg(not(windows))]
+    pub(super) fn cupsd_listen_sockets(text: &str) -> Vec<String> {
+        let listed = text.lines().filter_map(|line| {
+            let line = cups_conf_line(line);
+            let (key, value) = line.trim().split_once(char::is_whitespace)?;
+            let value = value.trim();
+            (key.eq_ignore_ascii_case("Listen") && value.starts_with('/')).then(|| value.to_string())
+        });
+        CUPS_SOCKETS.iter().map(|s| (*s).to_string()).chain(listed).collect()
+    }
+    /// Whether the socket path `path` is one of the local scheduler's `sockets`, as written or as `resolve` gives the
+    /// real paths of both.
+    #[cfg(not(windows))]
+    fn is_local_socket(path: &str, sockets: &[impl AsRef<str>], resolve: impl Fn(&str) -> Option<String>) -> bool {
+        let path = path.trim();
+        let real = resolve(path);
+        sockets.iter().any(|s| {
+            let s = s.as_ref();
+            s == path || real.as_ref().is_some_and(|real| real == s || resolve(s).as_ref() == Some(real))
+        })
+    }
+    /// The server for the IPP lookup, given the one `cups_server` names, whether a path exists and a socket path's real path.
+    /// With no server named, CUPS uses its domain socket when it exists (`None`: [`ipp_queue_uri`] asks `localhost`
+    /// on the IPP default port), and `localhost` on `IPP_PORT` otherwise. A
+    /// named socket in `CUPS_SOCKETS`, or a link to one, also returns `None`. Any other socket path stays as named,
+    /// and the lookup is skipped.
+    ///
+    /// [`ipp_queue_uri`]: vectorcraft_ui_egui::print::ipp_queue_uri
+    #[cfg(not(windows))]
+    pub(super) fn ipp_server(named: Option<String>, exists: impl Fn(&str) -> bool, resolve: impl Fn(&str) -> Option<String>) -> Option<String> {
+        match named {
+            Some(server) if server.trim().starts_with('/') && is_local_socket(&server, &CUPS_SOCKETS, resolve) => None,
+            Some(server) => Some(server),
+            None => (!CUPS_SOCKETS.iter().any(|s| exists(s))).then(|| "localhost".to_string()),
+        }
+    }
+    /// The scheduler CUPS clients use: `CUPS_SERVER`, else the `ServerName` of `~/.cups/client.conf` or
+    /// `/etc/cups/client.conf`; `None` for the local default. macOS does not read `ServerName`
+    /// (https://openprinting.github.io/cups/doc/man-client.conf.html), so there only `CUPS_SERVER` counts.
+    #[cfg(not(windows))]
+    fn cups_server() -> Option<String> {
+        if let Some(server) = std::env::var("CUPS_SERVER").ok().filter(|s| !s.trim().is_empty()) {
+            return Some(server.trim().to_string());
+        }
+        if cfg!(target_os = "macos") {
+            return None;
+        }
+        let home = std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cups/client.conf"));
+        home.into_iter().chain([std::path::PathBuf::from("/etc/cups/client.conf")]).find_map(|path| {
+            use std::io::Read as _;
+            let mut text = String::new();
+            std::fs::File::open(path).and_then(|f| f.take(1 << 16).read_to_string(&mut text)).ok()?;
+            client_conf_server_name(&text)
+        })
+    }
+    /// Whether a scheduler named by `cups_server` runs on this machine: none named, one of the local scheduler's domain
+    /// `sockets`, or `localhost`, `127.0.0.1` or `::1` with no port or port 631, each with an optional `/version=` suffix.
+    /// A loopback name on another port, or another socket path, is a second scheduler, whose queues the local PPD folder
+    /// does not describe. `resolve` gives a socket path's real path, so a link to one of `sockets` counts as that socket.
+    #[cfg(not(windows))]
+    pub(super) fn scheduler_is_local(server: Option<&str>, sockets: &[String], resolve: impl Fn(&str) -> Option<String>) -> bool {
+        let Some(server) = server.map(str::trim) else { return true };
+        if server.starts_with('/') {
+            return is_local_socket(server, sockets, resolve);
+        }
+        // A network name may end in `/version=1.1`.
+        let server = server.split_once('/').map_or(server, |(server, _)| server);
+        let (host, port) = if let Some(rest) = server.strip_prefix('[') {
+            rest.split_once(']').map_or((rest, None), |(host, after)| (host, after.strip_prefix(':')))
+        } else if server.matches(':').count() == 1 {
+            server.split_once(':').map_or((server, None), |(host, port)| (host, Some(port)))
+        } else {
+            (server, None)
+        };
+        let loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+        loopback && port.is_none_or(|port| port.trim() == "631")
+    }
+    /// A line of a CUPS configuration file without its comment. CUPS (`cupsFileGetConf`) looks only at the first `#` on a
+    /// line: unescaped, it starts a comment that runs to the end of the line; as `\#`, the backslash is
+    /// dropped and the rest of the line is kept as written.
+    #[cfg(not(windows))]
+    fn cups_conf_line(line: &str) -> String {
+        match line.find('#') {
+            Some(at) if line[..at].ends_with('\\') => format!("{}{}", &line[..at - 1], &line[at..]),
+            Some(at) => line[..at].to_string(),
+            None => line.to_string(),
+        }
+    }
+    /// The last `ServerName` in a `client.conf`.
+    #[cfg(not(windows))]
+    pub(super) fn client_conf_server_name(text: &str) -> Option<String> {
+        text.lines().rev().find_map(|line| {
+            let kept = cups_conf_line(line);
+            let (key, value) = kept.trim().split_once(char::is_whitespace)?;
+            (key.eq_ignore_ascii_case("ServerName") && !value.trim().is_empty()).then(|| value.trim().to_string())
+        })
+    }
     /// Drain output while polling the child, and stop discovery after ten seconds.
-    #[cfg(windows)]
     fn paper_output(command: &mut Command) -> Option<Vec<u8>> {
         use std::io::Read as _;
         use std::process::Stdio;
@@ -226,10 +389,14 @@ mod system {
         if job.direct_pdf {
             return super::direct_pdf::print(job);
         }
-        // Copies, layout, marks and colour management are already in the PDF. Preserve its
-        // physical sheet size and the queue's duplex default without printing copies twice.
-        let settings = craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), ..Default::default() };
-        craft::print::submit(job.pdf, &settings).map_err(|e| e.to_string())
+        craft::print::submit(job.pdf, &settings(job)).map_err(|e| e.to_string())
+    }
+    /// The spooler's settings for `job`. Copies, layout, marks and colour management are already in the PDF. Preserve
+    /// its physical sheet size and the queue's duplex default without printing copies twice. The driver's paper
+    /// keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
+    pub(crate) fn settings(job: &PrintJob) -> craft::print::Job {
+        let options = job.paper.map(|paper| ("media".to_string(), paper.to_string())).into_iter().collect();
+        craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), options, ..Default::default() }
     }
     #[cfg(windows)]
     pub(crate) fn setup_command(printer: Option<&str>, default_printer: Option<&str>) -> Command {
@@ -474,5 +641,125 @@ mod turn_tests {
             message(de, &sent("Poster", printer, "job 12")),
             "“Poster” an HP LaserJet (Copy 1) gesendet. Antwort der Druckwarteschlange: job 12"
         );
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod client_conf_tests {
+    use super::system::{client_conf_server_name, cupsd_listen_sockets, ipp_server, scheduler_is_local};
+
+    #[test]
+    fn the_ipp_lookup_asks_a_socket_scheduler_only_when_it_is_cups_own() {
+        let none = |_: &str| false;
+        let socket = |s: &str| s == "/run/cups/cups.sock";
+        let real = |_: &str| None;
+        assert_eq!(ipp_server(Some("/run/cups/cups.sock".into()), none, real), None, "CUPS's socket is asked as localhost:631");
+        assert_eq!(ipp_server(Some(" /var/run/cups/cups.sock ".into()), none, real), None);
+        assert_eq!(ipp_server(Some("/var/run/cupsd".into()), none, linked), None, "a link to CUPS's socket is that socket");
+        let other = ipp_server(Some("/tmp/other.sock".into()), socket, linked);
+        assert_eq!(other.as_deref(), Some("/tmp/other.sock"), "another socket is not asked");
+        assert_eq!(ipp_server(Some("localhost:8631".into()), socket, real).as_deref(), Some("localhost:8631"));
+        assert_eq!(ipp_server(None, socket, real), None);
+        assert_eq!(ipp_server(None, none, real).as_deref(), Some("localhost"));
+    }
+
+    #[test]
+    fn a_socket_the_local_cupsd_listens_on_counts_as_local() {
+        let real = |_: &str| None;
+        let sockets = cupsd_listen_sockets(
+            "Listen localhost:631\nListen /srv/cups/print.sock # office\n# Listen /tmp/off.sock\nListen /run/cups/office\\#2.sock\n",
+        );
+        assert!(scheduler_is_local(Some("/srv/cups/print.sock"), &sockets, real), "its PPD folder describes the queue");
+        assert!(!scheduler_is_local(Some("/tmp/off.sock"), &sockets, real), "a commented-out Listen line adds nothing");
+        assert!(sockets.iter().any(|s| s == "/run/cups/office#2.sock"));
+        assert_eq!(ipp_server(Some("/srv/cups/print.sock".into()), |_| false, real).as_deref(), Some("/srv/cups/print.sock"));
+    }
+
+    /// The real path of a socket path on a macOS-like system, where `/var` is a link to `/private/var`.
+    fn linked(path: &str) -> Option<String> {
+        path.strip_prefix("/var/").map(|rest| format!("/private/var/{rest}"))
+    }
+
+    #[test]
+    fn a_socket_path_counts_as_local_only_when_it_is_cups_own() {
+        let real = |_: &str| None;
+        let own = cupsd_listen_sockets("");
+        assert!(scheduler_is_local(Some("/var/run/cupsd"), &own, linked), "a link to CUPS's socket reads the local PPD folder");
+        assert!(!scheduler_is_local(Some("/var/run/cupsd"), &own, real), "an unresolved unknown path is another scheduler");
+        assert!(!scheduler_is_local(Some("/var/run/other.sock"), &own, linked));
+    }
+
+    #[test]
+    fn only_a_scheduler_on_this_machine_counts_as_local() {
+        for local in [
+            None,
+            Some("/run/cups/cups.sock"),
+            Some(" /var/run/cups/cups.sock "),
+            Some("/private/var/run/cupsd"),
+            Some("localhost"),
+            Some("LocalHost:631"),
+            Some("localhost:631"),
+            Some("127.0.0.1:631"),
+            Some("::1"),
+            Some("[::1]:631"),
+            Some("[::1]"),
+            Some("localhost/version=1.1"),
+            Some("localhost:631/version=1.1"),
+        ] {
+            assert!(scheduler_is_local(local, &cupsd_listen_sockets(""), |_| None), "{local:?}");
+        }
+        for remote in [
+            "print.example.com",
+            "print.example.com:631",
+            "192.0.2.7",
+            "[2001:db8::1]:631",
+            "2001:db8::1",
+            "localhost.example.com",
+            "print.example.com:631/version=1.1",
+            "localhost:8631",
+            "127.0.0.1:8631",
+            "[::1]:8631",
+            "localhost:8631/version=1.1",
+            "/tmp/other.sock",
+            "/home/me/.cups/second.sock",
+        ] {
+            assert!(!scheduler_is_local(Some(remote), &cupsd_listen_sockets(""), linked), "{remote}");
+        }
+    }
+
+    #[test]
+    fn server_name_drops_a_trailing_comment_and_keeps_an_escaped_hash() {
+        assert_eq!(client_conf_server_name("ServerName print.example.com\n").as_deref(), Some("print.example.com"));
+        assert_eq!(client_conf_server_name("ServerName print.example.com # office\n").as_deref(), Some("print.example.com"));
+        assert_eq!(client_conf_server_name("ServerName print.example.com#office\n").as_deref(), Some("print.example.com"));
+        assert_eq!(client_conf_server_name("ServerName /run/cups\\#1.sock\n").as_deref(), Some("/run/cups#1.sock"));
+        // After an escaped first `#`, a later `#` stays as written.
+        assert_eq!(client_conf_server_name("ServerName a\\#b#c\n").as_deref(), Some("a#b#c"));
+        // A later line that is only a comment, or a directive whose value is all comment, leaves the earlier one.
+        assert_eq!(client_conf_server_name("ServerName a.example\n# ServerName b.example\nServerName # none\n").as_deref(), Some("a.example"));
+        assert_eq!(client_conf_server_name("ServerName a.example\nServerName b.example\n").as_deref(), Some("b.example"));
+    }
+}
+
+#[cfg(test)]
+mod job_settings_tests {
+    use super::system::settings;
+    use vectorcraft_ui_egui::print::PrintJob;
+
+    fn job(paper: Option<&str>) -> PrintJob<'_> {
+        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", paper, direct_pdf: false }
+    }
+
+    #[test]
+    fn the_chosen_paper_goes_to_cups_as_media() {
+        let args = craft::print::lp_args(&settings(&job(Some("CR80"))));
+        assert!(args.windows(2).any(|w| w == ["-o", "media=CR80"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-d", "Card"]), "{args:?}");
+    }
+
+    #[test]
+    fn without_a_paper_the_queue_keeps_its_own() {
+        let args = craft::print::lp_args(&settings(&job(None)));
+        assert!(!args.iter().any(|a| a.starts_with("media=")), "{args:?}");
     }
 }

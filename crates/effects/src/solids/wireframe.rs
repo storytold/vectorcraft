@@ -243,7 +243,11 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node) -> Result<FacesAndShadow, 
 pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFace>, String> {
     let label = label_of(&fx.id);
     let b = union_bounds(shapes).ok_or_else(|| format!("{label} requires a shape with at least two anchors"))?;
-    let p = crate::merged_params(&fx.id, &fx.params);
+    let mut p = crate::merged_params(&fx.id, &fx.params);
+    // The edges are those of the faces the default material builds, whatever the effect's material.
+    if let Some(material) = p.get_mut(super::MATERIAL) {
+        *material = Value::Object(serde_json::Map::new());
+    }
     let classic = fx.id == CLASSIC_EXTRUDE || fx.id == CLASSIC_ROTATE;
     let face = |f: &Facet| WireFace { path: f.path(), stroke: if classic { super::classic::stroke_width(f, &p) } else { super::seam_width(f) } };
     let mut out = vec![];
