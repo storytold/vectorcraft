@@ -1,6 +1,8 @@
 //! DWG through the commands: `document.open`, `document.dxfInfo` and File → Place read a DWG
 //! drawing as the DXF it converts to, with the DXF options; DWG is in the format table as read
-//! only, and saving or exporting one says to write DXF.
+//! only, and exporting one says to write DXF. craft-dwg reads and writes DWG everywhere but wasm32
+//! and FreeBSD on aarch64.
+#![cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};

@@ -235,6 +235,5 @@ pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
 
 #[cfg(test)]
 mod tests;
-// craft-dwg reads and writes DWG everywhere but wasm32 and FreeBSD on aarch64.
-#[cfg(all(test, not(target_arch = "wasm32"), not(all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[cfg(test)]
 mod tests_dwg;

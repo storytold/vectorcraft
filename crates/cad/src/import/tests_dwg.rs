@@ -1,5 +1,7 @@
 //! DWG import: drawings written as DXF, converted to DWG by craft-dwg's writer, come in as the DXF
-//! does; damaged files are errors.
+//! does; damaged files are errors. craft-dwg reads and writes DWG everywhere but wasm32 and FreeBSD
+//! on aarch64.
+#![cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, Unit};
@@ -27,8 +29,11 @@ fn dwg() -> Vec<u8> {
     craft_dwg::dxf_to_dwg_as(&dxf(), "AC1018").unwrap()
 }
 
-/// Each layer holding art, with each object's bounds (to 0.01 pt) and stroke color.
-fn art(doc: &Document) -> Vec<(Option<String>, Vec<([i64; 4], Option<[u8; 4]>)>)> {
+/// A layer's name, and each of its objects' bounds (to 0.01 pt) and stroke color.
+type LayerArt = (Option<String>, Vec<([i64; 4], Option<[u8; 4]>)>);
+
+/// Each layer holding art.
+fn art(doc: &Document) -> Vec<LayerArt> {
     let r = |v: f64| (v * 100.0).round() as i64;
     doc.layers
         .iter()
