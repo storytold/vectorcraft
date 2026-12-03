@@ -3324,7 +3324,8 @@ through `$`:
   operation budget, and `true` also counts every node of the layer it looks at, hidden and locked ones included.
   `clipped = true` makes the group's topmost object, which must be a path, a compound path or type, its clipping
   path; `false` releases the mask; the group keeps its id. Changes are refused when the group or its layer is
-  hidden or locked, or its artboard is locked. A scoped `removeAll()` that leaves a clipping group or layer
+  hidden or locked, or its artboard is locked, and `true` is also refused when the topmost object is hidden or
+  locked. A scoped `removeAll()` that leaves a clipping group or layer
   without art releases its mask in the same undo step. `groupItems.add()` makes an empty group on top of the
   layer's or group's contents, or of the current layer's for the document's collection, and `compoundPathItems.add()`
   makes an empty compound path in the same place

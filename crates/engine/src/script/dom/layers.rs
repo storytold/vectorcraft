@@ -1045,17 +1045,25 @@ fn group_clipped(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `clipped = true`: the group's topmost object becomes its clipping path; `false` releases the
-/// clipping mask. The group keeps its id either way.
+/// clipping mask. The group keeps its id either way. A hidden or locked topmost object is refused
+/// before it loses its paint.
 fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "clipped")?;
     let item = this_item_of(h, a, "GroupItem")?;
-    let (now, ok) = with_doc(h, item.doc, |_, st| (st.doc.node(item.id).is_some_and(crate::doc::Node::clips), editable(&st.doc, item.id)));
+    let (now, ok, top) = with_doc(h, item.doc, |_, st| {
+        let d = &st.doc;
+        let top = d.node(item.id).and_then(|n| n.children()).and_then(|c| c.iter().rev().find(|c| !c.is_ruler_guide())).map(|c| c.id);
+        (d.node(item.id).is_some_and(crate::doc::Node::clips), editable(d, item.id), top.filter(|t| !editable(d, *t)))
+    });
     if now == on {
         return Ok(Data::Undefined);
     }
     super::refuse_protected_edit(h, item)?;
     if !ok {
         return Err(HostError::Error(format!("Cannot change GroupItem {}: it is hidden or locked", item.id.0)));
+    }
+    if let Some(t) = top.filter(|_| on) {
+        return Err(HostError::Error(format!("Cannot clip GroupItem {}: its topmost object {} is hidden or locked", item.id.0, t.0)));
     }
     on_doc(h, item.doc.uid, true, |h| command(h, "layer.clippingMask.toggle", &json!({"id": item.id.0})))?;
     Ok(Data::Undefined)
