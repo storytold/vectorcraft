@@ -316,7 +316,7 @@ fn run_format_after_typing(app: &mut VectorcraftApp, mut p: Value, editing: Opti
     app.run("text.setRangeStyle", p)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FormatTarget {
     Objects(Vec<NodeId>, Option<SymbolPart>),
     Story(Vec<NodeId>),
@@ -336,6 +336,22 @@ fn format_target(app: &VectorcraftApp, editing: Option<(NodeId, usize, usize)>) 
 pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarget, String> {
     let editing = text_editing_kept(app)?;
     Ok(format_target(app, editing))
+}
+
+/// What the character controls edit, as their edit target: the document, how many times File ›
+/// Revert and Undo or Redo replaced its content (after which a node id can name another object),
+/// and the text the changes go to ([`format_target`]): the range or story the Type tool has
+/// selected, else the selected stories. A range is keyed by the Type tool's own offsets, which
+/// reach into typing that Real-time Drawing off has not applied yet and do not change when that
+/// typing is applied. At a caret the key holds the caret's offset, since the Kerning field there
+/// sets the pair at the caret ([`set_kerning`]). The number fields drop a value typed and not yet
+/// committed when this changes, even where the new text has the same value.
+fn character_target(app: &VectorcraftApp) -> Option<(u64, u64, u64, FormatTarget)> {
+    let st = app.session.active()?;
+    let o = app.session.tool_options();
+    let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
+    let editing = text_editing(app).map(|(id, _, _)| (id, offset("start"), offset("end")));
+    Some((st.uid, st.reverts, st.history_restores, format_target(app, editing)))
 }
 
 /// Apply a settings dialog to its opening text only. Compare before keeping typing so a
@@ -1230,6 +1246,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     let sets = font_menu::family_sets(hold.document.as_deref(), &hold.recently_added);
     let sample = font_menu::sample_text(app);
     let unit = type_unit(app);
+    let target = character_target(app);
     let mut source = FontPickerSource::new(catalog)
         .settings(Bind::bound(&mut hold.settings))
         .filters(Bind::bound(&mut hold.filters))
@@ -1244,7 +1261,8 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
-        .anti_alias_methods(&ANTI_ALIAS_METHODS);
+        .anti_alias_methods(&ANTI_ALIAS_METHODS)
+        .edit_target(target);
     if let Some(languages) = &languages {
         controls = controls.languages(languages);
     }
