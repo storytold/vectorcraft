@@ -198,6 +198,47 @@ fn an_action_that_names_no_button_is_refused() {
     assert!(is_open(&p));
 }
 
+/// With an empty Find text a confirm presses nothing, as the dialog's buttons run nothing: it is
+/// refused, and the text, the undo steps, the message and `action` stay as they were. Done still
+/// closes the dialog.
+#[test]
+fn a_confirm_with_no_find_text_presses_nothing() {
+    let (app, ids) = app_with(&["cat cat"]);
+    let mut p = Panel::new(app, draw);
+    choose(&p);
+    p.frame();
+    control(&p, "ui.dialog.set", json!({"dialog": "top", "field": "replace", "value": "dog"})).unwrap();
+    assert_eq!(field(&p, "find"), json!(""));
+    let (before, said) = (undo_steps(&p), message(&p));
+    for action in ["find", "replace", "replaceFind", "replaceAll"] {
+        set_action(&p, action);
+        let r = control(&p, "ui.dialog.confirm", json!({}));
+        assert_eq!(r, Err("the Find text is empty".to_string()), "{action}");
+        assert_eq!((plain(&p, ids[0]), undo_steps(&p), message(&p)), ("cat cat".to_string(), before, said.clone()), "{action}");
+        assert_eq!(listed_action(&p), json!(action));
+    }
+    set_action(&p, "done");
+    assert_eq!(control(&p, "ui.dialog.confirm", json!({})), Ok(Value::Null));
+    assert!(!is_open(&p));
+}
+
+/// `fields` given with `field` or `value` is refused, as the host refuses it, even when the list
+/// holds only `action`; nothing is set.
+#[test]
+fn fields_with_field_or_value_is_refused() {
+    let (app, _) = app_with(&["cat"]);
+    let mut p = Panel::new(app, draw);
+    choose(&p);
+    p.frame();
+    let refusal = Err("`fields` takes the place of `field` and `value`".to_string());
+    let only_action = json!([{"field": "action", "value": "replace"}]);
+    let r = control(&p, "ui.dialog.set", json!({"dialog": "top", "field": "find", "value": "cat", "fields": only_action}));
+    assert_eq!(r, refusal);
+    let r = control(&p, "ui.dialog.set", json!({"dialog": "top", "value": "cat", "fields": only_action}));
+    assert_eq!(r, refusal);
+    assert_eq!((field(&p, "find"), listed_action(&p)), (json!(""), json!("find")));
+}
+
 /// A set of other fields answers with `action` listed. A click on a button, like a confirm, puts
 /// `action` back to find, and so does opening the dialog again. A `fields` list of more than 256
 /// items is refused, `action` counted with the rest.

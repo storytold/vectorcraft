@@ -370,11 +370,12 @@ const ACTIONS: [&str; 5] = ["find", "replace", "replaceFind", "replaceAll", "don
 /// out of `params`: `Ok(None)` when it gives none, an error when it is not one of [`ACTIONS`].
 fn take_action(params: &mut Value) -> Result<Option<String>, String> {
     let Some(o) = params.as_object_mut() else { return Ok(None) };
+    // The host's setter refuses the same mix.
+    if o.contains_key("fields") && (o.contains_key("field") || o.contains_key("value")) {
+        return Err("`fields` takes the place of `field` and `value`".into());
+    }
     let mut given = None;
     if o.get("field").and_then(Value::as_str) == Some("action") {
-        if o.contains_key("fields") {
-            return Err("`fields` takes the place of `field` and `value`".into());
-        }
         o.remove("field");
         given = Some(o.remove("value").unwrap_or(Value::Null));
     }
@@ -483,15 +484,22 @@ pub(crate) fn dialog_method(app: &mut VectorcraftApp, ctx: &egui::Context, metho
 /// Presses the button the `action` field names, as a click on it does, and leaves `action` at
 /// `find`. Replace and Replace & Find find a match when Find Next has reached none with the Find
 /// text and the switches as they are now. Done closes the dialog → the dialog as listed, or null
-/// once closed; a refusal is the dialog's message and the error.
+/// once closed; a refusal is the dialog's message and the error. With an empty Find text every
+/// button but Done runs nothing, as a click does: the press is an error that leaves the message and
+/// `action` as they were.
 fn press(app: &mut VectorcraftApp, ctx: &egui::Context) -> Result<Value, String> {
-    let action = app.ui.find_action.take().unwrap_or_else(|| "find".into());
+    let action = app.ui.find_action.clone().unwrap_or_else(|| "find".into());
     let dialogs = app.dialogs().ok_or("no window")?;
     let form = dialogs.with(|host| host.get::<FindReplaceDialog>().map(form)).ok_or("no hosted dialog is open")?;
     if action == "done" {
+        app.ui.find_action = None;
         dialogs.with(|host| host.cancel::<FindReplaceDialog>(ctx));
         return Ok(Value::Null);
     }
+    if form.query["find"].as_str().is_none_or(str::is_empty) {
+        return Err("the Find text is empty".into());
+    }
+    app.ui.find_action = None;
     let found = app.ui.last_find.as_ref().is_some_and(|last| current_match(app, last, &form.query).is_some());
     let ran = match action.as_str() {
         "replace" | "replaceFind" if found => replace(app, &form, action == "replaceFind"),
