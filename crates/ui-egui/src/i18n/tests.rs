@@ -1705,6 +1705,15 @@ fn complete_languages_translate_every_message() {
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP_MESSAGES") {
         std::fs::write(path, messages.iter().map(|m| format!("{m}\n")).collect::<String>()).expect("write dump");
     }
+    let mut gaps: Vec<(&str, BTreeMap<&str, BTreeSet<String>>)> = Vec::new();
+    let mut add = |code: &'static str, what: &'static str, missing: BTreeSet<String>| {
+        let at = gaps.iter().position(|(w, _)| *w == what).unwrap_or_else(|| {
+            gaps.push((what, BTreeMap::new()));
+            gaps.len() - 1
+        });
+        gaps[at].1.insert(code, missing);
+    };
+    let catalog = shared();
     for code in COMPLETE_MESSAGES {
         let lang = lang(code);
         add(code, "messages", messages.iter().filter(|m| !has_message_row(&catalog, lang, m)).cloned().collect::<BTreeSet<_>>());
@@ -1778,8 +1787,6 @@ fn untranslated_report_checks_every_message_crate() {
     }
 }
 
-/// Languages whose catalogs cover every status and error message.
-const COMPLETE_MESSAGES: &[&str] = &["cs", "de", "es", "fr", "hu", "it", "ja", "ko", "lo", "pl", "ru", "uk", "vi"];
 /// Banner Hems and Grommets' errors and the status of a recovery copy that failed without a folder
 /// to name have an `@msg` row in every complete-message catalog.
 #[test]
@@ -2594,7 +2601,7 @@ fn command_ids(s: &str) -> Vec<&str> {
 /// Languages whose catalogs translate status and error messages; [`untranslated_report`] lists
 /// the messages each one lacks.
 const COMPLETE_MESSAGES: &[&str] = &[
-    "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
+    "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "lo", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
     "nl", "da", "id", "bg",
 ];
 
