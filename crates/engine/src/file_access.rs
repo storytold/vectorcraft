@@ -1606,4 +1606,31 @@ mod tests {
         assert_eq!(roots.check(&s(base.join("out/x.svg")), Access::Write), Ok(()));
         let _ = std::fs::remove_dir_all(base);
     }
+
+    /// A checked write to a real path passes a script gate only inside the gate's write folder, and
+    /// only when every gate chained to it passes the path too.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_to_a_real_path_passes_every_chained_gate() {
+        let (base, _) = folders("check-real");
+        let base = std::fs::canonicalize(&base).unwrap();
+        let gate = |dir: &str| ScriptGate {
+            read: ScriptScope::default(),
+            write: ScriptScope::of_folder(&base.join(dir)),
+            documents: vec![],
+            held: vec![],
+            linked: LinkedFiles::default(),
+            also: None,
+        };
+        let (inside, outside) = (base.join("out/new.svg"), base.join("outside/new.svg"));
+        let denied = |p: &Path| Err(format!("Script file access denied: {}", p.display()));
+        assert_eq!(gate("out").check_real(&inside, Access::Write), Ok(()));
+        assert_eq!(gate("out").check_real(&outside, Access::Write), denied(&outside));
+        assert_eq!(with_script_gate(gate("out"), || check_write_real(&inside)), Ok(()), "the running command's gate passes it");
+        assert_eq!(with_script_gate(gate("out"), || check_write_real(&outside)), denied(&outside), "the running command's gate refuses it");
+        let chained = gate("out").followed_by(Arc::new(gate("outside")));
+        assert_eq!(chained.check_real(&inside, Access::Write), denied(&inside), "the chained gate refuses it");
+        assert_eq!(chained.check_real(&outside, Access::Write), denied(&outside), "the first gate refuses it");
+        let _ = std::fs::remove_dir_all(base);
+    }
 }
