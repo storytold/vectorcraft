@@ -3365,12 +3365,14 @@ through `$`:
   `viewVector` does not trace again: it runs `imageTrace.setView`. The `PluginItem`, `TracingObject`
   and `TracingOptions` follow the new object, and a run traces again at most 10,000 times. Tracing again throws
   `Cannot retrace a tracing containing added artwork`, with nothing changed, when the tracing holds an object its trace
-  did not make, whether this run, an earlier run or a command added it (the art of an opacity mask on the tracing or on an
-  object the trace made counts; the source image's own mask does not, since both keep the image whole), and `releaseTracing()` throws
+  did not make, whether this run, an earlier run or a command added it (any opacity mask on the tracing or on an object
+  the trace made counts, whether or not the trace made its art; the source image's own mask does not, since both keep
+  the image whole), and `releaseTracing()` throws
   `Cannot release a tracing containing added artwork` in the same case. When no object was added, both throw
   `Cannot edit page item <id>`, with nothing changed, when an object the trace made is locked. `imageTrace.make` records the objects it made in
   the tracing's `trace` settings as `made`, ranges of ids `[[first, last], ...]`, and a copy of the tracing records
-  their copies. A tracing saved without `made` is checked only for objects added in the same run. `threshold` takes a whole
+  their copies. A tracing saved without `made` is checked only for objects added in the same run, but an opacity
+  mask counts with or without `made`, even one it held before the run. `threshold` takes a whole
   number from 0 to 255, `maxColors` from 2 to 256 and `minArea` (the Noise setting, in pixels) from 0 to the largest
   image the tracer reads; `fills` and `strokes` cannot both be `false`; `palette` is `""` (automatic), `"Limited"`,
   `"Full Tone"` or `"Document Library"`; `viewRaster` and `viewVector` take only the pairs that match an Image Trace

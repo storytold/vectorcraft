@@ -199,14 +199,12 @@ pub(super) fn remember_source(h: &Host, uid: u64, group: &Node) {
     }
     h.dom.tracing.descendants.borrow_mut().entry((uid, group.id.0)).or_insert_with(|| {
         let mut ids = HashSet::new();
-        // The source image is kept whole, so the art of its own opacity mask is not looked at.
-        let source = group.children().and_then(|c| c.first()).map(|n| n.id);
-        let mut todo: Vec<&Node> = members(group).collect();
+        // Only children are recorded: an opacity mask is refused whatever its art, so the art of
+        // one held now must not become an object the trace made if the mask is later undone.
+        let mut todo: Vec<&Node> = group.children().into_iter().flatten().map(|c| &**c).collect();
         while let Some(n) = todo.pop() {
             ids.insert(n.id);
-            if Some(n.id) != source {
-                todo.extend(members(n));
-            }
+            todo.extend(n.children().into_iter().flatten().map(|c| &**c));
         }
         ids
     });
@@ -330,8 +328,8 @@ fn replace(h: &Host, item: Item, id: &str, params: &Value, key: &str) -> Result<
     })
 }
 
-/// Throws `refusal` when the Image Trace object of `item` holds an object its trace did not make
-/// (the art of an opacity mask on it or on one of its objects other than the source image included),
+/// Throws `refusal` when the Image Trace object of `item` holds an object its trace did not make,
+/// or has an opacity mask on it or on one of its objects other than the source image, whatever its art,
 /// and "Cannot edit page item" when it holds a locked object other than its source image, which
 /// the replacement would discard. The objects looked at are charged to the run either way.
 fn refuse_added(h: &Host, item: Item, refusal: &str) -> Result<(), HostError> {
@@ -348,15 +346,21 @@ fn refuse_added(h: &Host, item: Item, refusal: &str) -> Result<(), HostError> {
         let source = group.children().and_then(|c| c.first()).map(|n| n.id);
         let mut visited = 0u64;
         let mut locked = None;
+        // An opacity mask on the tracing or on an object other than the source image is added
+        // artwork whatever the ids of its art: a mask made from traced objects keeps their ids.
+        if group.extras().mask.is_some() {
+            return Ok((visited, Err(HostError::Error(refusal.into()))));
+        }
         // The tracing's own opacity mask goes with it too; the source image is kept whole.
         let mut todo: Vec<&Node> = members(group).collect();
         while let Some(n) = todo.pop() {
             visited += 1;
-            let added = match (&made, ids) {
-                (Some(m), _) => !m.contains(n.id),
-                (None, Some(ids)) => !ids.contains(&n.id),
-                (None, None) => false,
-            };
+            let added = (Some(n.id) != source && n.extras().mask.is_some())
+                || match (&made, ids) {
+                    (Some(m), _) => !m.contains(n.id),
+                    (None, Some(ids)) => !ids.contains(&n.id),
+                    (None, None) => false,
+                };
             // Added artwork is reported before a locked object, whichever comes first.
             if added {
                 return Ok((visited, Err(HostError::Error(refusal.into()))));
