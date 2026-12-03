@@ -1046,6 +1046,33 @@ impl Tool for DirectSelectionTool {
             self.lent_cmd = value.as_bool().unwrap_or(false);
         }
     }
+    /// A Cmd/Ctrl press without Alt on the end of a shown direction handle (a path's, type on a
+    /// path's or a selected blend spine anchor's) stays with Direct Selection, so the drag mirrors
+    /// the opposite handle ([`DirectSelectionTool::mirrors`]). A press on a handle of the bounding
+    /// box the lent Selection tool shows still goes to that tool, and so does a press anywhere else,
+    /// including one that a press of the tool gives to something it checks before the handles (a
+    /// corner widget, a bracket of type on a path, a gradient mesh point).
+    fn keeps_cmd_press(&self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
+        if self.group || mods.alt || crate::select::bbox_handle_at(cx, p) {
+            return false;
+        }
+        let point = cx.point_tol();
+        // The order of the checks is the order `pointer` tries them in on a press.
+        let ev = PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(mods);
+        if CornerDrag::hit(cx, &ev, true).is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w)))) {
+            return false;
+        }
+        if !over_path_type_anchor(cx, p) && BracketDrag::hit_any(cx, &ev).is_some() {
+            return false;
+        }
+        if self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, point)).is_some() {
+            return true;
+        }
+        if self.mesh.hit(cx, &cx.selection.objects, p).is_some() {
+            return false;
+        }
+        hit_handle(cx, p, point).is_some()
+    }
     /// Escape during a drag (anchors, handles, segments, objects, type areas, blend spines, mesh
     /// points, corner widgets, the brackets of type on a path, a marquee) cancels it: what it moved
     /// goes back and the tool waits for the next press (#1743).
