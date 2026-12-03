@@ -1289,3 +1289,49 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
         }
     }
 }
+
+/// Right-click `panel`'s tab and return the label of each menu row drawn with the x of its first
+/// glyph, on the screen and within the row's bounds.
+fn tab_menu_texts(h: &mut Harness, panel: &str) -> Vec<(String, f32, f32)> {
+    let tab = h.tab(panel).expect("the tab is drawn").center();
+    let secondary = |pressed| Event::PointerButton { pos: tab, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    h.frame(vec![Event::PointerMoved(tab), secondary(true)]);
+    h.frame(vec![secondary(false)]);
+    h.frames(2);
+    // Each menu row's label with the x of its first glyph, and that x within the row's bounds.
+    let shown = crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| {
+            let egui::Shape::Text(t) = shape else { return None };
+            let text = t.galley.text().to_string();
+            let first = t.galley.rows.first().and_then(|r| Some(r.pos.x + r.row.glyphs.first()?.pos.x))?;
+            let x = (transform * t.pos).x + first * transform.scaling;
+            let row = h
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some(text.as_str()))
+                .find_map(|(_, n)| n.bounds())?;
+            Some((text, x, x - row.x0 as f32))
+        })
+        .collect();
+    h.press(egui::Key::Escape, Default::default());
+    shown
+}
+
+#[test]
+fn a_tab_menus_stock_items_start_at_the_panel_items_check_column() {
+    let mut h = Harness::new();
+    let find = |shown: &[(String, f32, f32)], label: &str| {
+        shown.iter().find(|(t, ..)| t == label).map(|(_, x, within)| (*x, *within)).unwrap_or_else(|| panic!("{label} missing from {shown:?}"))
+    };
+    let shown = tab_menu_texts(&mut h, "layers");
+    let (panel_item, stock) = (find(&shown, "New Layer…"), find(&shown, "Float"));
+    assert!((panel_item.0 - stock.0).abs() < 0.5, "\"Float\" starts at {}, the panel's \"New Layer…\" at {}", stock.0, panel_item.0);
+    // With no document the Layers menu has no rows of its own, so nothing is indented for them.
+    h.app.run("file.close", json!({})).unwrap();
+    h.frame(vec![]);
+    let shown = tab_menu_texts(&mut h, "layers");
+    assert!(!shown.iter().any(|(t, ..)| t == "New Layer…"), "no Layers rows without a document");
+    let within = find(&shown, "Float").1;
+    assert!(within < stock.1 - 0.5, "\"Float\" starts {within} into its row with no rows before it, as far as {} after them", stock.1);
+}

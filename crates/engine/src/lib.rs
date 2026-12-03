@@ -54,6 +54,9 @@ pub use vectorcraft_tools as tools;
 pub use vectorcraft_doc::MAX_COORD;
 const _: () = assert!(vectorcraft_doc::MAX_DEPTH == 32, "TOO_DEEP (and its catalog rows) names the cap");
 
+/// The maximum number of newest swatch renames a session keeps until they are taken.
+pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
+
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
@@ -309,6 +312,9 @@ pub struct Session {
     /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the
     /// command finally left.
     pub(crate) batch_paint_docs: Vec<u64>,
+    /// Committed swatch renames as (document uid, old name, new name), in execution order until taken by the frontend.
+    /// The uid is [`DocState::uid`]; the record is never saved in documents or history.
+    pub(crate) swatch_renames: Vec<(u64, String, String)>,
     /// The composite fonts (lowercase names) that the open documents defined when the font
     /// database was last brought in step with them ([`cmd::compositefonts::sync`]).
     pub(crate) composite_names: Vec<String>,

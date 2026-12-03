@@ -45,6 +45,8 @@ craft-psd = { git = "https://github.com/storytold/craft-libs", rev = "40b2b1e56e
 craft-stream-codecs = { git = "https://github.com/storytold/craft-libs", rev = "40b2b1e56ef5f02a313877976290617cb6da8576" }
 craft-jxl = { git = "https://github.com/storytold/craft-libs", rev = "40b2b1e56ef5f02a313877976290617cb6da8576" }
 craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "40b2b1e56ef5f02a313877976290617cb6da8576" }
+# The metallic-roughness BRDF and environment light the 3D effects' Roughness and Metallic shade with.
+craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "40b2b1e56ef5f02a313877976290617cb6da8576" }
 # The framework facade (`craft::ui`, `craft::settings`, `craft::platform`, ...). No default features: each crate names
 # the members it imports.
 craft = { git = "https://github.com/storytold/craft-libs", rev = "40b2b1e56ef5f02a313877976290617cb6da8576" }

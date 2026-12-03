@@ -1256,7 +1256,7 @@ fn ink_table(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut craft::ui::pa
                         .enabled(!process)
                         .id_salt(("print-ink", name, k))
                         .show(ui);
-                    if let Some(Some(x)) = typed.edit.value() {
+                    if let Some(Some(x)) = typed.edit.events.landed() {
                         set_ink(fields, name, k, json!(x));
                     }
                 }
