@@ -58,6 +58,30 @@ fn finishing_without_a_measurement_keeps_the_drawn_paths() {
     assert!(renderer.geom.contains_key(&drawn), "frames that measured nothing keep the drawn path");
 }
 
+/// Comparing a document with itself measures nothing, so the frames that follow keep the paths
+/// this renderer drew.
+#[test]
+fn an_unchanged_document_keeps_the_drawn_paths() {
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.layers[0].id;
+    let id = doc.alloc_id();
+    let path = Node::path(
+        id,
+        vectorcraft_geom::shapes::rectangle(Rect::new(5.0, 10.0, 25.0, 30.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), 0, path).unwrap();
+    let drawn = Arc::as_ptr(&doc.layers[0].children().unwrap()[0]) as usize;
+    let mut renderer = Renderer::new();
+    let opts = RenderOptions::default();
+    renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+    for _ in 0..4 {
+        assert!(matches!(renderer.changed(&doc, &doc, &opts), Changed::Nothing));
+        renderer.finish_measurement_only();
+    }
+    assert!(renderer.geom.contains_key(&drawn), "frames that measured nothing keep the drawn path");
+}
+
 /// A `w`×`h` PNG whose pixels depend on `seed` (each test its own image: the store is shared by
 /// the tests running alongside).
 fn png(w: u32, h: u32, seed: u8) -> Vec<u8> {
