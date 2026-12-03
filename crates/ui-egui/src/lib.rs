@@ -115,7 +115,7 @@ use craft::host::Host;
 use craft::ui::runtime::overlay::{self, OpenFilter};
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
-use vectorcraft_engine::{Session, UndoScope, ViewInfo};
+use vectorcraft_engine::{Session, ViewInfo};
 
 pub use settings::{AppSettings, from_app, parse_legacy};
 pub use state::{UiState, View};
@@ -280,7 +280,7 @@ pub struct VectorcraftApp {
     pub(crate) document_setup_source: Option<(u64, u64)>,
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
-    pub(crate) edit_scopes: HashMap<GestureId, UndoScope>,
+    pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
     /// The open dialogs of the Effect menu.
