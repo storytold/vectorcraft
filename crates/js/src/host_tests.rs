@@ -998,6 +998,15 @@ fn a_host_class_constructor_called_with_new_cannot_wait() {
 }
 
 #[test]
+fn a_host_class_constructor_called_with_new_cannot_give_a_primitive() {
+    let mut r = realm(1_000_000);
+    let make: HostFunction = Rc::new(|_| Ok(Data::Number(7.0)));
+    with_thing(&mut r, Some(make));
+    r.start("var r; try { r = new Thing(); } catch (e) { r = e instanceof TypeError; } r").unwrap();
+    assert_eq!(finish(&mut r, 1_000).0.unwrap(), JsValue::Bool(true));
+}
+
+#[test]
 fn new_on_a_host_constructor_that_gives_a_value_other_than_an_object_throws() {
     let mut r = realm(1_000_000);
     let make: HostFunction = Rc::new(|_| Ok(Data::Undefined));

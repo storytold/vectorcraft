@@ -553,7 +553,8 @@ pub fn check_write(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// [`check_write`] without recording `path` as written.
+/// [`check_write`] without adding `path` to the files a script run reports as written, for a
+/// check made before anything is written.
 pub(crate) fn check_write_unrecorded(path: &str) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
     check_gate(path, Access::Write)
