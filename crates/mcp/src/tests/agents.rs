@@ -59,6 +59,12 @@ fn fake_window(token: &'static str) -> (u16, Arc<AtomicUsize>) {
 fn publish(dir: &Path, port: u16) {
     let token_file = dir.join(TOKEN_FILE);
     std::fs::write(&token_file, TOKEN).unwrap();
+    // The client reads only a token its owner alone can read, as the app writes it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     write_connection(dir, &Connection::new(port, token_file, "VectorCraft test")).unwrap();
 }
 

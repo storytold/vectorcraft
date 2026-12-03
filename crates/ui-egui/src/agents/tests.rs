@@ -53,26 +53,26 @@ fn app_with_agents(base: &Path, switch: AgentSwitch) -> (VectorcraftApp, Arc<Mut
     (app, saved)
 }
 
-/// One request from an agent's client through the link's server, answered by the app's frames.
+/// One request from an agent's client through the link's server, answered by the app's frames: the client
+/// thread hands its reply back over a channel, and the app runs a pass while it waits.
 fn agent_request(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, method: &str, params: Value) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let mut c = client.take().expect("a connected client");
-    let method = method.to_owned();
-    let call = std::thread::spawn(move || {
-        let r = c.call(&method, params);
-        (c, r)
+    let sent = method.to_owned();
+    let (done, reply) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = c.call(&sent, params);
+        let _ = done.send((c, r));
     });
     for _ in 0..2000 {
-        if call.is_finished() {
-            break;
-        }
         app.run_control(&ctx);
         app.poll_input(&ctx);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        if let Ok((c, r)) = reply.recv_timeout(std::time::Duration::from_millis(5)) {
+            *client = Some(c);
+            return r;
+        }
     }
-    let (c, r) = call.join().unwrap();
-    *client = Some(c);
-    r
+    panic!("the app did not answer {method:?}")
 }
 
 // With the launcher's switch naming VectorCraft, the window serves agents on loopback and publishes
