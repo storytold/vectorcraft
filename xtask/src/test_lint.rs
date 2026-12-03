@@ -971,9 +971,11 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
             let word_start = |p: usize| p == 0 || line.as_bytes().get(p - 1).is_some_and(|c| c.is_ascii_whitespace() || *c == b';');
             // Inside quotes, only a quote that opens a whole word right before the name starts
             // an assignment, not one inside a value (`m="NAME=x"`).
+            // A quoted word is an assignment only for a command that reads it as one (`export`,
+            // `env`) or that writes it to `$GITHUB_ENV`, not for one that searches for it (`grep`).
             let boundary = match open_quote(line, from) {
                 None => word_start(from),
-                Some(q) => q + 1 == from && word_start(q),
+                Some(q) => q + 1 == from && word_start(q) && assigned_by_command(line, q),
             };
             (boundary && env_assignment_name(name) && !line[at + 1..].starts_with(['=', '>']) && !printed(line, from)).then(|| name.to_owned())
         });
@@ -1032,19 +1034,71 @@ fn workflow_scalar(line: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether the text at `from` is an argument of `echo` or `printf` in its shell command, on a line
-/// that does not write to `$GITHUB_ENV`.
+/// Whether the text at `from` is an argument of `echo` or `printf` in its shell command, and that
+/// command's pipeline does not write to `$GITHUB_ENV`.
 fn printed(line: &str, from: usize) -> bool {
-    // A line break ends the command unless a backslash continues it.
-    let head = &line[..from];
-    let cut = head
-        .char_indices()
-        .rev()
-        .find(|&(i, c)| matches!(c, ';' | '&' | '|') || (c == '\n' && !head[..i].ends_with('\\')))
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let command = &head.as_bytes()[cut..];
+    let (start, end) = shell_command(line, from);
+    let command = &line.as_bytes()[start..from];
     let prints = ["echo", "printf"].iter().any(|w| !words(command, w.as_bytes(), 0, command.len()).is_empty());
-    prints && !line.contains("GITHUB_ENV")
+    prints && !line[start..end].contains("GITHUB_ENV")
+}
+
+/// Whether the shell command that holds the quoted word at `quote` reads it as an assignment: an
+/// `export`, `env`, `declare`, `local`, `readonly` or `typeset` command, or a pipeline that writes
+/// to `$GITHUB_ENV`.
+fn assigned_by_command(line: &str, quote: usize) -> bool {
+    let (start, end) = shell_command(line, quote);
+    let head = &line.as_bytes()[start..quote];
+    ["export", "env", "declare", "local", "readonly", "typeset"].iter().any(|w| !words(head, w.as_bytes(), 0, head.len()).is_empty())
+        || line[start..end].contains("GITHUB_ENV")
+}
+
+/// The command of a shell line that holds offset `at`, as `(start, end)`. It starts after the last
+/// `;`, `&`, `|` or line break before `at` outside quotes. Its pipeline ends at the next `;`, `&`,
+/// `||` or line break outside quotes, since `|` passes its output on. A command inside a `{ … }`
+/// or `( … )` group runs on to the group's redirection (`{ echo A=1; } >> "$GITHUB_ENV"`). A
+/// backslash before a line break continues the command, and `&` in a redirection (`>&2`) does not
+/// end it.
+fn shell_command(line: &str, at: usize) -> (usize, usize) {
+    let b = line.as_bytes();
+    let (mut quote, mut escaped) = (None, false);
+    let (mut start, mut depth, mut floor) = (0, 0i32, 0i32);
+    for (i, &c) in b.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == b'\\' && quote != Some(b'\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == c {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => quote = Some(c),
+            b'{' | b'(' => depth += 1,
+            b'}' | b')' => depth -= 1,
+            _ => {}
+        }
+        if i < at {
+            floor = floor.min(depth);
+        }
+        let redirect = c == b'&' && (i.checked_sub(1).is_some_and(|p| matches!(b[p], b'>' | b'<')) || b.get(i + 1) == Some(&b'>'));
+        let separator = (matches!(c, b';' | b'&' | b'\n') && !redirect) || (c == b'|' && (i < at || b.get(i + 1) == Some(&b'|')));
+        if !separator {
+            continue;
+        }
+        if i < at {
+            start = i + 1;
+        } else if depth <= floor {
+            return (start, i);
+        }
+    }
+    (start, b.len())
 }
 
 fn env_assignment_name(name: &str) -> bool {
@@ -1069,9 +1123,10 @@ fn open_quote(line: &str, at: usize) -> Option<usize> {
     quote.map(|(_, i)| i)
 }
 
-/// Removes comment text outside quotes from a workflow line.
+/// Removes comment text outside quotes from a workflow line. A YAML comment starts at a `#` at the
+/// start of the line or after whitespace; `one#two` is plain text.
 fn workflow_code(line: &str) -> &str {
-    let (mut quote, mut escaped) = (None, false);
+    let (mut quote, mut escaped, mut prev) = (None, false, None);
     for (at, c) in line.char_indices() {
         if escaped {
             escaped = false;
@@ -1082,18 +1137,21 @@ fn workflow_code(line: &str) -> &str {
         } else if quote.is_none() {
             match c {
                 '\'' | '"' => quote = Some(c),
-                '#' => return &line[..at],
+                '#' if prev.is_none_or(char::is_whitespace) => return &line[..at],
                 _ => {}
             }
         }
+        prev = Some(c);
     }
     line
 }
 
 /// Removes comment text outside quotes from a shell script that can hold several lines (a decoded
-/// `run` value): each comment ends at its line break, and quotes stay open across line breaks.
+/// `run` value): each comment ends at its line break, and quotes stay open across line breaks. A
+/// comment starts at a `#` that starts a word, so `one#two` stays.
 fn shell_code(script: &str) -> String {
     let (mut out, mut quote, mut escaped, mut comment) = (String::with_capacity(script.len()), None, false, false);
+    let mut prev: Option<char> = None;
     for c in script.chars() {
         if comment {
             comment = c != '\n';
@@ -1106,10 +1164,11 @@ fn shell_code(script: &str) -> String {
         } else if quote.is_none() {
             match c {
                 '\'' | '"' => quote = Some(c),
-                '#' => comment = true,
+                '#' if prev.is_none_or(|p| p.is_whitespace() || matches!(p, ';' | '&' | '|' | '(' | ')' | '<' | '>')) => comment = true,
                 _ => {}
             }
         }
+        prev = Some(c);
         if !comment {
             out.push(c);
         }
@@ -1422,6 +1481,26 @@ fn tests_in(m: &[u8]) -> Vec<TestFn> {
     out
 }
 
+/// The `{` that opens the body of a `fn` whose signature continues at `from`. The body comes after
+/// the signature, whose parameters, array types (`[u8; 2]`) and braced const arguments
+/// (`Foo<{ N + 1 }>`) can hold `;` and braces. `None` for a declaration without a body.
+fn body_open(m: &[u8], from: usize) -> Option<usize> {
+    let mut open = from;
+    let mut angles = 0usize;
+    loop {
+        match m.get(open)? {
+            b'(' | b'[' => open = matching(m, open)?,
+            b'<' => angles += 1,
+            b'>' if m[open - 1] != b'-' => angles = angles.saturating_sub(1),
+            b'{' if angles > 0 => open = matching(m, open)?,
+            b'{' => return Some(open),
+            b';' if angles == 0 => return None,
+            _ => {}
+        }
+        open += 1;
+    }
+}
+
 /// The function an attribute at `attr` (ending at `from`) belongs to.
 fn fn_after(m: &[u8], attr: usize, from: usize) -> Option<TestFn> {
     // The attribute's arguments, and the attributes after it, can hold `;` (`#[test_case(1; "one")]`).
@@ -1440,22 +1519,7 @@ fn fn_after(m: &[u8], attr: usize, from: usize) -> Option<TestFn> {
     if name_end == name_start {
         return None;
     }
-    // The body's `{` comes after the signature, whose parameters, array types (`[u8; 2]`) and
-    // braced const arguments (`Foo<{ N + 1 }>`) can hold `;` and braces.
-    let mut open = name_end;
-    let mut angles = 0usize;
-    loop {
-        match m.get(open)? {
-            b'(' | b'[' => open = matching(m, open)?,
-            b'<' => angles += 1,
-            b'>' if m[open - 1] != b'-' => angles = angles.saturating_sub(1),
-            b'{' if angles > 0 => open = matching(m, open)?,
-            b'{' => break,
-            b';' if angles == 0 => return None,
-            _ => {}
-        }
-        open += 1;
-    }
+    let open = body_open(m, name_end)?;
     let close = matching(m, open)?;
     // The item starts after the previous item or block opening; comments before it are masked.
     // Inner attributes (`#![…]`) there belong to the enclosing module or crate.
@@ -1805,10 +1869,12 @@ fn item_at(m: &[u8], at: usize) -> Option<(&[u8], bool, usize, usize)> {
     if end == start {
         return None;
     }
-    let open = end + m[end..].iter().position(|&c| c == b'{' || c == b';')?;
-    if m[open] != b'{' {
-        return None;
-    }
+    let open = if is_macro {
+        let open = end + m[end..].iter().position(|&c| c == b'{' || c == b';')?;
+        (m[open] == b'{').then_some(open)?
+    } else {
+        body_open(m, end)?
+    };
     Some((&m[start..end], is_macro, open, matching(m, open)?))
 }
 
@@ -1934,12 +2000,10 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
                 value = skip_ws(m, value + 4);
             }
             let end = statement_end(m, at);
-            // The block alone is the value; `async { … }.await` runs it.
-            let unrun = if is_async {
-                m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == end)
-            } else {
-                m.get(value) == Some(&b'|')
-            };
+            // A closure (`async || …` too) is never called. An async block is dropped when it is the
+            // whole value; `async { … }.await` runs it.
+            let unrun = m.get(value) == Some(&b'|')
+                || (is_async && m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == end));
             if unrun && end < t.close {
                 blank(&mut out, at, end + 1);
             }
@@ -2294,9 +2358,11 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
     let mut body = v.body_without_messages();
     strip_all_predicates(&mut body);
     let locals = bindings(&body);
-    // Size checks of a plain local (`xs.len()`), each with where its operand ends: one guards an
-    // `.all(…)` assertion only when no code between them may shrink or replace that local.
-    let mut direct: Vec<(String, usize)> = vec![];
+    // Size checks of a plain local (`xs.len()`, `xs.iter().count()`), each with where its operand
+    // ends and the count it compares with: one guards an `.all(…)` assertion only when no code
+    // between them may shrink or replace that local, and when that count gives the assertion's
+    // iterator an item (`.windows(2)` needs two).
+    let mut direct: Vec<(String, usize, Option<String>)> = vec![];
     let checked = v.asserts.iter().any(|a| {
         a.args.iter().take(guard_arg_count(&a.name)).any(|&(from, to)| {
             let (from, to) = (from - v.t.open, to - v.t.open);
@@ -2304,19 +2370,25 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
             let other = SIZE_CHECKS.iter().any(|g| {
                 text.match_indices(g).any(|(i, _)| {
                     let head = &text[..i];
-                    let start = head.bytes().rposition(|c| !is_ident(c)).map_or(0, |p| p + 1);
-                    let receiver = &head[start..];
-                    let plain = plain_local(receiver) && !head[..start].ends_with(['.', ':']);
+                    // An iterator over the local (`xs.iter().count()`) has the local's items.
+                    let mut source = head;
+                    while let Some(s) = [".iter()", ".into_iter()", ".iter_mut()"].iter().find_map(|m| source.strip_suffix(m)) {
+                        source = s;
+                    }
+                    let start = source.bytes().rposition(|c| !is_ident(c)).map_or(0, |p| p + 1);
+                    let receiver = &source[start..];
+                    let plain = plain_local(receiver) && !source[..start].ends_with(['.', ':']);
                     // An operand that may shrink the local after reading its size
                     // (`{ let n = xs.len(); xs.clear(); n }`) guards nothing; a change before the
                     // read (`{ xs = fetch(); xs.len() }`) is measured by it.
-                    let read = format!("{receiver}{g}");
+                    let read = format!("{}{g}", &head[start..]);
                     let kept = words(&body, receiver.as_bytes(), from, to)
                         .into_iter()
                         .filter(|&p| norm(&body[p..to]).starts_with(&read))
                         .any(|p| !may_shrink(&body[..to], receiver.as_bytes(), p + receiver.len()));
                     if plain && kept {
-                        direct.push((receiver.to_owned(), to));
+                        let count = compared_count(a, &body, v.t.open, (&text[..start], &text[i + g.len()..]), &read);
+                        direct.push((receiver.to_owned(), to, count));
                     }
                     !plain
                 })
@@ -2333,7 +2405,12 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
         .filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str()))
         .filter(|a| {
             let at = a.at - v.t.open;
-            !direct.iter().any(|(name, to)| *to >= at || !may_shrink(&body[..at], name.as_bytes(), *to))
+            let cond = v.first_arg(a);
+            let need = cond.match_indices(".all(").map(|(i, _)| receiver_need(&cond[..i], &sizes).1).max().unwrap_or(1);
+            !direct.iter().any(|(name, to, count)| {
+                let least = count.as_deref().and_then(|c| sizes.count(c)).unwrap_or(1).max(1);
+                least >= need && (*to >= at || !may_shrink(&body[..at], name.as_bytes(), *to))
+            })
         })
         .filter(|a| {
             let cond = v.first_arg(a);
@@ -2348,6 +2425,24 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
             h
         })
         .collect()
+}
+
+/// The count that the size check `read` (`xs.len()`) is compared with in a guard operand of `a`,
+/// given the operand's text `around` the read: the other operand of an equality assertion whose
+/// operand is the read alone, or the name or number right of `==`, `>=` or `>` (left of `==`, `<=`
+/// or `<`). Only `.len()` and `.count()` give a count.
+fn compared_count(a: &MacroCall, body: &[u8], open: usize, around: (&str, &str), read: &str) -> Option<String> {
+    if !(read.ends_with(".len()") || read.ends_with(".count()")) {
+        return None;
+    }
+    let (before, after) = around;
+    if before.is_empty() && after.is_empty() {
+        return a.name.ends_with("_eq").then(|| a.args.iter().take(2).map(|&(from, to)| norm(&body[from - open..to - open])).find(|o| o != read))?;
+    }
+    let token = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':';
+    let right = ["==", ">=", ">"].iter().find_map(|op| after.strip_prefix(op)).map(|r| &r[..r.find(|c: char| !token(c)).unwrap_or(r.len())]);
+    let left = ["==", "<=", "<"].iter().find_map(|op| before.strip_suffix(op)).map(|l| &l[l.rfind(|c: char| !token(c)).map_or(0, |p| p + 1)..]);
+    right.or(left).map(str::to_owned)
 }
 
 /// A loop over a whole table (`for x in TABLE`, `for c in Color::ALL`, `assert!(presets().iter().all(…))`)
@@ -4406,10 +4501,18 @@ fn item_len(receiver: &str, sizes: &Sizes) -> usize {
 }
 
 /// The receiver without its iterator method and the items it needs for `.all(…)` to see one:
-/// `.windows(k)` and `.chunks_exact(k)` need `k`, anything else one. An unknown `k` needs more
+/// `.windows(k)`, `.chunks_exact(k)` and the full chunks of `.as_chunks::<k>()` need `k`,
+/// anything else one. An unknown `k` needs more
 /// than any collection has.
 fn receiver_need<'a>(receiver: &'a str, sizes: &Sizes) -> (&'a str, usize) {
     let r = array_receiver(receiver);
+    // The full chunks of `.as_chunks::<k>()` (`.0`) and `.as_rchunks::<k>()` (`.1`) need `k`.
+    for (method, chunks) in [(".as_chunks::<", ">().0"), (".as_rchunks::<", ">().1")] {
+        let Some(head) = r.strip_suffix(chunks) else { continue };
+        let Some(at) = head.rfind(method) else { continue };
+        let need = sizes.count(&head[at + method.len()..]).filter(|&k| k > 0).unwrap_or(usize::MAX);
+        return (array_receiver(&r[..at]), need);
+    }
     for (method, exact) in [(".windows(", true), (".chunks_exact(", true), (".chunks(", false)] {
         let Some(at) = r.rfind(method) else { continue };
         let open = at + method.len() - 1;
@@ -5171,35 +5274,45 @@ fn exit_status_only(v: &View) -> Option<Hit> {
     strip_stream_configuration(&mut body);
     let reads =
         ["stdout", "stderr", "fs::read", "read_to_string", "from_slice", "from_str", "contains("].iter().any(|w| contains(&body, w.as_bytes()));
-    let status_only = |a: &MacroCall| {
-        a.args.iter().take(guard_arg_count(&a.name)).any(|&(from, to)| {
-            let c = norm(&v.file.m[from..to]);
-            let c = unparenthesized(&c);
-            let mut start = 0;
-            top_level_at(c, "||").into_iter().chain([c.len()]).any(|end| {
-                if end < start {
-                    return false;
-                }
-                let alternative = c.get(start..end);
-                start = end.saturating_add(2);
-                alternative.is_some_and(|alternative| {
-                    let mut start = 0;
-                    top_level_at(alternative, "&&").into_iter().chain([alternative.len()]).all(|end| {
-                        if end < start {
-                            return true;
-                        }
-                        let operand = alternative.get(start..end);
-                        start = end.saturating_add(2);
-                        operand.is_some_and(|operand| operand.contains(".success()") || operand.contains(".code()"))
-                    })
-                })
-            })
-        })
-    };
+    let status_only =
+        |a: &MacroCall| a.args.iter().take(guard_arg_count(&a.name)).any(|&(from, to)| status_only_condition(&norm(&v.file.m[from..to])));
     if !runs || reads || v.asserts.is_empty() || !v.asserts.iter().all(status_only) || v.delegates {
         return None;
     }
     Some(v.whole(Rule::ExitStatusOnly, "runs a process and checks only its exit status".into()))
+}
+
+/// Whether a whitespace-free condition can hold when only exit statuses are checked: one of its
+/// `||` alternatives has only `&&` operands that check `.success()` or `.code()`. A parenthesized
+/// operand is classified the same way, operand by operand.
+fn status_only_condition(c: &str) -> bool {
+    let c = unparenthesized(c);
+    let mut start = 0;
+    top_level_at(c, "||").into_iter().chain([c.len()]).any(|end| {
+        if end < start {
+            return false;
+        }
+        let alternative = c.get(start..end);
+        start = end.saturating_add(2);
+        alternative.is_some_and(|alternative| {
+            let mut start = 0;
+            top_level_at(alternative, "&&").into_iter().chain([alternative.len()]).all(|end| {
+                if end < start {
+                    return true;
+                }
+                let operand = alternative.get(start..end);
+                start = end.saturating_add(2);
+                operand.is_some_and(|operand| {
+                    let inner = unparenthesized(operand);
+                    if inner.len() < operand.len() {
+                        status_only_condition(inner)
+                    } else {
+                        operand.contains(".success()") || operand.contains(".code()")
+                    }
+                })
+            })
+        })
+    })
 }
 
 /// Blanks the names of builder calls that set a process's streams (`.stdout(…)`, whatever the
@@ -5852,11 +5965,7 @@ fn fn_item_span(m: &[u8], kw: usize, to: usize) -> Option<(usize, usize)> {
     if m.get(i) != Some(&b'(') {
         return None;
     }
-    let params_close = matching(m, i)?;
-    let open = params_close + m.get(params_close..to)?.iter().position(|&c| matches!(c, b'{' | b';'))?;
-    if m[open] != b'{' {
-        return None;
-    }
+    let open = body_open(m, matching(m, i)? + 1).filter(|&open| open < to)?;
     let close = matching(m, open)?;
     (close < to).then_some((kw, close))
 }
@@ -6487,7 +6596,9 @@ fn inert(op: &str, pos: usize, local: &LocalAt) -> Option<(bool, bool)> {
         if method {
             if after.starts_with('(') {
                 let receiver = &op[receiver_start(b, i - 1)..i - 1];
-                let inert_read = FIXTURE_READS.contains(&name) && !user_value(receiver, pos, local);
+                // An element indexed out of a local (`xs[0].len()`) is a user value when the local holds one.
+                let user = indexed_local(receiver).map_or_else(|| user_value(receiver, pos, local), |base| holds_user_value(base, pos, local));
+                let inert_read = FIXTURE_READS.contains(&name) && !user;
                 let inert_conversion = FIXTURE_CONVERSIONS.contains(&name) && !holds_user_value(receiver, pos, local);
                 if !inert_read && !inert_conversion {
                     return None;
@@ -6517,6 +6628,24 @@ fn inert(op: &str, pos: usize, local: &LocalAt) -> Option<(bool, bool)> {
         i = end;
     }
     Some((reads_local, user_value(op, pos, local)))
+}
+
+/// The local an element is indexed out of (`xs` of `xs[0]` and `&rows[1][2]`), or `None`.
+fn indexed_local(expr: &str) -> Option<&str> {
+    let expr = expr.trim_start_matches(['&', '*']);
+    let b = expr.as_bytes();
+    let n = b.iter().take_while(|&&c| is_ident(c)).count();
+    let mut at = n;
+    if at == b.len() {
+        return None;
+    }
+    while at < b.len() {
+        if b[at] != b'[' {
+            return None;
+        }
+        at = matching(b, at)? + 1;
+    }
+    plain_local(&expr[..n]).then(|| &expr[..n])
 }
 
 /// Whether the operator at `at` can call an implementation on a user value. Comparisons, logical
@@ -7992,6 +8121,28 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_length_guard_counts_the_items_each_view_needs() {
+        let good = "#[test]\nfn t() {\n    let xs = f();\n    assert_eq!(xs.len(), 3);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        let chunked = good.replace("xs.iter().all(|x| *x > 0)", "xs.as_chunks::<2>().0.iter().all(|[a, b]| a == b)");
+        let short_chunks = chunked.replace("assert_eq!(xs.len(), 3);", "assert_eq!(xs.len(), 1);");
+        assert_eq!(hits(&short_chunks), [(5, "all-unguarded")], "one item makes no chunk of two");
+        for view in ["xs.windows(2).all(|w| w[0] < w[1])", "xs.chunks_exact(2).all(|c| c[0] < c[1])"] {
+            let short = good.replace("assert_eq!(xs.len(), 3);", "assert_eq!(xs.len(), 1);").replace("xs.iter().all(|x| *x > 0)", view);
+            assert_eq!(hits(&short), [(5, "all-unguarded")], "{view} after a length of one");
+            let long = short.replace("assert_eq!(xs.len(), 1);", "assert!(xs.len() >= 2);");
+            assert_eq!(hits(&long), [], "{view} after a length of at least two");
+            let joined = format!("#[test]\nfn t() {{\n    let xs = f();\n    assert!(xs.len() >= 2 && {view});\n}}\n");
+            assert_eq!(hits(&joined), [], "{view} in the same condition as a length of at least two");
+            let reversed = joined.replace("xs.len() >= 2", "2 <= xs.len()");
+            assert_eq!(hits(&reversed), [], "{view} after a reversed comparison");
+        }
+        let counted = good.replace("assert_eq!(xs.len(), 3);", "assert_eq!(xs.iter().count(), 3);");
+        assert_eq!(hits(&counted), [], "a count of the local's iterator");
+        let counted_cleared = counted.replace("    assert!(xs", "    xs.clear();\n    assert!(xs");
+        assert_eq!(hits(&counted_cleared), [(6, "all-unguarded")], "a count of the local's iterator before a clear");
+    }
+
+    #[test]
     fn all_needs_a_non_empty_guard() {
         let bad = "#[test]\nfn t() {\n    let xs = f();\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
         assert_eq!(hits(bad), [(4, "all-unguarded")]);
@@ -8950,6 +9101,9 @@ mod tests {
     fn functions_declared_in_a_test_count_only_when_called() {
         let unused = "#[test]\nfn t() {\n    fn unused() {\n        assert_eq!(1, 1);\n    }\n    assert!(parse(\"x\").is_ok());\n}\n";
         assert_eq!(hits(unused), [(2, "only-weak")], "a declared function's assertion does not run");
+        let array_return =
+            unused.replace("fn unused() {\n        assert_eq!(1, 1);", "fn unused() -> [u8; 1] {\n        assert_eq!(1, 1);\n        [1]");
+        assert_eq!(hits(&array_return), [(2, "only-weak")], "a declared function with an array return type");
         let macro_only = "#[test]\nfn t() {\n    macro_rules! check {\n        () => { assert_eq!(1, 1) };\n    }\n    f();\n}\n";
         assert_eq!(hits(macro_only), [(2, "no-assertion")], "a declared macro's assertion does not run");
         for dropped in [
@@ -8957,6 +9111,8 @@ mod tests {
             "let _ = async move { assert_eq!(f(), 1); };",
             "let _ = || assert_eq!(f(), 1);",
             "let _ = move |x| assert_eq!(x, 1);",
+            "let _ = async || assert_eq!(f(), 1);",
+            "let _ = async move |x| assert_eq!(x, 1);",
         ] {
             let src = format!("#[test]\nfn t() {{\n    {dropped}\n}}\n");
             assert_eq!(hits(&src), [(2, "no-assertion")], "{dropped}");
@@ -9038,10 +9194,18 @@ mod tests {
         assert_eq!(hits(good), []);
         let borrowed = good.replace("status.success() && destination.exists()", "status.success() && &actual == &expected");
         assert_eq!(hits(&borrowed), []);
-        for condition in ["status.success() && status.code() == Some(0)", "status.success()", "status.success() || destination.exists()"] {
+        for condition in [
+            "status.success() && status.code() == Some(0)",
+            "status.success()",
+            "status.success() || destination.exists()",
+            "status.success() && (status.code() == Some(0) || destination.exists())",
+        ] {
             let bad = good.replace("status.success() && destination.exists()", condition);
             assert_eq!(hits(&bad), [(2, "exit-status-only")], "{condition}");
         }
+        let grouped =
+            good.replace("status.success() && destination.exists()", "status.success() && (destination.exists() && status.code() == Some(0))");
+        assert_eq!(hits(&grouped), [], "a grouped conjunction that checks the destination");
     }
 
     #[test]
@@ -9575,8 +9739,38 @@ mod tests {
         {
             assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
         }
-        for line in ["  echo hi; MY_SAMPLES=x cargo test", "  printf 'MY_SAMPLES=x\\n' >> \"$GITHUB_ENV\""] {
+        for line in [
+            "  echo hi; MY_SAMPLES=x cargo test",
+            "  printf 'MY_SAMPLES=x\\n' >> \"$GITHUB_ENV\"",
+            "  printf '%s; ' x; MY_SAMPLES=x cargo test",
+            "  { echo MY_SAMPLES=x; echo OTHER=1; } >> \"$GITHUB_ENV\"",
+        ] {
+            assert!(upper_words(line).any(|name| name == "MY_SAMPLES"), "{line}");
+        }
+        for line in [
+            "  printf '%s; ' MY_SAMPLES=fixtures",
+            "  printf \"%s | \" MY_SAMPLES=fixtures",
+            "run: \"echo MY_SAMPLES=fixtures\\necho OTHER=1 >> \\\"$GITHUB_ENV\\\"\"",
+            "  echo MY_SAMPLES=fixtures; echo OTHER=1 >> \"$GITHUB_ENV\"",
+        ] {
+            assert!(!upper_words(line).any(|name| name == "MY_SAMPLES"), "{line}");
+        }
+    }
+
+    #[test]
+    fn quoted_search_patterns_set_no_workflow_variable() {
+        for line in ["  grep \"MY_SAMPLES=fixtures\" settings.txt", "run: grep 'MY_SAMPLES=fixtures' settings.txt; export OTHER=1"] {
+            assert!(!upper_words(line).any(|name| name == "MY_SAMPLES"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_hash_inside_a_shell_word_starts_no_comment() {
+        for line in ["run: \"export note=one#two; MY_SAMPLES=fixtures cargo test\"", "run: export note=one#two; MY_SAMPLES=fixtures cargo test"] {
             assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+        for line in ["run: \"export note=one #MY_SAMPLES=fixtures\"", "run: export note=one;#MY_SAMPLES=fixtures"] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
         }
     }
 
@@ -12183,6 +12377,10 @@ mod tests {
         assert_eq!(hits(local), [], "an unchanged local selector");
         let changed = local.replace("    assert!(r.items(active)", "    active = false;\n    assert!(r.items(active)");
         assert_eq!(hits(&changed), [(7, "all-unguarded")], "a local selector changed after the snapshot");
+        let accented = local.replace("active", "sélection");
+        assert_eq!(hits(&accented), [], "an unchanged selector name with non-ASCII letters");
+        let accented_changed = changed.replace("active", "sélection");
+        assert_eq!(hits(&accented_changed), [(7, "all-unguarded")], "a selector name with non-ASCII letters changed after the snapshot");
         let passed = local.replace("    assert!(r.items(active)", "    toggle(&mut active);\n    assert!(r.items(active)");
         assert_eq!(hits(&passed), [(7, "all-unguarded")], "a local selector lent mutably after the snapshot");
         let field = local.replace("    assert!(r.items(active)", "    settings.active = false;\n    assert!(r.items(active)");
@@ -12511,7 +12709,11 @@ mod tests {
 
     #[test]
     fn calls_in_a_nested_fn_body_do_not_poll() {
-        for item in ["fn unused() {\n            probe();\n        }", "fn unused<F: Fn(u8)>(f: F) -> u8 {\n            probe()\n        }"] {
+        for item in [
+            "fn unused() {\n            probe();\n        }",
+            "fn unused<F: Fn(u8)>(f: F) -> u8 {\n            probe()\n        }",
+            "fn unused() -> [u8; 1] {\n            [probe()]\n        }",
+        ] {
             let src = format!(
                 "fn wait() {{\n    let t0 = Instant::now();\n    while t0.elapsed() < D {{\n        {item}\n        thread::sleep(D);\n    }}\n}}\n"
             );
@@ -12530,12 +12732,15 @@ mod tests {
             "#[test]\nfn t() {\n    let shown = Kind::A.to_string();\n    assert_eq!(shown, \"a\");\n}\n",
             "#[test]\nfn t() {\n    let c: u8 = 5.into();\n    assert_eq!(c, 5);\n}\n",
             "#[test]\nfn t() {\n    let pair = Pair(5, Kind::A);\n    assert_eq!(pair.1.to_string(), \"a\");\n}\n",
+            "#[test]\nfn t() {\n    let xs = [Input { n: 5 }];\n    assert_eq!(xs[0].len(), 5);\n}\n",
+            "#[test]\nfn t() {\n    let xs = [[Input { n: 5 }]];\n    assert_eq!(xs[0][0].len(), 5);\n}\n",
         ] {
             assert_eq!(only("fixture-only", src), [], "{src}");
         }
         for src in [
             "#[test]\nfn t() {\n    let name = \"x\".to_string();\n    assert_eq!(name, \"x\");\n}\n",
             "#[test]\nfn t() {\n    let xs = vec![Input { n: 5 }];\n    assert_eq!(xs.len(), 1);\n}\n",
+            "#[test]\nfn t() {\n    let xs = [[1, 2]];\n    assert_eq!(xs[0].len(), 2);\n}\n",
             "#[test]\nfn t() {\n    let input = Input { n: 5 };\n    assert_eq!(input.n.to_string(), \"5\");\n}\n",
             "#[test]\nfn t() {\n    let pair = Pair(5, Kind::A);\n    assert_eq!(pair.0.to_string(), \"5\");\n}\n",
         ] {
