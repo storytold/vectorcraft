@@ -4055,7 +4055,8 @@ and does not read `Symbol.toStringTag`.
 
 A `.js` script, and a `.jsx` file or a `source` string run with `module: true`, also read async functions and `await` as ECMA-262 2017 section 25.5 defines them
 (https://262.ecma-international.org/8.0/#sec-async-function-objects): `async function` declarations and expressions,
-async arrow functions and async methods in object literals. A call returns a `Promise` that the function's `return`
+async arrow functions and async methods in object literals. A module also exports async function declarations
+(`export async function f() {}`, and `export default async function` with or without a name). A call returns a `Promise` that the function's `return`
 resolves and an uncaught exception rejects. `await` suspends the function until its operand settles, and the function
 goes on in a promise job with the value, or with the rejection thrown at the `await`, so `try`, `catch` and `finally`
 work around it. Async functions cannot be called with `new` and have no `prototype` property. `AsyncFunction` is
