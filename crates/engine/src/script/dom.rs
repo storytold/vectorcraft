@@ -18,7 +18,8 @@
 //!
 //! Collections are counted from 0, and `pageItems` lists art topmost first, as
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/CMYKColor/> reads the frontmost path as
-//! `pathItems[0]`. A collection read with a name, `pageItems["name"]`, gives the object `getByName`
+//! `pathItems[0]`; the `layers` module gives the order of a layer's, a group's and a compound
+//! path's lists. A collection read with a name, `pageItems["name"]`, gives the object `getByName`
 //! gives, and a script may name the application's members without `app.`, as
 //! <https://ai-scripting.docsforadobe.dev/scriptingJavascript/objectReferences/> describes; here
 //! that holds for `activeDocument`, `documents` and `selection`. `documents[0]` is the active
@@ -99,6 +100,7 @@ use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
 mod clipboard;
 mod images;
+pub(super) mod layers;
 mod matrix;
 pub mod preferences;
 mod print;
@@ -182,6 +184,14 @@ pub(super) enum Coords {
 const DOCUMENT_COORDS: &str = "CoordinateSystem.DOCUMENTCOORDINATESYSTEM";
 const ARTBOARD_COORDS: &str = "CoordinateSystem.ARTBOARDCOORDINATESYSTEM";
 
+#[cfg(test)]
+thread_local! {
+    /// How many nodes the layer lists of `Layers` objects have looked at on this thread.
+    pub(crate) static LAYER_SCANS: Cell<u64> = const { Cell::new(0) };
+    /// How many lists of art the art collections have built on this thread.
+    pub(crate) static ART_SCANS: Cell<u64> = const { Cell::new(0) };
+}
+
 /// What the object model keeps for one run: its coordinate system, the lists of page items and the
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
@@ -219,6 +229,21 @@ pub(super) struct State {
     editing: Cell<Option<Item>>,
     locked: RefCell<Vec<LockedList>>,
     saving: Cell<bool>,
+    /// The last [`layers::ART_LISTS`] lists of art [`layers`]' collections gave, least recently
+    /// used first, each kept while its document is unchanged.
+    art: RefCell<Vec<layers::ArtList>>,
+    /// The last [`layers::ART_LISTS`] lists of layers `Layers` objects gave, least recently used
+    /// first, each kept while its document is unchanged.
+    layers: RefCell<Vec<layers::LayerList>>,
+    /// The uids of the documents whose active artboard `setActiveArtboardIndex` changed.
+    pub(super) active_artboards: RefCell<Vec<u64>>,
+    /// Each document's uid and revert generation when `setActiveArtboardIndex` last chose it.
+    pub(super) chosen_artboards: RefCell<Vec<(u64, u64)>>,
+    /// Each open document's uid and the index of its active artboard when the run started.
+    pub(super) boards_at_start: Vec<(u64, usize)>,
+    /// Each document made during the run whose active artboard `setActiveArtboardIndex` chose,
+    /// with the index it chose the first time.
+    pub(super) boards_chosen_in_new: RefCell<Vec<(u64, usize)>>,
     /// `app.userInteractionLevel` ([`save_open`]).
     save_options: save_open::State,
     /// The print option objects ([`print`]).
@@ -236,9 +261,9 @@ pub(super) struct State {
 }
 
 impl State {
-    /// The state of a run whose heap is `heap_bytes`.
-    pub(super) fn new(heap_bytes: usize) -> Self {
-        Self { preset_limit: heap_bytes as u64, ..Self::default() }
+    /// The state of a run that starts with the documents `docs` open and whose heap is `heap_bytes`.
+    pub(super) fn new(docs: &[DocState], heap_bytes: usize) -> Self {
+        Self { boards_at_start: docs.iter().map(|st| (st.uid, active_artboard(st))).collect(), preset_limit: heap_bytes as u64, ..Self::default() }
     }
 
     /// Whether a call's own savepoint is open: its commands take none of their own.
@@ -445,7 +470,7 @@ pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo
 }
 
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
-/// the check that a document, page item, path point or text range `this` is still there.
+/// the check that a document, layer, page item, path point or text range `this` is still there.
 /// `hasOwnProperty` is false for it, so a script that checks for the member first skips it, and
 /// `reflect` leaves it out.
 pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
@@ -458,7 +483,10 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
             "Document" => {
                 doc_of(&h, arg(&a, 0), "Document")?;
             }
-            "PageItem" | "PathItem" | "TextFrame" | "PlacedItem" | "RasterItem" => {
+            "Layer" => {
+                layers::layer_of(&h, arg(&a, 0))?;
+            }
+            c if c == "PageItem" || ITEM_CLASSES.contains(&c) => {
                 item_of(&h, arg(&a, 0))?;
             }
             "PathPoint" => {
@@ -926,14 +954,27 @@ fn on_doc<T>(
     keep_selection: bool,
     f: impl FnOnce(&Host) -> std::result::Result<T, HostError>,
 ) -> std::result::Result<T, HostError> {
-    atomically(h, |h| on_doc_steps(h, uid, keep_selection, f))
+    on_doc_layer(h, uid, keep_selection, true, f)
 }
 
-/// The steps of [`on_doc`].
+/// [`on_doc`], with `keep_layer` false for `f`s that choose the current layer (`layers.add()`,
+/// `activeLayer = layer`): the selection is put back, and the layer `f` left current stays current.
+fn on_doc_layer<T>(
+    h: &Host,
+    uid: u64,
+    keep_selection: bool,
+    keep_layer: bool,
+    f: impl FnOnce(&Host) -> std::result::Result<T, HostError>,
+) -> std::result::Result<T, HostError> {
+    atomically(h, |h| on_doc_steps(h, uid, keep_selection, keep_layer, f))
+}
+
+/// The steps of [`on_doc_layer`].
 fn on_doc_steps<T>(
     h: &Host,
     uid: u64,
     keep_selection: bool,
+    keep_layer: bool,
     f: impl FnOnce(&Host) -> std::result::Result<T, HostError>,
 ) -> std::result::Result<T, HostError> {
     let (index, active, before, layer, activated) = {
@@ -947,6 +988,12 @@ fn on_doc_steps<T>(
         command(h, "document.activate", &json!({"index": index}))?;
     }
     let r = f(h);
+    let layer = if keep_layer {
+        layer
+    } else {
+        let s = h.session.borrow();
+        s.active().filter(|st| st.uid == uid).map_or(layer, |st| (st.active_layer, st.highlighted_rows()))
+    };
     let mut restored = Ok(());
     if keep_selection {
         let doc = {
@@ -2169,22 +2216,35 @@ fn items_doc(h: &Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
 }
 
 fn items_length(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a, "PageItems") {
+        return layers::scoped_length(h, a);
+    }
     let doc = items_doc(h, a)?;
     let n = with_doc(h, doc, |_, st| page_items(h, st).map(|ids| ids.len()))?;
     Ok(num(float(n as u64)))
 }
 
 fn items_typename(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a, "PageItems") {
+        return layers::scoped_typename(h, a);
+    }
     items_doc(h, a)?;
     Ok(text("PageItems"))
 }
 
 fn items_to_string(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a, "PageItems") {
+        layers::scoped_typename(h, a)?;
+        return Ok(text("[PageItems]"));
+    }
     items_doc(h, a)?;
     Ok(text("[PageItems]"))
 }
 
 fn items_parent(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a, "PageItems") {
+        return layers::scoped_parent(h, a);
+    }
     let doc = items_doc(h, a)?;
     Ok(doc_ref(h, doc.uid))
 }
@@ -2204,6 +2264,9 @@ fn position(n: f64) -> Option<usize> {
 /// number but not an array index, such as `-1` or `1.5`, reaches the indexer as a number and is
 /// looked up as that name, giving `undefined` when no object has it.
 fn items_at(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a, "PageItems") {
+        return layers::scoped_at(h, a);
+    }
     let doc = items_doc(h, a)?;
     match arg(a, 1) {
         Data::String(_) => match items_by_name(h, a) {
@@ -2227,6 +2290,9 @@ fn item_at(h: &Host, doc: Doc, i: usize) -> Answer {
 }
 
 fn items_by_name(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a, "PageItems") {
+        return layers::scoped_by_name(h, a);
+    }
     let doc = items_doc(h, a)?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     items_named(h, doc, name)
@@ -2243,6 +2309,9 @@ fn items_named(h: &Host, doc: Doc, name: &str) -> Answer {
 }
 
 fn items_index(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a, "PageItems") {
+        return layers::scoped_index(h, a);
+    }
     match arg(a, 1) {
         Data::String(_) => items_by_name(h, a),
         Data::Number(n) => {
@@ -2260,6 +2329,9 @@ fn items_index(h: &Host, a: &[Data]) -> Answer {
 /// locked object, or one in a hidden or locked layer or group, stops it before anything is deleted,
 /// and so does an object on a locked artboard.
 fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a, "PageItems") {
+        return layers::scoped_remove_all(h, a);
+    }
     let doc = items_doc(h, a)?;
     let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
         let ids = top_items(&st.doc);
@@ -2434,8 +2506,14 @@ fn item_set_locked(h: &Host, a: &[Data]) -> Answer {
     set_props(h, a, |n| n.locked == locked, json!({"locked": locked}))
 }
 
+/// The percentage a page item's or a layer's `opacity` reports for `opacity`, rounded to four
+/// decimals.
+fn reported_opacity(opacity: f32) -> f64 {
+    (f64::from(opacity) * 100.0 * 1e4).round() / 1e4
+}
+
 fn item_opacity(h: &Host, a: &[Data]) -> Answer {
-    read_item(h, a, |_, n| Ok(num((f64::from(n.opacity) * 100.0 * 1e4).round() / 1e4)))
+    read_item(h, a, |_, n| Ok(num(reported_opacity(n.opacity))))
 }
 
 fn item_set_opacity(h: &Host, a: &[Data]) -> Answer {
@@ -2452,7 +2530,7 @@ fn item_set_opacity(h: &Host, a: &[Data]) -> Answer {
     let (now, keeps_other) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         // Only the exact number the getter reports counts as the same opacity.
-        let now = d.node(item.id).map(|n| f64::from(n.opacity) * 100.0).filter(|now| (now * 1e4).round() / 1e4 == v);
+        let now = d.node(item.id).filter(|n| reported_opacity(n.opacity) == v).map(|n| f64::from(n.opacity) * 100.0);
         let keeps_other =
             crate::cmd::graph::series_object_opacity_differs(d, &[item.id]) || crate::cmd::graph::label_object_opacity_differs(d, &[item.id]);
         (now, keeps_other)
@@ -2831,7 +2909,11 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> s
         }
         let (parent, beside) = match how {
             Placement::Top | Placement::Bottom => {
-                if !matches!(t.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+                if matches!(t.kind, NodeKind::Compound { .. }) {
+                    if !d.node(item.id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. })) {
+                        return Err(HostError::Error("a compound path holds only paths".into()));
+                    }
+                } else if !matches!(t.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
                     return Err(HostError::Error(format!("{} cannot hold objects", typename(t).unwrap_or("Layer"))));
                 }
                 (target, None)
@@ -3089,19 +3171,6 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
-fn layer_name(h: &Host, a: &[Data]) -> Answer {
-    let Some(handle) = handle_of(arg(a, 0), "Layer") else { return Err(HostError::Type("this is not a Layer".into())) };
-    let [run, uid, _, _, _] = handle.as_slice() else { return Err(HostError::Type("this is not a Layer".into())) };
-    find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
-    let (doc, id) = node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
-    with_doc(h, doc, |_, st| st.doc.node(id).map(|n| text(n.name.clone().unwrap_or_default())).ok_or_else(|| HostError::Error(STALE_ITEM.into())))
-}
-
-fn layer_typename(h: &Host, a: &[Data]) -> Answer {
-    layer_name(h, a)?;
-    Ok(text("Layer"))
-}
-
 /// `toString()` of an object with a name: `[Class name]`, `[PathItem ]` for an object with no name.
 fn named_text(class: &str, name: Answer) -> Answer {
     match name? {
@@ -3116,10 +3185,6 @@ fn item_to_string(h: &Host, a: &[Data]) -> Answer {
 
 fn doc_to_string(h: &Host, a: &[Data]) -> Answer {
     named_text("Document", doc_name(h, a))
-}
-
-fn layer_to_string(h: &Host, a: &[Data]) -> Answer {
-    named_text("Layer", layer_name(h, a))
 }
 
 /// `toString()` of an object without a name: `[Class]`.
@@ -3316,7 +3381,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     document.extend(defaults::document_members(l));
     document.extend(text::styles::doc_members(l));
-    document.extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer"].into_iter().map(|m| later(l, "Document", m)));
+    document.extend(["swatches", "symbols"].into_iter().map(|m| later(l, "Document", m)));
+    document.extend(layers::document_members(l));
     document.extend(variables::document_members(l));
     document.extend(save_open::document_members(l));
     document.extend(print::document_members(l));
@@ -3355,7 +3421,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         named(vec![
             ("typename", get(l, items_typename), typed("string")),
             ("length", get(l, items_length), typed("number")),
-            ("parent", get(l, items_parent), typed("Document")),
+            ("parent", get(l, items_parent), typed("*")),
             ("index", method(l, items_index), returns("PageItem", &[("itemKey", "*")])),
             ("getByName", method(l, items_by_name), returns("PageItem", &[("name", "string")])),
             ("removeAll", method(l, items_remove_all), returns("undefined", &[])),
@@ -3459,28 +3525,18 @@ fn classes(link: &Link) -> Vec<HostClass> {
             ),
         ),
     ]);
+    page_item.extend(layers::page_item_members(l));
     page_item.extend(
-        [
-            "artworkKnockout",
-            "isIsolated",
-            "layer",
-            "pixelAligned",
-            "sliced",
-            "uRL",
-            "uuid",
-            "wrapInside",
-            "wrapOffset",
-            "wrapped",
-            "bringInPerspective",
-        ]
-        .into_iter()
-        .map(|m| later(l, "PageItem", m)),
+        ["artworkKnockout", "isIsolated", "pixelAligned", "sliced", "uRL", "uuid", "wrapInside", "wrapOffset", "wrapped", "bringInPerspective"]
+            .into_iter()
+            .map(|m| later(l, "PageItem", m)),
     );
     page_item.extend(variables::page_item_members(l));
     classes.push(class("PageItem", None, page_item, None));
     let own = |c: &&&str| **c == "TextFrame" || images::CLASSES.contains(c) || tracing::CLASSES.contains(c);
     classes.extend(ITEM_CLASSES.iter().filter(|c| !own(c)).map(|c| {
-        let mut members = variables::item_members(l, c);
+        let mut members = layers::members(c, l);
+        members.extend(variables::item_members(l, c));
         if *c == "PathItem" {
             members.extend(paths::path_item_members(l));
         }
@@ -3490,21 +3546,12 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(colors::classes(l));
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));
+    classes.extend(layers::classes(l));
     classes.extend(images::classes(l));
     tracing::add_trace(&mut classes, l);
     classes.extend(tracing::classes(l));
     classes.extend(save_open::classes(l));
     classes.extend(print::classes(l));
-    classes.push(class(
-        "Layer",
-        None,
-        named(vec![
-            ("typename", get(l, layer_typename), typed("string")),
-            ("name", get(l, layer_name), typed("string")),
-            ("toString", method(l, layer_to_string), returns("string", &[])),
-        ]),
-        None,
-    ));
     classes.extend(tags::classes(l));
     classes
 }
