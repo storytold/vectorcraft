@@ -554,6 +554,12 @@ impl From<Vec<Anchor>> for Anchors {
     }
 }
 
+impl From<&[Anchor]> for Anchors {
+    fn from(s: &[Anchor]) -> Self {
+        Self::from(s.to_vec())
+    }
+}
+
 impl<const N: usize> From<[Anchor; N]> for Anchors {
     fn from(s: [Anchor; N]) -> Self {
         Self::from(Vec::from(s))
@@ -887,22 +893,26 @@ mod tests {
         assert_eq!(before.pairs_not_shared(&moved).count(), 10_000);
     }
 
-    /// The table bytes take in both tables: at least what the chunk table and the running totals
-    /// hold, and at most what they have reserved. A short list has no running totals; a list split
-    /// unevenly by an insert has both.
+    /// The table bytes are what the chunk table and the running totals have reserved, which is at
+    /// least what they hold. A short list has no running totals; a list split unevenly by an insert
+    /// has both, and spare capacity in either table counts.
     #[test]
     fn table_bytes_count_the_chunk_table_and_the_running_totals() {
         let (chunk, total) = (size_of::<Arc<Vec<Anchor>>>(), size_of::<usize>());
-        let within = |a: &Anchors| {
+        let reserved = |a: &Anchors| {
             let held = a.chunks.len() * chunk + a.ends.len() * total;
             let reserved = a.chunks.capacity() * chunk + a.ends.capacity() * total;
-            (held..=reserved).contains(&a.table_bytes())
+            assert!(held <= reserved);
+            a.table_bytes() == reserved
         };
         let short = Anchors::from(line(5));
-        assert!(short.ends.is_empty() && within(&short), "{}", short.table_bytes());
+        assert!(short.ends.is_empty() && reserved(&short), "{}", short.table_bytes());
         let mut uneven = Anchors::from(line(CHUNK));
         uneven.insert(10, Anchor::corner(Point::ZERO));
         assert!(uneven.chunks.len() == 2 && uneven.ends.len() == 2, "{:?}", uneven.ends);
-        assert!(within(&uneven), "{}", uneven.table_bytes());
+        uneven.chunks.reserve(8);
+        uneven.ends.reserve(8);
+        assert!(uneven.chunks.capacity() > uneven.chunks.len() && uneven.ends.capacity() > uneven.ends.len());
+        assert!(reserved(&uneven), "{}", uneven.table_bytes());
     }
 }
