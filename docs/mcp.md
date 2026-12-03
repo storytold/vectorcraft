@@ -3184,13 +3184,17 @@ through `$`:
   object. VectorCraft's own rules for them: offsets, angles and matrices have Y up whatever `app.coordinateSystem` is,
   so `translate(0, 10)` moves the object up and a positive angle turns it counterclockwise. `rotate`, `resize` and
   `transform` act about the center of the geometric bounds unless a `Transformation` value names another point of
-  them; `Transformation.DOCUMENTORIGIN` is the bottom-left corner of the first artboard. Positions and gradients
-  default to `true` and patterns to the Transform Pattern Tiles preference. Fill and stroke patterns with different
+  them; `Transformation.DOCUMENTORIGIN` is the bottom-left corner of the first artboard. A path without points takes
+  any of them about any point named. `Transformation.DOCUMENTORIGIN` still uses the first artboard's bottom-left
+  corner; other named points use the origin. Its linked opacity mask, strokes, effects and patterns transform with
+  the same options. Positions and gradients default to `true` and patterns to the Transform Pattern Tiles
+  preference. Fill and stroke patterns with different
   values, and gradients different from positions, counting the defaults of arguments left out, throw an error that
   says they are not available yet.
   `changeLineWidths` is 100 (the default; stroke weights stay) or the transformation's own scale in percent, the
-  square root of the area it scales by (stroke weights and effects scale with it). `resize` on a path also takes any
-  other percent from 0 to 100000, which sets the stroke weight to that percent of what it was (through `stroke.set`,
+  square root of the area it scales by (stroke weights and effects scale with it; the scale and every stroke layer's
+  resulting weight on a path must stay finite, and a weight that would pass 1000 points throws). `resize` on a path
+  also takes any other percent from 0 to 100000, which sets the stroke weight to that percent of what it was (through `stroke.set`,
   at most 1000 points). On a member of a compound path or compound shape, the compound's stroke weight follows the
   percent through `stroke.set`; when the percent is the resize's own scale, the member's own strokes and effects also
   scale with it. `transform` with `changeLineWidths` at the matrix's own scale sets the compound's stroke weight the
