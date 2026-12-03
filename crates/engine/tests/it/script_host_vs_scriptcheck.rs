@@ -245,6 +245,13 @@ const INSIDE: &[(&str, &str)] = &[
          PDFOverprint PDFPrintAllowedEnum PDFTrimMarkWeight PDFXStandard PageMarksTypes SVGCSSPropertyLocation SVGDTDVersion \
          SVGDocumentEncoding SVGFontSubsetting SVGFontType SaveOptions UserInteractionLevel",
     ),
+    ("", "AutoCADColors AutoCADCompatibility AutoCADExportFileFormat AutoCADExportOption AutoCADRasterFormat AutoCADUnit"),
+    ("AutoCADColors.", "Max16Colors Max256Colors Max8Colors TrueColors"),
+    ("AutoCADCompatibility.", "AutoCADRelease13 AutoCADRelease14 AutoCADRelease15 AutoCADRelease18 AutoCADRelease21 AutoCADRelease24"),
+    ("AutoCADExportFileFormat.", "DWG DXF"),
+    ("AutoCADExportOption.", "MaximizeEditability PreserveAppearance"),
+    ("AutoCADRasterFormat.", "JPEG PNG"),
+    ("AutoCADUnit.", "Centimeters Inches Millimeters Picas Pixels Points"),
     ("ColorConversion.", "COLORCONVERSIONREPURPOSE COLORCONVERSIONTODEST None"),
     (
         "ColorDestination.",
@@ -283,7 +290,7 @@ const INSIDE: &[(&str, &str)] = &[
     ),
     ("EPSPostScriptLevelEnum.", "LEVEL2 LEVEL3"),
     ("EPSPreview.", "BWTIFF COLORTIFF None TRANSPARENTCOLORTIFF"),
-    ("ExportType.", "AutoCAD FLASH GIF JPEG PNG24 PNG8 SVG TIFF"),
+    ("ExportType.", "AUTOCAD AutoCAD FLASH GIF JPEG PNG24 PNG8 SVG TIFF"),
     ("PDFBoxType.", "PDFARTBOX PDFBLEEDBOX PDFBOUNDINGBOX PDFCROPBOX PDFMEDIABOX PDFTRIMBOX"),
     ("PDFCompatibility.", "ACROBAT4 ACROBAT5 ACROBAT6 ACROBAT7 ACROBAT8"),
     ("PDFOverprint.", "DISCARDPDFOVERPRINT PRESERVEPDFOVERPRINT"),
@@ -523,8 +530,8 @@ const INSIDE: &[(&str, &str)] = &[
 /// rasterize and image capture option classes.
 const BARE_CLASSES: &str = "BlendItem CMYKColor CompoundPathItem EnvelopeItem GradientColor GraphItem GrayColor GroupItem \
      IntertwineItem LabColor MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor SymbolItem \
-     cmykColor EPSSaveOptions ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions \
-     ImageCaptureOptions RasterizeOptions";
+     cmykColor EPSSaveOptions ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions \
+     PDFSaveOptions ImageCaptureOptions RasterizeOptions";
 
 /// The name the checker does not read, which also stands for its members: `vc` is VectorCraft's
 /// own API, and what `vc.run` does depends on the command it runs.

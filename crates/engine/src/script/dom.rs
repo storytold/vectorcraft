@@ -3194,7 +3194,9 @@ pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(),
     for (name, members) in
         ENUMS.iter().chain(save_open::ENUMS).chain(print::ENUMS).chain(raster_capture::ENUMS).chain(images::ENUMS).chain(tracing::ENUMS)
     {
-        let items = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
+        let mut items: Vec<_> = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
+        let aliases = save_open::ALIASES.iter().filter(|(e, _, _)| e == name);
+        items.extend(aliases.map(|(_, alias, m)| (alias.to_string(), HostItem::Value(text(format!("{name}.{m}"))))));
         realm.define_host_object(name, items)?;
     }
     let blend_modes = BLEND_MODES.iter().map(|(m, _)| (m.to_string(), HostItem::Value(text(format!("BlendModes.{m}"))))).collect();
