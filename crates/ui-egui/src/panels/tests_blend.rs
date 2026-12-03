@@ -295,3 +295,74 @@ fn an_unfinished_steps_or_distance_value_does_not_reach_another_blend() {
     p.key(Key::Enter, Modifiers::NONE);
     assert_eq!(spacings(&p), (BlendSpacing::Distance(10.0), BlendSpacing::Distance(1.0)), "b takes 1 pt, not 3+1");
 }
+
+#[test]
+fn an_unfinished_ramp_or_shift_value_does_not_reach_another_blend() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    // Two blends with a spine and the same Ramp and Shift; typing starts on `a`, and `b` is selected before the value
+    // is finished.
+    let (mut app, a, b) = two_blends(json!({"smooth": true, "orientation": "path"}));
+    app.run("object.blend.options", json!({"ramp": 30, "colorShift": 30})).unwrap();
+    let mut p = Panel::new(app, show);
+    for name in ["Ramp:", "Shift:"] {
+        let value = |s: &BlendSpec| if name == "Ramp:" { s.ease.ramp * 100.0 } else { s.color_shift };
+        p.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+        p.frame();
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("3+");
+        p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+        p.frame();
+        assert_ne!(p.value_role(name, Role::SPIN_BUTTON).as_deref(), Some("3+"), "{name} drops the value typed for a");
+        p.type_text("1");
+        p.key(Key::Enter, Modifiers::NONE);
+        let (at_a, at_b) = {
+            let app = p.app();
+            (value(&spec(&app, a)), value(&spec(&app, b)))
+        };
+        assert!((at_a - 30.0).abs() < 1e-9 && (at_b - 1.0).abs() < 1e-9, "{name}: a keeps 30, b takes 1, not 3+1: {at_a} {at_b}");
+    }
+}
+
+#[test]
+fn an_unfinished_steps_value_stays_with_its_blend_and_document() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    // The same document built twice: the second document's blend has the same id and the same steps as the first's.
+    let (mut app, id) = blended();
+    app.run("object.blend.options", json!({"spacing": "steps", "steps": 5})).unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let other = NodeId(app.run("object.blend.make", json!({"spacing": "steps", "steps": 5})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(other, id, "both documents' blends have the same id");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let mut p = Panel::new(app, show);
+    let steps = |p: &mut Panel, index: u64| {
+        p.app().run("document.activate", json!({"index": index})).unwrap();
+        spec(&p.app(), id).spacing
+    };
+    let unfinished = |p: &mut Panel| {
+        p.click_role("Steps:", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("3+");
+    };
+
+    // With the selection and the document unchanged, the value typed so far is kept: 3+1 gives 4.
+    unfinished(&mut p);
+    p.frame();
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Steps(4), "an unchanged target keeps the typed value");
+    p.app().run("object.blend.options", json!({"spacing": "steps", "steps": 5})).unwrap();
+
+    // Another document with the same selection drops it.
+    unfinished(&mut p);
+    p.app().run("document.activate", json!({"index": 1})).unwrap();
+    p.frame();
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!((steps(&mut p, 0), steps(&mut p, 1)), (BlendSpacing::Steps(5), BlendSpacing::Steps(1)), "the other document takes 1 step");
+}

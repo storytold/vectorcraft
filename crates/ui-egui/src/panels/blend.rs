@@ -82,7 +82,8 @@ fn spacing_params(mode: &str, steps: f64, distance: f64) -> Value {
 
 /// The Ramp or Shift slider: `key` of `object.blend.options` as a percentage over `range`. A drag
 /// previews the selected blends and its release records one undo step; a change without a drag,
-/// from the keyboard, records one at once.
+/// from the keyboard, records one at once. A value typed into its field and not yet committed is
+/// dropped when the [`EditTarget`] changes.
 fn percent_slider(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
@@ -92,19 +93,25 @@ fn percent_slider(
     range: RangeInclusive<f64>,
     on: bool,
 ) {
+    let target = edit_target(app);
     Field::new(label).enabled(on).show(ui, |ui, _| {
         let shown = value.unwrap_or(0.0).clamp(*range.start(), *range.end());
-        let out =
-            SliderField::new(label, Bind::given(shown), range.clone()).layout(SliderFieldLayout::Inline).unit("%").step(1.0).enabled(on).show(ui);
+        let out = SliderField::new(label, Bind::given(shown), range.clone())
+            .layout(SliderFieldLayout::Inline)
+            .unit("%")
+            .step(1.0)
+            .enabled(on)
+            .edit_target(&target)
+            .show(ui);
         apply_edits(app, &out.edit, EditPath::Preview, |app, v, phase| {
             crate::panels::live_run(app, "Blend Options", "object.blend.options", json!({ key: *v }), phase);
         });
     });
 }
 
-/// What the Steps and Distance fields edit, as their edit target: the document, how many times File › Revert replaced
+/// What the Steps, Distance, Ramp and Shift fields edit, as their edit target: the document, how many times File › Revert replaced
 /// its content, the selected objects (or the object targeted in the Layers panel) and the selected symbol part. A
-/// field drops an unfinished value when this changes, even where the new blend has the same spacing.
+/// field drops an unfinished value when this changes, even where the new blend has the same value.
 type EditTarget = Option<(u64, u64, Vec<NodeId>, Option<(NodeId, Vec<u32>)>)>;
 
 /// The [`EditTarget`] of the active document.
