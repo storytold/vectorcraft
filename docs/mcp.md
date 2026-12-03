@@ -1578,7 +1578,8 @@ Targa), `background` (`transparent`, `white`, `black` or `"#rrggbb"`; `#rrggbbaa
 snapped to pixels) and, for PNG, `interlaced`. `width` or `height` sets the size of each file in pixels: each artboard
 (with `useArtboards`, each file), `rect` or art bounds gets the scale that makes it that wide or high, within 0.01–64
 pixels per point, and the file stores the resolution that results, as with `ppi`. `width` wins over `height`, and
-either one wins over `ppi` and `scale`. A value that is not a positive number is refused. Export for Screens rows keep
+either one wins over `ppi` and `scale`. A value that is not a positive number is refused. CLI `run --export` and
+`convert` pass `--width N`, `--height N` and `--background V` on as these options for raster outputs. Export for Screens rows keep
 their own size (`scale: "512w"`).
 
 WebP is lossless by default (`lossless: true`). `{"format": "webp", "lossless": false, "quality": 60}` writes a lossy
