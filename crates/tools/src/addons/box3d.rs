@@ -35,6 +35,11 @@ fn default_pie() -> (f64, f64) {
     (0.0, 360.0)
 }
 
+/// A polygon's sides or a star's points read from a file, clamped as the tools clamp them.
+fn de_sides<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    u32::deserialize(d).map(|n| n.clamp(2, 1000))
+}
+
 /// Parse an [`EllipseMode`] from a command or tool option string (`"slice"`/`"pie"`, `"arc"`/`"open"`,
 /// `"chord"`, `"whole"`/`"full"`/`"closed"`).
 pub fn parse_arc_mode(s: &str) -> Option<EllipseMode> {
@@ -86,6 +91,9 @@ pub enum CustomShape {
     },
     Polygon {
         radius: f64,
+        /// Sides, or a star's points: 2–1000, as the Polygon and Star tools give them; a file's
+        /// count is clamped when read.
+        #[serde(deserialize_with = "de_sides")]
         sides: u32,
         xf: Affine,
         #[serde(default)]
@@ -184,7 +192,7 @@ impl CustomShape {
             {
                 Some(LiveShape::Polygon {
                     radius: *radius,
-                    sides: *sides,
+                    sides: (*sides).clamp(3, 1000),
                     xf: *xf,
                     radii: radii.clone(),
                     kinds: kinds.clone(),
@@ -211,7 +219,7 @@ impl CustomShape {
                 Some(LiveShape::Star {
                     r1: *radius,
                     r2: (*radius * ratio.clamp(0.01, 1.0)).max(0.01),
-                    points: *sides,
+                    points: (*sides).clamp(2, 1000),
                     xf: *xf,
                     radii: radii.clone(),
                     kinds: kinds.clone(),
@@ -804,5 +812,48 @@ impl Tool for Box3dTool {
             "cornerSymmetry" | "polyIsStar" | "clockwise" | "parallelX" | "parallelY" | "parallelZ" => c::boolean(key, v),
             _ => Err(c::unknown(key)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_back(spoke_ratio: Option<f64>, sides: u64) -> CustomShape {
+        let shape = CustomShape::Polygon {
+            radius: 10.0,
+            sides: 5,
+            xf: Affine::IDENTITY,
+            radii: vec![],
+            kinds: vec![],
+            radii_relative: false,
+            spoke_ratio,
+            rounded: 0.0,
+            randomized: 0.0,
+            pie: (0.0, 360.0),
+            arc_mode: EllipseMode::Whole,
+        };
+        let mut v = serde_json::to_value(&shape).unwrap_or_default();
+        v["sides"] = json!(sides);
+        serde_json::from_value(v).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn a_file_point_count_is_clamped_as_the_tools_clamp_it() {
+        let star = read_back(Some(0.5), u64::from(u32::MAX));
+        let CustomShape::Polygon { sides, .. } = &star else { panic!("a polygon") };
+        assert_eq!(*sides, 1000);
+        let CustomShape::Polygon { sides, .. } = read_back(None, 0) else { panic!("a polygon") };
+        assert_eq!(sides, 2);
+        let Some(LiveShape::Star { points, .. }) = star.to_live_shape() else { panic!("a live star") };
+        assert_eq!(points, 1000);
+        assert_eq!(star.to_path().anchor_count(), 2000);
+        let polygon = read_back(None, u64::from(u32::MAX));
+        let Some(LiveShape::Polygon { sides, .. }) = polygon.to_live_shape() else { panic!("a live polygon") };
+        assert_eq!(sides, 1000);
+        let Some(LiveShape::Polygon { sides, .. }) = read_back(None, 0).to_live_shape() else { panic!("a live polygon") };
+        assert_eq!(sides, 3);
+        let Some(LiveShape::Star { points, .. }) = read_back(Some(0.5), 0).to_live_shape() else { panic!("a live star") };
+        assert_eq!(points, 2);
     }
 }
