@@ -726,12 +726,8 @@ impl Disk {
             Err(ScriptRead::Refused | ScriptRead::TooLarge) => return Err(ACCESS_DENIED),
             Err(ScriptRead::Failed(_)) => return Err(READ_FAILED),
         };
-        let meta = std::fs::metadata(&real).map_err(|_| READ_FAILED)?;
-        if !meta.is_file() {
+        if !std::fs::metadata(&real).map_err(|_| READ_FAILED)?.is_file() {
             return Err(NOT_REGULAR);
-        }
-        if meta.len() > MAX_OPEN_BYTES {
-            return Err(OPEN_TOO_LARGE);
         }
         Ok(real)
     }

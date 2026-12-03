@@ -1091,6 +1091,10 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
     }
     // The command opens the given path; a real path that is not valid UTF-8 is still refused.
     let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
+    // The document's size is read before any of it is; a placed image keeps its own limit and message.
+    if std::fs::metadata(&real).is_ok_and(|m| m.len() > super::super::files::MAX_OPEN_BYTES) {
+        return Err(refused(super::super::files::OPEN_TOO_LARGE, path));
+    }
     plain(real)?;
     p.insert("path".into(), json!(plain(std::path::PathBuf::from(path))?));
     let r = crate::cmd::fileio::with_read_limit(super::super::files::MAX_OPEN_BYTES as usize, || {
