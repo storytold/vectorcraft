@@ -587,7 +587,7 @@ impl VectorcraftApp {
         // asks for its frames, and a run that waits for the person goes on at their next input. An
         // event that waits for an open undo group asks for no frame; the pass that ends the group
         // asks for the next one (`ui_frame`).
-        if self.session.script_palette_can_start() {
+        if crate::script_palettes::can_start(self) {
             ctx.request_repaint();
         }
         if self.session.script_running()
@@ -828,7 +828,7 @@ impl VectorcraftApp {
         }
         menus::native::sync(self, &ctx);
         // A palette event that waited for an undo group this pass ended starts its run next frame.
-        if self.session.script_palette_can_start() {
+        if crate::script_palettes::can_start(self) {
             ctx.request_repaint();
         }
         // Only a field's commit in the pass of the press is the one it made.

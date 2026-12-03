@@ -1199,6 +1199,56 @@ fn a_palette_list_change_does_not_run_on_change_once_an_item_s_text_getter_close
 }
 
 #[test]
+fn a_palette_list_change_is_dropped_once_an_item_s_text_getter_disabled_or_hid_the_list() {
+    for disable in ["l.enabled = false;", "l.visible = false;"] {
+        let (mut r, _) = palette_realm(vec![seen_list_change(1.0)]);
+        // The second read of the first item's text, which compares it with the items the person
+        // saw, disables the list.
+        r.run(&format!(
+            "var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; \
+             l.onChange = function () {{ got.push(String(l.selection)); }}; var reads = -1; \
+             Object.defineProperty(l.items[0], 'text', {{get: function () {{ if (reads >= 0 && ++reads == 2) {{ {disable} }} return 'a'; }}}}); \
+             p.show();"
+        ))
+        .unwrap();
+        let e = r.run("reads = 0; try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+        assert_eq!(e, JsValue::String("none".into()), "{disable}");
+        assert_eq!(r.run("[got.join(), String(l.selection)].join()").unwrap(), JsValue::String(",null".into()), "{disable}");
+    }
+}
+
+#[test]
+fn a_palette_click_does_not_turn_over_a_check_box_its_value_getter_disabled() {
+    // Whichever read of `value` disables the box, the click neither sets it nor runs its handler.
+    for read in 1..=4 {
+        let (mut r, _) = palette_realm(vec![palette_event(1.0, click(1))]);
+        r.run(&format!(
+            "var p = new Window('palette'); var c = p.add('checkbox', undefined, 'On'); var clicks = 0, on = false, reads = -1; \
+             Object.defineProperty(c, 'value', {{get: function () {{ if (reads >= 0 && ++reads == {read}) {{ c.enabled = false; }} return on; }}, \
+             set: function (v) {{ on = v; }}}}); c.onClick = function () {{ clicks++; }}; p.show(); reads = 0;"
+        ))
+        .unwrap();
+        r.run("Window.__vcPaletteEvent();").unwrap();
+        let got = r.run(&format!("reads >= {read} ? [clicks, on].join() : 'not read'")).unwrap();
+        assert!(got == JsValue::String("0,false".into()) || (read > 1 && got == JsValue::String("not read".into())), "read {read}: {got:?}");
+    }
+}
+
+#[test]
+fn a_hidden_palette_is_not_described_after_the_run() {
+    let (mut r, calls) = palette_realm(Vec::new());
+    r.run(
+        "var p = new Window('palette', 'T'); p.add('button', undefined, 'Go'); p.show(); p.hide(); \
+         Object.defineProperty(p, 'text', {get: function () { throw new Error('read'); }});",
+    )
+    .unwrap();
+    let updates = |calls: &Calls| calls.borrow().iter().filter(|(n, _)| n == "paletteUpdate").count();
+    let before = updates(&calls);
+    r.refresh_script_ui().expect("a hidden palette's throwing title getter is not read");
+    assert_eq!(updates(&calls), before, "the host is not given a hidden palette's controls");
+}
+
+#[test]
 fn a_palette_event_does_not_run_a_handler_whose_getter_closed_the_palette() {
     let (mut r, calls) = palette_realm(vec![palette_event(1.0, click(1))]);
     r.run(

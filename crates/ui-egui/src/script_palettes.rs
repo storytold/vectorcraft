@@ -464,11 +464,18 @@ pub(crate) fn with_palette<R>(app: &VectorcraftApp, id: u64, f: impl FnOnce(&mut
     with_host(app, |host, _| host.get_mut_by_id::<PaletteWindow>(palette_id(id)).map(f)).flatten()
 }
 
+/// Whether a waiting palette event's run can start now ([`vectorcraft_engine::Session::script_palette_can_start`]):
+/// it also waits while the last run's print jobs wait to be approved or canceled, and asks for no
+/// frame meanwhile.
+pub(crate) fn can_start(app: &VectorcraftApp) -> bool {
+    app.session.script_palette_can_start() && !crate::script_runs::waiting_for_print(app)
+}
+
 /// Starts the run of the oldest waiting palette event when no run is going. → whether one started.
 /// A run that could not begin shows its own error: the last report is an earlier run's. The run
 /// lists the printers it may print to ([`crate::print::script_printers`]), as `script.run` does.
 pub(crate) fn start_next(app: &mut VectorcraftApp) -> bool {
-    if !app.session.script_palette_can_start() {
+    if !can_start(app) {
         return false;
     }
     app.session.script_printers = crate::print::script_printers(app);

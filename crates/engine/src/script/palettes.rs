@@ -172,9 +172,9 @@ impl Palettes {
     pub(crate) fn close(&mut self, id: u64, engine: &str) -> bool {
         let before = self.list.len();
         self.list.retain(|p| !(p.id == id && p.engine == engine));
-        self.waiting.retain(|q| q.palette != id);
         let closed = self.list.len() != before;
         if closed {
+            self.waiting.retain(|q| q.palette != id);
             self.actions.retain(|(p, _)| *p != id);
         }
         closed

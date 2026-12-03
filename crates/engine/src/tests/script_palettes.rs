@@ -581,6 +581,19 @@ fn a_palette_click_during_another_run_runs_after_it() {
 }
 
 #[test]
+fn closing_a_palette_id_in_another_engine_keeps_that_palette_s_waiting_events() {
+    let mut s = one_doc();
+    run_in_app(&mut s, TOOLS);
+    run_in_app(&mut s, "#targetengine other\nvar q = new Window('palette', 'Other'); q.add('button', undefined, 'B'); q.show();");
+    let tools = s.script_palettes().iter().find(|p| p.engine == "tools").expect("the tools palette").id;
+    assert_eq!(s.script_palette_event(tools, UiEvent::Click(1)), Ok(Waiting::Added));
+    assert!(!s.script_palettes.close(tools, "other"), "the other engine has no palette with that id");
+    assert_eq!(s.script_palette_events_waiting(), 1, "the tools palette's click still waits");
+    assert!(s.script_palette_start().expect("the click starts its run").is_ok());
+    assert_eq!(pump(&mut s).unwrap().unwrap()["log"], json!(["click 1"]));
+}
+
+#[test]
 fn double_clicks_while_queued_run_once() {
     let mut s = one_doc();
     run_in_app(&mut s, TOOLS);

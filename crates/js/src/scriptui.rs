@@ -1406,6 +1406,10 @@ fn click_control(i: &mut Interp, c: ObjId, kind: &str) -> JsResult<bool> {
 fn click_control_for(i: &mut Interp, c: ObjId, kind: &str, taker: Taker) -> JsResult<Option<bool>> {
     if kind == "checkbox" {
         let on = i.get_value(&Value::Object(c), &key("value"))?.truthy();
+        // A `value` getter may have disabled or hidden the box, or closed its palette.
+        if taker.is_some() && !takes(i, taker)? {
+            return Ok(None);
+        }
         i.put(c, key("value"), Value::Bool(!on), true)?;
     } else if kind == "radiobutton" {
         i.put(c, key("value"), Value::Bool(true), true)?;
@@ -1791,9 +1795,13 @@ fn close_palette(i: &mut Interp, win: ObjId) -> JsResult<()> {
     Ok(())
 }
 
-/// Gives the host the controls of the palette `win` as they are now, when it shows the palette.
+/// Gives the host the controls of the palette `win` as they are now, when it shows the palette. A
+/// palette that `hide()` hid is not read: `show()` gives its controls when it shows it again.
 fn update_palette(i: &mut Interp, win: ObjId) -> JsResult<()> {
     let Value::Number(id) = slot(i, win, PALETTE_ID)? else { return Ok(()) };
+    if !slot(i, win, SHOWN)?.truthy() {
+        return Ok(());
+    }
     let (desc, ..) = describe(i, win)?;
     let f = host_fn(i, "paletteUpdate")?;
     i.rooted(std::slice::from_ref(&desc), |i| i.call(&f, &Value::Undefined, &[desc.clone(), Value::Number(id)]))?;
@@ -2317,6 +2325,11 @@ fn take_event(i: &mut Interp, win: ObjId, nodes: ObjId, ev: ObjId, event: &str, 
                             // revision nor the palette.
                             if !holds(i, win, c)? {
                                 return Err(error(i, "a palette event names a control the palette no longer holds"));
+                            }
+                            // An item's text getter may have disabled or hidden the list, or a
+                            // group above it: the event is then dropped, as for a click.
+                            if !live_up(i, win, c)? {
+                                return Ok(());
                             }
                             if revised || !same || (n >= 0.0 && n as usize >= items_of(i, c)?.len()) {
                                 return Err(error(i, "a palette's list changed before the person's choice was taken"));

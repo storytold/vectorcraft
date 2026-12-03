@@ -4307,7 +4307,8 @@ the same controls, handlers and limits:
   `#targetengine`, or with `#targetengine main`, `new Window("palette")` throws an `Error` that says to add a
   `#targetengine` line (see [Script engines](#script-engines)).
 - `show()` runs `onShow` and returns `undefined` at once. `hide()` hides the palette, and `show()` shows it again.
-  `close()` runs `onClose` and closes the palette unless `onClose` returns `false`; the close box does the same.
+  While a palette is hidden, `script.palettes` lists its controls as they were when it was hidden; `show()` gives
+  the controls as they are then. `close()` runs `onClose` and closes the palette unless `onClose` returns `false`; the close box does the same.
   A palette also closes when `script.engine.drop` drops its engine, when its engine ends with an internal error,
   and when the session ends. The palette shows its controls as `show()`, `add()`, each event's handlers and each
   run of its engine leave them; a run that a limit or `script.stop` ended can leave it showing them as they were.
