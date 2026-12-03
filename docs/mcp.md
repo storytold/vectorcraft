@@ -14401,7 +14401,9 @@ In the app, Edit › Find and Replace… opens a dialog that stays open (kind `f
 fields, Match Case, Find Whole Word, Search Backwards, Check Hidden Layers and Check Locked Layers, and Find, Replace,
 Replace & Find, Replace All and Done. Its fields are `find`, `replace`, `matchCase`, `wholeWord`, `backwards`,
 `hiddenLayers`, `lockedLayers` and `action`; `ui.dialog.confirm` runs the `action`: `find` (the default), `replace`,
-`replaceFind`, `replaceAll` or `done`, which closes the dialog. The dialog shows the match found in its line of text
+`replaceFind`, `replaceAll` or `done`, which closes the dialog. It refuses an `action` whose button the open tab does
+not show: `find` runs on the Find and Replace tabs, `replace`, `replaceFind` and `replaceAll` on the Replace tab, and
+`done` on every tab. The dialog shows the match found in its line of text
 with its place among the matches. Replace and Replace & Find change a match that Find reached with the Find text and
 the options as they are now, and find one otherwise. Enter runs Find. Edit › Find Next goes on from the dialog's last
 search while the dialog is closed, and opens the dialog when there has been none. A place the search reached in one
