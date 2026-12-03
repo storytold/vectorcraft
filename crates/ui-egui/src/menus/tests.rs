@@ -165,13 +165,10 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
 }
 
 /// An app with a new document whose installed fonts are cataloged, after the frames that build its first menus and the
-/// window's keymap. It runs in a process of its own ([`crate::testing::in_own_process`]): the menus' key holds the
-/// installed plug-ins' revision and the fonts' generation, which are the whole process's, so a plug-in that another test
-/// installs, or a font it adds, rebuilds this app's menus. `None` in the parent process.
-fn settled_app(test: &str) -> Option<(VectorcraftApp, egui::Context)> {
-    if !crate::testing::in_own_process(test) {
-        return None;
-    }
+/// window's keymap. Each test that uses it runs in a process of its own ([`crate::testing::in_own_process`]): the menus'
+/// key holds the installed plug-ins' revision and the fonts' generation, which are the whole process's, so a plug-in
+/// that another test installs, or a font it adds, rebuilds this app's menus.
+fn settled_app() -> (VectorcraftApp, egui::Context) {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends: wait for it.
     vectorcraft_text::FontDb::global().family_list();
@@ -180,14 +177,17 @@ fn settled_app(test: &str) -> Option<(VectorcraftApp, egui::Context)> {
     for _ in 0..3 {
         app_frame(&mut app, &ctx, vec![]);
     }
-    Some((app, ctx))
+    (app, ctx)
 }
 
 /// A key press that a dialog takes builds the menus' states again once: the frames after it, with no press, keep them.
 /// The same key with no dialog or field to take it keeps them.
 #[test]
 fn a_key_press_a_dialog_takes_rebuilds_the_menus_once() {
-    let Some((mut app, ctx)) = settled_app("menus::tests::a_key_press_a_dialog_takes_rebuilds_the_menus_once") else { return };
+    if !crate::testing::in_own_process("menus::tests::a_key_press_a_dialog_takes_rebuilds_the_menus_once") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
     // F20 runs no command and changes nothing the menus show.
     let press = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
     let rebuilds = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
@@ -219,7 +219,10 @@ fn a_key_press_a_dialog_takes_rebuilds_the_menus_once() {
 #[test]
 fn hiding_the_panels_unchecks_the_window_rows() {
     use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _, CommandState, FireSource};
-    let Some((mut app, ctx)) = settled_app("menus::tests::hiding_the_panels_unchecks_the_window_rows") else { return };
+    if !crate::testing::in_own_process("menus::tests::hiding_the_panels_unchecks_the_window_rows") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
     let checked_panels = |app: &VectorcraftApp| {
         app.menus
             .bar
@@ -246,7 +249,10 @@ fn hiding_the_panels_unchecks_the_window_rows() {
 #[test]
 fn closing_a_panel_flyout_unchecks_its_window_row() {
     use craft::ui::runtime::commands::CommandState;
-    let Some((mut app, ctx)) = settled_app("menus::tests::closing_a_panel_flyout_unchecks_its_window_row") else { return };
+    if !crate::testing::in_own_process("menus::tests::closing_a_panel_flyout_unchecks_its_window_row") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
     let row = app
         .menus
         .bar
@@ -279,7 +285,10 @@ fn closing_a_panel_flyout_unchecks_its_window_row() {
 #[test]
 fn a_view_turned_on_the_canvas_moves_the_rotate_view_check() {
     use craft::ui::runtime::commands::CommandState;
-    let Some((mut app, ctx)) = settled_app("menus::tests::a_view_turned_on_the_canvas_moves_the_rotate_view_check") else { return };
+    if !crate::testing::in_own_process("menus::tests::a_view_turned_on_the_canvas_moves_the_rotate_view_check") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
     let rows: Vec<CommandRef> = app.menus.bar.items().into_iter().filter(|it| it.command.id == "view.rotate").map(|it| it.command.clone()).collect();
     let angle = |row: &CommandRef| row.params["angle"].as_f64().unwrap_or(0.0);
     let turned = rows.iter().find(|row| angle(row) != 0.0).expect("Rotate View lists an angle other than 0").clone();
@@ -297,7 +306,10 @@ fn a_view_turned_on_the_canvas_moves_the_rotate_view_check() {
 #[test]
 fn a_new_font_rebuilds_the_menus() {
     const FAMILY: &str = "Menurebuild Sans";
-    let Some((mut app, ctx)) = settled_app("menus::tests::a_new_font_rebuilds_the_menus") else { return };
+    if !crate::testing::in_own_process("menus::tests::a_new_font_rebuilds_the_menus") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
     let lists =
         |app: &VectorcraftApp| app.menus.bar.items().into_iter().any(|it| it.command.id == "text.setStyle" && it.command.params["font"] == FAMILY);
     assert!(!lists(&app));
