@@ -131,10 +131,11 @@ fn iterators_step_through_live_entries() {
 }
 
 #[test]
-fn constructors_read_arrays_strings_and_array_likes() {
+fn constructors_read_arrays_and_strings() {
     truth("var m = new Map([[1, 'a'], [2, 'b']]); m.size === 2 && m.get(2) === 'b'");
     truth("new Set('ab\u{1F600}b').size === 3");
-    truth("new Set({length: 3, 0: 'a', 1: 'a', 2: 'b'}).size === 2");
+    // An object without `@@iterator` is not iterable, whatever its `length` (section 23.2.1.1).
+    throws("new Set({length: 3, 0: 'a', 1: 'a', 2: 'b'})", "TypeError");
     truth("new Map(null).size === 0 && new Set(undefined).size === 0");
     truth("Object.prototype.toString.call(new Set()) === '[object Set]' && Object.prototype.toString.call(new WeakMap()) === '[object WeakMap]'");
     throws("Map()", "TypeError");
@@ -146,7 +147,8 @@ fn constructors_read_arrays_strings_and_array_likes() {
     truth("Uint8Array.from({}).length === 0 && new Uint8Array({}).length === 0 && DataView.length === 1 && Uint8Array.length === 3");
     // `from` reads each element of an array-like source just before mapping it (section 22.2.2.1).
     truth("var src = {length: 2, 0: 1, 1: 1}; Uint8Array.from(src, function (v, i) { src[1] = 7; return v; }).join() === '1,7'");
-    truth("var src = [1, 1]; Uint8Array.from(src, function (v, i) { src[1] = 7; return v * 2; }).join() === '2,14'");
+    // An iterable source is read to the end before the first value is mapped (section 22.2.2.1.1).
+    truth("var src = [1, 1]; Uint8Array.from(src, function (v, i) { src[1] = 7; return v * 2; }).join() === '2,2'");
     truth("Uint8Array.from('ab', function (v) { return v.charCodeAt(0); }).join() === '97,98'");
     throws("Map.prototype.get.call({}, 1)", "TypeError");
     throws("Object.getOwnPropertyDescriptor(Map.prototype, 'size').get.call(new Set())", "TypeError");
@@ -156,6 +158,86 @@ fn constructors_read_arrays_strings_and_array_likes() {
            new Map([[1, 1], [2, 2]]); Map.prototype.set = set; calls === 2",
     );
     truth("JSON.stringify(new Map([[1, 2]])) === '{}' && JSON.stringify(new Set([1])) === '{}'");
+}
+
+/// An iterable that gives `values` and counts the calls of its `return` method in `closed`.
+const CLOSING: &str = "var closed = 0; function closing(values) { var i = 0; return { [Symbol.iterator]: function () { return this; }, \
+     next: function () { return i < values.length ? { value: values[i++], done: false } : { done: true }; }, \
+     return: function () { closed++; return {}; } }; }";
+
+#[test]
+fn constructors_read_their_argument_through_its_iterator() {
+    // GetIterator and IteratorStep (sections 23.1.1.1, 23.2.1.1, 23.3.1.1, 23.4.1.1 and 22.2.1.4).
+    truth("function* g() { yield 1; yield 2; yield 1; } var s = new Set(g()); s.size === 2 && s.has(2)");
+    truth("function* g() { yield ['a', 1]; yield ['b', 2]; } new Map(g()).get('b') === 2");
+    truth("function* g() { yield 3; yield 4; } new Uint8Array(g()).join() === '3,4' && Int16Array.from(g()).join() === '3,4'");
+    truth(&format!("{CLOSING} var s = new Set(closing(['x', 'y'])); s.size === 2 && s.has('y') && closed === 0"));
+    truth(&format!(
+        "{CLOSING} var k = {{}}; var w = new WeakMap(closing([[k, 5]])); var ws = new WeakSet(closing([k])); w.get(k) === 5 && ws.has(k)"
+    ));
+    truth(&format!("{CLOSING} new Float64Array(closing([1.5, 2])).join() === '1.5,2' && closed === 0"));
+    // A string is read by code point, as its iterator reads it.
+    truth("new Set('\\uD83D\\uDE00\\uD83D\\uDE00').size === 1 && new Set('\\uD83D\\uDE00x').has('\\uD83D\\uDE00')");
+    truth("var m = new Map([[1, 'a']]); Array.prototype.join.call(Uint8Array.from(m.keys())) === '1'");
+    // An array is read through its `@@iterator`, not by index.
+    truth("var a = [1, 2]; a[Symbol.iterator] = function () { return [9][Symbol.iterator](); }; var s = new Set(a); s.has(9) && !s.has(1)");
+    truth("var a = [1, 2]; a[Symbol.iterator] = function () { return [9][Symbol.iterator](); }; new Uint8Array(a).join() === '9'");
+    // An object without `@@iterator` is still read by index by the typed array constructors.
+    truth("new Uint8Array({length: 2, 0: 1, 1: 2}).join() === '1,2'");
+    throws("new Set({ [Symbol.iterator]: 1 })", "TypeError");
+    throws("new Uint8Array({ [Symbol.iterator]: 1 })", "TypeError");
+}
+
+#[test]
+fn collections_and_typed_arrays_are_iterable() {
+    // Sections 23.1.3.12, 23.2.3.11 and 22.2.3.30.
+    truth("Map.prototype[Symbol.iterator] === Map.prototype.entries && Set.prototype[Symbol.iterator] === Set.prototype.values");
+    truth("var p = Object.getPrototypeOf(Int8Array.prototype); p[Symbol.iterator] === p.values");
+    truth("var m = new Map([[1, 'a'], [2, 'b']]); var out = []; for (var e of m) out.push(e.join(':')); out.join() === '1:a,2:b'");
+    truth("var out = []; for (var v of new Set([3, 4])) out.push(v); for (var v of new Int8Array([5])) out.push(v); out.join() === '3,4,5'");
+    truth("var m = new Map([[1, 2]]); new Map(m).get(1) === 2 && new Set(new Set([7])).has(7) && new Set(new Uint8Array([8])).has(8)");
+    // The iterators inherit `%IteratorPrototype%[@@iterator]` (sections 23.1.5.2, 23.2.5.2 and 22.1.5.2).
+    truth("var it = new Map().keys(); it[Symbol.iterator]() === it && new Set([1]).values()[Symbol.iterator]().next().value === 1");
+    truth("var it = new Int8Array([6]).values(); it[Symbol.iterator]() === it && [...new Set([1, 2]).keys()].join() === '1,2'");
+}
+
+#[test]
+fn a_map_entry_that_is_not_an_object_closes_the_iterator() {
+    // Section 23.1.1.1, step 10.d.
+    truth(&format!("{CLOSING} var caught; try {{ new Map(closing([1])); }} catch (e) {{ caught = e instanceof TypeError; }} caught && closed === 1"));
+    truth(&format!(
+        "{CLOSING} var caught; try {{ new WeakMap(closing(['k'])); }} catch (e) {{ caught = e instanceof TypeError; }} caught && closed === 1"
+    ));
+}
+
+#[test]
+fn an_iterator_whose_next_throws_is_not_closed() {
+    let src = "var closed = 0; var it = { [Symbol.iterator]: function () { return this; }, \
+               next: function () { throw new RangeError('next'); }, return: function () { closed++; return {}; } };";
+    for make in ["new Set(it)", "new Map(it)", "new WeakSet(it)", "new Uint8Array(it)", "Uint8Array.from(it)"] {
+        truth(&format!(
+            "{src} var caught; try {{ {make}; }} catch (e) {{ caught = e instanceof RangeError && e.message === 'next'; }} caught && closed === 0"
+        ));
+    }
+}
+
+#[test]
+fn a_throwing_adder_closes_the_iterator() {
+    // IteratorClose (section 7.4.6) keeps the adder's exception, even when `return` throws too.
+    for (ctor, adder) in [("Set", "add"), ("Map", "set"), ("WeakSet", "add"), ("WeakMap", "set")] {
+        let src = format!(
+            "{CLOSING} var o = {{}}; {ctor}.prototype.{adder} = function () {{ throw new RangeError('adder'); }}; var caught; \
+             try {{ new {ctor}(closing([[o, 1], [o, 2]])); }} catch (e) {{ caught = e instanceof RangeError && e.message === 'adder'; }}"
+        );
+        truth(&format!("{src} caught && closed === 1"));
+        let throwing = src.replace("closed++; return {};", "closed++; throw new TypeError('return');");
+        truth(&format!("{throwing} caught && closed === 1"));
+    }
+    // A Map entry whose `0` getter throws closes the iterator as well.
+    truth(&format!(
+        "{CLOSING} var bad = {{ get 0() {{ throw new RangeError('key'); }} }}; var caught; \
+         try {{ new Map(closing([bad])); }} catch (e) {{ caught = e.message === 'key'; }} caught && closed === 1"
+    ));
 }
 
 // ---- WeakMap and WeakSet ----
@@ -220,7 +302,9 @@ fn collections_of_millions_end_at_the_limits() {
     assert_eq!(limit(&heap, "var m = new Map(); for (var i = 0; ; i++) m.set(i, i);"), LimitKind::Heap);
     assert_eq!(limit(&heap, "var s = new Set(); for (var i = 0; ; i++) s.add('k' + i);"), LimitKind::Heap);
     let fuel = Limits { fuel: 100_000, ..Limits::default() };
-    assert_eq!(limit(&fuel, "new Set({length: 1e15})"), LimitKind::Fuel);
+    let endless = "{ [Symbol.iterator]: function () { return { next: function () { return { value: 1, done: false }; } }; } }";
+    assert_eq!(limit(&fuel, &format!("new Set({endless})")), LimitKind::Fuel);
+    assert_eq!(limit(&fuel, &format!("new Uint8Array({endless})")), LimitKind::Fuel);
     let m = "var m = new Map(); for (var i = 0; i < 1000; i++) m.set(i, i); m.forEach(function () { for (;;) {} });";
     assert_eq!(limit(&fuel, m), LimitKind::Fuel);
 }

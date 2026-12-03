@@ -7,9 +7,9 @@ fn lang(code: &str) -> Lang {
     Lang::from_code(code).unwrap_or_else(|| panic!("{code} registered"))
 }
 
-/// The languages that are not English, the source language.
+/// The languages that are not English, the source language, and have complete catalogs.
 fn translated() -> Vec<Lang> {
-    Lang::all().filter(|l| *l != Lang::EN).collect()
+    Lang::all().filter(|l| l.complete_menus()).collect()
 }
 
 /// (language, context, English source, the term the language's glossary gives it). One row per
@@ -171,6 +171,28 @@ fn numbered_labels_translate_the_name_before_the_number() {
         assert_eq!(numbered_label(fr, kept), kept);
     }
     assert_eq!(numbered_label(Lang::EN, "Grays 12"), "Grays 12");
+}
+
+#[test]
+fn arabic_is_preparatory_and_unavailable_to_users() {
+    assert_eq!(Lang::from_code("ar"), None);
+    assert!(!Lang::for_picker().iter().any(|l| l.code() == "ar"));
+    assert_eq!(Lang::from_pref("ar"), Lang::from_pref("auto"));
+}
+
+#[test]
+fn arabic_plural_rule_and_catalog_infrastructure() {
+    let (i18n, problems) = I18n::new(EMBEDDED, &["ar"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let ar = i18n.from_code("ar").expect("ar offered in custom instance");
+    assert_eq!(i18n.name(ar), "العربية");
+    for tag in ["ar", "AR", "ar-SA", "ar_EG", "ar_EG.UTF-8", "ar-AE", "ar-MA"] {
+        assert_eq!(i18n.match_tag(tag), Some(ar), "{tag}");
+    }
+    for (n, want) in [(0, "0 إيداع"), (1, "1 إيداع"), (2, "2 إيداعين"), (3, "3 إيداعات"), (11, "11 إيداعًا"), (100, "100 إيداع")]
+    {
+        assert_eq!(i18n.trn_plain(ar, n, "{n} commit", "{n} commits"), want, "for n={n}");
+    }
 }
 
 #[test]
@@ -399,6 +421,17 @@ struct SourceFn<'a> {
 /// file. A name built with `format!` or taken from data (an effect's, a plug-in's) is not read.
 pub fn undo_labels() -> std::collections::BTreeSet<String> {
     undo_scan().labels
+}
+
+/// The confirm a run shows before a script turns off the external script warning, which the message
+/// scan doesn't read, is translated in each language of [`COMPLETE_MESSAGES`].
+#[test]
+fn script_warning_off_question_is_translated() {
+    let question = vectorcraft_engine::script::dom::preferences::WARNING_OFF_QUESTION;
+    for code in COMPLETE_MESSAGES {
+        let lang = lang(code);
+        assert_ne!(message(lang, question), question, "{code}");
+    }
 }
 
 /// What [`undo_scan`] finds in [`UNDO_CRATES`].
@@ -798,11 +831,12 @@ fn literal_spans(code: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// For translators, `cargo test -p vectorcraft-ui-egui dump_source_strings` writes every English
-/// interface string to `VECTORCRAFT_I18N_DUMP=<file>`, and every status and error message as a
+/// For translators, `cargo test -p vectorcraft-ui-egui dump_source_strings -- --ignored` writes every
+/// English interface string to `VECTORCRAFT_I18N_DUMP=<file>`, and every status and error message as a
 /// catalog template that [`untranslated_report`] checks to `VECTORCRAFT_I18N_DUMP_MESSAGES=<file>`,
 /// one per line.
 #[test]
+#[ignore = "translator tool: writes the files VECTORCRAFT_I18N_DUMP and VECTORCRAFT_I18N_DUMP_MESSAGES name"]
 fn dump_source_strings() {
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP") {
         let mut all = crate::menus::menu_strings();
@@ -813,25 +847,9 @@ fn dump_source_strings() {
         std::fs::write(path, text).expect("write dump");
     }
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP_MESSAGES") {
-        std::fs::write(path, message_dump()).expect("write dump");
+        let text: String = reported_messages().iter().map(|m| format!("{m}\n")).collect();
+        std::fs::write(path, text).expect("write dump");
     }
-}
-
-/// The text [`dump_source_strings`] writes to `VECTORCRAFT_I18N_DUMP_MESSAGES`.
-fn message_dump() -> String {
-    reported_messages().iter().map(|m| format!("{m}\n")).collect()
-}
-
-/// The translators' message dump lists every message the untranslated report checks, the
-/// phrases a parameter schema's error builds included.
-#[test]
-fn message_dump_lists_the_reported_messages() {
-    let dump = message_dump();
-    let lines: std::collections::BTreeSet<&str> = dump.lines().collect();
-    for phrase in SCHEMA_PHRASES {
-        assert!(lines.contains(phrase), "the dump skips {phrase:?}");
-    }
-    assert!(lines.contains("the color book is cut short"));
 }
 
 /// Languages whose catalogs leave [`MENU_KEEP_AS_IS`] in English.
@@ -1199,9 +1217,9 @@ fn reported_messages() -> std::collections::BTreeSet<String> {
 }
 
 /// The untranslated report checks the messages of the effects and of the crates whose errors the
-/// engine and the effects pass on, and the phrases a parameter schema's error builds.
+/// engine and the effects pass on.
 #[test]
-fn untranslated_report_checks_every_message_crate_and_schema_phrase() {
+fn untranslated_report_checks_every_message_crate() {
     let reported = reported_messages();
     let passed_on = [
         ("effects", "the SVG filter has no primitives"),
@@ -1213,9 +1231,6 @@ fn untranslated_report_checks_every_message_crate_and_schema_phrase() {
     for (krate, m) in passed_on {
         assert!(message_literals_in(&[krate]).contains(m), "{krate}: {m}");
         assert!(reported.contains(m), "the report skips {krate}: {m}");
-    }
-    for phrase in SCHEMA_PHRASES {
-        assert!(reported.contains(*phrase), "the report skips the schema phrase {phrase:?}");
     }
 }
 
@@ -1912,6 +1927,54 @@ fn f(p: &Value) -> Result<()> {
     let engine: Vec<_> = ERROR_HELPERS.iter().filter(|(c, _, _)| *c == "engine").map(|&(_, call, before)| (call, before)).collect();
     let consts = [("C".to_string(), vec!["view.proofSetup".to_string()])].into();
     assert_eq!(source_messages(code, &engine, &consts), ["the name is too long", "`path` is empty"]);
+}
+
+/// What the parameter schema's error says a value of `ty` must be, for `bad`, a value of another
+/// type.
+fn schema_expected(ty: vectorcraft_apischema::Type, bad: serde_json::Value) -> String {
+    use vectorcraft_apischema::{Param, ParamSchema, Problem};
+    let params: &'static [Param] = Box::leak(Box::new([Param::new("v", ty)]));
+    let refused = ParamSchema::new(params, "").validate(&serde_json::json!({ "v": bad }));
+    match refused {
+        Err(e) => match e.problem {
+            Problem::WrongType { expected, .. } => expected,
+            other => panic!("{ty:?} refused {other:?}, not a value of the wrong type"),
+        },
+        Ok(_) => panic!("{ty:?} took a value of another type"),
+    }
+}
+
+/// `text` with each of `values`, found in order, written as the next unnamed placeholder.
+fn with_placeholders(text: &str, values: &[&str]) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    for (n, value) in values.iter().enumerate() {
+        let at = rest.find(value).unwrap_or_else(|| panic!("{text:?} does not hold {value:?}"));
+        out.push_str(&rest[..at]);
+        out.push_str(&format!("{{_{}}}", n + 1));
+        rest = &rest[at + value.len()..];
+    }
+    out + rest
+}
+
+/// The phrase the parameter schema's error builds for a number's range and unit, an integer's
+/// range, a choice of names and a value with no range is one [`SCHEMA_PHRASES`] lists, with the
+/// schema's own values as placeholders.
+#[test]
+fn schema_phrases_hold_what_the_schema_error_says() {
+    use vectorcraft_apischema::{Bound, Type};
+    let cases: [(Type, serde_json::Value, &[&str]); 7] = [
+        (Type::NUMBER, "x".into(), &[]),
+        (Type::Number { min: Some(Bound::Inclusive(1.5)), max: Some(Bound::Inclusive(2.5)), unit: None }, "x".into(), &["1.5", "2.5"]),
+        (Type::Number { min: Some(Bound::Exclusive(1.5)), max: Some(Bound::Inclusive(2.5)), unit: Some("pt") }, "x".into(), &["1.5", "2.5", "pt"]),
+        (Type::Number { min: None, max: Some(Bound::Exclusive(2.5)), unit: Some("deg") }, "x".into(), &["2.5", "deg"]),
+        (Type::Integer { min: Some(3), max: None }, "x".into(), &["3"]),
+        (Type::Enum(&["left", "right"]), true.into(), &["\"left\", \"right\""]),
+        (Type::Array(&Type::String), "x".into(), &[]),
+    ];
+    for (ty, bad, values) in cases {
+        let phrase = with_placeholders(&schema_expected(ty, bad), values);
+        assert!(SCHEMA_PHRASES.contains(&phrase.as_str()), "{ty:?}: SCHEMA_PHRASES lacks {phrase:?}");
+    }
 }
 
 /// The phrases a parameter schema's error uses for what a value must be, as `@msg` sources: one

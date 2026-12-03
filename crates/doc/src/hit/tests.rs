@@ -200,6 +200,88 @@ fn symbol_art_parts_are_picked_inside_unfilled_frames_after_what_paints() {
     assert_eq!(at(220.0), None, "inside the clipping path where no art paints");
 }
 
+/// An open path with a black stroke and no fill, from (`o`, 0) to (100, `o`) to (100, 100): its box
+/// holds (50, 50), and it is drawn nowhere near that point.
+fn open_corner(d: &mut Document, o: f64) -> Node {
+    let pts = [Point::new(o, 0.0), Point::new(100.0, o), Point::new(100.0, 100.0)];
+    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, false));
+    Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0))
+}
+
+/// How many leaves [`hit_leaf`] tested while `f` ran, with its result.
+fn leaves_tested<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    LEAVES_TESTED.with(|c| c.set(0));
+    let r = f();
+    (r, LEAVES_TESTED.with(std::cell::Cell::get))
+}
+
+/// A selection click that hits nothing, where no unfilled closed path holds the point, walks the
+/// document once: looking inside unfilled closed paths tests no more leaves than a click without
+/// it. An unfilled closed path that holds the point is still hit inside.
+#[test]
+fn a_selection_click_that_hits_nothing_walks_the_document_once() {
+    let mut d = Document::new(200.0, 200.0);
+    let l = d.layers[0].id;
+    for i in 0..10 {
+        let corner = open_corner(&mut d, f64::from(i));
+        d.insert(Some(l), 99, corner).unwrap();
+    }
+    let p = Point::new(50.0, 50.0);
+    let (hit, without) = leaves_tested(|| hit_test(&d, p, SELECTING));
+    assert_eq!(hit, None);
+    assert_eq!(without, 10);
+    let (hit, with) = leaves_tested(|| hit_test(&d, p, INTERIORS));
+    assert_eq!(hit, None);
+    assert_eq!(with, without, "hit_test");
+    let (tops, with) = leaves_tested(|| objects_at(&d, p, INTERIORS, None));
+    assert!(tops.is_empty());
+    assert_eq!(with, without, "objects_at");
+    // An unfilled frame below them that holds the point: the second walk finds it.
+    let frame = d.alloc_id();
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    d.insert(Some(l), 0, Node::path(frame, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), look)).unwrap();
+    assert_eq!(hit_test(&d, p, INTERIORS).map(|h| h.leaf), Some(frame));
+    assert_eq!(objects_at(&d, p, INTERIORS, None), vec![frame]);
+}
+
+/// A hit test that does not look inside unfilled closed paths measures none of their interiors.
+#[test]
+fn a_hit_test_without_unfilled_interiors_measures_no_interior() {
+    let mut d = Document::new(200.0, 200.0);
+    stroked(&mut d, &FRAME, true);
+    let p = Point::new(50.0, 50.0);
+    let probed = |f: &dyn Fn()| {
+        INTERIORS_PROBED.with(|c| c.set(0));
+        f();
+        INTERIORS_PROBED.with(std::cell::Cell::get)
+    };
+    assert_eq!(probed(&|| assert_eq!(hit_test(&d, p, SELECTING), None)), 0, "hit_test");
+    assert_eq!(probed(&|| assert!(objects_at(&d, p, SELECTING, None).is_empty())), 0, "objects_at");
+    assert_eq!(probed(&|| assert_eq!(hit_test(&d, p, HitOptions { path_only: true, ..INTERIORS }), None)), 0, "by path only");
+    assert_eq!(probed(&|| assert!(hit_test(&d, p, INTERIORS).is_some())), 1, "looking inside");
+}
+
+/// Direct Selection on a dynamic symbol's instance that picks no part of its art, where no
+/// unfilled closed path of the art holds the point, walks the art once.
+#[test]
+fn a_symbol_part_pick_that_hits_nothing_walks_the_art_once() {
+    let mut d = Document::new(200.0, 200.0);
+    let corners: Vec<Arc<Node>> = (0..10).map(|i| Arc::new(open_corner(&mut d, f64::from(i)))).collect();
+    let root = Node::group(d.alloc_id(), corners);
+    d.symbols.push(crate::Symbol { dynamic: true, name: "Corners".into(), art: Arc::new(root) });
+    let l = d.layers[0].id;
+    let inst = d.alloc_id();
+    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Corners".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    let n = d.node(inst).unwrap();
+    let p = Point::new(50.0, 50.0);
+    let (part, without) = leaves_tested(|| symbol_part_at(&d, n, p, SELECTING));
+    assert_eq!(part, None);
+    assert!(without >= 10, "{without} leaves tested");
+    let (part, with) = leaves_tested(|| symbol_part_at(&d, n, p, INTERIORS));
+    assert_eq!(part, None);
+    assert_eq!(with, without);
+}
+
 #[test]
 fn long_plain_stroke_hits_its_middle_and_curved_end() {
     let mut d = Document::new(200.0, 200.0);
@@ -975,6 +1057,63 @@ fn a_selected_objects_art_hidden_by_a_mask_is_found_under_the_pointer() {
     d.insert(Some(l), 1, art).unwrap();
     d.node_mut(l).unwrap().set_clips(true);
     assert_eq!(selected_hidden_at(&d, hidden, opt, &[art_id]), Some(art_id));
+}
+
+/// How a click reaches a selected object, which searches its parents' children, is looked up
+/// only when a mask around it hides its art under the pointer: a press beside thousands of
+/// selected objects under no clip looks up none of them. Art that one of several nested clip
+/// groups hides is still found, also below thousands of selected objects no mask hides.
+#[test]
+fn only_selected_objects_a_mask_hides_are_checked_for_a_click_reaching_them() {
+    let count = |d: &Document, p: Point, selected: &[NodeId]| {
+        PATHS_CHECKED.with(|c| c.set(0));
+        let found = selected_hidden_at(d, p, HitOptions::default(), selected);
+        (found, PATHS_CHECKED.with(std::cell::Cell::get))
+    };
+    // `art` (0..200 × 0..100) in five nested clip groups, each clipping to 0..200 but the one at
+    // `narrow` (counted from the inside), which clips to 0..100 and so hides the art at (150, 50).
+    let nested = |narrow: Option<usize>| {
+        let mut d = Document::new(300.0, 200.0);
+        let l = d.layers[0].id;
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::default_art());
+        let art_id = art.id;
+        let mut inner = art;
+        for depth in 0..5 {
+            let right = if narrow == Some(depth) { 100.0 } else { 200.0 };
+            let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, right, 100.0)), Appearance::default());
+            let mut g = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(inner)]);
+            g.set_clips(true);
+            inner = g;
+        }
+        d.insert(Some(l), 0, inner).unwrap();
+        (d, l, art_id)
+    };
+    // 3,000 selected squares (0..10 × 0..10) on the layer, after whatever it holds.
+    let squares = |d: &mut Document, l: NodeId| {
+        let at = d.node(l).and_then(|n| n.children()).map_or(0, Vec::len);
+        (0..3000)
+            .map(|i| {
+                let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+                d.insert(Some(l), at + i, square).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let p = Point::new(150.0, 50.0);
+    let mut d = Document::new(300.0, 200.0);
+    let l = d.layers[0].id;
+    let flat = squares(&mut d, l);
+    assert_eq!(count(&d, p, &flat), (None, 0), "a press beside them");
+    assert_eq!(count(&d, Point::new(5.0, 5.0), &flat), (None, 0), "a press on them");
+    let (d, _, art_id) = nested(None);
+    assert_eq!(count(&d, p, &[art_id]), (None, 0), "no clip hides it");
+    for depth in 0..5 {
+        let (d, _, art_id) = nested(Some(depth));
+        assert_eq!(count(&d, p, &[art_id]), (Some(art_id), 1), "hidden by the clip group {depth} levels out");
+    }
+    let (mut d, l, art_id) = nested(Some(2));
+    let mut selected = vec![art_id];
+    selected.extend(squares(&mut d, l));
+    assert_eq!(count(&d, p, &selected), (Some(art_id), 1), "below the squares");
 }
 
 /// A selected group's own art is what a click would hit in it: not a hidden or locked child, nor
@@ -3568,4 +3707,69 @@ fn a_shaper_groups_original_shapes_in_symbol_art_are_not_picked() {
     let opt = HitOptions::default();
     assert_eq!(symbol_part_at(&d, n, Point::new(130.0, 50.0), opt), None, "over the erased original shape");
     assert_eq!(symbol_part_at(&d, n, Point::new(50.0, 50.0), opt), Some(vec![0, 1]), "over the shown face");
+}
+
+/// A hover over empty canvas past many plain paths reads each path's effects once, and the layer's
+/// once.
+#[test]
+fn hovers_past_plain_paths_read_each_paths_effects_once() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(1000.0, 1000.0);
+    let l = d.layers[0].id;
+    let paths = 100;
+    for i in 0..paths {
+        let n = square(&mut d, (i % 10) as f64 * 60.0, (i / 10) as f64 * 60.0);
+        d.insert(Some(l), 0, n).unwrap();
+    }
+    let reads = || OWN_EFFECTS_READ.with(std::cell::Cell::get);
+    let before = reads();
+    assert!(hit_test(&d, Point::new(900.0, 900.0), HitOptions::default()).is_none());
+    let read = reads() - before;
+    assert_eq!(read, paths + 1, "each path's effects and the layer's are read once");
+    assert!(hit_at(&d, 25.0, 25.0, HitOptions::default()).is_some(), "a square is still hit");
+}
+
+/// Whether a compound clipping path, or a compound path, has a live effect is settled by the first
+/// object found with one: the members after it are not read.
+#[test]
+fn an_effect_on_a_compound_path_is_found_without_reading_its_members() {
+    set_clip_region(moved_clip_region);
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(1000.0, 1000.0);
+    let members: Vec<_> = (0..100)
+        .map(|i| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(i as f64, 0.0, i as f64 + 5.0, 5.0)), Default::default())))
+        .collect();
+    let mut mask = Node::new(d.alloc_id(), NodeKind::Compound { children: members, rule: FillRule::NonZero });
+    mask.appearance.effects.push(test_move());
+    let reads = || OWN_EFFECTS_READ.with(std::cell::Cell::get);
+    let before = reads();
+    assert!(has_effects(&mask));
+    assert_eq!(reads() - before, 1, "the clipping path's own effect ends the search");
+    let symbols = d.symbol_boxes();
+    let before = reads();
+    assert!(draws_effects(&symbols, &mask));
+    assert_eq!(reads() - before, 1, "the compound path's own effect ends the search");
+}
+
+/// The pointer resting over empty canvas past many paths reads their anchors for their culling
+/// boxes on the first hover only: the next hovers use the boxes the paths keep.
+#[test]
+fn hovers_past_many_paths_read_their_anchors_once() {
+    use vectorcraft_geom::anchors::measured_control_anchors;
+    let mut d = Document::new(1000.0, 1000.0);
+    let l = d.layers[0].id;
+    for i in 0..100 {
+        let n = square(&mut d, (i % 10) as f64 * 60.0, (i / 10) as f64 * 60.0);
+        d.insert(Some(l), 0, n).unwrap();
+    }
+    let empty = Point::new(900.0, 900.0);
+    let before = measured_control_anchors();
+    assert!(hit_test(&d, empty, HitOptions::default()).is_none());
+    let first = measured_control_anchors() - before;
+    assert!(first >= 400, "the first hover reads every square's anchors: {first}");
+    for _ in 0..3 {
+        assert!(hit_test(&d, empty, HitOptions::default()).is_none());
+    }
+    assert_eq!(measured_control_anchors() - before, first, "later hovers read no anchor");
+    assert!(hit_at(&d, 25.0, 25.0, HitOptions::default()).is_some(), "a square is still hit");
 }

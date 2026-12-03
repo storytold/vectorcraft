@@ -15,6 +15,7 @@ use crate::symbols::{SYMBOL_SQUARE, SymbolBoxes};
 use crate::text::TextObject;
 
 mod attributes;
+mod changed;
 mod clip;
 mod extras;
 mod ids;
@@ -25,6 +26,9 @@ mod ops;
 mod wire;
 
 pub use attributes::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS};
+#[cfg(test)]
+pub(crate) use changed::COUNTERPART_LOOKUPS;
+pub use changed::changed_nodes;
 pub use clip::{ClipPaint, Uniter};
 pub use extras::{Extras, ExtrasMut, NodeExtras};
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};

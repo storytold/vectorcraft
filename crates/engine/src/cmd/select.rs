@@ -9,6 +9,7 @@ use vectorcraft_tools::builder::is_live_paint;
 
 use super::object::can_align;
 use super::panelcmds::artboard_at;
+use super::pathops::{hairline_slivers, sliver_width, unmeasured_warning};
 use super::wand::{fill_of, stroke_of};
 use super::{
     CommandSpec, Result, Session, bad, bool_or, checked_id, checked_ids_param, cmd, color_value, has_doc, has_selection, index_opt, ok, str_param,
@@ -205,6 +206,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("select.object.strayPoints", "Stray Points", ["Select", "Object"], None, "{}", has_doc, |s, _| by_kind(s, |n| n
             .path_data()
             .is_some_and(|p| p.anchor_count() == 1))),
+        cmd!(
+            "select.object.hairlineSlivers",
+            "Hairline Slivers…",
+            ["Select", "Object"],
+            None,
+            "{width?: pt 0.001..3 (0.03 mm, VectorCraft's own default)} select, in the document or inside the isolated group, the closed paths and compound paths that object.path.cleanUp's hairlineSlivers removes with this sliverWidth: a visible fill, no visible stroke, no effect, and no circle `width` across fits inside the fill; a compound path counts as one object, and hidden and locked objects, objects at 0% opacity and their members, template layers, clipping paths, guides and the members of live and generated art are left out → {count, warning?: how many shapes could not be measured (too complex, or past the run's limit of work) and were left out}",
+            has_doc,
+            select_hairline_slivers
+        ),
         cmd!("select.object.openPaths", "Open Paths", ["Select", "Object"], None, "{}", has_doc, |s, _| by_kind(s, |n| n
             .path_data()
             .is_some_and(|p| !p.is_closed()))),
@@ -1024,8 +1034,7 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
     }
     let mut members = Members::of(sel);
     for (id, refs) in items {
-        // A segment pick's endpoints aren't selected anchors: start from none of them.
-        let segment_pick = sel.segments.remove(&id).is_some();
+        let endpoints = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, "select.anchorsMany").ok());
         let all: BTreeSet<AnchorRef> =
             d.node(id).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, i, _)| (s, i)).collect()).unwrap_or_default();
         // Anything but a path is selected, toggled or deselected as a whole.
@@ -1039,8 +1048,10 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
         }
         // From the anchors selected now (all of them for a path selected as a whole).
         let now = match sel.partial(id) {
-            _ if segment_pick => BTreeSet::new(),
-            Some(a) => a.clone(),
+            Some(a) => match &endpoints {
+                Some(endpoints) => a.difference(endpoints).copied().collect(),
+                None => a.clone(),
+            },
             None if members.contains(id) => all.clone(),
             None => BTreeSet::new(),
         };
@@ -1457,6 +1468,24 @@ fn by_kind(s: &mut Session, f: fn(&Node) -> bool) -> Result<Value> {
     s.select(|_, sel| sel.set(ids))?;
     // The objects selected, after Lock Guides has left out guide paths.
     Ok(json!({ "count": s.doc()?.selection.objects.len() }))
+}
+
+/// Select › Object › Hairline Slivers: the objects Clean Up's Hairline Slivers removes
+/// ([`hairline_slivers`]), inside the isolated group while one is isolated.
+fn select_hairline_slivers(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "select.object.hairlineSlivers";
+    let width = sliver_width(p, "width", C)?;
+    let st = s.doc()?;
+    let (d, iso) = (&st.doc, st.isolation);
+    let locks = d.locked_artboards();
+    let found = hairline_slivers(d, width, &|id| is_selectable(d, iso, &locks, id));
+    let warning = unmeasured_warning(found.unmeasured.len());
+    s.select(|_, sel| sel.set(found.ids))?;
+    let count = s.doc()?.selection.objects.len();
+    Ok(match warning {
+        Some(w) => json!({ "count": count, "warning": w }),
+        None => json!({ "count": count }),
+    })
 }
 
 /// Select › Object › Not Aligned to Pixel Grid: the objects that can take the pixel-aligned

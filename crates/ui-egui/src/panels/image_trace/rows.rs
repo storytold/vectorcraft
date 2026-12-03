@@ -11,7 +11,7 @@ use craft::theme::Srgba;
 use craft::ui::buttons::ToggleButton;
 use craft::ui::choice::{Checkbox, Segmented};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
-use craft::ui::form::{Field, SliderField, SliderFieldLayout};
+use craft::ui::form::{Field, FieldGroup, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::pickers::Select;
 // PLAN: assumed `IconId` is re-exported from `craft::ui::primitives`.
@@ -130,6 +130,12 @@ fn select_row(ui: &mut Ui, label: &'static str, entries: &[Entry<String>], curre
         })
         .inner
         .flatten()
+}
+
+/// Shows `rows` (one host's [`main_rows`] and [`advanced_rows`]) in one field group, so every row's label takes the
+/// width of the widest and the selects and sliders start at the same x.
+pub(crate) fn settings_group<R: Default>(ui: &mut Ui, mut rows: impl FnMut(&mut Ui) -> R) -> R {
+    FieldGroup::new(tl!("Tracing Settings")).show(ui, |ui, _| rows(ui)).inner.unwrap_or_default()
 }
 
 /// One number setting: its key, name, range, unit and the value shown when the setting is absent.

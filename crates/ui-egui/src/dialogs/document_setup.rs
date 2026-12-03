@@ -907,6 +907,34 @@ mod tests {
         assert!(st.history.undo.is_empty());
     }
 
+    /// Document Setup opened on a tab other than General still shows that tab after its first frames, which
+    /// measure the dialog before its body runs.
+    #[test]
+    fn a_later_tab_picked_before_the_first_frame_stays_shown() {
+        for tab in ["Transparency", "Type", "Color"] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            let ctx = app.ui_ctx.clone().unwrap();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0));
+            let mut time = 0.0;
+            let mut frame = |app: &mut VectorcraftApp| {
+                time += 0.25;
+                crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), screen_rect: Some(screen), ..Default::default() });
+            };
+            frame(&mut app);
+            app.run("file.documentSetup", json!({})).unwrap();
+            set(&app, &ctx, "tab", json!(tab));
+            for _ in 0..5 {
+                frame(&mut app);
+            }
+            let shown = app.dialogs().unwrap().with(|h| {
+                use craft::ui::dialog::StackDialog as _;
+                h.get_by_id::<HostedPropertiesDialog>(id()).and_then(|d| d.json_fields())
+            });
+            assert_eq!(shown.map(|f| f["tab"].clone()), Some(json!(tab)), "Document Setup left {tab}");
+        }
+    }
+
     #[test]
     fn every_tab_draws_and_ok_is_one_undo_step() {
         let (mut app, ctx) = setup_open();

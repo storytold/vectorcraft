@@ -894,7 +894,7 @@ fn trimmed_bristle_strands_read_pressure_where_they_begin() {
         }
         let (_, neutral_width) = start(neutral);
         let expected = 0.5 + x / 80.0;
-        assert!(width / neutral_width > expected - 0.08, "strand at {x}: {width} vs {neutral_width}, expected ratio {expected}");
+        assert!((width / neutral_width - expected).abs() < 0.02, "strand at {x}: {width} vs {neutral_width}, expected ratio {expected}");
         checked = true;
     }
     assert!(checked, "at least one strand begins past the pressure ramp's first eighth");
@@ -1599,6 +1599,30 @@ fn jitter_at_a_limit_keeps_the_swatch_link() {
     }
 }
 
+/// A hue or saturation jitter too small to move a Lab color's components gives each copy the color
+/// it had, and the copies keep the swatch link.
+#[test]
+fn jitter_too_small_to_change_a_color_keeps_the_swatch_link() {
+    let linked = Paint::Solid { color: Color::lab(50.0, 64.0, 0.0), swatch: Some("Spot".into()), tint: 1.0 };
+    // 1e-50 degrees turns a and b by less than an f32 holds; 1e-6 points scales the chroma by
+    // 1 + 1.6e-8, which rounds back to the same f32 components.
+    type Jitter = fn(&mut [Node], f64, u64);
+    let jitters: [(&str, Jitter, f64); 2] = [("hue", crate::colorize::jitter_hues, 1e-50), ("saturation", crate::colorize::jitter_saturations, 1e-6)];
+    for (name, jitter, amount) in jitters {
+        let mut copies: Vec<Node> = (0..8)
+            .map(|_| {
+                let mut art = rect_art(10.0, 4.0);
+                art.appearance.set_fill(linked.clone());
+                art
+            })
+            .collect();
+        jitter(&mut copies, amount, 7);
+        for n in &copies {
+            assert_eq!(n.appearance.fill_paint(), linked, "{name}");
+        }
+    }
+}
+
 /// An instance whose fill has an opacity of 0 does not stain its symbol's art, so the art keeps its
 /// swatch links.
 #[test]
@@ -1943,7 +1967,8 @@ fn pressure_varies_angle_and_roundness() {
         let b = Brush { name: "r".into(), kind: BrushKind::Calligraphic(vertical.clone()) };
         bounds(&stroke_pieces(&Document::new(1.0, 1.0), &b, &line(0.0, 0.0, 0.0, 100.0), &pressed(vec![(0.0, p), (1.0, p)]))).width()
     };
-    assert!(near(wide(0.0), 0.1, 0.05), "{}", wide(0.0));
+    // Roundness 1% of the 10 pt size.
+    assert!(near(wide(0.0), 0.1, 1e-6), "{}", wide(0.0));
     assert!(near(wide(1.0), 10.0, 0.05), "{}", wide(1.0));
     // The angle turns on past 180°: 170 + 40 is 210°, the nib at 30° (not stopped at 180°).
     let turned = Calligraphic { angle: 170.0, roundness: 10.0, variation: [40.0, 0.0, 0.0], ..c([Pressure, Fixed, Fixed]) };
@@ -2195,7 +2220,10 @@ fn brushes_without_modes_vary_randomly_as_before() {
         serde_json::to_value(Variation::ALL).unwrap(),
         serde_json::json!(["fixed", "random", "pressure", "tilt", "bearing", "rotation", "stylusWheel"])
     );
-    assert!(Variation::ALL.iter().all(|v| Variation::parse(v.id()) == Some(*v) && serde_json::to_value(v).unwrap() == v.id()));
+    let ids: Vec<&str> = Variation::ALL.iter().map(|v| v.id()).collect();
+    assert_eq!(serde_json::to_value(Variation::ALL).unwrap(), serde_json::json!(ids), "saved names are the ids");
+    assert_eq!(Variation::parse("stylusWheel"), Some(Variation::StylusWheel));
+    assert_eq!(Variation::parse("wheel"), None);
     assert!(!Variation::offered(false).contains(&Variation::StylusWheel) && Variation::offered(true).contains(&Variation::StylusWheel));
 }
 
@@ -2203,6 +2231,7 @@ fn brushes_without_modes_vary_randomly_as_before() {
 #[test]
 fn junk_pressure_brushes_draw_finite_art() {
     let bp = preview_path(120.0, 24.0);
+    let mut drawn = 0;
     for (size, var) in [(1e308, 1e308), (-1e308, 1e308), (0.0, -1e308), (f64::MAX, f64::MAX)] {
         for profile in [vec![], vec![(0.0, 2.0), (0.0, -1.0), (5.0, 0.5)], vec![(1.0, 1.0), (0.0, 0.0)]] {
             let out = stroke_pieces(&Document::new(1.0, 1.0), &pressure_calli(size, var), &bp, &pressed(profile));
@@ -2211,8 +2240,10 @@ fn junk_pressure_brushes_draw_finite_art() {
                 all_points(n, &mut pts);
             }
             assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()), "{size} {var}");
+            drawn += usize::from(!pts.is_empty());
         }
     }
+    assert_eq!(drawn, 12, "brushes that draw");
 }
 
 /// A scatter brush of 10 × 4 pt rectangles whose size goes from `lo` % to `hi` % as `mode` says.
@@ -2599,6 +2630,83 @@ fn pattern_brush_scale_from_the_pen_fits_start_and_end_tiles_where_the_scale_fal
         let out = stroke_pieces(&doc, &b, &bp, &pressed(points));
         let r = out.first().and_then(Node::geometric_bounds);
         assert!(r.is_some_and(|r| near(r.x0, span.0, 1e-6) && near(r.x1, span.1, 1e-6)), "start {start}: {r:?}");
+    }
+}
+
+/// How far from y = 0 the outlines under `nodes` reach where they cross the vertical line at `x`.
+fn reach_at(nodes: &[Node], x: f64) -> f64 {
+    let mut reach = 0.0f64;
+    for n in nodes {
+        n.walk(&mut |c| {
+            for sp in c.path_data().into_iter().flat_map(|p| &p.subpaths) {
+                for i in 0..sp.segment_count() {
+                    let s = sp.segment(i);
+                    let (a, b, c, d) = (s.p0.x, s.p1.x, s.p2.x, s.p3.x);
+                    let roots = kurbo::common::solve_cubic(a - x, 3.0 * (b - a), 3.0 * (c - 2.0 * b + a), d - 3.0 * c + 3.0 * b - a);
+                    for t in roots.into_iter().filter(|t| (-1e-9..=1.0 + 1e-9).contains(t)) {
+                        reach = reach.max(kurbo::ParamCurve::eval(&s, t.clamp(0.0, 1.0)).y.abs());
+                    }
+                }
+            }
+        });
+    }
+    reach
+}
+
+/// A pattern tile whose scale follows the pen is as tall as the scale at a short peak of the
+/// pressure, even where the peak falls between the positions the bent outline is checked at.
+#[test]
+fn pattern_brush_scale_from_the_pen_keeps_a_short_peak() {
+    let doc = Document::new(1.0, 1.0);
+    let b = scaled_pattern(PatternFit::Stretch, false, 100.0, Some(Variation::Pressure), Some(300.0));
+    // One 10 × 4 pt tile on a 10 pt path: 100 % (2 pt either side) but for a peak at 2.2 pt, where
+    // the scale reaches 300 % (6 pt either side).
+    let peak = pressed(vec![(0.0, 0.0), (0.21, 0.0), (0.22, 1.0), (0.23, 0.0), (1.0, 0.0)]);
+    let out = stroke_pieces(&doc, &b, &line(0.0, 0.0, 10.0, 0.0), &peak);
+    // At the peak 300 %, half way up it 200 %, and 100 % on either side of it.
+    for (x, want) in [(2.2, 6.0), (2.15, 4.0), (2.25, 4.0), (1.0, 2.0), (2.05, 2.0), (2.4, 2.0), (8.0, 2.0)] {
+        assert!(near(reach_at(&out, x), want, 0.05), "at {x} pt: {} pt either side, not {want}", reach_at(&out, x));
+    }
+}
+
+/// An art brush whose width follows the pen is as wide as the pen gives at a short peak of the
+/// pressure, even where the peak falls between the positions the bent outline is checked at.
+#[test]
+fn art_brush_width_from_the_pen_keeps_a_short_peak() {
+    let mut b = art_brush(rect_art(10.0, 4.0), ArtScale::Stretch);
+    if let BrushKind::Art(a) = &mut b.kind {
+        (a.width, a.width_mode, a.width_max) = (100.0, Some(Variation::Pressure), Some(300.0));
+    }
+    // 4 pt art on a 100 pt path: 2 pt either side but for a peak at 22 pt, where it is 6 pt.
+    let peak = pressed(vec![(0.0, 0.0), (0.21, 0.0), (0.22, 1.0), (0.23, 0.0), (1.0, 0.0)]);
+    let out = stroke_pieces(&Document::new(1.0, 1.0), &b, &line(0.0, 0.0, 100.0, 0.0), &peak);
+    for (x, want) in [(22.0, 6.0), (21.5, 4.0), (22.5, 4.0), (10.0, 2.0), (20.5, 2.0), (24.0, 2.0), (80.0, 2.0)] {
+        assert!(near(reach_at(&out, x), want, 0.05), "at {x} pt: {} pt either side, not {want}", reach_at(&out, x));
+    }
+}
+
+/// A pen recording sampled many times along a straight ramp draws as many anchors as the ramp's
+/// two ends do: samples that leave the scale on the same straight course are not split at.
+#[test]
+fn pen_samples_on_a_straight_ramp_add_no_anchors() {
+    let doc = Document::new(1.0, 1.0);
+    let bp = line(0.0, 0.0, 1000.0, 0.0);
+    let ramp = |n: usize| pressed((0..=n).map(|i| (i as f64 / n as f64, i as f64 / n as f64)).collect());
+    let anchors = |out: &[Node]| {
+        let mut count = 0;
+        for n in out {
+            n.walk(&mut |c| count += c.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>()));
+        }
+        count
+    };
+    let pattern = scaled_pattern(PatternFit::Stretch, false, 50.0, Some(Variation::Pressure), Some(300.0));
+    let mut art = art_brush(rect_art(10.0, 4.0), ArtScale::Stretch);
+    if let BrushKind::Art(a) = &mut art.kind {
+        (a.width, a.width_mode, a.width_max) = (50.0, Some(Variation::Pressure), Some(300.0));
+    }
+    for b in [&pattern, &art] {
+        let (few, many) = (stroke_pieces(&doc, b, &bp, &ramp(1)), stroke_pieces(&doc, b, &bp, &ramp(2000)));
+        assert_eq!(anchors(&many), anchors(&few), "{}", b.name);
     }
 }
 

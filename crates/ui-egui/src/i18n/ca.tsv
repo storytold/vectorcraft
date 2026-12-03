@@ -2155,6 +2155,7 @@ digits	Malayalam	Malaiàlam
 	Fail	No supera
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Contrast mínim de les WCAG 2.2: text normal AA 4.5:1 (1.4.3) i AAA 7:1 (1.4.6), text gran AA 3:1 i AAA 4.5:1, gràfics i controls AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	El fons es llegeix al centre de la selecció.
+	The closest color that passes {level}: click to apply it.	El color més proper que compleix {level}: feu clic per aplicar-lo.
 	Graphics Processor	Processador gràfic
 	Graphics: {adapter}	Gràfics: {adapter}
 	Gravity	Gravetat
@@ -6465,7 +6466,7 @@ digits	Malayalam	Malaiàlam
 	Do not show this warning again	No tornis a mostrar aquest avís
 	Stop the script and undo what it did? Then quit again.	Voleu aturar l'script i desfer el que ha fet? Després, torneu a sortir.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Aquest script ha afegit moltíssims objectes. Voleu continuar, o aturar-lo i desfer el que ha fet?
-@msg	Choose a .js or .jsx script	Trieu un script .js o .jsx
+@msg	Choose a .js, .mjs or .jsx script	Trieu un script .js, .mjs o .jsx
 @msg	Ran {name}	S'ha executat {name}
 @msg	The script was stopped and its changes were undone	L'script s'ha aturat i s'han desfet els seus canvis
 @msg	a script is running: stop it or wait for it to finish	s'està executant un script: atureu-lo o espereu que acabi
@@ -6475,6 +6476,7 @@ digits	Malayalam	Malaiàlam
 @msg	a drag or an undo group is open; finish it before running a script	hi ha un arrossegament o un grup de desfer obert; acabeu-lo abans d'executar un script
 @msg	the script left a document that cannot be kept	l'script ha deixat un document que no es pot conservar
 @msg	the script is no longer in the Scripts folder	l'script ja no és a la carpeta Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	L'script demana desactivar l'avís que es mostra abans que s'executi un script triat amb Fitxer › Scripts › Un altre script… Els scripts triats després s'executarien sense l'avís. Voleu desactivar l'avís?
 	Some scripts were not listed	Alguns scripts no s'han llistat
 	The Scripts folder cannot be read	No es pot llegir la carpeta Scripts
 	Loading scripts…	S’estan carregant els scripts…
@@ -6637,7 +6639,7 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	`args` is larger than 1 MiB	`args` ocupa més d'1 MiB
 @msg	`path` is empty	`path` és buit
 @msg	`installed` takes a `path`, not a `source`	`installed` admet un `path`, no un `source`
-@msg	`path` must name a .js or .jsx file	`path` ha d’indicar un fitxer .js o .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` ha d’indicar un fitxer .js, .mjs o .jsx
 @msg	give exactly one of `path` and `source`	indiqueu exactament un de `path` i `source`
 @msg	Running a script	S'està executant un script
 @msg	Copied the script report	S’ha copiat l’informe de l’script
@@ -7905,6 +7907,7 @@ variable-list-end	{0}, {1}	{0} i {1}
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Instal·la «{name}», que demana aquests permisos?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Nom al manifest: {name}
 	Version: {version}	Versió: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Instal·la «{name}» en lloc del complement amb el mateix ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Aquest fitxer no és el complement instal·lat abans amb aquest ID. Rep la configuració i la memòria cau desades per a aquest ID.
@@ -8018,6 +8021,11 @@ variable-list-end	{0}, {1}	{0} i {1}
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	a «{name}» no se li ha concedit `{p}`, que la seva sortida necessita: no s’ha canviat res
 @msg	a heavy filter runs in the background, so it can't declare `commands`	un filtre pesat s’executa en segon pla, de manera que no pot declarar `commands`
 @msg	at most {MAX_COMMANDS} `commands`	com a màxim {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` dona com a màxim {MAX_LANGUAGES} idiomes
+@msg	{at} gives two options the same label	{at} dona la mateixa etiqueta a dues opcions
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} no és un codi d’idioma com `de` o `pt-BR`, o en repeteix un de donat abans
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} ha de tenir 1-{max} caràcters imprimibles, sense caràcters de direcció ni separadors de línia
+@msg	{at} names or translates something the manifest doesn't declare	{at} anomena o tradueix alguna cosa que el manifest no declara
 @msg	command {name} is declared twice	l’ordre {name} està declarada dues vegades
 @msg	command {name}: `label` must be 1-64 printable characters	ordre {name}: `label` ha de tenir 1-64 caràcters imprimibles
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	ordre {name}: fes servir un id d’1-{MAX_COMMAND_ID} caràcters d’a-z 0-9 _ que comenci per una lletra
@@ -8797,6 +8805,27 @@ breakText	Glyphs	Glifs
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` és un efecte dinàmic: apliqueu-lo amb effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	l’importador no ha retornat cap objecte
 @msg	an importer returns `objects` and `warnings`, not `{key}`	un importador retorna `objects` i `warnings`, no `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` ha d’indicar índexs d’objectes en ordre creixent, cadascun menor que {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` inclou `{shown}` dues vegades
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` indica un tipus desconegut `{shown}`: feu servir type, image, layer o artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` requereix el nivell d’API de complements {OUTPUT_KINDS_API}: indiqueu `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` ha de ser [width, height]: dos nombres enters de l’1 al {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` ha de contenir 4 × amplada × alçada = {want} bytes en base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` ha de ser [x, y, width, height]: nombres finits dins de ±{MAX_COORD}, amb amplada i alçada més grans que 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` fa {len} bytes (límit {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` no pot contenir caràcters de control llevat de salts de línia i tabulacions
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` ha de tenir 1-{MAX_NAME_CHARS} caràcters, sense caràcters de control ni de direcció del text
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` han de ser sis nombres finits dins de ±{MAX_COORD} que no aplanin l’objecte
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` ha de contenir d’1 a {max} entrades (en conté {n})
+@msg	a type fill must be a color or a gradient	l’emplenament d’un text ha de ser un color o un degradat
+@msg	artboard name `{shown}` is used twice	el nom de tauler `{shown}` s’utilitza dues vegades
+@msg	object {k} must be in exactly one layer	l’objecte {k} ha de ser exactament en una capa
+@msg	only an importer declares `outputKinds`	només un importador declara `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	les imatges contenen més de {MAX_PIXEL_BYTES} bytes de píxels
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	la sortida conté `{kind}`, que `outputKinds` de l’importador no inclou
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	el text conté més de {MAX_TEXT_TOTAL} bytes
+@msg	unknown field `{key}`	camp desconegut `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} píxels (límit de {MAX_IMAGE_SIDE} píxels per costat)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	el fitxer supera els {MAX_INPUT_BYTES} bytes que llegeix un importador
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	un importador declara d’1 a {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	només un exportador o un importador declara `extensions`

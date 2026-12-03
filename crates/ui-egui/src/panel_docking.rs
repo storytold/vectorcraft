@@ -226,20 +226,23 @@ fn settle(app: &mut VectorcraftApp) {
 /// last pass left it, and Presentation Mode is off? With no window yet nothing hides them.
 pub(crate) fn panels_shown(app: &VectorcraftApp) -> bool {
     let chrome = app.ui_ctx.as_ref().map(|ctx| chrome_state(ctx, egui::ViewportId::ROOT)).unwrap_or_default();
-    !chrome.hidden && !chrome.panels_hidden && app.ui.screen_mode < 3
+    !chrome.hidden && !chrome.chrome_hidden && !chrome.panels_hidden && app.ui.screen_mode < 3
 }
 
 /// Whether Tab hides the main window's panels, toolbars and Control bar (Shift+Tab leaves the
 /// toolbars).
 pub(crate) fn tab_hidden(app: &VectorcraftApp) -> bool {
-    app.ui_ctx.as_ref().is_some_and(|ctx| chrome_state(ctx, egui::ViewportId::ROOT).hidden)
+    app.ui_ctx.as_ref().is_some_and(|ctx| {
+        let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
+        chrome.hidden || chrome.chrome_hidden
+    })
 }
 
 /// Ends Tab and Shift+Tab hiding the panels in the main window; nothing while they show.
 pub(crate) fn show_panels(app: &VectorcraftApp) {
     let Some(ctx) = &app.ui_ctx else { return };
     let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
-    if chrome.hidden || chrome.panels_hidden {
+    if chrome.hidden || chrome.chrome_hidden || chrome.panels_hidden {
         request_chrome_toggle(ctx, egui::ViewportId::ROOT, ChromeToggle::ShowPanels);
     }
 }
@@ -296,6 +299,28 @@ pub(crate) fn column_of<'a>(layout: &'a Layout<String>, panel: &str) -> Option<(
         _ => None,
     };
     Some((edge, column))
+}
+
+/// Where the dock last drew the docked column holding `panel`; none until the dock has drawn it, and while `panel`
+/// floats or is closed.
+pub(crate) fn column_rect(app: &VectorcraftApp, panel: &str) -> Option<egui::Rect> {
+    let (Some(_), column) = column_of(layout_of(&app.ui), panel)? else { return None };
+    app.dock_rt.columns.iter().find(|(first, _)| column.panels().any(|p| p == first)).map(|(_, rect)| *rect)
+}
+
+/// The top left a new floating window of `panel` takes beside the docked column holding `beside`: level with the
+/// column's top, the cascade inset away from it on the side toward the middle of the float space. None until the dock
+/// has drawn that column.
+pub(crate) fn float_origin_beside(app: &VectorcraftApp, panel: &str, beside: &str) -> Option<egui::Pos2> {
+    let column = column_rect(app, beside)?;
+    let space = command_space(app);
+    let x = if column.center().x <= space.area.center().x {
+        column.right() + space.inset
+    } else {
+        let width = space.size_of(&DragUnit::Panel(panel.to_owned()), None).x;
+        column.left() - space.inset - width
+    };
+    Some(egui::pos2(x, column.top()))
 }
 
 /// Is the dock's outer column of panels (Properties · Layers · Libraries) collapsed to icons?

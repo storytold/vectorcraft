@@ -236,6 +236,10 @@ pub struct Structure {
     /// placed in the document, or a color linked to its swatch at its tint (see
     /// `ate::Texts::with_paints`).
     pub text_paints: HashMap<String, Paint>,
+    /// The widths a `.ai`'s PDF part gives the characters of its fonts, which tell installed copies
+    /// of a font apart for type whose font record keeps no version (see
+    /// `ate::Texts::with_page_widths`): none until the importer sets them.
+    pub page_widths: vectorcraft_pdf::PageWidths,
     /// The file's `%AI24_LargeCanvasScale` (1 when it declares none), applied or not.
     pub canvas_scale: f64,
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
@@ -244,6 +248,9 @@ pub struct Structure {
     /// The objects by their XML id (`AI10_ArtUID`), a text object by its slot's id: `None` for an
     /// id two objects have.
     pub xml_ids: HashMap<String, Option<NodeId>>,
+    /// The group of a styled text object and its look, by the text object's slot id. The group,
+    /// not the type in it, is hidden or locked where the text object was.
+    pub text_looks: HashMap<NodeId, NodeId>,
     /// The objects the variable library binds to its variables, by their XML ids: the importer
     /// binds those it keeps.
     pub bindings: Vec<BindingRef>,
@@ -660,8 +667,9 @@ struct Reader<'a> {
     ruler_guides: HashMap<NodeId, (Point, Point)>,
     /// Legacy compound member groups, even when followed by the generic `9 () XW` marker.
     compound_groups: HashSet<NodeId>,
-    /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look.
-    text_looks: HashSet<NodeId>,
+    /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
+    /// with the text object's slot id.
+    text_looks: HashMap<NodeId, NodeId>,
     /// Objects followed by samples of the pen (`(…) Xt n XD`), which aren't read: such an object
     /// whose style has a Calligraphic brush that varies with the pen keeps its drawn look (see
     /// [`Self::style_marker`]).
@@ -907,7 +915,7 @@ impl<'a> Reader<'a> {
             looks: HashSet::new(),
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
-            text_looks: HashSet::new(),
+            text_looks: HashMap::new(),
             pen_samples: HashSet::new(),
             group_ended: false,
             mesh_ended: false,

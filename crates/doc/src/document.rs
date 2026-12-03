@@ -314,8 +314,14 @@ impl Document {
         self.renumber_stored_duplicates();
     }
 
-    /// Find a node anywhere in the tree.
+    /// Find a node anywhere in the tree. With the lookup cache built, the node comes from the place the cache has for
+    /// it, read once and without copying its index path; otherwise, and when that place no longer holds it, as
+    /// [`Document::index_path`] finds it.
     pub fn node(&self, id: NodeId) -> Option<&Node> {
+        if let Some(n) = self.index.get().and_then(|cached| cached.node_in(&self.layers, id)) {
+            crate::id_index::note_path_lookup();
+            return Some(n);
+        }
         self.index_path(id).and_then(|p| self.node_at(&p))
     }
 

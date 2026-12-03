@@ -23,7 +23,7 @@ use craft::ui::display::{Divider, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row as Line;
 use craft::ui::list::{Finding, Findings, FindingsList, FindingsWords, List, ListRow, Severity, ThumbSize};
-use craft::ui::menu::PanelRow;
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::text::NumberField;
@@ -33,6 +33,7 @@ use vectorcraft_engine::doc::Document;
 
 use super::cleanup::Positional;
 use crate::VectorcraftApp;
+use crate::edits::{EditPath, apply_edits};
 use crate::menus::{Sep, c, cp};
 use crate::panels::empty_state;
 
@@ -148,6 +149,8 @@ fn doc_key(app: &VectorcraftApp) -> Option<DocKey> {
 pub(crate) struct FoldLines {
     /// The last check of each document.
     checks: Checks,
+    /// The immutable check and row on which the context menu opened.
+    menu: Option<(Weak<Checked>, usize)>,
     /// The role rows for the document state they were read for.
     rows: Rows,
 }
@@ -209,21 +212,44 @@ fn show_check(app: &mut VectorcraftApp, ui: &mut Ui) {
     {
         app.status(e);
     }
-    let Some(checked) = last_check(app) else { return };
+    let Some(checked) = last_check(app) else {
+        app.addon_panels.fold.menu = None;
+        return;
+    };
     Text::new(crate::i18n::msg(&checked.summary())).show(ui);
     let findings: Vec<Finding> = (0u64..)
         .zip(&checked.issues)
         .map(|(id, issue)| Finding::new(id, if issue.error { Severity::Error } else { Severity::Warning }, crate::i18n::msg(&issue.message)))
         .collect();
-    let out =
-        FindingsList::new(tl!("Issues").to_string()).show_items(ui, &Findings::new(&findings), &mut |key, icx| match findings.get(*key as usize) {
-            Some(finding) => finding.row(&icx.words::<FindingsWords>()),
-            None => ListRow::spacer(),
-        });
-    for event in &out.events {
-        if let CollectionEvent::Activate(n) = event {
-            select_issue(app, &checked, *n as usize);
+    let list = FindingsList::new(tl!("Issues").to_string()).id(ui.scope_id().with(("fold-issues", Arc::as_ptr(&checked))));
+    let out = list.show_items(ui, &Findings::new(&findings), &mut |key, icx| match findings.get(*key as usize) {
+        Some(finding) => finding.row(&icx.words::<FindingsWords>()).row_menu(),
+        None => ListRow::spacer(),
+    });
+    for event in out.events {
+        match event {
+            CollectionEvent::Activate(n) => select_issue(app, &checked, n as usize),
+            CollectionEvent::ContextMenu(request) => app.addon_panels.fold.menu = Some((Arc::downgrade(&checked), request.key as usize)),
+            _ => {}
         }
+    }
+    let Some((owner, n)) = &app.addon_panels.fold.menu else { return };
+    let n = *n;
+    let Some(issue) = checked.issues.get(n).filter(|_| owner.as_ptr() == Arc::as_ptr(&checked)) else {
+        app.addon_panels.fold.menu = None;
+        return;
+    };
+    let shown = Menu::context(tl!("Issues"), &out.response).show(ui, |ui, _| {
+        if MenuItem::new(tl!("Select Affected Objects")).enabled(!issue.ids.is_empty()).show(ui).ran {
+            select_issue(app, &checked, n);
+        }
+        if MenuItem::new(tl!("Copy Finding")).show(ui).ran {
+            app.clipboard_out = Some(crate::i18n::msg(&issue.message));
+            app.status(tl!("Copied finding"));
+        }
+    });
+    if shown.output.closed.is_some() {
+        app.addon_panels.fold.menu = None;
     }
 }
 
@@ -302,31 +328,39 @@ pub(crate) fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
 }
 
 /// The Fold Angle row, while the selection holds lines that fold and can be changed: the angle
-/// they all fold at (empty when they differ), which sets theirs when changed, and Reset, which
-/// takes away the angles of their own.
+/// they all fold at (empty when they differ), which sets theirs as it is typed, as one undo step
+/// that a cancel takes back, and Reset, which takes away the angles of their own.
 fn show_angle(app: &mut VectorcraftApp, ui: &mut Ui, kept: &Rows) {
     if !kept.selection || kept.fold_lines == 0 {
         return;
     }
-    let mut call = None;
+    let mut edit = None;
+    let mut reset = false;
     let _ = Line::new().fill_width().show(ui, |ui, _| {
         Field::new(tl!("Fold Angle")).show(ui, |ui, _| {
             let field = NumberField::new(tl!("Fold Angle"), Bind::given(kept.angle))
                 .unit_kind(UnitKind::Degrees)
                 .range(FOLD_ANGLES)
                 .max_decimals(angle_places(kept.angle));
-            if let Some(a) = field.id_salt("fold-angle").show(ui).value().copied().flatten() {
-                call = Some(json!({ "angle": a }));
+            edit = Some(field.id_salt("fold-angle").show(ui).edit);
+        });
+        reset = clicked(&Button::new(tl!("Reset")).enabled(kept.stored_angles > 0).show(ui));
+    });
+    let run = |app: &mut VectorcraftApp, p: Value| {
+        if let Err(e) = app.run(SET_FOLD_ANGLE, p) {
+            app.status(e);
+        }
+    };
+    // One undo step per edit of the field; a cancel reverts it.
+    if let Some(edit) = edit {
+        apply_edits(app, &edit, EditPath::Scope, |app, a: &Option<f64>, _| {
+            if let Some(a) = a {
+                run(app, json!({ "angle": a }));
             }
         });
-        if clicked(&Button::new(tl!("Reset")).enabled(kept.stored_angles > 0).show(ui)) {
-            call = Some(json!({ "reset": true }));
-        }
-    });
-    if let Some(p) = call
-        && let Err(e) = app.run(SET_FOLD_ANGLE, p)
-    {
-        app.status(e);
+    }
+    if reset {
+        run(app, json!({ "reset": true }));
     }
 }
 
@@ -337,6 +371,7 @@ fn role_label(role: &str) -> &str {
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(selected) = app.session.active().map(|st| !st.selection.is_empty()) else {
+        app.addon_panels.fold.menu = None;
         empty_state(ui, "scissors", tl!("No document"), tl!("Open a document to mark its fold lines."));
         return;
     };
@@ -346,7 +381,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let kept = read_rows(app);
     let rows = &kept.rows;
     let source = Positional { rows, label: |row| role_label(&row.0) };
+    // The four roles: the list is as tall as its rows, so the Fold Angle row, Check and Fold Preview show under them.
     let out = List::<usize>::new(tl!("Fold line roles").to_string())
+        .natural_height(true)
         .select(SelectMode::None)
         .activate(ActivateOn::Click)
         .enabled(selected)
