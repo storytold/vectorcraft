@@ -658,7 +658,13 @@ fn moving_an_artboard_uses_marks_ownership_instead_of_containment() {
         assert!(s.doc().unwrap().doc == before);
     }
     s.execute("artboard.move", &json!({"index": 0, "dy": 500, "moveArt": true, "lockedAndHidden": true})).unwrap();
-    assert_eq!(bounds(&node(&s, own.id.0)), bounds(&own) + vectorcraft_geom::Vec2::new(0.0, 500.0));
+    let start = bounds(&own);
+    let moved = bounds(&node(&s, own.id.0));
+    let expected = (start.x0, start.y0 + 500.0, start.x1, start.y1 + 500.0);
+    assert_eq!((moved.x0, moved.y0, moved.x1, moved.y1), expected, "the marks move 500 pt down with their artboard");
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    assert_eq!(board.y0, before.artboards[0].rect.y0 + 500.0, "the artboard itself moved");
+    assert!(moved.y1 < board.y0, "the top marks stay above their moved artboard");
     assert!(node(&s, foreign.id.0) == foreign);
     assert_eq!(super::owner(&node(&s, own.id.0)), super::owner(&own));
     s.execute("edit.undo", &json!({})).unwrap();
