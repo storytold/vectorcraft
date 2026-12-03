@@ -156,6 +156,43 @@ fn path_items_remove_all_refuses_paths_on_a_locked_artboard() {
     assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems.length);"), vec![json!(0)]);
 }
 
+/// A clipping group's `pathItems` lists only its clipping path when its other art is a group:
+/// `removeAll()` throws and deletes nothing, as `pageItems.removeAll()` does, so the group does not
+/// become the clipping path.
+#[test]
+fn path_items_remove_all_refuses_a_clipping_path_whose_group_keeps_other_objects() {
+    let (mut s, a, b) = doc();
+    s.execute("object.group", &json!({"ids": [b.0]})).unwrap();
+    let inner = s.active().unwrap().doc.parent_of(b).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, inner.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let clip = s.active().unwrap().doc.parent_of(a).unwrap();
+    s.execute("object.setProps", &json!({"ids": [clip.0], "name": "clip"})).unwrap();
+    let (before, steps) = (art(&s), undo_steps(&s));
+    let e = failure(&mut s, "app.activeDocument.groupItems.getByName('clip').pathItems.removeAll();");
+    assert!(e.contains("cannot delete a clipping path") && e.contains(&a.0.to_string()), "{e}");
+    assert_eq!(art(&s), before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+/// The document's `pathItems.removeAll()` deletes a compound path whose paths it all lists, so a
+/// clipping group that holds only its clipping path and that compound path is left with nothing
+/// and is not refused.
+#[test]
+fn path_items_remove_all_counts_compound_paths_it_empties() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let compound = s.active().unwrap().doc.parent_of(b).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, compound.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems.removeAll();");
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(a).is_none() && d.node(b).is_none() && d.node(compound).is_none());
+}
+
 #[test]
 fn shape_creators_use_documented_defaults_and_y_up() {
     let mut s = Session::new();
@@ -766,6 +803,21 @@ fn turning_or_scaling_an_empty_path_changes_nothing() {
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     log(&mut s, "var n = app.activeDocument.pathItems.add(); n.rotate(90); n.resize(50, 50);");
     assert_eq!(undo_steps(&s), 1, "only the path is added");
+}
+
+/// Scaling stroke weights and effects by the scale itself without moving the object is refused for
+/// a path with no anchors as it is for one with bounds, and the stroke weight stays.
+#[test]
+fn scaling_line_widths_alone_is_refused_for_an_empty_path() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    log(&mut s, "var n = app.activeDocument.pathItems.add(); n.stroked = true; n.strokeWidth = 4;");
+    let (before, steps) = (art(&s), undo_steps(&s));
+    let e = failure(&mut s, "app.activeDocument.pathItems[0].resize(50, 50, false, false, false, false, 50);");
+    assert!(e.contains("changeLineWidths other than 100 with changePositions false"), "{e}");
+    assert_eq!(art(&s), before);
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].strokeWidth);"), vec![json!(4)]);
 }
 
 /// The paint of the fill (`fill`) or stroke of `id`.

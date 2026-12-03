@@ -581,14 +581,34 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
 /// locked path, one in a hidden or locked layer or group, or one on a locked artboard stops it
 /// before anything is deleted, as `PageItems.removeAll()` does. A compound path's
 /// `pathItems.removeAll()` leaves the compound path, empty, as `remove()` of its last path does.
+/// Like `PageItems.removeAll()`, it throws and deletes nothing when it would delete the clipping
+/// path of a group or layer that keeps other objects.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     let (doc, c) = items_scope(h, a)?;
-    let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, masks) = with_doc(h, doc, |_, st| {
         let ids = path_items(h, st, c)?;
         let refused: Vec<u64> = ids.iter().filter(|i| !editable(&st.doc, **i)).map(|i| i.0).take(20).collect();
         let locks = st.doc.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        Ok::<_, HostError>((ids, refused, on_locked))
+        // Without `keepEmpty`, `edit.clear` also deletes a compound path it empties.
+        let mut going: Vec<NodeId> = ids.to_vec();
+        if c.is_none() {
+            let listed: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+            let mut seen = std::collections::HashSet::new();
+            for p in ids.iter().filter_map(|i| st.doc.parent_of(*i)) {
+                if !seen.insert(p) {
+                    continue;
+                }
+                let emptied = st.doc.node(p).is_some_and(|n| {
+                    matches!(n.kind, NodeKind::Compound { .. }) && n.children().is_some_and(|k| k.iter().all(|k| listed.contains(&k.id)))
+                });
+                if emptied {
+                    going.push(p);
+                }
+            }
+        }
+        let masks = super::layers::kept_clipping_paths(&st.doc, &going);
+        Ok::<_, HostError>((ids, refused, on_locked, masks))
     })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -598,6 +618,7 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
+    super::layers::refuse_kept_clipping_paths(&masks)?;
     if !ids.is_empty() {
         let params = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "keepEmpty": c.is_some()});
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &params))?;

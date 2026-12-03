@@ -3162,7 +3162,8 @@ through `$`:
   as the relative object and `PLACEBEFORE` or `PLACEAFTER` leaves it where it is and adds no undo step. When `move`
   or `remove()` takes the last path out of a compound path, the compound path stays, empty, so a script that holds
   it can still read it (`remove()` runs `edit.clear` with `keepEmpty: true`). The compound path's
-  `pathItems.removeAll()` also leaves it, empty. An object with nothing in it, such
+  `pathItems.removeAll()` also leaves it, empty. `pathItems.removeAll()` throws and deletes nothing when it would
+  delete the clipping path of a group or layer that keeps other objects. An object with nothing in it, such
   as an empty group or that compound path, reads its bounds, `position`, `width` and `height` as zeros, and
   assigning them does nothing (VectorCraft's own rule). `duplicate` on a path inside a compound path throws
   `Duplicating a path inside a compound path is not available yet`, and `zOrder` on one throws
@@ -3199,7 +3200,9 @@ through `$`:
   matrix whose determinant is 0 and a transformation that would take the object past the canvas also throw an error.
   In each of these cases the document does not change. A call that changes nothing runs no command. `rotate`,
   `resize` and `transform` on a path with no points leave its geometry as it is and set only the stroke weight the
-  call asks for.
+  call asks for. As on a path with points, `changeLineWidths` at the transformation's own scale, other than 100, with
+  `changePositions` false throws an error that says it is not available yet; `resize` with another percent still
+  sets the stroke weight.
   `pageItems` lists the art topmost first, as the example on
   [CMYKColor](https://ai-scripting.docsforadobe.dev/jsobjref/CMYKColor/) reads the frontmost path as `pathItems[0]`,
   and a document's `selection` lists the selected objects in the same order, whatever order they were selected or

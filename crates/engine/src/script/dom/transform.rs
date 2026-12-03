@@ -215,6 +215,11 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
     if on_locked {
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {}", item.id.0)));
     }
+    // Checked before an empty path's early return, so that a path without anchors is refused as
+    // one with bounds is.
+    if opts.strokes && !opts.objects {
+        return Err(HostError::Error("changeLineWidths other than 100 with changePositions false is not available yet".into()));
+    }
     // The identity acts the same about every point, so an object without bounds (an empty path)
     // takes it too.
     let o = match (about, bounds) {
@@ -232,9 +237,6 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
         (None, _) => Point::ORIGIN,
     };
     let xf = on_page(m, o);
-    if opts.strokes && !opts.objects {
-        return Err(HostError::Error("changeLineWidths other than 100 with changePositions false is not available yet".into()));
-    }
     if opts.objects && xf != Affine::IDENTITY {
         // The transformed corners of the bounds hold the transformed object. When one of them is
         // past the canvas, or the object holds a clipping group (whose bounds leave out the art

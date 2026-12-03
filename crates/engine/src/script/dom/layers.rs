@@ -790,21 +790,7 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
         let refused: Vec<u64> = ids.iter().filter(|i| !whole(i)).map(|i| i.0).take(20).collect();
         let locks = d.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        // A clipping path whose group or layer keeps other art would leave the next object clipping it.
-        let going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
-        let masks: Vec<u64> = ids
-            .iter()
-            .filter(|i| {
-                d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
-                    let kids = p.children().map_or(&[][..], Vec::as_slice);
-                    p.clips()
-                        && kids.first().is_some_and(|f| f.id == **i)
-                        && kids.iter().any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
-                })
-            })
-            .map(|i| i.0)
-            .take(20)
-            .collect();
+        let masks = kept_clipping_paths(d, &ids);
         Ok::<_, HostError>((ids, refused, on_locked, masks))
     })?;
     if !refused.is_empty() {
@@ -815,16 +801,41 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
-    if !masks.is_empty() {
-        let list = masks.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
-        return Err(HostError::Error(format!(
-            "cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}"
-        )));
-    }
+    refuse_kept_clipping_paths(&masks)?;
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "keepEmpty": true})))?;
     }
     Ok(Data::Undefined)
+}
+
+/// The ids (at most 20) among `ids` that are the clipping path of a group or layer that keeps other
+/// objects once `ids` are deleted. Deleting one would leave the next object clipping the rest.
+pub(super) fn kept_clipping_paths(d: &Document, ids: &[NodeId]) -> Vec<u64> {
+    let going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+    ids.iter()
+        .filter(|i| {
+            d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
+                let kids = p.children().map_or(&[][..], Vec::as_slice);
+                p.clips()
+                    && kids.first().is_some_and(|f| f.id == **i)
+                    && kids.iter().any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
+            })
+        })
+        .map(|i| i.0)
+        .take(20)
+        .collect()
+}
+
+/// The error of a `removeAll()` that would delete the clipping paths `masks`, or `Ok` when there
+/// are none.
+pub(super) fn refuse_kept_clipping_paths(masks: &[u64]) -> std::result::Result<(), HostError> {
+    if masks.is_empty() {
+        return Ok(());
+    }
+    let list = masks.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    Err(HostError::Error(format!(
+        "cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}"
+    )))
 }
 
 /// The scoped `PageItems` of a container, which `PageItems`' members hand over to when their
