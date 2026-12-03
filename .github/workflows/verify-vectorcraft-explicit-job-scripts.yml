@@ -1,7 +1,7 @@
 name: Verify approved VectorCraft job choices
 on:
   push:
-    branches: [verify/vectorcraft-job-options-native-4859]
+    branches: [verify/vectorcraft-driver-options-scripts-4859]
 permissions:
   contents: read
 concurrency:
