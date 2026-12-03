@@ -448,6 +448,12 @@ pub(crate) fn index_by_id(specs: &[CommandSpec]) -> std::collections::HashMap<&'
 /// Runs command `spec`'s implementation with `p`. A plug-in command's runs the plug-in
 /// ([`plugin::run_command`]), which needs the command's id.
 pub(crate) fn run_spec(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result<Value> {
+    if matches!(spec.id, "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "path.create") {
+        return create::on_layer(s, p, spec.id, |s| (spec.run)(s, p));
+    }
+    if matches!(spec.id, "paint.setFill" | "paint.setStroke" | "stroke.set") {
+        return paint::object_only(s, p, spec.id, |s| (spec.run)(s, p));
+    }
     if plugin::is_command_id(spec.id) { plugin::run_command(s, spec.id, p) } else { (spec.run)(s, p) }
 }
 
