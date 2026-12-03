@@ -13721,7 +13721,7 @@ driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
 not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or
 remote queue), or any printer when `CUPS_SERVER` or `ServerName` names a scheduler other than CUPS's own domain socket, a socket a `Listen` line of `/etc/cups/cupsd.conf` names (or a link to either),
-`localhost`, `127.0.0.1` or `::1` (each with no port or port 631), or when no scheduler is named, CUPS has no domain
+`localhost`, `127.0.0.1` or `[::1]` (each with no port or port 631), or when no scheduler is named, CUPS has no domain
 socket and `IPP_PORT` sets a port other than 631, lists the paper sizes `lpoptions -l` reports for it, and when its server has no PPD either, the sizes
 of its IPP `media-supported` attribute. That lookup asks the server named by `CUPS_SERVER` or, on Linux,
 `client.conf`'s `ServerName`; a server named without a port, or `localhost` when no server is named and CUPS has no domain socket, is
@@ -13735,7 +13735,7 @@ A scheduler named without a port is on the port in `IPP_PORT` when it is set. Th
 rule above: a loopback name without a port counts as local only when `IPP_PORT` is unset or 631. With `localhost` and
 `IPP_PORT=8631`, the printer sizes come from that server instead of the local PPD folder. An IPv6
 address named as the server without brackets (`fd00::cafe`) is asked in brackets (`ipp://[fd00::cafe]/printers/<queue>`);
-as in CUPS, a last group that starts with a digit (`2001:db8::1`) is read as the port, so such an address needs brackets.
+as in CUPS, a last group that starts with a digit (`2001:db8::1`) is read as the port, so such an address needs brackets. A bare `::1` is host `:` on port 1, not the local scheduler.
 Scoped addresses encode the zone separator as `%25`, as in `ipp://[fe80::abcd%25eth0]/printers/<queue>`.
 After a `printer` change, read `media` again once the new printer's sizes have loaded. Until then, the dialog keeps
 the previous printer's paper list. A printer paper the new printer lists by the same name and size stays chosen under

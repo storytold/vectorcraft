@@ -332,7 +332,7 @@ mod system {
         }
     }
     /// Whether a scheduler named by `cups_server` runs on this machine: none named, one of the local scheduler's domain
-    /// `sockets`, or `localhost`, `127.0.0.1` or `::1` with no port or port 631, each with an optional `/version=` suffix.
+    /// `sockets`, or `localhost`, `127.0.0.1` or `[::1]` with no port or port 631, each with an optional `/version=` suffix.
     /// A loopback name on another port, or another socket path, is a second scheduler, whose queues the local PPD folder
     /// does not describe. `resolve` gives a socket path's real path, so a link to one of `sockets` counts as that socket.
     #[cfg(not(windows))]
@@ -347,6 +347,10 @@ mod system {
             rest.split_once(']').map_or((rest, None), |(host, after)| (host, after.strip_prefix(':')))
         } else if server.matches(':').count() == 1 {
             server.split_once(':').map_or((server, None), |(host, port)| (host, Some(port)))
+        } else if let Some((host, port)) = server.rsplit_once(':').filter(|(_, port)| port.starts_with(|c: char| c.is_ascii_digit())) {
+            // CUPS (`cupsSetServer`) reads the digits after the last `:` of an unbracketed name as its port, so `::1` is
+            // host `:` on port 1.
+            (host, Some(port))
         } else {
             (server, None)
         };
@@ -741,7 +745,6 @@ mod client_conf_tests {
             Some("LocalHost:631"),
             Some("localhost:631"),
             Some("127.0.0.1:631"),
-            Some("::1"),
             Some("[::1]:631"),
             Some("[::1]"),
             Some("localhost/version=1.1"),
@@ -755,6 +758,7 @@ mod client_conf_tests {
             "192.0.2.7",
             "[2001:db8::1]:631",
             "2001:db8::1",
+            "::1",
             "localhost.example.com",
             "print.example.com:631/version=1.1",
             "localhost:8631",
@@ -776,6 +780,10 @@ mod client_conf_tests {
         for named in ["localhost", "127.0.0.1", "[::1]", "localhost/version=1.1"] {
             assert!(!scheduler_is_local(Some(&server_with_ipp_port(named, Some(8631))), &own, real), "{named}");
             assert!(scheduler_is_local(Some(&server_with_ipp_port(named, Some(631))), &own, real), "{named}");
+        }
+        // CUPS reads an unbracketed `::1` as host `:` on port 1, so it is not the local scheduler on any `IPP_PORT`.
+        for port in [None, Some(631), Some(8631)] {
+            assert!(!scheduler_is_local(Some(&server_with_ipp_port("::1", port)), &own, real), "::1 with {port:?}");
         }
         assert!(scheduler_is_local(Some(&server_with_ipp_port("localhost:631", Some(8631))), &own, real), "a port in the server name wins");
         assert!(scheduler_is_local(Some(&server_with_ipp_port("/run/cups/cups.sock", Some(8631))), &own, real));
