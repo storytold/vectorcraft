@@ -395,7 +395,7 @@ impl DocSettings {
                 }
                 "rows" => {
                     self.rows = if replaying {
-                        v.as_f64().map(f64::round).filter(|n| (1.0..=f64::from(MAX_ARTBOARDS)).contains(n)).map(|n| n as u32)
+                        v.as_f64().map(f64::round).filter(|n| *n >= 1.0).map(|n| n.min(f64::from(MAX_ARTBOARDS)) as u32)
                     } else {
                         count(v)
                     }
@@ -605,10 +605,10 @@ fn de_artboards<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u
     Ok(f64::deserialize(d)?.round().clamp(1.0, MAX_ARTBOARDS as f64) as u32)
 }
 
-/// A saved or Recent preset's grid rows, kept to at most [`MAX_ARTBOARDS`]; 0 (columns in their
-/// place) stays 0.
+/// A saved or Recent preset's grid rows, rounded and kept to 0 (columns in their place) to
+/// [`MAX_ARTBOARDS`], the counts `file.new` takes.
 fn de_rows<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
-    Ok(u32::deserialize(d)?.min(MAX_ARTBOARDS))
+    Ok(f64::deserialize(d)?.round().clamp(0.0, MAX_ARTBOARDS as f64) as u32)
 }
 
 /// A count `file.new` takes (artboards, columns, rows): a whole number, written `4` or `4.0`, from 1
