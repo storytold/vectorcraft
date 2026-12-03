@@ -179,7 +179,8 @@ mod system {
             let named = cups_server();
             // A local PPD describes a local queue. With a remote scheduler the job goes to that server's queue,
             // so its sizes come from the server.
-            if scheduler_is_local(named.as_deref()) {
+            let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
+            if named_scheduler_is_local(named.as_deref(), port, |s| std::path::Path::new(s).exists()) {
                 const PPD_CAP: u64 = 16 << 20;
                 let mut bytes = Vec::new();
                 let read = std::fs::File::open(format!("/etc/cups/ppd/{printer}.ppd")).and_then(|f| f.take(PPD_CAP).read_to_end(&mut bytes));
@@ -198,7 +199,6 @@ mod system {
                 return papers;
             }
             // A queue whose server has no PPD either: its IPP `media-supported` attribute, from the scheduler CUPS uses.
-            let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
             let server = ipp_server(named, |s| std::path::Path::new(s).exists());
             let Some(uri) = vectorcraft_ui_egui::print::ipp_queue_uri(server.as_deref(), port, printer) else { return papers };
             use std::io::Write as _;
@@ -250,7 +250,8 @@ mod system {
         }
     }
     /// The scheduler CUPS clients use: `CUPS_SERVER`, else the `ServerName` of `~/.cups/client.conf` or
-    /// `/etc/cups/client.conf`; `None` for the local default. macOS does not read `ServerName`
+    /// `/etc/cups/client.conf`; `None` when none is named, where CUPS uses its domain socket when one exists and
+    /// `localhost` on `IPP_PORT` otherwise ([`named_scheduler_is_local`] resolves that case). macOS does not read `ServerName`
     /// (https://openprinting.github.io/cups/doc/man-client.conf.html), so there only `CUPS_SERVER` counts.
     /// A server named without a port gets the one `IPP_PORT` sets, so `localhost` with `IPP_PORT=8631` is a second
     /// scheduler rather than the local one.
@@ -275,6 +276,17 @@ mod system {
             std::fs::File::open(path).and_then(|f| f.take(1 << 16).read_to_string(&mut text)).ok()?;
             client_conf_server_name(&text)
         })
+    }
+    /// Whether the scheduler CUPS uses runs on this machine, given the server `cups_server` names, the `IPP_PORT`
+    /// port and whether a path exists. With no server named, CUPS uses its domain socket when one exists, which is
+    /// local, and otherwise `localhost` on the `IPP_PORT` port, which is local only on port 631.
+    #[cfg(not(windows))]
+    pub(super) fn named_scheduler_is_local(named: Option<&str>, port: Option<u16>, exists: impl Fn(&str) -> bool) -> bool {
+        match named {
+            Some(server) => scheduler_is_local(Some(server)),
+            None if CUPS_SOCKETS.iter().any(|s| exists(s)) => true,
+            None => scheduler_is_local(Some(&vectorcraft_ui_egui::print::server_with_ipp_port("localhost", port))),
+        }
     }
     /// Whether a scheduler named by `cups_server` runs on this machine: none named, a domain socket path,
     /// or `localhost`, `127.0.0.1` or `::1` with no port or port 631, each with an optional `/version=` suffix. A loopback
@@ -612,7 +624,19 @@ mod turn_tests {
 
 #[cfg(all(test, not(windows)))]
 mod client_conf_tests {
-    use super::system::{client_conf_server_name, ipp_server, scheduler_is_local};
+    use super::system::{client_conf_server_name, ipp_server, named_scheduler_is_local, scheduler_is_local};
+
+    #[test]
+    fn with_no_server_named_the_implicit_scheduler_decides_locality() {
+        let none = |_: &str| false;
+        let socket = |s: &str| s == "/run/cups/cups.sock";
+        assert!(!named_scheduler_is_local(None, Some(8631), none), "localhost:8631 is a second scheduler");
+        assert!(named_scheduler_is_local(None, Some(631), none));
+        assert!(named_scheduler_is_local(None, None, none));
+        assert!(named_scheduler_is_local(None, Some(8631), socket), "CUPS's socket is the local scheduler");
+        assert!(!named_scheduler_is_local(Some("print.example.com"), None, socket));
+        assert!(named_scheduler_is_local(Some("localhost:631"), Some(8631), none));
+    }
 
     #[test]
     fn the_ipp_lookup_asks_a_socket_scheduler_only_when_it_is_cups_own() {
