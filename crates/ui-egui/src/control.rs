@@ -1765,8 +1765,17 @@ fn preferences_method(app: &mut VectorcraftApp, method: &str, p: &Value) -> Resu
         crate::prefs_dialog::set_field(app, &field, value)?;
     }
     // A set with an `action` replies `{dialog, result}`: the window as the set left it, as `ui.inspect` shows it, and
-    // the answer's result.
-    let dialog = (method == "ui.dialog.set" && action.is_some()).then(|| json!({"kind": "preferences", "fields": crate::prefs_dialog::fields(app)}));
+    // the answer's result. Under a read root, the folder preferences the request may not read are left out, as
+    // `ui.inspect` leaves them out.
+    let dialog = (method == "ui.dialog.set" && action.is_some()).then(|| {
+        let mut fields = crate::prefs_dialog::fields(app);
+        if vectorcraft_engine::file_access::current().is_some()
+            && let Some(fields) = fields.as_mut()
+        {
+            leave_out_unreadable_folders(fields);
+        }
+        json!({"kind": "preferences", "fields": fields})
+    });
     let result = match action {
         Some("confirm") => crate::prefs_dialog::confirm(app)?,
         Some(_) => {

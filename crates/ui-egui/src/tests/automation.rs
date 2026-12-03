@@ -181,6 +181,25 @@ fn a_held_confirm_hides_the_paths_outside_the_read_root() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A `ui.dialog.set` with an `action` on Preferences replies with the dialog's fields as `ui.inspect`
+/// shows them: a folder preference outside the read root is left out.
+#[test]
+fn a_preferences_set_with_an_action_hides_the_folders_outside_the_read_root() {
+    let (mut app, tx, base) = confined("prefs-set-action");
+    let (inside, outside) = (s(base.join("in")), s(base.join("outside")));
+    crate::prefs_dialog::open(&mut app, None);
+    // The person types the folder: their request is not confined.
+    let (fill, _) = ControlRequest::new("ui.dialog.set", json!({"fields": [{"field": "templatesFolder", "value": outside}]}));
+    let Reply::Done(filled) = crate::control::handle(&mut app, &crate::testing::ui_context(), &fill) else { panic!("deferred") };
+    assert_eq!(filled["ok"], true, "{filled}");
+    let params = json!({"dialog": "preferences", "fields": [{"field": "fontsFolder", "value": inside}], "action": "cancel"});
+    let r = request(&mut app, &tx, "ui.dialog.set", params);
+    let fields = r["result"]["dialog"]["fields"].as_object().unwrap_or_else(|| panic!("no fields: {r}"));
+    assert_eq!((fields["fontsFolder"].as_str(), fields.get("templatesFolder")), (Some(inside.as_str()), None), "{r}");
+    assert!(!r.to_string().contains(&outside), "no path outside the root: {r}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// In one session with a library loaded from outside the read root: the library keeps its file-name
 /// id, a reply that names its path shows the file name, a save without a path leaves out the
 /// document's file, and a save or export to a path the client gave in the write root keeps that path
