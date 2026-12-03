@@ -3133,9 +3133,9 @@ through `$`:
   `transform` (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/). `move` runs `node.move` unless the object is
   already in the place it names. `duplicate` runs `edit.duplicate`, and with a relative object it then runs `node.move`
   on the copy the same way; without one, the copy stays where `edit.duplicate` puts it. The relative object is a page item or a layer of the same
-  document; `ElementPlacement.INSIDE` and `PLACEATBEGINNING` (the default) put the object on top of a layer's or a
-  group's contents, `PLACEATEND` under them, `PLACEBEFORE` directly above the relative object and `PLACEAFTER`
-  directly below it. A move that leaves the object where it is runs no command. The clipping path of a clip group or clipping layer stays at its bottom: `PLACEATEND` puts the
+  document; `ElementPlacement.INSIDE` and `PLACEATBEGINNING` (the default) put the object on top of a layer's, a
+  group's or a compound path's contents, `PLACEATEND` under them (a compound path takes only paths), `PLACEBEFORE`
+  directly above the relative object and `PLACEAFTER` directly below it. A move that leaves the object where it is runs no command. The clipping path of a clip group or clipping layer stays at its bottom: `PLACEATEND` puts the
   object directly above the clipping path, and `PLACEAFTER` with the clipping path as the relative object throws
   `an object cannot go below a clipping mask` and moves or copies nothing (VectorCraft's own rule). The one exception
   is `mask.move(mask, ElementPlacement.PLACEAFTER)` on the clipping path itself, which succeeds and leaves the
@@ -3215,10 +3215,12 @@ through `$`:
   a position only (VectorCraft's own rule). `JSON.stringify` does not read `toJSON` from a collection this way. `name` and `note`
   take a number or a Boolean as the text `String(value)` gives. `String(object)` gives
   `[PathItem Logo]` for a page item named `Logo` (`[PathItem ]` with no name), `[Document <name>]`,
-  `[Layer <name>]`, `[Application]` and `[PageItems]` (VectorCraft's own rule).
+  `[Layer <name>]`, `[Artboard <name>]`, `[Application]`, `[PageItems]`, `[Layers]`, `[GroupItems]`,
+  `[CompoundPathItems]` and `[Artboards]` (VectorCraft's own rule).
   `documents[0]` is always the active document, as the same page says. VectorCraft's own rules: the other
   documents follow from the one active most recently to the one active longest ago, and a change a script
-  makes to a document in the back does not move it in the list; page items are listed with the objects inside groups and compound paths after their group and without layers and ruler guides. A document's
+  makes to a document in the back does not move it in the list; page items are listed with the objects inside groups and compound paths after their group and without layers and ruler guides (the layers
+  paragraph below gives the order of a layer's, a group's and a compound path's lists). A document's
   `selection`, and `app.selection` while a document is open, is an empty list when nothing is selected. Script coordinates
   are points with Y up from the bottom-left corner of the first artboard, or, with
   `CoordinateSystem.ARTBOARDCOORDINATESYSTEM`, Y down from the top-left corner of the active artboard. `typename`
@@ -3228,7 +3230,12 @@ through `$`:
   tab as it was. A command that selects the objects it changes leaves the current layer and the highlighted Layers
   panel rows as they were before the change. A bad value throws an error and changes nothing. An object that was
   deleted, that a named engine kept from an earlier run, or whose document was reverted with `file.revert`, throws
-  `Stale page item`. Layer objects also become stale after their document is reverted. `remove()` on an object that
+  `Stale page item`. Layer objects also become stale after their document is reverted, and so do the `pageItems`,
+  `groupItems` and `compoundPathItems` of a layer or group, the `pathItems` of a compound path (`Stale page item`)
+  and `Artboard` objects (`Stale artboard`); the document's own collections list the reverted document.
+  `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's
+  `groupItems` or `compoundPathItems`, throws and deletes nothing when it would delete the clipping path of a group
+  or layer that keeps other objects. `remove()` on an object that
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
@@ -3248,7 +3255,7 @@ through `$`:
   `..`, a network path, a NUL character or more than 4,096 bytes throws an error. `app.redraw()` returns `undefined`
   and does not change the documents or add an undo step. In the app, the documents are drawn as they were before the
   run until the run ends, with or without the call. Some members the Application,
-  Document and PageItem pages list, such as `Document.layers`, `PageItem.isIsolated`, `PageItem.bringInPerspective` and
+  Document and PageItem pages list, such as `Document.swatches`, `PageItem.isIsolated`, `PageItem.bringInPerspective` and
   `app.beep`, throw an error that says they are not available yet when they are read or assigned.
   `hasOwnProperty` and `propertyIsEnumerable` are false for those members and true for every other member of an
   object's class, so `item.hasOwnProperty("opacity")` is true on a page item, and `for (k in item)` lists the
@@ -3258,6 +3265,86 @@ through `$`:
   strict-mode code, which throws a `TypeError`. On a collection it throws `Not found`, except for the text of a number that is not an array index, as described above. Other members
   those pages list, such as `app.version` and `Document.save()`, and the members of the pages of the page-item kinds
   themselves that this page does not describe are not defined yet and read as `undefined`.
+- A document also has `layers`, `activeLayer`, `groupItems`, `compoundPathItems` and `artboards`.
+  `layers` (https://ai-scripting.docsforadobe.dev/jsobjref/Layers/) and a layer's own `layers` have `length`, `[i]`,
+  `index(key)`, `getByName(name)`, `add()` and `removeAll()`. On the document, `add()` runs `layer.new` and makes a
+  layer above every top-level layer; on a layer it runs `layer.newSublayer` and makes a sublayer on top of that
+  layer's contents. The new layer becomes the current one. `removeAll()` runs `layer.delete`; on the document's
+  layers it throws, since a document keeps at least one layer. Assigning a layer to `activeLayer` runs
+  `layer.setCurrent`. A `Layer` (https://ai-scripting.docsforadobe.dev/jsobjref/Layer/) has `typename`, `name`,
+  `visible`, `locked`, `printable`, `preview`, `dimPlacedImages`, `opacity` (0 to 100), `color`, `parent`,
+  `layers`, `pageItems`, `groupItems`, `compoundPathItems`, `zOrderPosition`, `hasSelectedArtwork`, `isIsolated`,
+  `move(relativeObject, insertionLocation?)`, `remove()` and `zOrder(method)`. Its properties run
+  `layer.setProps`, and `opacity` runs `object.setProps`. `move` and `zOrder` run `node.move`; a layer goes into
+  another layer, to the top level of the document, or directly above or below another layer. Every page item has
+  `layer`, the layer it is in. A `GroupItem` (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/) also has
+  `clipped`, `pageItems`, `groupItems` and `compoundPathItems`, and a `CompoundPathItem`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItem/) has `pathItems`. `groupItems`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItems/) and `compoundPathItems` have `length`, `[i]`,
+  `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`.
+  `clipped` runs `layer.clippingMask.toggle`. `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
+  has `length`, `[i]`, `index(key)`, `getByName(name)`, `add(artboardRect)` (runs `artboard.new` and returns
+  the new artboard), `insert(artboardRect, index)` (runs `artboard.new` and `artboard.reorder`, returns nothing;
+  read `artboards[index]` afterward), `remove(index)` (runs
+  `artboard.delete`), `getActiveArtboardIndex()` and `setActiveArtboardIndex(index)`. An `Artboard`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Artboard/) has `typename`, `parent`, `artboardRect`, `name`,
+  `rulerOrigin`, `rulerPAR` (0.1 to 10), `showCenter`, `showCrossHairs`, `showSafeAreas` and `remove()`; its
+  properties run `artboard.setProps`, and `rulerOrigin` runs `document.setRulerOrigin`. One document always keeps
+  one artboard.
+  VectorCraft's own rules: `layers` lists layers top first, as the Layers panel shows them. A layer's or group's
+  `pageItems`, `groupItems` and `compoundPathItems`, and a compound path's `pathItems`, list the objects directly in
+  it, topmost first. The document's `groupItems` and `compoundPathItems` hold every group or compound path at any
+  depth, in the order of the document's `pageItems`. A layer's `pageItems` leave out its sublayers, and a compound
+  path's `pathItems` are `PathItems` objects with `length`, `[i]`, `index`, `getByName`, `removeAll` and string conversion.
+  Their path creation methods throw an error; a script can move existing paths into the compound path.
+  Scoped collections support `toString()` and `String()`. For `Layers`, `GroupItems`, `CompoundPathItems` and
+  `Artboards`, the conversion throws the same error as `typename` once the container is deleted or the document is
+  closed. A layer's or artboard's `name` takes a number or a boolean as
+  `String()` writes it. `locked` true means the layer is locked. `color` is an `RGBColor` object with `typename` and `{red, green, blue}` of whole
+  numbers from 0 to 255. A layer's name is from 1 to 512 characters. A layer's `zOrderPosition` counts the layers
+  beside it from 1 at the bottom, leaving out art; each scan counts toward the script's operation budget.
+  `zOrder` with `BRINGFORWARD` or `SENDBACKWARD` moves it past
+  the next layer beside it and any art between them.
+  `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection (`select.add`), and `false`
+  deselects only the layer's art (`select.toggle`); the rest of the selection, ruler guides included, stays. A layer
+  with nothing to add or deselect runs no command. Each assignment counts the current selection toward the script's
+  operation budget, and `true` also counts every node of the layer it looks at, hidden and locked ones included.
+  `clipped = true` makes the group's topmost object, which must be a path, a compound path or type, its clipping
+  path; `false` releases the mask; the group keeps its id. Changes are refused when the group or its layer is
+  hidden or locked, or its artboard is locked. A scoped `removeAll()` that leaves a clipping group or layer
+  without art releases its mask in the same undo step. `groupItems.add()` makes an empty group on top of the
+  layer's or group's contents, or of the current layer's for the document's collection, and `compoundPathItems.add()`
+  makes an empty compound path in the same place
+  (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItems/). A path that `move` or `duplicate` puts into a
+  compound path becomes one of its paths and gives up its own paint, as Make Compound Path leaves its paths. The
+  compound path becomes pixel-aligned when the path was, or when the compound path it leaves was. A path moved
+  into an already pixel-aligned compound path is snapped to the pixel grid. An empty
+  compound path takes the paint the first path that goes in was drawn with: the path's own, or the paint of the
+  compound path it leaves. Other objects are refused. A path that `move` takes out of a compound path into a layer or
+  a group takes the compound path's paint and pixel alignment, as Release Compound Path gives them to its paths.
+  `artboards.add` and `insert` stop at 100 artboards in a document, the limit `Documents.add` uses. An artboard's rectangle is
+  `[left, top, right, bottom]` in script coordinates, with its right side right of its left side, its bottom below
+  its top, each side from 1 to 3,999,856 points and every edge at most 4,000,000 points from the document origin.
+  Artboard names are trimmed, an empty name gives the artboard its default name (`Artboard N` for the Nth artboard),
+  and two artboards may have the same name. `add` and `insert` name the new artboard `Artboard N`, with N the first number from one past the artboard count that no other artboard's
+  name uses. `rulerOrigin` is `[x, y]` from the artboard's top-left corner with Y down.
+  `setActiveArtboardIndex` changes the view's active artboard with no undo step, and `script.run`'s report lists the
+  change in `activeArtboards` (`[{document, artboard}]`, both indexes, with each document's active artboard as the
+  run leaves it). The report also lists a document whose active artboard has another index when the run ends because
+  artboards were inserted, removed or reordered before it. An index outside the list throws a
+  `RangeError`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
+  `Stale artboard`. `Layer.pathItems`, `blendingMode`, `artworkKnockout` and `sliced`, `GroupItem.pathItems` and
+  `GroupItems.createFromFile` throw an error that says they are not available yet.
+- `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;
+  default: the current layer), on top of its contents or at `index` (0 is the bottom; in a clipping layer or group,
+  index 0 puts it directly above the clipping path), as one undo step named Group, and
+  gives `{id}`. With `compound: true` it adds an empty compound path instead, as one undo step named Compound Path.
+  An omitted key takes its default (`parent`: the current layer; `index`: on top; `compound`: false).
+  Explicit `null` is refused for `parent`, `index` and `compound`.
+  The selection stays as it is. `node.move` also puts a path into a shown, unlocked compound path, where the path
+  gives up its own paint (a clip group's or clipping layer's clipping path is refused until its mask is released), and an empty compound path takes the paint the first path that goes in was drawn with. A
+  path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint and pixel
+  alignment.
 - `app.preferences` (https://ai-scripting.docsforadobe.dev/jsobjref/Preferences/) has `getBooleanPreference(key)`,
   `getIntegerPreference(key)`, `getRealPreference(key)`, `getStringPreference(key)`, the four matching `set…(key,
   value)` and `removePreference(key)`. The key `ShowExternalJSXWarning` is the preference `showExternalScriptWarning`.
@@ -3278,7 +3365,8 @@ through `$`:
   `concatenateTranslationMatrix(matrix, deltaX?, deltaY?)`, `concatenateScaleMatrix(matrix, scaleX?, scaleY?)`,
   `concatenateRotationMatrix(matrix, angle?)`, `invertMatrix(matrix)`, `isEqualMatrix(matrix, secondMatrix)` and
   `isSingularMatrix(matrix)` work on `Matrix` records (https://ai-scripting.docsforadobe.dev/jsobjref/Matrix/): plain
-  objects with `mValueA`, `mValueB`, `mValueC`, `mValueD`, `mValueTX`, `mValueTY` and `typename` `"Matrix"`. Each
+  objects with the finite numbers `mValueA`, `mValueB`, `mValueC`, `mValueD`, `mValueTX` and `mValueTY`. A record
+  passed in needs only those six fields; each record a function gives also has `typename` `"Matrix"`. Each
   function other than `isEqualMatrix` and `isSingularMatrix` gives a new record; those two give `true` or `false`.
   No function changes the records passed to it. A record maps `(x, y)` to
   `(a·x + c·y + tx, b·x + d·y + ty)`, as a PDF `cm` matrix does (ISO 32000-1, 8.3.4), with Y up. VectorCraft's own
@@ -3287,7 +3375,9 @@ through `$`:
   `scaleY` is `scaleX`; quarter turns are exact; each value `concatenateMatrix` gives is its exact sum of products
   rounded once; a matrix whose determinant is 0 is singular, and `invertMatrix` of one
   throws; `isEqualMatrix` compares the six values exactly. A value that is not a finite number throws a `TypeError`,
-  and a result too large for a number throws a `RangeError`.
+  and a result too large for a number throws a `RangeError`. `invertMatrix` decides overflow from each value's exact
+  quotient: when its magnitude is below the halfway point between `Number.MAX_VALUE` and 2^1024 the value is a finite
+  number, and at that point or past it the call throws a `RangeError`.
 - `app.copy()`, `app.cut()` and `app.paste()` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) run
   `edit.copy`, `edit.cut` and `edit.paste` on the active document inside the run's transaction. With nothing selected
   `copy` and `cut` do nothing, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
@@ -3322,7 +3412,20 @@ through `$`:
   with `antiAliasing`, `artBoardClipping`, `horizontalScale` and `verticalScale` (the same value, from 1 to
   776.19; 100 writes one pixel per point whatever the raster effects resolution) for PNG24 and JPEG, `matteColor` (PNG24 and JPEG; only white, an `RGBColor` of 255, 255, 255, is accepted, and another color is an error), `transparency` (PNG24), `qualitySetting` (0 to 100) and `optimization` (JPEG), and
   `coordinatePrecision` (1 to 7), `embedRasterImages`, `compressed`, `preserveEditability` and
-  `includeVariablesAndDatasets` (SVG); `PNG8`, `GIF` and `TIFF` take no options. `app.open`'s
+  `includeVariablesAndDatasets` (SVG); `PNG8`, `GIF` and `TIFF` take no options. `AutoCAD` (also written
+  `ExportType.AUTOCAD`) takes `new ExportOptionsAutoCAD()` (https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsAutoCAD/)
+  and writes a DXF file, as `document.export {format: dxf}` does, with `exportFileFormat`, `version`
+  (`AutoCADRelease13`, `14`, `15`, `18`, `21` and `24` as the R13, R14, 2000, 2004, 2007 and 2010 formats), `unit`,
+  `unitScaleRatio` (the drawing units for one `unit`, more than 0 and at most 1000), `colors`, `rasterFormat`,
+  `exportOption`, `alterPathsForAppearance`, `convertTextToOutlines`, `exportSelectedArtOnly` and `scaleLineweights`.
+  An option the object leaves out takes its help page's default; `colors`, `rasterFormat`, `unit` and
+  `unitScaleRatio`, which have none there, default to true colors, PNG, millimeters and 1, VectorCraft's own values.
+  `AutoCADRelease13`, `14` and `15` hold no true color: with them `colors` defaults to `Max256Colors`, and
+  `AutoCADColors.TrueColors` throws an error.
+  `AutoCADExportFileFormat.DWG`, the help page's default, throws an error that says DWG is not available, so an
+  AutoCAD export sets `exportFileFormat` to `AutoCADExportFileFormat.DXF`. The enumerations `AutoCADColors`,
+  `AutoCADCompatibility`, `AutoCADExportFileFormat`, `AutoCADExportOption`, `AutoCADRasterFormat` and `AutoCADUnit`
+  hold the members the scripting constants page lists. `app.open`'s
   `options` is a `PDFFileOptions` record (https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/) with
   `pageToOpen` and `pDFCropToBox`. These options require PDF content, including PDF-compatible `.ai` and `.ait` files.
   `app.open` rejects a file over 128 MiB before reading it.
@@ -3345,12 +3448,13 @@ through `$`:
   files a command reads or writes besides the one named, such as an SVG's linked files, are
   read and written only where the script's folders allow. `userInteractionLevel` does not change what a command
   does or where it may read and write, since a command a script runs never shows a dialog. `exportFile` adds the
-  format's extension unless the name already ends with it (`.jpg` or `.jpeg`, `.tif` or `.tiff`, `.svgz` with
+  format's extension unless the name already ends with it (`.jpg` or `.jpeg`, `.tif` or `.tiff`, `.dxf`, `.svgz` with
   `compressed`), and writes one file: the active artboard with `artBoardClipping`, otherwise the bounds of the
-  visible art. An SVG with `embedRasterImages` false also writes the document's embedded images beside it, and
-  when the script's folders refuse one of those files, none of them is written; a write that fails once the
+  visible art. An SVG with `embedRasterImages` false also writes the document's embedded images beside it, and a
+  DXF of a drawing with placed raster images writes each image it exports beside it as a PNG file, or a JPEG
+  file with `rasterFormat` `AutoCADRasterFormat.JPEG`; those files must travel with the DXF. When the script's folders refuse one of those files, none of them is written; a write that fails once the
   first file is in place leaves the files written before it. A listed option that is not mapped is accepted at its help page's default, and any other value throws
-  an error that says it is not available yet, as do `ExportType.FLASH` and `ExportType.AutoCAD`. A property the help
+  an error that says it is not available yet, as does `ExportType.FLASH`. A property the help
   pages do not list throws an error that names it (`PDFFileOptions` also accepts its read-only `typename` and
   `parent`), and an `undefined` one is left out. With `pDFPreset` named, a `PDFSaveOptions` option still at a new object's default
   keeps the preset's value. A `pDFPreset` in square brackets, such as `[Smallest File Size]`, names the built-in
@@ -3363,7 +3467,8 @@ through `$`:
   writes only the file at the path, holding that artboard. Without `saveMultipleArtboards`, a `.ai` or EPS
   `artboardRange` is not checked against the document's artboards, but one that is not written as a range of
   artboard numbers (such as `abc` or `0-`) throws. `Document.path` is a `Folder` for the folder of the document's
-  file. A document that has no file has a `fullName` of a `File` for its name in `Folder.current` and a `path` of
+  file. A relative path that a file is saved or opened under is resolved against the working folder of the process that wrote or read it,
+  for `fullName`, `path` and `close` alike. A document that has no file has a `fullName` of a `File` for its name in `Folder.current` and a `path` of
   `""`. `fullName` and `path` of a document whose file the automation read roots do not allow throw
   `Script file access denied`. Changing `saved` runs `document.setSaved`: `true` records the document as saved
   without saving it, so `close()` then closes it, and `false` records it as having unsaved changes; neither adds an
@@ -3403,8 +3508,9 @@ through `$`:
   `null`, `embedded` is `true` and takes only `true`, and `status` is `RasterLinkState.NODATA`. `transparent` is true
   for an image with an alpha channel or a transparent palette entry. `matrix` is a record of `mValueA` to `mValueTY`
   that maps the image's pixels, row 0 at the top, to script coordinates, and a distorted image has none. Assigning
-  `matrix` runs `object.transform`; a value that is not finite, a matrix with no area and one that puts a corner of
-  the image outside the canvas throw an error with nothing changed. `boundingBox` is the pixel rectangle at one point
+  `matrix` runs `object.transform`, except that a matrix equal to the one `matrix` reads runs no command; a value
+  that is not finite, a matrix with no area, one that puts a corner of the image outside the canvas and one that a
+  nearly singular image cannot reach exactly throw an error with nothing changed. `boundingBox` is the pixel rectangle at one point
   a pixel. `removeAll()` refuses images as `pageItems.removeAll()` refuses objects, and so throws `cannot delete
   objects on a locked artboard` and deletes nothing when an image is on one. Assigning `file` or `matrix` checks the
   item before the value, so a stale item throws `Stale page item` whatever the value. Assigning `matrix` to an `add()`
@@ -3787,9 +3893,13 @@ through `$`:
   app passes the Actions panel's actions with their included steps, and a recorded `command.batch` step gives its own
   steps. A step that acts on the active artboard (Paste in Place, in Front and in Back, Align, Distribute Objects and
   Distribute Spacing to the artboard, Select › All on Active Artboard, Edit Symbol, Fit to Artwork Bounds and Fit to
-  Selected Art) and does not name one acts on the active document's active artboard, by the index it had as the run
-  started, which the view keeps: after the script deletes artboards, the artboard now at that index, or the last one
-  past the end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
+  Selected Art) and does not name one acts on the active document's active artboard. Once the script has called
+  `setActiveArtboardIndex` on that document, it is the artboard the script chose while that artboard exists. If it
+  has been deleted, playback uses the same fallback as `getActiveArtboardIndex()`, script coordinates and the view:
+  the saved active artboard if it still exists, otherwise index 0. File > Revert discards the script's stored choice.
+  If the script has not chosen an artboard on that document since its last revert, the step uses the index of its active artboard
+  as the run started: after the script deletes artboards, the artboard now at that index, or the last one past the
+  end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
   Artwork Bounds step act on those instead, as in the panel's playback. A step of a recorded `command.batch` step that
   names its `artboard` acts on that artboard, or the last one past the end, as `command.batch` gives it. VectorCraft's
   own rules: the action and its set are matched by their exact names, and a name that matches no action or more than
@@ -4881,6 +4991,7 @@ With `ids`, `guides: true` also deletes the selected ruler guides. The command r
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
 is rejected. `null` for `guides`, `keepEmpty` or `keepJoined` counts as leaving the key out.
+A clipping group or layer left without art releases its mask in the same undo step.
 Without `ids`, `keepJoined: true` removes the direct-selected anchors of each path that has no selected segment as
 `path.removeAnchors` does (see Removing anchor points): the path stays joined, and the next anchor along is selected
 (the one before at an open path's end). When no subpath that lost an anchor keeps two anchors, the path stays selected
@@ -8166,7 +8277,8 @@ and `layerRows`, the rows highlighted in the panel.
   bottom layer's into the empty space under the list) places them, unless objects are copied with a top-level layer
   that is the target, which would put them inside it (#8237). Dragging the
   selected-art square is `layer.move` with the selected objects. `node.move {id, parent?, index}` is the low-level
-  form with the same nesting rules; unlike `layer.move`, it also moves a row into a locked layer or group. A row that
+  form with the same nesting rules; unlike `layer.move`, it also moves a row into a locked layer or group, and it puts
+  a path into a shown, unlocked compound path (see `object.newGroup` for the paint the path keeps or takes). A row that
   either command puts into a Live Paint group from elsewhere (inside it, or above or below one of its rows) joins the
   group's paths as `livePaint.merge` adds them, in one "Merge Live Paint" undo step, and the group is selected and
   listed in `layer.move`'s `ids` in its place; paths, compound paths, groups of them and Live Paint groups can join,
@@ -11009,7 +11121,8 @@ that category), `name`, `width`/`height`
 rows, spacing, rightToLeft}` (`artboards`, `columns` and `rows` are whole numbers from 1 to 1000, and any other number is an error; `rows` gives a `gridByColumn` layout that many rows, at most one for each artboard, in place of `columns`, and is
 an error with another layout; a preset keeps the rows, and `file.newPresets` lists them as set even when there are
 fewer artboards, until `columns` without `rows`, or another layout, is given; New Document's Columns shows the columns
-the rows give the current number of artboards, and New Document drops the rows when Columns or the layout changes),
+the rows give the current number of artboards, and New Document drops the rows when Columns or the layout changes;
+with neither `columns` nor `rows` set, Columns shows the columns `file.new` lays out: one row of all the artboards in a grid),
 `bleed`, `backgroundContents`, `colorMode`, `rasterEffectsPpi` (1 to 2,400; a saved preset's
 value outside that range is read as the nearer end), `previewMode` and `alignNewObjectsToPixelGrid` (see
 [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
@@ -13428,7 +13541,16 @@ prints at most that many pages, copies counted; with more, `file.print` composes
 `{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
 its raster effects are rendered. In the app, `file.print` with no params opens the Print
 dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
-default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
+default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
+driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
+`media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
+not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or
+remote queue), or any printer when `CUPS_SERVER` or `ServerName` names a scheduler other than a domain socket,
+`localhost`, `127.0.0.1` or `::1` (each with no port or port 631), lists the paper sizes `lpoptions -l` reports for it, and when its server has no PPD either, the sizes
+of its IPP `media-supported` attribute. That lookup asks the server named by `CUPS_SERVER` or, on Linux,
+`client.conf`'s `ServerName`; a server named without a port, or `localhost` when no server is named and CUPS has no domain socket, is
+asked on the port in `IPP_PORT` when it is set, and a port in the server name takes precedence. CUPS's own domain socket named as the
+server is asked as `localhost` on port 631; another socket path is not asked.
 In the desktop Print dialog, installed printers appear once the background lookup has returned and the dialog has
 applied the list. `ui.dialog.set` accepts a named `printer` once it appears in that list. PDF File is available at once.
 The dialog shows and announces printer discovery. Physical Print is disabled until the list is applied; PDF File and Done remain available.

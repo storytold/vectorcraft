@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{Acc, Brackets, Lexer, LineBreaks, Read, Sig, T, catalog, for_in, goes_on_after, goes_on_with, is, member_mark, unquote, word};
+use super::{
+    Acc, Brackets, COMPOUND, Lexer, LineBreaks, Read, Sig, T, Token, catalog, directives, for_in, goes_on_after, goes_on_with, is, member_mark,
+    unquote, word,
+};
 
 /// The names that give variables values the analysis doesn't read: a `with` statement makes an
 /// object's properties stand for names in its body (ECMA-262 3rd edition, section 12.10), and `eval`,
@@ -67,6 +70,19 @@ pub(crate) struct Declared<'s> {
     /// The property names a member assignment writes (`o.d = …`, `o['d'] = …`). The object may be
     /// the global object, so a variable of that name may get a value the analysis doesn't read.
     pub(super) rebound: HashSet<String>,
+    /// The names a function body assigns by name (`d = …`, `d += …`, `d++`, `for (d in …)`) other than
+    /// in a `var` statement's declarations, unless a body around the assignment declared the name with
+    /// `var` before it. The function may run at any time after it is defined,
+    /// also before its body in the text when it is a declaration, so a variable of that name may lose
+    /// the value an assignment the analysis read gave it.
+    pub(super) body_assigned: HashSet<&'s str>,
+    /// A function body assigns a property named as one of [`catalog::DOM_FILE_WRITES`]
+    /// (`o.saveAs = …`, `this['exportFile'] = …`). The function may run at any time after it is
+    /// defined, and the object may be any variable's, so no variable's method of that name stays
+    /// the script's own.
+    pub(super) body_writer_assigned: bool,
+    /// The file has an `#include` line: the included file's code may give its variables values.
+    pub(super) includes: bool,
     /// The variables assigned inside a loop, its parentheses included (`name = …`), each by the
     /// offset of the `{` of the function body that declares it (`None`: the global code's), with the
     /// outermost loops that assign it, entries of `loop_spans`.
@@ -197,7 +213,7 @@ pub(crate) fn declarations<'s>(src: &'s str, acc: &mut Acc) -> Declared<'s> {
     for t in lexer.by_ref() {
         match breaks.read(&t) {
             Read::Skip => {}
-            Read::Directive => d.directive(),
+            Read::Directive => d.directive(&t),
             Read::Token(sig) => d.token(sig),
         }
     }
@@ -270,7 +286,41 @@ impl<'s> Declarations<'s, '_, '_> {
         if t.word("function") && !member_mark(h0) && !word(h0, "function") {
             self.function = Some(depth);
         }
+        if !self.bodies.is_empty() || self.untracked.is_some() {
+            self.body_assignment(&t, depth);
+        }
         self.h = [Some(t), h0, h1];
+    }
+
+    /// `t` inside a function body at bracket depth `depth`: the name it assigns, when it assigns one
+    /// by name outside a `var` statement's declarations, joins [`Declared::body_assigned`].
+    fn body_assignment(&mut self, t: &Sig<'s>, depth: usize) {
+        let [h0, h1, _] = self.h;
+        let name = |s: Option<Sig<'s>>| s.filter(|s| s.kind == T::Ident).map(|s| s.text);
+        let declares = word(h1, "var") || (is(h1, ",") && self.var_depth == Some(depth));
+        let assigned = if t.kind == T::Punct && (t.text == "=" || COMPOUND.contains(&t.text) || matches!(t.text, "++" | "--")) {
+            // `d = …`, `d += …` and `d++`, not `o.d = …` (a member: [`Declared::rebound`]) or `var d = …`.
+            name(h0).filter(|_| !member_mark(h1) && !(t.text == "=" && declares))
+        } else if t.kind == T::Ident && (is(h0, "++") || is(h0, "--")) {
+            // `++d`.
+            Some(t.text)
+        } else if t.word("in") && (is(h1, "(") || word(h1, "var")) {
+            // `for (d in …)`.
+            name(h0)
+        } else {
+            None
+        };
+        // A name the innermost body around `t` has declared with `var` before it is that body's own. A
+        // name only an outer body declared is that body's variable, which a nested function may assign
+        // before a call in the outer body runs.
+        let own = |name: &str| self.untracked.is_none() && self.bodies.last().is_some_and(|b| b.names.contains(name));
+        if let Some(name) = assigned.filter(|n| !own(n)) {
+            if self.out.body_assigned.contains(name) || self.acc.room(self.out.body_assigned.len()) {
+                self.out.body_assigned.insert(name);
+            } else {
+                self.out.unsure = true;
+            }
+        }
     }
 
     /// `t`, a token before the brackets are followed past it: the body of the innermost loop starts
@@ -507,6 +557,9 @@ impl<'s> Declarations<'s, '_, '_> {
                 None
             };
             if let Some(name) = property {
+                if (!self.bodies.is_empty() || self.untracked.is_some()) && catalog::DOM_FILE_WRITES.contains(&name.as_str()) {
+                    self.out.body_writer_assigned = true;
+                }
                 if self.out.rebound.contains(&name) || self.acc.room(self.out.rebound.len()) {
                     self.out.rebound.insert(name);
                 } else {
@@ -613,7 +666,10 @@ impl<'s> Declarations<'s, '_, '_> {
     /// A preprocessor line ends the statement before it, as in [`Analyzer::directive`]. Inside a
     /// property's name in brackets it hides the tokens before the name (`this[`, a line, `'eval']`),
     /// so the name may be any.
-    fn directive(&mut self) {
+    fn directive(&mut self, t: &Token<'s>) {
+        if directives::parse(t.text).known == Some("include") {
+            self.out.includes = true;
+        }
         if self.keys.iter().any(|k| k.member) {
             self.out.unsure = true;
         }
