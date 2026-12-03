@@ -352,11 +352,11 @@ impl DocumentSettings for VcNewDocument {
 
         Section::new(text(tl!("Advanced Options"))).initially_open(false).show(ui, |ui, _| advanced(ui, s));
 
-        // The two buttons across the column, one above the other.
+        // The two buttons side by side, each as wide as its words.
         let (mut more, mut manage) = (None, None);
-        Stack::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
-            more = Some(Button::new(text(tl!("More Settings"))).id_salt("more-settings").sizing(Sizing::FillWidth).show(ui));
-            manage = Some(Button::new(text(tl!("Manage Profiles"))).id_salt("manage-profiles").sizing(Sizing::FillWidth).show(ui));
+        Row::new().gap(Gap::Item).show(ui, |ui, _| {
+            more = Some(Button::new(text(tl!("More Settings"))).id_salt("more-settings").sizing(Sizing::Content).show(ui));
+            manage = Some(Button::new(text(tl!("Manage Profiles"))).id_salt("manage-profiles").sizing(Sizing::Content).show(ui));
         });
         if let Some(more) = &more {
             let mut more_open = memory.more_open != clicked(more);
@@ -535,8 +535,12 @@ fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
         }
     });
     Field::new(effects.clone()).show(ui, |ui, _| {
-        let current = s.raster_effects_ppi.clamp(1.0, 2400.0).round() as u32;
-        if let Some(v) = Select::new(effects.clone(), Bind::given(current), &ppi).show(ui).events.committed().copied() {
+        // A resolution none of the entries is (a saved preset's 144 ppi) shows as its own value, under the entry value 0.
+        let current = RASTER_PPI.iter().find(|(v, _)| *v == s.raster_effects_ppi).map_or(0, |(v, _)| *v as u32);
+        let shown = (s.raster_effects_ppi * 100.0).round() / 100.0;
+        let unlisted = text(&crate::i18n::fmt(tl!("{n} ppi"), &[("n", &shown.to_string())]));
+        let select = Select::new(effects.clone(), Bind::given(current), &ppi).unlisted_label(unlisted);
+        if let Some(v) = select.show(ui).events.committed().copied() {
             s.raster_effects_ppi = f64::from(v);
         }
     });
@@ -583,19 +587,24 @@ fn more_settings_rows(ui: &mut egui::Ui, s: &mut DocSettings, lengths: LengthUni
         let shown = f64::from(shown_columns(s));
         let field = NumberField::new(columns.clone(), Bind::given(Some(shown))).range(1.0..=n).step(1.0).commit_decimals(0).enabled(several && grid);
         if let Some(v) = field.show(ui).edit.events.committed().copied().flatten().filter(|v| v.is_finite()) {
-            // A column count replaces a preset's rows.
-            s.columns = v.round().clamp(1.0, n) as u32;
-            s.rows = 0;
+            set_columns(s, v.round().clamp(1.0, n) as u32);
         }
     });
 }
 
 /// The columns More Settings shows: for a grid by column made with `file.new`'s `rows`, the columns
 /// those rows give the current number of artboards, as `file.new` lays them out; otherwise the
-/// stored count. At most one for each artboard.
+/// stored count, where a stored 0 shows the columns `file.new` lays out for the layout. At most
+/// one for each artboard.
 fn shown_columns(s: &DocSettings) -> u32 {
     let n = s.artboards.max(1);
-    if s.layout == ArtboardLayout::GridByColumn && s.rows > 0 { u32::try_from(s.grid_columns()).unwrap_or(n) } else { s.columns.max(1).min(n) }
+    if s.layout == ArtboardLayout::GridByColumn && s.rows > 0 {
+        u32::try_from(s.grid_columns()).unwrap_or(n)
+    } else if s.columns == 0 {
+        u32::try_from(s.grid_columns()).unwrap_or(n).clamp(1, n)
+    } else {
+        s.columns.min(n)
+    }
 }
 
 /// Chooses a layout in More Settings. Another layout replaces a preset's rows and keeps the column
@@ -609,6 +618,15 @@ fn choose_layout(s: &mut DocSettings, l: ArtboardLayout) {
         s.rows = 0;
     }
     s.layout = l;
+}
+
+/// A column count entered in More Settings replaces the rows of a preset made with `file.new`'s
+/// `rows`; the same count as shown changes nothing.
+fn set_columns(s: &mut DocSettings, columns: u32) {
+    if columns != shown_columns(s) {
+        s.columns = columns;
+        s.rows = 0;
+    }
 }
 
 /// Manage Profiles' pop-up: a row per New Document profile with Edit, which opens the profile as a
@@ -1034,6 +1052,41 @@ mod tests {
         actual_create(&mut panel, &expected);
     }
 
+    /// A saved preset's Raster Effects resolution that the menu does not list shows as its own value, Create keeps it,
+    /// and a pick from the menu still replaces it.
+    #[test]
+    fn a_saved_presets_unlisted_raster_effects_resolution_shows_and_reaches_the_document() {
+        for (ppi, pick) in [(144.0, false), (144.5, false), (72.4, false), (144.0, true)] {
+            let mut app = app();
+            app.session.prefs.new_doc_presets =
+                vec![DocSettings { name: "Resolution fixture".into(), raster_effects_ppi: ppi, ..DocSettings::default() }];
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1100.0));
+            open(&mut panel.app());
+            set(&panel.app(), "preset", json!("Resolution fixture")).unwrap();
+            panel.frame();
+            panel.frame();
+            panel.click("Advanced Options");
+            let shown = format!("{ppi} ppi");
+            assert_eq!(panel.value_role("Raster Effects", Role::COMBO_BOX).as_deref(), Some(shown.as_str()), "the closed menu reads {ppi} ppi");
+            assert!(panel.painted(&shown).iter().any(|r| r.width() > 0.0), "the closed menu draws {shown}");
+            assert_eq!(fields(&panel.app())["rasterEffectsPpi"], json!(ppi));
+            let mut want = ppi;
+            if pick {
+                panel.click_role("Raster Effects", Role::COMBO_BOX);
+                panel.key(Key::End, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
+                panel.frame();
+                want = 300.0;
+                assert_eq!(panel.value_role("Raster Effects", Role::COMBO_BOX).as_deref(), Some("High (300 ppi)"));
+            }
+            assert_eq!(fields(&panel.app())["rasterEffectsPpi"], json!(want));
+            let expected = fields(&panel.app());
+            actual_create(&mut panel, &expected);
+            assert_eq!(panel.app().session.active().unwrap().doc.raster_effects_ppi, want, "the document takes {want} ppi");
+        }
+    }
+
     #[test]
     fn create_commits_the_focused_width_without_a_prior_tab() {
         for tab_first in [false, true] {
@@ -1252,6 +1305,60 @@ mod tests {
         }
     }
 
+    /// The rows of Preset Details stand at least the framework's stack gap apart: the Height caption sits that far
+    /// below the Width field, and the Top bleed field that far below Height. Before, the rows were a tight gap apart
+    /// and each caption touched the field above it.
+    #[test]
+    fn preset_details_rows_stand_a_stack_gap_apart() {
+        use craft::ui::contract::Gap;
+        let mut stack = 0.0;
+        let mut theme = crate::testing::ui_context().run_ui(Default::default(), |ui| stack = Gap::Stack.points(ui));
+        theme.textures_delta.clear();
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let captions: Vec<(String, egui::Rect)> = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+            .collect();
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let field = |label: &str| {
+            let (_, n) = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) && n.role() == egui::accesskit::Role::SpinButton)
+                .unwrap_or_else(|| panic!("no field {label}"));
+            n.bounds().expect("bounds")
+        };
+        let (width, height, top) = (field("Width"), field("Height"), field("Top"));
+        let caption_below = |text: &str, y: f64| {
+            captions.iter().filter(|(t, r)| t == text && f64::from(r.top()) >= y - 1.0).map(|(_, r)| f64::from(r.top())).fold(f64::INFINITY, f64::min)
+        };
+        let height_caption = caption_below("Height", width.y1);
+        assert!(height_caption.is_finite(), "no Height caption stands below the Width field {width:?}");
+        let gap = height_caption - width.y1;
+        assert!(gap + 0.5 >= f64::from(stack), "the Height caption stands {gap} below Width, at least the stack gap {stack}");
+        let bleed_caption = caption_below("Bleed", height.y1);
+        assert!(bleed_caption < top.y0, "Bleed's caption {bleed_caption} stands above its Top field {top:?}");
+        let gap = bleed_caption - height.y1;
+        assert!(gap + 0.5 >= f64::from(stack), "the Bleed caption stands {gap} below Height, at least the stack gap {stack}");
+    }
+
+    /// More Settings and Manage Profiles stand side by side, each as wide as its words, not across the whole column.
+    #[test]
+    fn more_settings_and_manage_profiles_stand_in_a_row() {
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let bounds = |label: &str, role: egui::accesskit::Role| {
+            let (_, n) = nodes.iter().find(|(_, n)| n.label() == Some(label) && n.role() == role).unwrap_or_else(|| panic!("no {role:?} {label}"));
+            n.bounds().expect("bounds")
+        };
+        let more = bounds("More Settings", egui::accesskit::Role::Button);
+        let manage = bounds("Manage Profiles", egui::accesskit::Role::Button);
+        assert!(more.x1 <= manage.x0 && (more.y0 - manage.y0).abs() < 1.0, "Manage Profiles {manage:?} follows More Settings {more:?} on its line");
+    }
+
     /// More Settings edits only the artboard layout, spacing and columns, and creates nothing.
     #[test]
     fn more_settings_is_a_popup_holding_only_the_artboard_layout() {
@@ -1264,6 +1371,33 @@ mod tests {
         let ctx = ctx(&app);
         crate::dialogs::host::pump(&mut app, &ctx);
         assert!(app.session.documents().is_empty(), "no document was made");
+    }
+
+    /// A new column count replaces a preset's rows; the count already shown changes nothing.
+    #[test]
+    fn a_new_column_count_replaces_a_presets_rows() {
+        let rows = DocSettings { artboards: 9, layout: ArtboardLayout::GridByColumn, columns: 2, rows: 4, ..DocSettings::default() };
+        let mut s = rows.clone();
+        set_columns(&mut s, 3);
+        assert_eq!(s, rows, "3 is what the rows show");
+        set_columns(&mut s, 2);
+        assert_eq!((s.layout, s.columns, s.rows), (ArtboardLayout::GridByColumn, 2, 0));
+        assert_eq!(s.grid_columns(), 2);
+    }
+
+    /// A stored column count of 0 shows the one row of all the artboards that `file.new` lays out, so
+    /// entering 1 is stored and the same count as the row changes nothing.
+    #[test]
+    fn a_column_count_without_rows_is_stored() {
+        let mut s = DocSettings { artboards: 4, layout: ArtboardLayout::GridByRow, columns: 0, rows: 0, ..DocSettings::default() };
+        assert_eq!(shown_columns(&s), u32::try_from(s.grid_columns()).unwrap_or(0));
+        set_columns(&mut s, 4);
+        assert_eq!((s.columns, s.rows), (0, 0), "4 is what the row shows");
+        set_columns(&mut s, 1);
+        assert_eq!((s.columns, s.rows), (1, 0));
+        assert_eq!(s.grid_columns(), 1);
+        let column = DocSettings { artboards: 4, layout: ArtboardLayout::Column, columns: 0, rows: 0, ..DocSettings::default() };
+        assert_eq!(shown_columns(&column), 1, "the Column layout is one column");
     }
 
     /// The preset keeps the artboard layout, spacing and columns More Settings set (#4893); an empty
@@ -1658,8 +1792,8 @@ mod tests {
         }
     }
 
-    /// In small windows Height and Artboards share a row, Orientation's two buttons stand side by side under them, and
-    /// the Bleed fields form two rows of two, Top and Bottom above Left and Right, with the link button after Right;
+    /// In small windows Height and Artboards share a row, Orientation's two buttons stand side by side, and the Bleed
+    /// fields stand in one row, or in two rows of two when the column is narrow, with the link button after Right;
     /// before, at 800 by 600 Orientation's buttons stood one above the other between Height and Artboards.
     #[test]
     fn new_document_details_stay_in_rows_in_small_windows() {
@@ -1674,11 +1808,11 @@ mod tests {
             assert!(h.y0 == a.y0 && h.x1 <= a.x0, "{at}: Height {h:?} and Artboards {a:?} share a row");
             assert!(a.y1 <= portrait.y0 || landscape.x1 <= a.x0, "{at}: Orientation {landscape:?} stays clear of Artboards {a:?}");
             let [top, bottom, left, right] = ["Top", "Bottom", "Left", "Right"].map(|side| node(&nodes, side, Role::SpinButton));
-            assert!(top.y0 == bottom.y0 && left.y0 == right.y0 && top.y1 <= left.y0, "{at}: two Bleed rows: {top:?} {bottom:?} {left:?} {right:?}");
-            assert!(
-                top.x0 == left.x0 && bottom.x0 == right.x0 && top.x1 <= bottom.x0,
-                "{at}: two Bleed columns: {top:?} {bottom:?} {left:?} {right:?}"
-            );
+            // A column wide enough holds the four fields in one row; a narrower one, in two rows of two.
+            let one_row = [bottom, left, right].iter().all(|f| f.y0 == top.y0) && top.x1 <= bottom.x0 && bottom.x1 <= left.x0 && left.x1 <= right.x0;
+            let two_rows = top.y0 == bottom.y0 && left.y0 == right.y0 && top.y1 <= left.y0 && top.x0 == left.x0 && bottom.x0 == right.x0;
+            let two_rows = two_rows && top.x1 <= bottom.x0 && left.x1 <= right.x0;
+            assert!(one_row || two_rows, "{at}: the Bleed fields stand in one row or two: {top:?} {bottom:?} {left:?} {right:?}");
             let link = node(&nodes, "Make all settings the same", Role::Button);
             assert!(right.x1 <= link.x0 && link.x1 <= dialog.x1, "{at}: the link button {link:?} follows Right {right:?} inside {dialog:?}");
         }

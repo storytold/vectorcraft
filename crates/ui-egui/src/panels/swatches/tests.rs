@@ -232,6 +232,47 @@ fn the_footer_menu_buttons_report_that_they_open_a_menu() {
     }
 }
 
+/// Every footer action is announced as a button named by its label. Swatch Libraries and Show Swatch Kinds also
+/// announce a pressed state that follows the panel: Show Swatch Kinds is pressed while a kind other than All shows, and
+/// Swatch Libraries while a swatch library panel is open. The other actions announce no pressed state.
+#[test]
+fn the_footer_buttons_are_buttons_and_only_the_stateful_ones_announce_pressed() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut panel = Panel::new(app(), show);
+    for name in [SwatchLibraries::MENU, "Show Swatch Kinds", "Swatch Options", "Delete Swatch", "New Swatch", "New Color Group"] {
+        assert!(panel.shows_role(name, Role::BUTTON), "{name} is a button");
+    }
+    for name in ["Swatch Options", "Delete Swatch", "New Swatch", "New Color Group"] {
+        assert_eq!(panel.toggled(name), None, "{name} announces no pressed state");
+    }
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(false)), "every kind shows");
+    assert_eq!(panel.toggled(SwatchLibraries::MENU), Some(Mixed::Same(false)), "no library is open");
+
+    // Space on the focused footer button opens its menu; the footer sits below the harness's room.
+    let pick = |panel: &mut Panel, kind: &str| {
+        panel.focus("Show Swatch Kinds");
+        panel.key(Key::Space, Modifiers::NONE);
+        panel.frame();
+        panel.click_role(kind, Role::MENU_ITEM_RADIO);
+        panel.frame();
+    };
+    pick(&mut panel, "Show Color Swatches");
+    assert_eq!(panel.app().ui.swatches_panel.kind, Kind::Color);
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(true)), "a kind filter is on");
+    pick(&mut panel, "Show All Swatches");
+    assert_eq!(panel.app().ui.swatches_panel.kind, Kind::All);
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(false)), "the filter is off again");
+
+    let id = library_panel::tests::menu_library_ids::<SwatchLibraries>(&panel.app()).into_iter().next().expect("a swatch library");
+    panel.app().run("window.swatchLibrary", json!({"library": id})).unwrap();
+    panel.frame();
+    assert_eq!(panel.toggled(SwatchLibraries::MENU), Some(Mixed::Same(true)), "a library panel is open");
+}
+
 /// The footer reads the panel's selection while the browser holds the panel's model: with one swatch selected, Swatch
 /// Options and Delete Swatch are enabled.
 #[test]
@@ -1081,6 +1122,25 @@ fn a_color_alt_dropped_on_registration_becomes_a_new_swatch() {
     assert_eq!(d.swatches_iter().count(), count + 1, "{}", app.ui.status);
     assert_eq!(d.swatches.last().map(|w| w.paint.clone()), Some(Paint::solid(cmyk)));
     assert_eq!(d.swatch(REGISTRATION).map(|w| w.paint.clone()), registration, "Registration is unchanged");
+}
+
+/// Of two Recent Colors chips that draw the same color, the one clicked paints the art, in its own model.
+#[test]
+fn a_recent_color_chip_paints_its_own_color_when_another_chip_draws_the_same() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "color": {"c": 10, "m": 60, "y": 20, "k": 5}, "keepModel": true})).unwrap();
+    let cmyk = app.session.recent_colors[0];
+    let hex = cmyk.to_hex();
+    app.run("paint.setFill", json!({"ids": [id], "color": hex})).unwrap();
+    assert_eq!(app.session.recent_colors[..2], [Color::from_hex(&hex).unwrap(), cmyk], "two chips of one drawn color");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click_role_nth(&hex, Role::LIST_BOX_OPTION, 1);
+    assert_eq!(fill_of(&panel.app(), vectorcraft_doc::NodeId(id)), Some(Paint::solid(cmyk)), "the second chip's CMYK color");
 }
 
 /// A rectangle filled with a CMYK color and then an RGB one, so Recent Colors holds the RGB color

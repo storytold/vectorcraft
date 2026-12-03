@@ -527,41 +527,174 @@ fn bridge(ring: Vec<Corner>, hole: &[Corner], others: &[Vec<Corner>], work: &mut
 /// is set and it lies straight between them: it then stays a corner of the triangles beside it. If
 /// no ear is left (a ring that crosses itself), the rest is cut as a fan.
 fn clip(ring: &[Corner], out: &mut Vec<[V3; 3]>, work: &mut usize, keep_straight: bool) -> Result<(), String> {
+    let grid = if ring.len() > GRID_CORNERS { Grid::new(ring) } else { None };
+    cut(ring, out, work, keep_straight, grid.as_ref()).map(|_| ())
+}
+
+/// Rings with more corners than this are sorted into a [`Grid`] before they are cut.
+const GRID_CORNERS: usize = 64;
+
+/// The corners of a ring sorted into square cells, so that the test of an ear looks only at the
+/// corners in the cells its triangle covers, widened by `margin`.
+struct Grid {
+    x: f64,
+    y: f64,
+    size: f64,
+    cols: usize,
+    rows: usize,
+    /// Where each cell's corners start in `corners`, row by row, with the end of the last cell
+    /// after them.
+    start: Vec<usize>,
+    corners: Vec<usize>,
+    /// How far outside a triangle the cells looked at reach: far more than the rounding of the
+    /// tests of a corner against the triangle's edges, at the size and distance from the origin of
+    /// the ring.
+    margin: f64,
+}
+
+impl Grid {
+    /// The grid of `ring`, about one corner to a cell. `None` for a ring with a corner that is not
+    /// finite or with no extent.
+    fn new(ring: &[Corner]) -> Option<Grid> {
+        if !ring.iter().all(|c| c.x.is_finite() && c.y.is_finite()) {
+            return None;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for c in ring {
+            (x0, y0, x1, y1) = (x0.min(c.x), y0.min(c.y), x1.max(c.x), y1.max(c.y));
+        }
+        let extent = (x1 - x0).max(y1 - y0);
+        let size = extent / (ring.len() as f64).sqrt().ceil();
+        if !(size > 0.0 && size.is_finite()) {
+            return None;
+        }
+        let (cols, rows) = (((x1 - x0) / size) as usize + 1, ((y1 - y0) / size) as usize + 1);
+        let cells = cols.checked_mul(rows)?;
+        let reach = x0.abs().max(x1.abs()).max(y0.abs()).max(y1.abs());
+        let margin = (extent + reach) * 1e-6 + 1e-8;
+        let mut grid = Grid { x: x0, y: y0, size, cols, rows, start: vec![], corners: vec![], margin };
+        let mut start = vec![0usize; cells + 1];
+        for c in ring {
+            start[grid.cell(c) + 1] += 1;
+        }
+        for k in 1..start.len() {
+            start[k] += start[k - 1];
+        }
+        let mut fill = start.clone();
+        let mut corners = vec![0; ring.len()];
+        for (k, c) in ring.iter().enumerate() {
+            let at = &mut fill[grid.cell(c)];
+            corners[*at] = k;
+            *at += 1;
+        }
+        (grid.start, grid.corners) = (start, corners);
+        Some(grid)
+    }
+
+    fn col(&self, x: f64) -> usize {
+        (((x - self.x) / self.size).max(0.0) as usize).min(self.cols - 1)
+    }
+
+    fn row(&self, y: f64) -> usize {
+        (((y - self.y) / self.size).max(0.0) as usize).min(self.rows - 1)
+    }
+
+    fn cell(&self, c: &Corner) -> usize {
+        self.row(c.y) * self.cols + self.col(c.x)
+    }
+
+    /// Whether `blocks` holds for a corner in a cell that triangle `t` covers, widened by the
+    /// margin. Every corner within the margin of the triangle is in such a cell.
+    fn any_near(&self, t: [&Corner; 3], mut blocks: impl FnMut(usize) -> bool) -> bool {
+        let m = self.margin;
+        let low = t.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let high = t.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        for r in self.row(low - m)..=self.row(high + m) {
+            // The triangle's extent across the row's band, widened by the margin each way.
+            let top = self.y + r as f64 * self.size;
+            let (from, to) = ((top - m).clamp(low, high), (top + self.size + m).clamp(low, high));
+            let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (p, q) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (p, q) = if p.y <= q.y { (p, q) } else { (q, p) };
+                if q.y < from || p.y > to {
+                    continue;
+                }
+                let xs = if q.y > p.y {
+                    let at = |y: f64| p.x + (y - p.y) / (q.y - p.y) * (q.x - p.x);
+                    [at(from.max(p.y)), at(to.min(q.y))]
+                } else {
+                    [p.x, q.x]
+                };
+                for x in xs {
+                    (left, right) = (left.min(x), right.max(x));
+                }
+            }
+            if left > right {
+                continue;
+            }
+            for col in self.col(left - m)..=self.col(right + m) {
+                let cell = r * self.cols + col;
+                if self.corners[self.start[cell]..self.start[cell + 1]].iter().any(|&k| blocks(k)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// [`clip`], looking up the corners an ear's test needs in `grid` when there is one, for a triangle
+/// whose every angle has a sine of at least 1e-6: a corner that passes the test then lies within
+/// the grid's margin of the triangle. Other ears test every corner left. Returns the number of
+/// corners tested against ears.
+fn cut(ring: &[Corner], out: &mut Vec<[V3; 3]>, work: &mut usize, keep_straight: bool, grid: Option<&Grid>) -> Result<usize, String> {
     let n = ring.len();
     if n < 3 {
-        return Ok(());
+        return Ok(0);
     }
     let mut next: Vec<usize> = (1..=n).map(|i| i % n).collect();
     let mut prev: Vec<usize> = (0..n).map(|i| (i + n - 1) % n).collect();
-    let (mut left, mut i, mut tried) = (n, 0usize, 0usize);
+    let mut gone = vec![false; n];
+    let (mut left, mut i, mut tried, mut tested) = (n, 0usize, 0usize, 0usize);
     let cross = |a: &Corner, b: &Corner, c: &Corner| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
     let same = |a: &Corner, b: &Corner| (a.x - b.x).hypot(a.y - b.y) < 1e-12;
     while left > 3 {
         let (a, c) = (prev[i], next[i]);
         let (pa, pb, pc) = (&ring[a], &ring[i], &ring[c]);
         let turn = cross(pa, pb, pc);
-        let scale = (pb.x - pa.x).hypot(pb.y - pa.y) * (pc.x - pb.x).hypot(pc.y - pb.y);
+        let (ab, bc) = ((pb.x - pa.x).hypot(pb.y - pa.y), (pc.x - pb.x).hypot(pc.y - pb.y));
+        let scale = ab * bc;
         let mut ear = false;
         let flat = turn.abs() <= 1e-12 * scale.max(1e-300);
         let straight = keep_straight && flat && (pb.x - pa.x) * (pc.x - pb.x) + (pb.y - pa.y) * (pc.y - pb.y) > 0.0;
         let drop = flat && !straight;
         if !flat && turn > 0.0 {
             spend(work, left)?;
-            ear = true;
-            let mut k = next[c];
-            while k != a {
+            // A corner inside the ear, or a kept corner on the ear's new edge, which would be
+            // left off every triangle.
+            let mut blocks = |k: usize| {
+                if k == a || k == i || k == c || gone[k] {
+                    return false;
+                }
+                tested += 1;
                 let p = &ring[k];
-                if !same(p, pa) && !same(p, pb) && !same(p, pc) && cross(pa, pb, p) > 0.0 && cross(pb, pc, p) > 0.0 && cross(pc, pa, p) > 0.0 {
-                    ear = false;
-                    break;
+                (cross(pa, pb, p) > 0.0 && cross(pb, pc, p) > 0.0 && cross(pc, pa, p) > 0.0 && !same(p, pa) && !same(p, pb) && !same(p, pc))
+                    || (keep_straight && touches((p.x, p.y), (pc.x, pc.y), (pa.x, pa.y)))
+            };
+            let ca = (pa.x - pc.x).hypot(pa.y - pc.y);
+            let blocked = match grid {
+                Some(grid) if turn >= 1e-6 * (ab * bc).max(ab * ca).max(bc * ca) => grid.any_near([pa, pb, pc], &mut blocks),
+                _ => {
+                    let mut k = next[c];
+                    let mut found = false;
+                    while k != a && !found {
+                        found = blocks(k);
+                        k = next[k];
+                    }
+                    found
                 }
-                // A kept corner on the ear's new edge would be left off every triangle.
-                if keep_straight && touches((p.x, p.y), (pc.x, pc.y), (pa.x, pa.y)) {
-                    ear = false;
-                    break;
-                }
-                k = next[k];
-            }
+            };
+            ear = !blocked;
         }
         if !ear && !drop && tried > left {
             // No ear anywhere: cut what is left as a fan.
@@ -571,7 +704,7 @@ fn clip(ring: &[Corner], out: &mut Vec<[V3; 3]>, work: &mut usize, keep_straight
                 out.push([ring[start].v, ring[k].v, ring[next[k]].v]);
                 k = next[k];
             }
-            return Ok(());
+            return Ok(tested);
         }
         if ear || drop {
             if ear {
@@ -579,6 +712,7 @@ fn clip(ring: &[Corner], out: &mut Vec<[V3; 3]>, work: &mut usize, keep_straight
             }
             next[a] = c;
             prev[c] = a;
+            gone[i] = true;
             left -= 1;
             i = a;
             tried = 0;
@@ -589,7 +723,7 @@ fn clip(ring: &[Corner], out: &mut Vec<[V3; 3]>, work: &mut usize, keep_straight
     }
     let (a, c) = (prev[i], next[i]);
     out.push([ring[a].v, ring[i].v, ring[c].v]);
-    Ok(())
+    Ok(tested)
 }
 
 #[cfg(test)]

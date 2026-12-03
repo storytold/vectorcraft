@@ -132,6 +132,9 @@ impl Session {
         if self.script_in_run && self.depth > 0 && r.is_ok() {
             crate::script::note_style_lists(self);
         }
+        if self.depth == 0 {
+            self.plugin_events_after_command();
+        }
         r
     }
 

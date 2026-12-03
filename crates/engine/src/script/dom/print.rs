@@ -545,6 +545,8 @@ struct Job {
     paper_size: bool,
     /// `colorProfileMode` is `SOURCEPROFILE`: the colors print as they are, whatever `name` says.
     source: bool,
+    /// `colorProfileMode` is assigned `CUSTOMPROFILE`: `name` must name the profile.
+    custom: bool,
     /// `printArea` is assigned: the artboards print even when the base settings ignore them.
     print_area: bool,
     /// The groups of `settings`: the top level and each nested object by its key.
@@ -693,6 +695,7 @@ fn map_color(h: &Host, slot: usize, job: &mut Job) {
     let source = set.iter().any(|(k, v)| *k == "colorProfileMode" && member_of(v) == "SOURCEPROFILE");
     job.profile = set.iter().find(|(k, _)| *k == "name").map(|(_, v)| string_of(v));
     job.source = source;
+    job.custom = set.iter().any(|(k, v)| *k == "colorProfileMode" && member_of(v) == "CUSTOMPROFILE");
     let g = job.group("color");
     for (k, v) in &set {
         if *k == "intent" {
@@ -992,7 +995,7 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
 /// each assigned name against the list it must come from, and puts the checked names into the
 /// job: a print or flattener preset by its name (any case), an RGB or CMYK color profile by its
 /// name (any case) and a paper by its id or label. An empty name, or one with a path separator or
-/// a control character, throws.
+/// a control character, throws, and so does `CUSTOMPROFILE` with no profile `name`.
 fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), HostError> {
     let (count, saved_ignore) = with_doc(h, doc, |_, st| {
         let mode = st.doc.print_setup.as_ref().and_then(|v| v.get("artboards")).and_then(Value::as_str);
@@ -1021,6 +1024,9 @@ fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), Hos
             return Err(no_such("PrintOptions.flattenerPreset", "flattener preset", &name));
         }
         job.group("advanced").insert("flattenerPreset".into(), json!(n));
+    }
+    if job.custom && job.profile.is_none() {
+        return Err(HostError::Error("PrintColorManagementOptions.name must name a color profile for CUSTOMPROFILE".into()));
     }
     if let Some(name) = job.profile.take() {
         let what = "PrintColorManagementOptions.name";

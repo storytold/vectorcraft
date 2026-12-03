@@ -7,8 +7,8 @@ use craft::behavior::{CancelReason, CanvasView, Cursor, DropOperation, PointerKi
 use craft::keymap::{Chord, Key};
 use craft::ui::canvas::ToolPath;
 use craft::ui::canvas::{
-    Autoscroll, CanvasTool, Momentary, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey, ToolPass,
-    ToolPointer,
+    Autoscroll, CanvasTool, Momentary, MomentaryCommands, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey,
+    ToolPass, ToolPointer,
 };
 use serde_json::json;
 use vectorcraft_engine::ViewInfo;
@@ -615,6 +615,37 @@ impl CanvasTool for SessionTool<'_> {
     }
 }
 
+/// Ends the held momentary command (Space's Hand, Cmd+Space's Zoom...) once none of the keys that were down when it
+/// started is down, and returns the command still held. The shortcut board drops a queued release when the canvas
+/// does not run on the frame the key goes up (a dialog or another tab in front). A hold that started with no key down
+/// (automation) lasts until its release.
+///
+/// Temporary: craft-libs#5056 ends the hold inside the tool host. Remove this function, [`note_momentary_keys`],
+/// their calls and `CanvasCache::momentary_keys` once the craft-libs pin includes that change.
+fn end_missed_momentary(ctx: &egui::Context, momentary: &mut Momentary, keys: &mut Vec<Key>) -> Option<MomentaryCommands> {
+    let held = momentary.held()?;
+    if keys.is_empty() {
+        return Some(held);
+    }
+    let down = craft::ui::runtime::keys::held(ctx);
+    if keys.iter().any(|key| down.contains(key)) {
+        return Some(held);
+    }
+    momentary.fired(held, craft::ui::runtime::commands::FirePhase::Release);
+    keys.clear();
+    None
+}
+
+/// Notes the keys down when a momentary command starts (or changes), for [`end_missed_momentary`]; `before` is the
+/// command held before the tool host's pass.
+fn note_momentary_keys(ctx: &egui::Context, before: Option<MomentaryCommands>, momentary: &Momentary, keys: &mut Vec<Key>) {
+    match momentary.held() {
+        None => keys.clear(),
+        Some(held) if before != Some(held) => *keys = craft::ui::runtime::keys::held(ctx),
+        Some(_) => {}
+    }
+}
+
 /// Runs the tool host on `tool` with the app's momentary set, which the app keeps across passes. A finger, once a pen
 /// has been seen, only navigates (palm rejection).
 fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn CanvasTool) -> ToolHostResponse {
@@ -622,7 +653,9 @@ fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn C
     let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
+    let before = end_missed_momentary(ui.ctx(), &mut momentary, &mut app.canvas.momentary_keys);
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
+    note_momentary_keys(ui.ctx(), before, &momentary, &mut app.canvas.momentary_keys);
     app.canvas.momentary = Some(momentary);
     response
 }
@@ -655,6 +688,17 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     });
     if ui.ctx().current_pass_index() == 0 && view_press {
         app.session.tool_press_elsewhere();
+    }
+    // A press on the canvas, and a key while the canvas or nothing has the focus, change what the menus show only through
+    // the document, the tool or a command, which the menus' state key reads, so the key leaves them out
+    // (`menus::model::last_press`).
+    let presses: Vec<egui::Pos2> =
+        ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerButton { pos, .. } = e { Some(*pos) } else { None }).collect());
+    if !presses.is_empty() && presses.iter().all(|&at| over(Some(at)) && ui.ctx().layer_id_at(at) == Some(ui.layer_id())) {
+        app.canvas.pressed_at = Some(ui.input(|i| i.time));
+    }
+    if ui.ctx().memory(|m| m.focused()).is_none_or(|id| id == pass.id) {
+        app.canvas.keys_at = Some(ui.input(|i| i.time));
     }
     let view_info = app.view_info();
     let mut picked = ToolHostResponse::default();
@@ -744,9 +788,14 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
+    let mut keys = std::mem::take(&mut app.canvas.momentary_keys);
     drop(app);
+    let before = end_missed_momentary(ui.ctx(), &mut momentary, &mut keys);
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
-    tool.app().canvas.momentary = Some(momentary);
+    note_momentary_keys(ui.ctx(), before, &momentary, &mut keys);
+    let mut app = tool.app();
+    app.canvas.momentary = Some(momentary);
+    app.canvas.momentary_keys = keys;
     response
 }
 
@@ -770,6 +819,9 @@ fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass, view_in
         }
         if app.ui.view.live_paint_gaps {
             extra.extend(super::marks::live_paint_gap_overlays(app));
+        }
+        if app.ui.view.curvature_comb {
+            extra.extend(super::marks::curvature_comb_overlays(app, space.view.zoom));
         }
     }
     super::overlays::show(app, ui, &space, &list, &extra);
