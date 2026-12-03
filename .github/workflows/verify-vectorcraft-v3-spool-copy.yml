@@ -13,7 +13,9 @@ concurrency:
 
 env:
   CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_OPT_LEVEL: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_OPT_LEVEL: "0"
   CARGO_INCREMENTAL: "0"
   CARGO_BUILD_JOBS: "2"
   SHARED_REV: b2c5565edf2c9570f32f7bd8a7c2855190735917
@@ -99,7 +101,22 @@ jobs:
               include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.github/qa/vectorcraft-legacy-queue.rs"));
           }
           RUST
-          cargo test --locked -p vectorcraft --bin vectorcraft --no-run --message-format=json > "$RUNNER_TEMP/vector-v3-build.jsonl"
+          cat > "$RUNNER_TEMP/vector-v3-profile.toml" <<'TOML'
+          [profile.dev.package."*"]
+          opt-level = 0
+          [profile.test.package."*"]
+          opt-level = 0
+          TOML
+          if ! cargo --config "$RUNNER_TEMP/vector-v3-profile.toml" test --locked -p vectorcraft --bin vectorcraft --no-run --message-format=json > "$RUNNER_TEMP/vector-v3-build.jsonl"; then
+            python - <<'PY'
+          import json, os, pathlib
+          build = pathlib.Path(os.environ["RUNNER_TEMP"]) / "vector-v3-build.jsonl"
+          for event in map(json.loads, build.read_text(encoding="utf-8").splitlines()):
+              if event.get("reason") == "compiler-message" and event["message"]["level"] in ("error", "failure-note"):
+                  print(event["message"]["rendered"] or event["message"]["message"])
+          PY
+            exit 1
+          fi
           python - <<'PY'
           import json, os, pathlib, shutil
           temporary = pathlib.Path(os.environ["RUNNER_TEMP"])

@@ -13,35 +13,46 @@ fn capture_legacy_queue_through_the_vectorcraft_print_service() {
     let xps = craft::print::xps_driver(&queue);
     assert_eq!(xps, Some(family == "ps-class"));
 
-    let directory = tempfile::tempdir().unwrap();
-    let svg = directory.path().join("transparent-print.svg");
-    let generated = directory.path().join("composed-print.pdf");
-    fs::write(
-        &svg,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="120" viewBox="0 0 160 120">
-          <rect x="10" y="12" width="45" height="31" fill="#2044d0"/>
-          <rect x="70" y="48" width="52" height="42" fill="#d82420" opacity=".6"/>
-          <rect x="119" y="94" width="10" height="9" fill="#278340"/>
-        </svg>"##,
-    )
-    .unwrap();
+    let case = env::var("VECTORCRAFT_CAPTURE_CASE").unwrap();
+    let (layout, implementation) = case.split_once('-').unwrap();
+    let generated_dir = tempfile::tempdir().unwrap();
+    let generated = generated_dir.path().join("composed-print.pdf");
     let mut session = vectorcraft_engine::Session::new();
-    session.execute("document.open", &json!({ "path": svg })).unwrap();
-    let report = session.execute("file.print", &json!({ "path": generated, "forPrinter": true })).unwrap();
-    assert_eq!(report["pages"], 1);
+    session.execute("file.new", &json!({ "width": 160, "height": 120 })).unwrap();
+    for board in 0..4 {
+        let origin = 200 * board;
+        if board != 0 {
+            session.execute("artboard.new", &json!({ "x": origin, "y": 0, "width": 160, "height": 120 })).unwrap();
+        }
+        session.execute("shape.rectangle", &json!({ "x": origin + 15 + 30 * board, "y": 15, "width": 16, "height": 28 })).unwrap();
+        session.execute("paint.setFill", &json!({ "color": "#2044d0", "opacity": 100 })).unwrap();
+        session.execute("paint.setStroke", &json!({ "none": true })).unwrap();
+        if board % 2 == 1 {
+            session.execute("shape.rectangle", &json!({ "x": origin + 78, "y": 80, "width": 51, "height": 24 })).unwrap();
+            session.execute("paint.setFill", &json!({ "color": "#d82420", "opacity": 60 })).unwrap();
+            session.execute("paint.setStroke", &json!({ "none": true })).unwrap();
+        }
+    }
+    let ranged = layout == "range";
+    let settings = if ranged {
+        json!({ "artboards": "range", "range": "2,4", "reverse": true, "autoRotate": false })
+    } else {
+        json!({ "artboards": "all", "autoRotate": false })
+    };
+    let report = session.execute("file.print", &json!({ "path": generated, "forPrinter": true, "settings": settings })).unwrap();
+    assert_eq!(report["pages"], if ranged { 2 } else { 4 });
     let source = fs::read(&generated).unwrap();
     let flattened = super::legacy_spool_copy::flatten(&source, false).expect("the real VectorCraft sheet is eligible");
-    assert!(flattened.every_sheet);
+    assert_eq!(flattened.every_sheet, ranged);
     assert_ne!(source, flattened.pdf);
 
-    let case = env::var("VECTORCRAFT_CAPTURE_CASE").unwrap();
     let evidence = PathBuf::from(env::var_os("VECTORCRAFT_CAPTURE_REPORT").unwrap());
     fs::write(evidence.join(format!("{case}-composed.pdf")), &source).unwrap();
     if !xps.unwrap() {
         fs::write(evidence.join(format!("{case}-prepared.pdf")), &flattened.pdf).unwrap();
     }
     let job = PrintJob { printer: Some(&queue), title: "VectorCraft QA color", pdf: &source, paper: Some("Letter"), direct_pdf: false };
-    match case.as_str() {
+    match implementation {
         "baseline" => {
             let settings = super::system::settings(&job);
             assert_eq!(settings.copies, 1);

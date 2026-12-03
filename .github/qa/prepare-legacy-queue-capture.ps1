@@ -5,7 +5,24 @@ $kitEnd = $upstream.IndexOf('Start-Service Spooler')
 if ($kitStart -lt 0 -or $kitEnd -le $kitStart) { throw 'The verified queue fixture preamble changed.' }
 $native = $upstream.Remove($kitStart, $kitEnd - $kitStart)
 $native = $native.Replace('Craft PS capture', 'Craft QA legacy')
-$native = $native.Replace("foreach (`$case in 'baseline', 'range')", "foreach (`$case in 'baseline', 'candidate')")
+$upstreamCases = 'foreach ($case in ''baseline'', ''range'') {'
+$layoutCases = @'
+foreach ($case in 'all-baseline', 'all-candidate', 'range-baseline', 'range-candidate', 'mono-baseline', 'mono-candidate') {
+            if ($case -eq 'mono-baseline') {
+                try {
+                    Set-PrintConfiguration -PrinterName $queue -Color:$false -ErrorAction Stop
+                    $configuration = Get-PrintConfiguration -PrinterName $queue
+                    if ($configuration.Color -ne $false) { throw 'The driver did not retain the monochrome default.' }
+                    $configuration | Select-Object Color, PaperSize | ConvertTo-Json |
+                        Set-Content -LiteralPath (Join-Path $folder.FullName 'mono-configuration.json')
+                } catch {
+                    $_ | Out-String | Set-Content -LiteralPath (Join-Path $folder.FullName 'mono-unavailable.txt')
+                    break
+                }
+            }
+'@
+if (!$native.Contains($upstreamCases)) { throw 'The verified queue fixture case list changed.' }
+$native = $native.Replace($upstreamCases, $layoutCases)
 $kitCall = '& $kit.FullName submit $case $queue | Tee-Object -FilePath (Join-Path $folder.FullName "$case-receipt.log")'
 $appCall = @'
 $env:VECTORCRAFT_CAPTURE_QUEUE = $queue
