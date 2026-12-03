@@ -48,7 +48,8 @@ The WASM adapter checks string/array lengths before copying host input and accep
 
 ## Save and Save As
 
-Every interactive Save or Save As while enabled captures a native project and emits saveDialog.
+An interactive Save or Save As without an explicit path captures a native project and emits
+`saveDialog` while the provider is enabled.
 The event carries requestId, documentId, revision, intent and suggested filename. The host presents
 its own choice of **provider / device / cancel**, then calls resolveSaveDialog. The editor owns the
 captured state while the choice is open, so changing tabs or editing cannot silently change the target.
@@ -100,12 +101,11 @@ or conditional writes if it allows concurrent clients.
 
 ## Validation
 
-Regression fixtures cover the default-off gate, single-use/late replies, account reconnection, resource
-scope and alias rejection, cancellation, immutable captures, switching tabs, edits after capture and
-conservative device results. The source includes the WASM adapter and native encoder/decoder integration.
-Run the ordinary repository checks and browser integration checks after publishing the complete suite's
-source, as required by this contribution's development order. This document does not claim those checks
-have been executed merely because fixtures are present.
+Regression fixtures cover the default-off gate, single-use and late replies, account reconnection,
+resource scope and alias rejection, cancellation, immutable captures, switching tabs, edits after
+capture and conservative device results. Run the provider tests with
+`cargo test --locked -p vectorcraft-ui-egui --lib file_provider` and check the browser target with
+`cargo check --locked -p vectorcraft-web --target wasm32-unknown-unknown`.
 
 Contributor credit: @alejocapo04.
 

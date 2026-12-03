@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard};
 use vectorcraft_engine::DocState;
 
@@ -14,7 +15,10 @@ const MAX_EVENTS: usize = 64;
 const MAX_RESOURCES: usize = 100;
 const EXTENSION: &str = ".vectorcraft";
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+/// UI command that opens a recent project from the active provider.
+pub const OPEN_RECENT: &str = "file.openProviderRecent";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Resource {
     pub id: String,
@@ -22,6 +26,24 @@ pub struct Resource {
     #[serde(default)]
     pub updated_at: String,
 }
+
+/// The current account's entries, as shown on Home and in the File menu.
+pub(crate) struct RecentResources {
+    label: String,
+    pub resources: Vec<Resource>,
+    connection: String,
+}
+
+impl RecentResources {
+    pub fn heading(&self) -> String {
+        crate::i18n::fmt(tl!("Recent files — {provider}"), &[("provider", &self.label)])
+    }
+
+    pub fn open_params(&self, resource: &str) -> Value {
+        json!({ "connectionId": self.connection, "resourceId": resource })
+    }
+}
+
 pub struct Event {
     pub metadata: Value,
     pub bytes: Option<Vec<u8>>,
@@ -308,9 +330,17 @@ impl Host {
         Ok(())
     }
     pub fn request_open(&self, resource: &str) -> Result<String, String> {
+        self.request_open_for(None, resource)
+    }
+    /// The connection in a displayed row must still own it when the selection is processed.
+    pub(crate) fn request_open_recent(&self, connection: &str, resource: &str) -> Result<String, String> {
+        self.request_open_for(Some(connection), resource)
+    }
+    fn request_open_for(&self, connection: Option<&str>, resource: &str) -> Result<String, String> {
         let mut s = self.state();
         if !s.enabled
             || s.provider.is_none()
+            || connection.is_some_and(|id| id != s.connection)
             || s.opens.len() >= MAX_PENDING
             || s.events.len() >= MAX_EVENTS
             || !s.resources.iter().any(|r| r.id == resource)
@@ -412,27 +442,15 @@ impl Host {
         s.finished.push_back(Terminal { request: request.into(), metadata, owner: TerminalOwner::Open });
         s.flush_finished();
     }
-    pub fn recent_ui(&self, ui: &mut egui::Ui) {
-        let (label, resources, enabled) = {
-            let s = self.state();
-            (s.provider.as_ref().map(|p| p.label.clone()), s.resources.clone(), s.enabled)
-        };
-        let Some(label) = label.filter(|_| enabled) else { return };
-        ui.add_space(12.0);
-        ui.strong(format!("Recent files — {label}"));
-        if resources.is_empty() {
-            ui.weak("No recent files from this provider");
-        }
-        for resource in resources {
-            if ui.button(&resource.name).on_hover_text(&resource.updated_at).clicked() {
-                if let Err(error) = self.request_open(&resource.id) {
-                    ui.label(error);
-                }
-                ui.ctx().request_repaint();
-            }
-        }
-        ui.separator();
-        ui.weak("Recent files on this device");
+    pub(crate) fn recent_resources(&self) -> Option<RecentResources> {
+        let s = self.state();
+        let provider = s.provider.as_ref().filter(|_| s.enabled)?;
+        Some(RecentResources { label: provider.label.clone(), connection: s.connection.clone(), resources: s.resources.clone() })
+    }
+    /// Invalidate the menu when the account, enabled state or resource list changes.
+    pub(crate) fn hash_recent(&self, hash: &mut impl Hasher) {
+        let s = self.state();
+        s.provider.as_ref().filter(|_| s.enabled).map(|p| (&p.label, &s.connection, &s.resources)).hash(hash);
     }
 }
 fn bounded_error(message: &str) -> String {

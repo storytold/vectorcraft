@@ -242,8 +242,8 @@ fn internal_panels_are_edp_lvds_and_dsi_connectors() {
 /// PCI ids. Each GPU is listed once, the one with the panel as primary.
 #[test]
 fn linux_display_gpus_come_from_the_connected_connectors() -> std::io::Result<()> {
-    let dir = std::env::temp_dir().join(format!("vectorcraft-drm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let temp = tempfile::Builder::new().prefix("vectorcraft-drm-").tempdir()?;
+    let dir = temp.path();
     let card = |name: &str, (vendor, device): (u32, u32)| -> std::io::Result<()> {
         std::fs::create_dir_all(dir.join(name).join("device"))?;
         std::fs::write(dir.join(name).join("device/vendor"), format!("{vendor:#06x}\n"))?;
@@ -262,11 +262,11 @@ fn linux_display_gpus_come_from_the_connected_connectors() -> std::io::Result<()
     connector("card1-DP-2", "connected")?;
     connector("card2-Virtual-1", "connected")?;
     std::fs::write(dir.join("renderD128"), "")?;
-    let mut gpus = linux_display_gpus(&dir);
+    let mut gpus = linux_display_gpus(dir);
     gpus.sort_by_key(|g| g.pci);
     assert_eq!(gpus, [primary(AMD_IGPU), monitor(NVIDIA_3090)]);
     assert!(linux_display_gpus(&dir.join("no such dir")).is_empty());
-    std::fs::remove_dir_all(&dir)
+    Ok(())
 }
 
 #[test]
@@ -366,14 +366,19 @@ fn gpus_without_pci_ids_are_told_apart_by_name() {
 fn a_first_frame_that_never_reaches_the_screen_hangs_its_adapter() {
     let s = Duration::from_secs;
     // The second frame began: the first was presented.
-    assert_eq!(first_frame(2, s(60), false), FirstFrame::Shown);
-    // Still drawing (or presenting) the first frame: waited for, then given up on (#964).
-    for frames in [0, 1] {
-        assert_eq!(first_frame(frames, s(3), false), FirstFrame::Wait);
-        assert_eq!(first_frame(frames, FIRST_FRAME_TIMEOUT, false), FirstFrame::Hung);
-    }
+    assert_eq!(first_frame(2, s(60), Some(s(1)), false), FirstFrame::Shown);
+    // The first frame built and not yet presented: waited for, then given up on (#964), counting
+    // from when its UI pass ended.
+    assert_eq!(first_frame(1, s(3), Some(s(1)), false), FirstFrame::Wait);
+    assert_eq!(first_frame(1, FIRST_FRAME_TIMEOUT, Some(FIRST_FRAME_TIMEOUT), false), FirstFrame::Hung);
+    assert_eq!(first_frame(1, s(45), Some(s(5)), false), FirstFrame::Wait, "a first frame built slowly gets its full time to show");
+    assert_eq!(first_frame(1, FIRST_FRAME_TIMEOUT, None, false), FirstFrame::Hung);
+    // The first frame still being built: the app's work, not the adapter's (#5160).
+    assert_eq!(first_frame(0, s(3), None, false), FirstFrame::Wait);
+    assert_eq!(first_frame(0, FIRST_FRAME_TIMEOUT, None, false), FirstFrame::Busy);
+    assert_eq!(first_frame(0, s(600), None, false), FirstFrame::Busy, "never a restart without an adapter");
     // A window minimized at the start may not draw again until restored.
-    assert_eq!(first_frame(1, s(60), true), FirstFrame::Shown);
+    assert_eq!(first_frame(1, s(60), Some(s(60)), true), FirstFrame::Shown);
     // A hung adapter is left out once, like one that failed.
     let skip = vec!["Dx12:10de:28a0".to_string()];
     assert_eq!(restart_without(true, 1, Some("Dx12:10de:28a0"), &skip), None);
@@ -548,10 +553,9 @@ fn the_saved_engine_preference_is_found() {
         let saved = prefs.to_json();
         assert_eq!(power_preference(saved.get("gpuPreference").and_then(serde_json::Value::as_str), None), power);
     }
-    // Every choice Preferences offer means something here.
-    for (value, _) in vectorcraft_engine::cmd::prefscmds::GPU_PREFERENCES {
-        assert!(["automatic", "lowPower", "highPerformance"].contains(value), "{value}");
-    }
+    // Preferences offer the three choices read above, and no other.
+    let offered: Vec<&str> = vectorcraft_engine::cmd::prefscmds::GPU_PREFERENCES.iter().map(|(value, _)| *value).collect();
+    assert_eq!(offered, ["automatic", "lowPower", "highPerformance"]);
 }
 
 #[test]
@@ -597,25 +601,88 @@ fn only_a_graphics_failure_while_starting_up_restarts_without_the_adapter() {
 fn a_normal_exit_or_another_failure_does_not_restart() {
     let startup = Startup::default();
     assert_eq!(finish(Ok(Ok(())), &startup), Ok(()));
-    // No adapter was picked (none can show the window): the error is returned, nothing restarts.
-    let none = eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::CustomNativeAdapterSelectionError("no graphics adapter can show the window".into()));
-    assert_eq!(
-        finish(Ok(Err(none)), &startup),
-        Err(format!("WGPU error: Adapter selection failed: no graphics adapter can show the window ({HELP})"))
-    );
     let _ = startup.adapter.set("Vulkan:1002:164e".into());
     GRAPHICS_PANIC.store(false, Ordering::Relaxed);
     assert_eq!(finish(Err("a bug".into()), &startup), Err("a bug".into()));
+    // The same, decided without starting anything.
+    let amd = Some("Vulkan:1002:164e");
+    for software in [Software::Possible, Software::Tried, Software::Unavailable] {
+        assert_eq!(next(None, false, 0, amd, vec![], software), Next::Done);
+        assert_eq!(next(Some("a bug".into()), false, 0, None, vec![], software), Next::Stop("a bug".into()));
+        // A failure after start-up, or on an adapter already left out, is not the start's.
+        assert_eq!(next(Some("lost".into()), true, STARTUP_FRAMES, amd, vec![], software), Next::Stop(format!("lost ({HELP})")));
+        let skip = vec!["Vulkan:1002:164e".to_string()];
+        assert_eq!(next(Some("lost".into()), true, 0, amd, skip, software), Next::Stop(format!("lost ({HELP})")));
+    }
+    // An adapter that failed while starting up is left out, never with the software renderer.
+    assert_eq!(
+        next(Some("lost".into()), true, 0, amd, vec!["Gl:8086:0046".into()], Software::Possible),
+        Next::Restart { skip: vec!["Gl:8086:0046".into(), "Vulkan:1002:164e".into()], software: false }
+    );
 }
 
-/// A log folder of its own for each test, and the guard that keeps other tests from starting a
-/// program while it runs: the test releases the start file's lock and takes it again, and a child
-/// starting meanwhile would keep it held (`crate::no_spawns`).
-fn start_dir(tag: &str) -> (std::path::PathBuf, std::sync::RwLockReadGuard<'static, ()>) {
-    let spawns = crate::no_spawns();
-    let d = std::env::temp_dir().join(format!("vectorcraft-gpu-start-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    (d, spawns)
+/// #2654: on a ThinkPad T510 with Intel's Ironlake graphics, whose driver offers neither Vulkan
+/// nor OpenGL 3.3 or OpenGL ES 3.0, wgpu started no backend, so the window's surface failed before
+/// any adapter was listed and the app ended; started with `LIBGL_ALWAYS_SOFTWARE=1`, it ran on
+/// llvmpipe. With no adapter picked, Linux starts once more on Mesa's software renderer, keeping
+/// the adapters already left out, and the error after that says what the driver needs.
+#[test]
+fn a_start_no_adapter_can_show_tries_the_software_renderer_once() {
+    let surface = "WGPU error: Failed to create surface for any enabled backend: {}";
+    let skip = vec!["Vulkan:8086:0046".to_string()];
+    assert_eq!(next(Some(surface.into()), true, 0, None, skip.clone(), Software::Possible), Next::Restart { skip: skip.clone(), software: true });
+    // No adapter left that can show the window, after restarts without each.
+    let none = "WGPU error: Adapter selection failed: no graphics adapter can show the window";
+    assert_eq!(next(Some(none.into()), true, 0, None, skip.clone(), Software::Possible), Next::Restart { skip: skip.clone(), software: true });
+    // Already on the software renderer: the app ends, saying what the window needs.
+    let Next::Stop(tried) = next(Some(surface.into()), true, 0, None, skip.clone(), Software::Tried) else {
+        panic!("a start already on the software renderer starts again")
+    };
+    assert!(tried.starts_with(surface), "{tried}");
+    assert!(tried.contains("not even Mesa's software renderer") && tried.contains(NEEDS) && tried.contains(HELP), "{tried}");
+    // Windows, macOS or a backend the user chose: no software renderer to start on.
+    let Next::Stop(unavailable) = next(Some(surface.into()), true, 0, None, skip, Software::Unavailable) else {
+        panic!("a start without the software renderer starts again")
+    };
+    assert!(unavailable.contains(NEEDS) && unavailable.contains(HELP) && !unavailable.contains("Mesa"), "{unavailable}");
+    // A failure outside the graphics never starts again.
+    assert_eq!(next(Some("a bug".into()), false, 0, None, vec![], Software::Possible), Next::Stop("a bug".into()));
+}
+
+/// A log folder of its own for each test.
+struct TestDir(tempfile::TempDir);
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.path()
+    }
+}
+
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+fn start_dir(tag: &str) -> TestDir {
+    TestDir(tempfile::Builder::new().prefix(&format!("vectorcraft-gpu-start-{tag}-")).tempdir().unwrap())
+}
+
+/// A start that ends frees the start file even while another handle to it is open, as a child
+/// process that is starting holds one: the next start reads the file instead of taking it for
+/// another copy of the app that is starting.
+#[test]
+fn an_ended_start_frees_the_start_file_while_a_copy_of_its_handle_is_open() {
+    let dir = start_dir("copy");
+    let starting = Startup::default();
+    starting.track(&dir, None, false);
+    let copy = starting.start.lock().unwrap().as_ref().map(|start| start.file.try_clone().unwrap());
+    assert!(copy.is_some(), "the start holds the file");
+    starting.ended();
+    assert!(StartFile::open(&dir).unwrap().is_some(), "an ended start frees the start file");
+    drop(copy);
 }
 
 /// What a start in `dir` leaves out; it then ends without crashing.
@@ -641,7 +708,7 @@ fn issue_2243() -> Vec<Candidate> {
 /// it, without a status-bar note.
 #[test]
 fn a_start_that_never_showed_a_frame_leaves_its_adapter_out_of_the_next() {
-    let (dir, _spawns) = start_dir("crash");
+    let dir = start_dir("crash");
     let c = issue_2243();
     let first = Startup::default();
     assert_eq!(first.track(&dir, None, false), LeftOut::default());
@@ -665,14 +732,13 @@ fn a_start_that_never_showed_a_frame_leaves_its_adapter_out_of_the_next() {
     assert_eq!(left_out.adapters, ["Dx12:8086:3184"], "kept");
     assert_eq!(left_out.crash, None, "the note is shown once");
     third.ended();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A start whose first frame reached the screen, or that ended without crashing (a normal exit,
 /// an error, a restart on another adapter), leaves nothing out of the next.
 #[test]
 fn a_start_that_showed_its_first_frame_or_ended_is_cleared() {
-    let (dir, _spawns) = start_dir("shown");
+    let dir = start_dir("shown");
     let c = issue_2243();
     for end in [Startup::presented as fn(&Startup), Startup::ended] {
         let first = Startup::default();
@@ -688,7 +754,6 @@ fn a_start_that_showed_its_first_frame_or_ended_is_cleared() {
     assert!(finish(Ok(Ok(())), &first).is_ok());
     drop(first);
     assert_eq!(next_start(&dir, false), LeftOut::default());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The process ended while the adapters were being listed (wgpu's DX12 backend creates a
@@ -696,7 +761,7 @@ fn a_start_that_showed_its_first_frame_or_ended_is_cleared() {
 /// macOS, where wgpu has none.
 #[test]
 fn a_crash_while_listing_lists_opengl_alone() {
-    let (dir, _spawns) = start_dir("listing");
+    let dir = start_dir("listing");
     let first = Startup::default();
     first.track(&dir, None, false);
     drop(first);
@@ -716,14 +781,13 @@ fn a_crash_while_listing_lists_opengl_alone() {
     second.none_left();
     second.ended();
     assert_eq!(next_start(&dir, false), LeftOut::default());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` choose for a start whatever crashed before; when that
 /// start shows its first frame on the adapter that crashed, the adapter counts again.
 #[test]
 fn wgpu_backend_or_adapter_name_ignores_the_crashes() {
-    let (dir, _spawns) = start_dir("explicit");
+    let dir = start_dir("explicit");
     let c = issue_2243();
     let first = Startup::default();
     first.track(&dir, None, false);
@@ -737,14 +801,13 @@ fn wgpu_backend_or_adapter_name_ignores_the_crashes() {
     explicit.picked(&c[0].key, &c[0].name, true);
     explicit.presented();
     assert_eq!(next_start(&dir, false), LeftOut::default(), "a new driver shows the window");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A damaged record, a file that can't be opened and one another starting copy of the app holds
 /// are ignored: the start goes on with nothing left out.
 #[test]
 fn a_damaged_or_unreadable_start_file_is_ignored() {
-    let (dir, _spawns) = start_dir("damaged");
+    let dir = start_dir("damaged");
     std::fs::create_dir_all(&dir).unwrap();
     let damaged: [&[u8]; 9] = [
         b"",
@@ -772,10 +835,9 @@ fn a_damaged_or_unreadable_start_file_is_ignored() {
     assert_eq!(next_start(&dir, false).adapters, ["Dx12:8086:3184"]);
 
     // A folder in the file's place.
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_file(dir.join(START_FILE)).unwrap();
     std::fs::create_dir_all(dir.join(START_FILE)).unwrap();
     assert_eq!(next_start(&dir, false), LeftOut::default());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -804,4 +866,25 @@ fn crashes_are_forgotten_in_another_version_or_under_another_preference() {
     }
     assert_eq!(record.crashed.len(), CRASHED_LIMIT);
     assert_eq!(record.crashed.last().map(|c| c.key.as_str()), Some("Dx12:10de:0013"));
+}
+
+/// `u32::from_str_radix` accepts a leading `+`; a device id with one is not a PCI id.
+#[test]
+fn pci_ids_reject_a_sign_in_the_hex_digits() {
+    assert_eq!(pci_ids("PCI\\VEN_+10DE&DEV_2204"), None);
+    assert_eq!(pci_ids("PCI\\VEN_10DE&DEV_+2204"), None);
+}
+
+/// #9183: a Mac lists one adapter. A start ended from outside before its first frame left it
+/// recorded as crashed, and the next start left it out and had nothing to draw on. It is tried
+/// again when nothing else is left; an adapter a restart left out after it failed stays out, and
+/// with another adapter to try, the one that crashed is still left out.
+#[test]
+fn an_adapter_that_crashed_an_earlier_start_is_tried_again_when_no_other_is_left() {
+    let mac = [gpu("Apple M6", Backend::Metal, DeviceType::IntegratedGpu)];
+    let crashed = vec![mac[0].key.clone()];
+    assert_eq!(order_leaving_out(&mac, PowerPreference::LowPower, &[], None, None, &[], &crashed), (vec![0], true));
+    assert_eq!(order_leaving_out(&mac, PowerPreference::LowPower, &[], None, None, &crashed, &crashed), (vec![], false));
+    let two = [gpu("Apple M6", Backend::Metal, DeviceType::IntegratedGpu), gpu("llvmpipe", Backend::Gl, DeviceType::Cpu)];
+    assert_eq!(order_leaving_out(&two, PowerPreference::LowPower, &[], None, None, &[], &crashed), (vec![1], false));
 }

@@ -1,7 +1,9 @@
 //! `cargo xtask web-fonts`: the Trunk `post_build` hook (`apps/*-web/Trunk.toml`). Copies the
 //! craft-fonts faces listed in `crates/text/web-fonts.txt` from `$CRAFT_FONTS_DIR` into the site,
 //! each at `fonts/<first 16 hex digits of its SHA-256>/<file>` with its licence beside it: the URLs
-//! `crates/text/build.rs` puts in `WEB_FONTS` (both use `crates/text/build/web_fonts.rs`).
+//! `crates/text/build.rs` puts in `WEB_FONTS` (both use `crates/text/build/web_fonts.rs`). The
+//! `startup` and `demand` faces are also published under `fonts/ui/`, where the interface font stack
+//! fetches them (`SERVED_FONTS`), with the craft-fonts-build `Embed::serve` that build.rs uses.
 //!
 //! A no-op without `CRAFT_FONTS_DIR`. A listed face the checkout lacks (an older craft-fonts) is
 //! skipped with a warning, as `build.rs` does; a file whose SHA-256 doesn't match the manifest is an
@@ -31,7 +33,38 @@ fn run_with(root: &Path, craft_fonts: Option<PathBuf>, staging: Option<PathBuf>)
         eprintln!("warning: web build won't fetch {} (not in CRAFT_FONTS_DIR={}; an older craft-fonts?)", skipped.join(", "), dir.display());
     }
     println!("web-fonts: copied {copied} font(s) into {}", staging.join("fonts").display());
+    let served = serve(&root.join("crates/text/web-fonts.txt"), &dir, &staging, None)?;
+    println!("web-fonts: published {served} interface font(s) into {}", staging.join(SERVED_URL).display());
     Ok(())
+}
+
+/// Where the site serves the interface font stack's faces: the URL prefix `crates/text/build.rs`
+/// gives them in `SERVED_FONTS`.
+const SERVED_URL: &str = "fonts/ui/";
+
+/// Publish the faces the web interface's font stack fetches (the list's `startup` and `demand`
+/// lines) into `site` at their `fonts/ui/…` URLs. `crates/text/build.rs` serves the same faces with
+/// the same craft-fonts-build `Embed::serve` into its `OUT_DIR`, for the URLs, sizes and integrity
+/// values of `SERVED_FONTS`; this puts the files where those URLs point. `required` overrides
+/// `CRAFT_FONTS_REQUIRED`, which decides it otherwise, as in build.rs. Returns how many faces.
+fn serve(list_path: &Path, dir: &Path, site: &Path, required: Option<bool>) -> Result<usize, String> {
+    let list = std::fs::read_to_string(list_path).map_err(|e| format!("{}: {e}", list_path.display()))?;
+    let faces: Vec<(String, String)> =
+        list::parse_list(&list)?.into_iter().filter(|e| e.startup || e.demand).map(|e| (e.family.to_owned(), e.style.to_owned())).collect();
+    // build.rs's table is the one the app uses; this copy, and Embed's hash cache beside it, go.
+    // A private folder this call creates (random name, created exclusively, owner-only on Unix)
+    // and removes when `scratch` drops, so nothing another process made is reused or removed.
+    let scratch = tempfile::Builder::new().prefix("vectorcraft-web-fonts-").tempdir().map_err(|e| format!("scratch folder: {e}"))?;
+    let embed = craft_fonts_build::Embed::new().dir(dir);
+    let embed = match required {
+        Some(required) => embed.required(required),
+        None => embed,
+    };
+    let served = embed
+        .filter(move |f| faces.iter().any(|(family, style)| f.family == *family && f.style == *style))
+        .serve(site.join(SERVED_URL), SERVED_URL)
+        .write(scratch.path().join("served.rs"));
+    served.map(|faces| faces.len()).map_err(|e| e.to_string())
 }
 
 /// Copy the faces `list_path` names from the craft-fonts checkout `dir` into `site` (at their
@@ -51,7 +84,8 @@ fn copy(list_path: &Path, dir: &Path, site: &Path) -> Result<(usize, Vec<String>
         let (Some(file), Some(licence), Some(sha)) = (row.get(2), row.get(5), row.get(6)) else {
             return Err(format!("malformed manifest row for {} {}", e.family, e.style));
         };
-        let bytes = std::fs::read(dir.join(file)).map_err(|err| format!("{file}: {err}"))?;
+        let root = std::fs::canonicalize(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+        let bytes = std::fs::read(inside(&root, file)?).map_err(|err| format!("{file}: {err}"))?;
         let got = sha256::hex(&bytes);
         if got != *sha {
             return Err(format!("{file}: sha256 {got}, manifest says {sha}"));
@@ -60,17 +94,27 @@ fn copy(list_path: &Path, dir: &Path, site: &Path) -> Result<(usize, Vec<String>
         let folder = dest.parent().ok_or_else(|| format!("{}: no parent folder", dest.display()))?;
         std::fs::create_dir_all(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
         std::fs::write(&dest, &bytes).map_err(|err| format!("{}: {err}", dest.display()))?;
-        let licence_name = Path::new(licence).file_name().ok_or_else(|| format!("{licence}: not a file"))?;
-        // The manifest is supplier data: the licence must be a file inside the checkout.
-        let root = std::fs::canonicalize(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
-        let src = std::fs::canonicalize(dir.join(licence)).map_err(|err| format!("{licence}: {err}"))?;
-        if !src.starts_with(&root) || !src.is_file() {
-            return Err(format!("{licence}: not a file inside the font checkout"));
-        }
-        std::fs::copy(&src, folder.join(licence_name)).map_err(|err| format!("{licence}: {err}"))?;
+        let src = inside(&root, licence)?;
+        // Served as plain text whatever the supplier named it: a `.html` licence would be a page.
+        let stem = src.file_stem().ok_or_else(|| format!("{licence}: not a file"))?.to_string_lossy();
+        std::fs::copy(&src, folder.join(format!("{stem}.txt"))).map_err(|err| format!("{licence}: {err}"))?;
         copied += 1;
     }
     Ok((copied, skipped))
+}
+
+/// The biggest font or licence file copied (bytes).
+const MAX_FILE: u64 = 64 << 20;
+
+/// Manifest path `file` (supplier data) as a regular file of at most [`MAX_FILE`] bytes inside the
+/// canonical checkout `root`: no `..`, absolute path or symlink out of it, and no device or FIFO.
+fn inside(root: &Path, file: &str) -> Result<PathBuf, String> {
+    let src = std::fs::canonicalize(root.join(file)).map_err(|err| format!("{file}: {err}"))?;
+    let meta = std::fs::metadata(&src).map_err(|err| format!("{file}: {err}"))?;
+    if !src.starts_with(root) || !meta.is_file() || meta.len() > MAX_FILE {
+        return Err(format!("{file}: not a file of at most {MAX_FILE} bytes inside the font checkout"));
+    }
+    Ok(src)
 }
 
 #[cfg(test)]
@@ -109,6 +153,28 @@ mod tests {
         assert_eq!(skipped, ["Missing Sans Bold"], "a face the checkout lacks is skipped, not an error");
     }
 
+    /// The interface font stack fetches `startup` and `demand` faces from `fonts/ui/` (build.rs's
+    /// `SERVED_FONTS`), so the site holds them there, licence beside; `background` faces are only
+    /// fetched from `fonts/<sha16>/`.
+    #[test]
+    fn publishes_the_interface_faces_at_their_served_urls() {
+        let (list, dir, site, _) = fixture("serve", None);
+        assert_eq!(serve(&list, &dir, &site, Some(false)).unwrap(), 1);
+        let at = site.join("fonts/ui/a");
+        assert_eq!(std::fs::read(at.join("A-Regular.ttf")).unwrap(), b"font bytes");
+        assert_eq!(std::fs::read(at.join("OFL.txt")).unwrap(), b"licence");
+
+        let (list, dir, site, _) = fixture("serve-demand", None);
+        std::fs::write(&list, "demand | A Sans | Regular\n").unwrap();
+        assert_eq!(serve(&list, &dir, &site, Some(false)).unwrap(), 1);
+        assert!(site.join("fonts/ui/a/A-Regular.ttf").exists(), "a face fetched on demand is an interface face");
+
+        let (list, dir, site, _) = fixture("serve-background", None);
+        std::fs::write(&list, "background | A Sans | Regular\n").unwrap();
+        assert_eq!(serve(&list, &dir, &site, Some(false)).unwrap(), 0);
+        assert!(!site.join("fonts/ui/a/A-Regular.ttf").exists(), "a background face is not an interface face");
+    }
+
     #[test]
     fn a_file_that_does_not_match_its_manifest_hash_is_an_error() {
         let (list, dir, site, _) = fixture("mismatch", Some(&"0".repeat(64)));
@@ -125,6 +191,31 @@ mod tests {
         std::fs::write(&m, text).unwrap();
         let e = copy(&list, &dir, &site).unwrap_err();
         assert!(e.contains("inside the font checkout"), "{e}");
+    }
+
+    #[test]
+    fn a_font_path_that_leaves_the_checkout_or_is_no_file_is_refused() {
+        let (list, dir, site, _) = fixture("font-escape", None);
+        let m = dir.join("fonts/manifest.txt");
+        let manifest = std::fs::read_to_string(&m).unwrap();
+        let outside = dir.parent().unwrap().join("secret.ttf");
+        std::fs::write(&outside, b"secret").unwrap();
+        for path in ["../secret.ttf", outside.to_str().unwrap(), "fonts/a"] {
+            std::fs::write(&m, manifest.replace("fonts/a/A-Regular.ttf", path)).unwrap();
+            let e = copy(&list, &dir, &site).unwrap_err();
+            assert!(e.contains("inside the font checkout"), "{path}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_licence_is_published_as_text() {
+        let (list, dir, site, sha) = fixture("html-licence", None);
+        std::fs::write(dir.join("fonts/a/LICENSE.html"), b"<script>").unwrap();
+        let m = dir.join("fonts/manifest.txt");
+        std::fs::write(&m, std::fs::read_to_string(&m).unwrap().replace("fonts/a/OFL.txt", "fonts/a/LICENSE.html")).unwrap();
+        copy(&list, &dir, &site).unwrap();
+        let at = site.join("fonts").join(&sha[..16]);
+        assert!(at.join("LICENSE.txt").exists() && !at.join("LICENSE.html").exists());
     }
 
     #[test]

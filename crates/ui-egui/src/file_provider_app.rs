@@ -6,25 +6,32 @@ use crate::{
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::{self, SaveMode};
 
+pub(crate) const SAVE_PENDING: &str = "fileProvider";
+
 pub(crate) fn save(app: &mut VectorcraftApp, save_as: bool) -> Result<Value, String> {
     let host = app.file_providers.clone();
-    let doc = app.session.active().ok_or("no document")?;
-    if host.pending_for(doc.uid) {
-        return Err("a file provider save is already pending for this document".into());
+    let uid = app.session.active().ok_or("no document")?.uid;
+    if host.pending_for(uid) {
+        return Err(tl!("A file provider save is already pending for this document").into());
     }
-    let mut plan = fileio::save_plan(&app.session, SaveMode::SaveAs, &json!({"format":"vectorcraft","compress":true,"includeLinked":true}))
+    // A pending tool edit must be included in both the encoded file and its checkpoint.
+    let requests = app.session.finish_tool_edit().map_err(|e| e.to_string())?;
+    crate::canvas::apply_requests(app, Ok(requests));
+    crate::io::remember_view(app);
+    let plan = fileio::save_plan(&app.session, SaveMode::SaveAs, &json!({"format":"vectorcraft","compress":true,"includeLinked":true}))
         .map_err(|e| e.to_string())?;
-    plan.path = None;
-    let name = host.bound_filename(doc.uid).unwrap_or_else(|| plan.name.clone());
-    let (uid, revision, snapshot) = (doc.uid, doc.revision, doc.clone());
-    let encoded = fileio::save_job(&mut app.session, plan).and_then(|job| job.encode()).map_err(|e| e.to_string())?;
+    let name = host.bound_filename(uid).unwrap_or_else(|| plan.name.clone());
+    let job = fileio::save_job(&mut app.session, plan).map_err(|e| e.to_string())?;
+    let snapshot = app.session.active().filter(|doc| doc.uid == uid).ok_or("provider document is no longer active")?.clone();
+    let revision = snapshot.revision;
+    let encoded = job.encode().map_err(|e| e.to_string())?;
     if encoded.files.len() != 1 || !encoded.linked.is_empty() || !encoded.maps.is_empty() {
         return Err("provider saves require one self-contained native project".into());
     }
     let bytes = encoded.files.into_iter().next().map(|(_, bytes)| bytes).ok_or("native encoder returned no project")?;
     let request = host.begin(vec![snapshot], uid, revision, name, bytes, save_as)?;
-    app.status("Choose where to save the native project");
-    Ok(json!({"pending":"fileProvider","requestId":request}))
+    app.status(tl!("Choose where to save the native project"));
+    Ok(json!({"pending":SAVE_PENDING,"requestId":request}))
 }
 pub(crate) fn tick(app: &mut VectorcraftApp) {
     let host = app.file_providers.clone();
@@ -45,27 +52,18 @@ pub(crate) fn tick(app: &mut VectorcraftApp) {
                     for snapshot in &capture.snapshots {
                         if let Some(doc) = app.session.document_mut(snapshot.uid) {
                             doc.mark_saved_as(&snapshot.doc);
-                            if status == "saved" {
-                                doc.path = None;
-                            }
+                            doc.path = None;
                         }
                     }
-                    app.status("Saved with file provider");
+                    app.status(tl!("Saved with file provider"));
                 } else if status == "failed" {
-                    app.status("File provider save failed; the document is still unsaved");
+                    app.status(tl!("File provider save failed. The document is still unsaved."));
                 }
                 host.finish_save(&request, &capture, &status, &resource, alive);
+                crate::unsaved::provider_save_finished(app, &request, &capture, status == "saved");
             }
             Action::Open { request, resource, name, bytes } => {
-                let result = if let Some(uid) = host.bound_document(&resource).filter(|uid| app.session.documents().iter().any(|d| d.uid == *uid)) {
-                    match app.session.documents().iter().position(|d| d.uid == uid) {
-                        Some(index) => app.run("document.activate", json!({"index":index})).map(|_| uid),
-                        None => Err("provider document closed".into()),
-                    }
-                } else {
-                    crate::io::open_document(app, &name, &bytes, None, &json!({}))
-                        .and_then(|_| app.session.active().map(|d| d.uid).ok_or_else(|| "native open returned no document".into()))
-                };
+                let result = open(app, &host, &resource, &name, &bytes);
                 if result.is_ok() {
                     app.ui.home = None;
                 }
@@ -78,6 +76,32 @@ pub(crate) fn tick(app: &mut VectorcraftApp) {
     }
     refresh(app, &host);
 }
+
+fn open(app: &mut VectorcraftApp, host: &Host, resource: &str, name: &str, bytes: &[u8]) -> Result<u64, String> {
+    if let Some(uid) = host.bound_document(resource)
+        && let Some(index) = app.session.documents().iter().position(|d| d.uid == uid)
+    {
+        return app.run("document.activate", json!({"index":index})).map(|_| uid);
+    }
+    if !vectorcraft_format::sniff(bytes) {
+        return Err(tl!("The file provider did not return a native project").into());
+    }
+    // Provider opens apply the current color policy directly, so a reply can bind only a document
+    // that actually opened, even when opening a local file would first ask about its profile.
+    let prefs = &app.session.prefs;
+    let file = fileio::read_for_open(name, bytes, None, &Value::Null, prefs.update_links == "automatically", prefs.low_res_proxy_eps)
+        .map_err(|e| e.to_string())?;
+    let opened = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
+    let uid = opened["index"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| app.session.documents().get(index))
+        .map(|doc| doc.uid)
+        .ok_or("native open returned no document")?;
+    crate::io::opened(app, &opened);
+    Ok(uid)
+}
+
 fn refresh(app: &VectorcraftApp, host: &Host) {
     host.refresh(app.session.documents().iter().map(|d| (d.uid, d.revision, d.doc.title.clone(), d.is_dirty())).collect());
 }
@@ -311,6 +335,40 @@ mod tests {
         assert!(app.file_providers.snapshot()["resources"].as_array().unwrap().is_empty());
     }
 
+    #[test]
+    fn explicit_save_paths_keep_the_local_writer_while_provider_is_enabled() {
+        let mut app = app();
+        let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = written.clone();
+        app.services.write = Some(Box::new(move |path, _| {
+            log.borrow_mut().push(path.to_owned());
+            Ok(())
+        }));
+        for (command, path) in [("file.save", "direct.vectorcraft"), ("file.saveAs", "another.vectorcraft")] {
+            app.run(command, json!({"path":path,"compress":true})).unwrap();
+            assert!(app.file_providers.take_events().is_empty());
+        }
+        assert_eq!(written.borrow().as_slice(), ["direct.vectorcraft", "another.vectorcraft"]);
+    }
+
+    #[test]
+    fn opening_non_native_bytes_cannot_bind_the_active_document() {
+        let mut app = app();
+        let host = app.file_providers.clone();
+        let connection = host.snapshot()["connectionId"].as_str().unwrap().to_owned();
+        host.set_resources(
+            &connection,
+            vec![crate::file_providers::Resource { id: "drawing".into(), name: "drawing.vectorcraft".into(), updated_at: String::new() }],
+        )
+        .unwrap();
+        let request = host.request_open("drawing").unwrap();
+        host.open(request, "drawing.vectorcraft".into(), br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#.to_vec()).unwrap();
+        tick(&mut app);
+        assert!(host.bound_document("drawing").is_none());
+        assert_eq!(app.session.documents().len(), 1);
+        assert!(host.take_events().iter().any(|event| event.metadata["type"] == "openFailed"));
+    }
+
     /// The actual Home screen, with the optional host absent and then connected. Setting
     /// CRAFT_PROVIDER_UI_FIXTURES also saves offscreen PNGs through the existing test renderer.
     #[test]
@@ -337,23 +395,11 @@ mod tests {
                 .unwrap();
                 host.set_enabled(enabled).unwrap();
             }
-            let mut builder = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 900.0));
+            let mut builder = egui_kittest::Harness::builder().with_context(crate::testing::ui_context()).with_size(egui::vec2(1280.0, 900.0));
             if directory.is_some() {
                 builder = builder.wgpu();
             }
-            let mut ready = false;
-            let mut harness = builder.build_ui_state(
-                move |ui, app: &mut VectorcraftApp| {
-                    // The builder's initial pass precedes the texture-size override below.
-                    if !ready {
-                        ready = true;
-                        return;
-                    }
-                    app.tick(ui.ctx());
-                    app.ui(ui);
-                },
-                app,
-            );
+            let mut harness = builder.build_ui_state(|ui, app| crate::canvas::show(app, ui), app);
             harness.input_mut().max_texture_side = Some(8192);
             harness.run_steps(6);
             fn texts(shape: &egui::Shape, found: &mut Vec<String>) {
@@ -371,7 +417,7 @@ mod tests {
             assert_eq!(found.iter().any(|text| text == "Provider drawing.vectorcraft"), enabled, "{found:?}");
             assert_eq!(found.iter().any(|text| text == "Recent files — External storage"), enabled, "{found:?}");
             assert_eq!(found.iter().any(|text| text == "Recent files on this device"), enabled, "{found:?}");
-            assert_eq!(found.iter().filter(|text| text.as_str() == "Recent Files").count(), usize::from(!enabled), "{found:?}");
+            assert_eq!(found.iter().filter(|text| text.as_str() == "Recent").count(), usize::from(!enabled), "{found:?}");
             if let Some(path) = directory.as_ref().filter(|_| !connected || enabled) {
                 let state = if enabled { "on" } else { "off" };
                 harness.render().unwrap().save(path.join(format!("vectorcraft-provider-recents-{state}.png"))).unwrap();
