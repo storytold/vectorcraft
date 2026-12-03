@@ -131,9 +131,10 @@ impl VectorcraftApp {
         now: craft::ui::runtime::motion::Instant,
     ) {
         let held_set = self.held_set.take();
+        let before = std::mem::take(&mut self.held_before);
         let Some(channel) = self.channel.as_mut() else { return };
         if matches!(reply, craft::automation::Reply::AfterHeldOk { .. }) {
-            self.held_confirms.push(control::HeldConfirm::hold(&mut req, held_set));
+            self.held_confirms.push(control::HeldConfirm::hold(&mut req, held_set, before));
         }
         channel.settle_at(req, reply, document, settle, now);
     }

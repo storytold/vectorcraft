@@ -762,6 +762,34 @@ fn a_held_confirm_answers_when_its_dialog_closes_first() {
     assert!(app.held_confirms.is_empty(), "no confirm waits");
 }
 
+/// Under a read root, a confirm's reply held on a dialog's OK shows a library the request could not read by the id
+/// `ui.inspect` shows for it, even when the library is no longer in use once the app answers.
+#[test]
+fn a_held_confirm_hides_a_library_hidden_when_it_was_sent() {
+    let root = crate::tests_folder::Folder::new("held-before-root");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+    let path = std::env::temp_dir().join("vc-held-before").join("b.svg").to_string_lossy().into_owned();
+    let id = format!("loaded/{path}");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx).with_automation_roots(roots));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.ui.color_guide_limit = id.clone();
+    crate::dialogs::action_set_options::open_new(&mut app);
+    let dialog = craft::ui::dialog::dialog_id("actionSetOptions");
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "name", json!(format!("from {id}")))).unwrap();
+    let (req, reply) = ControlRequest::new("ui.dialog.set", json!({"fields": [], "action": "confirm"}));
+    tx.send(req).unwrap();
+    // A pass that runs only the app's logic answers the request, but not the held OK.
+    crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |app, ui| app.tick(ui.ctx()));
+    assert!(reply.try_recv().is_err(), "the reply waits for the app's answer");
+    app.ui.color_guide_limit.clear();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    let r = reply.try_recv().expect("the confirm replies once the app accepts it");
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["name"], "from loaded/b.svg", "{r}");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+}
+
 /// #1004: `ui.render` (the MCP `screenshot` of a connected app) renders the artboard asked
 /// for, at the scale asked for; the first without one.
 #[test]

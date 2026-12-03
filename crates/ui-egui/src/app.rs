@@ -210,6 +210,7 @@ impl VectorcraftApp {
             channel: None,
             deferred_control: None,
             held_set: None,
+            held_before: crate::control::Hiding::default(),
             held_confirms: Vec::new(),
             control_rotate_press: None,
             pointer_waits: Vec::new(),

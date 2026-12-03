@@ -1201,6 +1201,7 @@ const DOCKING_ACTION: &str = "action";
 /// or path.
 pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
     app.held_set = None;
+    app.held_before = Hiding::default();
     let method = req.method.as_str();
     if vectorcraft_engine::file_access::current().is_none() {
         return dispatch(app, ctx, method, &req.params);
@@ -1219,7 +1220,14 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlReques
             err(format!("internal error: {msg} (please report this bug)"))
         }
     };
-    let Reply::Done(mut reply) = reply else { return reply };
+    let mut reply = match reply {
+        Reply::Done(reply) => reply,
+        held @ Reply::AfterHeldOk { .. } => {
+            app.held_before = before;
+            return held;
+        }
+        other => return other,
+    };
     hide_in_reply(app, &mut reply, &req.params, before);
     Reply::Done(reply)
 }
@@ -1236,20 +1244,23 @@ pub(crate) struct HeldConfirm {
     params: Value,
     /// The dialog that a set with an `action` set, which the reply shows as `dialog`.
     dialog: Option<Value>,
+    /// The libraries hidden before the request ran ([`handle`]): the reply hides them too.
+    before: Hiding,
 }
 
 impl HeldConfirm {
     /// Holds the reply of `req`: the control channel answers the returned confirm in its place. `dialog` is the
-    /// dialog `req` set, for a set with an `action`.
-    pub(crate) fn hold(req: &mut ControlRequest, dialog: Option<Value>) -> Self {
+    /// dialog `req` set, for a set with an `action`, and `before` the libraries hidden before `req` ran.
+    pub(crate) fn hold(req: &mut ControlRequest, dialog: Option<Value>, before: Hiding) -> Self {
         let (to_confirm, answer) = std::sync::mpsc::channel();
         let reply = std::mem::replace(&mut req.reply, to_confirm);
-        Self { answer, reply, params: req.params.clone(), dialog }
+        Self { answer, reply, params: req.params.clone(), dialog, before }
     }
 
     /// Sends the control channel's answer on as the request's reply: inside `{dialog, result}` for a set with an
-    /// `action`, and under a read root with what `hiding` returns hidden, as [`handle`] hides a reply it sends at once.
-    /// `hiding` is called only for an answer sent under a read root. True while the answer has not come.
+    /// `action`, and under a read root with the libraries hidden before the request ran and what `hiding` returns
+    /// hidden, as [`handle`] hides a reply it sends at once. `hiding` is called only for an answer sent under a read
+    /// root that holds a `/`, `\` or `%`. True while the answer has not come.
     pub(crate) fn forward<'a>(&self, hiding: impl FnOnce() -> &'a Hiding) -> bool {
         let answer = match self.answer.try_recv() {
             Ok(answer) => answer,
@@ -1260,8 +1271,10 @@ impl HeldConfirm {
             Some(dialog) => answered_set(dialog.clone(), answer),
             None => answer,
         };
-        if vectorcraft_engine::file_access::current().is_some() {
-            hiding().hide(&mut reply, &self.params);
+        if vectorcraft_engine::file_access::current().is_some() && holds_a_separator(&reply) {
+            let mut hiding = hiding().clone();
+            hiding.merge(self.before.clone());
+            hiding.hide(&mut reply, &self.params);
         }
         let _ = self.reply.send(reply);
         false

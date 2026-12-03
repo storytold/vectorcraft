@@ -182,6 +182,9 @@ pub struct VectorcraftApp {
     /// The dialog that the request [`control::handle`] answered last set with `action: "confirm"`, when that confirm
     /// filed the dialog's held OK: its reply shows it as `dialog` ([`control::HeldConfirm`]).
     pub(crate) held_set: Option<serde_json::Value>,
+    /// The libraries hidden before the request [`control::handle`] answered last ran, when its confirm filed a
+    /// dialog's held OK: its reply hides them as well as those hidden when it is sent ([`control::HeldConfirm`]).
+    pub(crate) held_before: control::Hiding,
     /// The confirms whose replies wait for the app's answer to a dialog's held OK.
     pub(crate) held_confirms: Vec<control::HeldConfirm>,
     /// Where a control-channel Rotate View drag began, kept between its requests.
