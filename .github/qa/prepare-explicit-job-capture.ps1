@@ -37,7 +37,8 @@ $env:VECTORCRAFT_CAPTURE_QUEUE = $queue
 
 '@
 $native = $native.Remove($beginCall, $endCall - $beginCall).Insert($beginCall, $appCall).Replace($cases, $replacement)
-$exe = Join-Path $env:CARGO_TARGET_DIR 'debugectorcraft.exe'
+$exe = [IO.Path]::Combine($env:CARGO_TARGET_DIR, 'debug', 'vectorcraft.exe')
+if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "The captured app executable is missing at $exe" }
 $file = Join-Path $env:RUNNER_TEMP 'vectorcraft-explicit-job-options.ps1'
 [IO.File]::WriteAllText($file, $native)
 & $file
