@@ -38,6 +38,8 @@ image = { workspace = true }
 winit = { version = "0.30", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+craft-pdf = { workspace = true, features = ["content", "raster"] }
+kurbo = { workspace = true }
 clipboard-win = { workspace = true }
 # Reads a print queue's Standard TCP/IP RAW port for the direct-PDF transport (src/direct_pdf.rs).
 # MIT, already in the build through the update client.
