@@ -41,6 +41,10 @@ pub const COLOURS: [(&str, [u8; 3]); 6] = [
 ];
 /// The dialog [`Action::Dialog`] opens for the tool's options.
 pub const OPTIONS_DIALOG: &str = "trimToolOptions";
+/// What the status bar (a live region, in the interface language) says while a keyboard line is
+/// placed: its start, then its end.
+pub const PLACE_START: &str = "Trim line: move its start with the arrow keys, then press Return";
+pub const PLACE_END: &str = "Trim line: move its end with the arrow keys, then press Return to trim";
 /// The tool's yes-or-no options, each with its default.
 pub const SWITCHES: [(&str, bool); 6] =
     [("preferSelected", true), ("join", true), ("sameLayer", true), ("sameStyle", false), ("splitProfiles", true), ("weldProfiles", true)];
@@ -273,16 +277,27 @@ impl Tool for TrimTool {
             if key == ToolKey::Enter {
                 let Some(end) = k.end else {
                     k.end = Some(k.start);
-                    return vec![];
+                    return vec![Action::Status(PLACE_END.into())];
                 };
                 let line = [k.start, end];
                 let params = self.params(&line);
                 self.reset();
-                return if line[0] == line[1] { vec![] } else { vec![Action::Exec(COMMAND.into(), params)] };
+                let mut out = vec![Action::Status(String::new())];
+                if line[0] != line[1] {
+                    out.push(Action::Exec(COMMAND.into(), params));
+                }
+                return out;
+            }
+            if key == ToolKey::Escape {
+                self.reset();
+                return vec![Action::Status(String::new())];
             }
         }
         match key {
-            ToolKey::Enter if !self.active() && mods.shift => self.keys = Some(KeyLine { start: self.last, end: None }),
+            ToolKey::Enter if !self.active() && mods.shift => {
+                self.keys = Some(KeyLine { start: self.last, end: None });
+                return vec![Action::Status(PLACE_START.into())];
+            }
             ToolKey::Enter if !self.active() => return vec![Action::Dialog(OPTIONS_DIALOG.into(), json!({}))],
             ToolKey::Escape => self.reset(),
             ToolKey::Letter('n') if self.active() => self.join = Some(JoinOverride::Never),
@@ -477,21 +492,23 @@ mod tests {
         let shift = Mods { shift: true, ..Mods::default() };
         t.pointer(&cx, &ev(PointerKind::Move, 10.0, 20.0));
         assert!(!t.claims_key(&cx, ToolKey::Right), "outside a line the arrows nudge as always");
-        assert!(t.key(&cx, ToolKey::Enter, shift).is_empty(), "Shift+Return starts a line, no dialog");
+        assert_eq!(t.key(&cx, ToolKey::Enter, shift), vec![Action::Status(PLACE_START.into())], "Shift+Return starts a line and says so");
         assert!(t.claims_key(&cx, ToolKey::Right) && t.busy());
         t.key(&cx, ToolKey::Right, shift);
-        assert!(t.key(&cx, ToolKey::Enter, Mods::default()).is_empty(), "the first Return fixes the start");
+        assert_eq!(t.key(&cx, ToolKey::Enter, Mods::default()), vec![Action::Status(PLACE_END.into())], "the first Return fixes the start");
         t.key(&cx, ToolKey::Down, shift);
         t.key(&cx, ToolKey::Down, shift);
         assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })), "the line shows");
-        let line = points(&t.key(&cx, ToolKey::Enter, Mods::default()));
+        let done = t.key(&cx, ToolKey::Enter, Mods::default());
+        assert_eq!(done.first(), Some(&Action::Status(String::new())), "the status clears");
+        let line = points(&done[1..]);
         assert!(
             matches!(line.as_slice(), [(x0, y0), (x1, y1)] if *x0 > 10.0 && (y0 - 20.0).abs() < 1e-9 && x1 == x0 && y1 > y0),
             "from right of where the pointer was, straight down: {line:?}"
         );
         assert!(!t.busy());
         t.key(&cx, ToolKey::Enter, shift);
-        t.key(&cx, ToolKey::Escape, Mods::default());
+        assert_eq!(t.key(&cx, ToolKey::Escape, Mods::default()), vec![Action::Status(String::new())]);
         assert!(!t.busy(), "Escape drops a keyboard line");
     }
 }
