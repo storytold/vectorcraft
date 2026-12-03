@@ -215,9 +215,8 @@ pub(crate) struct ArgMap {
 #[derive(Clone, Debug)]
 pub(crate) struct ForIn {
     pub(crate) keys: Vec<Key>,
-    /// The proxies whose `ownKeys` trap returned a listed name, each with the positions in `keys`
-    /// of the names it returned.
-    pub(crate) listed: Vec<Listed>,
+    /// Each proxy on the chain maps to the positions in `keys` of the names its `ownKeys` trap returned.
+    pub(crate) listed: HashMap<ObjId, Listed>,
     pub(crate) pos: usize,
     pub(crate) object: Option<ObjId>,
 }
@@ -227,7 +226,8 @@ pub(crate) struct ForIn {
 /// name's position is here.
 #[derive(Clone, Debug)]
 pub(crate) struct Listed {
-    pub(crate) proxy: ObjId,
+    /// The proxy returned by this proxy's prototype lookup, if any.
+    pub(crate) prototype: Option<ObjId>,
     pub(crate) positions: Vec<u32>,
 }
 
@@ -301,6 +301,8 @@ pub(crate) enum Class {
     Promise(Box<crate::builtins::promise::PromiseData>),
     /// The state that the functions a promise operation makes share; scripts never see it.
     PromiseRecord(Box<crate::builtins::promise::Record>),
+    /// An async function's frame waiting at `await`, until it is resumed; scripts never see it.
+    Activation(Option<Box<crate::interp::async_function::Activation>>),
     /// A `Map` (ECMA-262 6.0 section 23.1): its entries in the order they were added.
     Map(Box<Coll>),
     /// A `Set` (section 23.2): its values in the order they were added, each with `undefined`.
@@ -609,7 +611,7 @@ impl Class {
             Class::XmlList(_) => "XMLList",
             Class::Namespace(_) => "Namespace",
             Class::QName { .. } => "QName",
-            Class::XmlFilter(_) | Class::Xmp(_) | Class::XmpFile(_) | Class::PromiseRecord(_) => "Object",
+            Class::XmlFilter(_) | Class::Xmp(_) | Class::XmpFile(_) | Class::PromiseRecord(_) | Class::Activation(_) => "Object",
             Class::Promise(_) => "Promise",
             Class::Math => "Math",
             Class::Json => "JSON",
@@ -1105,6 +1107,7 @@ fn mark_code(code: &Code, strings: &mut StringSizes) {
             + code.params.len()
             + code.pattern_names.len()
             + code.vars.len()
+            + code.annex_vars.len()
             + 2 * code.fun_decls.len()
             + code.templates.iter().map(|t| 2 + t.cooked.len() + t.raw.len()).sum::<usize>();
         let tables = code.finally_tables.iter().map(|t| 24 + 4 * t.len()).sum::<usize>();
@@ -1128,7 +1131,14 @@ fn mark_code(code: &Code, strings: &mut StringSizes) {
             strings.add(pattern);
             strings.add(flags);
         }
-        let keys = code.names.iter().chain(&code.params).chain(&code.pattern_names).chain(&code.vars).chain(code.fun_decls.iter().map(|(k, _)| k));
+        let keys = code
+            .names
+            .iter()
+            .chain(&code.params)
+            .chain(&code.pattern_names)
+            .chain(&code.vars)
+            .chain(&code.annex_vars)
+            .chain(code.fun_decls.iter().map(|(k, _)| k));
         for k in keys.chain(&code.self_name).chain(&code.decl_name).chain(&code.rest) {
             strings.add_key(k);
         }
@@ -1191,7 +1201,8 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
         }
         Class::ForIn(state) => {
             work.extend(state.object.iter().map(|o| o.0));
-            work.extend(state.listed.iter().map(|l| l.proxy.0));
+            work.extend(state.listed.keys().map(|o| o.0));
+            work.extend(state.listed.values().filter_map(|l| l.prototype.map(|o| o.0)));
             strings.bytes += state.keys.iter().map(|k| string_bytes(k.len())).sum::<usize>();
             strings.bytes += crate::interp::listed_bytes(&state.listed);
         }
@@ -1296,6 +1307,16 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
                 mark_value(&v, work, strings);
             }
             extra = crate::builtins::promise::RECORD_BYTES;
+        }
+        Class::Activation(Some(a)) => {
+            for v in a.values() {
+                mark_value(v, work, strings);
+            }
+            work.extend(a.ids());
+            for code in a.codes() {
+                mark_code(code, strings);
+            }
+            extra = a.bytes();
         }
         _ => {}
     }

@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use craft::behavior::{EditEvent, NumberCodec};
+use craft::behavior::{CancelReason, EditEvent, NumberCodec};
 use craft::host::{PickRequest, Picked};
 use craft::table::ui::{
     CellAt, CellDirection, CellEdit, CellGrid, CellSelection, CellSpace, ColumnEdges, GridEdit, GridModel, GridState, LineIndex, Positions,
@@ -140,6 +140,8 @@ struct Lines {
     columns: LineIndex,
     /// The own width of the column whose edge a drag holds, as it was when the drag began.
     resize_from: Option<Option<u64>>,
+    /// Cell Style's Column Width and the columns' own widths, as they were when typing a Column Width began.
+    width_from: Option<(u64, Vec<Option<u64>>)>,
 }
 
 impl Lines {
@@ -149,6 +151,7 @@ impl Lines {
             rows: LineIndex::uniform(ROW_H, 0),
             columns: LineIndex::uniform(digits_px(DEFAULT_WIDTH), MAX_COLS as u32),
             resize_from: None,
+            width_from: None,
         }
     }
 
@@ -397,7 +400,7 @@ fn graph_grid(app: &mut VectorcraftApp, graph: Option<u64>) -> Result<Grid, Stri
 /// Browser picks carry their contents; native picks need a path reader.
 fn can_import(app: &VectorcraftApp) -> bool {
     file_asks::can(app, craft::host::PickKind::Open)
-        && (app.host.files().browser_saves() || app.services.read_head.is_some() || app.services.read.is_some())
+        && (app.files_host().files().browser_saves() || app.services.read_head.is_some() || app.services.read.is_some())
 }
 
 /// Import Data's answer: a tab-separated text file's rows into the sheet that asked for it.
@@ -633,16 +636,31 @@ fn body(ui: &mut egui::Ui, values: &mut Sheet, pane: &mut Pane<'_>) -> bool {
         let field = whole(&units, tl!("Number of Decimals"), values.decimals.unwrap_or(DEFAULT_DECIMALS), MAX_DECIMALS)
             .enabled(values.decimals.is_some())
             .show(ui);
-        if let Some(n) = digits(field.edit.value().copied().flatten(), MAX_DECIMALS) {
+        if let Some(n) = digits(field.edit.events.landed().copied().flatten(), MAX_DECIMALS) {
             values.decimals = Some(n);
         }
         Text::new(tl!("Column Width:")).show(ui);
         let field = whole(&units, tl!("Column Width"), width(values), MAX_WIDTH).show(ui);
-        // A value entered with Enter sets every column, also when it is the width shown. Leaving the
-        // field without a new value keeps the columns' own widths.
-        let typed = digits(field.edit.value().copied().flatten(), MAX_WIDTH);
-        if typed.is_some() || field.edit.submitted {
-            set_width(values, typed.unwrap_or_else(|| width(values)));
+        let events = &field.edit.events;
+        if events.began() {
+            lines.width_from = Some((values.width, values.widths.clone()));
+        }
+        if let Some(reason) = events.cancel_reason() {
+            // A user rollback restores Cell Style's width and the columns' own widths; other cancels keep the host's values.
+            if let Some((shown, own)) = lines.width_from.take().filter(|_| matches!(reason, CancelReason::Escape | CancelReason::Blur)) {
+                values.width = shown;
+                values.widths = own;
+            }
+        } else {
+            // A value entered with Enter sets every column, also when it is the width shown. Leaving the
+            // field without a new value keeps the columns' own widths.
+            let typed = digits(events.value().copied().flatten(), MAX_WIDTH);
+            if typed.is_some() || field.edit.submitted {
+                set_width(values, typed.unwrap_or_else(|| width(values)));
+            }
+            if events.ended().is_some() {
+                lines.width_from = None;
+            }
         }
     });
     lines.sync(extent(values, active(state)), values);
@@ -829,6 +847,9 @@ impl StackDialog for GraphDataDialog {
                 limit(&mut self.sheet);
                 load(&self.sheet, &self.state, &mut self.entry);
             }
+        }
+        if matches!(field, "width" | "widths") {
+            self.lines.width_from = None;
         }
         Ok(())
     }
@@ -1127,8 +1148,8 @@ mod tests {
         app.services.read = None;
         app.services.read_head = None;
         let files = Arc::new(ScriptedFiles::held().in_browser());
+        // The web shell installs its browser file service in the window's context only.
         app.host.with_files(files.clone()).install(app.ui_ctx.as_ref().unwrap());
-        app.host = Arc::new(app.host.with_files(files.clone()));
         open(&mut app).unwrap();
         let mut h = harness(app);
         h.run_steps(4);
@@ -1398,5 +1419,83 @@ mod tests {
         }
         edit(&app, |d| set_col_digits(&mut d.sheet, 1, 4));
         assert_eq!(read(&app, |d| (col_digits(&d.sheet, 1), col_digits(&d.sheet, 3))), (4, 7), "a drag after it gives that column its own width");
+    }
+
+    /// Leaving Number of Decimals or Column Width on text that is not a number cancels the typing: the decimals go back
+    /// to what they were, and so do Column Width and the widths columns were given of their own.
+    #[test]
+    fn a_canceled_cell_style_number_restores_the_decimals_and_the_widths() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        use crate::tests::panel_harness::Panel;
+
+        let (app, _) = app_with(",a,b\nQ1,1,2", "column");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app()).unwrap();
+        panel.frame();
+        set_field(&panel.app(), "decimals", json!(2)).unwrap();
+        edit(&panel.app(), |d| set_col_digits(&mut d.sheet, 1, 4));
+        panel.frame();
+        let style = |panel: &Panel| read(&panel.app(), |d| (d.sheet.decimals, d.sheet.width, d.sheet.widths.clone()));
+        for name in ["Number of Decimals", "Column Width"] {
+            let before = style(&panel);
+            panel.click_role(name, Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("5");
+            assert_ne!(style(&panel), before, "typing into {name} proposes a value");
+            panel.type_text("x");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(style(&panel), before, "leaving {name} on text that is not a number restores Cell Style");
+        }
+    }
+
+    /// An outside Column Width replaces a running edit and keeps the columns at the assigned width.
+    #[test]
+    fn an_outside_column_width_survives_a_running_edit() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        use crate::tests::panel_harness::Panel;
+
+        let (app, _) = app_with(",a,b\nQ1,1,2", "column");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app()).unwrap();
+        panel.frame();
+        edit(&panel.app(), |d| set_col_digits(&mut d.sheet, 1, 4));
+        panel.frame();
+        panel.click_role("Column Width", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("5");
+        set_field(&panel.app(), "width", json!(13)).unwrap();
+        let assigned = read(&panel.app(), |d| (d.sheet.width, d.sheet.widths.clone()));
+        panel.frame();
+        assert_eq!(read(&panel.app(), |d| (d.sheet.width, d.sheet.widths.clone())), assigned, "the host's column widths survive cancellation");
+    }
+
+    /// Outside per-column widths survive invalid Column Width text.
+    #[test]
+    fn an_outside_per_column_width_survives_a_running_edit() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        use crate::tests::panel_harness::Panel;
+
+        let (app, _) = app_with(",a,b\nQ1,1,2", "column");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app()).unwrap();
+        panel.frame();
+        panel.click_role("Column Width", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("5");
+        set_field(&panel.app(), "widths", json!([null, 13, null])).unwrap();
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(read(&panel.app(), |d| d.sheet.widths.clone()), vec![None, Some(13), None], "invalid Column Width text preserves assigned widths");
     }
 }
