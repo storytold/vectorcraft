@@ -47,6 +47,7 @@ impl RecentResources {
 pub struct Event {
     pub metadata: Value,
     pub bytes: Option<Vec<u8>>,
+    terminal: bool,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Identity {
@@ -61,6 +62,7 @@ pub(crate) struct Capture {
     pub snapshots: Vec<DocState>,
     pub name: String,
     intent: String,
+    source_resource: Option<String>,
     destination: String,
     bytes: Option<Vec<u8>>,
 }
@@ -97,6 +99,7 @@ struct State {
     queued_opens: HashSet<String>,
     actions: Vec<Action>,
     events: Vec<Event>,
+    delivering_terminals: usize,
     // At most MAX_PENDING saves plus MAX_PENDING reads; never stores transfer bytes.
     finished: VecDeque<Terminal>,
     documents: Value,
@@ -117,13 +120,13 @@ impl State {
         self.serial = self.serial.checked_add(1).ok_or("file provider request counter exhausted")?;
         Ok(format!("{}-{kind}-{}", self.nonce, self.serial))
     }
-    fn event(&mut self, mut metadata: Value, bytes: Option<Vec<u8>>) {
+    fn event(&mut self, mut metadata: Value, bytes: Option<Vec<u8>>, terminal: bool) {
         if let (Some(provider), Some(fields)) = (&self.provider, metadata.as_object_mut()) {
             fields.insert("providerId".into(), provider.provider_id.clone().into());
             fields.insert("namespace".into(), provider.namespace.clone().into());
             fields.insert("connectionId".into(), self.connection.clone().into());
         }
-        self.events.push(Event { metadata, bytes });
+        self.events.push(Event { metadata, bytes, terminal });
     }
     fn retained_bytes(&self) -> usize {
         let captures = self.dialogs.values().chain(self.pending.values()).map(|p| p.bytes.as_ref().map_or(0, Vec::len));
@@ -142,7 +145,7 @@ impl State {
     fn flush_finished(&mut self) {
         while self.events.len() < MAX_EVENTS {
             let Some(terminal) = self.finished.pop_front() else { break };
-            self.event(terminal.metadata, None);
+            self.event(terminal.metadata, None, true);
             match terminal.owner {
                 TerminalOwner::Open => {
                     self.opens.remove(&terminal.request);
@@ -154,9 +157,26 @@ impl State {
             }
         }
     }
+    fn take_events(&mut self) -> Vec<Event> {
+        let events = std::mem::take(&mut self.events);
+        self.flush_finished();
+        if events.is_empty() { std::mem::take(&mut self.events) } else { events }
+    }
 }
 #[derive(Clone, Default)]
 pub struct Host(Arc<Mutex<State>>);
+
+struct TerminalDelivery<'a> {
+    host: &'a Host,
+    remaining: usize,
+}
+
+impl Drop for TerminalDelivery<'_> {
+    fn drop(&mut self) {
+        self.host.state().delivering_terminals -= self.remaining;
+    }
+}
+
 impl Host {
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -185,7 +205,7 @@ impl Host {
     }
     pub fn disconnect(&self) -> Result<(), String> {
         let mut s = self.state();
-        if s.busy() {
+        if s.busy() || s.delivering_terminals != 0 || s.events.iter().any(|event| event.terminal) {
             return Err("finish or cancel pending provider operations before unregistering".into());
         }
         s.provider = None;
@@ -234,6 +254,11 @@ impl Host {
         }
         aliases
     }
+    pub(crate) fn unbind_document(&self, doc: u64) {
+        let mut s = self.state();
+        s.bindings.remove(&doc);
+        s.names.remove(&doc);
+    }
     pub fn bound_document(&self, resource: &str) -> Option<u64> {
         self.state().bindings.iter().find(|(_, r)| r.as_str() == resource).map(|(d, _)| *d)
     }
@@ -266,8 +291,12 @@ impl Host {
         }
         let request = s.next("dialog")?;
         let intent = if save_as { "saveAs" } else { "save" }.to_string();
-        s.event(json!({"type":"saveDialog","requestId":request,"documentId":doc.to_string(),"revision":revision.to_string(),"intent":intent,"filename":name}), None);
-        s.dialogs.insert(request.clone(), Capture { doc, revision, snapshots, name, intent, destination: String::new(), bytes: Some(bytes) });
+        let source_resource = if save_as { s.bindings.get(&doc).cloned() } else { None };
+        s.event(json!({"type":"saveDialog","requestId":request,"documentId":doc.to_string(),"revision":revision.to_string(),"intent":intent,"filename":name}), None, false);
+        s.dialogs.insert(
+            request.clone(),
+            Capture { doc, revision, snapshots, name, intent, source_resource, destination: String::new(), bytes: Some(bytes) },
+        );
         Ok(request)
     }
     pub fn resolve_dialog(&self, request: &str, destination: &str, name: &str) -> Result<(), String> {
@@ -289,7 +318,7 @@ impl Host {
         capture.destination = destination.into();
         let resource = if capture.intent == "save" { s.bindings.get(&capture.doc).cloned() } else { None };
         let bytes = capture.bytes.take();
-        s.event(json!({"type":"save","requestId":request,"documentId":capture.doc.to_string(),"revision":capture.revision.to_string(),"intent":capture.intent,"filename":name,"resourceId":resource,"destination":destination}), bytes);
+        s.event(json!({"type":"save","requestId":request,"documentId":capture.doc.to_string(),"revision":capture.revision.to_string(),"intent":capture.intent,"filename":name,"resourceId":resource,"destination":destination}), bytes, false);
         s.pending.insert(request.into(), capture);
         Ok(())
     }
@@ -304,7 +333,10 @@ impl Host {
         {
             return Err("result does not match the chosen destination".into());
         }
-        if status == "saved" && capture.intent == "saveAs" && s.bindings.get(&capture.doc) == Some(&resource) {
+        if status == "saved"
+            && capture.intent == "saveAs"
+            && (capture.source_resource.as_ref() == Some(&resource) || s.bindings.get(&capture.doc) == Some(&resource))
+        {
             return Err("Save As must produce a distinct resource".into());
         }
         if s.actions.len() >= MAX_PENDING {
@@ -349,7 +381,7 @@ impl Host {
         }
         let request = s.next("open")?;
         s.opens.insert(request.clone(), resource.into());
-        s.event(json!({"type":"openRequested","requestId":request,"resourceId":resource}), None);
+        s.event(json!({"type":"openRequested","requestId":request,"resourceId":resource}), None, false);
         Ok(request)
     }
     pub fn open(&self, request: String, name: String, bytes: Vec<u8>) -> Result<(), String> {
@@ -380,30 +412,64 @@ impl Host {
             return Err("provider event queue is full".into());
         }
         let resource = s.opens.remove(&request).ok_or("unknown or completed open request")?;
-        s.event(json!({"type":if error.is_empty(){"openCancelled"}else{"openFailed"},"requestId":request,"resourceId":resource,"error":error}), None);
+        s.event(
+            json!({"type":if error.is_empty(){"openCancelled"}else{"openFailed"},"requestId":request,"resourceId":resource,"error":error}),
+            None,
+            true,
+        );
         Ok(())
     }
     pub(crate) fn take_actions(&self) -> Vec<Action> {
         std::mem::take(&mut self.state().actions)
     }
-    pub fn take_events(&self) -> Vec<Event> {
-        let mut s = self.state();
-        let events = std::mem::take(&mut s.events);
-        s.flush_finished();
-        if events.is_empty() { std::mem::take(&mut s.events) } else { events }
+    #[cfg(test)]
+    pub(crate) fn take_events(&self) -> Vec<Event> {
+        self.state().take_events()
+    }
+    /// Drains a transport batch and preserves delivery order across synchronous host callbacks.
+    pub fn deliver_events(&self, mut deliver: impl FnMut(Event)) -> bool {
+        let (events, mut terminals) = {
+            let mut s = self.state();
+            let events = s.take_events();
+            let remaining = events.iter().filter(|event| event.terminal).count();
+            s.delivering_terminals += remaining;
+            (events, TerminalDelivery { host: self, remaining })
+        };
+        let delivered = !events.is_empty();
+        for event in events {
+            // A listener can unregister during the final terminal callback in the queue.
+            // Later terminals still hold the connection while this callback runs.
+            if event.terminal {
+                self.state().delivering_terminals -= 1;
+                terminals.remaining -= 1;
+            }
+            deliver(event);
+        }
+        delivered
     }
     pub fn snapshot(&self) -> Value {
         let s = self.state();
         json!({"protocolVersion":1,"enabled":s.enabled && s.provider.is_some(),"provider":s.provider.as_ref().map(|p|json!({"id":p.provider_id,"label":p.label,"namespace":p.namespace})),"connectionId":s.connection,"resources":s.resources,"documents":s.documents,"pending":s.busy()})
     }
-    pub(crate) fn refresh(&self, docs: Vec<(u64, u64, String, bool)>) {
+    pub(crate) fn refresh(&self, docs: Vec<(u64, u64, String, bool, bool)>) {
         let mut s = self.state();
-        let live: HashSet<_> = docs.iter().map(|d| d.0).collect();
-        s.bindings.retain(|id, _| live.contains(id));
-        s.names.retain(|id, _| live.contains(id));
-        s.documents = json!(docs.into_iter().map(|(id,rev,name,dirty)|json!({"id":id.to_string(),"revision":rev.to_string(),"name":name,"dirty":dirty,"resourceId":s.bindings.get(&id)})).collect::<Vec<_>>());
+        if s.provider.is_none() {
+            return;
+        }
+        let external: HashSet<_> = docs.iter().filter(|(_, _, _, _, local)| !local).map(|d| d.0).collect();
+        s.bindings.retain(|id, _| external.contains(id));
+        s.names.retain(|id, _| external.contains(id));
+        s.documents = json!(
+            docs.into_iter()
+                .filter_map(|(id, rev, name, dirty, _)| {
+                    let bound = s.bindings.get(&id);
+                    (bound.is_some() || s.pending_for(id))
+                        .then(|| json!({"id":id.to_string(),"revision":rev.to_string(),"name":name,"dirty":dirty,"resourceId":bound}))
+                })
+                .collect::<Vec<_>>()
+        );
     }
-    pub(crate) fn finish_save(&self, request: &str, capture: &Capture, status: &str, resource: &str, alive: bool) {
+    pub(crate) fn finish_save(&self, request: &str, capture: &Capture, status: &str, resource: &str, alive: bool, bind_document: bool) {
         let mut s = self.state();
         if !s.finishing_saves.get(request).is_some_and(|aliases| aliases.contains(&capture.doc))
             || s.finished.iter().any(|terminal| terminal.request == request)
@@ -411,7 +477,7 @@ impl Host {
             return;
         }
         if status == "saved" {
-            if alive {
+            if alive && bind_document {
                 s.bindings.insert(capture.doc, resource.into());
                 s.names.insert(capture.doc, capture.name.clone());
             }

@@ -67,11 +67,35 @@ fn replies_preserve_destination_and_admit_a_durable_resource_overwrite() {
     assert!(h.bound_filename(uid).is_none());
 }
 #[test]
-fn unregister_clears_cached_account_documents_before_reconnect() {
+fn save_as_rejects_its_source_after_another_tab_overwrites_it() {
     let h = host();
-    h.state().bindings.insert(42, "account-a-resource".into());
-    h.state().names.insert(42, "Account A.vectorcraft".into());
-    h.refresh(vec![(42, 1, "Account A.vectorcraft".into(), false)]);
+    let mut session = Session::new();
+    session.execute("file.new", &json!({})).unwrap();
+    let doc = session.active().unwrap().clone();
+    h.state().bindings.insert(doc.uid, "source".into());
+    let request = h.begin(vec![doc.clone()], doc.uid, doc.revision, "Copy.vectorcraft".into(), vec![1], true).unwrap();
+    h.resolve_dialog(&request, "provider", "Copy.vectorcraft").unwrap();
+    let (overwrite, other) = capture(&h, false);
+    h.resolve_dialog(&overwrite, "provider", "Overwrite.vectorcraft").unwrap();
+    h.result(overwrite.clone(), "saved".into(), "source".into()).unwrap();
+    let Action::Save { capture, .. } = h.take_actions().remove(0) else { panic!("expected overwrite action") };
+    assert_eq!(h.unbind_resource_aliases(other, "source"), [doc.uid]);
+    h.finish_save(&overwrite, &capture, "saved", "source", true, true);
+    assert_eq!(h.bound_document("source"), Some(other));
+    assert_eq!(h.result(request.clone(), "saved".into(), "source".into()).unwrap_err(), "Save As must produce a distinct resource");
+    assert!(h.pending_for(doc.uid));
+    h.result(request, "saved".into(), "copy".into()).unwrap();
+    assert!(matches!(h.take_actions().as_slice(), [Action::Save { resource, .. }] if resource == "copy"));
+}
+#[test]
+fn refreshed_account_documents_exclude_tabs_from_previous_connections() {
+    let h = host();
+    let old = u64::MAX;
+    h.state().bindings.insert(old, "account-a-resource".into());
+    h.state().names.insert(old, "Account A.vectorcraft".into());
+    let mut tabs = vec![(old, 1, "Account A.vectorcraft".into(), false, false), (old - 1, 2, "Device.vectorcraft".into(), true, true)];
+    h.refresh(tabs.clone());
+    assert_eq!(h.snapshot()["documents"].as_array().unwrap().len(), 1);
     assert_eq!(h.snapshot()["documents"][0]["resourceId"], "account-a-resource");
     h.disconnect().unwrap();
     let disconnected = h.snapshot();
@@ -81,6 +105,31 @@ fn unregister_clears_cached_account_documents_before_reconnect() {
     assert!(h.state().names.is_empty());
     h.connect("test".into(), "Test storage".into(), "account-b".into()).unwrap();
     assert!(h.snapshot()["documents"].is_null());
+    h.refresh(tabs.clone());
+    assert!(h.snapshot()["documents"].as_array().unwrap().is_empty());
+
+    let (request, uid) = capture(&h, false);
+    tabs.push((uid, 3, "Account B.vectorcraft".into(), true, false));
+    h.refresh(tabs.clone());
+    let snapshot = h.snapshot();
+    let docs = snapshot["documents"].as_array().unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0]["id"], uid.to_string());
+    assert_eq!(docs[0]["name"], "Account B.vectorcraft");
+    assert!(docs[0]["resourceId"].is_null());
+
+    h.resolve_dialog(&request, "provider", "Account B.vectorcraft").unwrap();
+    h.result(request.clone(), "saved".into(), "account-b-resource".into()).unwrap();
+    let Action::Save { capture, .. } = h.take_actions().remove(0) else { panic!("expected save action") };
+    h.finish_save(&request, &capture, "saved", "account-b-resource", true, true);
+    h.refresh(tabs.clone());
+    assert_eq!(h.snapshot()["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(h.snapshot()["documents"][0]["resourceId"], "account-b-resource");
+
+    tabs.last_mut().unwrap().4 = true;
+    h.refresh(tabs);
+    assert!(h.snapshot()["documents"].as_array().unwrap().is_empty());
+    assert!(h.bound_filename(uid).is_none());
 }
 #[test]
 fn resource_reads_and_lists_are_scoped_to_current_account_connection() {
@@ -98,6 +147,9 @@ fn resource_reads_and_lists_are_scoped_to_current_account_connection() {
     assert!(h.disconnect().is_err());
     h.take_actions();
     h.finish_open(&request, "file-1", "remote.vectorcraft", Err("invalid archive".into()));
+    assert!(!h.busy());
+    assert!(h.disconnect().is_err());
+    assert_eq!(h.take_events().last().unwrap().metadata["type"], "openFailed");
     h.disconnect().unwrap();
     let next = h.connect("test".into(), "Test storage".into(), "account-b".into()).unwrap();
     assert_ne!(connection, next);
@@ -127,7 +179,7 @@ fn disabled_provider_does_not_discard_a_capture_already_awaiting_ack() {
 fn fill_transport_event_queue(h: &Host) {
     let mut state = h.state();
     for ordinal in state.events.len()..MAX_EVENTS {
-        state.event(json!({"type":"queued","ordinal":ordinal}), None);
+        state.event(json!({"type":"queued","ordinal":ordinal}), None, false);
     }
 }
 
@@ -136,6 +188,35 @@ fn terminal_resource(h: &Host) -> String {
     let filename = format!("Remote{EXTENSION}");
     h.set_resources(&connection, vec![Resource { id: "file-1".into(), name: filename.clone(), updated_at: String::new() }]).unwrap();
     filename
+}
+
+#[test]
+fn synchronous_delivery_keeps_the_account_until_its_final_terminal() {
+    let h = host();
+    terminal_resource(&h);
+    let connection = h.snapshot()["connectionId"].as_str().unwrap().to_owned();
+    let cancelled = h.request_open("file-1").unwrap();
+    let failed = h.request_open("file-1").unwrap();
+    h.cancel_open(cancelled.clone(), String::new()).unwrap();
+    h.cancel_open(failed.clone(), "unavailable".into()).unwrap();
+    assert!(!h.busy());
+    assert!(h.disconnect().is_err());
+    let mut terminals = Vec::new();
+    assert!(h.deliver_events(|event| {
+        assert_eq!(event.metadata["connectionId"], connection);
+        assert_eq!(event.metadata["namespace"], "account-a");
+        if event.metadata["type"] == "openFailed" {
+            h.disconnect().unwrap();
+            h.connect("test".into(), "Test storage".into(), "account-b".into()).unwrap();
+        } else {
+            assert!(h.disconnect().is_err());
+        }
+        if matches!(event.metadata["type"].as_str(), Some("openCancelled" | "openFailed")) {
+            terminals.push(event.metadata["requestId"].as_str().unwrap().to_owned());
+        }
+    }));
+    assert_eq!(terminals, [cancelled, failed]);
+    assert_eq!(h.snapshot()["provider"]["namespace"], "account-b");
 }
 
 #[test]
@@ -159,6 +240,7 @@ fn full_event_queue_retains_open_terminals_until_ordered_drain() {
     let first = h.take_events();
     assert_eq!(first.len(), MAX_EVENTS);
     assert!(!first.iter().any(|event| matches!(event.metadata["type"].as_str(), Some("opened" | "openFailed"))));
+    assert!(h.disconnect().is_err());
     let terminals = h.take_events();
     assert_eq!(terminals.len(), 2);
     assert_eq!(terminals[0].metadata["type"], "opened");
@@ -183,13 +265,14 @@ fn full_event_queue_retains_save_failure_without_duplicate_or_unowned_terminals(
     h.result(request.clone(), "failed".into(), String::new()).unwrap();
     let Action::Save { capture, .. } = h.take_actions().remove(0) else { panic!("expected save action") };
     fill_transport_event_queue(&h);
-    h.finish_save(&request, &capture, "failed", "", true);
-    h.finish_save(&request, &capture, "failed", "", true);
-    h.finish_save("unowned", &capture, "failed", "", true);
+    h.finish_save(&request, &capture, "failed", "", true, true);
+    h.finish_save(&request, &capture, "failed", "", true, true);
+    h.finish_save("unowned", &capture, "failed", "", true, true);
     assert_eq!(h.state().events.len(), MAX_EVENTS);
     assert_eq!(h.state().finished.len(), 1);
     assert!(h.pending_for(uid));
     assert_eq!(h.take_events().len(), MAX_EVENTS);
+    assert!(h.disconnect().is_err());
     let terminals = h.take_events();
     assert_eq!(terminals.len(), 1);
     assert_eq!(terminals[0].metadata["type"], "saveFailed");
@@ -230,7 +313,7 @@ fn retained_terminals_are_bounded_by_admitted_reads_and_saves() {
     h.take_actions();
     fill_transport_event_queue(&h);
     for (request, capture) in &saves {
-        h.finish_save(request, capture, "failed", "", true);
+        h.finish_save(request, capture, "failed", "", true, true);
     }
     for request in &reads {
         h.finish_open(request, "file-1", &filename, Err("read failed".into()));

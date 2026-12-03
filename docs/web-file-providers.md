@@ -24,12 +24,11 @@ editor through the protocol object. The capability is independent of the optiona
 | cancelOpen | (requestId, error). Empty error means cancellation. |
 | resolveSaveDialog | (requestId, destination, filename). destination is provider, device or cancel. |
 | saveResult | (requestId, status, resourceId). status is saved, download, failed or cancel. |
-| snapshot | Returns provider/namespace/connectionId, enabled, resources, documents and pending state. |
+| snapshot | Returns provider/namespace/connectionId, enabled, resources, documents and pending state. Only tabs bound to the active connection or captured by one of its pending saves appear in documents. |
 
-While paused, interactive Save and Save As on a bound document or one with a pending provider save are
-refused until the provider is enabled again. They do not fall back to a local download or
-clear the external checkpoint. Documents without a binding or pending save keep their usual local route.
-Explicit engine/control saves retain their separate local-path contract.
+While paused, Save and Save As without an explicit path or format are refused for documents with a
+provider binding or pending provider save. Other documents keep their usual local save flow.
+Explicit paths, explicit formats and engine/control saves still use the ordinary local route.
 
 The namespace must identify the authenticated account, not its display name. A new connection ID
 and per-page cryptographic request nonce prevent old account/page callbacks from matching new work.
@@ -48,7 +47,7 @@ The WASM adapter checks string/array lengths before copying host input and accep
 
 ## Save and Save As
 
-An interactive Save or Save As without an explicit path captures a native project and emits
+An interactive Save or Save As without an explicit path or format captures a native project and emits
 `saveDialog` while the provider is enabled.
 The event carries requestId, documentId, revision, intent and suggested filename. The host presents
 its own choice of **provider / device / cancel**, then calls resolveSaveDialog. The editor owns the
@@ -62,14 +61,15 @@ saveResult(requestId, saved, resourceId). An ACK cannot nominate a document or r
 replayed, and refers only to its captured document. A durable overwrite unbinds any previous open
 owner of that resource and marks its checkpoint unsaved, including when both ACKs arrive before
 the next frame. Failed/cancelled writes
-keep edits unsaved. Later edits remain dirty when an older capture succeeds. There is no pretend local
-path for an external resource.
+keep edits unsaved. Later edits remain dirty when an older capture succeeds. A newer completed local
+save retains its destination and checkpoint when a provider acknowledgement arrives. An external
+resource does not create a local path.
 
 Choosing device emits save with destination device and the capture. The host hands the bytes to the device using the
 browser's ordinary download mechanism, then returns download as the result. This is a terminal transfer
 result, **not durable provider confirmation**, and does not clear the document's saved checkpoint.
-Save Copy, Export and programmatic commands keep their existing local behavior. With the capability
-disabled or unregistered, the original browser/native save flow remains in use.
+Save Copy and Export keep their existing local behavior. Unregistering clears the connection's
+bindings after its pending work has finished and its queued completion events have been delivered.
 
 Provider Save/Save As always captures .vectorcraft, the editable native project with its embedded resources.
 Use the existing local Copy/Export commands for interchange formats. The host must preserve the native

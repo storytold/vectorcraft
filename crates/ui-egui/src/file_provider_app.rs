@@ -10,9 +10,16 @@ pub(crate) const SAVE_PENDING: &str = "fileProvider";
 
 pub(crate) fn save(app: &mut VectorcraftApp, save_as: bool) -> Result<Value, String> {
     let host = app.file_providers.clone();
-    let uid = app.session.active().ok_or("no document")?.uid;
+    let doc = app.session.active().ok_or("no document")?;
+    let uid = doc.uid;
     if host.pending_for(uid) {
         return Err(tl!("A file provider save is already pending for this document").into());
+    }
+    if app.background.retargeting(uid) {
+        return Err(tl!("A local save is already pending for this document").into());
+    }
+    if doc.path.is_some() {
+        host.unbind_document(uid);
     }
     // A pending tool edit must be included in both the encoded file and its checkpoint.
     let requests = app.session.finish_tool_edit().map_err(|e| e.to_string())?;
@@ -41,16 +48,18 @@ pub(crate) fn tick(app: &mut VectorcraftApp) {
     for action in host.take_actions() {
         match action {
             Action::Save { request, capture, status, resource } => {
-                let alive = app.session.documents().iter().any(|d| d.uid == capture.doc);
-                // This is the captured checkpoint, never whatever document is active at reply time.
+                let current = app.session.documents().iter().find(|d| d.uid == capture.doc);
+                let alive = current.is_some();
+                let owns_checkpoint = current.is_some_and(|doc| capture.snapshots.iter().any(|snapshot| doc.has_same_local_checkpoint(snapshot)));
+                // A remote write can succeed after a local save took ownership of the document.
                 if status == "saved" {
                     for alias in host.unbind_resource_aliases(capture.doc, &resource) {
-                        if let Some(doc) = app.session.document_mut(alias) {
+                        if let Some(doc) = app.session.document_mut(alias).filter(|doc| doc.path.is_none()) {
                             doc.mark_unsaved();
                         }
                     }
                     for snapshot in &capture.snapshots {
-                        if let Some(doc) = app.session.document_mut(snapshot.uid) {
+                        if let Some(doc) = app.session.document_mut(snapshot.uid).filter(|doc| doc.has_same_local_checkpoint(snapshot)) {
                             doc.mark_saved_as(&snapshot.doc);
                             doc.path = None;
                         }
@@ -59,8 +68,8 @@ pub(crate) fn tick(app: &mut VectorcraftApp) {
                 } else if status == "failed" {
                     app.status(tl!("File provider save failed. The document is still unsaved."));
                 }
-                host.finish_save(&request, &capture, &status, &resource, alive);
-                crate::unsaved::provider_save_finished(app, &request, &capture, status == "saved");
+                host.finish_save(&request, &capture, &status, &resource, alive, owns_checkpoint);
+                crate::unsaved::provider_save_finished(app, &request, &capture, status == "saved" && owns_checkpoint);
             }
             Action::Open { request, resource, name, bytes } => {
                 let result = open(app, &host, &resource, &name, &bytes);
@@ -79,7 +88,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp) {
 
 fn open(app: &mut VectorcraftApp, host: &Host, resource: &str, name: &str, bytes: &[u8]) -> Result<u64, String> {
     if let Some(uid) = host.bound_document(resource)
-        && let Some(index) = app.session.documents().iter().position(|d| d.uid == uid)
+        && let Some(index) = app.session.documents().iter().position(|d| d.uid == uid && d.path.is_none())
     {
         return app.run("document.activate", json!({"index":index})).map(|_| uid);
     }
@@ -103,7 +112,7 @@ fn open(app: &mut VectorcraftApp, host: &Host, resource: &str, name: &str, bytes
 }
 
 fn refresh(app: &VectorcraftApp, host: &Host) {
-    host.refresh(app.session.documents().iter().map(|d| (d.uid, d.revision, d.doc.title.clone(), d.is_dirty())).collect());
+    host.refresh(app.session.documents().iter().map(|d| (d.uid, d.revision, d.doc.title.clone(), d.is_dirty(), d.path.is_some())).collect());
 }
 
 #[cfg(test)]
@@ -349,6 +358,118 @@ mod tests {
             assert!(app.file_providers.take_events().is_empty());
         }
         assert_eq!(written.borrow().as_slice(), ["direct.vectorcraft", "another.vectorcraft"]);
+    }
+
+    #[test]
+    fn explicit_format_uses_the_local_save_flow_without_a_path() {
+        let mut app = app();
+        let downloaded = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let file = downloaded.clone();
+        app.services.download = Some(Box::new(move |name, bytes| {
+            *file.borrow_mut() = Some((name.to_owned(), bytes.to_vec()));
+            Ok(())
+        }));
+        for mode in [SaveMode::Save, SaveMode::SaveAs] {
+            let result = crate::io::save(&mut app, mode, &json!({"format":"svg","svg":{"minify":true}}), false).unwrap();
+            assert_eq!(result["format"], "svg");
+            let (name, bytes) = downloaded.borrow_mut().take().unwrap();
+            assert!(name.ends_with(".svg"));
+            assert!(String::from_utf8(bytes).unwrap().contains("<svg"));
+            assert!(app.file_providers.take_events().is_empty());
+        }
+    }
+
+    #[test]
+    fn enabling_the_provider_does_not_redirect_open_svg_save_options() {
+        let mut app = crate::testing::windowed(app());
+        let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = written.clone();
+        app.services.write = Some(Box::new(move |path, bytes| {
+            log.borrow_mut().push((path.to_owned(), bytes.to_vec()));
+            Ok(())
+        }));
+        app.file_providers.set_enabled(false).unwrap();
+        let result = app.run("file.saveAs", json!({"path":"chosen.svg"})).unwrap();
+        let kind = crate::dialogs::svg_options::KIND;
+        assert_eq!(result["dialog"], kind);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let frame = |app: &mut VectorcraftApp| {
+            crate::testing::part_frame(app, &ctx, Default::default(), |app, ui| app.ui(ui));
+            crate::dialogs::host::pump(app, &ctx);
+        };
+        frame(&mut app);
+        let dialog = crate::tests::picks::open_dialogs(&app).into_iter().find(|dialog| dialog.key.as_deref() == Some(kind)).unwrap();
+        app.file_providers.set_enabled(true).unwrap();
+        app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog.id));
+        frame(&mut app);
+        frame(&mut app);
+
+        let files = written.borrow();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "chosen.svg");
+        assert!(String::from_utf8_lossy(&files[0].1).contains("<svg"));
+        assert!(app.file_providers.take_events().is_empty());
+    }
+
+    #[test]
+    fn a_queued_provider_ack_preserves_a_newer_save_to_the_same_local_path() {
+        let folder = vectorcraft_testkit::TempDir::new("provider-local-checkpoint");
+        for command in ["file.save", "document.save"] {
+            let mut app = app();
+            let path = folder.join(format!("{command}.vectorcraft"));
+            let path = path.to_str().unwrap();
+            app.services.write = Some(Box::new(|_, _| Ok(())));
+            app.services.write_shared = Some(std::sync::Arc::new(|_, _| Ok(())));
+            app.session.prefs.background_save = false;
+            app.run("file.save", json!({"path":path})).unwrap();
+            std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).title = "Captured".into();
+            let request = request(&mut app);
+            app.file_providers.resolve_dialog(&request, "provider", "remote.vectorcraft").unwrap();
+            app.file_providers.take_events();
+            app.file_providers.result(request, "saved".into(), "remote".into()).unwrap();
+
+            std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).title = "Saved locally".into();
+            app.session.prefs.background_save = true;
+            let saved = crate::file_asks::as_automated(&mut app, true, |app| app.run(command, json!({"path":path}))).unwrap();
+            assert_eq!(saved["path"], path);
+            assert!(saved.get("background").is_none());
+
+            tick(&mut app);
+            let doc = app.session.active().unwrap();
+            assert_eq!(doc.path.as_deref(), Some(path));
+            assert!(!doc.is_dirty());
+            assert!(app.file_providers.bound_document("remote").is_none());
+            let saved = app.file_providers.take_events().into_iter().find(|event| event.metadata["type"] == "saved").unwrap();
+            assert_eq!(saved.metadata["documentOpen"], true);
+            assert_eq!(saved.metadata["resourceId"], "remote");
+        }
+    }
+
+    #[test]
+    fn an_existing_background_save_blocks_only_its_own_provider_capture() {
+        let mut app = app();
+        app.session.prefs.background_save = true;
+        app.services.write_shared = Some(std::sync::Arc::new(|_, _| Ok(())));
+        let first = app.session.active().unwrap().uid;
+        let result = app.run("file.save", json!({"path":"first.vectorcraft"})).unwrap();
+        assert_eq!(result["background"], true);
+        assert!(save(&mut app, false).unwrap_err().contains("A local save is already pending"));
+
+        app.session.execute("file.new", &json!({})).unwrap();
+        let request = request(&mut app);
+        let copy = app.run("file.saveCopy", json!({"path":"copy.vectorcraft"})).unwrap();
+        assert_eq!(copy["background"], true);
+        crate::background::wait_all(&mut app);
+        app.file_providers.resolve_dialog(&request, "provider", "remote.vectorcraft").unwrap();
+        app.file_providers.take_events();
+        app.file_providers.result(request, "saved".into(), "remote".into()).unwrap();
+        tick(&mut app);
+
+        let local = app.session.documents().iter().find(|doc| doc.uid == first).unwrap();
+        assert_eq!(local.path.as_deref(), Some("first.vectorcraft"));
+        let remote = app.session.active().unwrap();
+        assert!(remote.path.is_none());
+        assert_eq!(app.file_providers.bound_document("remote"), Some(remote.uid));
     }
 
     #[test]

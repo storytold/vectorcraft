@@ -112,6 +112,8 @@ pub struct Job {
     pub label: String,
     /// The document the job reads (`DocState::uid`), if any.
     pub doc: Option<u64>,
+    /// A successful save makes the written file the document's own.
+    retargets: bool,
     /// How far an export or a save has got, and its Cancel ([`crate::export_progress`] shows it).
     pub progress: Option<Arc<Progress>>,
     /// Continue in Background: the progress dialog no longer shows this job.
@@ -157,6 +159,11 @@ impl Background {
     /// Is a job reading document `uid` still running?
     pub fn busy_with(&self, uid: u64) -> bool {
         self.jobs.iter().any(|j| j.doc == Some(uid))
+    }
+
+    /// Is a save that can change this document's local checkpoint still pending?
+    pub(crate) fn retargeting(&self, uid: u64) -> bool {
+        self.jobs.iter().any(|j| j.doc == Some(uid) && j.retargets)
     }
 
     /// Cancel every export in progress → how many there were.
@@ -229,21 +236,22 @@ pub fn run_with_progress(
     work: impl FnOnce(Writer) -> Result<Value, String> + Send + 'static,
     then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    start(app, enabled, label, doc, progress, Kind::Export, work, then)
+    start(app, enabled, label, doc, progress, Kind::Export, false, work, then)
 }
 
-/// [`run_with_progress`] for a save of document `doc`: the progress window shows it as a save, and
-/// its Cancel is `file.cancelSave`.
+/// [`run_with_progress`] for a save of `(document UID, retargets)`. The progress window shows it
+/// as a save, and its Cancel is `file.cancelSave`.
 pub fn run_saving(
     app: &mut VectorcraftApp,
     enabled: bool,
     label: String,
-    doc: u64,
+    document: (u64, bool),
     progress: Arc<Progress>,
     work: impl FnOnce(Writer) -> Result<Value, String> + Send + 'static,
     then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    start(app, enabled, label, Some(doc), Some(progress), Kind::Save, work, then)
+    let (doc, retargets) = document;
+    start(app, enabled, label, Some(doc), Some(progress), Kind::Save, retargets, work, then)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -254,6 +262,7 @@ fn start(
     doc: Option<u64>,
     progress: Option<Arc<Progress>>,
     kind: Kind,
+    retargets: bool,
     work: impl FnOnce(Writer) -> Result<Value, String> + Send + 'static,
     then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
@@ -281,7 +290,7 @@ fn start(
             }),
         );
         let line = status.clone();
-        bg.jobs.push(Job { id, kind, label: label.clone(), doc, progress, hidden: false, started, sets, line, then: Box::new(then) });
+        bg.jobs.push(Job { id, kind, label: label.clone(), doc, retargets, progress, hidden: false, started, sets, line, then: Box::new(then) });
         if label.is_empty() {
             return Ok(json!({ "background": true }));
         }

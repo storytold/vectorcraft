@@ -38,6 +38,32 @@ fn objects(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().doc.node_count()
 }
 
+#[test]
+fn provider_work_blocks_direct_and_batched_revert() {
+    use crate::file_providers::Resource;
+
+    let backup = dir("provider-revert");
+    let mut app = app();
+    app.run("file.new", json!({})).unwrap();
+    app.run("file.saveAs", json!({"path": backup.join("revert.vectorcraft")})).unwrap();
+    rect(&mut app);
+    let host = app.file_providers.clone();
+    host.set_session("fixture-session-0123456789abcdef".into()).unwrap();
+    let connection = host.connect("fixture".into(), "External storage".into(), "account".into()).unwrap();
+    host.set_resources(&connection, vec![Resource { id: "pending".into(), name: "Pending.vectorcraft".into(), updated_at: String::new() }]).unwrap();
+    let request = host.request_open("pending").unwrap();
+    let revert = json!({"commands": [{"command": "file.revert", "params": {"confirmed": true}}]});
+    let error = app.run("file.revert", json!({"confirmed": true})).unwrap_err();
+    assert_eq!(app.run("command.batch", revert.clone()).unwrap_err(), error);
+    assert!(app.session.active().unwrap().is_dirty());
+    app.run("command.batch", json!({"commands": [{"command": "select.none"}]})).unwrap();
+    host.cancel_open(request, String::new()).unwrap();
+    host.take_events();
+    app.run("command.batch", revert).unwrap();
+    assert!(!app.session.active().unwrap().is_dirty());
+    std::fs::remove_dir_all(backup).unwrap();
+}
+
 /// Press OK (or Cancel) on the dialog or question open on top.
 fn answer_top(app: &mut VectorcraftApp, ok: bool) {
     let id = open_dialogs(app).pop().map(|d| d.id).expect("a dialog is open");

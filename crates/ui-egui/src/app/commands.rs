@@ -151,7 +151,12 @@ impl VectorcraftApp {
 
     /// [`Self::run`]'s work.
     fn run_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        if id == "file.revert" && self.file_providers.busy() {
+        let batch_reverts = id == "command.batch"
+            && params
+                .get("commands")
+                .and_then(Value::as_array)
+                .is_some_and(|steps| steps.iter().any(|step| step.get("command").and_then(Value::as_str) == Some("file.revert")));
+        if (id == "file.revert" || batch_reverts) && self.file_providers.busy() {
             return Err(tl!("Finish or cancel the pending provider operation before reverting").to_string());
         }
         self.run_count = self.run_count.wrapping_add(1);

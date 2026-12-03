@@ -1574,6 +1574,8 @@ fn recent_files_track_opens_and_saves() {
 
 #[test]
 fn recent_provider_menu_follows_the_connected_account() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
     use crate::file_providers::{OPEN_RECENT, Resource};
 
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
@@ -1595,6 +1597,15 @@ fn recent_provider_menu_follows_the_connected_account() {
     let first = app.menus.bar.items().into_iter().find(|item| item.command.id == OPEN_RECENT).unwrap();
     assert_eq!(first.label, "First drawing.vectorcraft");
     let stale = first.command.params.clone();
+    let cwd = std::env::current_dir().unwrap();
+    let roots = AutomationRoots::new(&[&cwd], &[]).unwrap();
+    confine(roots.as_ref(), || {
+        model::refresh(&mut app, &ctx);
+        assert!(!app.menus.bar.items().iter().any(|item| item.command.id == OPEN_RECENT));
+    });
+    model::refresh(&mut app, &ctx);
+    assert!(app.menus.bar.items().iter().any(|item| item.command.id == OPEN_RECENT));
+
     app.run("file.clearRecent", json!({})).unwrap();
     assert_eq!(app.run("file.recentFiles", json!({})).unwrap(), json!([]));
     assert!(menu_entries(&app).iter().any(|entry| entry.command.as_deref() == Some(OPEN_RECENT)));

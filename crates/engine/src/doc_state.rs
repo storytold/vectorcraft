@@ -48,6 +48,8 @@ pub struct DocState {
     pub selection: Selection,
     pub history: History,
     pub path: Option<String>,
+    /// Advances when a successful local save makes its file this document's own.
+    pub(crate) local_save_generation: u64,
     /// Increments on every change (also selection and view-only changes); UIs re-render when it
     /// moves. Not a dirty flag: see [`DocState::is_dirty`].
     pub revision: u64,
@@ -506,6 +508,7 @@ impl DocState {
             selection: Selection::default(),
             history: History { limit: 500, ..Default::default() },
             path,
+            local_save_generation: 0,
             revision: 1,
             active_layer,
             layer_rows: vec![],
@@ -710,6 +713,10 @@ impl DocState {
     /// keep the document modified.
     pub fn mark_saved_as(&mut self, snapshot: &Arc<Document>) {
         self.saved_doc = snapshot.clone();
+    }
+    /// Whether this is still the same open document with the local checkpoint that `snapshot` saw.
+    pub fn has_same_local_checkpoint(&self, snapshot: &Self) -> bool {
+        self.uid == snapshot.uid && self.reverts == snapshot.reverts && self.local_save_generation == snapshot.local_save_generation
     }
     /// Whether `doc` counts as having the content of the document now: it is the document, or one
     /// that changes that are not edits to save replaced since ([`DocState::change_unsaved`]).
