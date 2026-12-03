@@ -1423,7 +1423,8 @@ fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
 /// [`see_points`] for each path whose points the run has read, after each command, so that a
 /// change that a later command reverses still makes the points stale. Paths under the object that
 /// the object model is changing ([`super::State`]), or that object itself, take the change as the
-/// object model's own, and their points stay valid. A document that is the one the run last looked
+/// object model's own, and their points stay valid; the other Global Edit members, which take the
+/// object model's edit too, are looked at as well. A document that is the one the run last looked
 /// at is skipped, as are its paths. The look is charged by the objects it looks at.
 pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostError> {
     let (keys, looked_at): (Vec<(u64, u64)>, u64) = {
@@ -1433,7 +1434,8 @@ pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostErr
         let mut keys = Vec::new();
         let mut looked_at = 0u64;
         docs.retain(|uid, before| {
-            let after = s.documents().iter().find(|d| d.uid == *uid).map(|st| &st.doc);
+            let state = s.documents().iter().find(|d| d.uid == *uid);
+            let after = state.map(|st| &st.doc);
             if after.is_some_and(|after| Arc::ptr_eq(before, after)) {
                 return true;
             }
@@ -1443,16 +1445,28 @@ pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostErr
                 return false;
             }
             // Editing a path in an Objects on Path group can move the other paths in the group, so
-            // the outermost such group is looked at in place of the path.
+            // the outermost such group is looked at in place of the path. While Global Edit is on,
+            // an edit of the selected member (also one made by moving a group that holds it) is
+            // given to the other members, so each of them, or the outermost Objects on Path group
+            // holding it, is looked at too. Subtrees the command left as they were are skipped.
             // Each node is paired with the node of the same id under the same parent now, so that no
             // node is searched for through the whole document.
             let mut todo: Vec<_> = match h.dom.editing.get().filter(|item| item.doc.uid == *uid) {
                 Some(item) => {
-                    let group = before
-                        .ancestry(item.id)
-                        .and_then(|a| a.into_iter().find(|g| before.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)));
-                    let id = group.unwrap_or(item.id);
-                    node_arc(before, id).map(|n| (n, after.and_then(|d| node_arc(d, id)))).into_iter().collect()
+                    let root = |id: NodeId| {
+                        before
+                            .ancestry(id)
+                            .and_then(|a| a.into_iter().find(|g| before.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)))
+                            .unwrap_or(id)
+                    };
+                    let members = state.and_then(|st| st.global_edit.as_ref()).map(|ge| ge.members.iter().map(|(id, _)| *id)).into_iter().flatten();
+                    let mut roots = std::collections::HashSet::new();
+                    std::iter::once(item.id)
+                        .chain(members)
+                        .map(root)
+                        .filter(|id| roots.insert(*id))
+                        .filter_map(|id| node_arc(before, id).map(|n| (n, after.and_then(|d| node_arc(d, id)))))
+                        .collect()
                 }
                 None => paired(&before.layers, after.map(|d| &d.layers), &mut looked_at),
             };
@@ -1494,6 +1508,8 @@ pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostErr
                 false
             }
         });
+        keys.sort_unstable();
+        keys.dedup();
         (keys, looked_at)
     };
     if looked_at > 0 {
