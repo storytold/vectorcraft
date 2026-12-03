@@ -3235,7 +3235,7 @@ through `$`:
   and `Artboard` objects (`Stale artboard`); the document's own collections list the reverted document.
   `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's
   `groupItems` or `compoundPathItems`, throws and deletes nothing when it would delete the clipping path of a group
-  or layer that keeps other objects. `removeAll()` on the `pathItems` of a compound path that is such a clipping
+  or layer that keeps other objects that are not ruler guides. `removeAll()` on the `pathItems` of a compound path that is such a clipping
   path throws the same way, since it would leave the clipping path empty. `remove()` on an object that
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
