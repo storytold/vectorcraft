@@ -3,7 +3,8 @@
 //! shows it with a Stop button; a run that has added a great deal, or that opened a dialog with
 //! `alert`, `confirm`, `prompt`, a ScriptUI dialog's `show()` or a `File` or `Folder` file dialog,
 //! waits for the person's answer. A run that prepared jobs for a printer ends with the question
-//! before they are sent.
+//! before they are sent. With no run going, the oldest event a ScriptUI palette waits with starts
+//! its run ([`crate::script_palettes`]).
 
 use serde_json::{Value, json};
 use vectorcraft_engine::WindowView;
@@ -21,7 +22,8 @@ pub(crate) fn waiting_for_print(app: &VectorcraftApp) -> bool {
 pub fn poll(app: &mut VectorcraftApp) {
     startup_failures(app);
     script_run::ask_print(app);
-    if !app.session.script_running() {
+    // With no run going, a waiting palette event starts its run.
+    if !app.session.script_running() && !crate::script_palettes::start_next(app) {
         return;
     }
     script_run::settle_close(app);
