@@ -529,12 +529,13 @@ fn swatches(ui: &mut Ui, feed: &Feed, filed: &mut Filed) {
     filed.swatch = at.and_then(|i| feed.swatches.get(i)).cloned();
 }
 
-/// A percent field named `label` over `value`; the number the user entered in this pass.
+/// A percent field named `label` over `value`; the number the user entered in this pass, or the number a canceled
+/// typing gives back.
 fn percent_field(ui: &mut Ui, label: String, value: f64) -> Option<f64> {
     let field = Field::new(label.clone()).show(ui, |ui, _| {
         NumberField::new(label.clone(), Bind::given(Some(value))).unit_kind(UnitKind::Percent).range(0.0..=100.0).step(1.0).show(ui)
     });
-    field.inner?.value().copied().flatten()
+    field.inner?.edit.events.landed().copied().flatten()
 }
 
 /// The popover's size before it has been drawn, for placing it.
@@ -884,6 +885,33 @@ mod tests {
         // A colour that is not `#rrggbb` is refused when it is set.
         open_at(&mut app, 2, Anchor::Screen(egui::pos2(200.0, 200.0)));
         assert!(set(&app, "color", json!("red")).is_err());
+    }
+
+    /// Leaving Opacity or Location on text that is not a number cancels the typing, and OK then leaves the stop as it
+    /// was.
+    #[test]
+    fn a_canceled_opacity_or_location_leaves_the_stop_as_it_was() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        use crate::tests::panel_harness::Panel;
+
+        for name in ["Opacity", "Location"] {
+            let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1100.0));
+            open_popover(&mut panel.app());
+            panel.frame();
+            let before = stops(&panel.app());
+            panel.click_role(name, Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("40");
+            panel.type_text("x");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+            assert!(is_open(&panel.app()), "leaving {name} keeps the popover open");
+            confirm(&mut panel.app());
+            assert_eq!(stops(&panel.app()), before, "OK after leaving {name} on text that is not a number leaves the stop as it was");
+        }
     }
 
     #[test]

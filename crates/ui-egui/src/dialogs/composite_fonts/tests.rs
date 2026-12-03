@@ -650,6 +650,36 @@ fn a_highlighted_part_style_applies_only_once_it_is_chosen() {
     assert_ne!(parts(&p), before, "Enter sets the style");
 }
 
+/// Leaving a part's Size or Baseline on text that is not a number cancels the typing, and the part goes back to the
+/// value it had before it.
+#[test]
+fn a_canceled_part_percentage_restores_the_part() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut p = Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    new_font(&mut p.app());
+    p.frame();
+    p.frame();
+    let parts = |p: &Panel| dialog(&mut p.app(), |d| d.font().map(|f| f.parts.clone()));
+    for name in ["Size", "Baseline"] {
+        let before = parts(&p);
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("37");
+        assert_ne!(parts(&p), before, "typing into {name} proposes a value");
+        p.type_text("x");
+        p.key(Key::Tab, Modifiers::NONE);
+        p.frame();
+        assert!(is_open(&p.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(parts(&p), before, "leaving {name} on text that is not a number restores the part");
+    }
+}
+
 #[test]
 fn composite_fonts_approval_does_not_replace_definitions_restored_by_revert() {
     let mut app = app();
