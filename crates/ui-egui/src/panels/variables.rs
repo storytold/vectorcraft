@@ -466,10 +466,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The current data set across the top: its name in a box that renames it when the typed name is
 /// committed (Enter or leaving the box), the list that chooses another, and the arrows that step
-/// through them. `doc` is the document's uid and how many times
-/// File › Revert replaced its content: with the current data set's name, it is the box's edit
-/// target, so a name typed and not yet committed is dropped when another document, a reverted one
-/// or another data set becomes current, even one with the same name.
+/// through them. `doc` is the document's uid and how many times File › Revert replaced its
+/// content. With the current data set's name, it is the box's edit target, so a name typed or
+/// being composed and not yet committed is dropped when another document, a reverted one or a data
+/// set with another name becomes current. Data sets have no identity besides their names, so a
+/// data set that replaces the current one under the same name in the same document takes the
+/// unfinished name.
 fn data_set_bar(ui: &mut Ui, sets: &[SetRow], doc: (u64, u64), acts: &mut Vec<Act>) {
     let current = sets.iter().find(|s| s.active).map(|s| s.name.as_str());
     Row::new().show(ui, |ui, _| {
@@ -1316,6 +1318,57 @@ mod tests {
         start_typing(&mut panel, "Winter");
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(set_names(&mut panel.app()), ["Spring", "Winter"], "Enter renames the data set the name was typed for");
+    }
+
+    /// A name being composed with an input method in the Data Set box is dropped when another data
+    /// set becomes current: the composition's commit and Enter rename neither data set.
+    #[test]
+    fn a_composed_data_set_name_does_not_rename_the_next_data_set() {
+        use crate::tests::panel_harness::Panel;
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        add_spring(&mut app);
+        app.run("dataset.capture", json!({"name": "Autumn"})).unwrap();
+        app.run("dataset.select", json!({"name": "Spring"})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.click_role(tl!("Data Set"), craft::ui::contract::Role::TEXT_INPUT);
+        let preedit = |text: &str| egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: Some(0..text.chars().count()) });
+        let field = craft::ui::contract::Role::TEXT_INPUT;
+        panel.frame_with(vec![preedit("Sum")]);
+        assert!(panel.value_role(tl!("Data Set"), field).is_some_and(|name| name.contains("Sum")), "the box shows the composition");
+        panel.app().run("dataset.next", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused_nth(field, 0), "the box keeps the focus through the switch");
+        assert_eq!(panel.value_role(tl!("Data Set"), field).as_deref(), Some("Autumn"), "the box shows the next data set's name");
+        panel.frame_with(vec![egui::Event::Ime(egui::ImeEvent::Commit("Summer".into()))]);
+        assert_eq!(panel.value_role(tl!("Data Set"), field).as_deref(), Some("Autumn"), "the commit does not reach the box");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(set_names(&mut panel.app()), ["Spring", "Autumn"], "the composition renames neither data set");
+    }
+
+    /// Leaving the Data Set box with Tab commits the typed name as one undo step, and Escape puts
+    /// the current name back without renaming anything.
+    #[test]
+    fn leaving_the_data_set_box_renames_once_and_escape_renames_nothing() {
+        use crate::tests::panel_harness::Panel;
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        add_spring(&mut app);
+        let steps = undo_steps(&app);
+        let mut panel = Panel::new(app, show);
+        let field = craft::ui::contract::Role::TEXT_INPUT;
+        start_typing(&mut panel, "Summer");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(panel.value_role(tl!("Data Set"), field).as_deref(), Some("Spring"), "Escape puts the name back");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(set_names(&mut panel.app()), ["Spring"], "Escape renames nothing");
+        assert_eq!(undo_steps(&panel.app()), steps, "Escape adds no undo step");
+        start_typing(&mut panel, "Summer");
+        assert_eq!(set_names(&mut panel.app()), ["Spring"], "typing renames nothing");
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        assert_eq!(set_names(&mut panel.app()), ["Summer"], "Tab commits the typed name");
+        assert_eq!(undo_steps(&panel.app()), steps + 1, "the rename is one undo step");
     }
 
     /// A press on a column header sorts the list by that column, and a second press on it reverses
