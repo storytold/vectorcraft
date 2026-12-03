@@ -312,7 +312,7 @@ fn commands(app: &VectorcraftApp, st: &DocState, event: LayersEvent<RowId>) -> V
         LayersEvent::Activate { row: LayerRowKey::Layer(RowId::Node(id)), on: ActivateOn::Row | ActivateOn::Thumbnail(_), .. } => {
             vec![("ui.layerOptions".into(), json!({"ids": [id.0]}))]
         }
-        LayersEvent::Delete(rows) => delete_command(&rows).into_iter().collect(),
+        LayersEvent::Delete(rows) => delete_command(&rows, isolated(st)).into_iter().collect(),
         LayersEvent::Menu { command, .. } => CommandRef::parse_key(&command).map(|c| (c.id, c.params)).into_iter().collect(),
         _ => vec![],
     }
@@ -504,11 +504,12 @@ fn art_drop(st: &DocState, payload: &DropPayload, target: NodeId, position: Laye
 /// Delete or Backspace in the rows: the layer, group and object rows and the blends of spine rows
 /// (`ui.layerDelete`, which asks first when a layer among them holds art), else the ruler guides.
 /// Spine rows with guide rows and no other row are the selected blends and guides, which go
-/// together as the trash deletes them (`edit.clear`).
-fn delete_command(rows: &[LayerRowKey<RowId>]) -> Option<(String, Value)> {
+/// together as the trash deletes them (`edit.clear`), outside isolation mode: there guides are not
+/// deleted this way, so the blends alone go.
+fn delete_command(rows: &[LayerRowKey<RowId>], isolated: bool) -> Option<(String, Value)> {
     let row_of = |key: &LayerRowKey<RowId>| if let LayerRowKey::Layer(row) = key { Some(*row) } else { None };
     let kinds = |f: fn(&RowId) -> bool| rows.iter().filter_map(row_of).any(|r| f(&r));
-    if kinds(|r| matches!(r, RowId::Spine(_))) && kinds(|r| matches!(r, RowId::Guide(_))) && !kinds(|r| matches!(r, RowId::Node(_))) {
+    if !isolated && kinds(|r| matches!(r, RowId::Spine(_))) && kinds(|r| matches!(r, RowId::Guide(_))) && !kinds(|r| matches!(r, RowId::Node(_))) {
         return Some(("edit.clear".into(), json!({})));
     }
     let node = |r: RowId| if let RowId::Node(id) | RowId::Spine(id) = r { Some(id.0) } else { None };

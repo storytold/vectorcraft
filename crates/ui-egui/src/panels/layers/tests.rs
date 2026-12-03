@@ -1689,3 +1689,27 @@ fn delete_selection_in_isolation_mode_keeps_a_selected_guide_outside_it() {
     assert_eq!(doc.ruler_guides().len(), 1, "the guide outside the isolated group stays");
     assert!([layer, group, a, b].iter().all(|id| doc.node(*id).is_some()), "nothing else is deleted");
 }
+
+/// In isolation mode, Delete in the rows with a blend in the isolated group and a ruler guide
+/// selected deletes the blend and keeps the guide.
+#[test]
+fn delete_in_isolation_mode_keeps_a_selected_guide_and_deletes_the_blend() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    let a = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let rows = DocLayers::new(&app, app.session.active().unwrap()).selection().layers;
+    assert!(rows.contains(&RowId::Spine(blend)) && rows.contains(&RowId::Guide(0)), "{rows:?}");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend in the isolated group");
+    assert_eq!(doc.ruler_guides().len(), 1, "Delete keeps the guide in isolation mode");
+}
