@@ -53,6 +53,7 @@ jobs:
           printf '[profile.dev.package."*"]\nopt-level = 0\n[profile.test.package."*"]\nopt-level = 0\n' > "$RUNNER_TEMP/vector-qa-profile.toml"
           cargo --config "$RUNNER_TEMP/vector-qa-profile.toml" test -p vectorcraft-ui-egui --lib tests::script_print | tee "$RUNNER_TEMP/approved-print.log"
           grep -F 'approved_script_jobs_keep_separate_color_and_duplex_choices ... ok' "$RUNNER_TEMP/approved-print.log"
+          cargo --config "$RUNNER_TEMP/vector-qa-profile.toml" test --locked -p vectorcraft-engine --test it script_host_vs_scriptcheck
   windows:
     runs-on: windows-2025
     timeout-minutes: 75
@@ -123,6 +124,22 @@ jobs:
       - name: Submit monochrome then colour to private signed v3 and v4 queues
         shell: pwsh
         run: ./.github/qa/prepare-explicit-job-capture.ps1
+      - name: Save the exact executable if the queue fixture failed
+        if: failure()
+        shell: pwsh
+        run: |
+          $compiled = Join-Path $env:CARGO_TARGET_DIR 'debug\vectorcraft.exe'
+          if (Test-Path -LiteralPath $compiled -PathType Leaf) {
+            $replay = New-Item -ItemType Directory 'replay'
+            Copy-Item -LiteralPath $compiled -Destination $replay.FullName
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: vectorcraft-explicit-job-executable
+          path: replay/vectorcraft.exe
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
