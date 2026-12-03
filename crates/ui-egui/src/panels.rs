@@ -1058,9 +1058,8 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui) -> Option<Color> 
         .spacing(SwatchSpacing::Spaced)
         .drag_payload(move |drag: &ListDrag<usize>| dragged.get(drag.grabbed).map(|c| PanelDrag::paint(Paint::solid(*c))))
         .show(ui);
-    // The palette reports the cell's sRGB; the stored colour keeps its own model.
-    let rgba = out.edit?.value()?.to_rgba();
-    stored.into_iter().zip(&cells).find(|(_, (_, cell))| cell.to_rgba() == rgba).map(|(c, _)| c)
+    // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
+    out.picked_swatch.and_then(|i| stored.get(i).copied())
 }
 
 /// A colour as command JSON, keeping its model.

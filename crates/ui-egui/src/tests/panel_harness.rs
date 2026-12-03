@@ -494,6 +494,12 @@ impl Panel {
         self.fixture.tree().toggled_of(self.look(name).node)
     }
 
+    /// The selected state of the control of `role` named `name`, where nodes of other roles share the name (a list
+    /// option beside its tooltip).
+    pub(crate) fn selected_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<bool> {
+        self.fixture.tree().selected_of(self.look_role(name, role).node)
+    }
+
     /// The kind of popup the control named `name` reports that it opens.
     pub(crate) fn popup_kind(&self, name: &str) -> Option<craft::ui::contract::PopupKind> {
         self.fixture.tree().has_popup_of(self.look(name).node)
