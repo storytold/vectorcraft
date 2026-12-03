@@ -58,23 +58,33 @@ pub(crate) fn refusal(name: Option<&str>, size: f64, bytes: bool) -> Option<Refu
     None
 }
 
-/// A file of `len` bytes from the host, copied into the app's memory by `copy`; `None` when that
-/// memory can't be had, which is refused: an allocation that fails aborts, which would end the
-/// host's message handler midway and leave the bridge deaf to every later message. An empty one
-/// is never copied: a view whose `ArrayBuffer` was detached (the page transferred it to a worker)
-/// reads as empty, and copying from it throws in the page, with the same end.
+/// Why a host's bytes weren't copied.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CopyFailed {
+    /// The app's memory can't hold them.
+    NoMemory,
+    /// The page's view couldn't be read (`copy` failed).
+    Unreadable,
+}
+
+/// A file of `len` bytes from the host, copied into the app's memory by `copy`, which reports a
+/// view it couldn't read. Memory that can't be had is refused, not aborted on: an allocation that
+/// fails aborts, which would end the host's message handler midway and leave the bridge deaf to
+/// every later message. An empty one is never copied: a view whose `ArrayBuffer` was detached
+/// (the page transferred it to a worker) reads as empty, and copying from it throws in the page,
+/// with the same end.
 ///
 /// Interim: this copy belongs in craft-web-host, for every app's bridge (a bounded, fallible copy
 /// on `FileData`, proposed under storytold/craft-contrib#56); it goes when VectorCraft's craft-libs
 /// `rev` has one.
-pub(crate) fn copied(len: usize, copy: impl FnOnce(&mut [u8])) -> Option<Vec<u8>> {
+pub(crate) fn copied(len: usize, copy: impl FnOnce(&mut [u8]) -> Result<(), ()>) -> Result<Vec<u8>, CopyFailed> {
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).ok()?;
+    bytes.try_reserve_exact(len).map_err(|_| CopyFailed::NoMemory)?;
     if len > 0 {
         bytes.resize(len, 0);
-        copy(&mut bytes);
+        copy(&mut bytes).map_err(|()| CopyFailed::Unreadable)?;
     }
-    Some(bytes)
+    Ok(bytes)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -89,7 +99,7 @@ mod bridge {
     use craft_web_host::web::{FileData, Host, Message};
     use vectorcraft_ui_egui::VectorcraftApp;
 
-    use super::Refusal;
+    use super::{CopyFailed, Refusal};
     use crate::web::Inbox;
 
     /// The page hosting VectorCraft, kept across graphics restarts.
@@ -161,16 +171,19 @@ mod bridge {
             let (Some(name), FileData::Bytes(array)) = (name, data) else { return };
             // Copied before the inbox is locked: the lock is never held across a call into the page.
             // Never more than the size check passed (at most MAX_OPEN_BYTES): a view that grew since
-            // is copied only up to it. The view is built on the buffer itself, not by the host's
-            // object (`subarray` would use its constructor).
+            // is copied only up to it.
             let len = size as usize;
-            let copy =
-                |into: &mut [u8]| js_sys::Uint8Array::new_with_byte_offset_and_length(&array.buffer(), array.byte_offset(), len as u32).copy_to(into);
-            let Some(bytes) = super::copied(len, copy) else {
-                let why = format!("{name}: VectorCraft hasn't the memory for its {size} bytes");
-                log::warn!("vectorcraft-web: {why}");
-                self.post_failed(&why);
-                return;
+            let bytes = match super::copied(len, |into| copy_view(array, into)) {
+                Ok(bytes) => bytes,
+                Err(failed) => {
+                    let why = match failed {
+                        CopyFailed::NoMemory => format!("{name}: VectorCraft hasn't the memory for its {size} bytes"),
+                        CopyFailed::Unreadable => format!("{name}: VectorCraft couldn't read its `bytes`"),
+                    };
+                    log::warn!("vectorcraft-web: {why}");
+                    self.post_failed(&why);
+                    return;
+                }
             };
             self.inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name.to_string(), bytes));
             if let Some(ctx) = &*self.ctx.borrow() {
@@ -214,12 +227,40 @@ mod bridge {
     /// merged; this goes when VectorCraft's craft-libs `rev` includes it.
     fn byte_length(data: &FileData) -> f64 {
         match data {
-            FileData::Bytes(array) => js_sys::Reflect::get(array, &wasm_bindgen::JsValue::from_str("byteLength"))
-                .ok()
-                .and_then(|length| length.as_f64())
-                .unwrap_or(f64::NAN),
+            FileData::Bytes(array) => view_field(array, "byteLength").and_then(|length| length.as_f64()).unwrap_or(f64::NAN),
             FileData::Blob(blob) => blob.size(),
         }
+    }
+
+    /// A field of the host's view as the typed array itself holds it: read by the typed arrays'
+    /// own getter, so a property the page defined on its object (an own `byteLength`, say) is not
+    /// what is read. `None` when the getter throws (not a typed array) or can't be found.
+    fn view_field(array: &js_sys::Uint8Array, field: &str) -> Option<wasm_bindgen::JsValue> {
+        use wasm_bindgen::JsCast;
+        let typed_array = js_sys::Object::get_prototype_of(&js_sys::Uint8Array::new_with_length(0).into());
+        let typed_array = js_sys::Object::get_prototype_of(&typed_array.into());
+        let descriptor = js_sys::Object::get_own_property_descriptor(&typed_array, &field.into());
+        let getter = js_sys::Reflect::get(&descriptor, &"get".into()).ok()?.dyn_into::<js_sys::Function>().ok()?;
+        getter.call0(array).ok()
+    }
+
+    /// Copies the host's view into `into`, which is no longer than the length the size check
+    /// read. The view is built on the view's own buffer and offset, read as [`view_field`] reads
+    /// them, by the page's `Uint8Array` constructor called through `Reflect` (not by the host's
+    /// object: `subarray` would use its constructor), so whatever the page throws (a buffer that
+    /// shrank, or was detached since) is caught and reported, not left to end the handler.
+    fn copy_view(array: &js_sys::Uint8Array, into: &mut [u8]) -> Result<(), ()> {
+        use wasm_bindgen::JsCast;
+        let buffer = view_field(array, "buffer").ok_or(())?;
+        let offset = view_field(array, "byteOffset").ok_or(())?;
+        let args = js_sys::Array::of3(&buffer, &offset, &(into.len() as f64).into());
+        let constructor = js_sys::Uint8Array::new_with_length(0).constructor();
+        let view = js_sys::Reflect::construct(&constructor, &args).map_err(|_| ())?.dyn_into::<js_sys::Uint8Array>().map_err(|_| ())?;
+        if view.length() as usize != into.len() {
+            return Err(());
+        }
+        view.copy_to(into);
+        Ok(())
     }
 }
 
@@ -254,12 +295,23 @@ mod tests {
     #[test]
     fn an_empty_file_is_never_copied_from_the_page() {
         // A detached view reads as empty and throws when copied.
-        assert_eq!(copied(0, |_| panic!("an empty file was copied")), Some(Vec::new()));
-        assert_eq!(copied(3, |into| into.copy_from_slice(b"svg")), Some(b"svg".to_vec()));
+        assert_eq!(copied(0, |_| panic!("an empty file was copied")), Ok(Vec::new()));
+        assert_eq!(
+            copied(3, |into| {
+                into.copy_from_slice(b"svg");
+                Ok(())
+            }),
+            Ok(b"svg".to_vec())
+        );
+    }
+
+    #[test]
+    fn a_view_that_cant_be_read_is_refused() {
+        assert_eq!(copied(3, |_| Err(())), Err(CopyFailed::Unreadable));
     }
 
     #[test]
     fn a_file_the_memory_cant_hold_is_refused_before_it_is_copied() {
-        assert_eq!(copied(usize::MAX, |_| panic!("a file was copied with no room for it")), None);
+        assert_eq!(copied(usize::MAX, |_| panic!("a file was copied with no room for it")), Err(CopyFailed::NoMemory));
     }
 }
