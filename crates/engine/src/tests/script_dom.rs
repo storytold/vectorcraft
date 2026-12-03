@@ -3264,6 +3264,35 @@ fn clipped_setter_refuses_locked_artboards_layers_and_groups() {
 }
 
 #[test]
+fn clipped_setter_refuses_a_hidden_or_locked_topmost_object() {
+    for hidden in [false, true] {
+        let (mut s, a, b) = doc();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.edit("Protect", |d, _| {
+            let n = d.node_mut(b).unwrap();
+            if hidden {
+                n.visible = false;
+            } else {
+                n.locked = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = format!("{:?}", s.active().unwrap().doc.node(b).unwrap().appearance);
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            "var g = app.activeDocument.groupItems[0]; try { g.clipped = true; vc.log('changed'); } catch (e) { vc.log(e.message); } vc.log(g.clipped);",
+        );
+        assert!(out[0].as_str().unwrap().contains("hidden or locked"), "hidden {hidden}: {out:?}");
+        assert_eq!(out[1], json!(false));
+        assert_eq!(format!("{:?}", s.active().unwrap().doc.node(b).unwrap().appearance), before);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+#[test]
 fn scoped_collections_convert_to_strings() {
     let (mut s, ..) = doc();
     let out = log(
