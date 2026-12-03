@@ -164,6 +164,22 @@ fn home_lists_recent_files_and_a_click_opens_one() {
     assert!(!app.ui.status.is_empty(), "a file that can't be opened says so");
 }
 
+/// The Home screen heads its recent files "Recent Files", in the interface language where the catalog translates it.
+#[test]
+fn home_heads_the_recent_files_recent_files() {
+    let shown = |lang: &str| {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.session.prefs.interface_language = lang.into();
+        app.ui.recent_files = vec![std::env::temp_dir().join("vectorcraft-home-heading").join("Drawing.svg").to_string_lossy().into_owned()];
+        home_screen(app)
+    };
+    let home = shown("en");
+    assert!(home.shows("Recent Files"), "the recent files are headed Recent Files");
+    assert!(!home.shows("Recent"), "not Recent alone");
+    let home = shown("de");
+    assert!(home.shows("Zuletzt geöffnete Dateien"), "German shows the catalog's Recent Files");
+}
+
 /// The Home screen has a Learn section: every tutorial of the Learn panel under its skill. A
 /// tutorial shows the Learn panel at its steps and no document is opened; the Quick skill guide
 /// shows its list of skills.
