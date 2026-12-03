@@ -478,12 +478,13 @@ fn isolation_keeps_new_layers_to_the_rows_listed() {
     app.session.execute("layer.setCurrent", &json!({"id": sub.0})).unwrap();
     app.session.execute("object.isolate", &json!({"id": sub.0})).unwrap();
     let st = app.session.active().unwrap();
-    assert!(new_layer_unlisted(st, false, false), "a new layer would go beside the isolated sublayer");
+    assert!(new_layer_unlisted(st, false, false), "a new layer goes at the top level, outside the isolated sublayer");
     assert!(!new_layer_unlisted(st, true, false), "a new sublayer goes inside it");
     app.run("ui.newLayer", json!({"sublayer": true})).unwrap();
     assert!(app.any_dialog_open());
-    // Exit Isolation Mode on the sublayer isolates its layer, beside which a new layer would go.
+    // Exit Isolation Mode on the sublayer isolates its layer, outside which a new top-level layer goes.
     app.session.execute("object.exitIsolation", &json!({})).unwrap();
+    assert!(new_layer_unlisted(app.session.active().unwrap(), false, false));
     assert!(new_layer_unlisted(app.session.active().unwrap(), false, true));
     app.session.execute("object.exitIsolation", &json!({})).unwrap();
     assert!(!new_layer_unlisted(app.session.active().unwrap(), false, true));

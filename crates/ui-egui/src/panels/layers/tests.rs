@@ -1800,3 +1800,45 @@ fn the_new_item_icon_makes_a_layer_and_the_sublayer_button_has_its_own() {
     assert_eq!(doc.layers.len(), 2, "no top-level layer is added");
     assert!(doc.node(added).unwrap().children().into_iter().flatten().any(|c| c.is_layer()), "a sublayer goes inside the current layer");
 }
+
+/// Clicking Create New Layer always creates an independent top-level layer (even while a sublayer is
+/// current); Create New Sublayer still nests a sublayer inside the current layer.
+#[test]
+fn footer_new_layer_creates_independent_top_level_layers() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let layer1 = app.session.active().unwrap().doc.layers[0].id;
+    let sub = NodeId(app.run("layer.newSublayer", json!({"parent": layer1.0})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(app.session.active().unwrap().current_layer(), Some(sub));
+
+    let mut panel = Panel::new(app, show);
+    panel.click("Create New Layer");
+    {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc.layers.len(), 2, "Create New Layer adds an independent top-level layer");
+        let layer2 = st.doc.layers[1].id;
+        assert_eq!(st.doc.parent_of(layer2), None);
+        assert_eq!(st.doc.parent_of(sub), Some(layer1));
+        assert_eq!(st.current_layer(), Some(layer2));
+    }
+
+    panel.click("Create New Layer");
+    {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc.layers.len(), 3, "repeated Create New Layer clicks stay independent at the top level");
+        assert!(st.doc.layers.iter().all(|l| st.doc.parent_of(l.id).is_none()));
+    }
+
+    panel.click("Create New Sublayer");
+    {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        let nested = st.current_layer().unwrap();
+        assert_eq!(st.doc.layers.len(), 3, "Create New Sublayer still nests inside the current layer");
+        assert_eq!(st.doc.parent_of(nested), Some(st.doc.layers[2].id));
+    }
+}
