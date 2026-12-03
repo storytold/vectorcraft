@@ -1237,4 +1237,4 @@ fn view_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) 
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
