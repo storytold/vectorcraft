@@ -339,13 +339,17 @@ fn omitted_options_are_a_new_options_objects_defaults() {
              d.exportFile(new File(dir + '/j2'), ExportType.JPEG, new ExportOptionsJPEG());\n\
              d.exportFile(new File(dir + '/p1'), ExportType.PNG24);\n\
              d.exportFile(new File(dir + '/p2'), ExportType.PNG24, new ExportOptionsPNG24());\n\
+             var j3 = new ExportOptionsJPEG(); j3.matteColor = {{red: 255, green: 255, blue: 255}};\n\
+             d.exportFile(new File(dir + '/j3'), ExportType.JPEG, j3);\n\
+             var p3 = new ExportOptionsPNG24(); p3.matteColor = {{typename: 'RGBColor', red: 255, green: 255, blue: 255}};\n\
+             d.exportFile(new File(dir + '/p3'), ExportType.PNG24, p3);\n\
              d.exportFile(new File(dir + '/s1'), ExportType.SVG);\n\
              d.exportFile(new File(dir + '/s2'), ExportType.SVG, new ExportOptionsSVG());\n\
              d.saveAs(new File(dir + '/a1.pdf'));\n\
              d.saveAs(new File(dir + '/a2.pdf'), new PDFSaveOptions());"
         ),
     );
-    for (one, two) in [("j1.jpg", "j2.jpg"), ("p1.png", "p2.png"), ("s1.svg", "s2.svg")] {
+    for (one, two) in [("j1.jpg", "j2.jpg"), ("j1.jpg", "j3.jpg"), ("p1.png", "p2.png"), ("p1.png", "p3.png"), ("s1.svg", "s2.svg")] {
         assert!(std::fs::read(dir.join(one)).unwrap() == std::fs::read(dir.join(two)).unwrap(), "{one} and {two} differ");
     }
     for name in ["a1.pdf", "a2.pdf"] {
@@ -523,6 +527,85 @@ fn a_raster_export_at_100_percent_has_a_pixel_per_point() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The value of the DXF header variable `name` (the group after its name).
+fn dxf_header(dxf: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = dxf.lines().map(str::trim).collect();
+    lines.iter().position(|l| *l == name).and_then(|i| lines.get(i + 2)).map(|v| v.to_string())
+}
+
+/// The largest x coordinate (group code 10) in the entities of a DXF.
+fn dxf_widest(dxf: &str) -> f64 {
+    dxf_xs(dxf).into_iter().reduce(f64::max).expect("DXF contains polyline vertices")
+}
+
+/// The smallest x coordinate (group code 10) in the entities of a DXF.
+fn dxf_leftmost(dxf: &str) -> f64 {
+    dxf_xs(dxf).into_iter().reduce(f64::min).expect("DXF contains polyline vertices")
+}
+
+/// The x coordinates (group code 10) of the polyline vertices in a DXF. A hatch's code 10 is its
+/// elevation point, so hatches are left out.
+fn dxf_xs(dxf: &str) -> Vec<f64> {
+    let lines: Vec<&str> = dxf.lines().map(str::trim).collect();
+    // The section's name is a value; the group codes start on the line after it.
+    let start = lines.iter().position(|l| *l == "ENTITIES").map_or(0, |i| i + 1);
+    let mut entity = "";
+    let mut xs = Vec::new();
+    for p in lines[start..].chunks(2).filter(|p| p.len() == 2) {
+        match p[0] {
+            "0" => entity = p[1],
+            "10" if entity == "LWPOLYLINE" => xs.extend(p[1].parse::<f64>().ok()),
+            _ => {}
+        }
+    }
+    xs
+}
+
+/// `exportFile` with `ExportType.AutoCAD` writes a DXF with the `ExportOptionsAutoCAD` options, and
+/// DWG, the help page's default format, throws without writing a file.
+#[test]
+fn an_autocad_export_writes_a_dxf_with_its_options() {
+    let base = folder("autocad");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let d = quoted(&dir);
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var dir = {d}, d = app.documents.add(DocumentColorSpace.RGB, 200, 100);\n\
+             vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}});\n\
+             var o = new ExportOptionsAutoCAD(); vc.log([o.typename, o.exportFileFormat, o.version, ExportType.AUTOCAD === ExportType.AutoCAD]);\n\
+             try {{ d.exportFile(new File(dir + '/w'), ExportType.AutoCAD, o); }} catch (e) {{ vc.log(String(e)); }}\n\
+             o.exportFileFormat = AutoCADExportFileFormat.DXF; o.version = AutoCADCompatibility.AutoCADRelease15;\n\
+             o.unit = AutoCADUnit.Inches; o.unitScaleRatio = 25.4; o.colors = AutoCADColors.Max256Colors; o.rasterFormat = AutoCADRasterFormat.JPEG;\n\
+             d.exportFile(new File(dir + '/a'), ExportType.AutoCAD, o);\n\
+             o.unitScaleRatio = 1; d.exportFile(new File(dir + '/b.DXF'), ExportType.AUTOCAD, o);\n\
+             o.unit = AutoCADUnit.Picas; d.exportFile(new File(dir + '/p'), ExportType.AutoCAD, o);\n\
+             var u = new ExportOptionsAutoCAD(); u.exportFileFormat = AutoCADExportFileFormat.DXF; u.version = undefined; d.exportFile(new File(dir + '/u'), ExportType.AutoCAD, u);\n\
+             d.exportFile(new File(dir + '/c'), ExportType.AutoCAD, {{typename: 'ExportOptionsAutoCAD', exportFileFormat: AutoCADExportFileFormat.DXF, version: undefined}});"
+        ),
+    );
+    assert_eq!(out[0], json!(["ExportOptionsAutoCAD", "AutoCADExportFileFormat.DWG", "AutoCADCompatibility.AutoCADRelease24", true]));
+    assert!(out[1].as_str().is_some_and(|e| e.contains("DWG is not available")), "{}", out[1]);
+    assert!(!dir.join("w.dxf").exists() && !dir.join("w.dwg").exists() && !dir.join("w").exists(), "DWG writes nothing");
+    let a = std::fs::read_to_string(dir.join("a.dxf")).unwrap();
+    let b = std::fs::read_to_string(dir.join("b.DXF")).unwrap();
+    assert!(!dir.join("b.DXF.dxf").exists(), "a name that ends with the extension keeps it");
+    assert_eq!(dxf_header(&a, "$ACADVER").as_deref(), Some("AC1015"), "AutoCADRelease15 is the 2000 format");
+    assert_eq!(dxf_header(&b, "$INSUNITS").as_deref(), Some("1"), "inches, one drawing unit each");
+    assert!(dxf_widest(&a) > dxf_widest(&b) * 20.0, "unitScaleRatio scales the drawing: {} and {}", dxf_widest(&a), dxf_widest(&b));
+    for name in ["c.dxf", "u.dxf"] {
+        let dxf = std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(dxf_header(&dxf, "$ACADVER").as_deref(), Some("AC1024"), "{name}: an option left out or undefined is AutoCADRelease24");
+        // The rectangle is 10 pt (3.5 mm) from the artboard's left edge.
+        assert!(dxf_leftmost(&dxf).abs() < 1.0, "{name}: the origin is at the visible art's bounds: {}", dxf_leftmost(&dxf));
+    }
+    let p = std::fs::read_to_string(dir.join("p.dxf")).unwrap();
+    assert!(dxf_widest(&p) > dxf_widest(&b) * 5.0, "a pica is a sixth of an inch: {} and {}", dxf_widest(&p), dxf_widest(&b));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// With `pDFPreset` named, the options left at a new object's defaults keep the preset's values, and
 /// an option the script changes applies over the preset.
 #[test]
@@ -606,7 +689,7 @@ fn an_export_writes_nothing_when_a_folder_is_where_one_of_its_files_goes() {
 }
 
 /// When the writer a save is given does not check the file access itself, a save of several files
-/// whose file access refuses one of them hands none of them to the writer.
+/// whose last file is refused hands none of them to the writer, the refused one included.
 #[test]
 fn a_refused_file_stops_a_save_whose_writer_does_not_check() {
     use crate::cmd::fileio::{SaveMode, save_job, save_plan};
@@ -643,9 +726,10 @@ fn a_refused_file_stops_a_save_whose_writer_does_not_check() {
             Ok(())
         })
     });
-    assert!(r.is_err(), "{r:?}");
+    let e = r.unwrap_err().to_string();
     let refused = refused.unwrap();
-    assert_eq!(written, Vec::<String>::new(), "no file went to the writer, the refused one ({refused}) included");
+    assert!(e.contains(DENIED) && e.contains(&refused), "{e}");
+    assert!(written.is_empty(), "no file went to the writer: {written:?}");
     let mut perms = std::fs::metadata(&refused).unwrap().permissions();
     #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
@@ -948,6 +1032,12 @@ fn bad_arguments_are_refused_with_an_error() {
         (format!("var o = new EPSSaveOptions(); o.postScript = 'LEVEL2'; app.activeDocument.saveAs({f}, o);"), "EPSPostScriptLevelEnum"),
         (format!("app.activeDocument.exportFile({f}, 'PNG24');"), "ExportType"),
         (format!("app.activeDocument.exportFile({f}, ExportType.FLASH);"), "is not available yet"),
+        (
+            format!(
+                "var p = new ExportOptionsPNG24(); p.matteColor = {{red: 255, green: 0, blue: 255}}; app.activeDocument.exportFile({f}, ExportType.PNG24, p);"
+            ),
+            "ExportOptionsPNG24.matteColor is not available yet",
+        ),
         (format!("app.activeDocument.exportFile({f}, ExportType.PNG24, new ExportOptionsJPEG());"), "ExportOptionsPNG24"),
         (
             format!(
@@ -970,6 +1060,41 @@ fn bad_arguments_are_refused_with_an_error() {
             "from 0 to 100",
         ),
         (format!("app.activeDocument.exportFile({f}, ExportType.GIF, {{}});"), "not available yet"),
+        (format!("app.activeDocument.exportFile({f}, ExportType.AutoCAD);"), "DWG is not available"),
+        (
+            format!("var o = new ExportOptionsAutoCAD(); o.exportFileFormat = undefined; app.activeDocument.exportFile({f}, ExportType.AUTOCAD, o);"),
+            "DWG is not available",
+        ),
+        (
+            format!(
+                "var o = new ExportOptionsAutoCAD(); o.exportFileFormat = AutoCADExportFileFormat.DXF; o.unitScaleRatio = 2000; app.activeDocument.exportFile({f}, ExportType.AutoCAD, o);"
+            ),
+            "at most 1000",
+        ),
+        (
+            format!(
+                "var o = new ExportOptionsAutoCAD(); o.exportFileFormat = AutoCADExportFileFormat.DXF; o.version = 'AutoCADCompatibility.AutoCADRelease99'; app.activeDocument.exportFile({f}, ExportType.AutoCAD, o);"
+            ),
+            "AutoCADCompatibility",
+        ),
+        (
+            format!(
+                "var o = new ExportOptionsAutoCAD(); o.exportFileFormat = AutoCADExportFileFormat.DXF; o.colors = 256; app.activeDocument.exportFile({f}, ExportType.AutoCAD, o);"
+            ),
+            "AutoCADColors",
+        ),
+        (
+            format!(
+                "var o = new ExportOptionsAutoCAD(); o.exportFileFormat = AutoCADExportFileFormat.DXF; o.unitScale = 2; app.activeDocument.exportFile({f}, ExportType.AutoCAD, o);"
+            ),
+            "ExportOptionsAutoCAD has no option unitScale",
+        ),
+        (
+            format!(
+                "var o = new ExportOptionsAutoCAD(); o.exportFileFormat = AutoCADExportFileFormat.DXF; o.version = AutoCADCompatibility.AutoCADRelease14; o.colors = AutoCADColors.TrueColors; app.activeDocument.exportFile({f}, ExportType.AutoCAD, o);"
+            ),
+            "TrueColors needs AutoCADRelease18",
+        ),
         (format!("app.open({f}, 'RGB');"), "DocumentColorSpace"),
         (format!("app.open({f}, undefined, {{pageToOpen: 0}});"), "from 1"),
         (format!("app.open({f}, undefined, {{pDFCropToBox: 'art'}});"), "PDFBoxType"),
@@ -1271,6 +1396,51 @@ fn full_name_path_saved_and_close_follow_the_documents_file() {
     assert!(s.documents().is_empty());
     let e = failure(&mut s, &base, "app.documents.add(); app.activeDocument.close('DONOTSAVECHANGES');");
     assert!(e.contains("SaveOptions"), "{e}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A document whose file was saved under a relative name is in the working folder the file was
+/// written in.
+#[test]
+fn path_of_a_file_saved_under_a_relative_name_is_the_working_folder() {
+    let base = folder("relative");
+    let mut s = session(&base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.active_mut().unwrap().path = Some("drawing.svg".into());
+    let out = logged(
+        &mut s,
+        &base,
+        "var d = app.activeDocument; vc.log([d.path instanceof Folder, d.path === '' ? '' : d.path.fsName, d.fullName.fsName]);",
+    );
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(out[0][0], json!(true), "{out}");
+    let same = |shown: &str, want: &Path| {
+        let shown = PathBuf::from(shown);
+        shown == want || std::fs::canonicalize(&shown).ok().zip(std::fs::canonicalize(want).ok()).is_some_and(|(a, b)| a == b)
+    };
+    assert!(same(out[0][1].as_str().unwrap(), &cwd), "{out} is not in {cwd:?}");
+    let file = out[0][2].as_str().unwrap();
+    assert!(Path::new(file).is_absolute() && Path::new(file).file_name() == Some("drawing.svg".as_ref()), "{file}");
+    assert!(same(&Path::new(file).parent().unwrap().to_string_lossy(), &cwd), "{file} is not in {cwd:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The warnings a save gives, such as editing data left out of a PDF of one artboard of several, go
+/// to the Script Console.
+#[test]
+fn a_saves_warnings_go_to_the_console() {
+    let base = folder("warnings");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let save = format!(
+        "Folder.userData; var o = new PDFSaveOptions(); o.preserveEditability = true; o.artboardRange = '1';\n\
+         app.activeDocument.saveAs(new File({}), o);",
+        quoted(&dir.join("one.pdf"))
+    );
+    let r = run(&mut s, &base, &save).unwrap();
+    let lines = r["console"]["lines"].as_array().unwrap();
+    assert!(lines.iter().any(|l| l.as_str().is_some_and(|l| l.starts_with("saveAs: "))), "{lines:?}");
     let _ = std::fs::remove_dir_all(base);
 }
 

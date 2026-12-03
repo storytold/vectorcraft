@@ -39,7 +39,7 @@ const CLASSES: &[(&str, &[&str])] = &[
     ("PatternColor", &[]),
 ];
 
-fn color_object(class: &str, values: &[(&str, f64)]) -> Data {
+pub(super) fn color_object(class: &str, values: &[(&str, f64)]) -> Data {
     let mut items = vec![("typename".to_string(), text(class))];
     items.extend(values.iter().map(|(k, v)| ((*k).to_string(), num(*v))));
     Data::Object(items)
