@@ -180,29 +180,69 @@ fn snap_end(d: &mut vectorcraft_doc::Document, (id, si, first): End, to: Point) 
     Ok(())
 }
 
+/// What [`weld`] did: the paths left that took part, each join of two paths as (kept, joined into
+/// it), and how many joins.
+type Welded = (Vec<NodeId>, Vec<(NodeId, NodeId)>, usize);
+
+/// The ends of the open subpaths of the paths `ids`.
+fn ends_of(d: &vectorcraft_doc::Document, ids: &[NodeId]) -> HashSet<End> {
+    let mut out = HashSet::new();
+    for &id in ids {
+        let Some(path) = d.node(id).and_then(|n| n.path_data()) else { continue };
+        for (si, _) in path.subpaths.iter().enumerate().filter(|(_, sp)| !sp.closed) {
+            out.extend([(id, si, true), (id, si, false)]);
+        }
+    }
+    out
+}
+
+/// `new` after end `keep` was joined by end `other` (`keep`'s subpath taking the result, its far end
+/// first and `other`'s far end last): the joined subpath's ends are new when the far ends were, and
+/// the subpaths after one a join removed move down one.
+fn after_join(new: &mut HashSet<End>, keep: End, other: End) {
+    let (far_keep, far_other) = (new.contains(&(keep.0, keep.1, !keep.2)), new.contains(&(other.0, other.1, !other.2)));
+    new.retain(|e| !((e.0 == keep.0 && e.1 == keep.1) || (e.0 == other.0 && e.1 == other.1)));
+    if keep.0 == other.0 && keep.1 == other.1 {
+        // The subpath closed: it has no ends.
+        return;
+    }
+    // Joined within one path, the result takes the lower index once the other subpath is gone.
+    let at = if keep.0 == other.0 && keep.1 > other.1 { keep.1 - 1 } else { keep.1 };
+    *new = new.drain().map(|(id, si, first)| if id == other.0 && si > other.1 { (id, si - 1, first) } else { (id, si, first) }).collect();
+    if far_keep {
+        new.insert((keep.0, at, true));
+    }
+    if far_other {
+        new.insert((keep.0, at, false));
+    }
+}
+
 /// Weld the new ends a trim left at the cut points `at` to other open ends lying on them, as
 /// Join does, with the anchor where they meet keeping both handles (a corner unless they line
-/// up). `fresh` holds the paths the trim left; an end of one of them at a cut point is new. A new
-/// end joins an end that was there before when there is one (that path keeps its look, layer and
-/// place), and otherwise another new end, the lower path in paint order keeping its look. The two
-/// ends of one subpath close it. Returns the paths that took part in a join and are still there,
-/// and how many joins were made.
+/// up). `fresh` holds the paths the trim left; the ends of their open subpaths are new, and stay
+/// new when a join carries them onto another path. A new end joins an end that was there before
+/// when there is one (that path keeps its look, layer and place), and otherwise another new end,
+/// the lower path in paint order keeping its look. The two ends of one subpath close it. Returns
+/// the paths that took part in a join and are still there, each join between two paths as (the
+/// path kept, the path joined into it), and how many joins were made.
 fn weld(
     d: &mut vectorcraft_doc::Document,
     scope: Option<NodeId>,
     at: &[Point],
-    fresh: &HashSet<NodeId>,
+    fresh: &[NodeId],
     rule: JoinRule,
     weld_profiles: bool,
-) -> Result<(Vec<NodeId>, usize)> {
+) -> Result<Welded> {
     use super::super::super::path::{join_subpaths_in_node, join_two};
     let mut kept: Vec<NodeId> = vec![];
+    let mut merged: Vec<(NodeId, NodeId)> = vec![];
     let mut count = 0;
+    let mut new = ends_of(d, fresh);
     for &p in at {
         // Each join takes two ends away from this place, so the loop ends.
         loop {
             let ends = open_ends_at(d, scope, p);
-            let is_new = |e: &End| fresh.contains(&e.0);
+            let is_new = |e: &End| new.contains(e);
             let mut pair = None;
             'find: for a in ends.iter().filter(|e| is_new(e)) {
                 // Ends that were already there first, then new ones; each in paint order.
@@ -240,17 +280,24 @@ fn weld(
                 join_two(d, keep.0, other.0, (keep.1, other.1), r, None)?;
                 if let Some((lx, ly, theirs)) = before {
                     let turn = |p: &vectorcraft_doc::WidthProfile, on: bool| if on { profiles::reversed(p) } else { p.clone() };
-                    profiles::set(d, keep.0, |k, mine| {
-                        let mine = turn(mine, r.0);
-                        if !weld_profiles {
-                            return Some(mine);
-                        }
-                        let theirs = theirs.get(k).cloned().flatten().unwrap_or_default();
-                        Some(profiles::welded(&mine, lx, &turn(&theirs, r.1), ly))
-                    });
+                    if weld_profiles {
+                        // Either side's profile carries on; a side without one is plain there.
+                        profiles::set_each(d, keep.0, |k, mine| {
+                            let theirs = theirs.get(k).cloned().flatten();
+                            if mine.is_none() && theirs.is_none() {
+                                return None;
+                            }
+                            let mine = mine.map(|m| turn(m, r.0)).unwrap_or_default();
+                            Some(profiles::welded(&mine, lx, &turn(&theirs.unwrap_or_default(), r.1), ly))
+                        });
+                    } else {
+                        profiles::set(d, keep.0, |_, mine| Some(turn(mine, r.0)));
+                    }
                 }
                 kept.retain(|k| *k != other.0);
+                merged.push((keep.0, other.0));
             }
+            after_join(&mut new, keep, other);
             count += 1;
             if !kept.contains(&keep.0) {
                 kept.push(keep.0);
@@ -258,7 +305,7 @@ fn weld(
         }
     }
     kept.retain(|k| d.node(*k).is_some());
-    Ok((kept, count))
+    Ok((kept, merged, count))
 }
 
 /// Whether `id` or an object it is inside is selected.
@@ -360,9 +407,14 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         }
         sel.remove_all(gone);
         if let Some(rule) = join {
-            let fresh: HashSet<NodeId> = all.iter().copied().collect();
-            let (kept, count) = weld(d, root, &cuts, &fresh, rule, weld_profiles)?;
+            let (kept, merged, count) = weld(d, root, &cuts, &all, rule, weld_profiles)?;
             joined = count;
+            // A path that took in a selected one is selected in its place.
+            for (keep, other) in merged {
+                if selected_ids.contains(&other) && selected_ids.insert(keep) {
+                    joining.push(keep);
+                }
+            }
             // What a join took away is gone from the selection and the result.
             let still: Vec<NodeId> = sel.objects.iter().copied().filter(|o| d.node(*o).is_none()).collect();
             sel.remove_all(still);

@@ -1037,3 +1037,48 @@ fn welded_profiles_run_one_after_the_other() {
     assert!(stretched < 0.9, "one profile stretched over both: still tapering past the corner: {stretched}");
     assert!(first < 0.7 && second > 0.95, "welded: the taper, then the upright's plain width: {first} {second}");
 }
+
+/// A pick that leaves only a middle stretch whose two new ends each lie on the end of another path:
+/// both join, though the first join carries the second new end onto the path it joined.
+#[test]
+fn both_new_ends_of_a_piece_join_the_paths_at_them() {
+    let mut s = session();
+    let h = line(&mut s, &[(0.0, 100.0), (300.0, 100.0)], false);
+    let left = line(&mut s, &[(100.0, 0.0), (100.0, 100.0)], false);
+    let right = line(&mut s, &[(200.0, 0.0), (200.0, 100.0)], false);
+    let r = s.execute(TRIM, &json!({"points": [[50, 80], [50, 120], [250, 120], [250, 80]], "join": true})).unwrap();
+    assert_eq!(r["joined"], json!(2), "{r}");
+    let kept: Vec<NodeId> = [h, left, right].into_iter().filter(|id| exists(&s, *id)).collect();
+    let [one] = kept.as_slice() else { panic!("one path left: {kept:?}") };
+    assert!(runs_through(&s, *one, &[(100.0, 0.0), (100.0, 100.0), (200.0, 100.0), (200.0, 0.0)]), "{:?}", anchors(&s, *one));
+}
+
+/// A selected path's piece joined into a path that wasn't selected: the joined path is selected.
+#[test]
+fn a_path_that_takes_in_a_selected_piece_is_selected() {
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+    s.execute("select.set", &json!({"ids": [v.0]})).unwrap();
+    let r = s.execute(TRIM, &json!({"at": [100, 50], "join": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    assert!(exists(&s, h) && !exists(&s, v));
+    assert_eq!(s.doc().unwrap().selection.objects, [h]);
+}
+
+/// Welding profiles into a path without one: the joined path takes a profile, plain on its side
+/// and the piece's own on the piece's.
+#[test]
+fn a_profile_welded_into_a_plain_path_carries_on() {
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    with_profile(&mut s, v, "taperEnd");
+    s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+    let r = s.execute(TRIM, &json!({"at": [100, 50], "join": true, "weldProfiles": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    let p = profile(&s, h);
+    // From x = 0 along h, then down the upright to its tapered end.
+    let from_start = ends(&s, h).0.x < 1.0;
+    let at = |u: f64| p.at(if from_start { u } else { 1.0 - u }).0;
+    assert!(at(0.25) > 0.95 && at(1.0) < at(0.25), "plain, then the taper: {} {}", at(0.25), at(1.0));
+}

@@ -52,7 +52,20 @@ enum JoinOverride {
     Always,
 }
 
+/// A trim line placed with the keyboard: Shift+Return starts it where the pointer last was, the
+/// arrow keys move its current point, Return fixes the start and then trims.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KeyLine {
+    start: Point,
+    /// The end, once the start is fixed.
+    end: Option<Point>,
+}
+
 pub struct TrimTool {
+    /// The line being placed with the keyboard.
+    keys: Option<KeyLine>,
+    /// Where the pointer last was over the canvas: where a keyboard line starts.
+    last: Point,
     /// The pointer's track since the press, while the button is down.
     track: Vec<Point>,
     /// Where Alt went down, while it is held: the drag is then the straight line from there.
@@ -77,6 +90,8 @@ pub struct TrimTool {
 impl Default for TrimTool {
     fn default() -> Self {
         Self {
+            keys: None,
+            last: Point::ZERO,
             track: vec![],
             straight_from: None,
             end: Point::ZERO,
@@ -96,6 +111,7 @@ impl Default for TrimTool {
 
 impl TrimTool {
     fn reset(&mut self) {
+        self.keys = None;
         self.track.clear();
         self.straight_from = None;
         self.moved = false;
@@ -104,12 +120,24 @@ impl TrimTool {
     }
 
     fn active(&self) -> bool {
-        !self.track.is_empty()
+        !self.track.is_empty() || self.keys.is_some()
+    }
+
+    /// The point the arrow keys move and the label names.
+    fn tip(&self) -> Point {
+        match self.keys {
+            Some(KeyLine { end: Some(e), .. }) => e,
+            Some(k) => k.start,
+            None => self.end,
+        }
     }
 
     /// The line the drag trims along: the straight line while Alt is held, else the track to the
     /// pointer.
     fn line(&self) -> Vec<Point> {
+        if let Some(k) = self.keys {
+            return k.end.map_or_else(Vec::new, |e| vec![k.start, e]);
+        }
         if let Some(a) = self.straight_from {
             return vec![a, self.end];
         }
@@ -173,7 +201,8 @@ impl TrimTool {
             JoinOverride::Always => "Join",
         });
         let split = self.split.map(|s| if s { "Split widths" } else { "Fit widths" });
-        let words: Vec<&str> = [join, split].into_iter().flatten().collect();
+        let place = self.keys.map(|k| if k.end.is_some() { "End: Return trims" } else { "Start: Return sets it" });
+        let words: Vec<&str> = [place, join, split].into_iter().flatten().collect();
         (!words.is_empty()).then(|| words.join(" · "))
     }
 }
@@ -193,6 +222,9 @@ impl Tool for TrimTool {
                 self.reset();
             }
             return vec![];
+        }
+        if matches!(ev.kind, PointerKind::Move | PointerKind::Drag | PointerKind::Down) {
+            self.last = ev.pos;
         }
         match ev.kind {
             PointerKind::Down => {
@@ -229,8 +261,28 @@ impl Tool for TrimTool {
         }
     }
 
-    fn key(&mut self, _cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
+    fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
+        if let Some(k) = self.keys.as_mut() {
+            if let Some(d) = cx.arrow_nudge(key, mods) {
+                match k.end.as_mut() {
+                    Some(e) => *e += d,
+                    None => k.start += d,
+                }
+                return vec![];
+            }
+            if key == ToolKey::Enter {
+                let Some(end) = k.end else {
+                    k.end = Some(k.start);
+                    return vec![];
+                };
+                let line = [k.start, end];
+                let params = self.params(&line);
+                self.reset();
+                return if line[0] == line[1] { vec![] } else { vec![Action::Exec(COMMAND.into(), params)] };
+            }
+        }
         match key {
+            ToolKey::Enter if !self.active() && mods.shift => self.keys = Some(KeyLine { start: self.last, end: None }),
             ToolKey::Enter if !self.active() => return vec![Action::Dialog(OPTIONS_DIALOG.into(), json!({}))],
             ToolKey::Escape => self.reset(),
             ToolKey::Letter('n') if self.active() => self.join = Some(JoinOverride::Never),
@@ -245,7 +297,8 @@ impl Tool for TrimTool {
 
     fn claims_key(&self, _cx: &ToolContext, key: ToolKey) -> bool {
         match key {
-            ToolKey::Enter => !self.active(),
+            ToolKey::Enter => !self.active() || self.keys.is_some(),
+            ToolKey::Up | ToolKey::Down | ToolKey::Left | ToolKey::Right => self.keys.is_some(),
             _ => self.active() && matches!(key, ToolKey::Escape | ToolKey::Letter('n' | 'j' | 'c' | 'd' | 's')),
         }
     }
@@ -259,8 +312,13 @@ impl Tool for TrimTool {
         if line.len() >= 2 {
             out.push(Overlay::Path { path: polygon(&line, false), color: COLOURS[self.colour].1, width: TRAIL_PX, dashed: true });
         }
+        if let Some(k) = self.keys {
+            for p in [Some(k.start), k.end].into_iter().flatten() {
+                out.push(Overlay::Anchor { p, color: COLOURS[self.colour].1, filled: p == self.tip(), size: 7.0 });
+            }
+        }
         if let Some(text) = self.label() {
-            out.push(Overlay::Measure { p: self.end + vectorcraft_geom::Vec2::new(cx.tol(14.0), 0.0), text });
+            out.push(Overlay::Measure { p: self.tip() + vectorcraft_geom::Vec2::new(cx.tol(14.0), 0.0), text });
         }
         out
     }
@@ -408,5 +466,32 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Drag, 50.0, 50.0));
         t.key(&cx, ToolKey::Escape, Mods::default());
         assert!(t.pointer(&cx, &ev(PointerKind::Up, 90.0, 50.0)).is_empty());
+    }
+
+    #[test]
+    fn the_keyboard_places_a_line_and_return_trims_along_it() {
+        let (d, _) = doc_with_rect();
+        let (sel, p) = (Selection::default(), paint());
+        let cx = cx(&d, &sel, &p);
+        let mut t = TrimTool::default();
+        let shift = Mods { shift: true, ..Mods::default() };
+        t.pointer(&cx, &ev(PointerKind::Move, 10.0, 20.0));
+        assert!(!t.claims_key(&cx, ToolKey::Right), "outside a line the arrows nudge as always");
+        assert!(t.key(&cx, ToolKey::Enter, shift).is_empty(), "Shift+Return starts a line, no dialog");
+        assert!(t.claims_key(&cx, ToolKey::Right) && t.busy());
+        t.key(&cx, ToolKey::Right, shift);
+        assert!(t.key(&cx, ToolKey::Enter, Mods::default()).is_empty(), "the first Return fixes the start");
+        t.key(&cx, ToolKey::Down, shift);
+        t.key(&cx, ToolKey::Down, shift);
+        assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })), "the line shows");
+        let line = points(&t.key(&cx, ToolKey::Enter, Mods::default()));
+        assert!(
+            matches!(line.as_slice(), [(x0, y0), (x1, y1)] if *x0 > 10.0 && (y0 - 20.0).abs() < 1e-9 && x1 == x0 && y1 > y0),
+            "from right of where the pointer was, straight down: {line:?}"
+        );
+        assert!(!t.busy());
+        t.key(&cx, ToolKey::Enter, shift);
+        t.key(&cx, ToolKey::Escape, Mods::default());
+        assert!(!t.busy(), "Escape drops a keyboard line");
     }
 }

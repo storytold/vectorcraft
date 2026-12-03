@@ -122,6 +122,21 @@ pub(super) fn set(d: &mut Document, id: NodeId, f: impl Fn(usize, &WidthProfile)
     }
 }
 
+/// Give each of `id`'s strokes the profile `f` makes from its index and profile (`None`: it has
+/// none); `f` returning `None` leaves the stroke as it is.
+pub(super) fn set_each(d: &mut Document, id: NodeId, f: impl Fn(usize, Option<&WidthProfile>) -> Option<WidthProfile>) {
+    let Some(n) = d.node_mut(id) else { return };
+    let mut k = 0;
+    for item in n.appearance.items.iter_mut() {
+        if let AppearanceItem::Stroke(s) = item {
+            if let Some(new) = f(k, s.profile.as_ref()) {
+                s.profile = Some(new);
+            }
+            k += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

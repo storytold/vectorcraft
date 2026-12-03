@@ -17107,15 +17107,20 @@ Tools:
   twentieth of the work a release may do, or checking the line against the paths' segments takes more than 1,000,000
   box tests, the drag draws none until the next press. A click or a release still removes what it reaches. The tool
   has no options. Its cursor is the Knife's (`Knife`): a knife whose blade's point is the hotspot.
-- **Trim Tool** (`trimTool`, Shift+2): a drag across paths removes every stretch its track crosses, with
+- **Trim Tool** (`trimTool`, Shift+2): a drag across paths removes the stretches its track crosses, with
   `addon.pathtools.trim {points, preferSelected, join, selectResult: true, splitProfiles, weldProfiles}` on release, as
-  one undo step; a press that stays within 3 screen pixels removes nothing, and hovering shows nothing. While the
+  one undo step: every one when the drag reaches no selected path, and with `preferSelected` on (the default) only
+  those of the selected paths (and paths inside a selected object) when it reaches one, unselected paths still counting
+  as crossings; a press that stays within 3 screen pixels removes nothing, and hovering shows nothing. While the
   button is down a dashed trail in the tool's colour follows the pointer; a track of more than 65,536 points is
   dropped. Alt held draws a straight line from where Alt went down instead, kept to 45° steps (from the constrain angle)
   with Shift, and only that line trims. Keys during a drag: N leaves this drag's new ends apart, J joins them even with
   `join` off, D fits each piece's width profile whole (`splitProfiles: false`), S gives each piece its part of it, each
   named in a grey label beside the pointer; C steps the trail colour, which stays the tool's `color`; Escape drops the
-  drag. Return, with no drag, and a double-click on its button open Trim Tool Options. Its options (`tool.setOption`,
+  drag. By keyboard: Shift+Return starts a line where the pointer last was, the arrow keys move its point by the
+  keyboard increment (×10 with Shift, ÷10 with Ctrl/Cmd), Return fixes the start and Return again trims along the
+  line, with the same keys as a drag; Escape drops it. Return, with no drag, and a double-click on its button open Trim
+  Tool Options. Its options (`tool.setOption`,
   kept with the preferences): `color` (`blue` (default), `red`, `magenta`, `green`, `cyan`, `black`), `preferSelected`
   (true), `join` (true), `sameLayer` (true), `sameStyle` (false), `splitProfiles` (true) and `weldProfiles` (true); a
   drag's `join` is `{sameLayer, sameStyle}` while `join` is on. Its cursor is the Knife's.
