@@ -207,6 +207,30 @@ fn type_warnings(doc: &Document, which: PrintLayers, areas: &[Rect]) -> Vec<Stri
 
 const PRINT: &str = "file.print";
 
+/// Whether `set` prints gray. Separations are already individual inks.
+pub fn prints_gray(set: &PrintSettings) -> bool {
+    set.color.grayscale && set.output.mode == vectorcraft_pdf::OutputMode::Composite
+}
+
+/// A colour as gray with Rec. 709 weights (ink amount: 0 white, 1 black).
+fn gray709(c: vectorcraft_color::Color) -> vectorcraft_color::Color {
+    use vectorcraft_color::Color;
+    if matches!(c, Color::Gray { .. }) {
+        return c;
+    }
+    let [r, g, b] = c.to_rgb();
+    Color::gray((1.0 - (0.2126 * r + 0.7152 * g + 0.0722 * b)).clamp(0.0, 1.0))
+}
+
+/// Create the grayscale artwork for composition without editing the document.
+pub fn grayscale_document(doc: &Document) -> Document {
+    use super::colorcmds::{Recolor, Scope};
+    let mut out = doc.clone();
+    let ids: Vec<_> = out.layers.iter().map(|l| l.id).collect();
+    Recolor::new(Scope { fill: true, stroke: true, images: true, patterns: true }, &gray709).run(&mut out, &ids);
+    out
+}
+
 /// Whether `file.print` writes PostScript: `format`, else a `.ps` path.
 fn to_postscript(p: &Value) -> Result<bool> {
     match str_param(p, "format") {
@@ -271,6 +295,8 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     // Raster effects print as images at the document's raster effects resolution.
     let flat = super::rasterfx::flatten_raster_effects(doc);
     let doc = flat.as_ref().unwrap_or(doc);
+    let grayed = prints_gray(&set).then(|| grayscale_document(doc));
+    let doc = grayed.as_ref().unwrap_or(doc);
     // The flattener expands pattern fills whose tile images need flattening, in the layers that print.
     let tile_images =
         postscript && !bitmap && flattener.is_some_and(|o| has_transparent_tile_images(&vectorcraft_pdf::printed_document(doc, &set), &o));

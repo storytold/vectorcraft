@@ -536,11 +536,13 @@ pub struct PrintColor {
     /// it with the intent (CMYK colours keep their numbers with `preserve_numbers`), and
     /// separations separate with it when it is a CMYK one. Empty: colours print as they are.
     pub profile: String,
+    /// Convert composite print artwork to gray when composing the job.
+    pub grayscale: bool,
 }
 
 impl Default for PrintColor {
     fn default() -> Self {
-        Self { intent: Intent::RelativeColorimetric, preserve_numbers: true, profile: String::new() }
+        Self { intent: Intent::RelativeColorimetric, preserve_numbers: true, profile: String::new(), grayscale: false }
     }
 }
 
