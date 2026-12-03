@@ -292,12 +292,12 @@ fn selected_mid(app: &VectorcraftApp, stops: usize) -> Option<usize> {
 }
 
 /// What the panel's number fields edit: the gradient behind the active proxy
-/// ([`vectorcraft_engine::Session::gradient_owner`]) on the selected objects and the selected part of a symbol
-/// instance. Each field passes it to [`NumberField::edit_target`], with the stop, midpoint or point it shows, so a value
+/// ([`vectorcraft_engine::Session::gradient_owner`], which names the selected part of a symbol instance) on the selected
+/// objects. Each field passes it to [`NumberField::edit_target`], with the stop, midpoint or point it shows, so a value
 /// left unfinished in the field is dropped when another one is selected.
 fn field_target(app: &VectorcraftApp) -> egui::IdSalt {
-    let selection = app.session.active().map(|st| (&st.selection.objects, st.selection.symbol_part.as_ref().map(|p| (p.instance, &p.path))));
-    egui::IdSalt::new((app.session.gradient_owner(), selection))
+    let objects = app.session.active().map(|st| &st.selection.objects);
+    egui::IdSalt::new((app.session.gradient_owner(), objects))
 }
 
 /// A stored fraction as the percent a field shows, without the `f32` noise (`0.3` is `30`, not `30.000001`).

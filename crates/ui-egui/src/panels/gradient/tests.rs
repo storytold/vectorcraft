@@ -396,6 +396,72 @@ fn an_unfinished_point_or_angle_value_does_not_reach_a_new_target() {
     }
 }
 
+/// An unfinished Aspect Ratio or Repeats value belongs to the gradient it was typed for: after another object with the
+/// same value is selected, the field shows that object's value, and further typing starts a new value.
+#[test]
+fn an_unfinished_aspect_or_repeats_value_does_not_reach_another_object() {
+    let gradient = json!({"gradient": {"kind": "radial", "aspect": 50, "spread": "repeat", "repeats": 3}});
+    let mut app = app(gradient.clone());
+    let a = app.session.active().unwrap().selection.objects[0];
+    let b = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    app.run("paint.setFill", gradient).unwrap();
+    let of = |rig: &Rig, id: NodeId| match rig.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => (g.geom.map(|x| (x.aspect * 100.0).round()), g.gradient.repeats),
+        p => panic!("expected a gradient fill, got {p:?}"),
+    };
+    let mut rig = Rig::new(app);
+
+    for (label, shown) in [("Aspect Ratio", "50 %"), ("Repeats", "3")] {
+        rig.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+        rig.fixture.settle();
+        rig.type_unfinished(label, "20+");
+        rig.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+        rig.fixture.settle();
+        assert_eq!(rig.text(label).as_deref(), Some(shown), "{label} shows the other object's value");
+        rig.finish("2");
+    }
+    assert_eq!(of(&rig, a), (Some(50.0), 3), "the first object keeps its gradient");
+    assert_eq!(of(&rig, b), (Some(2.0), 2), "the other object takes 2%, not 20+2, and 2 repeats, not 20+2");
+}
+
+/// An unfinished value is dropped when another object joins the selection, which keeps the same first object, and when
+/// another part of the same symbol instance is selected.
+#[test]
+fn an_unfinished_value_does_not_reach_a_wider_selection_or_another_symbol_part() {
+    let gradient = json!({"gradient": {"angle": 30}});
+    let angle_of = |rig: &Rig, id: NodeId| match rig.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => g.angle,
+        p => panic!("expected a gradient fill, got {p:?}"),
+    };
+    let mut objects = app(gradient.clone());
+    let a = objects.session.active().unwrap().selection.objects[0];
+    let b = NodeId(objects.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    objects.run("paint.setFill", gradient.clone()).unwrap();
+    objects.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let mut rig = Rig::new(objects);
+    let angle = rig.text("Angle");
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Angle"), angle, "Angle shows the wider selection's angle");
+    rig.finish("1");
+    assert_eq!((angle_of(&rig, a), angle_of(&rig, b)), (1.0, 1.0), "both objects take 1°, not 20+1");
+
+    // Two parts of one symbol instance with the same angle.
+    let mut parts = app(gradient.clone());
+    let left = parts.session.active().unwrap().selection.objects[0];
+    let right = parts.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    parts.run("paint.setFill", gradient).unwrap();
+    let symbol = parts.run("symbol.new", json!({"name": "Pair", "type": "dynamic", "ids": [left.0, right]})).unwrap()["id"].clone();
+    parts.run("symbol.instance.selectPart", json!({"id": symbol, "path": [0]})).unwrap();
+    let mut rig = Rig::new(parts);
+    let angle = rig.text("Angle");
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("symbol.instance.selectPart", json!({"id": symbol, "path": [1]})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Angle"), angle, "Angle shows the other part's angle");
+}
+
 /// A mirrored conic's Aspect Ratio field shows the extent's size, and a typed value keeps the
 /// sweep mirrored (the field's value times the mirror's sign).
 #[test]
