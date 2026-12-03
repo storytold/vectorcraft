@@ -27,6 +27,9 @@ const CHIP_RIM: f32 = 6.0;
 const CHIP_RING: f32 = 8.0;
 /// Where the Selection tool's rule badge sits from the pointer, in points.
 const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
+/// What separates the parts of a measure label a tool joins (the Trim Tool's "Join · Split widths"), each
+/// translated on its own.
+const MEASURE_PARTS: &str = " · ";
 
 /// Shows `overlays` (the session's list, read after the tool host ran) over `extra` (the thread and gap overlays),
 /// on the canvas of `space`. The extras lie under the tool's own marks.
@@ -251,6 +254,8 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
                 draw.data_fill(&PaintShape::Polygon(quad.iter().map(|q| view.to_screen(*q)).collect()), data_rgba(*color));
             }
             Overlay::Measure { p, text } => {
+                // Each part of a tool's label in the interface language; a measurement has no translation and stays.
+                let text = text.split(MEASURE_PARTS).map(crate::i18n::msg).collect::<Vec<_>>().join(MEASURE_PARTS);
                 let layout = draw.layout(&TextRun::new(text.as_str()).role(TypeRole::Caption).color(style.ink), f32::INFINITY);
                 let at = view.to_screen(*p) + BADGE_OFFSET;
                 draw.fill(&PaintShape::Rect(ScreenRect::from_min_size(at, layout.size() + 2.0 * style.pad), style.radius), style.dark);

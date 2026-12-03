@@ -221,9 +221,13 @@ impl Tool for TrimTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        // A press or a lost release drops a keyboard line: its instruction leaves the status bar.
+        let dropped = || if self.keys.is_some() { vec![Action::Status(String::new())] } else { vec![] };
         if !ev.pos.is_finite() {
             if ev.kind == PointerKind::Up {
+                let out = dropped();
                 self.reset();
+                return out;
             }
             return vec![];
         }
@@ -232,11 +236,12 @@ impl Tool for TrimTool {
         }
         match ev.kind {
             PointerKind::Down => {
+                let out = dropped();
                 self.reset();
                 self.track.push(ev.pos);
                 self.end = ev.pos;
                 self.straight_from = ev.mods.alt.then_some(ev.pos);
-                vec![]
+                out
             }
             PointerKind::Drag if self.active() => {
                 self.follow(cx, ev);
@@ -510,5 +515,8 @@ mod tests {
         t.key(&cx, ToolKey::Enter, shift);
         assert_eq!(t.key(&cx, ToolKey::Escape, Mods::default()), vec![Action::Status(String::new())]);
         assert!(!t.busy(), "Escape drops a keyboard line");
+        t.key(&cx, ToolKey::Enter, shift);
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, 5.0, 5.0)), vec![Action::Status(String::new())], "a press drops it and its status");
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 5.0, 5.0)).is_empty(), "a press with no keyboard line leaves the status");
     }
 }
