@@ -242,6 +242,55 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     assert_eq!(shown_paths(&marks(&app)).len(), 1);
 }
 
+/// Selecting a closed path with an ultra-acute hairpin tip (such as pointed hair strands, petals,
+/// or tapered brush strokes) must not emit unbounded miter-join spikes across the canvas when
+/// egui tessellates the selection outline and anchor overlay.
+#[test]
+fn sharp_closed_selection_outline_does_not_shoot_miter_spikes() {
+    let mut app = blank();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("layer.setProps", json!({"id": layer.0, "color": "#12ab34"})).unwrap();
+    let id = id_of(&app.run("path.create", json!({"d": "M100 100 L200 100 L100 100.05 Z"})).unwrap());
+    let layer_rgb = app.session.active().unwrap().doc.layer_color(id);
+    let ctx = crate::testing::ui_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    for tool in ["selection", "directSelection"] {
+        app.select_tool(tool);
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        // Settle the canvas view and selection marks, then tessellate the painted shapes.
+        let _ = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+        let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+        let view = app.canvas_view().expect("canvas view is active");
+        let allowed = egui::Rect::from_two_pos(view.to_screen(Point::new(100.0, 100.0)), view.to_screen(Point::new(200.0, 100.05))).expand(40.0);
+        let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let mut checked = 0usize;
+        for clipped in primitives {
+            if !view.rect.contains_rect(clipped.clip_rect.shrink(1.0)) {
+                continue;
+            }
+            if let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive {
+                // Check every vertex of every triangle whose colored vertices use the layer color
+                // (so both the opaque stroke vertices and transparent outer feathered spike tips
+                // are verified).
+                for tri in mesh.indices.chunks_exact(3) {
+                    let verts = [mesh.vertices[tri[0] as usize], mesh.vertices[tri[1] as usize], mesh.vertices[tri[2] as usize]];
+                    if verts.iter().any(|v| v.color.a() > 0 && [v.color.r(), v.color.g(), v.color.b()] == layer_rgb) {
+                        checked += 1;
+                        for v in &verts {
+                            assert!(
+                                allowed.contains(v.pos),
+                                "{tool}: selection vertex {:?} shot outside path screen bounds {allowed:?} (miter spike)",
+                                v.pos
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "{tool}: expected selection outline triangles in layer color {layer_rgb:?}");
+    }
+}
+
 #[test]
 fn the_key_object_has_its_own_outline() {
     let (mut app, curve) = scene();

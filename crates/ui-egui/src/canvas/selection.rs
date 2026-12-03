@@ -158,6 +158,59 @@ fn too_big(app: &VectorcraftApp, st: &DocState) -> bool {
     too_many_marks(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), ViewHides::of(app))
 }
 
+/// Converts every closed subpath of `path` into an explicit open loop ending at its start point.
+/// `SelectionOutline` and `HoverOutline` pass closed loops to `egui::Shape::closed_line`, whose
+/// tessellator leaves miter joins unbounded on sharp corners and shoots spikes across the canvas on
+/// pointed artwork (hair tips, petals, tapered strokes). Open polylines (`Shape::line`) cut off
+/// corners sharper than 90° while tracing the exact same outline.
+pub(super) fn open_for_stroke(path: &BezPath) -> BezPath {
+    let mut out = BezPath::new();
+    let (mut start, mut current) = (None, None);
+    for el in path.elements().iter().copied() {
+        match el {
+            PathEl::MoveTo(p) => {
+                start = Some(p);
+                current = Some(p);
+                out.push(PathEl::MoveTo(p));
+            }
+            PathEl::LineTo(p) => {
+                current = Some(p);
+                out.push(PathEl::LineTo(p));
+            }
+            PathEl::QuadTo(a, p) => {
+                current = Some(p);
+                out.push(PathEl::QuadTo(a, p));
+            }
+            PathEl::CurveTo(a, b, p) => {
+                current = Some(p);
+                out.push(PathEl::CurveTo(a, b, p));
+            }
+            PathEl::ClosePath => {
+                if let Some(s) = start {
+                    if current != Some(s) {
+                        out.push(PathEl::LineTo(s));
+                    }
+                    current = Some(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`Outlined`] groups with closed subpaths opened via [`open_for_stroke`] for spike-free stroking.
+fn open_outlines(groups: &[Outlined]) -> Vec<Outlined> {
+    groups
+        .iter()
+        .map(|o| {
+            let paths: Vec<BezPath> = o.paths.iter().map(open_for_stroke).collect();
+            let key = o.key.as_ref().map(open_for_stroke);
+            let revision = outline_revision(&paths, key.as_ref(), o.color.to_array());
+            Outlined { color: o.color, paths, key, revision }
+        })
+        .collect()
+}
+
 /// The rectangle of `bounds` as a path.
 fn bounds_path(bounds: vectorcraft_geom::Rect) -> BezPath {
     vectorcraft_geom::shapes::rectangle(bounds).to_bezpath()
@@ -657,7 +710,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     };
     let Some(st) = app.session.active() else { return };
     if let Some(h) = hovered {
-        HoverOutline::new("Object highlight", Some(HoverShape::Path(h.path))).color(DataColor::new(h.color)).show_at(ui, rect);
+        HoverOutline::new("Object highlight", Some(HoverShape::Path(open_for_stroke(&h.path)))).color(DataColor::new(h.color)).show_at(ui, rect);
     }
     let key = marks_key(app, st, tool, tool_points);
     let view = view_key(app, st, tool, tool_points);
@@ -668,7 +721,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         }
         _ => SelectionMarks::build(app, st, tool, tool_points, (key, view)),
     };
-    for o in &marks.outlines {
+    for o in &marks.stroked {
         let mut outline = SelectionOutline::solid("Selection", &o.paths).color(DataColor::new(o.color)).revision(o.revision);
         if let Some(key) = &o.key {
             outline = outline.key(key);
@@ -676,6 +729,11 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         outline.show_at(ui, rect);
     }
     let anchors = &marks.anchors;
+    let mut anchor_options = anchors.options;
+    // SelectionOutline already strokes every selected path without closed-loop miter spikes; a zero
+    // path thickness skips BezierOverlay's redundant subpath re-stroke while keeping anchor squares,
+    // direction handles, and the thicker selected-segment highlight intact.
+    anchor_options.thickness = Some(0.0);
     if !anchors.paths.is_empty() {
         let mut paths = anchors.paths.clone();
         // The marks only show the selection: the tools make the edits.
@@ -684,7 +742,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
             .handles(anchors.handles)
             .anchors(anchors.shown)
             .segment_mark(anchors.segment_mark)
-            .path_options(&anchors.options)
+            .path_options(&anchor_options)
             .show_at(ui, rect);
     }
     if !anchors.plain.is_empty() {
@@ -693,7 +751,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
             .tool(BezierTool::Anchors)
             .handles(HandlesShown::OneAnchor)
             .anchors(anchors.shown)
-            .path_options(&anchors.options)
+            .path_options(&anchor_options)
             .show_at(ui, rect);
     }
     let dots = &marks.dots;
@@ -720,6 +778,8 @@ pub(crate) struct SelectionMarks {
     /// began with ([`SelectionMarks::follow`]).
     from: (Weak<Document>, Vec2),
     outlines: Vec<Outlined>,
+    /// [`outlines`] with closed subpaths opened via [`open_for_stroke`] for `SelectionOutline`.
+    stroked: Vec<Outlined>,
     anchors: Anchors,
     dots: Dots,
 }
@@ -729,13 +789,16 @@ impl SelectionMarks {
         #[cfg(test)]
         tests::MARKS_BUILT.with(|built| built.set(built.get() + 1));
         let doc = Arc::downgrade(&st.doc);
+        let built_outlines = outlines(app, st);
+        let stroked = open_outlines(&built_outlines);
         Self {
             key,
             view,
             selection: st.selection.clone(),
             from: (doc.clone(), Vec2::ZERO),
             doc,
-            outlines: outlines(app, st),
+            outlines: built_outlines,
+            stroked,
             anchors: anchors(app, st, tool, tool_points),
             dots: dots(app, st),
         }
@@ -766,7 +829,7 @@ impl SelectionMarks {
     /// Moves every mark by `by`.
     fn translate(&mut self, by: Vec2) {
         let shift = vectorcraft_geom::Affine::translate(by);
-        for o in &mut self.outlines {
+        for o in self.outlines.iter_mut().chain(&mut self.stroked) {
             o.paths.iter_mut().chain(o.key.as_mut()).for_each(|path| path.apply_affine(shift));
             o.revision = outline_revision(&o.paths, o.key.as_ref(), o.color.to_array());
         }
