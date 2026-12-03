@@ -44,6 +44,34 @@ fn a_rounded_rectangle_gives_background_border_and_radius() {
 }
 
 #[test]
+fn round_dots_are_a_dotted_border_without_a_note() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 20, "width": 120, "height": 60}));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+    run(&mut s, "stroke.set", json!({"cap": "round", "dash": [0, 4]}));
+    let r = run(&mut s, "css.selection", json!({}));
+    assert!(css(&r).contains("border: 1px dotted #000000;"), "{}", css(&r));
+    assert!(r["rules"][0].get("unsupported").is_none(), "{r}");
+    // Squares, dots fitted to corners, dots mixed with dashes and unevenly spaced dots are not what
+    // `dotted` draws.
+    let others = [json!({"cap": "projecting"}), json!({"alignDashes": true}), json!({"dash": [0, 4, 6, 4]}), json!({"dash": [0, 4, 0, 40]})];
+    for p in others {
+        run(&mut s, "stroke.set", json!({"cap": "round", "dash": [0, 4], "alignDashes": false}));
+        run(&mut s, "stroke.set", p.clone());
+        let r = run(&mut s, "css.selection", json!({}));
+        assert!(r["rules"][0].get("unsupported").is_some(), "{p}: {r}");
+    }
+    // A gradient border image draws the border whole, without its dots or dashes.
+    run(&mut s, "paint.setStroke", json!({"gradient": {"kind": "linear"}}));
+    for dash in [json!([0, 4]), json!([4, 2])] {
+        run(&mut s, "stroke.set", json!({"cap": "round", "dash": dash, "alignDashes": false}));
+        let r = run(&mut s, "css.selection", json!({}));
+        assert!(css(&r).contains("border-image: linear-gradient("), "{}", css(&r));
+        assert_eq!(r["rules"][0]["unsupported"], json!("dashes or dots on a gradient border"), "{dash}");
+    }
+}
+
+#[test]
 fn type_gives_font_properties_and_gradients_css_gradients() {
     let mut s = session();
     let t = run(&mut s, "text.create", json!({"x": 20, "y": 50, "text": "Title", "size": 24}))["id"].as_u64().unwrap();
