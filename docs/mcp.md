@@ -3723,7 +3723,9 @@ through `$`:
   than the object model changed the path's points (a command run with `vc.run`, such as `path.setAnchors`,
   `object.move` or `edit.undo`); points stay valid through the object model's other changes to the path or to an
   object that holds it, such as `translate()`. An exception applies when editing another path in an Objects on
-  Path group moves a path inside that group. Its existing `PathPoint` handles throw `Stale path point`.
+  Path group moves a path inside that group, and when Global Edit changes another member's path points.
+  Their existing `PathPoint` handles throw `Stale path point`. An appearance-only change, such as a fill change,
+  leaves the handles valid.
   After each command, the script checks each document that holds a path whose points it still holds: it goes down
   through every layer and group the command changed and counts each object directly inside them, changed or not, toward
   the script's operation budget.
