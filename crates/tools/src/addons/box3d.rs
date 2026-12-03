@@ -191,6 +191,33 @@ impl CustomShape {
                     radii_relative: *radii_relative,
                 })
             }
+            CustomShape::Polygon {
+                radius,
+                sides,
+                xf,
+                radii,
+                kinds,
+                radii_relative,
+                spoke_ratio: Some(ratio),
+                rounded,
+                randomized,
+                pie,
+                arc_mode,
+            } if (0.01..=1.0).contains(ratio) && rounded.abs() < 1e-9 && randomized.abs() < 1e-9 && *arc_mode == EllipseMode::Whole && {
+                let span = (pie.1 - pie.0).rem_euclid(360.0);
+                span < 1e-9 || 360.0 - span < 1e-9
+            } =>
+            {
+                Some(LiveShape::Star {
+                    r1: *radius,
+                    r2: (*radius * ratio.clamp(0.01, 1.0)).max(0.01),
+                    points: *sides,
+                    xf: *xf,
+                    radii: radii.clone(),
+                    kinds: kinds.clone(),
+                    radii_relative: *radii_relative,
+                })
+            }
             _ => None,
         }
     }
@@ -293,6 +320,26 @@ impl CustomShape {
                     _ => (None, 0.0, 0.0, (0.0, 360.0), EllipseMode::Whole),
                 };
                 Some(CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode })
+            }
+            LiveShape::Star { r1, r2, points, xf, radii, kinds, radii_relative } => {
+                let (rounded, randomized, pie, arc_mode) = match stored {
+                    Some(CustomShape::Polygon { rounded, randomized, pie, arc_mode, .. }) => (rounded, randomized, pie, arc_mode),
+                    _ => (0.0, 0.0, (0.0, 360.0), EllipseMode::Whole),
+                };
+                let spoke_ratio = Some(if r1 > 0.0 { r2 / r1 } else { 0.0 });
+                Some(CustomShape::Polygon {
+                    radius: r1,
+                    sides: points,
+                    xf,
+                    radii,
+                    kinds,
+                    radii_relative,
+                    spoke_ratio,
+                    rounded,
+                    randomized,
+                    pie,
+                    arc_mode,
+                })
             }
             LiveShape::Line { .. } | LiveShape::Path { .. } => stored,
         }

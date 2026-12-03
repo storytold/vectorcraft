@@ -158,6 +158,34 @@ fn a_polygon_from_a_file_has_3_to_1000_sides() {
     assert_eq!(huge.polygon_outline().anchor_count(), 1000);
 }
 
+/// A live star saves and reads back as it was, and one read from a file has 2 to 1000 points.
+#[test]
+fn a_star_round_trips_and_its_file_count_is_clamped() {
+    let star = LiveShape::Star {
+        r1: 40.0,
+        r2: 20.0,
+        points: 7,
+        xf: Affine::translate((10.0, 20.0)),
+        radii: vec![2.0; 14],
+        kinds: vec![],
+        radii_relative: false,
+    };
+    let text = serde_json::to_string(&star).unwrap();
+    assert_eq!(serde_json::from_str::<LiveShape>(&text).unwrap(), star);
+    assert_eq!(star.label(), "Star");
+    let read = |points: u64| {
+        let json = serde_json::json!({"shape": "star", "r1": 10.0, "r2": 5.0, "points": points, "xf": [1, 0, 0, 1, 0, 0]});
+        serde_json::from_value::<LiveShape>(json).unwrap().star_points().unwrap()
+    };
+    assert_eq!([0, 2, 5, 1000, 4_000_000_000].map(read), [2, 2, 5, 1000, 1000]);
+    // Points and ratio change; the outer radius stays.
+    let mut s = star.clone();
+    s.set_points(9);
+    s.set_star_ratio(0.25);
+    assert!(matches!(&s, LiveShape::Star { r1, r2, points: 9, radii, .. } if *r1 == 40.0 && *r2 == 10.0 && *radii == vec![2.0; 18]));
+    assert_eq!(s.polygon_outline().anchor_count(), 18);
+}
+
 #[test]
 fn a_polygon_reports_and_takes_its_radius_angle_and_equal_sides() {
     let close = |a: f64, b: f64| (a - b).abs() < 1e-9;

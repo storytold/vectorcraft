@@ -144,6 +144,30 @@ fn shape_of(s: &Session, id: NodeId) -> CustomShape {
     CustomShape::read(s.doc().unwrap().doc.node(id).unwrap()).unwrap()
 }
 
+#[test]
+fn configuring_a_live_star_keeps_its_live_shape() {
+    let mut s = new_session();
+    for cmd in ["shape.star", "addon.shapes.star"] {
+        let id = id_of(&mut s, cmd, json!({"cx": 50.0, "cy": 50.0, "radius1": 40.0, "radius2": 20.0, "points": 5}));
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        assert!(matches!(&n.kind, NodeKind::Path { live: Some(live), .. } if matches!(live.as_ref(), LiveShape::Star { points: 5, .. })));
+        assert!(matches!(CustomShape::read(n), Some(CustomShape::Polygon { sides: 5, spoke_ratio: Some(_), .. })));
+
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "sides": 7})).unwrap();
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("expected live star") };
+        assert!(matches!(live.as_ref(), LiveShape::Star { points: 7, .. }));
+        assert_eq!(path, &live.to_path());
+
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "spokeRatio": 0.4})).unwrap();
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("expected live star") };
+        assert!(matches!(live.as_ref(), LiveShape::Star { points: 7, .. }));
+        assert!((live.star_ratio().unwrap() - 0.4).abs() < 1e-9);
+        assert_eq!(path, &live.to_path());
+    }
+}
+
 /// Runs `cmd` with `p`, which must fail with `msg` and leave the document and its history as they
 /// were.
 fn refused(s: &mut Session, cmd: &str, p: serde_json::Value, msg: &str) {
