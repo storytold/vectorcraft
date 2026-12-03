@@ -22,8 +22,8 @@ use craft::ui::pickers::Select;
 use craft::ui::text::NumberField;
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::live::BlendSpineMode;
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use super::selection_len;
 use crate::VectorcraftApp;
@@ -102,10 +102,23 @@ fn percent_slider(
     });
 }
 
+/// What the Steps and Distance fields edit, as their edit target: the document, how many times File › Revert replaced
+/// its content, the selected objects (or the object targeted in the Layers panel) and the selected symbol part. A
+/// field drops an unfinished value when this changes, even where the new blend has the same spacing.
+type EditTarget = Option<(u64, u64, Vec<NodeId>, Option<(NodeId, Vec<u32>)>)>;
+
+/// The [`EditTarget`] of the active document.
+fn edit_target(app: &VectorcraftApp) -> EditTarget {
+    let st = app.session.active()?;
+    let part = st.selection.symbol_part.as_ref().map(|p| (p.instance, p.path.clone()));
+    Some((st.uid, st.reverts, st.selection.subjects().to_vec(), part))
+}
+
 /// Spacing and Orientation, as `object.blend.info` reports them; a change runs
 /// `object.blend.options`.
 fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     let info = app.session.execute("object.blend.info", &json!({})).unwrap_or_default();
+    let target = edit_target(app);
     let mode = info["spacing"].as_str().unwrap_or("smooth");
     let steps = info["steps"].as_f64().unwrap_or(5.0);
     let distance = info["distance"].as_f64().unwrap_or(10.0);
@@ -119,7 +132,7 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     if mode == "distance" {
         Field::new(tl!("Distance:")).show(ui, |ui, _| {
-            let out = NumberField::length(tl!("Distance:"), Bind::given(Some(distance)), general_lengths(app)).show(ui);
+            let out = NumberField::length(tl!("Distance:"), Bind::given(Some(distance)), general_lengths(app)).edit_target(&target).show(ui);
             if let Some(d) = out.events.committed().copied().flatten() {
                 change = Some(spacing_params("distance", steps, d));
             }
@@ -128,7 +141,12 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
         // Smooth Color picks the count itself: the field shows the steps, disabled.
         let on = mode == "steps";
         Field::new(tl!("Steps:")).enabled(on).show(ui, |ui, _| {
-            let out = NumberField::new(tl!("Steps:"), Bind::given(Some(steps))).range(1.0..=1000.0).commit_decimals(0).enabled(on).show(ui);
+            let out = NumberField::new(tl!("Steps:"), Bind::given(Some(steps)))
+                .range(1.0..=1000.0)
+                .commit_decimals(0)
+                .enabled(on)
+                .edit_target(&target)
+                .show(ui);
             if let Some(n) = out.events.committed().copied().flatten() {
                 change = Some(spacing_params("steps", n, distance));
             }

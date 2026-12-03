@@ -257,3 +257,41 @@ fn ramp_and_reverse_spine_are_dimmed_while_a_selected_key_belongs_to_a_blend_wit
     p.frame();
     assert!(!p.enabled("Ramp:") && !p.enabled("Reverse Spine"));
 }
+
+#[test]
+fn an_unfinished_steps_or_distance_value_does_not_reach_another_blend() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    // Two blends with the same spacing; typing starts on `a`, and `b` is selected before the value is finished.
+    let (mut app, a, b) = two_blends(json!({"smooth": true}));
+    app.run("object.blend.options", json!({"spacing": "steps", "steps": 5})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let mut p = Panel::new(app, show);
+    let spacings = |p: &Panel| {
+        let app = p.app();
+        (spec(&app, a).spacing, spec(&app, b).spacing)
+    };
+    let unfinished = |p: &mut Panel, name: &str| {
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("3+");
+    };
+    unfinished(&mut p, "Steps:");
+    p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    p.frame();
+    assert_eq!(p.value_role("Steps:", Role::SPIN_BUTTON).as_deref(), Some("5"), "the field shows the other blend's steps");
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(spacings(&p), (BlendSpacing::Steps(5), BlendSpacing::Steps(1)), "b takes 1 step, not 3+1");
+
+    p.app().run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    p.app().run("object.blend.options", json!({"spacing": "distance", "distance": 10})).unwrap();
+    p.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+    p.frame();
+    unfinished(&mut p, "Distance:");
+    p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    p.frame();
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(spacings(&p), (BlendSpacing::Distance(10.0), BlendSpacing::Distance(1.0)), "b takes 1 pt, not 3+1");
+}
