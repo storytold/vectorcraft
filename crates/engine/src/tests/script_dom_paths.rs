@@ -1806,6 +1806,33 @@ fn transforming_the_pattern_of_an_empty_path_is_refused() {
     }
 }
 
+/// A member with no anchors of a compound path that shows a pattern is refused as a path with a
+/// pattern of its own is, since the pattern it shows is its compound's.
+#[test]
+fn transforming_the_compound_pattern_of_an_empty_member_is_refused() {
+    let (mut s, _) = doc_with_paints();
+    s.execute("paint.setFill", &json!({"swatch": "Dots"})).unwrap();
+    log(&mut s, "var d = app.activeDocument, n = d.pathItems.add(), c = d.compoundPathItems.add(); n.move(c, ElementPlacement.PLACEATBEGINNING);");
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.compoundPathItems[0].pathItems.length);"), vec![json!(1)]);
+    let (before, steps) = (art(&s), undo_steps(&s));
+    let e = failure(&mut s, "app.activeDocument.compoundPathItems[0].pathItems[0].rotate(90, true, true, true, true, Transformation.TOPLEFT);");
+    assert!(e.contains("the object has no bounds"), "{e}");
+    assert_eq!((art(&s), undo_steps(&s)), (before, steps));
+}
+
+/// Scaling a path with no anchors with its stroke weights scales its own stroke weight.
+#[test]
+fn scaling_an_empty_path_with_line_widths_scales_its_stroke() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    log(&mut s, "var n = app.activeDocument.pathItems.add(); n.stroked = true; n.strokeWidth = 10; n.strokeDashes = [3, 4];");
+    let steps = undo_steps(&s);
+    log(&mut s, "app.activeDocument.pathItems[0].resize(200, 200, true, false, true, false, 200);");
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].strokeWidth);"), vec![json!(20)]);
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].strokeDashes);"), vec![json!([6, 8])], "the dashes scale too");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+}
+
 #[test]
 fn filled_true_throws_for_a_new_art_pattern_it_cannot_give() {
     let placed = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::scale(2.0) };

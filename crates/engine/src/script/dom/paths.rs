@@ -400,7 +400,7 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
 
 /// The object whose paint the path `n` with id `id` shows: its compound path or compound shape
 /// when it is a member of one, since the paint commands paint that owner in its place.
-fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) -> &'a crate::doc::Node {
+pub(super) fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) -> &'a crate::doc::Node {
     d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }) || p.is_compound_shape()).unwrap_or(n)
 }
 

@@ -194,13 +194,15 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
     if matrix::singular(m) {
         return Err(HostError::Error("the transformation is singular and would flatten the object".into()));
     }
-    let (locked, hidden, on_locked, bounds, uses_pattern, clipped) = with_doc(h, item.doc, |_, st| {
+    let (locked, hidden, on_locked, bounds, uses_pattern, shows_pattern, clipped) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         let line = d.ancestry(item.id);
         let mut locked = line.as_ref().is_none_or(|a| a.iter().any(|i| d.node(*i).is_none_or(|n| n.locked)));
         let hidden = line.as_ref().is_none_or(|a| a.iter().chain(std::iter::once(&item.id)).any(|i| d.node(*i).is_none_or(|n| !n.visible)));
-        let (mut uses, mut clipped) = (false, false);
+        let (mut uses, mut shows, mut clipped) = (false, false, false);
         if let Some(n) = d.node(item.id) {
+            // A member of a compound path or compound shape shows its compound's paint.
+            shows = vectorcraft_doc::pattern::uses_pattern(paths::paint_owner(d, item.id, n), None);
             n.walk(&mut |c| {
                 locked |= c.locked;
                 uses |= vectorcraft_doc::pattern::uses_pattern(c, None);
@@ -208,7 +210,7 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
                     matches!(c.kind, vectorcraft_doc::NodeKind::Group { clip: true, .. } | vectorcraft_doc::NodeKind::Layer { clip: true, .. });
             });
         }
-        (locked, hidden, d.on_locked_artboard(item.id), d.bounds_of(&[item.id], false), uses, clipped)
+        (locked, hidden, d.on_locked_artboard(item.id), d.bounds_of(&[item.id], false), uses, shows || uses, clipped)
     });
     if locked {
         return Err(HostError::Error(format!("{LOCKED}: {}", item.id.0)));
@@ -235,11 +237,20 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
         // A path with no anchors has no bounds to turn or scale about, and turning or scaling it
         // changes nothing; only a stroke weight the call sets is applied. A pattern it uses has no
         // point to turn or scale about either, so a call that asks to transform it is refused.
-        (Some(_), None) if paths::is_path(h, item) && !(opts.patterns && uses_pattern) => {
-            if let Some(w) = weight {
-                paths::set_stroke_weight(h, item, w)?;
-            }
-            return Ok(Data::Undefined);
+        (Some(_), None) if paths::is_path(h, item) && !(opts.patterns && shows_pattern) => {
+            // A call that scales strokes and effects with the object still scales the path's own
+            // strokes and effects, as for a path with anchors.
+            return atomically(h, |h| {
+                if opts.strokes {
+                    let c = on_page(m, Point::ORIGIN).as_coeffs();
+                    let p = json!({"ids": [item.id.0], "matrix": c, "objects": true, "patterns": false, "strokes": true});
+                    edit_item(h, item, "object.transform", &p)?;
+                }
+                if let Some(w) = weight {
+                    paths::set_stroke_weight(h, item, w)?;
+                }
+                Ok(Data::Undefined)
+            });
         }
         (Some(_), None) => return Err(HostError::Error("the object has no bounds".into())),
         (None, _) => Point::ORIGIN,
