@@ -1,0 +1,149 @@
+name: Verify VectorCraft per-job colour and duplex
+on:
+  push:
+    branches: [verify/vectorcraft-job-options-native-4859]
+permissions:
+  contents: read
+concurrency:
+  group: verify-vectorcraft-job-options-native-4859
+  cancel-in-progress: true
+env:
+  SHARED_REV: 1d4231487ef21624ad7b7a5ddc92ff7a1fe79f65
+  WINPRINT_REV: 8ae097ef941b432b0e7671b1ec3a506800e65e57
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+  CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_OPT_LEVEL: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  shared:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/craft-libs
+          ref: 1d4231487ef21624ad7b7a5ddc92ff7a1fe79f65
+          persist-credentials: false
+      - name: Validate colour, duplex and preserved private settings in the shared ticket
+        run: |
+          set -euo pipefail
+          cargo test -p craft-print --lib explicit_color | tee "$RUNNER_TEMP/job-color.log"
+          grep -F 'explicit_color_is_validated_after_a_grayscale_job ... ok' "$RUNNER_TEMP/job-color.log"
+          grep -F 'explicit_color_replaces_grayscale_without_touching_private_settings ... ok' "$RUNNER_TEMP/job-color.log"
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev
+            libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers libgl1-mesa-dev libasound2-dev libudev-dev
+      - name: Verify that approved script jobs retain independent driver choices
+        run: |
+          set -euo pipefail
+          previous=77ade517ecb2a6ad86feb2f9983a098ad5738fc6
+          sed -i "s/$previous/$SHARED_REV/g" Cargo.toml apps/vectorcraft-web/Cargo.toml
+          printf '[profile.dev.package."*"]\nopt-level = 0\n[profile.test.package."*"]\nopt-level = 0\n' > "$RUNNER_TEMP/vector-qa-profile.toml"
+          cargo --config "$RUNNER_TEMP/vector-qa-profile.toml" test -p vectorcraft-ui-egui --lib tests::script_print | tee "$RUNNER_TEMP/approved-print.log"
+          grep -F 'approved_script_jobs_keep_separate_color_and_duplex_choices ... ok' "$RUNNER_TEMP/approved-print.log"
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/pdfcraft
+          ref: df3f32dfb4c4ca711b7b4fa41cd67a5fd46af50d
+          path: fixture
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0cbb7eee4f53174f33a0d7042e27608cfa2ea879
+          path: receipt-fixture
+          persist-credentials: false
+      - name: Choose an isolated build directory on Windows
+        shell: pwsh
+        run: |
+          $disk = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 -and $_.Root -match '^[A-Za-z]:\\$' } | Sort-Object -Descending Free | Select-Object -First 1
+          "CARGO_TARGET_DIR=$(Join-Path $disk.Root "vector-print-options-$env:GITHUB_RUN_ID")" >> $env:GITHUB_ENV
+      - name: Resolve the staged app and shared receipts with the known Winprint observer
+        shell: python
+        run: |
+          import base64, json, os, pathlib, subprocess
+
+          previous = "77ade517ecb2a6ad86feb2f9983a098ad5738fc6"
+          for name in ("Cargo.toml", "apps/vectorcraft-web/Cargo.toml"):
+              manifest = pathlib.Path(name)
+              manifest.write_text(manifest.read_text(encoding="utf-8").replace(previous, os.environ["SHARED_REV"]), encoding="utf-8")
+          home = pathlib.Path(os.environ["RUNNER_TEMP"]) / "vector-options-cargo"
+          os.environ["CARGO_HOME"] = str(home)
+          host = next(line[6:] for line in subprocess.check_output(["rustc", "-vV"], text=True).splitlines() if line.startswith("host: "))
+          graph = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--filter-platform", host]))
+          for name in ("craft-print", "craft-pdf", "hayro"):
+              package, = (p for p in graph["packages"] if p["name"] == name)
+              assert package["source"].endswith("#" + os.environ["SHARED_REV"]), package["source"]
+          package, = (p for p in graph["packages"] if p["name"] == "winprint")
+          package_dir = pathlib.Path(package["manifest_path"]).parent
+          repo = pathlib.Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=package_dir, text=True).strip())
+          head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+          assert head == os.environ["WINPRINT_REV"], head
+          patch = base64.b64decode(pathlib.Path("receipt-fixture/.github/qa/receipt-winprint.patch.b64").read_bytes())
+          subprocess.run(["git", "apply", "--check"], cwd=repo, input=patch, check=True)
+          subprocess.run(["git", "apply"], cwd=repo, input=patch, check=True)
+          (home / "config.toml").write_text('[profile.dev.package."*"]\nopt-level = 0\n', encoding="utf-8")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print("CARGO_HOME=" + str(home), file=env)
+          entry = pathlib.Path("apps/vectorcraft/src/main.rs")
+          source = entry.read_text(encoding="utf-8")
+          marker = "fn main() -> std::process::ExitCode {"
+          assert source.count(marker) == 1
+          probe = '''
+              if std::env::args_os().nth(1).is_some_and(|argument| argument == "--qa-vector-print-job-options") {
+                  mod explicit_job_options {
+                      include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.github/qa/explicit-job-options.rs"));
+                  }
+                  explicit_job_options::run();
+                  return std::process::ExitCode::SUCCESS;
+              }
+          '''
+          entry.write_text(source.replace(marker, marker + probe, 1), encoding="utf-8")
+      - name: Build the normal application executable including its private print worker
+        shell: bash
+        run: cargo build --locked -p vectorcraft --bin vectorcraft
+      - name: Submit monochrome then colour to private signed v3 and v4 queues
+        shell: pwsh
+        run: ./.github/qa/prepare-explicit-job-capture.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: vectorcraft-explicit-job-captures
+          path: captured-postscript/
+          if-no-files-found: warn
+          retention-days: 7
+  inspect:
+    needs: windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: vectorcraft-explicit-job-captures
+          path: prints
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          packages: ghostscript python3-pil
+      - name: Inspect the native capture on both queues
+        run: /usr/bin/python3 .github/qa/inspect-explicit-job-capture.py prints
