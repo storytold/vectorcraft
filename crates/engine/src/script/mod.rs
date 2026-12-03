@@ -877,6 +877,9 @@ struct Host {
     palette_event: RefCell<Option<palettes::Queued>>,
     /// The run's state of the script object model (`app`).
     dom: dom::State,
+    /// While a slice runs: the documents the interface has open ([`World::docs`] of the run's
+    /// job), which a capture must not write over either. Empty between slices.
+    interface_docs: RefCell<Vec<DocState>>,
     /// The actions `app.doScript` can play.
     actions: Vec<actions::Playable>,
     /// While a palette's `update()` gives a waiting event to its palette, the actions of the run
@@ -1415,7 +1418,10 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
     // the open documents; it also reads the files the documents open when the run began link to, as the
     // person left them. A document a script's command opened gives it no file.
     let documents = s.docs.iter().filter_map(|d| d.as_person_left().and_then(|(_, path, _)| path.map(str::to_string))).collect();
-    let gate = host.disk.borrow().gate(documents, host.linked());
+    // The linked files are fixed at the run's first step, also when that step is an exact open that gets none.
+    let linked = host.linked();
+    let linked = if id == "document.open" && host.disk.borrow().exact { Default::default() } else { linked };
+    let gate = host.disk.borrow().gate(documents, linked);
     let was: Vec<(u64, RunDoc)> = s.docs.iter().map(|d| (d.uid, (d.doc.clone(), d.path.clone(), d.links_from.clone()))).collect();
     let r = crate::file_access::with_script_gate(gate, || s.execute(id, params));
     // What the command opened, changed or gave another file is not as the person left it.
@@ -1554,8 +1560,10 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     dom::after_command(host, before);
     // Style objects follow only a command that is kept.
     if crossed.is_ok() {
-        dom::see_points(host);
+        // The command stays kept when the look at its changes passes a limit, which ends the run.
+        let seen = dom::see_points(host);
         dom::after_kept_command(host);
+        seen?;
     } else {
         session.borrow_mut().script_style_trail = StyleTrail::default();
     }
@@ -2485,6 +2493,7 @@ impl Session {
             file: request.file.clone(),
             palette_event: RefCell::new(palette_event),
             dom: dom::State::new(self.documents(), heap_bytes),
+            interface_docs: RefCell::new(Vec::new()),
             actions: request.actions,
             palette_actions: RefCell::new(None),
             active_artboards: self.docs.iter().map(|d| (d.uid, dom::active_artboard(d))).collect(),
@@ -3044,6 +3053,8 @@ fn failure_frame(report: &Value) -> (String, String) {
 fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result::Result<Progress, RunError>, String> {
     let depth = std::mem::replace(&mut s.depth, 0);
     job.world.swap(s);
+    // The interface's documents are the host's to read during the slice, and the job's again after.
+    std::mem::swap(&mut job.world.docs, &mut *job.host.interface_docs.borrow_mut());
     // The run's front document draws and converts through its own profiles, and the interface's
     // again after the slice.
     s.sync_front_profiles();
@@ -3100,6 +3111,7 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     s.script_in_run = false;
     // A panic in a member that opened the fence for one command skips its own reset.
     s.script_unfenced = None;
+    std::mem::swap(&mut job.world.docs, &mut *job.host.interface_docs.borrow_mut());
     job.world.swap(s);
     s.depth = depth;
     s.sync_front_profiles();

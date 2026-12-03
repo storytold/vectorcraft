@@ -153,6 +153,7 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     }
     let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| craft::automation::dialogs::inspect(host)));
     crate::dialogs::javascript_files::show_selected(app, &mut dialogs);
+    crate::dialogs::find_replace::show_action(app, &mut dialogs);
     // The Simplify or Smooth slider over the canvas, listed first: `"top"` names a hosted dialog open with it.
     if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
         open.insert(0, strip);
@@ -1463,6 +1464,10 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if let Some(r) = crate::dialogs::script_window::dialog_method(app, method, &params) {
                 return wrap(r);
             }
+            // Find and Replace presses the button its `action` field names and stays open.
+            if let Some(r) = crate::dialogs::find_replace::dialog_method(app, ctx, method, &params) {
+                return wrap(r);
+            }
             // `ui.dialog.set {action}` answers the dialog after setting its fields: the app's own key, which the
             // framework's method does not take.
             let action = if method == "ui.dialog.set" { params.as_object_mut().and_then(|o| o.remove("action")) } else { None };
@@ -1474,6 +1479,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             };
             let pdf = app.save_pdf.as_ref().map(|open| open.id).filter(|_| method == "ui.dialog.set");
             let reply = dialogs.with(|host| {
+                // A Color Picker whose Recolor Artwork row changed while it was open refuses OK.
+                if method == "ui.dialog.confirm"
+                    && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                {
+                    return Some(Err(reason));
+                }
                 // The answer goes to the dialog the fields went to, even when setting them opens another over it.
                 if answer.is_some()
                     && params["dialog"] == "top"
@@ -1485,6 +1496,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
                 {
                     crate::dialogs::effect::normalize_set_mode(app, id, &mut params);
+                }
+                // A set with `action: confirm` on such a picker changes none of its fields.
+                if answer == Some("ui.dialog.confirm")
+                    && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                {
+                    return Some(Err(reason));
                 }
                 let sets = params.as_object().is_some_and(|o| o.keys().any(|k| k != "dialog"));
                 let set = if answer.is_none() || sets {

@@ -77,7 +77,7 @@ pub(crate) const REFLECT: &str = "reflect";
 pub(crate) const DOM_ROOTS: [&str; 4] = ["app", "activeDocument", "documents", "selection"];
 
 // Document methods that write the file they are given: https://ai-scripting.docsforadobe.dev/jsobjref/Document/
-pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "exportVariables", "saveAs"];
+pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "exportVariables", "imageCapture", "saveAs"];
 // Application methods that read the file they are given: https://ai-scripting.docsforadobe.dev/jsobjref/Application/
 pub(crate) const DOM_FILE_READS: &[&str] = &["open"];
 

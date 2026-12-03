@@ -23,7 +23,7 @@ use vectorcraft_doc::{Document, GraphDesign, GraphicStyle, ImageBlob, Node, Node
 use vectorcraft_geom::{PathData, Rect};
 
 pub use flavours::{AI, BITMAP, EMF, EPS, FILE_HEAD, Flavour, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour, is_address, names_a_picture};
-pub use flavours::{ImageRead, read_image};
+pub use flavours::{ImageRead, read_image, read_pixels};
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
@@ -320,17 +320,8 @@ impl Clipboard {
                     if let Some(bounds) = gradient_box {
                         piece.appearance.pin_gradients(bounds);
                     }
-                    piece.opacity = parent.opacity;
-                    piece.blend = parent.blend;
-                    piece.isolate = parent.isolate;
-                    piece.knockout = parent.knockout;
-                    piece.knockout_shape = parent.knockout_shape;
-                    let (mask, pixel_aligned) = (parent.extras().mask.clone(), parent.extras().pixel_aligned);
-                    {
-                        let mut extras = piece.extras_mut();
-                        extras.mask = mask;
-                        extras.pixel_aligned = pixel_aligned;
-                    }
+                    super::object::copy_transparency(&mut piece, parent);
+                    piece.extras_mut().pixel_aligned = parent.extras().pixel_aligned;
                     let link = parent
                         .extras()
                         .graphic_style
