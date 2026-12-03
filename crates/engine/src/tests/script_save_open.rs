@@ -10,6 +10,54 @@ use crate::*;
 
 const DENIED: &str = "Script file access denied";
 
+#[cfg(unix)]
+#[test]
+fn save_as_uses_the_scripts_extension_before_following_a_link() {
+    let base = folder("save-link-format");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let target = dir.join("target.vectorcraft");
+    let alias = dir.join("alias.svg");
+    std::fs::write(&target, b"keep").unwrap();
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&alias)));
+    assert!(std::fs::read_to_string(&target).unwrap().contains("<svg"));
+    assert_eq!(s.active().unwrap().format, "svg");
+    let extensionless = dir.join("no-extension");
+    std::os::unix::fs::symlink(&target, &extensionless).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&extensionless)));
+    assert!(std::fs::read_to_string(&target).unwrap().contains("<svg"));
+    assert_eq!(s.active().unwrap().format, "svg");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_save_rejects_directory_sidecars_before_replacing_the_main_file() {
+    for (format, options) in [("vectorcraft", json!({"separateArtboards": true})), ("eps", json!({"useArtboards": true}))] {
+        let base = folder(&format!("save-directory-{format}"));
+        let mut s = session(&base);
+        let dir = data_folder(&mut s, &base);
+        s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+        let path = dir.join(format!("art.{format}"));
+        let mut params = options;
+        params["path"] = json!(path.to_string_lossy());
+        params["format"] = json!(format);
+        let saved = s.execute("file.saveAs", &params).unwrap();
+        let sidecar = PathBuf::from(saved["files"].as_array().unwrap().last().unwrap().as_str().unwrap());
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::create_dir(&sidecar).unwrap();
+        let marker = sidecar.join("keep");
+        std::fs::write(&marker, b"sidecar").unwrap();
+        std::fs::write(&path, b"main").unwrap();
+        let e = s.execute("file.saveAs", &params).unwrap_err().to_string();
+        assert!(e.contains("not a file"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"main");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"sidecar");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 /// A test's folder, removed when the test ends, a failed assertion included. A read-only file in
 /// it, which Windows does not delete, is made writable first when the first removal fails.
 struct Workspace(PathBuf);
@@ -173,6 +221,58 @@ fn save_as_export_file_and_open_write_and_read_where_the_script_may() {
     assert!(dir.join("e.JPG").is_file() && !dir.join("e.JPG.jpg").exists(), "a name that ends with the extension keeps it");
     assert!(std::fs::read(dir.join("f.svgz")).unwrap().starts_with(&[0x1f, 0x8b]));
     assert_eq!(s.documents().len(), 2);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn scripted_file_writes_log_command_warnings() {
+    for (method, extension, call) in [("saveAs", "pdf", "d.saveAs(file)"), ("exportFile", "png", "d.exportFile(file, ExportType.PNG24)")] {
+        let base = folder(&format!("warning-{method}"));
+        let mut s = session(&base);
+        let dir = data_folder(&mut s, &base);
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        super::menucmds::place_undecodable_png(&mut s);
+        let path = dir.join(format!("output.{extension}"));
+        let out = run(&mut s, &base, &format!("Folder.userData; var d = app.activeDocument, file = new File({}); {call};", quoted(&path))).unwrap();
+        assert!(path.is_file(), "{method}");
+        let prefix = format!("{method}: ");
+        let lines = out["console"]["lines"].as_array().unwrap();
+        assert!(lines.iter().filter_map(Value::as_str).any(|s| s.starts_with(&prefix) && s.contains("couldn't be decoded")), "{method}: {out}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[test]
+fn open_does_not_inherit_an_existing_documents_link_permission() {
+    let base = folder("inherited-link");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let linked = base.join("outside/linked.png");
+    std::fs::write(&linked, super::links::png(2, 2, [255, 0, 0])).unwrap();
+    s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+    s.execute("file.place", &json!({"path": linked.to_string_lossy(), "link": true})).unwrap();
+    let href = linked.to_string_lossy().replace('\\', "/").replace('&', "&amp;").replace('<', "&lt;").replace('\'', "&apos;");
+    let page = dir.join("page.svg");
+    std::fs::write(
+        &page,
+        format!("<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='20' height='20'><image width='10' height='10' xlink:href='{href}'/></svg>"),
+    )
+    .unwrap();
+    let capture = dir.join("existing.png");
+    logged(
+        &mut s,
+        &base,
+        &format!("Folder.userData; app.activeDocument.imageCapture(new File({})); app.open(new File({}));", quoted(&capture), quoted(&page)),
+    );
+    let pixels = image::open(&capture).unwrap().to_rgb8();
+    assert!(pixels.pixels().any(|p| p.0 == [255, 0, 0]), "existing art can still read its linked image");
+    let mut images = vec![];
+    s.active().unwrap().doc.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            images.push((im.width, im.height, im.link.as_ref().is_some_and(|l| l.hash.is_some())));
+        }
+    });
+    assert_eq!(images, [(64, 64, false)], "the new document cannot read the inherited link");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -578,9 +678,9 @@ fn an_autocad_export_writes_a_dxf_with_its_options() {
              var o = new ExportOptionsAutoCAD(); vc.log([o.typename, o.exportFileFormat, o.version, ExportType.AUTOCAD === ExportType.AutoCAD]);\n\
              try {{ d.exportFile(new File(dir + '/w'), ExportType.AutoCAD, o); }} catch (e) {{ vc.log(String(e)); }}\n\
              o.exportFileFormat = AutoCADExportFileFormat.DXF; o.version = AutoCADCompatibility.AutoCADRelease15;\n\
-             o.unit = AutoCADUnit.Inches; o.unitScaleRatio = 25.4; o.colors = AutoCADColors.Max256Colors; o.rasterFormat = AutoCADRasterFormat.JPEG;\n\
+             o.unit = AutoCADUnit.Inches; o.unitScaleRatio = 1000; o.colors = AutoCADColors.Max256Colors; o.rasterFormat = AutoCADRasterFormat.JPEG;\n\
              d.exportFile(new File(dir + '/a'), ExportType.AutoCAD, o);\n\
-             o.unitScaleRatio = 1; d.exportFile(new File(dir + '/b.DXF'), ExportType.AUTOCAD, o);\n\
+             o.unitScaleRatio = 100; d.exportFile(new File(dir + '/b.DXF'), ExportType.AUTOCAD, o);\n\
              o.unit = AutoCADUnit.Picas; d.exportFile(new File(dir + '/p'), ExportType.AutoCAD, o);\n\
              var u = new ExportOptionsAutoCAD(); u.exportFileFormat = AutoCADExportFileFormat.DXF; u.version = undefined; d.exportFile(new File(dir + '/u'), ExportType.AutoCAD, u);\n\
              d.exportFile(new File(dir + '/c'), ExportType.AutoCAD, {{typename: 'ExportOptionsAutoCAD', exportFileFormat: AutoCADExportFileFormat.DXF, version: undefined}});"
@@ -594,7 +694,8 @@ fn an_autocad_export_writes_a_dxf_with_its_options() {
     assert!(!dir.join("b.DXF.dxf").exists(), "a name that ends with the extension keeps it");
     assert_eq!(dxf_header(&a, "$ACADVER").as_deref(), Some("AC1015"), "AutoCADRelease15 is the 2000 format");
     assert_eq!(dxf_header(&b, "$INSUNITS").as_deref(), Some("1"), "inches, one drawing unit each");
-    assert!(dxf_widest(&a) > dxf_widest(&b) * 20.0, "unitScaleRatio scales the drawing: {} and {}", dxf_widest(&a), dxf_widest(&b));
+    // The DXF writes six decimals.
+    assert!((dxf_widest(&a) - dxf_widest(&b) * 10.0).abs() < 1e-4, "unitScaleRatio scales the drawing: {} and {}", dxf_widest(&a), dxf_widest(&b));
     for name in ["c.dxf", "u.dxf"] {
         let dxf = std::fs::read_to_string(dir.join(name)).unwrap();
         assert_eq!(dxf_header(&dxf, "$ACADVER").as_deref(), Some("AC1024"), "{name}: an option left out or undefined is AutoCADRelease24");
@@ -603,6 +704,34 @@ fn an_autocad_export_writes_a_dxf_with_its_options() {
     }
     let p = std::fs::read_to_string(dir.join("p.dxf")).unwrap();
     assert!(dxf_widest(&p) > dxf_widest(&b) * 5.0, "a pica is a sixth of an inch: {} and {}", dxf_widest(&p), dxf_widest(&b));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// `unitScaleRatio` is a percentage: 100 writes the drawing at the size an option left out gives,
+/// and 200 writes it twice as wide.
+#[test]
+fn an_autocad_unit_scale_ratio_is_a_percentage() {
+    let base = folder("autocad-ratio");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let d = quoted(&dir);
+    logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var dir = {d}, d = app.documents.add(DocumentColorSpace.RGB, 200, 100);\n\
+             vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}});\n\
+             var o = new ExportOptionsAutoCAD(); o.exportFileFormat = AutoCADExportFileFormat.DXF;\n\
+             d.exportFile(new File(dir + '/n'), ExportType.AutoCAD, o);\n\
+             o.unitScaleRatio = 100; d.exportFile(new File(dir + '/h'), ExportType.AutoCAD, o);\n\
+             o.unitScaleRatio = 200; d.exportFile(new File(dir + '/t'), ExportType.AutoCAD, o);\n\
+             vc.log(1);"
+        ),
+    );
+    let width = |name: &str| dxf_widest(&std::fs::read_to_string(dir.join(name)).unwrap());
+    let (n, h, t) = (width("n.dxf"), width("h.dxf"), width("t.dxf"));
+    assert!((h - n).abs() < 1e-6, "100 is full size: {h} and {n}");
+    assert!((t - 2.0 * n).abs() < 1e-5, "200 is twice the size: {t} and {n}");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -1070,6 +1199,12 @@ fn bad_arguments_are_refused_with_an_error() {
                 "var o = new ExportOptionsAutoCAD(); o.exportFileFormat = AutoCADExportFileFormat.DXF; o.unitScaleRatio = 2000; app.activeDocument.exportFile({f}, ExportType.AutoCAD, o);"
             ),
             "at most 1000",
+        ),
+        (
+            format!(
+                "var o = new ExportOptionsAutoCAD(); o.exportFileFormat = AutoCADExportFileFormat.DXF; o.unitScaleRatio = 0.00001; app.activeDocument.exportFile({f}, ExportType.AutoCAD, o);"
+            ),
+            "ExportOptionsAutoCAD.unitScaleRatio must be at least 0.0001",
         ),
         (
             format!(

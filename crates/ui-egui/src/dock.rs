@@ -1,19 +1,23 @@
 //! Panel bodies: what the dock area ([`crate::panel_docking`]) draws inside a docked, floating or
 //! flyout panel.
 
-use craft::ui::contract::{Props as _, Scroll, ShowContainer as _};
+use craft::ui::contract::{MemoProps, MemoView, Props as _, Scroll, ShowContainer as _};
 use craft::ui::layout_components::Stack;
 use egui::Ui;
 
 use crate::state::DockTab;
 use crate::{VectorcraftApp, panels};
 
+/// The panels whose bodies show in a `MemoView` ([`memoized`]): a frame that changes none of what [`BodyInputs`] holds
+/// replays the body instead of running it again.
+const MEMOIZED: [&str; 8] = ["appearance", "character", "color", "gradient", "layers", "paragraph", "stroke", "swatches"];
+
 /// Panel `id`'s contents in the room its group gives it; content taller than the group scrolls in
 /// the group's body.
 pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     match DockTab::from_id(id) {
         Some(DockTab::Properties) => panels::properties::show(app, ui),
-        Some(DockTab::Layers) => panels::layers::show(app, ui),
+        Some(DockTab::Layers) => memoized(app, ui, id, layers_body),
         Some(DockTab::Libraries) => panels::libraries(app, ui),
         None if matches!(
             id,
@@ -36,8 +40,340 @@ pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         {
             // These panels lay out forms. Collection panels own their scrolling viewport
             // and reserve their own footer outside it.
-            Stack::new().id_salt(id).fill().scroll(Scroll::vertical()).show(ui, |ui, _| panels::show_icon_panel(app, ui, id));
+            Stack::new().id_salt(id).fill().scroll(Scroll::vertical()).show(ui, |ui, _| memoized(app, ui, id, icon_panel_body));
         }
-        None => panels::show_icon_panel(app, ui, id),
+        None => memoized(app, ui, id, icon_panel_body),
+    }
+}
+
+/// The Layers panel's body.
+fn layers_body(p: &mut BodyProps<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::count_run();
+    panels::layers::show(p.app, ui);
+}
+
+/// An icon panel's body.
+fn icon_panel_body(p: &mut BodyProps<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::count_run();
+    panels::show_icon_panel(p.app, ui, p.id);
+}
+
+/// Shows panel `id`'s `body`: in a `MemoView` keyed on [`BodyInputs`] for a panel in [`MEMOIZED`], directly for any
+/// other. What the body picks it carries out on the app in the run that picks it: a view runs in every pass the pointer
+/// or the focus engages it.
+fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyProps<'_>, &mut Ui)) {
+    #[cfg(test)]
+    let memoized = MEMOIZED.contains(&id) && !tests::shown_directly();
+    #[cfg(not(test))]
+    let memoized = MEMOIZED.contains(&id);
+    let inputs = memoized.then(|| BodyInputs::of(app, ui.ctx(), id));
+    let mut props = BodyProps { app, id, inputs };
+    if !memoized {
+        body(&mut props, ui);
+        return;
+    }
+    let _ = MemoView::new(("panel-body", id), props, body).shown_out_of_view().show(ui);
+}
+
+/// What a panel body shows: the app, read through [`BodyInputs`].
+#[derive(MemoProps)]
+struct BodyProps<'a> {
+    #[memo_props(covered_by = "inputs", reason = "the bodies read the app only where BodyInputs follows it")]
+    app: &'a mut VectorcraftApp,
+    /// The panel's id.
+    id: &'a str,
+    /// `None` for a body shown directly.
+    inputs: Option<BodyInputs>,
+}
+
+/// What can change a panel body from outside it: the active document's edits, selection and view (its revision), the
+/// documents open, every command run (panel menus, shortcuts, other panels and dialogs, and the commands a tool runs on
+/// the session), a gesture's previews, the active tool and its
+/// options (the Type tool's text selection), the fill or stroke in front, a font preview, the fonts and plug-ins
+/// installed, the interface language, and panel settings shared with dialogs and popovers.
+#[derive(MemoProps)]
+struct BodyInputs {
+    /// The active document's uid and revision.
+    document: Option<(u64, u64)>,
+    /// How many documents are open.
+    documents: usize,
+    /// How many commands the app has run.
+    commands: u64,
+    /// How many commands the session journaled, and how many times it rewrote its journal: a tool runs its commands
+    /// on the session without the app (the Gradient tool's click on a stop).
+    journal: (usize, u64),
+    /// The active tool.
+    tool: &'static str,
+    /// The active tool's options, as JSON.
+    tool_options: String,
+    /// Whether the fill is in front of the stroke.
+    fill_active: bool,
+    /// The options replaced by the Layers Panel Options dialog's OK callback.
+    #[memo_props(hash = "the Layers panel's saved display options")]
+    layers_options: panels::layers::PanelOptions,
+    /// The Color panel's settings, also edited by the paint chip's Color Mixer popover.
+    color_options: craft::color_ui::ui::ColorPanelState,
+    /// Options shared with the Stroke popover, including the last disabled dash pattern.
+    stroke_options: (bool, bool, Option<(Vec<f64>, bool)>),
+    /// The browser state shared with a paint chip's Swatches popover. `None` for every panel but Swatches: no other
+    /// body reads it.
+    swatches: Option<panels::swatches::BodyInputs>,
+    /// Whether the Swatches footer's library button is pressed. `None` for every panel but Swatches.
+    swatch_libraries_open: Option<bool>,
+    /// Whether a font preview shows in the document.
+    font_preview: bool,
+    /// While a gesture previews its edit (a scrubbed field, a drag on the canvas) or a tool computes its edit, the
+    /// pass: a preview can change what new art takes without a command, so the bodies run in every pass until it ends.
+    live: Option<u64>,
+    /// The fonts and hyphenation exceptions ([`vectorcraft_text::layout_inputs`]).
+    fonts: u64,
+    /// The plug-ins installed.
+    plugins: u64,
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+}
+
+impl BodyInputs {
+    /// The inputs of panel `id`'s body.
+    fn of(app: &VectorcraftApp, ctx: &egui::Context, id: &str) -> Self {
+        let swatches = id == "swatches";
+        let live = app.session.active().is_some_and(|d| d.interaction.is_some()) || app.session.tool_waiting();
+        BodyInputs {
+            live: live.then(|| ctx.cumulative_pass_nr()),
+            document: app.session.active().map(|d| (d.uid, d.revision)),
+            documents: app.session.documents().len(),
+            commands: app.run_count,
+            journal: (app.session.journal.len(), app.session.journal.rewrites()),
+            tool: app.session.tool_id(),
+            tool_options: app.session.tool_options().to_string(),
+            fill_active: app.session.fill_active,
+            layers_options: app.ui.layers_panel.clone(),
+            color_options: app.ui.color_panel,
+            stroke_options: (app.ui.stroke_panel.hide_options, app.ui.stroke_panel.scale_linked, app.ui.stroke_panel.dash_last.clone()),
+            swatches: swatches.then(|| panels::swatches::BodyInputs::of(app)),
+            swatch_libraries_open: swatches.then(|| panels::library_panel::any_open::<panels::swatches::SwatchLibraries>(&app.ui)),
+            font_preview: app.font_preview_owner.is_some(),
+            fonts: vectorcraft_text::layout_inputs(),
+            plugins: vectorcraft_plugins::registry::revision(),
+            lang: crate::i18n::current(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use egui::Ui;
+    use serde_json::json;
+    use vectorcraft_engine::Session;
+
+    use crate::VectorcraftApp;
+    use crate::tests::panel_harness::Panel;
+
+    thread_local! {
+        /// How many times this thread ran a panel body.
+        static BODY_RUNS: Cell<u64> = const { Cell::new(0) };
+        /// This thread shows the memoized bodies directly, outside their `MemoView`s.
+        static DIRECT: Cell<bool> = const { Cell::new(false) };
+        /// The panel [`draw`] shows.
+        static SHOWN: RefCell<&'static str> = const { RefCell::new("") };
+    }
+
+    pub(super) fn count_run() {
+        BODY_RUNS.with(|n| n.set(n.get() + 1));
+    }
+
+    fn runs() -> u64 {
+        BODY_RUNS.with(Cell::get)
+    }
+
+    pub(super) fn shown_directly() -> bool {
+        DIRECT.with(Cell::get)
+    }
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+        super::panel_body(app, ui, SHOWN.with(|s| *s.borrow()));
+    }
+
+    /// Panel `id` over a document with a rectangle selected, after its first frames.
+    fn panel(id: &'static str) -> Panel {
+        SHOWN.with(|s| *s.borrow_mut() = id);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        let mut panel = Panel::new(app, draw);
+        panel.frame();
+        panel.frame();
+        panel
+    }
+
+    /// How many times `frames` frames run the body.
+    fn runs_in(panel: &mut Panel, frames: usize) -> u64 {
+        let before = runs();
+        for _ in 0..frames {
+            panel.frame();
+        }
+        runs() - before
+    }
+
+    /// Frames that change nothing replay the Color panel's body. A fill set by a command run elsewhere runs it again,
+    /// and its Hex field shows the new color; so does the fill or stroke brought to the front without a command, as
+    /// the Contextual Task Bar does.
+    #[test]
+    fn idle_frames_replay_the_color_panel() {
+        let mut panel = panel("color");
+        assert_eq!(runs_in(&mut panel, 10), 0, "idle frames replay the Color panel");
+        panel.app().run("paint.setFill", json!({"color": "#336699"})).unwrap();
+        assert!(runs_in(&mut panel, 2) > 0, "a new fill runs the Color panel again");
+        assert!(panel.shows_value_with(|v| v.eq_ignore_ascii_case("336699")), "and it shows the fill: {:?}", panel.values());
+        assert_eq!(runs_in(&mut panel, 10), 0, "the frames after replay it again");
+        let active = panel.app().session.fill_active;
+        panel.app().session.fill_active = !active;
+        assert!(runs_in(&mut panel, 2) > 0, "the other well brought to the front runs the Color panel again");
+    }
+
+    /// Frames that change nothing replay the Layers panel's body, and a new object, drawn by a command run elsewhere,
+    /// runs it again and adds a row.
+    #[test]
+    fn idle_frames_replay_the_layers_panel() {
+        let mut panel = panel("layers");
+        assert_eq!(runs_in(&mut panel, 10), 0, "idle frames replay the Layers panel");
+        let rows = panel.texts().len();
+        panel.app().run("shape.ellipse", json!({"x": 80, "y": 80, "width": 40, "height": 40})).unwrap();
+        assert!(runs_in(&mut panel, 2) > 0, "a new object runs the Layers panel again");
+        assert!(panel.texts().len() > rows, "and it shows a row for it");
+        // The panel runs while it reveals the new row.
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "once the row is revealed, the frames after replay it again");
+    }
+
+    /// Replacing the options outside app.run, as the dialog's OK callback does, refreshes an idle body.
+    #[test]
+    fn layers_options_changed_by_a_dialog_refresh_the_body() {
+        let mut panel = panel("layers");
+        panel.app().run("ui.layersExpand", json!({"open": true})).unwrap();
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "the Layers panel has settled");
+        let texts = panel.texts();
+        assert!(texts.iter().any(|(text, _)| text.contains("Rectangle")), "the object row shows: {texts:?}");
+        let before = super::BodyInputs::of(&panel.app(), panel.ctx(), "layers");
+        let options = panel.app().ui.layers_panel.clone();
+        panel.app().ui.layers_panel = crate::panels::layers::PanelOptions { layers_only: true, ..options };
+        let after = super::BodyInputs::of(&panel.app(), panel.ctx(), "layers");
+        assert_eq!((after.document, after.commands, after.journal), (before.document, before.commands, before.journal));
+        assert!(runs_in(&mut panel, 2) > 0, "the options run the body again without a command");
+        assert!(!panel.texts().iter().any(|(text, _)| text.contains("Rectangle")), "Show Layers Only hides the object row");
+        assert_eq!(runs_in(&mut panel, 10), 0, "the updated body replays again");
+    }
+
+    /// The Color Mixer can change display units without changing a paint or running a command.
+    #[test]
+    fn color_options_changed_in_a_popover_refresh_the_body() {
+        let mut panel = panel("color");
+        assert_eq!(runs_in(&mut panel, 10), 0, "the Color panel has settled");
+        let values = panel.values();
+        let percent = panel.app().ui.color_panel.rgb_percent;
+        panel.app().ui.color_panel.rgb_percent = !percent;
+        assert!(runs_in(&mut panel, 2) > 0, "shared Color Mixer settings run the body again");
+        assert_ne!(panel.values(), values, "the RGB fields show the new units");
+        assert_eq!(runs_in(&mut panel, 10), 0, "the updated body replays again");
+    }
+
+    /// A Swatches popover's find field filters the docked browser too, without a command.
+    #[test]
+    fn swatches_filter_changed_in_a_popover_refreshes_the_body() {
+        let mut panel = panel("swatches");
+        panel.app().run("swatch.new", json!({"name": "Memo swatch", "color": "#336699"})).unwrap();
+        panel.app().ui.swatches_panel.show_find = true;
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "the Swatches panel has settled");
+        panel.app().ui.swatches_panel.state.browser.filter = "No matching swatch".into();
+        assert!(runs_in(&mut panel, 2) > 0, "the shared filter runs the body again");
+        assert!(panel.shows_value_with(|v| v == "No matching swatch"), "the find field shows the new filter");
+        assert_eq!(runs_in(&mut panel, 10), 0, "the updated body replays again");
+    }
+
+    /// Only the Swatches body reads the swatch browser, so a filter changed in a popover replays the Color panel.
+    #[test]
+    fn swatches_filter_does_not_run_the_color_panel() {
+        let mut panel = panel("color");
+        assert_eq!(runs_in(&mut panel, 10), 0, "the Color panel has settled");
+        let inputs = super::BodyInputs::of(&panel.app(), panel.ctx(), "color");
+        assert!(inputs.swatches.is_none() && inputs.swatch_libraries_open.is_none(), "the Color body's inputs hold no swatch state");
+        panel.app().ui.swatches_panel.state.browser.filter = "No matching swatch".into();
+        assert_eq!(runs_in(&mut panel, 10), 0, "the swatch filter replays the Color panel");
+    }
+
+    /// The Stroke popover changes linked arrowhead scales without a command.
+    #[test]
+    fn stroke_options_changed_in_a_popover_refresh_the_body() {
+        let mut panel = panel("stroke");
+        assert_eq!(runs_in(&mut panel, 10), 0, "the Stroke panel has settled");
+        let linked = panel.app().ui.stroke_panel.scale_linked;
+        panel.app().ui.stroke_panel.scale_linked = !linked;
+        assert!(runs_in(&mut panel, 2) > 0, "shared Stroke popover settings run the body again");
+        assert_eq!(panel.toggled("Make all settings the same"), Some(craft::behavior::Mixed::Same(!linked)));
+        // The link toggle runs the panel while its animation finishes.
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "the updated body replays again");
+    }
+
+    /// A stop selected by a command the session runs without the app, as the Gradient tool's click on a stop does,
+    /// runs the Gradient panel again.
+    #[test]
+    fn a_stop_selected_on_the_canvas_runs_the_gradient_panel() {
+        let mut panel = panel("gradient");
+        let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+        panel.app().run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+        panel.app().run("gradient.selectStop", json!({"index": 0})).unwrap();
+        assert!(runs_in(&mut panel, 2) > 0, "a new fill runs the Gradient panel");
+        // The panel runs while the controls the gradient brought in finish their animations.
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "idle frames replay the Gradient panel");
+        panel.app().session.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+        assert!(runs_in(&mut panel, 2) > 0, "a stop selected through the session runs the Gradient panel again");
+    }
+
+    /// A stroke weight scrubbed outside the Stroke panel with nothing selected previews what new art takes, without a
+    /// command or a new document revision: the panel runs in every frame of the gesture and shows the weight.
+    #[test]
+    fn a_weight_scrubbed_elsewhere_runs_the_stroke_panel() {
+        let mut panel = panel("stroke");
+        panel.app().run("select.none", json!({})).unwrap();
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "idle frames replay the Stroke panel");
+        let scrub = |panel: &mut Panel, weight: f64| {
+            let mut app = panel.app();
+            crate::panels::live_run(&mut app, "Stroke Weight", "stroke.set", json!({"weight": weight}), crate::panels::Live::Dragging);
+        };
+        for weight in [6.0, 7.0] {
+            scrub(&mut panel, weight);
+            assert!(runs_in(&mut panel, 1) > 0, "a frame of the gesture at {weight} pt runs the Stroke panel");
+        }
+        assert!(panel.shows_value_with(|v| v.starts_with('7')), "the panel shows the 7 pt weight: {:?}", panel.values());
+    }
+
+    /// The texts `id`'s body paints after idle frames, shown in its `MemoView` or, with `direct`, directly.
+    fn texts(id: &'static str, direct: bool) -> Vec<(String, egui::Rect)> {
+        DIRECT.with(|d| d.set(direct));
+        let mut panel = panel(id);
+        panel.frame();
+        let texts = panel.texts();
+        DIRECT.with(|d| d.set(false));
+        texts
+    }
+
+    /// A body shown in its `MemoView` lands where the same body shown directly does: a form panel in its scrolling
+    /// stack, a collection panel that fills its room, and the Layers tab.
+    #[test]
+    fn memoized_bodies_land_where_direct_ones_do() {
+        for id in ["stroke", "gradient", "layers"] {
+            let direct = texts(id, true);
+            assert!(!direct.is_empty(), "{id} paints text");
+            assert_eq!(texts(id, false), direct, "the memoized {id} body lands where the direct one does");
+        }
     }
 }

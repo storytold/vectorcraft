@@ -57,7 +57,7 @@ pages describe it.
   and ranges, showing the 3D effect of the first selected object (its own effects first, then those of its fills
   and strokes). A changed setting goes to the 3D effect of each selected object whose effect takes that setting;
   other effects and objects without a 3D effect do not change. A setting the selected 3D effects hold with
-  different values shows its default with its reset dot filled; a checkbox shows a dash instead, and a mixed
+  different values has its reset dot filled; a number is shown blank, a checkbox shows a dash, and a mixed
   Shading leaves the light settings available. Its reset dot, a choice from its menu or a click on its checkbox
   (which turns a mixed one on) sets it on all of them; a typed or dragged number sets it when it differs from the
   default shown. Other changes leave it as each effect has it.
@@ -91,7 +91,9 @@ pages describe it.
   can be exported. Adding the assets is one undo step; when every one of the objects is an asset already, nothing is
   recorded and their assets are selected again.
 - The Lighting tab also holds the Shadows switch and its settings ([Shadows](#shadows)). The Materials tab holds
-  the Graphics ([Graphics](#graphics)); base materials and ray-traced rendering are not built (see below). The
+  the base material's Properties, Roughness and Metallic ([Material properties](#material-properties)), and the
+  Graphics ([Graphics](#graphics)); Adobe Substance materials, adding and deleting materials, and ray-traced
+  rendering are not built (see below). The
   rotation and light rings on the artboard are part of the options dialog only. The panel's Lighting tab has the
   lighting widget instead ([Lighting widget](#lighting-widget)).
 
@@ -528,6 +530,46 @@ Our reading:
 - Canvas, SVG and PDF exports draw the shadow, the art's bounds take it in (with its blur), and Expand Appearance
   keeps it below the faces: a hard shadow as a path, a blurred one as an image. Extrude & Bevel (Classic), Revolve (Classic) and Rotate (Classic) have no shadow.
 
+## Material properties
+
+The public [3D and Materials panel options](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/3d-materials-panel-options.html)
+page lists Properties on the Materials tab, which set how rough and how metallic a surface is, each from 0 to 1.
+In VectorCraft the Materials tab of the 3D and Materials panel shows them under **Properties** as two sliders,
+**Roughness** and **Metallic**, for Extrude & Bevel, Revolve, Inflate and the Plane type (Rotate). Each change is
+one undo step and applies to every selected 3D object. A Roughness or Metallic the selected objects hold with
+different values is shown blank with its reset dot filled, as the panel's other mixed numbers are. A typed or
+dragged value or a reset sets it on all of them, and each object keeps its own value of the other property.
+The 3D (Classic) effects have no material.
+
+These rules are VectorCraft's own:
+
+- The defaults are Roughness 1 and Metallic 0. With them the surface is drawn exactly as before Roughness and
+  Metallic existed.
+- Any other material is shaded with the metallic-roughness BRDF of
+  [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) (Appendix B) for each
+  light, and with the split-sum approximation of the same BRDF for a gray studio environment, scaled by Ambient
+  Light. A lower Roughness makes a smaller, brighter highlight. A higher Metallic tints the reflected light with
+  the paint and takes away the diffuse light, so a metal of Metallic 1 shows only reflected light.
+- The light the surface reflects is screened over each face as a vector gradient ramp (one gray ramp, or one ramp
+  per color channel under colored lights). The paint itself is shaded in RGB, as under colored lights. On a
+  bevel whose bands turn by less than 60 degrees, the highlight takes the normals the bands share at their edges,
+  so neighboring bands meet without a step. Each smoothed band draws as two triangles, taking the light at all
+  four corners even with perspective or twist. A bevel too complex to split within the face limit keeps one facet
+  per band.
+- Graphics wrapped around a side, or on Inflate's front and back, lie under the highlight of the face they are
+  drawn on. Graphics on Extrude & Bevel's caps and on the Plane type take the cap's mean reflected light in their
+  own colors, keeping their opacity.
+- A gradient with transparent stops keeps its transparency: the surface is drawn opaque under one opacity mask of
+  the gradient's coverage, and the highlight lies under the same mask. A surface painted with a pattern, and the
+  graphics on its caps, take no highlight.
+- Next to the default, the step is measured on a revolved rectangle under the default light: at Roughness 0.99 a
+  face's brightness changes by at most 0.0226 and the screened highlight is at most 0.0119; at Metallic 0.01 they are
+  0.0284 and 0.0118.
+- Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
+  `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). OBJ has no such factors.
+- Without Shading (`shade` false) the material has no effect. In Wireframe mode the material does not change the
+  drawn edges, and Export 3D Object still writes its factors.
+
 ## Graphics
 
 The public [Map artworks on 3D object](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/map-artwork-on-3d-objects.html)
@@ -701,6 +743,10 @@ default 0). Other keys, values out of range and graphics on the other 3D effects
 All four take `render` ([3D and Materials panel](#3d-and-materials-panel)): an object whose `mode` is `shaded` (the
 default) or `wireframe`. A `render` that is not an object, a key other than `mode`, another mode, and `render` on
 the 3D (Classic) effects are rejected before editing.
+All four take `material` ([Material properties](#material-properties)): an object with `roughness` (0..1, default
+1) and `metallic` (0..1, default 0); a key left out takes its default. A `material` that is not an object, another
+key, a value that is not a number from 0 to 1, and `material` on the 3D (Classic) effects are rejected before
+editing.
 
 ## What differs from the public documentation
 
@@ -709,11 +755,12 @@ and [Create 3D objects](https://helpx.adobe.com/illustrator/desktop/special-effe
 pages, and the archived Extrude & Bevel option list (depth 0–2,000, cap on/off, bevel height, bevel extent in or
 out, perspective). No Adobe software, assets, presets or bevel shapes were used.
 
-- **Materials** (base and Adobe Substance), shadows of lights after the first, and
+- **Adobe Substance materials**, adding and deleting materials, shadows of lights after the first, and
   **ray-traced rendering** are not built: shading uses directional lights, in the paint of the fill or stroke the
-  solid is built for ([Fills and strokes](#fills-and-strokes)), and only the first light casts a shadow
-  ([Shadows](#shadows)). Graphics map onto planar faces, Extrude & Bevel's side as one surface unrolled flat, and
-  Revolve's side and Inflate's puffed front and back only ([Graphics](#graphics)).
+  solid is built for ([Fills and strokes](#fills-and-strokes)), with the base material's Roughness and Metallic
+  ([Material properties](#material-properties)), and only the first light casts a shadow ([Shadows](#shadows)).
+  Graphics map onto planar faces, Extrude & Bevel's side as one surface unrolled flat, and Revolve's side and
+  Inflate's puffed front and back only ([Graphics](#graphics)).
 - The bevel shapes and their names are our own. Custom bevels come from VectorCraft's own bevels file
   ([Custom bevels](#custom-bevels)) and are cut into straight lines.
 - Visibility is a painter's algorithm: faces of a closed solid turned away are left out, and the rest are drawn

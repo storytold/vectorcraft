@@ -309,7 +309,14 @@ fn layer_z_position(h: &Host, a: &[Data]) -> Answer {
 
 fn layer_has_selected(h: &Host, a: &[Data]) -> Answer {
     let (doc, id) = this_layer(h, a)?;
-    Ok(Data::Bool(with_doc(h, doc, |_, st| st.selection.objects.iter().any(|o| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id))))))
+    let selected = with_doc(h, doc, |_, st| {
+        // The scan is charged by every selected object it looks at.
+        let objects = &st.selection.objects;
+        let found = objects.iter().position(|o| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id)));
+        h.charge_call(found.map_or(objects.len(), |i| i + 1) as u64)?;
+        Ok::<_, HostError>(found.is_some())
+    })?;
+    Ok(Data::Bool(selected))
 }
 
 /// Collects visible, unlocked art through non-template sublayers, bottom first, and counts every
@@ -336,7 +343,7 @@ fn collect_editable_art(n: &crate::doc::Node, out: &mut Vec<NodeId>) -> u64 {
 fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "hasSelectedArtwork")?;
     let (doc, id) = this_layer(h, a)?;
-    let (ids, over) = with_doc(h, doc, |_, st| {
+    let (ids, over) = with_doc(h, doc, |s, st| {
         let inside = |o: &NodeId| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id));
         let selected = &st.selection.objects;
         h.charge_call(selected.len() as u64)?;
@@ -349,10 +356,31 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
         // The walk is charged by every node it looks at, hidden and locked ones included, whether
         // or not anything is added.
         h.charge_call(count)?;
+        // While an object is isolated, the art that holds it is replaced by the isolated object,
+        // or by what an isolated group or other container holds, as Select All takes it.
+        let isolated = st.isolation.and_then(|i| st.doc.node(i));
+        let path = isolated.and_then(|c| st.doc.ancestry(c.id)).unwrap_or_default();
+        let editable = path.iter().all(|i| st.doc.node(*i).is_some_and(|n| n.visible && !n.locked && !n.is_template()));
+        let mut candidates = Vec::with_capacity(art.len());
+        for o in art {
+            match isolated {
+                Some(_) if path.contains(&o) && !editable => {}
+                Some(c) if path.contains(&o) && c.is_container() => {
+                    // The same walk as the layer's, through any sublayer the container holds.
+                    let visited = collect_editable_art(c, &mut candidates);
+                    h.charge_call(visited)?;
+                }
+                Some(c) if path.contains(&o) => candidates.push(c.id),
+                _ => candidates.push(o),
+            }
+        }
         let mut have: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
         let mut ids = Vec::new();
-        for o in art {
-            if have.contains(&o) || !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o) {
+        for o in candidates {
+            if have.contains(&o)
+                || !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o)
+                || (s.guides_locked() && crate::is_guide_path(&st.doc, o))
+            {
                 continue;
             }
             // Only art that would be added counts toward the limit.
@@ -1045,17 +1073,25 @@ fn group_clipped(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `clipped = true`: the group's topmost object becomes its clipping path; `false` releases the
-/// clipping mask. The group keeps its id either way.
+/// clipping mask. The group keeps its id either way. A hidden or locked topmost object is refused
+/// before it loses its paint.
 fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "clipped")?;
     let item = this_item_of(h, a, "GroupItem")?;
-    let (now, ok) = with_doc(h, item.doc, |_, st| (st.doc.node(item.id).is_some_and(crate::doc::Node::clips), editable(&st.doc, item.id)));
+    let (now, ok, top) = with_doc(h, item.doc, |_, st| {
+        let d = &st.doc;
+        let top = d.node(item.id).and_then(|n| n.children()).and_then(|c| c.iter().rev().find(|c| !c.is_ruler_guide())).map(|c| c.id);
+        (d.node(item.id).is_some_and(crate::doc::Node::clips), editable(d, item.id), top.filter(|t| !editable(d, *t)))
+    });
     if now == on {
         return Ok(Data::Undefined);
     }
     super::refuse_protected_edit(h, item)?;
     if !ok {
         return Err(HostError::Error(format!("Cannot change GroupItem {}: it is hidden or locked", item.id.0)));
+    }
+    if let Some(t) = top.filter(|_| on) {
+        return Err(HostError::Error(format!("Cannot clip GroupItem {}: its topmost object {} is hidden or locked", item.id.0, t.0)));
     }
     on_doc(h, item.doc.uid, true, |h| command(h, "layer.clippingMask.toggle", &json!({"id": item.id.0})))?;
     Ok(Data::Undefined)

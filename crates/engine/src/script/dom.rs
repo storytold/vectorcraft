@@ -107,6 +107,9 @@ mod matrix;
 mod paths;
 pub mod preferences;
 mod print;
+mod raster_capture;
+#[cfg(test)]
+pub(crate) use raster_capture::BEFORE_CAPTURE_EXPORT;
 mod save_open;
 mod tags;
 mod text;
@@ -122,6 +125,7 @@ pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 /// What [`after_command`] compares with, taken before each command a script runs
 /// ([`variables::before_command`]).
 pub(super) fn before_command(h: &Host, id: &str) -> Option<(u64, Vec<crate::doc::DataSet>)> {
+    tracing::before_command(h);
     variables::before_command(h, id)
 }
 
@@ -3344,7 +3348,9 @@ const ENUMS: &[(&str, &[&str])] = &[
 /// holds.
 pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(), RunError> {
     text::install_enums(realm)?;
-    for (name, members) in ENUMS.iter().chain(save_open::ENUMS).chain(print::ENUMS).chain(images::ENUMS).chain(tracing::ENUMS) {
+    for (name, members) in
+        ENUMS.iter().chain(save_open::ENUMS).chain(print::ENUMS).chain(raster_capture::ENUMS).chain(images::ENUMS).chain(tracing::ENUMS)
+    {
         let mut items: Vec<_> = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         let aliases = save_open::ALIASES.iter().filter(|(e, _, _)| e == name);
         items.extend(aliases.map(|(_, alias, m)| (alias.to_string(), HostItem::Value(text(format!("{name}.{m}"))))));
@@ -3475,6 +3481,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     document.extend(print::document_members(l));
     document.extend(images::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
+    document.extend(raster_capture::document_members(l));
     classes.push(class("Document", None, document, None));
     classes.push(class(
         "Views",
@@ -3639,6 +3646,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(tracing::classes(l));
     classes.extend(save_open::classes(l));
     classes.extend(print::classes(l));
+    classes.extend(raster_capture::classes(l));
     classes.extend(tags::classes(l));
     classes
 }

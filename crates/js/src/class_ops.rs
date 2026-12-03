@@ -172,7 +172,15 @@ impl Interp {
         let i = &self.intrinsics;
         Ok([i.object_proto, i.function_proto, i.array_proto, i.string_proto, i.number_proto, i.boolean_proto, i.regexp_proto, i.date_proto]
             .contains(&p)
-            || i.error_protos.contains(&p))
+            || i.error_protos.contains(&p)
+            || self.dynamic_function_proto(p))
+    }
+
+    /// Is `p` the prototype of the functions that `GeneratorFunction` or `AsyncFunction` makes?
+    /// Both constructors take a subclass's prototype from `new.target` (ECMA-262 2017 sections
+    /// 25.2.1.1 and 25.5.1.1, through CreateDynamicFunction in section 19.2.1.1.1).
+    fn dynamic_function_proto(&self, p: ObjId) -> bool {
+        self.symbols.objects.is_some_and(|o| p == o.generator_function_proto) || self.promises.async_function_proto == Some(p)
     }
 
     /// `new.target`'s `prototype` when it is an object, otherwise `fallback` (section 9.1.14).
@@ -367,13 +375,13 @@ impl Interp {
                         return Err(self.type_error("the Promise executor is not a function"));
                     }
                     // `Number`, `String` and `Date` convert arguments before reading `prototype`
-                    // (sections 20.1.1.1, 21.1.1.1 and 20.4.2). `Function` and `GeneratorFunction`
-                    // convert and parse source first (sections 19.2.1.1.1 and 25.2.1.1).
+                    // (sections 20.1.1.1, 21.1.1.1 and 20.4.2). `Function`, `GeneratorFunction` and
+                    // `AsyncFunction` convert and parse source first (sections 19.2.1.1.1, 25.2.1.1
+                    // and 25.5.1.1).
                     let converts_first = {
                         let i = &self.intrinsics;
                         intrinsic.is_some_and(|p| {
-                            [i.number_proto, i.string_proto, i.date_proto, i.function_proto].contains(&p)
-                                || self.symbols.objects.is_some_and(|o| p == o.generator_function_proto)
+                            [i.number_proto, i.string_proto, i.date_proto, i.function_proto].contains(&p) || self.dynamic_function_proto(p)
                         })
                     };
                     let fallback = intrinsic.unwrap_or(self.intrinsics.object_proto);

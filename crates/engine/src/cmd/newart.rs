@@ -408,6 +408,14 @@ impl Session {
         if matches!(&self.defaults_only_ran, Some(Some(ran)) if *ran == source) {
             return;
         }
+        if self.previewing
+            && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.selection.is_empty() && it.inherited_preview_paint.is_none())
+        {
+            let before = self.paint.clone();
+            if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+                it.inherited_preview_paint = Some(before);
+            }
+        }
         let NewArtSource { appearance, opacity, blend, style, .. } = source;
         let kept_fill = fill.then(|| self.paint.fill.clone());
         let kept_stroke = stroke.then(|| (self.paint.stroke.clone(), self.paint.stroke_width));

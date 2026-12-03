@@ -123,6 +123,54 @@ fn intersect_disjoint_is_error_and_no_change() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
 }
 
+/// Pathfinder refuses a selection that holds no paths (an image alone) and paths with an anchor
+/// that is not a finite number, and leaves the document and the undo history as they were.
+#[test]
+fn pathfinder_refuses_a_selection_without_paths_and_invalid_coordinates() {
+    let mut s = session();
+    let image = s
+        .edit("Place", |d, sel| {
+            d.images.insert("pic".into(), vectorcraft_doc::ImageBlob::png(vec![0; 8]));
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "pic".into(),
+                width: 2,
+                height: 2,
+                xf: Default::default(),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(d.default_layer(), 0, vectorcraft_doc::Node::new(id, NodeKind::Image(Box::new(im))))?;
+            sel.set([id]);
+            Ok(id)
+        })
+        .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("select paths"), "{e}");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = rect(&mut s, 5.0, 0.0, 10.0, 10.0);
+    s.edit("Break", |d, _| {
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(a).unwrap().kind {
+            path.subpaths[0].anchors[1].p.x = f64::NAN;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("invalid coordinates"), "{e}");
+    assert!(s.doc().unwrap().doc.node(a).is_some() && s.doc().unwrap().doc.node(b).is_some());
+    assert!(s.doc().unwrap().doc.node(image).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+}
+
 #[test]
 fn exclude_makes_compound() {
     let mut s = session();
