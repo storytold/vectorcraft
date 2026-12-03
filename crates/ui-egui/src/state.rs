@@ -732,6 +732,10 @@ pub struct UiState {
     /// Edit › Find Next goes on from while the dialog is closed. Not saved.
     #[serde(skip)]
     pub last_find: Option<serde_json::Value>,
+    /// The open Find and Replace dialog's `action` field, the button `ui.dialog.confirm` presses
+    /// ([`crate::dialogs::find_replace::dialog_method`]); `None` is `find`. Not saved.
+    #[serde(skip)]
+    pub find_action: Option<String>,
     /// The notes of the last open that gave any, or of the last save or export, with the status
     /// text that names the first of them: hovering that text lists them when there are several.
     /// Not saved.
@@ -747,6 +751,9 @@ pub struct UiState {
     /// as they are ([`crate::plugin_runs::show_notice`]). Not saved.
     #[serde(skip)]
     pub status_kept: Option<(String, String, String)>,
+    /// The status and structured plug-in event failure translated when shown. Not saved.
+    #[serde(skip)]
+    pub status_plugin_event: Option<(String, vectorcraft_engine::plugin_events::Notice)>,
     pub palette_open: bool,
     pub palette_query: String,
     /// Set when the palette's shortcut, its command or the search icon opens or closes the palette,
@@ -1530,9 +1537,11 @@ impl Default for UiState {
             status_sets: 0,
             replace_font_warning: None,
             last_find: None,
+            find_action: None,
             status_notes: None,
             startup_notes: Vec::new(),
             status_kept: None,
+            status_plugin_event: None,
             palette_open: false,
             palette_query: String::new(),
             palette_toggled: false,

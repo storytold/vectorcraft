@@ -480,10 +480,10 @@ fn home_bar(app: &VectorcraftApp) -> std::borrow::Cow<'_, MenuBar> {
 }
 
 /// The kind of result `id` is: the icon its row starts with, and the word for the kind in the UI
-/// language. A tool shows its own icon.
-fn kind_of(id: &str) -> (&'static str, &'static str) {
+/// language. A tool shows its own icon, from the set `tools` (Tool Icons).
+fn kind_of(id: &str, tools: crate::icons::ToolIcons) -> (&'static str, &'static str) {
     match id.split_once(':') {
-        Some(("tool", tool)) => (vectorcraft_tools::tool_info(tool).map_or("square-dashed", |t| crate::icons::tool_icon(t.icon)), tl!("Tool")),
+        Some(("tool", tool)) => (vectorcraft_tools::tool_info(tool).map_or("square-dashed", |t| tools.tool_icon(t.icon)), tl!("Tool")),
         Some(("panel", _)) => ("layout-grid", tl!("Panel")),
         Some(("effect", _)) => ("dc-fx", tl!("Effect")),
         Some(("plugin", _)) => ("dc-filter", tl!("Filter")),
@@ -584,6 +584,7 @@ fn is_tool(e: &HelpEntry) -> bool {
 /// the menu bar as it is shown now.
 fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
     let homes = menu_homes(&home_bar(app));
+    let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let drafts = named_drafts(lang);
     let params = params_texts(&drafts);
     drafts
@@ -615,7 +616,7 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
                 .with_english(plain.clone())
                 .with_path(segments)
                 .with_home(home_text(app, d, home))
-                .with_icon(IconSpec::svg(IconId::new(kind_of(&d.id).0)))
+                .with_icon(IconSpec::svg(IconId::new(kind_of(&d.id, tools).0)))
                 .with_ids(std::iter::once(d.id.clone()).chain(wrapped))
                 .with_tie_order(tie_order(&d.id, home.is_some()));
             // The name in English matches too where the manifest's own text differs from it.
@@ -1753,8 +1754,8 @@ mod tests {
     /// the menu bar, and commands that need a value no menu item gives, with a menu path of their own
     /// or without one. A pick of each one it leaves
     /// out (with no document, one object selected or several) changes neither the document, its
-    /// selection, history and layer state, nor the interface. Every [`PICK_RUNS`] query is still
-    /// listed.
+    /// selection, history and layer state, the tool's state, nor the interface. Every [`PICK_RUNS`]
+    /// query is still listed.
     #[test]
     fn the_palette_leaves_out_the_commands_a_pick_cannot_run() {
         let ui_ids: std::collections::HashSet<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).collect();
@@ -1785,15 +1786,32 @@ mod tests {
                 (st.doc.clone(), format!("{:?}", st.selection), st.history.undo.len(), st.revision, st.active_layer, st.layer_rows.clone())
             });
             // A modeless dialog (Find and Replace) blocks nothing, so `any_dialog_open` leaves it out: the host lists it.
-            (doc, app.session.script_console().lines().len(), (app.any_dialog_open(), crate::tests::picks::open_dialogs(app).len()), ui)
+            // The tool's own state: the tool, a gesture or an input method's text in progress, and an interaction the
+            // session holds open.
+            let tool = (app.session.tool_id().to_owned(), app.session.tool_composing(), app.session.pointer_held(), app.session.in_interaction());
+            (doc, app.session.script_console().lines().len(), (app.any_dialog_open(), crate::tests::picks::open_dialogs(app).len()), ui, tool)
         };
-        let acts = |id: &str| {
-            [Session::new(), Fixture::Single.session(), Fixture::Multi.session()].into_iter().any(|session| {
-                let mut app = app_on(session);
-                let before = look(&app);
-                pick(&mut app, id);
-                look(&app) != before
+        // One app for each of the three cases, picked in one after another while a pick changes nothing that `look`
+        // sees; a pick that changes something is recorded, and its case starts again from a new app.
+        let fresh = |case: usize| {
+            app_on(match case {
+                0 => Session::new(),
+                1 => Fixture::Single.session(),
+                _ => Fixture::Multi.session(),
             })
+        };
+        let mut apps: Vec<VectorcraftApp> = (0..3).map(fresh).collect();
+        let mut acts = |id: &str| {
+            let mut changed = false;
+            for (case, app) in apps.iter_mut().enumerate() {
+                let before = look(app);
+                pick(app, id);
+                if look(app) != before {
+                    changed = true;
+                    *app = fresh(case);
+                }
+            }
+            changed
         };
         let changed: Vec<&str> = ids.iter().copied().filter(|id| acts(id)).collect();
         assert!(changed.is_empty(), "a pick of these does something: {changed:?}");
@@ -2166,7 +2184,8 @@ mod tests {
             crate::menus::model::refresh(&mut app, &crate::testing::ui_context());
             let mut seen = std::collections::HashMap::new();
             for e in &entries(&app, lang) {
-                let row = (kind_of(id_of(e)).0, e.label().as_str().to_string(), e.home().map(|h| h.as_str().to_string()));
+                let row =
+                    (kind_of(id_of(e), crate::icons::ToolIcons::Current).0, e.label().as_str().to_string(), e.home().map(|h| h.as_str().to_string()));
                 if let Some(other) = seen.insert(row.clone(), id_of(e).to_string())
                     && other != id_of(e)
                 {
@@ -2767,6 +2786,19 @@ mod tests {
                 // Typing, a pick, a close, an open and a state the catalog does not read.
                 assert_eq!(k0, k1, "step {}: nothing the catalog reads changed", i + 1);
             }
+        }
+    }
+
+    /// Smooth Bridge is part of Common Tangents (#10465): the palette lists Common Tangents once, a search for
+    /// "metaball" or "smooth bridge" finds it, and Smooth Bridge's own command is no result.
+    #[test]
+    fn a_search_for_metaball_finds_common_tangents_and_not_smooth_bridge() {
+        let app = app_on(Session::new());
+        let built = built_for(&app);
+        assert!(built.entries.iter().all(|e| !e.ids().iter().any(|id| id == "addon.pathtools.bridge")), "Smooth Bridge is no result");
+        for query in ["metaball", "smooth bridge"] {
+            let found = ranked(&built, query);
+            assert_eq!(found.first().map(String::as_str), Some(crate::addons::pathtools::COMMON_TANGENTS), "{query}: {found:?}");
         }
     }
 }

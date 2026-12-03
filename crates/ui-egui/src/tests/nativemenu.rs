@@ -355,10 +355,11 @@ fn a_control_port_cancel_of_a_dialog_preview_reads_the_menus() {
 }
 
 /// OK applies the rotation a dialog previews as one undo step: the menus are read then, with Undo
-/// naming it, and not for the angles previewed before.
+/// naming it, and not for the angles previewed before. Once the dialog's angle field no longer takes
+/// the keys, the menus are sent once more without the text-editing gate.
 #[test]
 fn applying_a_dialog_preview_reads_the_menus() {
-    let (m, (read, synced, closed, after)) = undisturbed(|m| {
+    let (m, (read, synced, applied, closed, after)) = undisturbed(|m| {
         m.rotate_preview();
         let read = m.angles(4);
         let synced = m.fake.synced();
@@ -367,12 +368,21 @@ fn applying_a_dialog_preview_reads_the_menus() {
         // gone two frames later.
         m.frame(vec![]);
         m.frame(vec![]);
+        let applied = m.fake.synced();
+        // The frame after the field gives up the keys sets the gate.
+        for _ in 0..4 {
+            if !m.ctx.egui_wants_keyboard_input() {
+                break;
+            }
+            m.frame(vec![]);
+        }
         m.frame(vec![]);
-        (read, synced, !m.app.session.in_interaction() && !m.app.any_dialog_open(), m.fake.synced())
+        (read, synced, applied, !m.app.session.in_interaction() && !m.app.any_dialog_open(), m.fake.synced())
     });
     assert_eq!(read, 0, "the menus weren't read while the dialog previewed the angles");
     assert!(closed);
-    assert_eq!(after, synced + 1, "the menus were read");
+    assert_eq!(applied, synced + 1, "the menus were read");
+    assert_eq!(after, synced + 2, "and sent once more when the gate changed");
     assert_eq!(find(&m.fake.last(), "edit.undo").label, "Undo Rotate");
 }
 

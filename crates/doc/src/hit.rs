@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -403,6 +404,8 @@ thread_local! {
 thread_local! {
     /// How many objects' drawn art [`drawn`] evaluated on this thread.
     static DRAWN_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times [`has_own_effects`] read an object's effects on this thread.
+    static OWN_EFFECTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// While a guard lives, [`drawn`] gives no art: the art it gave already has every geometry effect
@@ -527,7 +530,7 @@ fn plain<T>(mask: bool, f: impl FnOnce() -> T) -> T {
 /// kept alone.
 fn drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Option<Rect>)> {
     let f = DRAWN_ART.get()?;
-    if DRAWN_OFF.get() || !evaluates(n) || !(has_own_effects(n) || draws_effects(symbols, n)) {
+    if DRAWN_OFF.get() || !evaluates(n) || !draws_effects(symbols, n) {
         return None;
     }
     let doc = symbols.document();
@@ -568,7 +571,7 @@ fn evaluates(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { guide, .. } => !guide,
         NodeKind::Compound { .. } => true,
-        NodeKind::Group { .. } | NodeKind::Layer { .. } => has_own_effects(n) || !n.appearance.items.is_empty(),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => !n.appearance.items.is_empty() || has_own_effects(n),
         _ => false,
     }
 }
@@ -666,9 +669,7 @@ pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &
         {
             return false;
         }
-        // How a click reaches it, if one does.
         let start = opt;
-        let Some(opt) = path_options(&nodes, &chain, opt) else { return false };
         // Hidden by a mask: one of the containers around it clips, and not to `p`. A container
         // tests its clipping path in outline from the first layer with Preview off down to it, as
         // a click going down to it does ([`path_options`]).
@@ -677,13 +678,19 @@ pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &
             let outline = start.outline || nodes.get(below..=k).is_some_and(|ns| ns.iter().any(|n| previews_off(n)));
             n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| clip.id != id && !clip_contains(clip, p, outline))
         });
+        // Art no mask hides doesn't count, so how a click reaches it is not looked up.
+        if !masked {
+            return false;
+        }
+        // How a click reaches it, if one does.
+        let Some(opt) = path_options(&nodes, &chain, start) else { return false };
         // A click may reach it there ([`may_hit`]: not a guide while guides are locked or
         // hidden, nor a Shaper group's hidden part), and its own art is what a click would hit
         // in it: a group's hidden, locked or masked contents don't count.
         let [.., parent, n] = nodes.as_slice() else { return false };
         let reachable =
             parent.children().and_then(|c| c.iter().position(|c| c.id == id)).is_some_and(|i| may_hit(parent, i, n, p, opt, &symbols, true));
-        masked && reachable && object_hit(n, p, opt, &symbols, true)
+        reachable && object_hit(n, p, opt, &symbols, true)
     })
 }
 
@@ -692,6 +699,8 @@ pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &
 /// below a layer whose Preview is off. `None` when a Shaper group's part it can't reach lies on
 /// the way ([`shaper_hides`]).
 fn path_options(nodes: &[&Node], chain: &[NodeId], opt: HitOptions) -> Option<HitOptions> {
+    #[cfg(test)]
+    PATHS_CHECKED.with(|c| c.set(c.get() + 1));
     let scope_at = opt.scope.and_then(|s| chain.iter().position(|a| *a == s));
     let child_index = |parent: &Node, child: &Node| parent.children().and_then(|c| c.iter().position(|c| c.id == child.id));
     let hidden = nodes.windows(2).skip(scope_at.unwrap_or(0)).any(|w| match w {
@@ -705,6 +714,12 @@ fn path_options(nodes: &[&Node], chain: &[NodeId], opt: HitOptions) -> Option<Hi
     let below = scope_at.map_or(0, |i| i + 1);
     let outline = nodes.iter().skip(below).any(|n| matches!(n.kind, NodeKind::Layer { preview: false, .. }));
     Some(if outline { HitOptions { outline: true, ..opt } } else { opt })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects' ancestries [`path_options`] went down on this thread.
+    static PATHS_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The objects under `p` that [`Hit::top_object`] picks in `scope` (isolation mode), topmost
@@ -1188,23 +1203,24 @@ pub(crate) fn clip_region_inputs() -> (u64, bool) {
 /// Does `clip`, or anything it holds, have a visible effect of its own or on a fill or stroke? Only
 /// then can the registered [`ClipRegion`] find a geometry effect in it.
 fn has_effects(clip: &Node) -> bool {
-    let mut found = false;
-    clip.walk(&mut |n| found |= has_own_effects(n));
-    found
+    clip.try_walk(&mut |n| if has_own_effects(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
 /// Does `n`, anything it holds, or the art of a symbol an instance in it shows have a visible
-/// effect? Only then can the registered [`DrawnArt`] find a geometry effect in it.
+/// effect? Only then can the registered [`DrawnArt`] find a geometry effect in it. The walk starts
+/// at `n`, so its own effects are read once, here, and it ends at the first object with an effect.
 fn draws_effects(symbols: &SymbolBoxes, n: &Node) -> bool {
-    let mut found = false;
-    n.walk(&mut |c| {
-        found = found || has_own_effects(c) || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.has_effects(symbol));
-    });
-    found
+    n.try_walk(&mut |c| {
+        let has = has_own_effects(c) || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.has_effects(symbol));
+        if has { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    })
+    .is_break()
 }
 
 /// Does `n` itself have a visible effect, of its own or on one of its own fills or strokes?
 fn has_own_effects(n: &Node) -> bool {
+    #[cfg(test)]
+    OWN_EFFECTS_READ.with(|c| c.set(c.get() + 1));
     let visible = |e: &crate::Effect| e.visible;
     n.appearance.effects.iter().any(visible) || n.appearance.items.iter().any(|i| i.effects().iter().any(visible))
 }

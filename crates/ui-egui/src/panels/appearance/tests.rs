@@ -2,6 +2,15 @@ use super::*;
 use crate::i18n::LangExt as _;
 use crate::tests::panel_harness::Panel;
 
+#[test]
+fn halftone_inline_editor_normalizes_stored_style_case() {
+    let mut app = app_with_a_selected_rectangle();
+    let effect = vectorcraft_effects::addons::halftone::HALFTONE;
+    app.run("effect.apply", json!({"effect": effect, "item": null, "params": {"style": "GRIDDOTS"}})).unwrap();
+    let n = node(&app);
+    assert_eq!(editor_params(&n.appearance.effects[0])["style"], json!("gridDots"));
+}
+
 /// A selected rectangle, for the panel's rows and footer.
 fn app_with_a_selected_rectangle() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -21,6 +30,21 @@ fn picked(panel: &Panel) -> (Vec<RowKey>, Option<RowKey>, Option<RowKey>) {
     let app = panel.app();
     let s = &app.ui.appearance_panel.selection;
     (s.items.clone(), s.lead, s.anchor)
+}
+
+/// Every footer action is announced as a button named by its label, and none announces a pressed state: they are
+/// plain actions. Add New Effect announces the menu it opens.
+#[test]
+fn the_footer_actions_are_buttons_without_a_pressed_state() {
+    use craft::ui::contract::{PopupKind, Role};
+
+    let panel = Panel::new(app_with_a_selected_rectangle(), show);
+    for name in ["Add New Stroke", "Add New Fill", "Add New Effect", "Delete Selected Item", "Duplicate Selected Item", "Clear Appearance"] {
+        assert!(panel.shows_role(name, Role::BUTTON), "{name} is a button");
+        assert_eq!(panel.toggled(name), None, "{name} announces no pressed state");
+    }
+    assert_eq!(panel.popup_kind("Add New Effect"), Some(PopupKind::Menu));
+    assert_eq!(panel.popup_kind("Clear Appearance"), None);
 }
 
 /// Duplicating rows picks the copies, each right above its original, as the Layers panel does:

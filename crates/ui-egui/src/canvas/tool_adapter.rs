@@ -463,7 +463,14 @@ impl CanvasTool for SessionTool<'_> {
         if claim(&mut app, EngineKey::Left) {
             claims = claims.nudges();
         }
-        if claim(&mut app, EngineKey::AltTap) {
+        // A lone Alt while the canvas has the keys is the tools' modifier let go without a click: the canvas takes it,
+        // so it does not give the menu bar the keys and the next tool letter still chooses its tool. F10 and Alt with
+        // a letter still reach the bar, and a lone Alt in a field or the bar keeps the framework's rule.
+        let canvas_has_keys = app
+            .ui_ctx
+            .as_ref()
+            .is_some_and(|ctx| !ctx.egui_wants_keyboard_input() && !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx));
+        if canvas_has_keys || claim(&mut app, EngineKey::AltTap) {
             claims = claims.alt_tap();
         }
         claims
@@ -648,6 +655,17 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     });
     if ui.ctx().current_pass_index() == 0 && view_press {
         app.session.tool_press_elsewhere();
+    }
+    // A press on the canvas, and a key while the canvas or nothing has the focus, change what the menus show only through
+    // the document, the tool or a command, which the menus' state key reads, so the key leaves them out
+    // (`menus::model::last_press`).
+    let presses: Vec<egui::Pos2> =
+        ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerButton { pos, .. } = e { Some(*pos) } else { None }).collect());
+    if !presses.is_empty() && presses.iter().all(|&at| over(Some(at)) && ui.ctx().layer_id_at(at) == Some(ui.layer_id())) {
+        app.canvas.pressed_at = Some(ui.input(|i| i.time));
+    }
+    if ui.ctx().memory(|m| m.focused()).is_none_or(|id| id == pass.id) {
+        app.canvas.keys_at = Some(ui.input(|i| i.time));
     }
     let view_info = app.view_info();
     let mut picked = ToolHostResponse::default();

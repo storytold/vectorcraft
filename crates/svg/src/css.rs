@@ -539,8 +539,11 @@ impl Rules<'_> {
 
     /// A stroke as a border: weight, style (dashed; dotted for round dots) and colour.
     fn border(&mut self, s: &StrokeLayer, bounds: Rect, art: &mut Art) {
-        // Aligned strokes still draw as borders; arrowheads, profiles, brushes and fitted dashes don't.
-        if !vectorcraft_effects::stroke::is_plain(&StrokeLayer { align: StrokeAlign::Center, ..s.clone() }) {
+        // Aligned strokes still draw as borders, and evenly spaced round dots as `dotted`;
+        // arrowheads, profiles, brushes and fitted dashes don't.
+        let dots = s.dash.as_ref().is_some_and(|d| d.is_dashed() && s.cap == LineCap::Round && !d.align_corners && even_dots(&d.pattern));
+        let dash = if dots { None } else { s.dash.clone() };
+        if !vectorcraft_effects::stroke::is_plain(&StrokeLayer { align: StrokeAlign::Center, dash, ..s.clone() }) {
             art.unsupported("arrowheads, width profiles, brushes or dashes fitted to corners");
         }
         let style = match &s.dash {
@@ -553,6 +556,11 @@ impl Rules<'_> {
             Paint::Solid { color, .. } => art.props.push(("border", format!("{width} {style} {}", color_css(color, s.opacity)))),
             Paint::Gradient(g) => match self.gradient(g, s.paint_bounds(bounds), s.opacity) {
                 Some(css) => {
+                    // A border image takes the place of the border's style
+                    // (https://www.w3.org/TR/css-backgrounds-3/#border-images).
+                    if style != "solid" {
+                        art.unsupported("dashes or dots on a gradient border");
+                    }
                     art.props.push(("border", format!("{width} {style}")));
                     art.props.push(("border-image", format!("{css} 1")));
                 }
@@ -801,6 +809,13 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
         ) => None,
         None => is_upright_rectangle(path).then_some(Corners::Square),
     }
+}
+
+/// Whether `pattern` (dash, gap, dash, gap…) draws evenly spaced dots: every dash has zero length
+/// and every gap is the same. An odd-length pattern repeats with dashes and gaps swapped, so its
+/// dashes can't all be zero unless the whole pattern is.
+fn even_dots(pattern: &[f64]) -> bool {
+    pattern.len().is_multiple_of(2) && pattern.chunks(2).all(|c| c.first() == Some(&0.0) && c.get(1) == pattern.get(1))
 }
 
 /// One closed subpath of four straight sides along the axes.

@@ -639,3 +639,59 @@ fn a_panel_floated_in_any_built_in_workspace_opens_a_shown_window() {
         }
     }
 }
+
+/// A panel opened from the Window menu floats in an OS window that keeps showing while the art on
+/// the canvas is selected and moved, and the Selection tool's move ends where it is released.
+#[test]
+fn a_window_menu_panel_stays_shown_while_art_is_selected_and_moved() {
+    for (command, params, panel) in
+        [("window.learn", json!({}), crate::panels::learn::ID), ("window.panel", json!({"panel": "imageTrace", "toggle": true}), "imageTrace")]
+    {
+        let mut h = Harness::new();
+        h.app.select_tool("selection");
+        h.app.ui.view.smart_guides = false;
+        h.app.ui.view.snap_to_point = false;
+        h.app.ui.view.snap_to_grid = false;
+        h.app.ui.view.snap_to_pixel = false;
+        let id = h.app.run("shape.rectangle", json!({"x": 280, "y": 180, "width": 60, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        let id = vectorcraft_doc::NodeId(id);
+        h.app.run("select.none", json!({})).unwrap();
+        h.app.run(command, params).unwrap();
+        h.frames(4);
+        let viewport = h.viewport(panel);
+        let shown = |h: &Harness| h.host.borrow().windows.get(&viewport).is_some_and(|w| w.visible);
+        assert!(shown(&h), "{panel}: the window shows");
+        let corner = |h: &Harness| {
+            let b = h.app.session.active().unwrap().doc.node(id).and_then(|n| n.geometric_bounds()).unwrap();
+            (b.min_x(), b.min_y())
+        };
+        let before = corner(&h);
+        let undo = h.app.session.active().unwrap().history.undo.len();
+        let view = h.app.canvas_view().expect("the canvas was drawn");
+        let from = view.to_screen(vectorcraft_geom::Point::new(310.0, 205.0));
+        let to = from + vec2(-40.0, 30.0);
+        let window = h.host.borrow().windows[&viewport].rect.translate(-ORIGIN.to_vec2());
+        assert!(view.rect.contains(from) && view.rect.contains(to), "{panel}: the move stays on the canvas");
+        assert!(!window.contains(from) && !window.contains(to), "{panel}: the move stays clear of the window");
+        h.frame(vec![Event::PointerMoved(from), button(from, true)]);
+        assert!(shown(&h), "{panel}: the window shows with the art selected");
+        for k in 1..=6 {
+            h.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 6.0))]);
+            assert!(shown(&h), "{panel}: the window shows during the move");
+        }
+        h.frame(vec![Event::PointerMoved(to), button(to, false)]);
+        h.frames(3);
+        assert!(shown(&h), "{panel}: the window shows after the move");
+        let st = h.app.session.active().unwrap();
+        assert!(st.interaction.is_none(), "{panel}: no move is left open");
+        assert_eq!(st.history.undo.len(), undo + 1, "{panel}: the move is one undo step");
+        let (dx, dy) = (view.to_doc(to).x - view.to_doc(from).x, view.to_doc(to).y - view.to_doc(from).y);
+        let after = corner(&h);
+        assert!(
+            (after.0 - before.0 - dx).abs() < 0.01 && (after.1 - before.1 - dy).abs() < 0.01,
+            "{panel}: the art stays where it was released: moved by ({}, {}), released at ({dx}, {dy})",
+            after.0 - before.0,
+            after.1 - before.1
+        );
+    }
+}

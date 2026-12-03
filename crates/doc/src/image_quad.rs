@@ -457,7 +457,7 @@ mod tests {
         n.transform(Affine::scale_non_uniform(1.0, 0.25), false);
         assert!(n.extras().image_quad.is_none());
         let b = n.geometric_bounds().unwrap();
-        assert!(b.height() < 1e-6 && (b.width() - 150.0).abs() < 60.0, "{b:?}");
+        assert!(b.height() < 1e-6 && (b.x0 + 200.0 / 9.0).abs() < 1e-6 && (b.x1 - 1400.0 / 9.0).abs() < 1e-6, "{b:?}");
     }
 
     /// A file's corners that the image cannot take are dropped as it is read, so a later scale
