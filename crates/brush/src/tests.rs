@@ -3242,3 +3242,34 @@ fn a_null_calligraphic_modes_setting_stays_when_another_value_changes() {
     let plain = calli(0.0, 100.0, 3.0).stroke_options_that_differ(&map(json!({"modes": null}))).unwrap();
     assert!(plain.is_empty(), "{plain:?}");
 }
+
+/// Default Tapered Stroke at 100%, 50%, and 10% Fixed width thins proportionally along a curved
+/// path while tapering to points at both ends.
+#[test]
+fn tapered_stroke_scales_proportionally_at_100_50_and_10_percent() {
+    let base = defaults().iter().find(|b| b.name == "Tapered Stroke").expect("default Tapered Stroke");
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 50.0));
+    curve.curve_to((80.0, 36.0), (160.0, 36.0), (240.0, 50.0));
+    let doc = Document::new(260.0, 100.0);
+    let st = stroke(1.0);
+    let thickness_at_mid = |width: f64| {
+        let mut b = base.clone();
+        let BrushKind::Art(a) = &mut b.kind else { panic!("art brush") };
+        a.width = width;
+        a.width_mode = None;
+        let out = stroke_pieces(&doc, &b, &curve, &st);
+        let mut pts = vec![];
+        for n in &out {
+            all_points(n, &mut pts);
+        }
+        let ys: Vec<f64> = pts.iter().filter(|p| (118.0..=122.0).contains(&p.x)).map(|p| p.y).collect();
+        let lo = ys.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        hi - lo
+    };
+    let (w100, w50, w10) = (thickness_at_mid(100.0), thickness_at_mid(50.0), thickness_at_mid(10.0));
+    assert!(w100 > w50 && w50 > w10 && w10 > 0.0, "100%={w100}, 50%={w50}, 10%={w10}");
+    assert!((w50 / w100 - 0.5).abs() < 0.03, "50% is half of 100%: {w50} / {w100}");
+    assert!((w10 / w100 - 0.1).abs() < 0.03, "10% is a tenth of 100%: {w10} / {w100}");
+}

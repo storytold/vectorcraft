@@ -33,9 +33,10 @@ use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{CellMarks, Segmented, Swatch};
 use craft::ui::contract::{Bind, Entry, Outcome as _, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::{FieldRefusal, StackDialog};
-use craft::ui::display::{Picture, Text};
+use craft::ui::display::{Picture, PictureSize, Shade, Text};
+use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
@@ -43,14 +44,14 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::runtime::requests::EyedropperRequest;
 use craft::ui::text::NumberField;
-use craft::ui::value_drag::Slider;
+use craft::ui::value_drag::SliderScale;
 use egui::{Color32, ColorImage, Response, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Colorization, CornerSource, Direction, PatternBrush, PatternFit, Scatter, Variation};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, PatternDef};
 
-use super::brush_options::{clamped, mode_key};
+use super::brush_options::{clamped, mode_key, stroke_preview};
 use crate::VectorcraftApp;
 
 /// Scatter values: (field, suffix), in [`Scatter::RANGES`] order.
@@ -326,8 +327,9 @@ struct PenSize {
     mode: fn(&DialogFields) -> Variation,
 }
 
-/// The row of `size`: a slider, the second value (live only for a mode that follows the pen) and
-/// how the value varies.
+/// The row of `size`: a logarithmic slider and editable percentage field (always enabled, even in
+/// Fixed mode, so widths below 100% can be dialed in or typed directly), how the value varies, and
+/// the second value (live only for a mode that follows the pen).
 fn pen_size_row(size: PenSize) -> Param {
     let PenSize { key, max_key, mode_key, label, max_label, mode_label, range, mode } = size;
     Param::custom(key, label, move |ui, f, _| {
@@ -335,13 +337,23 @@ fn pen_size_row(size: PenSize) -> Param {
         let entries = variation_entries(&PEN_SIZE_MODES);
         Row::new()
             .show(ui, |ui, _| {
-                let slid = Slider::new(Bind::given(clamped(f, key, range)), range.0..=range.1).step(1.0).label(label).id_salt(key).show(ui);
-                if let Some(value) = slid.events.landed() {
+                let slid = SliderField::new(label, Bind::given(clamped(f, key, range)), range.0..=range.1)
+                    .layout(SliderFieldLayout::Inline)
+                    .scale(SliderScale::Log)
+                    .step(1.0)
+                    .typed_decimals(0)
+                    .unit_kind(UnitKind::Percent)
+                    .field_decimals(FieldDecimals::Fixed(0))
+                    .marks(&[100.0])
+                    .id_salt(key)
+                    .show(ui);
+                if let Some(value) = slid.edit.events.landed() {
                     // The slider quantizes new edits; Cancel restores the exact opening value.
                     f.set(key, *value);
                 }
-                number_cell(ui, f, max_key, max_label, range, UnitKind::Percent, mode.follows_pen());
                 id_select(ui, f, mode_key, mode_label, &entries, mode.id().to_string());
+                Text::new(tl!("Max:")).shade(if mode.follows_pen() { Shade::Normal } else { Shade::Muted }).show(ui);
+                number_cell(ui, f, max_key, max_label, range, UnitKind::Percent, mode.follows_pen());
             })
             .output
     })
@@ -483,16 +495,34 @@ pub(super) fn edited_def(f: &DialogFields) -> Value {
 // ---------- rows ----------
 
 /// The rows of Brush Options for brush type `ty` (`scatter`, `art` or `pattern`): the brush's own
-/// values, then Colorization. `object` is Options of Selected Object, which has no tiles and no
-/// scale or direction of the art.
-pub(super) fn rows(ty: &str, object: bool) -> Vec<Param> {
+/// values, Colorization, and a live stroke preview rendered with the resources of `doc`. `object`
+/// is Options of Selected Object, which has no tiles and no scale or direction of the art.
+pub(super) fn rows(ty: &str, object: bool, doc: Option<Arc<Document>>) -> Vec<Param> {
     let mut rows = match ty {
         "scatter" => scatter_rows(),
         "art" => art_rows(object),
         _ => pattern_rows(object),
     };
     rows.extend(colorization_rows());
+    rows.push(preview_row(doc, ty.to_string()));
     rows
+}
+
+/// Live stroke preview of the scatter, art or pattern brush the fields describe, painted with the
+/// resources of `doc`.
+fn preview_row(doc: Option<Arc<Document>>, ty: String) -> Param {
+    Param::custom("preview", "", move |ui, f, _| {
+        let def = edited_def(f);
+        let doc = doc.as_deref();
+        Row::new()
+            .show(ui, |ui, _| {
+                Picture::painter("", ThumbAspect::new(48, 10), |cx, rect| stroke_preview(cx, rect, doc, &ty, def.clone()))
+                    .extent(PictureSize::Sample(ThumbSize::Large))
+                    .show(ui);
+            })
+            .output
+    })
+    .full_width()
 }
 
 /// A whole-number field bound to `f[key]`, kept within `range`, named `label`.

@@ -45,7 +45,7 @@ use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
 use super::memo::Memo;
 use crate::VectorcraftApp;
 use crate::dialogs::brush_options;
-use crate::graphics::doc_image;
+use crate::graphics::scaled_doc_image;
 use crate::menus::{Sep, c, cp, sub};
 use crate::panel_drag::PanelDrag;
 
@@ -117,25 +117,37 @@ fn preview_key(doc: &Document, def: &Value, art: Vec<&Node>) -> (u64, ArtResourc
 /// The thumbnail store every stroke preview is kept in: the panel's, the library panels' and Brush Options'.
 const THUMBS: &str = "vectorcraft.brushes";
 
-/// A stroke preview in the thumbnail store: the [`preview_key`] of the brush with the resources it renders with, and
-/// the cell's width over its height in thousandths.
+/// Reference height of a brush preview document in points: strokes are authored at 1 pt weight
+/// against this height and scaled to the thumbnail's pixel size so larger tiles and HiDPI screens
+/// stay crisp without shrinking stroke thickness.
+const PREVIEW_HEIGHT: f64 = 28.0;
+/// Calligraphic nib diameter (pt) that fills a nib preview tile; smaller nibs draw proportionally
+/// smaller so 3 pt, 5 pt, 10 pt and 15 pt brushes read apart at a glance.
+const NIB_REF_SIZE: f64 = 20.0;
+/// Thumbnail zoom of the Brushes panel in Thumbnail View (48 pt base × 2.0 = 96 × 42 pt tiles).
+const PANEL_GRID_ZOOM: f64 = 2.0;
+
+/// A preview in the thumbnail store: the [`preview_key`] of the brush with the resources it renders with, the cell's
+/// width over its height in thousandths, and whether it renders a Calligraphic nib shape instead of a stroke.
 // PLAN: the contract's `BrushThumb { key }` lacks the cell's shape: a `ThumbRequest` gives only the longest side, and
-// the stroke runs across the cell's own shape (a 64:28 tile, Brush Options' wide strip), so the shape is in the key.
+// the stroke runs across the cell's own shape (a 16:7 tile, a wide library strip, Brush Options' strip), so the shape
+// is in the key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BrushThumb {
     key: u64,
     aspect: u32,
+    nib: bool,
 }
 
 impl BrushThumb {
-    fn of(key: u64, rect: Rect) -> Self {
+    fn of(key: u64, rect: Rect, nib: bool) -> Self {
         let aspect = (rect.width() / rect.height().max(1.0) * 1000.0).round().clamp(1.0, 64_000.0);
         // `clamp` passes NaN through; the cast makes it 0 and `max` keeps the shape usable.
-        Self { key, aspect: (aspect as u32).max(1) }
+        Self { key, aspect: (aspect as u32).max(1), nib }
     }
 }
 
-/// Renders the stroke preview of brush definition `def` with the resources of `doc` ([`preview_doc`]).
+/// Renders the stroke (or Calligraphic nib) preview of brush definition `def` with the resources of `doc`.
 struct BrushPictures<'a> {
     doc: &'a Document,
     def: &'a Value,
@@ -149,30 +161,36 @@ impl ThumbSource<BrushThumb> for BrushPictures<'_> {
     fn render(&self, thumb: &BrushThumb, request: &ThumbRequest) -> ThumbRender {
         #[cfg(test)]
         counters::RENDERED.with(|r| r.set(r.get() + 1));
-        let side = request.side as f32;
-        let aspect = thumb.aspect as f32 / 1000.0;
-        let (w, h) = if aspect >= 1.0 { (side, side / aspect) } else { (side * aspect, side) };
-        match doc_image([w.round().max(1.0) as usize, h.round().max(1.0) as usize], |w, h| preview_doc(self.doc, self.def, w, h)) {
+        let side = f64::from(request.side.max(1));
+        let aspect = f64::from(thumb.aspect) / 1000.0;
+        let (w, h) = if aspect >= 1.0 { (PREVIEW_HEIGHT * aspect, PREVIEW_HEIGHT) } else { (PREVIEW_HEIGHT, PREVIEW_HEIGHT / aspect) };
+        let scale = side / w.max(h);
+        let image = if thumb.nib {
+            scaled_doc_image([w, h], scale, |w, h| nib_preview_doc(self.def, w, h))
+        } else {
+            scaled_doc_image([w, h], scale, |w, h| preview_doc(self.doc, self.def, w, h))
+        };
+        match image {
             Some(image) => ThumbRender::Ready(image),
             None => ThumbRender::Blank,
         }
     }
 }
 
-/// The stroke preview of brush definition `def` (with the resources of `doc`), stored by `key` ([`preview_key`]), on
-/// white paper in `rect`.
-fn paint_picture(cx: &ContentPainterCx, rect: Rect, doc: &Document, def: &Value, key: u64) {
+/// The preview of brush definition `def` (with the resources of `doc`), stored by `key` ([`preview_key`]), on white
+/// paper in `rect`. `nib` renders a Calligraphic brush's centred nib shape instead of a stroke.
+fn paint_picture(cx: &ContentPainterCx, rect: Rect, doc: &Document, def: &Value, key: u64, nib: bool) {
     let ctx = cx.painter.ctx();
     let thumbs = Thumbnails::<BrushThumb>::in_context(ctx, THUMBS, ThumbnailOptions::new());
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), ctx.pixels_per_point());
-    let state = thumbs.state(ctx, &BrushPictures { doc, def }, &BrushThumb::of(key, rect), &request, Priority::VISIBLE);
+    let state = thumbs.state(ctx, &BrushPictures { doc, def }, &BrushThumb::of(key, rect, nib), &request, Priority::VISIBLE);
     thumbs.paint(cx, rect, &state, &ThumbPaint::default().paper(DataColor::new(egui::Color32::WHITE)));
 }
 
-/// The stroke preview of brush `shown` of `doc` (a document or a brush library's) in `rect`: the panels' rows and
-/// tiles.
+/// The panel preview of brush `shown` of `doc` (a document or a brush library's) in `rect`: Calligraphic brushes show
+/// their nib shape; Scatter, Art, Bristle and Pattern brushes show their stroke preview.
 pub(crate) fn paint_brush(cx: &ContentPainterCx, rect: Rect, doc: &Document, shown: &Shown) {
-    paint_picture(cx, rect, doc, &shown.def, shown.key);
+    paint_picture(cx, rect, doc, &shown.def, shown.key, shown.ty == "calligraphic");
 }
 
 /// The stroke preview of a brush the fields of Brush Options describe (`def`), with the resources of `doc` (none
@@ -195,8 +213,31 @@ pub(crate) fn paint_definition(cx: &ContentPainterCx, rect: Rect, doc: Option<&D
             LAST.with(|l| *l.borrow_mut() = Some((at, def.clone(), key, deps)));
             key
         });
-        paint_picture(cx, rect, doc, def, key);
+        paint_picture(cx, rect, doc, def, key, false);
     });
+}
+
+/// What a Calligraphic brush's tile preview (`w` × `h` pt) renders: its centred elliptical nib,
+/// sized proportionally to [`NIB_REF_SIZE`] and rotated to its angle.
+fn nib_preview_doc(def: &Value, w: f64, h: f64) -> Option<Document> {
+    let Brush { kind: vectorcraft_brush::BrushKind::Calligraphic(c), .. } = Brush::from_json(def.clone()).ok()? else {
+        return None;
+    };
+    let mut doc = Document::new(w, h);
+    let layer = doc.alloc_id();
+    doc.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
+    let short = w.min(h);
+    let max_diam = short * 0.78;
+    let min_diam = (short * 0.08).max(1.5);
+    let major = (c.size.max(0.05) / NIB_REF_SIZE * max_diam).clamp(min_diam, max_diam);
+    let minor = (major * c.roundness.clamp(1.0, 100.0) / 100.0).max((short * 0.045).max(1.0));
+    let mut ellipse = vectorcraft_geom::shapes::ellipse(vectorcraft_geom::Rect::new(-major * 0.5, -minor * 0.5, major * 0.5, minor * 0.5));
+    let xf = vectorcraft_geom::Affine::translate((w * 0.5, h * 0.5)) * vectorcraft_geom::Affine::rotate(-c.angle.to_radians());
+    ellipse.transform(xf);
+    let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let id = doc.alloc_id();
+    doc.insert(Some(layer), 0, Node::path(id, ellipse, ap)).ok()?;
+    Some(doc)
 }
 
 /// What a stroke preview of brush definition `def`, `w` × `h` pt, renders: a copy of `resources`
@@ -219,12 +260,12 @@ fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Docu
     st.bearing = Some(AngleProfile::sample());
     st.rotation = Some(AngleProfile::sample());
     st.wheel = Some(PressureProfile::sample());
-    // A gentle S-curve across the swatch (square tiles keep a quarter of it either side).
+    // A gentle S-curve across the swatch so strokes span the tile without clipping top/bottom.
     let mut bp = vectorcraft_geom::BezPath::new();
-    let margin = (h * 0.5).min(w * 0.25);
+    let margin = (h * 0.25).min(w * 0.14);
     let (x0, x1) = (margin, w - margin);
     bp.move_to((x0, h * 0.5));
-    bp.curve_to((x0 + (x1 - x0) * 0.35, h * 0.1), (x0 + (x1 - x0) * 0.65, h * 0.9), (x1, h * 0.5));
+    bp.curve_to((x0 + (x1 - x0) * 0.35, h * 0.18), (x0 + (x1 - x0) * 0.65, h * 0.82), (x1, h * 0.5));
     let id = doc.alloc_id();
     doc.insert(Some(layer), 0, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), ap)).ok()?;
     Some(doc)
@@ -357,9 +398,12 @@ struct BrushSource<'a> {
     hidden: Vec<String>,
 }
 
-/// The panel's presets: [`rows`]; a brush moves only among those of its type, and paints its stroke preview.
+/// The panel's presets: [`rows`]; a brush moves only among those of its type, never renames in place
+/// (renaming lives in Brush Options, and inline slow-click rename over a captionless tile would swallow
+/// double-clicks), and paints its nib or stroke preview.
 fn brush_source(inputs: BrushSource<'_>) -> PresetSource<'_, BrushKey> {
     let fns = PresetFns::<BrushSource<'_>, BrushKey>::new(|s, _| rows((s.uid, s.reverts), s.shown, &s.hidden))
+        .can_rename(|_, _| false)
         .accepts(|s, drag, over, _| {
             if (drag.grabbed.doc, drag.grabbed.reverts) != (s.uid, s.reverts) {
                 return false;
@@ -581,6 +625,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let source = brush_source(BrushSource { uid, reverts, revision, doc, shown: &memo, hidden: hidden.clone() });
     let browser = |ui: &mut Ui| {
         let mut state = PresetState::new();
+        if view == PresetView::Grid {
+            state.zoom = PANEL_GRID_ZOOM;
+        }
         let ctx = ctx.clone();
         // Art from this document's canvas, released over a brush with art while Alt (Option on macOS) is held, takes
         // its art; without Alt it falls to the list, which opens New Brush. The pick's modifiers are the release's in
@@ -595,7 +642,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let empty = format!("{}\n{}", tl!("No brushes"), tl!("Select art and use New Brush to make one."));
         PresetBrowser::new(tl!("Brushes"), Bind::bound(&mut state), &source)
             .group_heads(GroupHeads::Rule)
-            .cell_shape(CellShape::ratio(64, 28))
+            .cell_shape(CellShape::ratio(16, 7))
             .view_lock(view)
             .select(SelectMode::Multi)
             .selection(Bind::given(given.clone()))
@@ -866,9 +913,15 @@ impl LibraryKind for BrushLibraries {
     const ADD: &'static str = "Add to Brushes";
     /// Stroke previews need room to show the brush.
     const VIEW: super::swatches::View = super::swatches::View::LargeThumb;
+    /// Wide strip thumbnails in grid view (48 × 2/3 × 5 = 160 × 36 pt).
+    const GRID_ZOOM: f64 = 5.0;
     type Lib = Rc<Vec<LibBrush>>;
     type Item = LibBrush;
     type Thumbs = ();
+
+    fn cell_shape(view: PresetView) -> CellShape {
+        if view == PresetView::Grid { CellShape::ratio(40, 9) } else { CellShape::ratio(16, 7) }
+    }
 
     fn list(app: &VectorcraftApp) -> Vec<LibraryRef> {
         let libs = brushlib::libraries(&app.session).into_iter();
