@@ -782,6 +782,9 @@ fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass, view_in
         if app.ui.view.live_paint_gaps {
             extra.extend(super::marks::live_paint_gap_overlays(app));
         }
+        if app.ui.view.curvature_comb {
+            extra.extend(super::marks::curvature_comb_overlays(app, space.view.zoom));
+        }
     }
     super::overlays::show(app, ui, &space, &list, &extra);
 }

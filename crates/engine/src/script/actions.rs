@@ -222,13 +222,18 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
     if !matches!(arg(a, 3), Data::Undefined | Data::Bool(_)) {
         return Err(HostError::Type("doScript's dialogs must be true or false".into()));
     }
-    let found: Vec<&Playable> = h.actions.iter().filter(|p| p.set == *set && p.name == *action).take(2).collect();
+    // A palette's handler that a palette's `update()` runs plays the actions of the run that showed
+    // the palette, as the handler's own run would.
+    let handler = h.palette_actions.borrow();
+    let actions = handler.as_deref().unwrap_or(&h.actions);
+    let found: Vec<&Playable> = actions.iter().filter(|p| p.set == *set && p.name == *action).take(2).collect();
     let p = match found.as_slice() {
-        [p] => *p,
-        [] if !h.actions.iter().any(|p| p.set == *set) => return Err(HostError::Error(format!("there is no action set “{}”", shown(set)))),
+        [p] => (*p).clone(),
+        [] if !actions.iter().any(|p| p.set == *set) => return Err(HostError::Error(format!("there is no action set “{}”", shown(set)))),
         [] => return Err(HostError::Error(format!("the set “{}” has no action “{}”", shown(set), shown(action)))),
         _ => return Err(HostError::Error(format!("the set “{}” has more than one action “{}”", shown(set), shown(action)))),
     };
+    drop(handler);
     if p.steps.is_empty() {
         return Err(HostError::Error(format!("the action “{}” has no included steps", shown(&p.name))));
     }
