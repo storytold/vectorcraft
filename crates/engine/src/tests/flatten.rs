@@ -350,6 +350,41 @@ fn gradients_rasterize_and_flat_areas_stay_vector() {
     }
 }
 
+/// A rasterized area is stored as a PNG written with fast compression: its zlib header (RFC 1950)
+/// gives compression level 0, the fastest.
+#[test]
+fn rasterized_areas_are_png_with_fast_compression() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    run(
+        &mut s,
+        "paint.setFill",
+        json!({"ids": [g], "gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
+    );
+    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 40}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 1);
+    let mut keys = vec![];
+    node(&s, ids[0]).walk(&mut |c| {
+        if let NodeKind::Image(im) = &c.kind {
+            keys.push(im.key.clone());
+        }
+    });
+    let [key] = &keys[..] else { panic!("one image: {keys:?}") };
+    let png = &s.doc().unwrap().doc.images[key].bytes;
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "a PNG");
+    let mut at = 8;
+    let level = loop {
+        let (Some(len), Some(kind)) = (png.get(at..at + 4), png.get(at + 4..at + 8)) else { panic!("a PNG with image data") };
+        if kind == b"IDAT" {
+            break png[at + 9] >> 6;
+        }
+        at += 12 + u32::from_be_bytes(len.try_into().unwrap()) as usize;
+    };
+    assert_eq!(level, 0, "zlib FLEVEL of the stored PNG");
+}
+
 #[test]
 fn a_long_rasterized_area_is_placed_whole() {
     let _settings = settings_lock();
