@@ -238,12 +238,18 @@ impl Search {
         self.shared.finish(&mut w, End::Stopped);
     }
 
+    /// Move the search's deadline to now, as if its time had run out.
+    #[cfg(test)]
+    pub(crate) fn expire(&self) {
+        self.shared.deadline.store(0, Ordering::Relaxed);
+    }
+
     /// Where the search stands. Past its deadline it has ended ([`End::Time`]), even while a walker
     /// is still waiting for a slow folder or file.
     pub fn progress(&self) -> Progress {
         let s = &self.shared;
         let mut w = s.lock();
-        if w.end.is_none() && Instant::now() >= s.deadline {
+        if w.end.is_none() && s.time_up() {
             s.finish(&mut w, End::Time);
         }
         Progress {
@@ -310,7 +316,7 @@ pub(crate) fn start_in(
         entries: AtomicU64::new(0),
         read: AtomicU64::new(0),
         started,
-        deadline: started + Duration::from_secs_f64(seconds),
+        deadline: AtomicU64::new(u64::try_from(Duration::from_secs_f64(seconds).as_nanos()).unwrap_or(u64::MAX)),
         limits,
         items,
         given: rules,
@@ -355,7 +361,8 @@ struct Shared {
     entries: AtomicU64,
     read: AtomicU64,
     started: Instant,
-    deadline: Instant,
+    /// Nanoseconds after `started` at which the search's time is up.
+    deadline: AtomicU64,
     limits: Limits,
     items: usize,
     /// The rules given to [`start`], else this computer's, read by the first walker.
@@ -419,7 +426,12 @@ impl Shared {
 
     /// Whether to stop listing and reading: the search ended or its time is up.
     fn should_stop(&self) -> bool {
-        self.stop.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+        self.stop.load(Ordering::Relaxed) || self.time_up()
+    }
+
+    /// Whether the search's time is up: [`Shared::deadline`] nanoseconds passed since it started.
+    fn time_up(&self) -> bool {
+        u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX) >= self.deadline.load(Ordering::Relaxed)
     }
 
     /// Whether the folders waiting to be listed and `more` folders found in the folder being listed
@@ -618,7 +630,7 @@ fn walker(s: &Shared) {
                 if w.end.is_some() {
                     return;
                 }
-                if Instant::now() >= s.deadline {
+                if s.time_up() {
                     s.finish(&mut w, End::Time);
                     return;
                 }

@@ -14,6 +14,7 @@ pub mod journal;
 pub mod link_watch;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod packs;
+pub mod plugin_events;
 pub mod schemas;
 pub mod steps;
 pub mod store;
@@ -65,6 +66,10 @@ pub struct Session {
     pub fill_active: bool,
     /// Internal clipboard: the copied objects and the document resources they use.
     pub clipboard: Clipboard,
+    /// How many times Copy or Cut has put art, guides or artboards on [`Self::clipboard`].
+    pub(crate) copies: u64,
+    /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
+    pub(crate) clipboard_copied: bool,
     /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
     pub journal: Journal,
     /// About the most memory the undo steps of all the open documents may keep together
@@ -384,6 +389,9 @@ pub struct Session {
     pub(crate) script_style_trail: script::StyleTrail,
     /// While a slice of a script runs in this session.
     pub(crate) script_in_run: bool,
+    /// A script's `file.new` asked for Overprint Preview, which is turned on when the run ends and
+    /// is not turned on when the run fails.
+    pub(crate) overprint_after_run: bool,
     /// The one command a member of the script object model runs past
     /// [`script::refused_to_scripts`] while it is set: `file.print` for `Document.print`, after the
     /// member checked its options and its file.
@@ -404,6 +412,13 @@ pub struct Session {
     /// While the active tool's actions run: their commands aren't "a command from outside the
     /// tool" ([`Session::after_command`]).
     pub(crate) in_tool_actions: bool,
+    /// The events plug-ins react to that wait for delivery, and how the documents were at the last
+    /// check ([`plugin_events`]).
+    pub(crate) plugin_events: plugin_events::PluginEvents,
+    /// The frontend delivers plug-in events by the frame ([`Session::deliver_plugin_events`]). Off,
+    /// each top-level command delivers them when it ends. When on, the frontend calls
+    /// [`Session::begin_plugin_event_frame`] once before each frame's deliveries.
+    pub plugin_event_frames: bool,
     /// The warnings of the previews that settling an interaction applied, while a top-level command
     /// or the tool's actions collect them ([`Session::collect_settled_warnings`]).
     settled_warnings: Option<Vec<String>>,
@@ -530,7 +545,7 @@ use history::history_budget_for;
 pub use history::{History, HistoryEntry, NamedStep, default_history_budget};
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
-pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs};
+pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 #[cfg(test)]

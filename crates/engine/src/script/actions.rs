@@ -253,7 +253,17 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         h.charge_call(16 + s.id.len() as u64 + s.bytes)?;
         // Saved steps run as they run in the Actions panel: keys their commands no longer read are
         // passed over.
-        let start = Start { active: &h.active_artboards, picks: h.artboard_picks.as_ref(), batch: s.artboard };
+        // A document whose active artboard the script chose uses that choice, not the one the run
+        // started with.
+        let chosen = h.session.borrow().active().and_then(|st| {
+            h.dom.chosen_artboards.borrow().iter().find(|(uid, reverts)| *uid == st.uid && *reverts == st.reverts)?;
+            Some((st.uid, super::dom::active_artboard(st)))
+        });
+        let active = match &chosen {
+            Some(chosen) => std::slice::from_ref(chosen),
+            None => h.active_artboards.as_slice(),
+        };
+        let start = Start { active, picks: h.artboard_picks.as_ref(), batch: s.artboard };
         let params = on_active_artboard(&h.session.borrow(), &start, &s.id, &s.params);
         let outer = h.session.borrow_mut().set_replaying(true);
         let r = command(h, &s.id, &params);

@@ -318,6 +318,9 @@ fn the_controls_under_the_tools_share_a_line_under_a_rule() {
     let chips = ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)"].map(|label| named_rect(&nodes, label));
     assert!(chips.iter().all(|r| (r.top() - chips[0].top()).abs() < 0.5), "one line: {chips:?}");
     let last = cells(&app, &nodes).into_iter().max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
+    // The line fits the column of tools, and the chips do not cover each other.
+    assert!(chips.iter().all(|r| r.left() >= last.left() - 0.5 && r.right() <= last.right() + 0.5), "inside {last:?}: {chips:?}");
+    assert!(chips.windows(2).all(|w| w[0].right() <= w[1].left() + 0.01), "apart: {chips:?}");
     let proxy = named_rect(&nodes, "Fill and Stroke");
     let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 2000.0)));
     let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(1.0), screen_rect, ..Default::default() });
@@ -334,6 +337,22 @@ fn the_controls_under_the_tools_share_a_line_under_a_rule() {
         })
         .count();
     assert_eq!(rules, 1, "one rule lies between the last tool {last:?} and Fill and Stroke {proxy:?}");
+}
+
+/// At UI scale 2 the one-column rail's Color, Gradient and None chips still share one line inside the column of tools.
+#[test]
+fn the_color_chips_share_a_line_at_ui_scale_2() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.session.prefs.ui_scaling = 2.0;
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    let nodes = settled(&mut app, &ctx, 0.0, 2000.0);
+    assert_eq!(ctx.zoom_factor(), 2.0, "the frames run at UI scale 2");
+    let chips = ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)"].map(|label| named_rect(&nodes, label));
+    assert!(chips.iter().all(|r| (r.top() - chips[0].top()).abs() < 0.5), "one line: {chips:?}");
+    let last = cells(&app, &nodes).into_iter().max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
+    assert!(chips.iter().all(|r| r.left() >= last.left() - 0.5 && r.right() <= last.right() + 0.5), "inside {last:?}: {chips:?}");
+    assert!(chips.windows(2).all(|w| w[0].right() <= w[1].left() + 0.01), "apart: {chips:?}");
 }
 
 /// A screen reader reads the drawing-mode buttons' state as the rail shows it, in every mode: in two columns the
@@ -462,6 +481,30 @@ fn window_float_tools_floats_and_puts_back_a_group() {
     assert!(app.run("window.floatTools", json!({})).is_err());
     assert!(app.run("window.floatTools", json!({"tool": "pen", "floating": "yes"})).is_err());
     assert!(strip_rect(&app, "rectangle").is_none() && !is_floating(&app, None, "pen"));
+}
+
+/// `window.floatTools` run before a view has been laid out (right after a document opens, or with none open) floats the
+/// strip beside the docked Tools rail, not over it, and the strip stays clear of the rail once the frames are drawn.
+#[test]
+fn a_strip_floated_before_a_view_is_laid_out_opens_beside_the_tools_rail() {
+    for (case, document) in [("document just opened", true), ("no document", false)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        settled(&mut app, &ctx, 0.0, 900.0);
+        if document {
+            app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        }
+        assert!(app.canvas_view().is_none(), "{case}: no view has been laid out yet");
+        let rail = crate::panel_docking::column_rect(&app, TOOLS).unwrap_or_else(|| panic!("{case}: the Tools rail is docked"));
+        app.run("window.floatTools", json!({"tool": "pen"})).unwrap();
+        let strip = strip_rect(&app, "pen").unwrap_or_else(|| panic!("{case}: the Pen strip floats"));
+        assert!(strip.left() >= rail.right(), "{case}: the strip {strip:?} opens right of the rail {rail:?}");
+        assert!((strip.top() - rail.top()).abs() <= f32::EPSILON, "{case}: the strip {strip:?} is level with the rail {rail:?}");
+        settled(&mut app, &ctx, 1.0, 900.0);
+        let rail = crate::panel_docking::column_rect(&app, TOOLS).unwrap_or_else(|| panic!("{case}: the Tools rail stays docked"));
+        let strip = strip_rect(&app, "pen").unwrap_or_else(|| panic!("{case}: the Pen strip still floats"));
+        assert!(!strip.intersects(rail), "{case}: the strip {strip:?} is clear of the rail {rail:?}");
+    }
 }
 
 /// A floated group is a panel of the workspace's layout: a saved workspace brings it back, the built-in ones have none.
@@ -684,19 +727,22 @@ fn review_8758_layout(double: bool) {
     let nodes = settled(&mut app, &ctx, 0.0, 1400.0);
     review_8758_edit_control(&mut app, &ctx, &nodes);
     let nodes = settled(&mut app, &ctx, 3.0, 1400.0);
-    let search = bounds(review_8758_button(&app, &ctx, &nodes, "Search commands")).unwrap();
     let edit = bounds(review_8758_button(&app, &ctx, &nodes, "Edit Toolbar")).unwrap();
     let panel = review_8758_panel(&app, &ctx);
+    if !double {
+        assert!(panel.contains_rect(edit) && edit.bottom() <= 1400.0, "Edit Toolbar fits the actual Tools panel");
+        assert!(
+            !nodes
+                .iter()
+                .any(|n| n.role() == Role::Button && n.label() == Some("Search commands") && bounds(n).is_some_and(|r| panel.contains_rect(r))),
+            "a one-column rail shows Edit Toolbar alone"
+        );
+        return;
+    }
+    let search = bounds(review_8758_button(&app, &ctx, &nodes, "Search commands")).unwrap();
     assert!(panel.contains_rect(search) && panel.contains_rect(edit), "both controls fit the actual Tools panel");
     assert!(search.bottom() <= 1400.0 && edit.bottom() <= 1400.0, "both controls fit the window");
-    if double {
-        assert!(search.right() <= edit.left() && (search.center().y - edit.center().y).abs() < 0.01, "Search left of Edit on one row");
-    } else {
-        assert!(
-            search.bottom() <= edit.top() && (search.center().x - edit.center().x).abs() < 0.01,
-            "one column keeps both controls in a fitted stack"
-        );
-    }
+    assert!(search.right() <= edit.left() && (search.center().y - edit.center().y).abs() < 0.01, "Search left of Edit on one row");
     let chord = crate::menus::shortcut_of(&app, "help.commandPalette").expect("the native Search command has its current shortcut");
     let expected = craft::ui::contract::tooltip::with_chord("Search commands, tools, panels and effects", &chord, crate::keymap::platform());
     let tips = review_8758_hovered_texts(&mut app, &ctx, 4.0, search.center());
@@ -725,10 +771,39 @@ fn review_8758_toolbar_search_fits_beside_edit_and_opens_the_existing_palette() 
     }
 }
 
+/// The default one-column rail in a window 1000 points tall: its footer ends with Edit Toolbar inside the rail's
+/// visible area, so the button shows without scrolling the rail.
+#[test]
+fn one_column_rail_shows_edit_toolbar_in_a_1000_point_window() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app_with(300, 300);
+    let ctx = reader();
+    let nodes = settled(&mut app, &ctx, 0.0, 1000.0);
+    let panel = review_8758_panel(&app, &ctx);
+    let rail = nodes
+        .iter()
+        .find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools") && bounds(n).is_some_and(|r| panel.contains_rect(r)))
+        .and_then(bounds)
+        .expect("the Tools rail is drawn");
+    let edit = bounds(review_8758_button(&app, &ctx, &nodes, "Edit Toolbar")).unwrap();
+    let screen_mode = named_rect(&nodes, "Change Screen Mode (F)");
+    assert!(rail.contains_rect(edit), "Edit Toolbar shows inside the rail without scrolling: {edit:?} in {rail:?}");
+    assert!(screen_mode.bottom() <= edit.top(), "Edit Toolbar stays the last control of the footer");
+    assert!(
+        !nodes.iter().any(|n| n.role() == Role::Button && n.label() == Some("Search commands") && bounds(n).is_some_and(|r| rail.intersects(r))),
+        "one column leaves Search Commands to the title bar, the Help menu and its shortcut"
+    );
+    // Edit Toolbar still opens the Tools customization drawer.
+    click(&mut app, &ctx, 1.0, edit.center(), 1000.0);
+    assert!(app.ui.tools_drawer, "the footer's Edit Toolbar opens the customization drawer");
+}
+
 #[test]
 fn review_8758_toolbar_search_accepts_a_tool_query_and_is_disabled_over_a_dialog() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = app_with(300, 300);
+    // The two-column rail, whose footer has Search.
+    app.run("window.toolbarColumns", json!({"double": true})).unwrap();
     let ctx = reader();
     let nodes = settled(&mut app, &ctx, 0.0, 1400.0);
     let search = bounds(review_8758_button(&app, &ctx, &nodes, "Search commands")).unwrap();

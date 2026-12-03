@@ -964,6 +964,10 @@ pub use retype::{RetypeFound, RetypeRun, RetypeSearch};
 /// The saved Image Trace presets' revision and latest changes ([`crate::Session`] keeps them).
 pub(crate) use buildcmds::TracePresetChanges;
 
+/// Whether an object is an Image Trace object, the source image of one, or the seam fills group in
+/// one.
+pub(crate) use buildcmds::{TRACE_NAME, is_seam_fills, is_trace_group, is_trace_source};
+
 /// The shapes a group selected alone gives the Pathfinder panel.
 pub use pathops::shape_count;
 
@@ -1002,7 +1006,8 @@ pub use variablecmds::{VariableSort, VariableSortKey, variable_order};
 
 /// Command ids kept only so older scripts keep working: `(alias, the command it duplicates)`.
 /// They run as before but the command palette leaves them out (it lists the command once).
-pub const ALIASES: &[(&str, &str)] = &[("object.convertDocumentColorMode", "file.documentColorMode")];
+pub const ALIASES: &[(&str, &str)] =
+    &[("object.convertDocumentColorMode", "file.documentColorMode"), ("addon.pathtools.bridge", "addon.pathtools.commonTangents")];
 
 /// Is `id` an [`ALIASES`] entry?
 pub fn is_alias(id: &str) -> bool {
