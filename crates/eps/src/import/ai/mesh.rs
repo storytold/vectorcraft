@@ -873,6 +873,7 @@ mod tests {
         }
         r.entry(&[V::Num(0.0), name("E")], Affine::IDENTITY);
         let mesh = r.one_mesh().unwrap();
+        assert_eq!(mesh.points.len(), 9, "{mesh:?}");
         assert!(mesh.points.iter().all(|q| q.p.x.is_finite() && q.p.y.is_finite() && q.handles.iter().all(|h| h.x.is_finite() && h.y.is_finite())));
     }
 
@@ -962,6 +963,7 @@ mod tests {
             assert!(!reader.unread, "{with_opacity} {data_first}");
             let mesh = reader.one_mesh().unwrap();
             let want = if with_opacity { 0.25 } else { 1.0 };
+            assert_eq!(mesh.points.len(), 4, "{with_opacity} {data_first}: {mesh:?}");
             assert!(mesh.points.iter().all(|p| p.opacity == want), "{with_opacity} {data_first}: {mesh:?}");
         }
     }

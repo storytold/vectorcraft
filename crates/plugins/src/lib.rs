@@ -34,8 +34,9 @@
 //! the set of [`permissions`] its manifest lists, which the user approves when it is installed. A
 //! filter or a live effect may also add menu commands of its own ([`Command`]), which the host
 //! runs through `vc_run` with the command's id in `_context`. Its name, command labels and
-//! parameter text may come in other languages too ([`translations`]). The web build checks modules and
-//! runs filters in a worker of its own ([`worker`]).
+//! parameter text may come in other languages too ([`translations`]). Any kind may also react to the
+//! [`events`] its manifest names, through `vc_event`, without changing the document. The web
+//! build checks modules and runs filters in a worker of its own ([`worker`]).
 //!
 //! An object filter may also be written in JavaScript ([`js`]): its manifest gives
 //! `"runtime": "js"` and names a `.js` file, which runs in a fresh `vectorcraft-js` realm for each
@@ -45,6 +46,7 @@
 pub mod deferred;
 pub mod dialog;
 pub mod effect;
+pub mod events;
 pub mod export;
 pub mod generate;
 pub mod host;
@@ -66,6 +68,7 @@ pub mod wat;
 pub mod worker;
 
 pub use dialog::ParamUi;
+pub use events::Event;
 pub use host::{LogLevel, LogLine, Report};
 pub use manifest::{
     Budget, Command, ContextMenu, ContextPlace, ContextSection, ContextWhen, InputKind, Kind, Manifest, MenuPlace, OutputKind, Param, ParamSpec,

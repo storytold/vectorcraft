@@ -868,7 +868,8 @@ fn try_clauses_and_else_after_a_nested_do_loop_are_in_the_loop() {
 
 /// A literal after a label's line break may not run, a `this` assignment in a function whose own
 /// variable hides the global one changes the global, and a property `d` of another object is not
-/// the variable `d`.
+/// the variable `d`. A member assignment of a property `g` (`holder.this.g = …`) may be the global
+/// object's, so `g.saveAs` writes a file.
 #[test]
 fn labels_hidden_globals_and_other_objects_keep_writes_known() {
     let r = report(concat!(
@@ -893,7 +894,7 @@ fn labels_hidden_globals_and_other_objects_keep_writes_known() {
         "function other() { var g; holder.this.g = app.activeDocument; holder.this['g'] = 1; }\n",
         "other(); g.saveAs(f);\n",
     ));
-    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 8, 17][..]));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 8, 17, 20][..]));
 }
 
 /// Only a `var` statement directly in a function body or the global code that gives its first name
@@ -923,6 +924,61 @@ fn only_a_whole_var_value_makes_save_as_the_scripts_own() {
         "y.saveAs(f);\n",
     ));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 7, 9, 11, 13, 14, 17][..]));
+}
+
+/// A literal's `saveAs` stays the script's own only while no code the check does not follow may give
+/// the variable another value: a declaration after a label, which `if` may skip, a function body that
+/// assigns the variable (its own method's, or a declaration's that runs before its text), a member
+/// assignment of a property of that name, which may be the global object's, a function body that
+/// assigns a `saveAs` or `exportFile` property of any object, code given as text, a `with` statement
+/// and an included file each leave the write reported. A function that declares its own variable of the
+/// name, or assigns another property of it, leaves it the script's own. A nested function that assigns
+/// a variable its enclosing body declared leaves the write reported too.
+#[test]
+fn a_save_as_other_code_may_replace_writes_a_file() {
+    let cases: [(&str, &[usize]); 16] = [
+        ("var f = new File(p);\nvar d = app.activeDocument;\nif (flag) label:\nvar d = {saveAs: function () {}};\nd.saveAs(f);\n", &[5]),
+        (
+            "var f = new File(p);\nvar d = {\n    saveAs: function () {},\n    useDocument: function () {\n        d = null;\n        d = app.activeDocument;\n    }\n};\nd.useDocument();\nd.saveAs(f);\n",
+            &[10],
+        ),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\nswap();\nd.saveAs(f);\nfunction swap() { d = app.activeDocument; }\n", &[4]),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\nthis.d = app.activeDocument;\nd.saveAs(f);\n", &[4]),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\neval(s);\nd.saveAs(f);\n", &[4]),
+        ("#include \"other.jsx\"\nvar f = new File(p);\nvar d = {saveAs: function () {}};\nd.saveAs(f);\n", &[4]),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\n#include \"other.jsx\"\nd.saveAs(f);\n", &[4]),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\nwith ({d: app.activeDocument}) {\n    d.saveAs(f);\n}\n", &[4]),
+        (
+            "var f = new File(p);\nfunction replace() { d.saveAs = app.activeDocument.saveAs; }\nvar d = {saveAs: function () {}};\nreplace();\nd.saveAs(f);\n",
+            &[5],
+        ),
+        (
+            "var f = new File(p);\nfunction replace(o) { o['exportFile'] = w; }\nvar d = {exportFile: function () {}};\nreplace(d);\nd.exportFile(f);\n",
+            &[5],
+        ),
+        ("var f = new File(p);\nfunction note() { d.n = 1; }\nvar d = {saveAs: function () {}};\nnote();\nd.saveAs(f);\n", &[]),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\nfunction g() { var d = app.activeDocument; d = 1; }\nd.saveAs(f);\n", &[]),
+        (
+            "var f = new File(p);\nfunction run() {\n    var d = {saveAs: function () {}};\n    swap();\n    d.saveAs(f);\n    function swap() { d = app.activeDocument; }\n}\nrun();\n",
+            &[5],
+        ),
+        (
+            "var f = new File(p);\nfunction run() {\n    var d = {saveAs: function () {}};\n    swap();\n    d.saveAs(f);\n    function swap() { d += 1; }\n}\n",
+            &[5],
+        ),
+        (
+            "var f = new File(p);\nfunction run() {\n    var d = {saveAs: function () {}};\n    swap();\n    d.saveAs(f);\n    function swap() { d++; }\n}\n",
+            &[5],
+        ),
+        (
+            "var f = new File(p);\nfunction run() {\n    var d = {saveAs: function () {}};\n    swap();\n    d.saveAs(f);\n    function swap() { for (d in o) {} }\n}\n",
+            &[5],
+        ),
+    ];
+    for (src, lines) in cases {
+        let r = report(src);
+        assert_eq!(feature(&r, "file.write").map_or(&[][..], |f| f.lines.as_slice()), lines, "{src}");
+    }
 }
 
 #[test]
@@ -2697,6 +2753,8 @@ fn a_file_two_branches_include_is_followed_from_the_shallower_one() {
     ]);
     let limits = Limits { include_depth: 3, ..Limits::default() };
     let r = check("main.jsx", b"#include 'a.jsxinc'\n#include 'b.jsxinc'\n", Some(&mut m), &limits);
+    // One row per #include line: main's two, a's, b's, c's and shared's.
+    assert_eq!(r.includes.len(), 6, "{:?}", includes(&r));
     assert!(r.includes.iter().all(|i| i.status == IncludeStatus::Checked), "{:?}", includes(&r));
     assert_eq!(r.outside.iter().map(|o| o.id).collect::<Vec<_>>(), ["network"]);
 }

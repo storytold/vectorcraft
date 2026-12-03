@@ -1921,6 +1921,7 @@ pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: boo
             .copied()
             .filter(|id| !d.ancestry(*id).unwrap_or_default().iter().rev().skip(1).any(|ancestor| targets.contains(ancestor)))
             .collect();
+        let clipped = super::edit::clipped_ancestors(d, whole_ids.iter().chain(sel.keys()).chain(segments.keys()).copied());
         // The compound paths that hold a deleted object; one left with no members goes too, unless `keepEmpty`.
         let compounds: BTreeSet<NodeId> = if keep_empty {
             BTreeSet::new()
@@ -2002,6 +2003,7 @@ pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: boo
                 d.remove(p)?;
             }
         }
+        super::edit::release_empty_clips(d, clipped);
         selection.set(survivors);
         for (id, next) in following {
             if !next.is_empty() {
