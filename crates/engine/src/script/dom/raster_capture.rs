@@ -321,9 +321,65 @@ fn placed(p: &std::path::Path) -> Option<Placed> {
 }
 
 /// Whether two [`placed`] files are one file: the same folder, and the same name, or names that
-/// differ only in letter case in a folder whose volume ignores case.
+/// differ only in letter case in a folder whose volume ignores case, or only in their Unicode
+/// normalization form in a folder whose volume ignores that.
 fn same_file(a: &Placed, b: &Placed) -> bool {
-    same_folder(&a.0, &b.0) && (a.1 == b.1 || (a.1.to_string_lossy().to_lowercase() == b.1.to_string_lossy().to_lowercase() && ignores_case(&a.0)))
+    if !same_folder(&a.0, &b.0) {
+        return false;
+    }
+    if a.1 == b.1 {
+        return true;
+    }
+    let (x, y) = (a.1.to_string_lossy(), b.1.to_string_lossy());
+    let form = |s: &str| unicode_normalization::UnicodeNormalization::nfc(s).collect::<String>();
+    if form(&x) == form(&y) {
+        return ignores_normalization(&a.0);
+    }
+    let (lx, ly) = (x.to_lowercase(), y.to_lowercase());
+    if form(&lx) != form(&ly) || !ignores_case(&a.0) {
+        return false;
+    }
+    lx == ly || ignores_normalization(&a.0)
+}
+
+/// Whether file names in the real folder `folder` ignore their Unicode normalization form: the
+/// first of the folder's first 256 entries whose name changes between the composed (NFC) and
+/// decomposed (NFD) forms, and that is not a symbolic link, is looked up in the other form, and
+/// names ignore the form when that finds the same entry. With no such entry, names ignore the form
+/// on macOS, whose volumes (APFS and HFS+) look names up that way, and on Linux in a folder that
+/// ignores letter case (ext4 and f2fs casefolding also ignore the form), and keep it elsewhere.
+fn ignores_normalization(folder: &std::path::Path) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten().take(256) {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+        let (c, d): (String, String) = (name.nfc().collect(), name.nfd().collect());
+        let other = if name == c { d } else { c };
+        if other != name && entry.file_type().is_ok_and(|t| !t.is_symlink()) {
+            return finds_same(&entry.path(), &folder.join(other));
+        }
+    }
+    cfg!(target_os = "macos") || (cfg!(target_os = "linux") && ignores_case(folder))
+}
+
+/// The check `imageCapture` makes on the file it writes, `p`, given as written or as the real path
+/// of its folder with its name: it is none of the `sources` ([`sources_on_disk`]), not one of them
+/// under another name, and has no other hard links.
+fn capture_target_check(p: &std::path::Path, sources: &[Placed], shown: &str) -> Result<(), String> {
+    let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if placed(&real).is_some_and(|t| sources.iter().any(|s| same_file(&t, s) || same_identity(&real, &s.0.join(&s.1)))) {
+        return Err(format!("imageCapture cannot write over an open document or a file it links: {shown}"));
+    }
+    if has_other_links(&real) {
+        return Err(format!("imageCapture cannot write over a file that has other hard links: {shown}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once in `imageCapture` after its checks and before its export, for tests that change the
+    /// destination in between.
+    pub(crate) static BEFORE_CAPTURE_EXPORT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Whether two real paths are one file or folder: the same path, or, on Unix, the same device and
@@ -453,15 +509,18 @@ fn doc_image_capture(h: &Host, a: &[Data]) -> Answer {
     };
     check_size(region, ppi)?;
     let real = h.disk.borrow().save_target(path).map_err(|m| HostError::Error(format!("{m}: {path}")))?;
-    let target = placed(&real);
-    if target.is_some_and(|t| sources_on_disk(h).iter().any(|s| same_file(&t, s) || same_identity(&real, &s.0.join(&s.1)))) {
-        return Err(HostError::Error(format!("imageCapture cannot write over an open document or a file it links: {path}")));
-    }
-    if has_other_links(&real) {
-        return Err(HostError::Error(format!("imageCapture cannot write over a file that has other hard links: {path}")));
-    }
+    let sources = sources_on_disk(h);
+    let shown = path.to_string();
+    // Checked here, and again as the export commits its file, so a destination changed into a link
+    // to a protected file while the art renders is refused too.
+    let guard = move |p: &std::path::Path| capture_target_check(p, &sources, &shown);
+    guard(&real).map_err(HostError::Error)?;
+    let plain = crate::cmd::findfiles::plain(real);
+    let Some(plain) = plain.to_str() else {
+        return Err(HostError::Error(format!("imageCapture cannot write to a path that is not valid UTF-8: {path}")));
+    };
     let p = json!({
-        "path": crate::cmd::findfiles::plain(real).to_string_lossy(),
+        "path": plain,
         "format": "png",
         "rect": [region.x0, region.y0, region.width(), region.height()],
         "ppi": ppi,
@@ -469,8 +528,10 @@ fn doc_image_capture(h: &Host, a: &[Data]) -> Answer {
         "antiAlias": anti_alias,
         "includeArtboardFill": false,
     });
+    #[cfg(test)]
+    BEFORE_CAPTURE_EXPORT.with(|f| f.borrow_mut().take().map(|f| f()));
     h.disk.borrow_mut().exact = true;
-    let r = on_doc(h, doc.uid, false, |h| command(h, "document.export", &p));
+    let r = crate::file_access::with_write_guard(std::rc::Rc::new(guard), || on_doc(h, doc.uid, false, |h| command(h, "document.export", &p)));
     h.disk.borrow_mut().exact = false;
     super::save_open::command_warnings(h, "imageCapture", &r?);
     Ok(Data::Undefined)

@@ -108,6 +108,8 @@ mod paths;
 pub mod preferences;
 mod print;
 mod raster_capture;
+#[cfg(test)]
+pub(crate) use raster_capture::BEFORE_CAPTURE_EXPORT;
 mod save_open;
 mod tags;
 mod text;

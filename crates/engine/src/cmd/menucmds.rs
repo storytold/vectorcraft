@@ -896,7 +896,8 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
         })
         .collect();
     // What the art draws, its geometry effects applied.
-    let b = nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, vectorcraft_render::drawn_bounds(doc, n)));
+    let each: Vec<Rect> = nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect();
+    let b = each.iter().fold(None, |acc, r| vectorcraft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);
     let mut clip_bounds = None;
@@ -906,9 +907,13 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
             return Err(bad(cmd, "clipBounds must have x1 greater than x0 and y1 greater than y0"));
         }
         let clip_rect = Rect::new(x0, y0, x1, y1);
-        // The rectangle must reach the art itself, not only the padding around it.
-        let on_art = drawn.intersect(clip_rect);
-        if on_art.width() <= 0.0 || on_art.height() <= 0.0 {
+        // The rectangle must reach the art itself, not only the padding around it or the gap
+        // between two of the selected objects.
+        let reaches = |r: &Rect| {
+            let on = r.intersect(clip_rect);
+            on.width() > 0.0 && on.height() > 0.0
+        };
+        if !each.iter().any(reaches) {
             return Err(bad(cmd, "clipBounds does not overlap the art"));
         }
         clip_bounds = Some(clip_rect);

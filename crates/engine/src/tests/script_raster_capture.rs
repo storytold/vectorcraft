@@ -445,6 +445,20 @@ fn script_rasterize_rejects_bad_clip_bounds() {
 }
 
 #[test]
+fn object_rasterize_refuses_clip_bounds_between_the_sources() {
+    let (mut s, a, b) = doc();
+    let undo = undo_steps(&s);
+    // The rectangle lies inside the box around `a` and `b` but reaches neither of them.
+    let e = s.execute("object.rasterize", &json!({"ids": [a.0, b.0], "clipBounds": [55, 45, 65, 55]})).unwrap_err().to_string();
+    assert!(e.contains("does not overlap the art"), "{e}");
+    assert_eq!(undo_steps(&s), undo, "no edit");
+    assert_eq!(images(&s), Vec::<(u32, u32)>::new());
+    // A rectangle that reaches only `a` is still accepted.
+    s.execute("object.rasterize", &json!({"ids": [a.0, b.0], "clipBounds": [30, 30, 65, 55]})).unwrap();
+    assert_eq!(images(&s).len(), 1);
+}
+
+#[test]
 fn script_rasterize_rejects_an_image_past_the_size_limit() {
     let (mut s, ..) = doc();
     let source = "var d = app.activeDocument, b = d.pageItems[0]; b.width = 3000; b.height = 3000; var o = new RasterizeOptions(); o.resolution = 2400; d.rasterize(b, undefined, o);";
@@ -564,6 +578,22 @@ fn image_capture_exact_clip_bounds_and_matte() {
         assert_eq!(img.get_pixel(2, 2).0, blank, "{name}: the area without art");
         assert_eq!(img.get_pixel(20, 30).0, [255, 0, 0, 255], "{name}: the art");
     }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// `imageCapture` rounds fractional clip dimensions to the nearest whole pixel, as
+/// `document.export` does, where `rasterize` rounds them up.
+#[test]
+fn image_capture_rounds_fractional_clip_dimensions_to_the_nearest_pixel() {
+    let base = folder("nearest");
+    let (mut s, dir) = capture_doc(&base);
+    let source = format!(
+        "var o = new ImageCaptureOptions(); o.resolution = 72; app.activeDocument.imageCapture(new File({}), [0, 300, 10.25, 289.75], o);",
+        quoted(&dir.join("n.png"))
+    );
+    script(&mut s, &base, &source);
+    let img = png(&dir.join("n.png"));
+    assert_eq!((img.width(), img.height()), (10, 10), "10.25 pt at 72 ppi");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -698,10 +728,85 @@ fn capture_refuses_a_file_with_other_hard_links() {
     let other = dir.join("other.bin");
     std::fs::write(&other, b"kept").unwrap();
     let alias = dir.join("alias.png");
-    std::fs::hard_link(&other, &alias).unwrap();
+    if std::fs::hard_link(&other, &alias).is_err() {
+        // The volume has no hard links.
+        let _ = std::fs::remove_dir_all(base);
+        return;
+    }
     let e = file_failure(&mut s, &base, &format!("Folder.userData; app.activeDocument.imageCapture(new File({}));", quoted(&alias)));
     assert!(e.contains("other hard links"), "{e}");
     assert_eq!(std::fs::read(&other).unwrap(), b"kept");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A destination that becomes a second name of an open document's file after the capture's checks,
+/// while the art renders, is refused as the export commits its file.
+#[test]
+fn capture_refuses_a_destination_linked_to_an_open_document_during_the_export() {
+    let base = folder("rebind");
+    let (mut s, dir) = capture_doc(&base);
+    let source = dir.join("source.vectorcraft");
+    std::fs::write(&source, b"kept").unwrap();
+    s.active_mut().unwrap().path = Some(source.to_string_lossy().into_owned());
+    let target = dir.join("late.png");
+    let probe = dir.join("probe-link");
+    if std::fs::hard_link(&source, &probe).is_err() {
+        // The volume has no hard links.
+        let _ = std::fs::remove_dir_all(base);
+        return;
+    }
+    std::fs::remove_file(&probe).unwrap();
+    let (from, to) = (source.clone(), target.clone());
+    crate::script::dom::BEFORE_CAPTURE_EXPORT.with(|f| *f.borrow_mut() = Some(Box::new(move || std::fs::hard_link(&from, &to).unwrap())));
+    let e = file_failure(&mut s, &base, &format!("Folder.userData; app.activeDocument.imageCapture(new File({}));", quoted(&target)));
+    assert!(e.contains("cannot write over an open document"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"kept");
+    assert_eq!(std::fs::read(&target).unwrap(), b"kept", "the late link is left as it was");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// On Unix a destination whose real path is not valid UTF-8 is refused before anything is written,
+/// rather than written under a name with its bytes replaced.
+#[cfg(unix)]
+#[test]
+fn capture_refuses_a_destination_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = folder("non-utf8");
+    let (mut s, dir) = capture_doc(&base);
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+    if std::fs::create_dir(&odd).is_err() {
+        // The volume refuses names that are not UTF-8.
+        let _ = std::fs::remove_dir_all(base);
+        return;
+    }
+    // A link with a UTF-8 name that leads into the folder whose name is not.
+    let link = dir.join("plain");
+    std::os::unix::fs::symlink(&odd, &link).unwrap();
+    let e = file_failure(&mut s, &base, &format!("Folder.userData; app.activeDocument.imageCapture(new File({}));", quoted(&link.join("x.png"))));
+    assert!(e.contains("not valid UTF-8"), "{e}");
+    assert_eq!(std::fs::read_dir(&odd).unwrap().count(), 0, "nothing written");
+    assert!(!dir.join("odd\u{fffd}").exists(), "nothing written under the replaced name");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// On macOS, whose volumes look names up in either Unicode normalization form, a missing linked
+/// file's name in the other form is the linked file.
+#[cfg(target_os = "macos")]
+#[test]
+fn capture_to_a_missing_links_name_in_the_other_normalization_form_writes_nothing() {
+    let base = folder("missing-nfd");
+    let (mut s, dir) = capture_doc(&base);
+    s.active_mut().unwrap().path = Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned());
+    // The link's name is composed (NFC); the capture names it decomposed (NFD).
+    place_linked(
+        &mut s,
+        "cafe",
+        vectorcraft_doc::LinkInfo { path: "caf\u{e9}.png".into(), relative: Some("caf\u{e9}.png".into()), ..Default::default() },
+    );
+    let nfd = dir.join("cafe\u{301}.png");
+    let e = file_failure(&mut s, &base, &format!("Folder.userData; app.activeDocument.imageCapture(new File({}), [0, 300, 50, 250]);", quoted(&nfd)));
+    assert!(e.contains("cannot write over an open document"), "{e}");
+    assert!(!nfd.exists() && !dir.join("caf\u{e9}.png").exists(), "nothing written");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -812,11 +917,15 @@ fn capture_to_a_missing_links_path_writes_nothing() {
     } else {
         script(&mut s, &base, &text);
         assert!(upper.exists() && !gone.exists(), "a different file on a volume that keeps case");
-        // Two names for one file that differ only in case show that the folder keeps case.
+        // Two names for one file that differ only in case show that the folder keeps case. A
+        // volume without hard links skips this part.
         let sub = dir.join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("probe.txt"), b"x").unwrap();
-        std::fs::hard_link(sub.join("probe.txt"), sub.join("PROBE.TXT")).unwrap();
+        if std::fs::hard_link(sub.join("probe.txt"), sub.join("PROBE.TXT")).is_err() {
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
         s.edit("Place", |d, _| {
             let id = d.alloc_id();
             let link = Some(vectorcraft_doc::LinkInfo { path: "sub/gone.png".into(), relative: Some("sub/gone.png".into()), ..Default::default() });

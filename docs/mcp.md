@@ -3946,8 +3946,8 @@ through `$`:
   a locked layer or group or on a locked artboard, and one that is hidden or in a hidden layer or group throw an
   error, and nothing changes. An object containing locked descendants also throws an error, as do objects whose
   nearest clip group or clipped layer is not the same one (or none for all).
-  Clip dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional
-  dimensions round up. `rasterize` and `imageCapture` send command warnings to the Script Console with the method name.
+  In `rasterize`, clip dimensions within floating-point error of a whole pixel use that whole pixel count, and other
+  fractional dimensions round up. `imageCapture` rounds each dimension to the nearest whole pixel. `rasterize` and `imageCapture` send command warnings to the Script Console with the method name.
   `rasterize` keeps the selection, less the art it replaces. With
   `clippingMask` the `RasterItem` is the image inside its clip group. `transparency` wins over `backgroundBlack`, and
   `padding` takes 0 to 1,000 points. `convertSpotColors`, `convertTextToOutlines` and `includeLayers` true throw an
