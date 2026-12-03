@@ -404,4 +404,10 @@ impl VectorcraftApp {
             (None, None) => craft::host::default_jobs(),
         }
     }
+
+    /// The host whose file service picks and saves: the one the window's context installed (the
+    /// web shell installs its browser file service there only), else the app's own host.
+    pub(crate) fn files_host(&self) -> Arc<Host> {
+        self.ui_ctx.as_ref().and_then(Host::try_of_ctx).unwrap_or_else(|| self.host.clone())
+    }
 }

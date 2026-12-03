@@ -400,7 +400,7 @@ fn graph_grid(app: &mut VectorcraftApp, graph: Option<u64>) -> Result<Grid, Stri
 /// Browser picks carry their contents; native picks need a path reader.
 fn can_import(app: &VectorcraftApp) -> bool {
     file_asks::can(app, craft::host::PickKind::Open)
-        && (app.host.files().browser_saves() || app.services.read_head.is_some() || app.services.read.is_some())
+        && (app.files_host().files().browser_saves() || app.services.read_head.is_some() || app.services.read.is_some())
 }
 
 /// Import Data's answer: a tab-separated text file's rows into the sheet that asked for it.
@@ -1148,8 +1148,8 @@ mod tests {
         app.services.read = None;
         app.services.read_head = None;
         let files = Arc::new(ScriptedFiles::held().in_browser());
+        // The web shell installs its browser file service in the window's context only.
         app.host.with_files(files.clone()).install(app.ui_ctx.as_ref().unwrap());
-        app.host = Arc::new(app.host.with_files(files.clone()));
         open(&mut app).unwrap();
         let mut h = harness(app);
         h.run_steps(4);
