@@ -1519,8 +1519,10 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     dom::after_command(host, before);
     // Style objects follow only a command that is kept.
     if crossed.is_ok() {
-        dom::see_points(host);
+        // The command stays kept when the look at its changes passes a limit, which ends the run.
+        let seen = dom::see_points(host);
         dom::after_kept_command(host);
+        seen?;
     } else {
         session.borrow_mut().script_style_trail = StyleTrail::default();
     }

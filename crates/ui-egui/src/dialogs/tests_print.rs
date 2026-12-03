@@ -814,7 +814,7 @@ fn the_job_asks_the_queue_for_the_driver_paper_chosen() {
     // Without the dialog, the keyword is given as `paper`, and anything else is refused before printing.
     app.run("file.print", json!({"printer": "Card", "paper": "iso_a4_210x297mm"})).unwrap();
     assert_eq!(sent.borrow().last().cloned().flatten().as_deref(), Some("iso_a4_210x297mm"));
-    for bad in [json!("US Letter"), json!(""), json!("a=b"), json!("Letter,Tray1"), json!("Let'ter"), json!("Let\\ter"), json!(4)] {
+    for bad in [json!("US Letter"), json!(""), json!("a=b"), json!("Letter,Tray1"), json!("Let'ter"), json!("Let\\ter"), json!(4), json!(null)] {
         assert!(app.run("file.print", json!({"printer": "Card", "paper": bad})).is_err(), "{bad}");
     }
     assert!(app.run("file.print", json!({"toFile": true, "paper": "Letter"})).is_err());
@@ -941,6 +941,70 @@ fn windows_forms_stay_selected_when_queue_enumeration_order_changes() {
             assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(paper.width), Some(paper.height)), "{f}");
         }
     }
+}
+
+/// Single lists one paper named Custom; Double lists Custom at that size and at another.
+struct SharedNameForms;
+
+impl PrintService for SharedNameForms {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Single").is_default(true), Printer::new("Double"), Printer::new("Sideways")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(Jobs::default()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        let out = if printer == "Double" {
+            "256\tCustom\t400\t600\n256\tCustom\t500\t700\n1\tLetter\t850\t1100\n1\tLetter\t1100\t850\n"
+        } else if printer == "Sideways" {
+            "1\tLetter\t1100\t850\n"
+        } else {
+            "256\tCustom\t400\t600\n1\tLetter\t850\t1100\n"
+        };
+        Papers::Ready(crate::print::windows_papers(out))
+    }
+}
+
+#[test]
+fn a_windows_paper_stays_chosen_when_another_printer_lists_its_name_at_more_sizes() {
+    let services = Services { print: Some(Box::new(SharedNameForms)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Custom"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:Custom\t400x600", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(288.0), Some(432.0)), "{f}");
+    set(&mut app, "printer", json!("Single"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:Custom", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(288.0), Some(432.0)), "{f}");
+    // Double's upright Letter is Single's only Letter, which the Size list offers as the built-in Letter.
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Letter\t850x1100"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Single"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "letter", "{f}");
+    // Sideways lists the same sideways Letter under a different key. It becomes custom at 792 x 612 points.
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Letter\t1100x850"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Sideways"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "custom", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(792.0), Some(612.0)), "{f}");
 }
 
 #[test]

@@ -125,6 +125,7 @@ pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 /// What [`after_command`] compares with, taken before each command a script runs
 /// ([`variables::before_command`]).
 pub(super) fn before_command(h: &Host, id: &str) -> Option<(u64, Vec<crate::doc::DataSet>)> {
+    tracing::before_command(h);
     variables::before_command(h, id)
 }
 
@@ -427,7 +428,7 @@ pub(super) fn flush(h: &Host) -> std::result::Result<(), HostError> {
 
 /// Notes the changes a command made to the points of the paths the run has read
 /// ([`paths::see_all_points`]).
-pub(super) fn see_points(h: &Host) {
+pub(super) fn see_points(h: &Host) -> std::result::Result<(), HostError> {
     paths::see_all_points(h)
 }
 
@@ -1070,7 +1071,7 @@ fn edit_item(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Res
 /// is made active, so bounds it reads take in type that the switch measured again (in the
 /// document's own composite fonts, [`Session::set_active`]).
 fn edit_item_with<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
-    paths::see_all_points(h);
+    paths::see_all_points(h)?;
     let kept = h.dom.editing.replace(Some(item));
     let r = atomically(h, |h| on_doc(h, item.doc.uid, true, f));
     h.dom.editing.set(kept);
@@ -2862,7 +2863,7 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
     }
     // A compound path whose last path this is stays, empty, as it does after `move`.
     let params = json!({"ids": [item.id.0], "keepEmpty": true});
-    paths::see_all_points(h);
+    paths::see_all_points(h)?;
     let kept = h.dom.editing.replace(Some(item));
     let r = atomically(h, |h| on_doc(h, item.doc.uid, true, |h| clear_releasing(h, &released, &params)));
     h.dom.editing.set(kept);
