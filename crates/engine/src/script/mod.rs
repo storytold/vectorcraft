@@ -2431,7 +2431,7 @@ impl Session {
             eval_strict: Cell::new(None),
             dollar: dollar::RunState::new(&request.locale),
             args: RefCell::new((Data::Undefined, 0)),
-            dom: dom::State::new(heap_bytes, self.documents()),
+            dom: dom::State::new(self.documents(), heap_bytes),
             actions: request.actions,
             active_artboards: self.docs.iter().map(|d| (d.uid, dom::active_artboard(d))).collect(),
             artboard_picks,
@@ -2748,7 +2748,8 @@ impl Session {
             "hostCalls": host.calls.get(),
         });
         host.more_written(&mut report);
-        if let Some(boards) = dom::layers::active_artboards(&host.dom.active_artboards.borrow(), &host.dom.boards_at_start, self.documents()) {
+        let start: Vec<(u64, usize)> = host.dom.boards_at_start.iter().chain(host.dom.boards_chosen_in_new.borrow().iter()).copied().collect();
+        if let Some(boards) = dom::layers::active_artboards(&host.dom.active_artboards.borrow(), &start, self.documents()) {
             report["activeArtboards"] = boards;
         }
         // The run ran a Copy or Cut, and the clipboard still holds what one put there.

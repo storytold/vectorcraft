@@ -18,7 +18,8 @@
 //!
 //! Collections are counted from 0, and `pageItems` lists art topmost first, as
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/CMYKColor/> reads the frontmost path as
-//! `pathItems[0]`. A collection read with a name, `pageItems["name"]`, gives the object `getByName`
+//! `pathItems[0]`; the `layers` module gives the order of a layer's, a group's and a compound
+//! path's lists. A collection read with a name, `pageItems["name"]`, gives the object `getByName`
 //! gives, and a script may name the application's members without `app.`, as
 //! <https://ai-scripting.docsforadobe.dev/scriptingJavascript/objectReferences/> describes; here
 //! that holds for `activeDocument`, `documents` and `selection`. `documents[0]` is the active
@@ -37,8 +38,7 @@
 //! - After `documents[0]`, documents are listed from the one active most recently to the one
 //!   active longest ago. A change a script makes to a document in the back does not move it.
 //! - `pageItems` lists every object, with the objects inside groups and compound paths after the
-//!   group or compound path, and leaves out layers and ruler guides. The `layers` module gives the
-//!   order of a layer's, a group's and a compound path's lists. An index out of range gives
+//!   group or compound path, and leaves out layers and ruler guides. An index out of range gives
 //!   `undefined`; `index` and `getByName` throw `Not found` when nothing matches.
 //! - Script coordinates are points with Y up from the bottom of the first artboard
 //!   (`DOCUMENTCOORDINATESYSTEM`, the default) or points with Y down from the top-left corner of
@@ -184,6 +184,14 @@ pub(super) enum Coords {
 const DOCUMENT_COORDS: &str = "CoordinateSystem.DOCUMENTCOORDINATESYSTEM";
 const ARTBOARD_COORDS: &str = "CoordinateSystem.ARTBOARDCOORDINATESYSTEM";
 
+#[cfg(test)]
+thread_local! {
+    /// How many nodes the layer lists of `Layers` objects have looked at on this thread.
+    pub(crate) static LAYER_SCANS: Cell<u64> = const { Cell::new(0) };
+    /// How many lists of art the art collections have built on this thread.
+    pub(crate) static ART_SCANS: Cell<u64> = const { Cell::new(0) };
+}
+
 /// What the object model keeps for one run: its coordinate system, the lists of page items and the
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
@@ -224,10 +232,18 @@ pub(super) struct State {
     /// The last [`layers::ART_LISTS`] lists of art [`layers`]' collections gave, least recently
     /// used first, each kept while its document is unchanged.
     art: RefCell<Vec<layers::ArtList>>,
+    /// The last [`layers::ART_LISTS`] lists of layers `Layers` objects gave, least recently used
+    /// first, each kept while its document is unchanged.
+    layers: RefCell<Vec<layers::LayerList>>,
     /// The uids of the documents whose active artboard `setActiveArtboardIndex` changed.
     pub(super) active_artboards: RefCell<Vec<u64>>,
+    /// Each document's uid and revert generation when `setActiveArtboardIndex` last chose it.
+    pub(super) chosen_artboards: RefCell<Vec<(u64, u64)>>,
     /// Each open document's uid and the index of its active artboard when the run started.
     pub(super) boards_at_start: Vec<(u64, usize)>,
+    /// Each document made during the run whose active artboard `setActiveArtboardIndex` chose,
+    /// with the index it chose the first time.
+    pub(super) boards_chosen_in_new: RefCell<Vec<(u64, usize)>>,
     /// `app.userInteractionLevel` ([`save_open`]).
     save_options: save_open::State,
     /// The print option objects ([`print`]).
@@ -245,9 +261,9 @@ pub(super) struct State {
 }
 
 impl State {
-    /// The state of a run whose heap is `heap_bytes` and that starts with the documents `docs` open.
-    pub(super) fn new(heap_bytes: usize, docs: &[DocState]) -> Self {
-        Self { preset_limit: heap_bytes as u64, boards_at_start: docs.iter().map(|st| (st.uid, active_artboard(st))).collect(), ..Self::default() }
+    /// The state of a run that starts with the documents `docs` open and whose heap is `heap_bytes`.
+    pub(super) fn new(docs: &[DocState], heap_bytes: usize) -> Self {
+        Self { boards_at_start: docs.iter().map(|st| (st.uid, active_artboard(st))).collect(), preset_limit: heap_bytes as u64, ..Self::default() }
     }
 
     /// Whether a call's own savepoint is open: its commands take none of their own.
@@ -2200,7 +2216,7 @@ fn items_doc(h: &Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
 }
 
 fn items_length(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_length(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2209,7 +2225,7 @@ fn items_length(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn items_typename(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_typename(h, a);
     }
     items_doc(h, a)?;
@@ -2217,16 +2233,16 @@ fn items_typename(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn items_to_string(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
-        let Data::String(name) = layers::scoped_typename(h, a)? else { return Ok(text("[PageItems]")) };
-        return Ok(text(format!("[{name}]")));
+    if layers::is_scoped(a, "PageItems") {
+        layers::scoped_typename(h, a)?;
+        return Ok(text("[PageItems]"));
     }
     items_doc(h, a)?;
     Ok(text("[PageItems]"))
 }
 
 fn items_parent(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_parent(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2248,7 +2264,7 @@ fn position(n: f64) -> Option<usize> {
 /// number but not an array index, such as `-1` or `1.5`, reaches the indexer as a number and is
 /// looked up as that name, giving `undefined` when no object has it.
 fn items_at(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_at(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2274,7 +2290,7 @@ fn item_at(h: &Host, doc: Doc, i: usize) -> Answer {
 }
 
 fn items_by_name(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_by_name(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2293,10 +2309,11 @@ fn items_named(h: &Host, doc: Doc, name: &str) -> Answer {
 }
 
 fn items_index(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a, "PageItems") {
+        return layers::scoped_index(h, a);
+    }
     match arg(a, 1) {
         Data::String(_) => items_by_name(h, a),
-        // A number is a position only; a scoped list answers its own positions.
-        Data::Number(_) if layers::is_scoped(a) => layers::scoped_index(h, a),
         Data::Number(n) => {
             let doc = items_doc(h, a)?;
             match position(*n).map(|i| item_at(h, doc, i)).transpose()? {
@@ -2312,7 +2329,7 @@ fn items_index(h: &Host, a: &[Data]) -> Answer {
 /// locked object, or one in a hidden or locked layer or group, stops it before anything is deleted,
 /// and so does an object on a locked artboard.
 fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_remove_all(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2492,8 +2509,14 @@ fn item_set_locked(h: &Host, a: &[Data]) -> Answer {
     set_props(h, a, |n| n.locked == locked, json!({"locked": locked}))
 }
 
+/// The percentage a page item's or a layer's `opacity` reports for `opacity`, rounded to four
+/// decimals.
+fn reported_opacity(opacity: f32) -> f64 {
+    (f64::from(opacity) * 100.0 * 1e4).round() / 1e4
+}
+
 fn item_opacity(h: &Host, a: &[Data]) -> Answer {
-    read_item(h, a, |_, n| Ok(num((f64::from(n.opacity) * 100.0 * 1e4).round() / 1e4)))
+    read_item(h, a, |_, n| Ok(num(reported_opacity(n.opacity))))
 }
 
 fn item_set_opacity(h: &Host, a: &[Data]) -> Answer {
@@ -2510,7 +2533,7 @@ fn item_set_opacity(h: &Host, a: &[Data]) -> Answer {
     let (now, keeps_other) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         // Only the exact number the getter reports counts as the same opacity.
-        let now = d.node(item.id).map(|n| f64::from(n.opacity) * 100.0).filter(|now| (now * 1e4).round() / 1e4 == v);
+        let now = d.node(item.id).filter(|n| reported_opacity(n.opacity) == v).map(|n| f64::from(n.opacity) * 100.0);
         let keeps_other =
             crate::cmd::graph::series_object_opacity_differs(d, &[item.id]) || crate::cmd::graph::label_object_opacity_differs(d, &[item.id]);
         (now, keeps_other)
@@ -3562,8 +3585,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.push(class("PageItem", None, page_item, None));
     let own = |c: &&&str| **c == "TextFrame" || images::CLASSES.contains(c) || tracing::CLASSES.contains(c);
     classes.extend(ITEM_CLASSES.iter().filter(|c| !own(c)).map(|c| {
-        let mut members = variables::item_members(l, c);
-        members.extend(layers::members(c, l));
+        let mut members = layers::members(c, l);
+        members.extend(variables::item_members(l, c));
         if *c == "PathItem" {
             members.extend(paths::path_item_members(l));
         }

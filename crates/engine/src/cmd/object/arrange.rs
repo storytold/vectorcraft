@@ -110,17 +110,18 @@ pub(super) fn group(s: &mut Session, _: &Value) -> Result<Value> {
 /// selection stays as it is.
 pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.newGroup";
+    // Only an omitted key takes its default; `null` is refused like any other bad value.
     let compound = match p.get("compound") {
-        None | Some(Value::Null) => false,
+        None => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "compound must be true or false"))?,
     };
     let st = s.doc()?;
     let parent = match p.get("parent") {
-        None | Some(Value::Null) => st.current_layer().or_else(|| st.doc.default_layer()).ok_or_else(|| bad(C, "the document has no layer"))?,
+        None => st.current_layer().or_else(|| st.doc.default_layer()).ok_or_else(|| bad(C, "the document has no layer"))?,
         Some(v) => NodeId(v.as_u64().ok_or_else(|| bad(C, "parent must be a layer or group id"))?),
     };
     let index = match p.get("index") {
-        None | Some(Value::Null) => usize::MAX,
+        None => usize::MAX,
         Some(v) => v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "index must be a whole number"))?,
     };
     let d = &st.doc;

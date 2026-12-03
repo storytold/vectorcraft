@@ -27,8 +27,10 @@
 //!   transparent palette entry. `RasterItem.file` is `null`, `embedded` is true and takes only
 //!   `true`, and `status` is `RasterLinkState.NODATA`, since a raster item has no linked file.
 //! - `matrix` maps the image's pixels (row 0 at the top) to script coordinates, as a record of
-//!   `mValueA` to `mValueTY`; a distorted image has none. Assigning it runs `object.transform`; a
-//!   matrix with no area or one that puts a corner of the image outside the canvas is refused.
+//!   `mValueA` to `mValueTY`; a distorted image has none. Assigning it runs `object.transform`,
+//!   and assigning the matrix it reads runs nothing; a matrix with no area, one that puts a
+//!   corner of the image outside the canvas, or one a nearly singular image cannot reach exactly
+//!   is refused.
 //!   `boundingBox` is the pixel rectangle at one point a pixel, in the run's coordinate system.
 
 use std::cell::RefCell;
@@ -291,7 +293,8 @@ fn doc_raster(h: &Host, a: &[Data]) -> Answer {
 // ---- files ----
 
 /// Whether the script may read `path` now by its own read scope and the read roots
-/// ([`crate::file_access::ScriptGate`]), without the open documents' files a command may also read.
+/// ([`crate::file_access::ScriptGate`]), without the open documents' files, or the files they link
+/// to, that a command may also read.
 fn may_read(h: &Host, path: &str) -> bool {
     let gate = h.disk.borrow().gate(Vec::new(), crate::file_access::LinkedFiles::default());
     crate::file_access::with_script_gate(gate, || crate::file_access::check_read(path)).is_ok()
@@ -496,16 +499,50 @@ fn set_matrix(h: &Host, a: &[Data], cls: &str) -> Answer {
             return Err(HostError::Range("the matrix puts the image outside the canvas".into()));
         }
         let old = im.xf;
-        // The coordinate frame only changes the signs of the linear part, so any change to it
-        // counts; the offsets compare in points, which absorbs the rounding of the frame.
-        let same = old.as_coeffs().iter().zip(target.as_coeffs()).enumerate().all(|(k, (o, t))| if k < 4 { *o == t } else { (o - t).abs() <= 1e-9 });
-        if same {
+        // Unchanged means the numbers the `matrix` getter reports, compared exactly, so a small
+        // change such as `mValueTX` from 0 to 5e-10 still moves the image. A change that the
+        // conversion to document space rounds away leaves the image's matrix as it is and runs nothing.
+        // A coefficient the script left as the getter reports keeps the image's own value, so the
+        // conversion back does not shift an untouched axis.
+        let olds = old.as_coeffs();
+        let [a0, b0, c0, d0, e0, f0] = olds;
+        let reported = match h.dom.coords.get() {
+            Coords::Document => [a0, -b0, c0, -d0, e0 - f.left0, f.bottom0 - f0],
+            Coords::Artboard => [a0, b0, c0, d0, e0 - f.left, f0 - f.top],
+        };
+        let mut wanted = target.as_coeffs();
+        for ((w, o), (r, v)) in wanted.iter_mut().zip(olds).zip(reported.iter().zip(m.iter())) {
+            if r == v {
+                *w = o;
+            }
+        }
+        if wanted == olds {
             return Ok(None);
         }
         if !area_of(old) {
             return Err(HostError::Error("the image has no area to transform".into()));
         }
-        Ok(Some((target * old.inverse()).as_coeffs()))
+        let target = Affine::new(wanted);
+        let [ta, tb, tc, td, te, tf] = wanted;
+        if [ta, tb, tc, td] == [a0, b0, c0, d0] {
+            // A move alone: the offset difference, without the error an inverse adds.
+            return Ok(Some([1.0, 0.0, 0.0, 1.0, te - e0, tf - f0]));
+        }
+        // A nearly singular image loses precision through the inverse; refuse a change that would
+        // not land where the script asked rather than move the image somewhere else.
+        let delta = target * old.inverse();
+        let landed = delta * old;
+        if landed.as_coeffs() == olds {
+            return Ok(None);
+        }
+        let close = [(0.0, 0.0), (w, 0.0), (0.0, ht), (w, ht)].iter().all(|&(x, y)| {
+            let (p, q) = (landed * Point::new(x, y), target * Point::new(x, y));
+            (p.x - q.x).abs() <= 1e-6 && (p.y - q.y).abs() <= 1e-6
+        });
+        if !close || !area_of(landed) {
+            return Err(HostError::Range("the matrix cannot be applied exactly to this image".into()));
+        }
+        Ok(Some(delta.as_coeffs()))
     })?;
     if let Some(d) = delta {
         edit_item(h, item, "object.transform", &json!({"ids": [item.id.0], "matrix": d, "strokes": false}))?;
@@ -653,7 +690,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     ]);
     let mut placed = named(vec![
         ("file", property(l, placed_file, placed_set_file), typed("File")),
-        ("relink", method(l, placed_relink), returns("undefined", &[("relinkFile", "File")])),
+        ("relink", method(l, placed_relink), returns("undefined", &[("relinkFrom", "File")])),
         ("embed", method(l, placed_embed), returns("undefined", &[])),
         ("matrix", property(l, placed_matrix, placed_set_matrix), typed("Matrix")),
         ("boundingBox", get(l, placed_box), typed("Array")),
