@@ -238,9 +238,6 @@ pub(super) struct State {
     /// Each path whose points the run read, as the run last saw it, by document uid and then path
     /// id ([`paths`]).
     point_nodes: RefCell<std::collections::HashMap<u64, std::collections::HashMap<u64, Arc<crate::doc::Node>>>>,
-    /// The path whose points the object model is writing with `path.setAnchors`, the only path
-    /// that command changes ([`paths`]).
-    one_path: Cell<Option<Item>>,
     /// Each document, by uid, as it was when the run last looked at all the paths in it whose
     /// points it read ([`paths`]).
     point_docs: RefCell<std::collections::HashMap<u64, Arc<Document>>>,
@@ -318,11 +315,13 @@ impl State {
 /// Runs `f`, whose commands are kept together or put back together: when `f` fails, every
 /// document, the selection and the undo histories are as they were before it, with no undo step
 /// and no change to the document's saved state, and the growth its commands were charged is not
-/// counted.
+/// counted. Point changes that wait in [`State`] are written first, so a failure in `f` does not
+/// put them back.
 fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
     if h.dom.saving.get() {
         return f(h);
     }
+    flush(h)?;
     // The removals noted before `f` are applied first, so that a failure drops only the ones its
     // commands noted.
     resources::settle_removed(h);
