@@ -3242,9 +3242,13 @@ through `$`:
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
-  and delete nothing. `remove()`, and any collection's `removeAll()`, that deletes the clipping path of a clip group
-  or clipping layer also releases that clipping mask in the same undo step, so the object above the clipping path
-  does not become the new clipping path; a deletion that leaves the clipping path keeps the mask. Setting `width` or `height` scales the object along
+  and delete nothing. `remove()`, the document's `pageItems.removeAll()` and any `textFrames.removeAll()` that
+  delete the clipping path of a clip group or clipping layer also release that clipping mask in the same undo step,
+  so the object above the clipping path does not become the new clipping path; a deletion that leaves the clipping
+  path keeps the mask. When the released group is named `Image Trace` and an image would be left at its bottom, they
+  throw `Only Image Trace can make a tracing` and delete nothing. The `removeAll()` of a layer's or group's
+  `pageItems`, and of any `groupItems` or `compoundPathItems`, does not release a mask: it throws as described
+  above. Setting `width` or `height` scales the object along
   the page's axes, so a rotated object then reads back the size that was set. `index` and `getByName` throw
   `Not found`; and
   `app.activeDocument` with no document open throws `No active document`. `Document.selection` takes one page item,

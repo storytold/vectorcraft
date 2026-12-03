@@ -2337,7 +2337,7 @@ fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
         return layers::scoped_remove_all(h, a);
     }
     let doc = items_doc(h, a)?;
-    let (ids, refused, on_locked, released) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, released, tracing) = with_doc(h, doc, |_, st| {
         let ids = top_items(&st.doc);
         let whole = |id: &NodeId| editable(&st.doc, *id) && st.doc.node(*id).is_some_and(all_editable);
         let refused: Vec<u64> = ids.iter().filter(|i| !whole(i)).map(|i| i.0).take(20).collect();
@@ -2346,7 +2346,8 @@ fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
         // A clipping layer emptied of its art releases its mask, so art added later is not made its
         // clipping path.
         let released = masks_cleared_by(&st.doc, &ids);
-        (ids, refused, on_locked, released)
+        let tracing = release_makes_tracing(&st.doc, &released, &ids);
+        (ids, refused, on_locked, released, tracing)
     });
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -2355,6 +2356,9 @@ fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
     if !on_locked.is_empty() {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
+    }
+    if tracing {
+        return Err(HostError::Error(NOT_A_TRACING.into()));
     }
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| clear_releasing(h, &released, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
@@ -2851,6 +2855,10 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Error(NOT_A_TRACING.into()));
     }
     let released = with_doc(h, item.doc, |_, st| masks_cleared_by(&st.doc, &[item.id]));
+    // A clip group named as a tracing, released with an image left first, would become one too.
+    if with_doc(h, item.doc, |_, st| release_makes_tracing(&st.doc, &released, &[item.id])) {
+        return Err(HostError::Error(NOT_A_TRACING.into()));
+    }
     // A compound path whose last path this is stays, empty, as it does after `move`.
     let params = json!({"ids": [item.id.0], "keepEmpty": true});
     paths::see_all_points(h);
@@ -2871,6 +2879,20 @@ pub(super) fn masks_cleared_by(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
             (n.clips() && n.children()?.first().is_some_and(|c| c.id == *i)).then_some(p)
         })
         .collect()
+}
+
+/// Whether releasing the masks of `released` and deleting `removed` would leave one of those groups
+/// an ordinary group named as a tracing with an image first in it, which would make it a tracing.
+pub(super) fn release_makes_tracing(d: &Document, released: &[NodeId], removed: &[NodeId]) -> bool {
+    if released.is_empty() {
+        return false;
+    }
+    let removed: std::collections::HashSet<NodeId> = removed.iter().copied().collect();
+    released.iter().filter_map(|g| d.node(*g)).any(|g| {
+        matches!(g.kind, NodeKind::Group { .. })
+            && g.name.as_deref() == Some(crate::cmd::TRACE_NAME)
+            && g.children().and_then(|c| c.iter().find(|n| !removed.contains(&n.id))).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)))
+    })
 }
 
 /// Releases the masks of `released` ([`masks_cleared_by`]), then runs `edit.clear` with `params`.
