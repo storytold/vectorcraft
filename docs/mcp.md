@@ -3680,7 +3680,9 @@ through `$`:
   anchor unless another selected segment still uses it. When every anchor left is selected and no segment is, the
   path is selected as a whole. On a path aligned to the pixel grid, or in an object that is, which is written at each
   change, the removal can clear the direct selection. Changes that
-  only move points or handles, change a point's type or set `closed` keep them selected.
+  only move points or handles, change a point's type or set `closed` keep the remaining anchors and segments
+  selected. Setting `closed` to false deselects a selected closing segment and each of its two end anchors that no
+  other selected segment uses, even when that anchor was also selected on its own; when nothing else on the path stays selected, the path is deselected.
   `pathPoints`
   (https://ai-scripting.docsforadobe.dev/jsobjref/PathPoints/) has `length`, `[i]`, `index(i)`, `add()` and
   `removeAll()`, and each `PathPoint` (https://ai-scripting.docsforadobe.dev/jsobjref/PathPoint/) has `anchor`,
