@@ -219,6 +219,8 @@ fn replayed_counts_keep_their_rounding_and_range_rules() {
         ("rows", 2.4, 2),
         ("rows", 0.6, 1),
         ("rows", 1000.4, 1000),
+        ("rows", 1000.6, 1000),
+        ("rows", 5000.0, 1000),
     ] {
         let mut p = json!({"width": 10, "height": 10, "artboards": 4,
             "artboardLayout": {"layout": "gridByColumn", "spacing": 0}});
@@ -236,8 +238,11 @@ fn replayed_counts_keep_their_rounding_and_range_rules() {
             p["artboardLayout"][key] = json!(expected);
         }
         assert_eq!(boards(&s), boards(&new_doc(p)));
+        if key == "rows" {
+            assert_eq!(presets(&mut s, "Recent")[0]["artboardLayout"]["rows"], json!(expected), "{value}");
+        }
     }
-    for layout in [json!({"columns": 0.6}), json!({"rows": 0.4}), json!({"rows": 1000.6})] {
+    for layout in [json!({"columns": 0.6}), json!({"rows": 0.4})] {
         let mut p = json!({"artboardLayout": layout});
         p["artboardLayout"]["layout"] = json!("gridByColumn");
         let mut s = Session::new();

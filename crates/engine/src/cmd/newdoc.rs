@@ -395,7 +395,7 @@ impl DocSettings {
                 }
                 "rows" => {
                     self.rows = if replaying {
-                        v.as_f64().map(f64::round).filter(|n| (1.0..=f64::from(MAX_ARTBOARDS)).contains(n)).map(|n| n as u32)
+                        v.as_f64().map(f64::round).filter(|n| *n >= 1.0).map(|n| n.min(f64::from(MAX_ARTBOARDS)) as u32)
                     } else {
                         count(v)
                     }

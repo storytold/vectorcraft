@@ -1306,10 +1306,10 @@ fn file_new_takes_the_rows_of_a_grid_by_column() {
 
 #[test]
 fn file_new_replays_legacy_fractional_and_large_rows() {
-    for (rows, rounded) in [(3.6, 4), (1000.4, 1000)] {
+    for (rows, rounded) in [(3.6, 4), (1000.4, 1000), (1000.5, 1000), (5000.0, 1000)] {
         let params = json!({"width": 100, "height": 100, "artboards": 5, "artboardLayout": {"layout": "gridByColumn", "rows": rows}});
         let mut s = Session::new();
-        // A direct call refuses a fraction; a replay rounds it to a count from 1 to 1000.
+        // A direct call refuses a fraction or a count over 1000; a replay rounds it and keeps it to at most 1000.
         let direct = Session::new().execute("file.new", &params);
         assert!(direct.is_err(), "{rows}: {direct:?}");
         s.replay("file.new", &params).unwrap();
