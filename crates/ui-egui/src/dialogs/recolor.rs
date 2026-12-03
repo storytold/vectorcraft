@@ -2640,6 +2640,14 @@ fn new_shown(app: &VectorcraftApp, d: &Fields, links: &RowLinks, row: &Value) ->
     let to = to_color(row).unwrap_or_default();
     // `recolor.apply` skips an excluded row, so without a library its chip takes no Global Adjust.
     let effective = if excluded(row) && links.library.is_none() { to } else { links.effective_color(&to) };
+    // Art linked to a global swatch takes the swatch's own color, which the row's color key rounds.
+    // A row with no current colors links no art, and the group takes its color as the key gives it.
+    let maps_art = d.bool("__art") && row["from"].as_array().is_some_and(|f| !f.is_empty());
+    let effective = if excluded(row) || !maps_art {
+        effective
+    } else {
+        own_global(app, d, links, row, &effective).and_then(|w| w.paint.color()).unwrap_or(effective)
+    };
     if d.bool("__art")
         && !excluded(row)
         && let Some(c) = linked_spot(app, d, links, row, &to).and_then(|w| w.paint.color())
@@ -2805,6 +2813,20 @@ fn own_spot(app: &VectorcraftApp, d: &Fields, links: &RowLinks, row: &Value, c: 
         return None;
     }
     row_swatch(app, row, c).filter(|w| w.spot && !link_rewritten(app, links, w))
+}
+
+/// The global process swatch the art of `row` links to through the row's own `swatch`, with `near`
+/// the row's new color as [`RowLinks::effective_color`] gives it: only when Limit to Library has no
+/// swatch of that color, as in `recolor.apply`.
+fn own_global(app: &VectorcraftApp, d: &Fields, links: &RowLinks, row: &Value, near: &Color) -> Option<vectorcraft_color::swatch::Swatch> {
+    swatch_ref(row)?;
+    if d.str("limitTo").is_empty() && !global_adjust(adjust_values(d)).is_identity() {
+        return None;
+    }
+    if links.library.as_ref().is_some_and(|(_, l)| l.iter().any(|w| w.paint.color() == Some(*near))) {
+        return None;
+    }
+    row_swatch(app, row, near).filter(|w| w.global && !w.spot && !link_rewritten(app, links, w))
 }
 
 /// Whether the art `recolor.apply` links to swatch `w` (a library's or the document's) links nothing
@@ -4920,6 +4942,22 @@ mod tests {
         assert_ne!(new_shown(&app, &d, &links, &row), red);
         row["exclude"] = json!(true);
         assert_eq!(new_shown(&app, &d, &links, &row), red);
+    }
+
+    /// A row picked from a global process swatch shows the swatch's own color, which the art takes,
+    /// not the row's color key, which rounds it.
+    #[test]
+    fn a_global_swatch_row_shows_the_swatch_color_at_full_precision() {
+        let mut app = app(100);
+        app.run("swatch.new", json!({"name": "Fine", "color": {"c": 12.345, "m": 87.654, "y": 0, "k": 0}, "global": true})).unwrap();
+        let ink = app.session.doc().unwrap().doc.swatch("Fine").and_then(|w| w.paint.color()).unwrap();
+        let d = Fields::new(json!({"__art": true}));
+        let row = json!({"from": ["rgb 255 0 0"], "to": key(&ink), "swatch": {"name": "Fine"}});
+        assert_ne!(to_color(&row).unwrap(), ink, "the key rounds the swatch's color");
+        assert_eq!(new_shown(&app, &d, &RowLinks::new(&app, &d), &row), ink);
+        // A row with no current colors links no art, so the group takes the key's color.
+        let added = json!({"from": [], "to": key(&ink), "swatch": {"name": "Fine"}});
+        assert_eq!(new_shown(&app, &d, &RowLinks::new(&app, &d), &added), to_color(&added).unwrap());
     }
 
     /// A row picked from a spot swatch of the color group shows Tint and its tint on the chip while
