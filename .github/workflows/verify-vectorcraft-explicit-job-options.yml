@@ -31,8 +31,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test -p craft-print --lib explicit_color | tee "$RUNNER_TEMP/job-color.log"
-          grep -F 'explicit_color_is_validated_after_a_grayscale_job ... ok' "$RUNNER_TEMP/job-color.log"
-          grep -F 'explicit_color_replaces_grayscale_without_touching_private_settings ... ok' "$RUNNER_TEMP/job-color.log"
+          grep -E 'explicit_color_is_validated_after_a_grayscale_job +[.][.][.] ok' "$RUNNER_TEMP/job-color.log"
+          grep -E 'explicit_color_replaces_grayscale_without_touching_private_settings +[.][.][.] ok' "$RUNNER_TEMP/job-color.log"
   scripts:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
