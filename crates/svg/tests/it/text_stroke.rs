@@ -75,12 +75,10 @@ fn text_fill_and_halo_stroke_opacities_round_trip() {
         (r##"fill="#ffffff" fill-opacity="0.3" stroke="none""##, Some(0.3), None, r#"fill-opacity="0.3""#),
         (r##"fill="none" stroke="#ffffff" stroke-width="4" stroke-opacity="30%""##, None, Some(0.3), r#"stroke-opacity="0.3""#),
     ] {
-        let painted = |st: &CharStyle| {
-            ((!st.fill.is_none()).then_some(st.fill_layer().opacity), (!st.stroke.is_none()).then_some(st.stroke_layer().opacity))
-        };
-        let input = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 100"><text x="160" y="45" font-size="24" {attrs}>Aa</text></svg>"#
-        );
+        let painted =
+            |st: &CharStyle| ((!st.fill.is_none()).then_some(st.fill_layer().opacity), (!st.stroke.is_none()).then_some(st.stroke_layer().opacity));
+        let input =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 100"><text x="160" y="45" font-size="24" {attrs}>Aa</text></svg>"#);
         let doc = import(&input).unwrap();
         let runs = live_runs(&doc);
         assert_eq!(runs.len(), 1);
@@ -127,13 +125,22 @@ fn text_paint_opacities_inherit_and_reset_independently() {
 }
 
 #[test]
-fn text_gradient_stop_alpha_stays_separate_from_paint_opacity() {
+fn author_path_opacity_does_not_leak_into_text_paint_servers() {
     let input = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 100">
+        <style>path { fill-opacity: 0.5 !important } text { stroke-opacity: 40% !important }</style>
         <defs><linearGradient id="g"><stop stop-color="white" stop-opacity="0.5"/>
             <stop offset="1" stop-color="black"/></linearGradient></defs>
-        <text x="20" y="45" font-size="24" fill="url(#g)" fill-opacity="30%" stroke="url(#g)" stroke-opacity="0.4">Aa</text>
+        <path id="authored" d="M0 0h10v10H0z" style="fill-opacity:1"/>
+        <text x="20" y="45" font-size="24" fill="url(#g)" fill-opacity="30%" stroke="url(#g)" style="stroke-opacity:0.8">Aa</text>
     </svg>"##;
     let doc = import(input).unwrap();
+    let mut authored_opacity = None;
+    doc.walk(|n| {
+        if n.name.as_deref() == Some("authored") {
+            authored_opacity = n.appearance.fill().map(|f| f.opacity);
+        }
+    });
+    assert_eq!(authored_opacity, Some(0.5));
     let runs = live_runs(&doc);
     assert_eq!(runs.len(), 1);
     let st = &runs[0].1;
