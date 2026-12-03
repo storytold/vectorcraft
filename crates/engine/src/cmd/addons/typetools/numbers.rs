@@ -336,7 +336,7 @@ pub(crate) fn apply(t: &mut TextObject, changes: &[Edit]) {
 fn replace_runs(runs: &mut Vec<TextRun>, changes: &[Edit]) {
     note_text_pass();
     let old = std::mem::take(runs);
-    let mut out: Vec<TextRun> = Vec::with_capacity(old.len() + 2 * changes.len());
+    let mut out: Vec<TextRun> = Vec::with_capacity(old.len());
     let mut pending = changes.iter().rev().peekable();
     // Where the run starts and where the last replaced range ends.
     let (mut off, mut cut) = (0, 0);
