@@ -2739,6 +2739,78 @@ fn stored_files_whose_reads_fail_leave_the_store_budget_to_the_others() {
     assert!(vectorcraft_plugins::registry::remove(id));
 }
 
+/// Sets the bytes the stored plug-ins of this thread's stores may read together, and puts the
+/// usual budget back when dropped, a failed assertion included.
+struct StoreBudget;
+
+impl StoreBudget {
+    fn set(bytes: u64) -> Self {
+        crate::store::PLUGIN_STORE_BUDGET.with(|b| b.set(bytes));
+        StoreBudget
+    }
+}
+
+impl Drop for StoreBudget {
+    fn drop(&mut self) {
+        crate::store::PLUGIN_STORE_BUDGET.with(|b| b.set(crate::store::MAX_PLUGIN_STORE));
+    }
+}
+
+/// The failure listed for each stored file of `folder`, as (file name, reason), sorted.
+fn stored_failures_in(folder: &std::path::Path) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = crate::store::failed_stored_plugins(folder)
+        .into_iter()
+        .map(|(p, why)| (p.file_name().unwrap().to_string_lossy().into_owned(), why))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// Once the stored plug-ins have used up the bytes a store may read, the stored files after them
+/// are listed as failed and are not installed.
+#[test]
+fn stored_plugins_past_the_store_budget_are_listed_as_failed() {
+    let (folder, first) = store_with("plugin-budget-used-up", "test.engine.budgetused.a");
+    for id in ["test.engine.budgetused.b", "test.engine.budgetused.c"] {
+        let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
+        std::fs::write(folder.0.join(format!("{id}.wasm")), module).unwrap();
+    }
+    let len = std::fs::metadata(&first).unwrap().len();
+    let mut s = session();
+    {
+        let _budget = StoreBudget::set(len);
+        s.attach_plugin_store(folder.0.clone());
+    }
+    let installed: Vec<bool> =
+        ["a", "b", "c"].iter().map(|n| vectorcraft_plugins::registry::get(&format!("test.engine.budgetused.{n}")).is_some()).collect();
+    let failed = stored_failures_in(&folder.0);
+    for n in ["a", "b", "c"] {
+        vectorcraft_plugins::registry::remove(&format!("test.engine.budgetused.{n}"));
+    }
+    assert_eq!(installed, [true, false, false], "only the first file fits the budget");
+    let why = format!("the stored plug-ins hold more than {} bytes together", crate::store::MAX_PLUGIN_STORE);
+    let expected: Vec<(String, String)> = ["b", "c"].iter().map(|n| (format!("test.engine.budgetused.{n}.wasm"), why.clone())).collect();
+    assert_eq!(failed, expected);
+}
+
+/// A stored file longer than the bytes the store may still read is skipped and listed as failed.
+#[test]
+fn a_stored_plugin_larger_than_the_store_budget_is_skipped() {
+    let id = "test.engine.budgetsmall";
+    let (folder, module) = store_with("plugin-budget-small", id);
+    let len = std::fs::metadata(&module).unwrap().len();
+    let mut s = session();
+    {
+        let _budget = StoreBudget::set(len - 1);
+        s.attach_plugin_store(folder.0.clone());
+    }
+    let installed = vectorcraft_plugins::registry::remove(id);
+    assert!(!installed, "a file over the budget is not read");
+    let failed = stored_failures_in(&folder.0);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].1.contains(&format!("larger than {} bytes", len - 1)), "{failed:?}");
+}
+
 /// A stored file replaced after its module loaded, by one of the same length with the same modified
 /// time, is skipped: its content no longer holds the module. That holds for a file modified moments
 /// ago and for one modified an hour ago.
