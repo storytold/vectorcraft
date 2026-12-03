@@ -451,3 +451,85 @@ fn the_artboard_picker_leaves_restored_artboards_unchanged() {
         assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#abcdef"));
     }
 }
+
+fn gradient_stop_hexes(app: &VectorcraftApp, stroke: bool) -> Vec<String> {
+    let (fill, line) = crate::panels::current_paints(app);
+    let paint = if stroke { line } else { fill };
+    match paint {
+        Paint::Gradient(g) => g.gradient.stops.iter().map(|s| s.color.to_hex()).collect(),
+        other => panic!("expected gradient, got {other:?}"),
+    }
+}
+
+#[test]
+fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = app();
+        let stops = json!([
+            {"offset": 0, "color": "#ffffff"},
+            {"offset": 1, "color": "#000000"},
+        ]);
+        let set_cmd = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        app.run(set_cmd, json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+        app.run("paint.toggleActive", json!({"fill": !stroke})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+
+        let before = undo_len(&app);
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        // Opening on stop 1 starts with stop 1's colour (#000000), and OK without change is a no-op.
+        assert_eq!(app.color_dialogs.pickers.last().unwrap().start, srgba(&Color::BLACK));
+        set_hex(&mut app, &ctx, "#ff0000");
+        assert_eq!(gradient_stop_hexes(&app, stroke), vec!["#ffffff", "#ff0000"], "live preview updates only stop 1");
+        ok(&mut app, &ctx);
+        assert_eq!(gradient_stop_hexes(&app, stroke), vec!["#ffffff", "#ff0000"], "OK keeps the gradient");
+        assert_eq!(undo_len(&app), before + 1);
+
+        // Cancel restores the stop colour.
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        set_hex(&mut app, &ctx, "#00ff00");
+        assert_eq!(gradient_stop_hexes(&app, stroke), vec!["#ffffff", "#00ff00"]);
+        cancel(&mut app, &ctx);
+        assert_eq!(gradient_stop_hexes(&app, stroke), vec!["#ffffff", "#ff0000"]);
+        assert_eq!(undo_len(&app), before + 1);
+    }
+}
+
+#[test]
+fn unchanged_gradient_picker_ok_leaves_gradient_unchanged() {
+    let (mut app, ctx) = app();
+    let stops = json!([
+        {"offset": 0, "color": "#112233"},
+        {"offset": 1, "color": "#445566"},
+    ]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = undo_len(&app);
+
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    ok(&mut app, &ctx);
+
+    assert_eq!(gradient_stop_hexes(&app, false), vec!["#112233", "#445566"]);
+    assert_eq!(undo_len(&app), before);
+}
+
+#[test]
+fn freeform_gradient_picker_edits_selected_point() {
+    let (mut app, ctx) = app();
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+    app.run("paint.freeform.addPoint", json!({"at": [35, 35], "color": "#123456"})).unwrap();
+    let before = undo_len(&app);
+
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    set_hex(&mut app, &ctx, "#abcdef");
+    ok(&mut app, &ctx);
+
+    let (fill, _) = crate::panels::current_paints(&app);
+    let Paint::Gradient(g) = fill else { panic!("expected freeform gradient") };
+    let pts = crate::panels::gradient::shown_points(&g);
+    let sel = app.session.selected_freeform_point().unwrap();
+    assert_eq!(pts.points[sel].color.to_hex(), "#abcdef");
+    assert_eq!(undo_len(&app), before + 1);
+}

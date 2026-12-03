@@ -25,10 +25,11 @@ use craft::ui::dialog::{DialogId, DialogResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::ColorMode;
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
+use vectorcraft_tools::params::stops_json;
 
 use super::preview::LivePreview;
 use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values};
@@ -43,6 +44,10 @@ pub(crate) enum Target {
     Fill { document: Option<u64>, reverts: u64 },
     /// The stroke proxy of the document it opened in (`None` with no document open).
     Stroke { document: Option<u64>, reverts: u64 },
+    /// The active stop of the gradient in the fill or stroke proxy.
+    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, stops: Vec<GradientStop>, index: usize },
+    /// The active point of the freeform gradient in the fill or stroke proxy.
+    FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, index: usize },
     /// The background colour of this artboard.
     Artboard { document: u64, reverts: u64, index: usize },
     /// A colour row `key` of the open dialog `parent`.
@@ -56,7 +61,10 @@ impl Target {
 
     fn document_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         let (document, reverts) = match self {
-            Self::Fill { document, reverts } | Self::Stroke { document, reverts } => (*document, *reverts),
+            Self::Fill { document, reverts }
+            | Self::Stroke { document, reverts }
+            | Self::GradientStop { document, reverts, .. }
+            | Self::FreeformPoint { document, reverts, .. } => (*document, *reverts),
             Self::Artboard { document, reverts, .. } => (Some(*document), *reverts),
             Self::Answer { .. } => return None,
         };
@@ -93,13 +101,30 @@ pub(crate) struct ColorDialogs {
     pub pickers: Vec<Open>,
 }
 
-/// The colour the proxy shows (a gradient's first stop; the last colour for None and patterns).
-fn proxy_color(app: &VectorcraftApp, stroke: bool) -> Color {
+/// What the fill or stroke proxy opens on, and its starting colour: when the proxy holds a
+/// gradient, the active stop (or freeform point) so picking a colour edits that stop instead of
+/// replacing the gradient with a solid colour.
+fn proxy_target(app: &VectorcraftApp, stroke: bool) -> (Target, Color) {
+    let (document, reverts) = app.session.active().map_or((None, 0), |st| (Some(st.uid), st.reverts));
     let (f, s) = crate::panels::current_paints(app);
-    match if stroke { s } else { f } {
-        Paint::Solid { color, .. } => color,
-        Paint::Gradient(g) => g.gradient.stops.first().map_or(app.session.last_solid, |s| s.color),
-        Paint::None | Paint::Pattern { .. } => app.session.last_solid,
+    let paint = if stroke { s } else { f };
+    let fallback = if stroke { Target::Stroke { document, reverts } } else { Target::Fill { document, reverts } };
+    match paint {
+        Paint::Solid { color, .. } => (fallback, color),
+        Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && !app.session.tool_paints(stroke) => {
+            let f = crate::panels::gradient::shown_points(&g);
+            if !f.points.is_empty() {
+                let index = app.session.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
+                return (Target::FreeformPoint { document, reverts, stroke, index }, f.points[index].color);
+            }
+            (fallback, app.session.last_solid)
+        }
+        Paint::Gradient(g) if !g.gradient.stops.is_empty() => {
+            let index = app.session.selected_stop().unwrap_or(0).min(g.gradient.stops.len() - 1);
+            let color = g.gradient.stops[index].color;
+            (Target::GradientStop { document, reverts, stroke, stops: g.gradient.stops.clone(), index }, color)
+        }
+        Paint::Gradient(_) | Paint::None | Paint::Pattern { .. } => (fallback, app.session.last_solid),
     }
 }
 
@@ -179,10 +204,13 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             Some(found.ok_or("no such artboard")?)
         }
     };
-    let color = match (p.get("color"), artboard) {
-        (Some(v), _) => color_value(v).ok_or_else(|| format!("bad color {v}"))?,
-        (None, Some((_, _, _, c))) => c,
-        (None, None) => proxy_color(app, stroke),
+    let (target, default_color) = match artboard {
+        Some((document, reverts, index, c)) => (Target::Artboard { document, reverts, index }, c),
+        None => proxy_target(app, stroke),
+    };
+    let color = match p.get("color") {
+        Some(v) => color_value(v).ok_or_else(|| format!("bad color {v}"))?,
+        None => default_color,
     };
     let dialogs = app.dialogs().ok_or("no window")?;
     let start = srgba(&color);
@@ -220,14 +248,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             let _ = app.session.cancel_interaction();
         }
     }
-    let (document, reverts) = app.session.active().map_or((None, 0), |st| (Some(st.uid), st.reverts));
-    let target = match artboard {
-        Some((document, reverts, index, _)) => Target::Artboard { document, reverts, index },
-        None if stroke => Target::Stroke { document, reverts },
-        None => Target::Fill { document, reverts },
-    };
-    // OK with the artboard's color (or the white that stands in for none) unchanged keeps the artboard as it is.
-    let keep = artboard.is_some() && p.get("color").is_none();
+    // OK with the artboard's or gradient stop's color unchanged leaves it as it is.
+    let is_gradient = matches!(target, Target::GradientStop { .. } | Target::FreeformPoint { .. });
+    let keep = (artboard.is_some() || is_gradient) && p.get("color").is_none();
     app.color_dialogs.pickers.push(Open { id, target, start, keep, preview: LivePreview::default() });
     Ok(Value::Null)
 }
@@ -329,6 +352,16 @@ fn paint_command(target: &Target, c: Color) -> (&'static str, Value) {
         Target::Artboard { index, .. } => ("artboard.setProps", json!({ "index": index, "color": color_json(&c) })),
         Target::Stroke { .. } => ("paint.setStroke", json!({ "color": color_json(&c) })),
         Target::Fill { .. } | Target::Answer { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
+        Target::GradientStop { stroke, stops, index, .. } => {
+            let mut updated = stops.clone();
+            if let Some(s) = updated.get_mut(*index) {
+                s.set_color(c, None);
+            }
+            ("paint.editGradient", json!({ "stroke": stroke, "stops": stops_json(&updated), "keepModel": true }))
+        }
+        Target::FreeformPoint { stroke, index, .. } => {
+            ("paint.freeform.setPoint", json!({ "index": index, "color": color_json(&c), "stroke": stroke, "keepModel": true }))
+        }
     }
 }
 
@@ -360,6 +393,7 @@ fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
     let label = match open.target {
         Target::Artboard { .. } => "Artboard Options",
         Target::Stroke { .. } => "Stroke Color",
+        Target::GradientStop { .. } | Target::FreeformPoint { .. } => "Gradient",
         _ => "Fill Color",
     };
     open.preview.run(app, true, label, cmd, &params);
