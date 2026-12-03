@@ -1219,6 +1219,102 @@ fn an_image_cannot_be_left_first_in_a_group_named_as_a_tracing() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Deleting the clipping path of a clip group named as a tracing releases its mask, so `remove()` and
+/// `textFrames.removeAll()` refuse it when an image would be left first in the released group.
+#[test]
+fn removing_a_clipping_path_cannot_leave_an_image_first_in_a_group_named_as_a_tracing() {
+    let base = folder("release-trace-name");
+    let (mut s, _) = session(&base, false);
+    log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument; d.selection = [d.rasterItems[0], d.pathItems.rectangle(10, 10, 20, 20)];\
+         vc.run('object.clippingMask.make'); d.pageItems[0].name = 'Image Trace';",
+    );
+    let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, g = d.pageItems[0], m = '';\
+         try { d.pathItems[0].remove(); m = 'done'; } catch (e) { m = e.message; } vc.log(m); vc.log(g.clipped);",
+    );
+    assert_eq!(out, [json!("Only Image Trace can make a tracing"), json!(true)]);
+    assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before);
+    assert_eq!(undo_steps(&s), steps);
+    let (mut s, _) = session(&base, false);
+    log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, t = d.textFrames.add(); t.contents = 'Clip';\
+         d.selection = [d.rasterItems[0], t]; vc.run('object.clippingMask.make'); d.pageItems[0].name = 'Image Trace';",
+    );
+    let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, g = d.pageItems[0], m = '';\
+         try { g.textFrames.removeAll(); m = 'done'; } catch (e) { m = e.message; } vc.log(m); vc.log(g.textFrames.length);",
+    );
+    assert_eq!(out, [json!("Only Image Trace can make a tracing"), json!(1)]);
+    assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before);
+    assert_eq!(undo_steps(&s), steps);
+    assert!(traces(&s).is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// `textFrames.removeAll()` and `groupItems.removeAll()` on an ordinary group named as a tracing
+/// refuse to leave an image first in it, before the document changes, and delete when another
+/// object stays first.
+#[test]
+fn remove_all_cannot_leave_an_image_first_in_a_group_named_as_a_tracing() {
+    let base = folder("remove-all-trace-name");
+    let refused = json!("Only Image Trace can make a tracing");
+    for (under, call) in [
+        ("var u = d.textFrames.add(); u.contents = 'Under';", "g.textFrames.removeAll();"),
+        ("d.selection = [d.pathItems.rectangle(50, 50, 5, 5)]; vc.run('object.group'); var u = d.pageItems[0];", "g.groupItems.removeAll();"),
+    ] {
+        let (mut s, _) = session(&base, false);
+        // The group holds the type or group at the bottom and the image above it.
+        log(
+            &mut s,
+            &base,
+            &format!(
+                "var d = app.activeDocument; var p = d.pathItems.rectangle(10, 10, 20, 20); d.selection = [p]; vc.run('object.group');\
+                 var g = d.pageItems[0]; g.name = 'Image Trace'; {under} u.move(g, ElementPlacement.PLACEATEND);\
+                 d.rasterItems[0].move(g, ElementPlacement.PLACEATBEGINNING); p.remove();"
+            ),
+        );
+        let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            &base,
+            &format!(
+                "var d = app.activeDocument, g = d.pageItems[0], m = ''; try {{ {call} m = 'done'; }} catch (e) {{ m = e.message; }} vc.log(m); vc.log(g.typename);"
+            ),
+        );
+        assert_eq!(out, [refused.clone(), json!("GroupItem")], "{call}");
+        assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before, "{call}");
+        assert_eq!(undo_steps(&s), steps, "{call}");
+        assert!(traces(&s).is_empty());
+    }
+    // With a rectangle left first, the type goes and the group stays an ordinary group.
+    let (mut s, _) = session(&base, false);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument; d.selection = [d.pathItems.rectangle(10, 10, 20, 20)]; vc.run('object.group');\
+         var g = d.pageItems[0]; g.name = 'Image Trace'; var t = d.textFrames.add(); t.contents = 'Over';\
+         t.move(g, ElementPlacement.PLACEATBEGINNING); d.rasterItems[0].move(g, ElementPlacement.PLACEATBEGINNING);\
+         g.textFrames.removeAll(); vc.log(g.textFrames.length); vc.log(g.pageItems.length); vc.log(g.typename);",
+    );
+    assert_eq!(out, [json!(0), json!(2), json!("GroupItem")]);
+    assert!(traces(&s).is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `releaseTracing()` keeps only the source image, so it refuses a tracing that holds an object
 /// its trace did not make, before the document changes.
 #[test]
