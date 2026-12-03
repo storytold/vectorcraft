@@ -980,10 +980,10 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
         return Err(HostError::Range(format!("a script can print at most {MAX_JOBS} jobs to a printer in a run")));
     }
     check_names(h, doc, &mut job)?;
-    let mut p = print_params(&mut job);
     if let Some(color) = job.driver.color {
-        p.insert("compositeGrayscale".into(), json!(color == OutputColor::Monochrome));
+        job.group("color").insert("grayscale".into(), json!(color == OutputColor::Monochrome));
     }
+    let mut p = print_params(&mut job);
     if for_printer {
         p.insert("forPrinter".into(), json!(true));
     }

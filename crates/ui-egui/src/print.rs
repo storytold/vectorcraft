@@ -503,7 +503,16 @@ pub(crate) fn run_with_driver_settings(app: &mut VectorcraftApp, p: &Value, driv
         }
     }
     if let Some(color) = options.color {
-        q["compositeGrayscale"] = json!(color == OutputColor::Monochrome);
+        if q["settings"].is_null() {
+            q["settings"] = json!({});
+        }
+        let settings = q["settings"].as_object_mut().ok_or("print settings must be an object")?;
+        let colors = settings.entry("color").or_insert_with(|| json!({}));
+        if colors.is_null() {
+            *colors = json!({});
+        }
+        let colors = colors.as_object_mut().ok_or("print color settings must be an object")?;
+        colors.insert("grayscale".into(), json!(color == OutputColor::Monochrome));
     }
     if postscript {
         // The path is taken off before the engine runs: it can't tell the format from it.
