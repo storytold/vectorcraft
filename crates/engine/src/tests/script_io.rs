@@ -1020,6 +1020,7 @@ fn script_file_alias_is_not_left_behind_a_folder_replaced_by_a_link() {
 /// Where a hidden file is not one whose name starts with a dot, setting `hidden` and `createAlias`
 /// set `error` and change nothing.
 #[cfg(not(unix))]
+// test-lint: allow never-run Windows only (not Unix); CI runs tests on Linux and FreeBSD
 #[test]
 fn script_file_hidden_and_aliases_are_refused_off_unix() {
     let base = folder("hiddenoff");
@@ -1637,6 +1638,7 @@ fn script_file_rename_does_not_take_the_settings_folders_name() {
 /// Where case does not matter, a folder named in another case is still the folder that holds the
 /// settings folder, or the settings folder itself: it is not renamed or removed.
 #[cfg(any(windows, target_os = "macos"))]
+// test-lint: allow never-run needs a case-insensitive file system (Windows, macOS); CI runs tests on Linux and FreeBSD
 #[test]
 fn script_file_rename_does_not_move_the_settings_folder_named_in_another_case() {
     let base = folder("moveupcase");
@@ -1660,6 +1662,7 @@ fn script_file_rename_does_not_move_the_settings_folder_named_in_another_case() 
 /// Where case does not matter, a folder renamed under its name in another case still moves the open
 /// objects of the files in it: changes are written under the new name, not lost at the old one.
 #[cfg(any(windows, target_os = "macos"))]
+// test-lint: allow never-run needs a case-insensitive file system (Windows, macOS); CI runs tests on Linux and FreeBSD
 #[test]
 fn script_file_rename_of_a_folder_named_in_another_case_moves_its_open_files() {
     let base = folder("renamecase");

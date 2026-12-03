@@ -205,6 +205,7 @@ fn stroke_edits_keep_it_aligned() {
     assert!(whole(&points(&s, id)), "{:?}", points(&s, id));
     s.execute("stroke.set", &json!({"weight": 3})).unwrap();
     let pts = points(&s, id);
+    assert_eq!(pts.len(), 4, "{pts:?}");
     assert!(pts.iter().all(|(x, y)| (x - x.floor() - 0.5).abs() < 1e-9 && (y - y.floor() - 0.5).abs() < 1e-9), "{pts:?}");
     // Inside alignment puts the stroke within the path, so the anchors go back to whole points.
     s.execute("stroke.set", &json!({"align": "inside"})).unwrap();
@@ -476,6 +477,25 @@ fn paths_added_to_or_moved_in_an_aligned_compound_path_keep_it_aligned() {
     s.execute("object.slice.move", &json!({"slices": [member], "dx": 0.3, "dy": 0.4})).unwrap();
     let pts = compound_points(&s, c);
     assert!(halves(&pts), "slice: {pts:?}");
+}
+
+/// A path that `node.move` puts into a pixel-aligned compound path snaps with it, though neither
+/// the path nor where it came from was pixel-aligned.
+#[test]
+fn a_path_node_move_puts_into_an_aligned_compound_path_snaps() {
+    let mut s = new_doc();
+    let a = path(&mut s, "M100 100 L110 100 L110 110 L100 110 Z", 1.0);
+    let b = path(&mut s, "M200 100 L210 100 L210 110 L200 110 Z", 1.0);
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [c]})).unwrap();
+    let loose = path(&mut s, "M300.25 100 L310 100 L310 110 L300.25 110 Z", 1.0);
+    assert!(!aligned(&s, loose));
+    s.execute("node.move", &json!({"id": loose, "parent": c, "index": 99})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(NodeId(loose)), Some(NodeId(c)));
+    let pts = compound_points(&s, c);
+    assert_eq!(pts.len(), 12);
+    assert!(halves(&pts), "{pts:?}");
 }
 
 /// Art moved by Artboard Options with Move Artwork with Artboard, and the art copies of an
@@ -763,8 +783,10 @@ fn objects_on_path_members_stay_on_the_grid() {
     // Editing the path places the member again, and it goes back on the grid.
     let anchors = json!([{"x": 0.6, "y": 120.7}, {"x": 300.6, "y": 120.7}]);
     s.execute("path.setAnchors", &json!({"id": spine, "subpaths": [{"anchors": anchors, "closed": false}]})).unwrap();
-    assert!(whole(&points(&s, a)), "path edited: {:?}", points(&s, a));
-    assert!(points(&s, a).iter().all(|(_, y)| *y > 105.0), "followed the path: {:?}", points(&s, a));
+    let placed = points(&s, a);
+    assert_eq!(placed.len(), 4, "{placed:?}");
+    assert!(whole(&placed), "path edited: {placed:?}");
+    assert!(placed.iter().all(|(_, y)| *y > 105.0), "followed the path: {placed:?}");
 }
 
 fn align_new(s: &Session) -> bool {
@@ -1465,6 +1487,7 @@ fn an_instance_snapped_to_the_grid_moves_its_linked_mask() {
     assert!(whole(&[(e, f)]) && (e, f) != (e0, f0), "{e} {f}");
     let moved: Vec<_> = mask_before.iter().map(|(x, y)| (x + e - e0, y + f - f0)).collect();
     let after = mask_points(&s, linked);
+    assert!(!moved.is_empty() && after.len() == moved.len(), "{after:?} != {moved:?}");
     assert!(moved.iter().zip(&after).all(|(a, b)| close(*a, *b)), "{after:?} != {moved:?}");
     assert!(whole(&placed_points(&s, unlinked)));
     assert_eq!(mask_points(&s, unlinked), unlinked_before);

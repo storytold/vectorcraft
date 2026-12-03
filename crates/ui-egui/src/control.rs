@@ -1498,6 +1498,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 };
                 match (set, answer) {
                     (Some(Ok(_)), Some(answer)) => {
+                        if answer == "ui.dialog.confirm"
+                            && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
+                        {
+                            crate::dialogs::print::prepare_confirm(app, host, id);
+                        }
                         craft::automation::dialogs::dialog_method(host, ctx, answer, &json!({ "dialog": params["dialog"] }))
                     }
                     // A set answers with the dialog it set, `{id, parent, key, fields}`, as production did.

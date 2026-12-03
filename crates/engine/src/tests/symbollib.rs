@@ -265,6 +265,7 @@ fn nature_icons_library_places_and_survives_save() {
     for (i, name) in names.iter().enumerate() {
         let symbol = &library["symbols"][i];
         let size = symbol["size"].as_array().unwrap();
+        assert_eq!(size.len(), 2, "{name}: width and height");
         assert!(size.iter().all(|n| n.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)), "{name}");
         let added = run(
             &mut s,

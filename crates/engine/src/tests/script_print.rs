@@ -389,6 +389,39 @@ fn file_print_max_pages_composes_only_what_fits() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A job past `maxPages` is turned away before its raster effects are flattened.
+#[test]
+fn file_print_max_pages_turns_a_job_away_before_raster_effects_are_flattened() {
+    use crate::cmd::rasterfx::FLATTENED;
+    let base = folder("max-pages-raster");
+    let mut s = session(&base);
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow"})).unwrap();
+    let before = FLATTENED.with(std::cell::Cell::get);
+    let r = s.execute("file.print", &json!({"maxPages": 5, "settings": {"copies": 3}})).unwrap();
+    assert_eq!((&r["pages"], r.get("dataBase64").is_none()), (&json!(6), true), "{r}");
+    assert_eq!(FLATTENED.with(std::cell::Cell::get), before, "nothing was flattened");
+    let r = s.execute("file.print", &json!({"maxPages": 6, "settings": {"copies": 3}})).unwrap();
+    assert!(r["dataBase64"].is_string(), "{r}");
+    assert!(FLATTENED.with(std::cell::Cell::get) > before, "a job that fits is flattened");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A job past the page limit throws before its raster effects are flattened.
+#[test]
+fn file_print_max_pages_returns_a_page_cap_error_before_raster_effects_are_flattened() {
+    use crate::cmd::rasterfx::FLATTENED;
+    let base = folder("max-pages-raster-cap");
+    let mut s = session(&base);
+    s.execute("file.new", &json!({"width": 300, "height": 200, "artboards": 3})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow"})).unwrap();
+    let before = FLATTENED.with(std::cell::Cell::get);
+    let e = s.execute("file.print", &json!({"maxPages": 5, "settings": {"copies": 700}})).unwrap_err().to_string();
+    assert!(e.contains("more than 2000 pages"), "{e}");
+    assert_eq!(FLATTENED.with(std::cell::Cell::get), before, "nothing was flattened");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Bad values throw when they are assigned, and nothing prints.
 #[test]
 fn print_options_refuse_bad_values() {
@@ -661,6 +694,7 @@ fn print_refuses_profile_paper_and_blank_preset_names() {
         ("c.name = 'No Such Profile';", profile),
         ("c.colorProfileMode = PrintColorProfile.SOURCEPROFILE; c.name = '../cmyk.icc';", profile),
         ("c.name = '   ';", "PrintColorManagementOptions.name must name a color profile"),
+        ("c.colorProfileMode = PrintColorProfile.CUSTOMPROFILE;", "PrintColorManagementOptions.name must name a color profile for CUSTOMPROFILE"),
         ("p.name = '../letter';", paper),
         ("p.name = 'let\\u0007ter';", paper),
         ("p.name = '\\tA4\\n';", paper),
