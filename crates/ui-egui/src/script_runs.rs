@@ -3,7 +3,8 @@
 //! shows it with a Stop button; a run that has added a great deal, or that opened a dialog with
 //! `alert`, `confirm`, `prompt`, a ScriptUI dialog's `show()` or a `File` or `Folder` file dialog,
 //! waits for the person's answer. A run that prepared jobs for a printer ends with the question
-//! before they are sent.
+//! before they are sent. With no run going, the oldest event a ScriptUI palette waits with starts
+//! its run ([`crate::script_palettes`]).
 
 use serde_json::{Value, json};
 use vectorcraft_engine::WindowView;
@@ -21,7 +22,8 @@ pub(crate) fn waiting_for_print(app: &VectorcraftApp) -> bool {
 pub fn poll(app: &mut VectorcraftApp) {
     startup_failures(app);
     script_run::ask_print(app);
-    if !app.session.script_running() {
+    // With no run going, a waiting palette event starts its run.
+    if !app.session.script_running() && !crate::script_palettes::start_next(app) {
         return;
     }
     script_run::settle_close(app);
@@ -60,11 +62,29 @@ pub fn poll(app: &mut VectorcraftApp) {
     script_run::forget::<GrowthQuestion>(app);
     script_run::settle_close(app);
     script_window::sync(app);
+    let boards = result.as_ref().ok().and_then(|r| r["activeArtboards"].as_array().cloned()).unwrap_or_default();
     match result {
         // The commands it ran are journaled now: a recording they no longer fit in names its limit.
-        Ok(_) => {
-            if !crate::panels::actions::after_journaled_edit(app) {
+        Ok(report) => {
+            let limited = crate::panels::actions::after_journaled_edit(app);
+            if !limited {
                 app.status(format!("Ran {name}"));
+            }
+            // What the script's Copy or Cut left on the clipboard is offered to other apps, as
+            // Edit › Copy does.
+            if report["copied"] == true {
+                let limit = limited.then(|| app.ui.status.clone());
+                app.publish_clipboard(false);
+                // The limit's message is set again, so the notes of the Copy's formats do not
+                // replace it, whether they are written later or at once (while the worker has a
+                // save, an export, a print or a recovery copy to finish). A write failure reported
+                // at once stays on the status bar.
+                if let Some(limit) = limit
+                    && (app.ui.status == limit || app.clipboard_publishing.shows_notes(&app.ui))
+                {
+                    app.status(limit);
+                    app.ui.status_notes = None;
+                }
             }
             // The jobs it prepared for a printer wait for the person's answer.
             script_run::ask_print(app);
@@ -73,6 +93,29 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
     startup_failures(app);
     app.sync_views();
+    show_artboards(app, &boards);
+}
+
+/// Makes each artboard a run's `setActiveArtboardIndex` chose the active one of its document's view
+/// (`activeArtboards` in the run's report: `{document, artboard}`, both indexes). The end of a run
+/// starts the tool afresh, so the Artboard tool then takes the active document's active artboard as
+/// its only selected one, as choosing it in the Artboards panel does.
+fn show_artboards(app: &mut VectorcraftApp, boards: &[serde_json::Value]) {
+    for b in boards {
+        let index = |k: &str| b[k].as_u64().and_then(|i| usize::try_from(i).ok());
+        let (Some(doc), Some(board)) = (index("document"), index("artboard")) else { continue };
+        let count = app.session.documents().get(doc).map_or(0, |d| d.doc.artboards.len());
+        if let Some(view) = app.views.get_mut(doc)
+            && board < count
+        {
+            view.artboard = board;
+        }
+    }
+    if app.session.tool_id() == "artboard"
+        && let Some(n) = app.session.active().map(|d| d.doc.artboards.len()).filter(|n| *n > 0)
+    {
+        crate::panels::artboards::select(app, crate::panels::artboards::selected(app, n));
+    }
 }
 
 /// The running script reads each drawn window in `Document.views`, with its last drawn area.

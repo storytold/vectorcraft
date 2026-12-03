@@ -872,6 +872,7 @@ mod tests {
             ("source", json!(1), "`source` must be a string"),
             ("source", json!("files"), "`source` must be `folder` or `datasets`"),
             ("destination", json!(true), "`destination` must be a string"),
+            ("destination", json!("nowhere"), "`destination` must be `none`, `saveAndClose` or `folder`"),
             ("folder", json!(5), "`folder` must be a string"),
             ("label", json!(5), "`label` must be a string"),
             ("datasetFileNaming", json!(3), "`datasetFileNaming` must be a string"),
@@ -895,6 +896,17 @@ mod tests {
             .to_string();
         assert!(e.contains("`destinationFolder` must be a string"), "{e}");
         assert!(s.active().is_none(), "no file was opened");
+        // Saving to a folder needs the folder.
+        let e = s
+            .execute(
+                "action.batch",
+                &json!({"folder": src.to_string_lossy(), "destination": "folder", "commands": [{"command": "object.unlockAll"}]}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`destinationFolder` is required when destination is `folder`"), "{e}");
+        assert!(s.active().is_none(), "no file was opened");
+        assert_eq!(std::fs::read_dir(&src).unwrap().count(), 1, "nothing was written next to the source file");
     }
 
     #[cfg(unix)]

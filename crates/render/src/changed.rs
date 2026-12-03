@@ -99,11 +99,21 @@ impl crate::Renderer {
         // Trim View clips each draw when blending reaches the page and clips one composited
         // layer otherwise. Changing modes can change unchanged art at an artboard edge.
         if opts.trim && !old.artboards.is_empty() {
+            // `children_blend` caches the groups it reads in `blends`, which holds their nodes,
+            // so this counts as a measurement for `finish_measurement_only`.
+            self.measuring = true;
             let before = crate::proof::prepare(old, opts, &mut self.proof_art);
             let after = crate::proof::prepare(new, opts, &mut self.proof_art);
             if self.children_blend(&before.layers) != self.children_blend(&after.layers) {
                 return Changed::Everything;
             }
+        }
+        // A change outside the layers (symbol definitions among them) redraws everything without
+        // measuring anything here; the caches still age so that bounds kept for the old
+        // definitions expire.
+        if new.pattern_edit.is_some() || !old.same_outside_layers(new) {
+            self.measuring = true;
+            return Changed::Everything;
         }
         let renderer = (!crate::proof::overprints(opts)).then_some(self);
         changed_with(old, new, renderer, opts)
@@ -249,7 +259,11 @@ impl Diff<'_, '_> {
             Side::New => new,
         };
         match renderer {
-            Some(r) => r.bounds_of(symbols, n),
+            Some(r) => {
+                // Only a measurement ages the renderer's caches in `finish_measurement_only`.
+                r.measuring = true;
+                r.bounds_of(symbols, n)
+            }
             None => crate::brush_fx::cull_bounds(symbols, n),
         }
     }

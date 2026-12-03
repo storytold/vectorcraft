@@ -477,6 +477,36 @@ fn split_into_grid_opens_at_the_selections_size_and_previews() {
     assert_eq!(objects(&app), 6);
 }
 
+/// Leaving a Split Into Grid field on text that is not a number cancels the typing, and the grid goes back to what it
+/// was before it.
+#[test]
+fn a_canceled_split_into_grid_number_restores_the_grid() {
+    use craft::ui::contract::Role as Control;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 112, "height": 62})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    assert!(super::object_dialogs::open_from_menu(&mut panel.app(), "object.path.splitIntoGrid"));
+    panel.frame();
+    for name in ["Rows:", "Height:", "Rows: Gutter:", "Columns: Total:"] {
+        let before = fields(&panel.app());
+        panel.click_role(name, Control::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("4");
+        assert_ne!(fields(&panel.app()), before, "typing into {name} proposes a value");
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(fields(&panel.app()), before, "leaving {name} on text that is not a number restores the grid");
+    }
+}
+
 #[test]
 fn the_transform_effect_dialog_has_its_controls_previews_them_and_shows_them_again() {
     let mut app = app();
@@ -749,6 +779,37 @@ fn transform_each_absolute_measures_the_compound_a_member_stands_for() {
     app.run("select.add", json!({"ids": [inner]})).unwrap();
     open_each(&mut app, true);
     assert_eq!((num(&app, "absH"), num(&app, "absV")), (100.0, 100.0), "the compound's size, not the member's");
+}
+
+/// Leaving a Transform Each number field on text that is not a number cancels the typing, and the field goes back to
+/// the value it had before it.
+#[test]
+fn a_canceled_transform_each_number_restores_the_value_before_it() {
+    use craft::ui::contract::Role as Control;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    open_each(&mut panel.app(), false);
+    panel.frame();
+    let state = |panel: &Panel| fields(&panel.app());
+    for name in ["Scale Horizontal:", "Move Vertical:", "Angle:"] {
+        let before = state(&panel);
+        panel.click_role(name, Control::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+        assert_ne!(state(&panel), before, "typing into {name} proposes a value");
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(state(&panel), before, "leaving {name} on text that is not a number restores it");
+    }
 }
 
 /// The corners in the open dialog, and those of the first object's first effect.

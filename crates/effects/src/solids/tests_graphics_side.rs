@@ -180,6 +180,7 @@ fn a_piece_cut_from_a_face_draws_its_own_part() {
             illumination: [1.0; 3],
             normal,
             rgb_gradient: None,
+            highlight: None,
             outline: None,
             side: true,
             away: false,
