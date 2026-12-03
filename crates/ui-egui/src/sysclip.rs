@@ -94,6 +94,9 @@ pub(crate) struct Publishing {
     /// The status bar's message the latest Copy or Cut with notes left, with
     /// [`crate::state::UiState::status_sets`] then.
     notes_status: Option<(String, u64)>,
+    /// A message that no Copy or Cut's notes replace while the status bar shows it (a recording's
+    /// limit, which is named once), with [`crate::state::UiState::status_sets`] then.
+    kept: Option<(String, u64)>,
 }
 
 impl Publishing {
@@ -118,7 +121,13 @@ impl Publishing {
     /// Does `ui`'s status bar still show the message the latest Copy or Cut left, with nothing
     /// setting the status since?
     fn shows_status(&self, ui: &crate::state::UiState) -> bool {
-        ui.status == self.status.0 && ui.status_sets == self.status.1
+        let kept = self.kept.as_ref().is_some_and(|(s, sets)| ui.status == *s && ui.status_sets == *sets);
+        !kept && ui.status == self.status.0 && ui.status_sets == self.status.1
+    }
+
+    /// `ui`'s status bar message stays while it shows: no Copy or Cut's notes replace it.
+    pub(crate) fn keep_status(&mut self, ui: &crate::state::UiState) {
+        self.kept = Some((ui.status.clone(), ui.status_sets));
     }
 
     /// Is the latest Copy or Cut one whose formats could not be written to `cb`, with nothing
