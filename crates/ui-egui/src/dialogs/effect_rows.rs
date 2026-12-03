@@ -88,8 +88,11 @@ pub(super) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
 /// Zig Zag and Roughen.
 pub(super) fn distort(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let roughen = cx.id == "distort.roughen";
-    // PLAN: production suffixes Detail with "/in"; `Param::unit` takes a `UnitKind` and none stands for it
-    let second = if roughen { count_range("detail", lbl!("Detail:"), 10.0) } else { count_range("ridges", lbl!("Ridges per segment:"), 4.0) };
+    let second = if roughen {
+        count_range("detail", lbl!("Detail:"), 10.0).unit(UnitKind::PerInch)
+    } else {
+        count_range("ridges", lbl!("Ridges per segment:"), 4.0)
+    };
     let points: Vec<(String, Label)> = choices(&cx.id, "points")
         .unwrap_or_default()
         .iter()

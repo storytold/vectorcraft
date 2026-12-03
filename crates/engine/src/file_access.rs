@@ -510,11 +510,43 @@ pub fn check_write(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A check every write on this thread must pass as well, given the path as written or, at the
+/// moment a checked write commits on Unix, the opened folder's real path with the file's name
+/// ([`with_write_guard`]).
+pub(crate) type WriteGuard = std::rc::Rc<dyn Fn(&Path) -> Result<(), String>>;
+
+thread_local! {
+    static WRITE_GUARD: RefCell<Option<WriteGuard>> = const { RefCell::new(None) };
+}
+
+/// Puts the write guard it replaced back when dropped (also when `f` panics).
+struct RestoreWriteGuard(Option<WriteGuard>);
+
+impl Drop for RestoreWriteGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        WRITE_GUARD.with(|g| *g.borrow_mut() = previous);
+    }
+}
+
+/// Runs `f` with `guard` checked on every write it makes on this thread, again at the moment each
+/// checked write commits, so a destination that is changed after an earlier check is checked as it
+/// is then.
+pub(crate) fn with_write_guard<T>(guard: WriteGuard, f: impl FnOnce() -> T) -> T {
+    let _restore = RestoreWriteGuard(WRITE_GUARD.with(|g| g.replace(Some(guard))));
+    f()
+}
+
+fn check_write_guard(path: &Path) -> Result<(), String> {
+    WRITE_GUARD.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g(path))
+}
+
 /// [`check_write`] without adding `path` to the files a script run reports as written, for a
 /// check made before anything is written.
 pub(crate) fn check_write_unrecorded(path: &str) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
-    check_gate(path, Access::Write)
+    check_gate(path, Access::Write)?;
+    check_write_guard(Path::new(path))
 }
 
 /// [`check_write_unrecorded`] for `real`, the path of a file in a folder whose links have been
@@ -523,12 +555,14 @@ pub(crate) fn check_write_unrecorded(path: &str) -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn check_write_real(real: &Path) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check_real(real, Access::Write))?;
-    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.check_real(real, Access::Write))
+    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.check_real(real, Access::Write))?;
+    check_write_guard(real)
 }
 
-/// Whether a write here is checked: roots are in force, or a script's command runs.
+/// Whether a write here is checked: roots are in force, a script's command runs, or a write guard
+/// is in force ([`with_write_guard`]).
 pub(crate) fn writes_checked() -> bool {
-    current().is_some() || in_script_command()
+    current().is_some() || in_script_command() || WRITE_GUARD.with(|g| g.borrow().is_some())
 }
 
 /// A file's modification time and length; `None` when there is no file at `path`.

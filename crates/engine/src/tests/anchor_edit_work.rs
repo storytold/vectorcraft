@@ -225,6 +225,7 @@ fn a_linked_handle_makes_the_anchor_smooth() {
         json!({"id": id.0, "anchor": 5, "which": "out", "x": 0, "y": 0, "link": 1}),
         json!({"id": id.0, "anchor": 5, "which": "out", "x": 0, "y": 0, "link": true, "independent": true}),
         json!({"id": id.0, "anchor": 5, "which": "out", "x": 0, "y": 0, "link": true, "independent": "no"}),
+        json!({"id": id.0, "anchor": 5, "which": "out", "x": 0, "y": 0, "link": true, "symmetric": true}),
         json!({"id": id.0, "anchor": 100, "which": "out", "x": 0, "y": 0, "link": true}),
         json!({"id": id.0, "anchor": 7, "which": "out", "x": 1.7e308, "y": 1.7e308, "link": true}),
         json!({"id": id.0, "anchor": 7, "which": "out", "x": 0, "y": -1e9, "link": true}),

@@ -1730,6 +1730,33 @@ fn a_kept_decoded_image_is_drawn_without_decoding_it() {
     assert!(!image_cached(&cmyk));
 }
 
+/// Pixels [`keep_decoded_image`] refuses (here, pixels past the decode allowance) are not
+/// kept anywhere: the first render that draws the image decodes it, as for any image.
+#[test]
+fn a_refused_decoded_image_is_decoded_when_first_drawn() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    // Pixels no other test uses, since every test shares the store.
+    let img = image::RgbaImage::from_fn(29, 17, |x, y| image::Rgba([(x * 5) as u8, (y * 13) as u8, 41, 255]));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let blob = ImageBlob::new("image/png", png.clone());
+    paint::TEST_ALLOWANCE.with(|c| c.set(Some(64)));
+    let kept = keep_decoded_image(&blob, image::load_from_memory(&png).unwrap());
+    paint::TEST_ALLOWANCE.with(|c| c.set(None));
+    assert!(!kept, "past the allowance: the pixels are refused");
+    assert!(!image_cached(&blob));
+    let mut d = Document::new(29.0, 17.0);
+    d.images.insert("refused".into(), blob);
+    let id = d.alloc_id();
+    let im =
+        ImageObject { key: "refused".into(), width: 29, height: 17, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let decodes = image_decodes();
+    let r = Renderer::new().render(&d, 29, 17, Affine::IDENTITY, &RenderOptions::default());
+    assert_eq!(image_decodes(), decodes + 1, "the first draw decodes the image");
+    assert!(r.pixel(14, 8)[3] > 0, "the image is drawn");
+}
+
 /// A CMYK image's inks and the pixels shown from them are admitted against the decode allowance
 /// before either is made: past it, the image is read as other images are (reduced), not whole.
 #[test]

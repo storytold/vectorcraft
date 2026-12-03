@@ -20,11 +20,16 @@
 //! - `changeLineWidths` is 100 (stroke weights stay, also the default) or the transformation's own
 //!   scale in percent, the square root of the area it scales by (stroke weights and effects scale
 //!   with it, as Scale Strokes & Effects does). `resize` on a path also takes any percent from 0 to
-//!   100000, which sets the stroke weight to that percent of what it was, up to 1000 points. Any
-//!   other value, and a scale of strokes and effects with positions left as they are, throws an
-//!   error that says so.
+//!   100000, which sets the stroke weight to that percent of what it was, at most 1000 points.
+//!   When strokes and effects scale on a path, the scale and every stroke layer's resulting weight
+//!   must stay finite, and each weight can reach at most 1000 points. Any other value, and a scale
+//!   of strokes and effects with positions left as they are, throws an error that says so.
+//! - A path without points takes any transformation about any point named. `DOCUMENTORIGIN`
+//!   still uses the first artboard's bottom-left corner; other named points use the origin.
+//!   Its linked opacity mask, strokes, effects and patterns transform with the same options.
 //! - A locked or hidden object, one inside a locked or hidden layer or group, a group that holds a
-//!   locked object, and an object on a locked artboard are refused with nothing changed, and so are
+//!   locked object, an object on a locked artboard and a guide while guides are locked are refused
+//!   with nothing changed, and so are
 //!   a scale of 0, a matrix whose determinant is 0 and a transformation that would take the object
 //!   past the canvas.
 
@@ -36,13 +41,16 @@ use super::matrix::{self, Matrix};
 use super::{Answer, Coords, Host, Item, arg, atomically, coordinate, edit_item, frame, number, paths, this_item, with_doc};
 
 /// The error for an object on a locked artboard.
-const ON_LOCKED_ARTBOARD: &str = "cannot transform objects on a locked artboard";
+pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot transform objects on a locked artboard";
 
 /// The error for a locked object.
-const LOCKED: &str = "cannot transform locked objects";
+pub(super) const LOCKED: &str = "cannot transform locked objects";
+
+/// The error for a guide while guides are locked.
+const GUIDES_LOCKED: &str = "cannot transform a guide while guides are locked";
 
 /// The error for a hidden object.
-const HIDDEN: &str = "cannot transform hidden objects";
+pub(super) const HIDDEN: &str = "cannot transform hidden objects";
 
 /// The identity matrix.
 const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -132,8 +140,17 @@ fn anchor_name(d: &Data) -> std::result::Result<&str, HostError> {
 }
 
 /// The point of `r` (document coordinates, Y down) that the `Transformation` member `name`
-/// ([`anchor_name`]) names.
-fn anchor(h: &Host, item: Item, r: Rect, name: &str) -> std::result::Result<Point, HostError> {
+/// ([`anchor_name`]) names. Without bounds, a path uses the origin except for `DOCUMENTORIGIN`.
+fn anchor(h: &Host, item: Item, r: Option<Rect>, name: &str) -> std::result::Result<Point, HostError> {
+    if r.is_none() && !paths::is_path(h, item) {
+        return Err(HostError::Error("the object has no bounds".into()));
+    }
+    if name == "DOCUMENTORIGIN" {
+        return with_doc(h, item.doc, |_, st| frame(st).map(|f| f.to_document(Coords::Document, [0.0, 0.0])));
+    }
+    let Some(r) = r else {
+        return Ok(Point::ORIGIN);
+    };
     let (cx, cy) = ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
     Ok(match name {
         "TOPLEFT" => Point::new(r.x0, r.y0),
@@ -144,7 +161,6 @@ fn anchor(h: &Host, item: Item, r: Rect, name: &str) -> std::result::Result<Poin
         "BOTTOMLEFT" => Point::new(r.x0, r.y1),
         "BOTTOM" => Point::new(cx, r.y1),
         "BOTTOMRIGHT" => Point::new(r.x1, r.y1),
-        "DOCUMENTORIGIN" => with_doc(h, item.doc, |_, st| frame(st).map(|f| f.to_document(Coords::Document, [0.0, 0.0])))?,
         _ => Point::new(cx, cy),
     })
 }
@@ -215,12 +231,13 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
     if on_locked {
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {}", item.id.0)));
     }
-    // The identity acts the same about every point, so an object without bounds (an empty path)
-    // takes it too.
+    if h.session.borrow().menu.guides_locked && with_doc(h, item.doc, |_, st| crate::is_guide_path(&st.doc, item.id)) {
+        return Err(HostError::Error(format!("{GUIDES_LOCKED}: {}", item.id.0)));
+    }
+    // The identity acts the same about every point for any object.
     let o = match (about, bounds) {
         _ if m == IDENTITY => Point::ORIGIN,
-        (Some(name), Some(r)) => anchor(h, item, r, name)?,
-        (Some(_), None) => return Err(HostError::Error("the object has no bounds".into())),
+        (Some(name), r) => anchor(h, item, r, name)?,
         (None, _) => Point::ORIGIN,
     };
     let xf = on_page(m, o);
@@ -242,6 +259,17 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
     }
     let c = xf.as_coeffs();
     let identity = xf == Affine::IDENTITY;
+    // Every stroke layer's weight is checked with the factor `object.transform` applies.
+    let factor = if opts.strokes { vectorcraft_doc::Scaling::factor(xf) } else { None };
+    if let Some(k) = factor
+        && paths::is_path(h, item)
+        && (!k.is_finite() || {
+            let width = paths::largest_stroke_weight(h, item)? * k;
+            !width.is_finite() || width > paths::MAX_STROKE_WIDTH
+        })
+    {
+        return Err(HostError::Range("changeLineWidths would make the stroke weight more than 1000 points".into()));
+    }
     let changes = if opts.objects { !identity } else { opts.patterns && uses_pattern && !identity };
     // The transformation and the stroke weight change together or not at all.
     atomically(h, |h| {
