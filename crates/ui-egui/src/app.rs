@@ -11,7 +11,7 @@ use craft::ui::docking::IconGroupSeparator;
 use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
-use craft::ui::runtime::env::{RootEnv, Scale, ScrubDrags, WindowKey};
+use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::runtime::windows::WindowHost;
@@ -74,6 +74,7 @@ impl VectorcraftApp {
     pub fn new(mut session: Session, mut services: Services) -> Self {
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::icons::register();
+        craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
         // The font menus and the first file opened need the installed fonts: catalog them now.
         vectorcraft_text::FontDb::global().scan_in_background();
@@ -916,6 +917,11 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.escape_leaves_fields = true;
     // A held key repeats its command (Cmd+= keeps zooming in).
     root.shortcuts_repeat = true;
+    // On Windows and Linux only the keypad digits type an Alt code, and Alt with a top-row digit stays a key press for
+    // the shortcuts (macOS has no Alt codes). A keypad digit types its code also when the Type tool claims Alt with that
+    // digit. On Windows the system composes keypad codes, and the app takes their digits out of the frame (the app's
+    // `windows_alt_codes`).
+    root.alt_code_keys = AltCodeKeys::Keypad;
     // The wheel steps a focused number field only while the pointer is over it; elsewhere it scrolls what is under the
     // pointer.
     root.pointer_scoped_field_wheel = true;

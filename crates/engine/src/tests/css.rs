@@ -44,6 +44,34 @@ fn a_rounded_rectangle_gives_background_border_and_radius() {
 }
 
 #[test]
+fn round_dots_are_a_dotted_border_without_a_note() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 20, "width": 120, "height": 60}));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+    run(&mut s, "stroke.set", json!({"cap": "round", "dash": [0, 4]}));
+    let r = run(&mut s, "css.selection", json!({}));
+    assert!(css(&r).contains("border: 1px dotted #000000;"), "{}", css(&r));
+    assert!(r["rules"][0].get("unsupported").is_none(), "{r}");
+    // Squares, dots fitted to corners, dots mixed with dashes and unevenly spaced dots are not what
+    // `dotted` draws.
+    let others = [json!({"cap": "projecting"}), json!({"alignDashes": true}), json!({"dash": [0, 4, 6, 4]}), json!({"dash": [0, 4, 0, 40]})];
+    for p in others {
+        run(&mut s, "stroke.set", json!({"cap": "round", "dash": [0, 4], "alignDashes": false}));
+        run(&mut s, "stroke.set", p.clone());
+        let r = run(&mut s, "css.selection", json!({}));
+        assert!(r["rules"][0].get("unsupported").is_some(), "{p}: {r}");
+    }
+    // A gradient border image draws the border whole, without its dots or dashes.
+    run(&mut s, "paint.setStroke", json!({"gradient": {"kind": "linear"}}));
+    for dash in [json!([0, 4]), json!([4, 2])] {
+        run(&mut s, "stroke.set", json!({"cap": "round", "dash": dash, "alignDashes": false}));
+        let r = run(&mut s, "css.selection", json!({}));
+        assert!(css(&r).contains("border-image: linear-gradient("), "{}", css(&r));
+        assert_eq!(r["rules"][0]["unsupported"], json!("dashes or dots on a gradient border"), "{dash}");
+    }
+}
+
+#[test]
 fn type_gives_font_properties_and_gradients_css_gradients() {
     let mut s = session();
     let t = run(&mut s, "text.create", json!({"x": 20, "y": 50, "text": "Title", "size": 24}))["id"].as_u64().unwrap();
@@ -77,6 +105,48 @@ fn gradients_mixed_around_the_hue_wheel_give_css_the_stops_on_their_way() {
         assert!(line.contains("#ff0000 0%") && line.contains("#0000ff 100%"), "{method}: {line}");
         assert!(line.contains(middle) && !line.contains(other), "{method}: {line}");
     }
+}
+
+/// A round-capped dash that starts with a 0 length is a dotted border, any other dash a dashed
+/// one, and a gradient stroke a border with a `border-image`.
+#[test]
+fn dashed_dotted_and_gradient_strokes_give_border_styles() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 20, "width": 120, "height": 60}));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+    let border = |s: &mut Session| {
+        let text = css(&run(s, "css.selection", json!({}))).to_string();
+        let line = text.lines().find(|l| l.trim_start().starts_with("border:")).unwrap_or_else(|| panic!("a border in {text}")).trim().to_string();
+        (line, text)
+    };
+    run(&mut s, "stroke.set", json!({"weight": 1, "cap": "round", "dash": [0, 4]}));
+    let (line, text) = border(&mut s);
+    assert_eq!(line, "border: 1px dotted #000000;", "{text}");
+    run(&mut s, "stroke.set", json!({"cap": "butt", "dash": [6, 3]}));
+    assert_eq!(border(&mut s).0, "border: 1px dashed #000000;");
+    run(&mut s, "stroke.set", json!({"dash": null}));
+    run(&mut s, "paint.setStroke", json!({"gradient": {"kind": "linear"}}));
+    let (line, text) = border(&mut s);
+    assert_eq!(line, "border: 1px solid;", "{text}");
+    let image = text.lines().find(|l| l.trim_start().starts_with("border-image:")).unwrap_or_else(|| panic!("a border-image in {text}"));
+    assert!(image.contains("linear-gradient(") && image.trim_end().ends_with(" 1;"), "{image}");
+}
+
+/// A pen-drawn upright rectangle is written as a rectangle: a background with square corners. The
+/// same path turned is not, and gets the note for a shape CSS cannot draw.
+#[test]
+fn a_drawn_upright_rectangle_is_a_rectangle_and_a_turned_one_is_not() {
+    let mut s = session();
+    let id = run(&mut s, "path.create", json!({"d": "M10 20 H130 V80 H10 Z"}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#3366cc"}));
+    let r = run(&mut s, "css.selection", json!({"ids": [id]}));
+    let text = css(&r);
+    assert!(text.contains("background-color: #3366cc;"), "{text}");
+    assert!(!text.contains("border-radius"), "{text}");
+    assert!(r["rules"][0].get("unsupported").is_none(), "{r}");
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    let r = run(&mut s, "css.selection", json!({"ids": [id]}));
+    assert_eq!(r["rules"][0]["unsupported"], json!("a shape other than a rectangle or an ellipse"), "{r}");
 }
 
 #[test]

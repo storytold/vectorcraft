@@ -1574,6 +1574,47 @@ fn every_number_and_length_field_is_named() {
     }
 }
 
+/// Leaving an ink's Frequency or Angle on text that is not a number cancels the typing, and the ink goes back to the
+/// value it had before it.
+#[test]
+fn a_canceled_ink_frequency_or_angle_restores_the_ink() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, _) = app();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1600.0, 1200.0));
+    panel.app().run("swatch.new", json!({"name": "Gold", "color": {"model": "cmyk", "c": 0, "m": 0.2, "y": 0.8, "k": 0.1}, "spot": true})).unwrap();
+    panel.app().run("file.print", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "section", json!("Output"));
+    set(&mut panel.app(), "output.mode", json!("separations"));
+    panel.frame();
+    let inks = |panel: &Panel| fields(&panel.app())["output"]["inks"].clone();
+    for (name, typed) in [("Frequency Gold", "60"), ("Angle Gold", "45")] {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(typed);
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+    }
+    let before = inks(&panel);
+    assert_eq!((before[0]["frequency"].as_f64(), before[0]["angle"].as_f64()), (Some(60.0), Some(45.0)));
+    for name in ["Frequency Gold", "Angle Gold"] {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+        assert_ne!(inks(&panel), before, "typing into {name} proposes a value");
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(inks(&panel), before, "leaving {name} on text that is not a number restores the ink");
+    }
+}
+
 #[test]
 fn print_past_max_pages_neither_prints_nor_saves() {
     // Three artboards × 2 copies is 6 pages: a limit of 5 sends no job.
