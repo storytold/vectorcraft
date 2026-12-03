@@ -730,6 +730,11 @@ impl Interp {
         !self.frames.is_empty() || self.promises.draining
     }
 
+    /// Whether promise jobs wait to run.
+    pub(crate) fn jobs_waiting(&self) -> bool {
+        !self.promises.queue.is_empty()
+    }
+
     /// Runs the queued jobs, and the jobs they queue, until the queue is empty, after the script's
     /// code ended with `completion`, which this gives back.
     pub(crate) fn drain_jobs(&mut self, completion: Value) -> JsResult<Value> {
@@ -887,9 +892,10 @@ impl Interp {
     }
 
     /// The promises the run rejected that still have no handler, the first [`MAX_REPORTED`] of
-    /// them described, and how many there are; the run's notes are cleared.
-    pub(crate) fn take_unhandled(&mut self) -> (Vec<crate::Rejection>, usize) {
-        let rejected = std::mem::take(&mut self.promises.rejected);
+    /// them described, and how many there are. The run's notes stay until the next run starts, so a
+    /// later call leaves out a promise that has a handler since.
+    pub(crate) fn unhandled(&mut self) -> (Vec<crate::Rejection>, usize) {
+        let rejected = self.promises.rejected.clone();
         let mut out = Vec::new();
         let mut attribution = Vec::new();
         let mut count = 0;

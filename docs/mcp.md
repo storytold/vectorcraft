@@ -2734,8 +2734,8 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
 - `needs` lists what the script needs from the app that runs it: `language` (the script language's own objects,
   syntax and directives, such as `$`, `alert`, `UnitValue`, `reflect`, the XML object and E4X, `#target` and
   `#targetengine`), `dom` (the reference app's document model, `app.selectTool` included), `files`, `menuCommands`,
-  `dialogs`, and `hostOnly` (features only the reference app has: palettes, BridgeTalk, sockets, native code, XMP,
-  operator overloading and actions).
+  `dialogs` (dialogs and palettes), and `hostOnly` (features only the reference app has: BridgeTalk, sockets, native
+  code, XMP, operator overloading and actions).
 - `directives` lists the `#include`, `#includepath`, `#script`, `#strict`, `#target` and `#targetengine` lines,
   and `targets` splits each `#target` line's application specifier into `app`, `instance`, `version` and
   `locale`. A directive is read where it starts a line, written `#name` or `//@name`.
@@ -4389,8 +4389,9 @@ https://extendscript.docsforadobe.dev/user-interface-tools/control-objects/ and
 https://extendscript.docsforadobe.dev/user-interface-tools/types-of-controls/ describe ScriptUI's `Window` and its
 controls. `vc.api.has("scriptui")` is true. A script builds a modal dialog and shows it:
 
-- `new Window("dialog"[, title, bounds, properties])` makes a dialog. Another type (`palette`, `window`) throws
-  an `Error` that says it is not available yet.
+- `new Window("dialog"[, title, bounds, properties])` makes a dialog, and `new Window("palette", ...)` a palette,
+  which is described after the dialogs below. The type `window` throws an `Error` that says it is not available
+  yet.
 - `new Window` and `add` also take a resource specification in place of the type, as
   https://extendscript.docsforadobe.dev/user-interface-tools/resource-specifications/ describes it:
   `"dialog { text: 'Settings', g: Group { label: StaticText { text: 'Name:' }, ok: Button { text: 'OK' } } }"`, or
@@ -4422,14 +4423,20 @@ controls. `vc.api.has("scriptui")` is true. A script builds a modal dialog and s
   object whose `width` and `height` are -1, so a script can set one side, as in `preferredSize.width = 100`; a side
   of 0 or less is left to the layout (VectorCraft's own starting values). A container also has `children`,
   `orientation` (`row`, `column` or `stack`; a group starts as a row and the dialog and a panel as a column),
-  `alignChildren`, `spacing` (10 to start), `margins` (15 to start, 0 for a group), `findElement(name)` and
-  `remove(what)`, which removes the control given by its index, the control itself or its text. Removing an item
+  `alignChildren`, `spacing` (10 to start), `margins` (15 to start, 0 for a group), `findElement(name)`, `update()`
+  and `remove(what)`, which removes the control given by its index, the control itself or its text. Removing an item
   or a control that is not there does nothing. A removed control has no `parent`, it and the controls it holds have
   no `window`, and its events no longer reach the containers it was in, also when a handler removes it while its
   event runs; `add`, `remove` and `removeAll` on it, or on a control it holds, throw an `Error`. When a `text`
   getter changes the list or container while `remove(text)` looks for a match, `remove` throws an `Error` and
-  removes nothing. The dialog has `defaultElement`, `cancelElement`, `close([result])`
-  and `hide()`. `center()`, `layout.layout()` and `layout.resize()` do nothing.
+  removes nothing. The dialog has `defaultElement`, `cancelElement`, `close([result])`, `hide()` and `update()`.
+  `center()`, `layout.layout()` and `layout.resize()` do nothing.
+- `update()` on the showing dialog, or on a group or panel in it, runs without an error and does nothing more: a handler
+  runs to its end before the app draws again, so the dialog shows the handler's changes when the handler
+  returns, and a progress bar that a handler moves shows only its last value. On a window that is not showing
+  it throws an `Error`, and on a control that is not a container it throws a `TypeError`. It does not take the
+  person's clicks or changes: the dialog takes them once the running handler returns, so a loop that waits for
+  a Cancel button's `onClick` to set a flag does not see the click.
 - Radio buttons added one after another in a container form a set: setting one's `value` to true, or clicking it,
   sets the others in the set to false. A control of another kind between two radio buttons starts a new set, as
   the JavaScript Tools Guide describes radio buttons
@@ -4509,6 +4516,88 @@ an error in a handler ends `show()`, with steps it did not use.
 
 ```sh
 vectorcraft-cli run --cmd script.run --params '{"source": "var w = new Window(\"dialog\", \"Frame\"); var name = w.add(\"edittext\", undefined, \"Frame\", {name: \"name\"}); w.add(\"button\", undefined, \"OK\"); w.add(\"button\", undefined, \"Cancel\"); if (w.show() == 1) vc.log(name.text);", "answers": [{"kind": "window", "value": [{"control": "name", "event": "change", "value": "Border"}, {"control": "OK", "event": "click"}]}]}'
+```
+
+A palette is a ScriptUI window that stays open beside the documents after the script that showed it has ended, and
+that the person can use while they work (the window-object help page above). A script builds it like a dialog, with
+the same controls, handlers and limits:
+
+- A palette needs a named engine, which keeps its controls and handlers after the run. In a script without
+  `#targetengine`, or with `#targetengine main`, `new Window("palette")` throws an `Error` that says to add a
+  `#targetengine` line (see [Script engines](#script-engines)).
+- `show()` runs `onShow` and returns `undefined` at once. `hide()` hides the palette, and `show()` shows it again.
+  While a palette is hidden, `script.palettes` lists its controls as they were when it was hidden; `show()` gives
+  the controls as they are then. `close()` runs `onClose` and closes the palette unless `onClose` returns `false`; the close box does the same.
+  A palette also closes when `script.engine.drop` drops its engine, when its engine ends with an internal error,
+  and when the session ends. The palette shows its controls as `show()`, `add()`, each event's handlers and each
+  run of its engine leave them; a run that a limit or `script.stop` ended can leave it showing them as they were.
+  `update()` on the palette, or on a group or panel in it, first runs the handlers of the clicks, changes and
+  closes that wait for the palettes of the run's engine, oldest first, so a Cancel button's `onClick` can stop
+  a loop that calls `update()` (https://extendscript.docsforadobe.dev/user-interface-tools/window-object/).
+  `update()` takes eligible events oldest first. Events whose recorded file access scopes do not reach the same
+  files as the run's scope stay queued for runs of their own, while later eligible events for the same engine can run. Events within
+  one scope keep their order. A desktop event keeps the scope in force when the widget records it, even if the app
+  hands it to the engine under different automation roots. Each deferred event runs in its recorded scope within
+  the scope in force when its run starts. Each one is checked against the palette as the script and the
+  handlers before it left it, as an event's own run would be, so a click on a control that an earlier handler
+  disabled, hid or removed runs no handler. In the app, an `update()` in the script's own code then
+  pauses the run so the app draws the palette as it is, at most once every 16 ms of the run's time
+  (VectorCraft's own interval); an `update()` within the same 16 ms does not pause the run, and the app draws
+  its changes at the next pause or when the run ends. An `update()` in a handler, in a callback of a built-in
+  function such as `forEach`, in a getter or in a conversion does not pause the run, since the run cannot
+  pause there, and on the web `update()` does not pause the run; the app draws those changes when the run ends.
+  On a palette that `hide()` hid, or that is not shown, it throws an `Error`; setting the palette's `visible`
+  does not change this.
+  A handler's run reads and writes the files the person allowed the script that first showed the palette with
+  Always. A file allowed once stays with the run whose dialog allowed it, as for any later run. Its
+  `app.doScript` plays the actions the run that first showed the palette had (`script.run`'s `actions`, or in
+  the app the Actions panel's actions when the palette was first shown).
+- Each click, change or close the person gives a palette runs its handler as a run of its own in the palette's
+  engine, with its own report and, when it changes a document, its own Run Script undo step. While another run
+  goes on, the event waits and runs after it; events run one at a time, oldest first. A run of the same engine
+  whose own code calls `update()` takes a waiting event inside that run instead: the event then has no report or
+  undo step of its own, and its changes are part of that run's. An `update()` in the handler of a palette event
+  that waited for a run of its own takes no waiting event, so the event waits until that run ends. With nobody to ask, `script.palette.event` answers
+  with the report of the run that handled the event it gave. While an event waits, a
+  newer click on the same control, change of the same control or close of the same palette replaces the most
+  recent waiting event of that kind for that control or palette only when it has the same file access scope.
+  Otherwise the new event waits at the end of the line (`merged: false`). A click or close takes its place only if no
+  change of its palette waits after it, and a change takes its place only if no click or close of its palette waits
+  after it; otherwise it waits as a new event (`merged: false`). A text typed in
+  a field goes to the script under what both its typing scope and the scope that commits it allow. A click
+  or close waits under what its scope and all the texts it commits allow. A text edited in several scopes
+  goes under what all of them allow. A waiting click or change, and a text typed in a field, stay with their control when a
+  run adds controls before it. A waiting event whose control is gone, or that its control can no longer take
+  because a handler, or a getter read while the palette is described for the event, disabled or hid it or a group
+  above it, is dropped. A palette's control or group whose `enabled`
+  or `visible` state a getter gives is shown disabled or hidden, and its events are dropped. A list's change is dropped, with no error and no handler run,
+  when a script added or removed the list's items after the person chose and before the app put the change in
+  line. Once the change waits in line, it ends its run with an error when a script added or removed the list's
+  items or changed an item's text, even if the list again holds the same texts, and when an item's text comes from a getter rather than a
+  plain value. A text typed in a palette's field that is longer than 16 KiB stays in the field with the error in the status bar, and the click or close
+  given with it is dropped: correct the text, then click or close again. An error in a handler that ends its run fails that run like any failed run, puts the
+  documents back, and leaves the palette open. A handler that a palette's `update()` runs throws its error from
+  that `update()` call: when the script catches it, the run goes on and keeps the handler's changes. In the app, `alert`, `confirm`, `prompt` and a dialog's `show()` throw inside a
+  handler; with nobody to ask, a handler's run has no `answers` and ends at the first of them.
+- A session keeps at most 16 palettes, shown or hidden, past which `show()` throws a `RangeError`, and at most 64
+  waiting events, past which an event is refused. Hiding or closing a palette drops its waiting events. These
+  limits are VectorCraft's own.
+
+`script.palettes {}` lists the palettes in the order they were first shown: `{palettes: [{id, engine, title,
+visible, controls: [{index, kind, name, text, enabled, visible, value?, items?, selection?}]}], waiting, limit: 16,
+waitingLimit: 64}`. `script.palette.event {palette, event, control?, value?}` gives a shown palette a `click`, a
+`change` or a `close`, with `control` and `value` as in a `window` answer's step (`control` can also be a control's
+index). In the app it returns `{waiting: true, merged, waitingEvents}`, and the handler's report is later in
+`ui.inspect`'s `scriptReport`. With nobody to ask, it runs the waiting events in order and returns the report of
+the run that handled this one, or its error, even when it took the place of an earlier waiting event; an event
+dropped without a run is an error. An event whose run cannot begin ends it with that error, or with this event's
+result when this one has run, and the events after it keep waiting. When an open edit cannot be finished before
+a run, it ends with that error and this event no longer waits. A hidden palette, a disabled or hidden
+control, and a control that cannot take the event are errors, and with nobody to ask so is an event while an undo
+group or a drag in a document other than the active one is open.
+
+```sh
+vectorcraft-cli run --cmd script.run --params '{"source": "#targetengine tools\nvar p = new Window(\"palette\", \"Tools\"); var go = p.add(\"button\", undefined, \"Add\"); go.onClick = function () { vc.run(\"shape.rectangle\", {x: 0, y: 0, width: 20, height: 20}); }; p.show();"}'
 ```
 
 The help pages https://extendscript.docsforadobe.dev/file-system-access/file-object/ and
