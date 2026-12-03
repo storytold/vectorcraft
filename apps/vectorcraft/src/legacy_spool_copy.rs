@@ -94,11 +94,11 @@ fn rgb_spool_copy_allowed(doc: &Document) -> bool {
                 if matches!(op.op.as_slice(), b"k" | b"K") || !op.operands.iter().all(|operand| safe_colour(operand, 0)) {
                     return false;
                 }
-                if let Some((dict, _)) = op.inline {
-                    if !safe_colour_dict(&dict, 0) {
+                if let Some((dict, _)) = op.inline.as_ref() {
+                    if !safe_colour_dict(dict, 0) {
                         return false;
                     }
-                    saw_rgb |= rgb_image(&dict);
+                    saw_rgb |= rgb_image(dict);
                 }
                 saw_rgb |=
                     matches!(op.op.as_slice(), b"rg" | b"RG") || (matches!(op.op.as_slice(), b"cs" | b"CS") && op.last_name() == Some(b"DeviceRGB"));
