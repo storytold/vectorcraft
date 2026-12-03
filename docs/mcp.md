@@ -2838,7 +2838,7 @@ inside a method, accessor or class constructor, and `super(…)` inside a derive
 arrow function within one; elsewhere, through an indirect `eval` and in a `Function` body they are a `SyntaxError`
 (https://262.ecma-international.org/6.0/#sec-performeval). A
 class can extend a class, a function, `null` or the built-in constructors `Object`, `Function`, `Array`, `String`,
-`Number`, `Boolean`, `RegExp`, `Date` and the error types. A class can name another built-in constructor in
+`Number`, `Boolean`, `RegExp`, `Date`, the error types, `GeneratorFunction` and `AsyncFunction`. A class can name another built-in constructor in
 `extends`, but `new` on that class throws a `TypeError` when it reaches the built-in constructor, a rule that is
 VectorCraft's own. Spread,
 `for`-`of` and array patterns use the iterator protocol. A loop or pattern left early, by `break`, `return`, a
@@ -2898,7 +2898,7 @@ its symbol property is nonwritable, nonenumerable and configurable.
 A failure during conversion or validation throws before the prototype getter runs. `Reflect.construct(Promise, args, newTarget)`
 rejects a missing or noncallable executor with `TypeError` before reading `newTarget.prototype`.
 For a callable executor, it reads that prototype before calling the executor; a throwing prototype getter prevents the call.
-`Function` and `GeneratorFunction` convert and parse their source arguments before reading `newTarget.prototype`.
+`Function`, `GeneratorFunction` and `AsyncFunction` convert and parse their source arguments before reading `newTarget.prototype`.
 A conversion or syntax error throws before that prototype getter runs.
 `Reflect.has` and an empty-handler proxy's
 membership checks use host collection indexers, including numeric indices and named items.
