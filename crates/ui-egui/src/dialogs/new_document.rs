@@ -1098,14 +1098,18 @@ mod tests {
 
     /// [`laid_out`] in a window of `size`.
     fn laid_out_in(app: &mut VectorcraftApp, size: egui::Vec2) -> egui::FullOutput {
+        laid_out_after(app, size, 3)
+    }
+
+    fn laid_out_after(app: &mut VectorcraftApp, size: egui::Vec2, last_frame: u32) -> egui::FullOutput {
         let ctx = ctx(app);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
         let mut frame = |i: u32| {
             let input = egui::RawInput { time: Some(0.1 * f64::from(i)), screen_rect: Some(screen), ..Default::default() };
             crate::testing::part_frame(app, &ctx, input, |app, ui| app.ui(ui))
         };
-        (0..3).for_each(|i| drop(frame(i)));
-        frame(3)
+        (0..last_frame).for_each(|i| drop(frame(i)));
+        frame(last_frame)
     }
 
     /// Orientation shows a page icon for Portrait and for Landscape, named for screen readers, as production's buttons
@@ -1149,7 +1153,8 @@ mod tests {
         theme.textures_delta.clear();
         let mut app = app();
         open(&mut app);
-        let out = laid_out(&mut app);
+        // The resting appearance is measured after dialog and tile state transitions have settled.
+        let out = laid_out_after(&mut app, egui::vec2(1280.0, 900.0), 15);
         let nodes = out.platform_output.accesskit_update.as_ref().map(|u| u.nodes.clone()).unwrap_or_default();
         // The Home screen's own document cards stand behind the dialog, and the update lists nodes in no fixed order:
         // the card is looked for under the dialog only.

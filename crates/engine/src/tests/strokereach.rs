@@ -40,9 +40,10 @@ fn a_300_percent_arrowhead_grows_the_visual_bounds() {
     let plain = fitted(&mut s);
     s.execute("stroke.setAdvanced", &json!({"arrowScale": [100, 300]})).unwrap();
     let big = fitted(&mut s);
-    // The 24 pt head reaches past the end and 12 pt to each side of the line.
-    assert!(big.x1 > plain.x1 + 15.0 && big.y1 >= 212.0 && big.y0 <= 188.0, "{plain:?} → {big:?}");
-    assert_eq!(big.x0, plain.x0, "the start has no head");
+    // Extend places half of the solid triangle past the line end. Its 8 pt and
+    // 24 pt heads therefore project 4 pt and 12 pt, with the same half-width.
+    assert_eq!(plain, vectorcraft_geom::Rect::new(100.0, 196.0, 304.0, 204.0));
+    assert_eq!(big, vectorcraft_geom::Rect::new(100.0, 188.0, 312.0, 212.0));
 }
 
 #[test]

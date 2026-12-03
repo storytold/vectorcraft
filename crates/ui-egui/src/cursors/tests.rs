@@ -4,17 +4,17 @@ use super::*;
 /// mark color (not only its halo) covers the hotspot pixel or one next to it.
 #[test]
 fn every_tool_cursors_hotspot_is_on_its_glyph() {
-    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::primitives::{DrawingCursorLook, painted_image, register_app_icons};
     use craft::ui::runtime::env::Env;
-    use craft::ui::style::rgba_color;
     crate::icons::register();
     register_app_icons(&CURSOR_ICONS);
     let mut missed = Vec::new();
     crate::testing::ui_context()
         .run_ui(Default::default(), |ui| {
             let env = Env::of(ui);
-            let ink = rgba_color(env.tokens.tokens().color.overlay.cursor);
-            let near_ink = |px: &[u8]| px[3] == 255 && [ink.r(), ink.g(), ink.b()].iter().zip(px).all(|(want, got)| want.abs_diff(*got) <= 8);
+            assert_eq!(env.get::<DrawingCursorLook>(), DrawingCursorLook::Monochrome);
+            // VectorCraft's monochrome tool marks are black. Their white halo is not a clickable part of the glyph.
+            let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 8);
             for c in GLYPHS {
                 let cb::Cursor::Painted(painted @ PaintedCursor::Tool { .. }) = tool_cursor(c) else { continue };
                 let Some(image) = painted_image(&env, &painted, 2.0) else {

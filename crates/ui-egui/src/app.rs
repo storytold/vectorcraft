@@ -853,6 +853,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
     let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
+    // Keep drawing pointers legible over artwork in either interface theme.
+    root.values.set(craft::ui::primitives::DrawingCursorLook::Monochrome);
     // Painted tool cursors grow with UI Scaling only when Scale Cursor Proportional to UI is on.
     root = root.cursor_follows_zoom(prefs.scale_cursor_with_ui);
     root.sizes = theme::app_sizes();
@@ -883,6 +885,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // Check boxes, radio buttons and switches that are on take the strong accent with a white mark, sliders fill their
     // track to the value in the accent, and a dialog's Cancel is a filled button beside its accent answer.
     root.values.set(ChoiceLook::Strong);
+    root.values.set(craft::ui::choice::SwatchCorners::Square);
+    root.values.set(craft::ui::docking::FloatingGroupLook::Palette);
     root.values.set(TrackFill::Accent);
     root.values.set(DialogButtonLook::Filled);
     // Sections stand apart with production's room around their dividers.
