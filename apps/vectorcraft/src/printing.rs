@@ -353,12 +353,34 @@ mod system {
         }
         let settings = settings(job);
         #[cfg(windows)]
-        if settings.printer.as_deref().is_some_and(|printer| craft::print::xps_driver(printer) == Some(false))
-            && let Some(flat) = super::legacy_spool_copy::flatten(job.pdf, settings.grayscale)
         {
-            return craft::print::submit(&flat.pdf, &settings).map_err(|e| e.to_string());
+            let prepared = settings
+                .printer
+                .as_deref()
+                .filter(|printer| craft::print::xps_driver(printer) == Some(false))
+                .and_then(|_| super::legacy_spool_copy::flatten(job.pdf, settings.grayscale));
+            let pdf = prepared.map_or_else(|| job.pdf.to_vec(), |flat| flat.pdf);
+            submit_driver(pdf, settings)
         }
+        #[cfg(not(windows))]
         craft::print::submit(job.pdf, &settings).map_err(|e| e.to_string())
+    }
+
+    /// The Print service already runs on the app's background worker. Keep the driver in the
+    /// private helper and wait here for its queue receipt so the app stays up after a driver exit.
+    #[cfg(windows)]
+    fn submit_driver(pdf: Vec<u8>, settings: craft::print::Job) -> Result<String, String> {
+        let spool = craft::print::spool::Spool::new(std::sync::Arc::new(craft::host::InlineJobs));
+        let outcome = spool
+            .submit_with_receipt(pdf, settings)
+            .recv()
+            .map_err(|_| "The print worker stopped. The final outcome is unknown. Check the printer's queue before printing again.".to_owned())?;
+        outcome
+            .map(|receipt| match receipt.job_id {
+                Some(id) => format!("{}. Queue job {id}", receipt.message),
+                None => receipt.message,
+            })
+            .map_err(|error| error.to_string())
     }
     /// The spooler's settings for `job`. Copies, layout, marks and colour management are already in the PDF. Preserve
     /// its physical sheet size and the queue's duplex default without printing copies twice. The driver's paper

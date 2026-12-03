@@ -573,9 +573,12 @@ fn finish_pending_update(nightly: bool) {
 }
 
 fn main() -> std::process::ExitCode {
-    // The launch profile first: a nightly build self-isolates or uses the Launcher's profile here,
-    // before the update helper, the logger, fonts or any saved state, and `--version` is answered
-    // here too.
+    #[cfg(windows)]
+    if let Some(code) = craft::print::spool::isolated::helper_main() {
+        std::process::exit(code);
+    }
+    // Interactive launches initialize their profile before the update helper, logging, fonts or
+    // saved state. A nightly uses the Launcher's profile or self-isolates. This also handles `--version`.
     let Some(arguments) = prepare_launch() else { return std::process::ExitCode::SUCCESS };
     let nightly = launch_profile::current().is_nightly();
     #[cfg(windows)]
