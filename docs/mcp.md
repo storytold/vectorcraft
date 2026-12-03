@@ -5418,6 +5418,18 @@ the window's edge.
 {"name":"invoke_menu","arguments":{"command":"window.toolsBesideCanvas","params":{"on":true}}}
 ```
 
+## Tool icons
+
+Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", value}`) chooses the pictures the tools
+are shown with in the Tools panel, its flyouts, tool cards, the Control bar's shape buttons and the command palette.
+`classic`, the default, shows the tool icons of version 0.24, where tools added since then keep their current icon;
+`current` shows this version's tool icons. Preferences saved without the key use `classic`. The change shows at once
+and is saved with the preferences. Any other value is an error and changes nothing.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiToolIcons","value":"current"}}}
+```
+
 ## Docking toolbars made with New Toolbar
 
 A toolbar made with New Toolbar floats when it is made. `window.toolbar.dock {name, side?, order?}` (remote mode,
