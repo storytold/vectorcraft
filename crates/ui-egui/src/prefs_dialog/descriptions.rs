@@ -141,7 +141,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("objectSelectionByPathOnly", "A click selects a filled object only on its path, not inside its fill."),
     (
         "selectInsideUnfilledShapes",
-        "A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on; off, it starts a selection box.",
+        "A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.",
     ),
     (
         "snapToPointTolerance",
