@@ -509,7 +509,11 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
         }
     }
     apply_links(&mut f, shared);
-    let dialog = HostedParamDialog::new(&ctx, KEY, f, move |fields| form(fields, shared, lengths));
+    let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
+    let dialog = HostedParamDialog::new(&ctx, KEY, f, move |fields| match canvas {
+        Some(canvas) => form(fields, shared, lengths).canvas(canvas),
+        None => form(fields, shared, lengths),
+    });
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
     if let Some(id) = open_held_with(app, dialog, move |app, result| ok(app, &ctx, result), options) {
         app.object_dialogs.each =
