@@ -97,6 +97,107 @@ fn selected(p: &Panel) -> Vec<u64> {
     p.app().session.active().unwrap().selection.objects.iter().map(|id| id.0).collect()
 }
 
+/// A control request answered at once → its result, or its error.
+fn control(p: &Panel, method: &str, params: Value) -> Result<Value, String> {
+    let (req, _) = craft::automation::ControlRequest::new(method, params);
+    let craft::automation::Reply::Done(r) = crate::control::handle(&mut p.app(), p.ctx(), &req) else { panic!("{method} answered later") };
+    match r.get("error") {
+        Some(e) if !e.is_null() => Err(e.as_str().map_or_else(|| e.to_string(), str::to_string)),
+        _ => Ok(r["result"].clone()),
+    }
+}
+
+/// The open Find and Replace dialog's `action`, as `ui.inspect` lists it.
+fn listed_action(p: &Panel) -> Value {
+    let r = control(p, "ui.inspect", json!({})).unwrap();
+    let open = r["dialogs"].as_array().cloned().unwrap_or_default();
+    open.last().map(|d| d["fields"]["action"].clone()).unwrap_or(Value::Null)
+}
+
+fn set_action(p: &Panel, action: &str) {
+    control(p, "ui.dialog.set", json!({"dialog": "top", "field": "action", "value": action})).unwrap();
+}
+
+/// `ui.inspect` lists the dialog's `action`, `find` until a set changes it. `ui.dialog.confirm`
+/// presses the button it names, as a click does, keeps the dialog open and puts `action` back to
+/// find. Replace and Replace & Find find a match when Find Next reached none; done closes it.
+#[test]
+fn confirm_presses_the_button_the_action_names() {
+    let (app, ids) = app_with(&["cat cat cat"]);
+    let mut p = Panel::new(app, draw);
+    choose(&p);
+    p.frame();
+    assert_eq!(listed_action(&p), json!("find"));
+    let fields = json!([{"field": "find", "value": "cat"}, {"field": "replace", "value": "dog"}]);
+    control(&p, "ui.dialog.set", json!({"dialog": "top", "fields": fields})).unwrap();
+    let before = undo_steps(&p);
+    control(&p, "ui.dialog.confirm", json!({})).unwrap();
+    assert_eq!(matched(&p), Some((ids[0], 0, 3)), "find runs without an action set");
+    assert!(message(&p).starts_with("1 / 3"), "{}", message(&p));
+
+    set_action(&p, "replace");
+    assert_eq!(listed_action(&p), json!("replace"));
+    let shown = control(&p, "ui.dialog.confirm", json!({})).unwrap();
+    assert_eq!(plain(&p, ids[0]), "dog cat cat", "replace changes the match found");
+    assert_eq!((undo_steps(&p), listed_action(&p)), (before + 1, json!("find")));
+    assert_eq!(shown["fields"]["action"], json!("find"));
+
+    // Replace & Find with no match found finds one and changes nothing.
+    set_action(&p, "replaceFind");
+    control(&p, "ui.dialog.confirm", json!({})).unwrap();
+    assert_eq!((plain(&p, ids[0]), matched(&p)), ("dog cat cat".to_string(), Some((ids[0], 4, 7))));
+    set_action(&p, "replaceFind");
+    control(&p, "ui.dialog.confirm", json!({})).unwrap();
+    assert_eq!((plain(&p, ids[0]), matched(&p)), ("dog dog cat".to_string(), Some((ids[0], 8, 11))));
+
+    control(&p, "ui.dialog.set", json!({"dialog": "top", "field": "action", "value": "replaceAll", "action": "confirm"})).unwrap();
+    assert_eq!((plain(&p, ids[0]), message(&p)), ("dog dog dog".to_string(), "Matches replaced: 1".to_string()));
+    assert_eq!(undo_steps(&p), before + 3);
+
+    // A set and confirm in one request closes the dialog with done.
+    let done = json!([{"field": "action", "value": "done"}]);
+    let closed = control(&p, "ui.dialog.set", json!({"dialog": "top", "fields": done, "action": "confirm"})).unwrap();
+    assert_eq!(closed, Value::Null);
+    assert!(!is_open(&p));
+}
+
+/// An `action` that names no button is refused when it is set, as are the fields set with it, and
+/// `action` stays as it was. A set and confirm whose set is refused presses no button.
+#[test]
+fn an_action_that_names_no_button_is_refused() {
+    let (app, ids) = app_with(&["cat"]);
+    let mut p = Panel::new(app, draw);
+    choose(&p);
+    p.frame();
+    let refusal = "`action` must be find, replace, replaceFind, replaceAll or done";
+    for v in [json!("jump"), json!(3), json!(null), json!("Replace")] {
+        let r = control(&p, "ui.dialog.set", json!({"dialog": "top", "field": "action", "value": v}));
+        assert_eq!(r, Err(refusal.to_string()), "{v}");
+    }
+    let fields = json!([{"field": "replace", "value": "dog"}, {"field": "action", "value": "skip"}]);
+    let r = control(&p, "ui.dialog.set", json!({"dialog": "top", "fields": fields}));
+    assert_eq!(r, Err(refusal.to_string()));
+    assert_eq!((field(&p, "replace"), listed_action(&p)), (json!(""), json!("find")));
+    // A field the dialog refuses leaves `action` as it was.
+    let fields = json!([{"field": "matchCase", "value": "yes"}, {"field": "action", "value": "replaceAll"}]);
+    let r = control(&p, "ui.dialog.set", json!({"dialog": "top", "fields": fields}));
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(listed_action(&p), json!("find"));
+    // A request with a key the method does not take is refused.
+    assert!(control(&p, "ui.dialog.confirm", json!({"dialog": "top", "action": "replace"})).is_err());
+    // A set the host refuses presses nothing, even with `action: "confirm"`.
+    let fields = json!([{"field": "find", "value": "cat"}, {"field": "replace", "value": "dog"}, {"field": "action", "value": "replaceAll"}]);
+    control(&p, "ui.dialog.set", json!({"dialog": "top", "fields": fields})).unwrap();
+    for bad in [json!({"fields": {}}), json!({"value": 1}), json!({"field": "nope", "value": 1})] {
+        let mut request = bad.clone();
+        request["dialog"] = json!("top");
+        request["action"] = json!("confirm");
+        assert!(control(&p, "ui.dialog.set", request).is_err(), "{bad}");
+        assert_eq!((plain(&p, ids[0]), listed_action(&p)), ("cat".to_string(), json!("replaceAll")), "{bad}");
+    }
+    assert!(is_open(&p));
+}
+
 #[test]
 fn a_cached_match_cannot_replace_text_restored_by_revert() {
     let (mut app, ids) = app_with(&["Needle Needle"]);

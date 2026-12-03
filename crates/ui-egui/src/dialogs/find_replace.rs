@@ -17,6 +17,8 @@
 //! `replace` text and `backwards`, the place it reached in `from` (`{id, start, end}`), the drawing's
 //! UID and Revert counter in `doc`, and the match in `found` (`{index, count}`). Changing the
 //! loaded drawing, Find text, or switches restarts the search. [`pump`] runs the requests each frame.
+//! Automation presses the buttons through the dialog's `action` field and `ui.dialog.confirm`
+//! ([`dialog_method`]).
 
 use craft::text::find::FindOptions;
 use craft::text::ui::find::{FindCheck, FindReplaceDialog, FindRequest, FindTab, ReplaceButtons};
@@ -109,6 +111,7 @@ pub fn open(app: &mut VectorcraftApp, params: &Map<String, Value>) -> Result<Val
         .replace_buttons(ReplaceButtons::Separate);
     let dialogs = app.dialogs().ok_or("no window")?;
     forget_found(app);
+    app.ui.find_action = None;
     dialogs.with(|host| host.open(dialog));
     Ok(Value::Null)
 }
@@ -340,7 +343,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         };
         Some(ran.unwrap_or_else(|e| said(&e)))
     });
+    report(app, &form, message);
+}
+
+/// Tells the open dialog `message`, or the refreshed match line when there is none, and whether a
+/// match is current.
+fn report(app: &mut VectorcraftApp, form: &Form, message: Option<String>) {
     let (matched, match_message) = refresh_match(app, &form.query);
+    let Some(dialogs) = app.dialogs() else { return };
     dialogs.with(|host| {
         if let Some(d) = host.get_mut::<FindReplaceDialog>() {
             if let Some(message) = message.or(match_message) {
@@ -349,6 +359,144 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             d.set_matched(matched);
         }
     });
+}
+
+/// The values the `action` field takes: the button `ui.dialog.confirm` presses.
+const ACTIONS: [&str; 5] = ["find", "replace", "replaceFind", "replaceAll", "done"];
+
+/// The `action` field a `ui.dialog.set` gives, as `field` and `value` or as an item of `fields`, taken
+/// out of `params`: `Ok(None)` when it gives none, an error when it is not one of [`ACTIONS`].
+fn take_action(params: &mut Value) -> Result<Option<String>, String> {
+    let Some(o) = params.as_object_mut() else { return Ok(None) };
+    let mut given = None;
+    if o.get("field").and_then(Value::as_str) == Some("action") {
+        if o.contains_key("fields") {
+            return Err("`fields` takes the place of `field` and `value`".into());
+        }
+        o.remove("field");
+        given = Some(o.remove("value").unwrap_or(Value::Null));
+    }
+    let mut only_action = false;
+    if let Some(list) = o.get_mut("fields").and_then(Value::as_array_mut) {
+        let is_action = |item: &Value| item.get("field").and_then(Value::as_str) == Some("action");
+        if let Some(last) = list.iter().rev().find(|item| is_action(item)) {
+            given = Some(last.get("value").cloned().unwrap_or(Value::Null));
+        }
+        let before = list.len();
+        list.retain(|item| !is_action(item));
+        only_action = list.is_empty() && before > 0;
+    }
+    // A list that held only `action` sets nothing else.
+    if only_action {
+        o.remove("fields");
+    }
+    match given {
+        None => Ok(None),
+        Some(Value::String(a)) if ACTIONS.contains(&a.as_str()) => Ok(Some(a)),
+        Some(_) => Err("`action` must be find, replace, replaceFind, replaceAll or done".into()),
+    }
+}
+
+/// The open dialog as `ui.inspect` lists it, `{id, parent, key, fields}` with its `action`, or null.
+fn listed(app: &VectorcraftApp) -> Value {
+    let Some(dialogs) = app.dialogs() else { return Value::Null };
+    let mut open = dialogs.with(|host| craft::automation::dialogs::inspect(host));
+    show_action(app, &mut open);
+    let id = dialogs.with(|host| host.get::<FindReplaceDialog>().map(|d| d.id().value().to_string()));
+    open.as_array().and_then(|open| open.iter().find(|d| id.as_deref().is_some_and(|id| d["id"] == id)).cloned()).unwrap_or(Value::Null)
+}
+
+/// Adds the `action` field to the open Find and Replace dialog in `ui.inspect`'s `dialogs`.
+pub(crate) fn show_action(app: &VectorcraftApp, dialogs: &mut Value) {
+    let Some(id) = app.dialogs().and_then(|d| d.with(|host| host.get::<FindReplaceDialog>().map(|d| d.id().value().to_string()))) else { return };
+    let action = app.ui.find_action.clone().unwrap_or_else(|| "find".into());
+    let shown = dialogs.as_array_mut().and_then(|open| open.iter_mut().find(|d| d["id"] == id.as_str()));
+    if let Some(fields) = shown.and_then(|d| d.get_mut("fields")).and_then(Value::as_object_mut) {
+        fields.insert("action".into(), json!(action));
+    }
+}
+
+/// `ui.dialog.set` and `ui.dialog.confirm` (`method`) on the open Find and Replace dialog, when
+/// `params.dialog` names it: a set takes the `action` field, and `ui.dialog.confirm`, or a set with
+/// `action: "confirm"`, presses the button it names (`find` when none is set) and leaves `action` at
+/// `find` again. Every other request is the host's, as is a set that gives no `action` field and
+/// does not confirm: `None`.
+pub(crate) fn dialog_method(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, params: &Value) -> Option<Result<Value, String>> {
+    if !matches!(method, "ui.dialog.set" | "ui.dialog.confirm") {
+        return None;
+    }
+    let dialogs = app.dialogs()?;
+    let ours = dialogs.with(|host| {
+        let id = host.get::<FindReplaceDialog>().map(StackDialog::id);
+        id.is_some() && craft::automation::dialogs::dialog_id(host, params).ok() == id
+    });
+    if !ours {
+        return None;
+    }
+    let keys: &[&str] = if method == "ui.dialog.set" { &["dialog", "field", "value", "fields", "action"] } else { &["dialog"] };
+    let mut params = params.clone();
+    let answer = if method == "ui.dialog.set" { params.as_object_mut().and_then(|o| o.remove("action")) } else { Some(json!("confirm")) };
+    let given = if method == "ui.dialog.set" {
+        match take_action(&mut params) {
+            Ok(given) => given,
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        None
+    };
+    let confirm = match answer.as_ref().map(Value::as_str) {
+        None => false,
+        Some(Some("confirm")) => true,
+        // Cancel closes it as the host closes any dialog.
+        Some(Some("cancel")) if given.is_none() => return None,
+        Some(Some("cancel")) => false,
+        Some(_) => return Some(Err("`action` must be confirm or cancel".into())),
+    };
+    if given.is_none() && !confirm {
+        return None;
+    }
+    if let Err(e) = craft::automation::protocol::Params(&params).only(None, keys) {
+        return Some(Err(e));
+    }
+    // The other fields are set first, all or none, as the host sets and checks them.
+    let sets = ["field", "value", "fields"].iter().any(|k| params.get(k).is_some());
+    if sets && let Some(Err(e)) = dialogs.with(|host| craft::automation::dialogs::dialog_method(host, ctx, "ui.dialog.set", &params)) {
+        return Some(Err(e));
+    }
+    if let Some(given) = given {
+        app.ui.find_action = Some(given);
+    }
+    if answer.as_ref().and_then(Value::as_str) == Some("cancel") {
+        dialogs.with(|host| host.cancel::<FindReplaceDialog>(ctx));
+        return Some(Ok(Value::Null));
+    }
+    Some(if confirm { press(app, ctx) } else { Ok(listed(app)) })
+}
+
+/// Presses the button the `action` field names, as a click on it does, and leaves `action` at
+/// `find`. Replace and Replace & Find find a match when Find Next has reached none with the Find
+/// text and the switches as they are now. Done closes the dialog → the dialog as listed, or null
+/// once closed; a refusal is the dialog's message and the error.
+fn press(app: &mut VectorcraftApp, ctx: &egui::Context) -> Result<Value, String> {
+    let action = app.ui.find_action.take().unwrap_or_else(|| "find".into());
+    let dialogs = app.dialogs().ok_or("no window")?;
+    let form = dialogs.with(|host| host.get::<FindReplaceDialog>().map(form)).ok_or("no hosted dialog is open")?;
+    if action == "done" {
+        dialogs.with(|host| host.cancel::<FindReplaceDialog>(ctx));
+        return Ok(Value::Null);
+    }
+    let found = app.ui.last_find.as_ref().is_some_and(|last| current_match(app, last, &form.query).is_some());
+    let ran = match action.as_str() {
+        "replace" | "replaceFind" if found => replace(app, &form, action == "replaceFind"),
+        "replaceAll" => replace_all(app, &form),
+        _ => find(app, &form),
+    };
+    let message = match &ran {
+        Ok(m) => Some(m.clone()),
+        Err(e) => Some(said(e)),
+    };
+    report(app, &form, message);
+    ran.map(|_| listed(app))
 }
 
 #[cfg(test)]

@@ -153,6 +153,7 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     }
     let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| craft::automation::dialogs::inspect(host)));
     crate::dialogs::javascript_files::show_selected(app, &mut dialogs);
+    crate::dialogs::find_replace::show_action(app, &mut dialogs);
     // The Simplify or Smooth slider over the canvas, listed first: `"top"` names a hosted dialog open with it.
     if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
         open.insert(0, strip);
@@ -1461,6 +1462,10 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
             // A script's ScriptUI dialog gives the script an event and stays open.
             if let Some(r) = crate::dialogs::script_window::dialog_method(app, method, &params) {
+                return wrap(r);
+            }
+            // Find and Replace presses the button its `action` field names and stays open.
+            if let Some(r) = crate::dialogs::find_replace::dialog_method(app, ctx, method, &params) {
                 return wrap(r);
             }
             // `ui.dialog.set {action}` answers the dialog after setting its fields: the app's own key, which the
