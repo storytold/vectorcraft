@@ -265,6 +265,17 @@ pub(crate) fn may_write(path: &str) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Other)
 }
 
+/// [`may_write`], and an error when something other than a regular file is at `path` (a folder):
+/// the check each file of a set gets before the first of them is written.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_write_file(path: &str) -> Result<()> {
+    may_write(path)?;
+    match std::fs::metadata(path) {
+        Ok(m) if !m.is_file() => Err(EngineError::Other(format!("{path}: not a file"))),
+        _ => Ok(()),
+    }
+}
+
 /// The most a file read during a script command holds, the limit an importer reads.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SCRIPT_OPEN_MAX_BYTES: usize = vectorcraft_plugins::import::MAX_INPUT_BYTES;
@@ -272,10 +283,18 @@ pub(crate) const SCRIPT_OPEN_MAX_BYTES: usize = vectorcraft_plugins::import::MAX
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SCRIPT_OPEN_TOO_LARGE: &str = "file exceeds 128 MiB";
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// The paths [`read_file`] has read on this thread, in order.
+    pub(crate) static FILES_READ: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     may_read(path)?;
+    #[cfg(test)]
+    FILES_READ.with(|r| r.borrow_mut().push(path.to_string()));
     // A device or pipe may never end: only a regular file is read to its end.
     if !std::fs::metadata(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?.is_file() {
         return Err(EngineError::Other(format!("{path}: not a file")));

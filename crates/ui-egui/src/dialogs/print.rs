@@ -24,7 +24,7 @@ use craft::print::ui::{
 };
 use craft::ui::buttons::ToggleButton;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Politeness, Props as _, Show as _, ShowContainer as _, announce};
 use craft::ui::dialog::{DialogId, StackDialog as _};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout::empty_cell;
@@ -119,6 +119,9 @@ struct Open {
     papers_pending: bool,
     /// The ids of the Size choices the dialog was last given.
     media: Vec<String>,
+    /// The printer discovery still running on a background job. The dialog takes its list once it has arrived, so
+    /// PDF File stays available while the system's printers are looked up.
+    discovery: Option<mpsc::Receiver<Vec<Printer>>>,
 }
 
 /// The document (uid, revision) and the settings a cached preview belongs to.
@@ -216,9 +219,27 @@ fn printer_paper<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'a P
     papers.iter().find(|p| p.key == key)
 }
 
+/// The driver's keyword for the paper the Size row names, for the job to ask the queue for: the printer's own paper
+/// (`printer:CR80`), or the driver's paper of the size of one of the dialog's own papers (`letter` on a driver that lists
+/// `Letter`). `None` when the driver lists no such paper, or names it with characters a keyword can't hold.
+fn driver_paper_key<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'a str> {
+    let paper = printer_paper(fields, papers).or_else(|| {
+        let own = Media::from_name(fields.text("media")?).filter(|m| *m != Media::Custom)?;
+        papers.iter().find(|p| own_media_of(p) == Some(own))
+    })?;
+    crate::print::is_paper_keyword(&paper.key).then_some(paper.key.as_str())
+}
+
 /// Whether two papers have the same Width and Height, to within half a point.
 fn same_size(a: &Paper, b: &Paper) -> bool {
     (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
+}
+
+/// The paper of `papers` with the name and size of `old`. A Windows paper's key is its name, or its name and size when
+/// the printer lists that name at more than one size, so one printer's key can differ from another's for the same paper.
+fn same_paper<'a>(old: &Paper, papers: &'a [Paper]) -> Option<&'a Paper> {
+    let name = |p: &Paper| p.key.split('\t').next().unwrap_or_default().to_string();
+    papers.iter().find(|p| name(p) == name(old) && same_size(old, p))
 }
 
 /// The print settings of `fields`, with Width and Height at the size of the printer's paper the Size row names.
@@ -292,13 +313,14 @@ fn start(
 ) -> Result<Value, String> {
     let dialogs = app.dialogs().ok_or("no window to show the dialog in")?;
     let ctx = app.ui_ctx.clone().ok_or("no window to show the dialog in")?;
-    let (printers, service) = destinations(app);
+    let background = shared_printers(app).is_some();
+    let (printers, service) = if background { (listed(Vec::new(), true), true) } else { destinations(app) };
     let mut state = State::default();
     state.settings.destination = Destination::Printer(
         printers.iter().find(|p| p.default).or(printers.first().filter(|_| service)).map_or_else(|| PDF_FILE.to_string(), |p| p.name.clone()),
     );
     state.printers = printers;
-    let header = if service && cfg!(windows) {
+    let mut header = if service && cfg!(windows) {
         vec![
             Param::new("directPdf", tl!("Send PDF directly (bypass driver)"), ParamKind::bool(false))
                 .tooltip(tl!("Writes the print-ready PDF to the printer's TCP/IP RAW port, for PCL-only drivers that change the custom page size.")),
@@ -306,6 +328,10 @@ fn start(
     } else {
         vec![]
     };
+    header.push(Param::custom("__discovery", "", |ui, fields, _| {
+        let text = if fields.bool("__discovery") == Some(true) { tl!("Finding printers. PDF File and Done are available.") } else { "" };
+        Text::new(text).show(ui)
+    }));
     let taken: Vec<String> = taken_names(app);
     let named = editing.clone();
     let driver = driver(has_setup(app), &state.settings.destination);
@@ -325,13 +351,30 @@ fn start(
         .json_form(|fields, out| out.extend(nested(form::json_of(&KEYS, fields))))
         .check_name(move |name: &str| refusal(&taken, &named, name).map(|_| PresetError::NameTaken))
         .held_ok();
+    let discovery = (background && mode == PrintMode::Print).then(|| discover(app));
+    if discovery.is_some() {
+        hosted.set_settings_valid(false);
+        hosted.set_field("__discovery", true.into());
+    }
     // The name row is the dialog's own.
     if mode == PrintMode::PresetEditor {
         hosted.set_json_field(&ctx, "name", json!(name))?;
     }
     let id = dialogs.with(|h| h.open(hosted));
-    app.print_dialog.open =
-        Some(Open { id, mode, document, preset, editing, art: None, preview: None, driver, papers: (printer, papers), papers_pending, media });
+    app.print_dialog.open = Some(Open {
+        id,
+        mode,
+        document,
+        preset,
+        editing,
+        art: None,
+        preview: None,
+        driver,
+        papers: (printer, papers),
+        papers_pending,
+        media,
+        discovery,
+    });
     Ok(Value::Null)
 }
 
@@ -394,12 +437,49 @@ fn insert_at(map: &mut Map<String, Value>, path: &[&str], v: Value) {
 /// and PDF File last; and whether there is a print service.
 fn destinations(app: &mut VectorcraftApp) -> (Vec<Printer>, bool) {
     let service = app.services.print.is_some();
-    let mut list: Vec<Printer> = app.services.print.as_mut().map(|s| s.printers()).unwrap_or_default();
+    let list: Vec<Printer> = app.services.print.as_mut().map(|s| s.printers()).unwrap_or_default();
+    (listed(list, service), service)
+}
+
+/// The Printer list of the system's printers `list`: the default printer by itself when a print `service` names none,
+/// and PDF File last.
+fn listed(mut list: Vec<Printer>, service: bool) -> Vec<Printer> {
     if service && list.is_empty() {
         list.push(Printer::new("").label(tl!(DEFAULT_PRINTER)));
     }
     list.push(Printer::new(PDF_FILE).label(tl!(PDF_FILE)));
-    (list, service)
+    list
+}
+
+/// The print service's background printer discovery, if it has one.
+fn shared_printers(app: &VectorcraftApp) -> Option<crate::print::SharedPrintersFn> {
+    app.services.print.as_ref().and_then(|s| s.shared_printers())
+}
+
+/// The Printer list for the dialog to take ([`HostedPrint::listen`]): found on a background job when the print service
+/// has a background discovery, otherwise listed here.
+fn discover(app: &mut VectorcraftApp) -> mpsc::Receiver<Vec<Printer>> {
+    let (tx, rx) = mpsc::channel();
+    match shared_printers(app) {
+        Some(find) => {
+            let ctx = app.ui_ctx.clone();
+            app.jobs().spawn(
+                "printer-discovery",
+                Box::new(move || {
+                    // The dialog may have closed and dropped the receiver; nothing waits for the list then.
+                    let _ = tx.send(listed(find(), true));
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                }),
+            );
+        }
+        None => {
+            // The receiver is held by the dialog, so the send cannot fail.
+            let _ = tx.send(destinations(app).0);
+        }
+    }
+    rx
 }
 
 /// Whether the print service can open a printer's settings (`print.printerSetup`).
@@ -456,9 +536,25 @@ fn on<R>(dialogs: &WindowDialogs, f: impl FnOnce(&mut HostedPrint) -> R) -> Opti
     dialogs.with(|h| h.get_mut::<HostedPrint>().map(f))
 }
 
+pub(crate) fn prepare_confirm(app: &VectorcraftApp, host: &mut craft::ui::dialog::DialogHost, id: DialogId) {
+    if let Some(open) = &app.print_dialog.open
+        && open.id == id
+        && let Some(p) = host.get_mut::<HostedPrint>()
+    {
+        discovery_valid(p, open.mode, open.discovery.is_some());
+    }
+}
+
+/// Enables Print unless the dialog prints to a printer while the printer list is still being looked up.
+fn discovery_valid(p: &mut HostedPrint, mode: PrintMode, pending: bool) {
+    let physical = matches!(&p.state().settings.destination, Destination::Printer(name) if name != PDF_FILE);
+    p.set_settings_valid(mode != PrintMode::Print || !(pending || p.state().discovering()) || !physical);
+}
+
 /// One pass of the pump over the open dialog; false once it has closed.
 fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs, open: &mut Open) -> bool {
-    let setup = has_setup(app);
+    // Setup… looks the printers up again on some systems, so the row shows it once the discovery has ended.
+    let setup = has_setup(app) && open.discovery.is_none();
     let Some(mut d) = on(dialogs, |p| {
         // The printer row shows Setup… for the printer chosen, and none for PDF File.
         let driver = driver(setup, &p.state().settings.destination);
@@ -497,15 +593,16 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     // The paper chosen from the previous list, read before the list is replaced.
     let chosen = on(dialogs, |p| printer_paper(p.fields(), &open.papers.1).cloned()).flatten();
     if printer_changed || open.papers_pending {
+        let (papers, pending) = papers_of(app, open.mode, &d.printer, printer_changed);
         // The held answer still names a paper from the previous list.
         if let Some(answer) = &mut d.ok
             && let Some(paper) = printer_paper(&answer.fields, &open.papers.1)
+            && (pending || !printer_paper(&answer.fields, &papers).is_some_and(|new| same_size(paper, new)))
         {
             answer.fields.set("width", paper.width);
             answer.fields.set("height", paper.height);
             answer.fields.set("media", Media::Custom.id());
         }
-        let (papers, pending) = papers_of(app, open.mode, &d.printer, printer_changed);
         // While the new printer's lookup runs, the Size list keeps the sizes before it, so the paper chosen keeps its
         // name and size until the driver answers.
         papers_changed = !pending;
@@ -519,7 +616,8 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         ctx.request_repaint();
     }
     // A paper the new printer doesn't list, or lists under the same keyword at another size, becomes a custom size of
-    // the same Width and Height. One the new printer lists at the size of one of the dialog's own papers becomes that
+    // the same Width and Height. One the new printer lists by the same name and size under another key keeps that
+    // paper. One the new printer lists at the size of one of the dialog's own papers becomes that
     // paper, the choice the new list offers for it.
     if papers_changed
         && media.starts_with(PRINTER_PAPER)
@@ -531,6 +629,19 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
                 let own = own_media_choice(new, &open.papers.1)?;
                 fields.set("media", own.id());
                 return Some((own.id().to_string(), settings(fields)));
+            }
+            // The new printer lists the same paper under another key: it stays chosen.
+            // A built-in paper takes its place only the same way up, since the built-in paper prints at its own size.
+            if let Some(new) = chosen.as_ref().and_then(|old| same_paper(old, &open.papers.1))
+                && let Some(id) = match own_media_choice(new, &open.papers.1) {
+                    None => Some(format!("{PRINTER_PAPER}{}", new.key)),
+                    Some(own) => {
+                        own.size().filter(|&(w, h)| (w - new.width).abs() <= 0.5 && (h - new.height).abs() <= 0.5).map(|_| own.id().to_string())
+                    }
+                }
+            {
+                fields.set("media", id.as_str());
+                return Some((id, settings(fields)));
             }
             if let Some(paper) = &chosen {
                 fields.set("width", paper.width);
@@ -576,6 +687,12 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             .collect();
         on(dialogs, |p| p.set_presets(rows, held, vec![DEFAULT_PRESET.to_string()]));
     }
+    if d.refresh {
+        if open.discovery.is_none() {
+            open.discovery = Some(discover(app));
+        }
+        announce(ctx, tl!("Finding printers. PDF File and Done are available."), Politeness::Polite);
+    }
     if open.document.is_some_and(|document| app.session.active().is_none_or(|st| st.uid != document)) {
         let message = tl!("Return to the original drawing to print it");
         on(dialogs, |p| {
@@ -592,12 +709,31 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         open.driver = d.driver;
         ctx.request_repaint();
     }
-    if d.refresh {
-        let (list, _) = destinations(app);
-        let (tx, rx) = mpsc::channel();
-        // The receiver is held by the dialog below, so the send cannot fail.
-        let _ = tx.send(list);
-        on(dialogs, |p| p.listen(rx));
+    let discovery_pending = open.discovery.is_some();
+    if let Some(rx) = &open.discovery {
+        let found = match rx.try_recv() {
+            Ok(list) => Some(Some(list)),
+            Err(mpsc::TryRecvError::Disconnected) => Some(None),
+            Err(mpsc::TryRecvError::Empty) => None,
+        };
+        if let Some(list) = found {
+            open.discovery = None;
+            let (tx, rx) = mpsc::channel();
+            // A discovery that stopped without a list leaves the default printer and PDF File.
+            // The receiver is held by the dialog below, so the send cannot fail.
+            let _ = tx.send(list.unwrap_or_else(|| listed(Vec::new(), true)));
+            on(dialogs, |p| {
+                p.listen(rx);
+                p.state_mut().poll(ctx);
+                let selected = match &p.state().settings.destination {
+                    Destination::Printer(name) if name.is_empty() => tl!(DEFAULT_PRINTER).to_string(),
+                    Destination::Printer(name) => name.clone(),
+                    _ => tl!(PDF_FILE).to_string(),
+                };
+                let message = crate::i18n::fmt(tl!("Printers are ready. Selected printer: {printer}."), &[("printer", &selected)]);
+                announce(ctx, message, Politeness::Polite);
+            });
+        }
     }
     if let Some(printer) = d.setup
         && let Err(e) = app.run("print.printerSetup", json!({ "printer": printer }))
@@ -630,7 +766,10 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         Err(_) => Some(tl!("Can't print these settings: see the Summary")),
     };
     on(dialogs, |p| {
+        let pending = open.discovery.is_some() || p.state().discovering();
         p.set_sheet(sheet);
+        discovery_valid(p, open.mode, pending);
+        p.set_field("__discovery", pending.into());
         p.set_message(message.map(Into::into));
     });
     if changed {
@@ -643,9 +782,17 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             p.set_field("__inks", FieldValue::Json(inks));
         });
     }
-    if let Some(answer) = d.ok {
+    // Physical printing waits until the dialog has applied the discovered list.
+    if open.mode == PrintMode::Print
+        && discovery_pending
+        && d.ok.as_ref().is_some_and(|answer| {
+            matches!(answer.finish, PrintFinish::Print) && matches!(&answer.settings.destination, Destination::Printer(name) if name != PDF_FILE)
+        })
+    {
+        on(dialogs, HostedPrint::release_ok);
+    } else if let Some(answer) = d.ok {
         let result = accept(app, open, &answer, &d.name);
-        on(dialogs, |p| p.answer_ok(result.map_err(Into::into)));
+        on(dialogs, |p| p.answer_ok(result.map_err(|e| crate::i18n::message(crate::i18n::current(), &e).into())));
     }
     true
 }
@@ -710,17 +857,26 @@ fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &st
     if open.mode == PrintMode::PresetEditor {
         return save_preset(app, open, name, settings);
     }
+    let (printer, to_file) = match &answer.settings.destination {
+        Destination::Printer(name) if name != PDF_FILE => (name.as_str(), false),
+        _ => ("", true),
+    };
+    let direct_pdf = answer.fields.bool("directPdf").unwrap_or(false);
+    let applies_paper = !to_file && !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.applies_paper());
+    if matches!(answer.finish, PrintFinish::Print) && applies_paper && (open.papers_pending || open.papers.0 != printer) {
+        return Err("The printer's paper sizes are still loading; try Print again in a moment.".into());
+    }
     // Laid out first, so a bad range or overlap is refused before anything is kept.
     app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string())?;
     app.run("print.setup", json!({ "settings": settings }))?;
     match answer.finish {
         PrintFinish::Print => {
-            let (printer, to_file) = match &answer.settings.destination {
-                Destination::Printer(name) if name != PDF_FILE => (name.as_str(), false),
-                _ => ("", true),
-            };
-            let direct_pdf = answer.fields.bool("directPdf").unwrap_or(false);
-            crate::print::run(app, &json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf })).map(|_| ())
+            let mut job = json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf });
+            // `paper` is left out when there is none: `file.print` refuses a null one.
+            if applies_paper && let Some(paper) = driver_paper_key(&answer.fields, &open.papers.1) {
+                job["paper"] = json!(paper);
+            }
+            crate::print::run(app, &job).map(|_| ())
         }
         // Done only keeps the settings.
         _ => Ok(()),
@@ -1124,7 +1280,7 @@ fn ink_table(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut craft::ui::pa
                         .enabled(!process)
                         .id_salt(("print-ink", name, k))
                         .show(ui);
-                    if let Some(Some(x)) = typed.edit.value() {
+                    if let Some(Some(x)) = typed.edit.events.landed() {
                         set_ink(fields, name, k, json!(x));
                     }
                 }

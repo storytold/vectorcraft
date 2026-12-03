@@ -398,6 +398,30 @@ fn width_or_height_sets_the_pixel_size_of_a_raster_export() {
 }
 
 #[test]
+fn raster_pixel_size_clamping_reports_the_requested_and_written_size() {
+    for (points, axis, requested, written, limit, direction) in [
+        ((16.0, 8.0), "width", 1920, 1024, "more than 64", "wide"),
+        ((16.0, 8.0), "height", 1920, 512, "more than 64", "high"),
+        ((200.0, 100.0), "width", 1, 2, "less than 0.01", "wide"),
+        ((100.0, 200.0), "height", 1, 2, "less than 0.01", "high"),
+    ] {
+        let mut s = session(points.0, points.1, 1);
+        s.paint.stroke = vectorcraft_color::Paint::None;
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": points.0, "height": points.1})).unwrap();
+        for extra in [json!({}), json!({"rect": [0, 0, points.0, points.1]}), json!({"useArtboards": false})] {
+            let mut p = json!({"format": "png"});
+            p[axis] = json!(requested);
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let r = s.execute("document.export", &p).unwrap();
+            let size = rgba(&b64(&r)).dimensions();
+            assert_eq!(if axis == "width" { size.0 } else { size.1 }, written, "{p}");
+            let note = format!("{axis} {requested} px needs {limit} pixels per point: artboard 1 was written {written} px {direction}");
+            assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{p}: {r}");
+        }
+    }
+}
+
+#[test]
 fn a_width_or_height_that_is_not_a_positive_number_is_refused() {
     let mut s = session(200.0, 100.0, 1);
     for (p, msg) in [
