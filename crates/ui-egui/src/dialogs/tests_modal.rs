@@ -472,3 +472,116 @@ fn path_sliders_answer_ui_dialog_cancel_and_refuse_bad_fields() {
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len, "{key}");
     }
 }
+
+/// A preview the command refuses (a type object selected, no path) leaves its edit in progress with nothing
+/// previewed; `ui.dialog.cancel` still ends that edit, and the document is as it was.
+#[test]
+fn path_sliders_cancel_ends_the_edit_after_a_refused_preview() {
+    for (key, kind) in [("simplifySlider", simplify_slider::StripKind::Simplify), ("smoothSlider", simplify_slider::StripKind::Smooth)] {
+        let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("text.create", json!({"x": 100, "y": 100, "text": "Hello", "size": 20})).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+        let undo_len = app.session.doc().unwrap().history.undo.len();
+        simplify_slider::open(&mut app, kind);
+        let r = control(&mut app, "ui.dialog.set", json!({"dialog": key, "field": "level", "value": 30}));
+        assert_eq!(r["ok"], false, "{key}: {r}");
+        assert!(app.session.in_interaction(), "{key}: the refused preview's edit is still in progress");
+
+        let r = control(&mut app, "ui.dialog.cancel", json!({"dialog": key}));
+        assert_eq!(r["ok"], true, "{key}: {r}");
+        assert!(!simplify_slider::showing_of(&app, kind), "{key}");
+        assert!(!app.session.in_interaction(), "{key}");
+        assert_eq!(app.session.active().unwrap().doc, before, "{key}");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len, "{key}");
+    }
+}
+
+/// A Measure drag joins no edit: `ui.dialog.cancel` and Escape still end the edit a refused preview left open.
+#[test]
+fn path_sliders_cancel_a_refused_preview_during_a_measure_drag() {
+    use vectorcraft_engine::ViewInfo;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    for (key, kind) in [("simplifySlider", simplify_slider::StripKind::Simplify), ("smoothSlider", simplify_slider::StripKind::Smooth)] {
+        for escape in [false, true] {
+            let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+            app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+            let before = app.session.active().unwrap().doc.clone();
+            let undo_len = app.session.doc().unwrap().history.undo.len();
+            let view = ViewInfo::default();
+            app.session.select_tool("measure", view).unwrap();
+            app.session.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), view).unwrap();
+            app.session.pointer(&PointerEvent::new(PointerKind::Drag, 80.0, 70.0), view).unwrap();
+            assert!(app.session.tool_busy());
+            assert!(!app.session.in_interaction());
+
+            simplify_slider::open(&mut app, kind);
+            let r = control(&mut app, "ui.dialog.set", json!({"dialog": key, "field": "level", "value": 30}));
+            assert_eq!(r["ok"], false, "{key}: {r}");
+            assert!(app.session.doc().unwrap().interaction.as_ref().unwrap().preview.is_none());
+            assert!(!app.session.interaction_joined_by_tool());
+            if escape {
+                settle(&mut app);
+                frame(&mut app, vec![self::key(egui::Key::Escape)]);
+            } else {
+                let r = control(&mut app, "ui.dialog.cancel", json!({"dialog": key}));
+                assert_eq!(r["ok"], true, "{key}: {r}");
+                assert!(app.session.tool_busy());
+            }
+            assert!(!simplify_slider::showing_of(&app, kind), "{key}, Escape: {escape}");
+            assert!(!app.session.in_interaction(), "{key}, Escape: {escape}");
+            assert_eq!(app.session.active().unwrap().doc, before, "{key}");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len, "{key}");
+        }
+    }
+}
+
+/// A Selection drag that joined the edit, pressed but not yet moved, stays in progress when the slider cancels, and
+/// its release records one undo step.
+#[test]
+fn path_sliders_cancel_preserves_a_joined_selection_drag_before_its_first_preview() {
+    use vectorcraft_engine::ViewInfo;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    for (key, kind) in [("simplifySlider", simplify_slider::StripKind::Simplify), ("smoothSlider", simplify_slider::StripKind::Smooth)] {
+        let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("text.create", json!({"x": 100, "y": 100, "text": "Hello", "size": 20})).unwrap();
+        let view = ViewInfo { show_bbox: true, ..ViewInfo::default() };
+        app.session.select_tool("selection", view).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+        let undo_len = app.session.doc().unwrap().history.undo.len();
+        simplify_slider::open(&mut app, kind);
+        let r = control(&mut app, "ui.dialog.set", json!({"dialog": key, "field": "level", "value": 30}));
+        assert_eq!(r["ok"], false, "{key}: {r}");
+        let selection = app.session.doc().unwrap().interaction.as_ref().unwrap().selection.clone();
+        let grab = app.session.with_tool_context(view, vectorcraft_tools::select::bbox_handle_points)[0];
+
+        app.session.pointer(&PointerEvent::new(PointerKind::Down, grab.x, grab.y), view).unwrap();
+        assert!(app.session.tool_busy());
+        assert!(app.session.interaction_joined_by_tool());
+        let interaction = app.session.doc().unwrap().interaction.as_ref().unwrap();
+        assert!(!interaction.by_tool());
+        assert!(interaction.preview.is_none());
+        assert!(std::sync::Arc::ptr_eq(&interaction.selection, &selection));
+
+        let r = control(&mut app, "ui.dialog.cancel", json!({"dialog": key}));
+        assert_eq!(r["ok"], true, "{key}: {r}");
+        assert!(!simplify_slider::showing_of(&app, kind), "{key}");
+        assert!(app.session.tool_busy());
+        let interaction = app.session.doc().unwrap().interaction.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&interaction.selection, &selection));
+        assert!(interaction.preview.is_none());
+        assert_eq!(app.session.active().unwrap().doc, before, "{key}");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len, "{key}");
+
+        app.session.pointer(&PointerEvent::new(PointerKind::Drag, grab.x - 20.0, grab.y - 20.0), view).unwrap();
+        assert!(app.session.doc().unwrap().interaction.as_ref().unwrap().preview.is_some());
+        app.session.pointer(&PointerEvent::new(PointerKind::Up, grab.x - 20.0, grab.y - 20.0), view).unwrap();
+        assert!(!app.session.in_interaction(), "{key}");
+        assert!(!app.session.tool_busy(), "{key}");
+        assert_ne!(app.session.active().unwrap().doc, before, "{key}");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len + 1, "{key}");
+    }
+}

@@ -47,6 +47,7 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
     ("ExternalObject", "var lib = new ExternalObject(n);", "nativeCode"),
     ("Document.prototype.saveAs", "app.activeDocument.saveAs(f);", "filesWritten"),
     ("Document.prototype.exportFile", "app.activeDocument.exportFile(f, ExportType.PNG24);", "filesWritten"),
+    ("Document.prototype.imageCapture", "app.activeDocument.imageCapture(f);", "filesWritten"),
     ("SaveOptions.SAVECHANGES", "app.activeDocument.close(SaveOptions.SAVECHANGES);", "filesWritten"),
 ];
 
@@ -151,7 +152,7 @@ const INSIDE: &[(&str, &str)] = &[
          dimPlacedImages dimPlacedImages= groupItems hasSelectedArtwork hasSelectedArtwork= isIsolated layers locked \
          locked= move name name= opacity opacity= pageItems parent pathItems pathItems= placedItems placedItems= preview \
          preview= printable printable= rasterItems rasterItems= remove sliced sliced= symbolItems symbolItems= textFrames \
-         textFrames= toString typename visible visible= zOrder zOrderPosition",
+         toString typename visible visible= zOrder zOrderPosition",
     ),
     ("Layers.", "prototype"),
     ("Layers.prototype.", "add constructor getByName index length parent removeAll toString typename"),
@@ -159,7 +160,7 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "GroupItem.prototype.",
         "clipped clipped= compoundPathItems constructor groupItems pageItems pathItems pathItems= placedItems placedItems= \
-         rasterItems rasterItems= symbolItems symbolItems= textFrames textFrames=",
+         rasterItems rasterItems= symbolItems symbolItems= textFrames",
     ),
     ("GroupItems.", "prototype"),
     ("GroupItems.prototype.", "add constructor createFromFile createFromFile= getByName index length parent removeAll toString typename"),
@@ -333,6 +334,11 @@ const INSIDE: &[(&str, &str)] = &[
     ("PDFOverprint.", "DISCARDPDFOVERPRINT PRESERVEPDFOVERPRINT"),
     ("SaveOptions.", "DONOTSAVECHANGES PROMPTTOSAVECHANGES"),
     ("UserInteractionLevel.", "DISPLAYALERTS DONTDISPLAYALERTS"),
+    // The enumerations of rasterizing and the document's rasterize and window capture methods.
+    ("", "AntiAliasingMethod RasterizationColorModel"),
+    ("Document.prototype.", "rasterize windowCapture windowCapture="),
+    ("AntiAliasingMethod.", "ARTOPTIMIZED None TYPEOPTIMIZED"),
+    ("RasterizationColorModel.", "BITMAP DEFAULTCOLORMODEL GRAYSCALE"),
     // The enumerations of placed and raster items.
     ("", "ImageColorSpace RasterLinkState"),
     ("ImageColorSpace.", "CMYK DeviceN Grayscale Indexed LAB RGB Separation"),
@@ -560,10 +566,12 @@ const INSIDE: &[(&str, &str)] = &[
 ];
 
 /// The classes the host adds with nothing but a prototype and its constructor: the page item types
-/// that have no members of their own, the color classes, and the save and export option classes.
+/// that have no members of their own, the color classes, and the save, export, rasterize and image
+/// capture option classes.
 const BARE_CLASSES: &str = "BlendItem CMYKColor EnvelopeItem GradientColor GraphItem GrayColor IntertwineItem LabColor \
      MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor SymbolItem cmykColor \
-     EPSSaveOptions ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions";
+     EPSSaveOptions ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions \
+     ImageCaptureOptions RasterizeOptions";
 
 /// The name the checker does not read, which also stands for its members: `vc` is VectorCraft's
 /// own API, and what `vc.run` does depends on the command it runs.

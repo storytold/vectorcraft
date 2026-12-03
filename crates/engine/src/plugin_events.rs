@@ -86,8 +86,9 @@ struct Pending {
     to: Vec<(Recipient, Vec<&'static str>)>,
     /// When it was queued ([`PluginEvents::queued`] then).
     seq: u64,
-    /// The event this enqueue pushed out of the waiting queue.
-    displaced: Option<u64>,
+    /// The [`Pending::seq`] of the event that pushed this one out of the waiting queue, and whether
+    /// that event was a `document.opened`.
+    pushed_out_by: Option<(u64, bool)>,
     /// Queued by a command of the running script, whose run has not ended yet
     /// ([`Session::plugin_events_script_ended`]).
     by_script: bool,
@@ -162,6 +163,8 @@ pub struct PluginEvents {
     /// The events dropped from `pending` since the last delivery, oldest first, which
     /// [`Session::forget_plugin_opens_since`] puts back when a rollback frees room.
     evicted: VecDeque<Pending>,
+    /// The [`Pending::seq`] of each `document.opened` the running script's commands queued.
+    script_opens: HashSet<u64>,
     /// How many events have been queued as their own entry.
     queued: u64,
     dispatching: bool,
@@ -223,11 +226,10 @@ impl PluginEvents {
             }
             return;
         }
-        let mut displaced = None;
         if self.pending.len() >= MAX_PENDING
-            && let Some(dropped) = self.pending.pop_front()
+            && let Some(mut dropped) = self.pending.pop_front()
         {
-            displaced = Some(dropped.seq);
+            dropped.pushed_out_by = Some((self.queued, event == Event::DocumentOpened));
             log::warn!("plug-in events: dropped a waiting {} event, past {MAX_PENDING} waiting", dropped.event.name());
             // Kept until the next delivery, in case a rollback frees room for it again.
             // When that store is full, an open goes first, since only opens are rolled back.
@@ -238,8 +240,37 @@ impl PluginEvents {
             self.evicted.push_back(dropped);
         }
         let to = to.into_iter().map(|r| (r, reasons.clone())).collect();
-        self.pending.push_back(Pending { event, document: uid, to, seq: self.queued, displaced, by_script: false });
+        self.pending.push_back(Pending { event, document: uid, to, seq: self.queued, pushed_out_by: None, by_script: false });
         self.queued += 1;
+        self.prune_script_opens();
+    }
+
+    /// Drops the `document.opened` events, waiting or pushed out, whose [`Pending::seq`] `undone`
+    /// picks. The events those opens pushed out of the waiting queue return in their original
+    /// order, ahead of the events still waiting, while there is room.
+    fn drop_opens(&mut self, undone: impl Fn(u64) -> bool) {
+        let dropped = |p: &Pending| p.event == Event::DocumentOpened && undone(p.seq);
+        self.pending.retain(|p| !dropped(p));
+        self.evicted.retain(|p| !dropped(p));
+        let first = self.evicted.iter().filter(|p| p.pushed_out_by.is_some_and(|(seq, open)| open && undone(seq))).map(|p| p.seq).min();
+        while self.pending.len() < MAX_PENDING
+            && let Some(at) = self.evicted.iter().rposition(|p| first.is_some_and(|seq| p.seq >= seq))
+            && let Some(mut p) = self.evicted.remove(at)
+        {
+            p.pushed_out_by = None;
+            self.pending.push_front(p);
+        }
+        self.prune_script_opens();
+    }
+
+    /// Forgets the running script's opens that no waiting or pushed-out event refers to.
+    fn prune_script_opens(&mut self) {
+        if self.script_opens.is_empty() {
+            return;
+        }
+        let referenced: HashSet<u64> =
+            self.pending.iter().chain(self.evicted.iter()).flat_map(|p| std::iter::once(p.seq).chain(p.pushed_out_by.map(|(seq, _)| seq))).collect();
+        self.script_opens.retain(|seq| referenced.contains(seq));
     }
 
     fn notice(&mut self, n: Notice) {
@@ -362,6 +393,9 @@ impl Session {
             && let Some(p) = self.plugin_events.pending.back_mut()
         {
             p.by_script = true;
+            if event == Event::DocumentOpened {
+                self.plugin_events.script_opens.insert(p.seq);
+            }
         }
     }
 
@@ -370,12 +404,13 @@ impl Session {
     /// failed (`kept` false), drops the waiting `document.opened` events its commands queued, since
     /// the documents they opened were discarded with its working copy. Its saves stay, since the
     /// files they wrote stay written, and so do the events of documents a frontend opened while the
-    /// run was paused. The next delivery gives what is left in the order it was queued.
+    /// run was paused. Events those opens pushed out of the waiting queue come back, as after
+    /// [`Session::forget_plugin_opens_since`]. The next delivery gives what is left in the order it was queued.
     pub(crate) fn plugin_events_script_ended(&mut self, kept: bool) {
         let events = &mut self.plugin_events;
+        let opens = std::mem::take(&mut events.script_opens);
         if !kept {
-            events.pending.retain(|p| !(p.by_script && p.event == Event::DocumentOpened));
-            events.evicted.retain(|p| !(p.by_script && p.event == Event::DocumentOpened));
+            events.drop_opens(|seq| opens.contains(&seq));
         }
         for p in events.pending.iter_mut().chain(events.evicted.iter_mut()) {
             p.by_script = false;
@@ -389,21 +424,9 @@ impl Session {
 
     /// Drops the waiting `document.opened` events queued since `mark`, for opens that a rollback
     /// undid (a failed `command.batch`, or a failed command of a script or a plug-in call). The
-    /// saves stay, since the files they wrote stay written.
-    /// Events displaced by those opens return in their original order, ahead of the events still
-    /// waiting, while there is room.
+    /// saves stay, since the files they wrote stay written ([`PluginEvents::drop_opens`]).
     pub(crate) fn forget_plugin_opens_since(&mut self, mark: u64) {
-        let events = &mut self.plugin_events;
-        let undone = |p: &Pending| p.event == Event::DocumentOpened && p.seq >= mark;
-        let displaced: Vec<_> = events.pending.iter().chain(&events.evicted).filter(|p| undone(p)).filter_map(|p| p.displaced).collect();
-        events.pending.retain(|p| !undone(p));
-        events.evicted.retain(|p| !undone(p));
-        while events.pending.len() < MAX_PENDING
-            && let Some(at) = events.evicted.iter().rposition(|p| displaced.contains(&p.seq))
-            && let Some(p) = events.evicted.remove(at)
-        {
-            events.pending.push_front(p);
-        }
+        self.plugin_events.drop_opens(|seq| seq >= mark);
     }
 
     /// Compares each open document with how the last check saw it and queues the events its changes
@@ -489,7 +512,19 @@ impl Session {
         }
         let subs: HashMap<Recipient, Arc<Plugin>> = self.plugin_events.subscribers().into_iter().map(|p| (recipient(&p), p)).collect();
         self.plugin_events.dispatching = true;
-        self.plugin_events.evicted.clear();
+        // Events pushed out by the opens of a running script stay until its run ends, which puts
+        // them back if the run fails.
+        let events = &mut self.plugin_events;
+        let opens = &events.script_opens;
+        let restorable = |p: &Pending| p.pushed_out_by.is_some_and(|(seq, open)| open && opens.contains(&seq));
+        let first = events.evicted.iter().filter(|p| restorable(p)).map(|p| p.seq).min();
+        events.evicted.retain(|p| {
+            restorable(p)
+                || (first.is_some_and(|seq| p.seq >= seq)
+                    && (!p.by_script || p.event != Event::DocumentOpened || p.to.iter().any(|(r, _)| subs.contains_key(r))))
+        });
+        let frontend_barrier = events.evicted.iter().filter(|p| !p.by_script).map(|p| p.seq).min();
+        events.prune_script_opens();
         // A handler's calls are checked as calls from outside, also when the command that ended
         // played saved steps ([`Session::replay`] puts its flag back only after this delivery).
         let replaying = self.set_replaying(false);
@@ -510,6 +545,11 @@ impl Session {
                 continue;
             }
             if !p.event.outlives_document() && !self.docs.iter().any(|d| d.uid == p.document) {
+                continue;
+            }
+            p.to.retain(|(r, _)| subs.get(r).is_some_and(|plugin| plugin.manifest().reacts_to(p.event)));
+            if !p.to.is_empty() && frontend_barrier.is_some_and(|seq| p.seq > seq) {
+                held.push_back(p);
                 continue;
             }
             let mut served = 0;
@@ -547,8 +587,10 @@ impl Session {
         self.depth = depth;
         self.set_replaying(replaying);
         self.plugin_events.dispatching = false;
+        self.plugin_events.prune_script_opens();
         self.plugin_events.pending.iter().any(|p| {
             !p.by_script
+                && frontend_barrier.is_none_or(|seq| p.seq < seq)
                 && (p.event.outlives_document() || self.docs.iter().any(|d| d.uid == p.document))
                 && p.to.iter().any(|(r, _)| subs.get(r).is_some_and(|plugin| !self.plugin_event_status(plugin).0))
         })
@@ -852,6 +894,121 @@ mod tests {
                 (Event::DocumentSaved.name(), 999)
             ]
         );
+    }
+
+    #[test]
+    fn a_failed_script_run_brings_back_the_events_its_opens_pushed_out() {
+        let mut s = Session::new();
+        let r: Recipient = ("a".into(), "h".into(), 1);
+        for uid in 1..=3 {
+            s.plugin_events.queue(Event::DocumentSaved, uid, vec![], vec![r.clone()]);
+        }
+        let before = s.plugin_events.pending.clone();
+        // Enough opens to fill the store of pushed-out events, which then drops opens first.
+        for uid in 0..(MAX_PENDING + MAX_EVICTED + 8) as u64 {
+            queue_script_open(&mut s, 100 + uid, &r);
+        }
+        assert_eq!(s.plugin_events.evicted.len(), MAX_EVICTED);
+        assert_eq!(s.plugin_events.pending.len(), MAX_PENDING);
+        assert!(s.plugin_events.pending.iter().all(|p| p.event == Event::DocumentOpened), "the saves were pushed out");
+        s.plugin_events_script_ended(false);
+        assert_eq!(s.plugin_events.pending, before);
+    }
+
+    #[test]
+    fn a_failed_script_keeps_the_newest_saves_when_its_open_displaced_a_save() {
+        let mut s = Session::new();
+        let r: Recipient = ("a".into(), "h".into(), 1);
+        for uid in 1..=MAX_PENDING as u64 {
+            s.plugin_events.queue(Event::DocumentSaved, uid, vec![], vec![r.clone()]);
+        }
+        queue_script_open(&mut s, 100, &r);
+        s.plugin_events.queue(Event::DocumentSaved, MAX_PENDING as u64 + 1, vec![], vec![r]);
+        s.plugin_events.pending.back_mut().unwrap().by_script = true;
+        s.plugin_events_script_ended(false);
+        let saves: Vec<_> = s.plugin_events.pending.iter().map(|p| (p.event, p.document)).collect();
+        let expected: Vec<_> = (2..=MAX_PENDING as u64 + 1).map(|uid| (Event::DocumentSaved, uid)).collect();
+        assert_eq!(saves, expected);
+    }
+
+    #[test]
+    fn a_frontend_save_waits_for_its_restorable_open_between_script_slices() {
+        use vectorcraft_plugins::wat as tpl;
+
+        let mut s = Session::new();
+        let manifest = concat!(
+            r#"{"id":"test.events.frontend_order","name":"Test","kind":"filter","api":2,"permissions":["progress","events"],"#,
+            r#""events":["document.opened","document.saved"]}"#
+        );
+        let wasm = wat::parse_str(tpl::reacting(manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
+        let plugin = Arc::new(Plugin::load(&wasm, vectorcraft_plugins::Limits::default()).unwrap());
+        let r = recipient(&plugin);
+        s.plugin_events.test_subscribers = Some(vec![plugin]);
+        s.plugin_events.queue(Event::DocumentOpened, 1, vec![], vec![r.clone()]);
+        s.script_in_run = true;
+        for uid in 0..MAX_PENDING as u64 {
+            queue_script_open(&mut s, 100 + uid, &r);
+        }
+        s.plugin_events.queue(Event::DocumentSaved, 1, vec![], vec![r]);
+        assert!(!s.deliver_plugin_events(), "the blocked save must not request another frame");
+        assert!(s.take_plugin_event_notices().is_empty(), "the save must wait for the earlier frontend open");
+        s.script_in_run = false;
+        s.plugin_events_script_ended(false);
+        s.deliver_plugin_events();
+        let given: Vec<Value> = s.take_plugin_event_notices().iter().map(|n| serde_json::from_str(&n.text).unwrap()).collect();
+        let events: Vec<_> = given.iter().map(|event| (event["type"].as_str().unwrap(), event["document"].as_u64().unwrap())).collect();
+        assert_eq!(events, [("document.opened", 1), ("document.saved", 1)]);
+    }
+
+    #[test]
+    fn script_open_tracking_is_bounded_after_batch_rollbacks_and_queue_overflow() {
+        let mut s = Session::new();
+        let r: Recipient = ("a".into(), "h".into(), 1);
+        for uid in 0..2 * MAX_PENDING as u64 {
+            let mark = s.plugin_events_mark();
+            queue_script_open(&mut s, uid, &r);
+            s.forget_plugin_opens_since(mark);
+            assert!(s.plugin_events.script_opens.is_empty(), "a rolled-back open has no remaining references");
+        }
+        for uid in 0..2 * (MAX_PENDING + MAX_EVICTED) as u64 {
+            queue_script_open(&mut s, uid, &r);
+            let events = &s.plugin_events;
+            assert!(events.script_opens.len() <= 2 * (events.pending.len() + events.evicted.len()));
+        }
+        s.plugin_events_script_ended(false);
+        assert!(s.plugin_events.pending.is_empty());
+        assert!(s.plugin_events.evicted.is_empty());
+        assert!(s.plugin_events.script_opens.is_empty());
+    }
+
+    #[test]
+    fn a_delivery_between_script_slices_keeps_the_events_its_opens_pushed_out() {
+        let mut s = Session::new();
+        let r: Recipient = ("a".into(), "h".into(), 1);
+        for uid in 1..=3 {
+            s.plugin_events.queue(Event::DocumentSaved, uid, vec![], vec![r.clone()]);
+        }
+        let before = s.plugin_events.pending.clone();
+        s.script_in_run = true;
+        for uid in 0..MAX_PENDING as u64 {
+            queue_script_open(&mut s, 100 + uid, &r);
+        }
+        // A save a frontend queued while the run is paused pushes out the first open.
+        s.plugin_events.queue(Event::DocumentSaved, 50, vec![], vec![r]);
+        s.deliver_plugin_events();
+        assert_eq!(s.plugin_events.evicted.len(), 3, "kept while the run goes on");
+        s.script_in_run = false;
+        s.plugin_events_script_ended(false);
+        assert_eq!(s.plugin_events.pending, before);
+    }
+
+    /// Queues a `document.opened` as a command of a running script does.
+    fn queue_script_open(s: &mut Session, uid: u64, r: &Recipient) {
+        s.plugin_events.queue(Event::DocumentOpened, uid, vec![], vec![r.clone()]);
+        if let Some(p) = s.plugin_events.pending.back_mut() {
+            p.by_script = true;
+            s.plugin_events.script_opens.insert(p.seq);
+        }
     }
 
     #[test]

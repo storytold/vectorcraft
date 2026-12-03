@@ -76,9 +76,11 @@ pub fn poll(app: &mut VectorcraftApp) {
                 let limit = limited.then(|| app.ui.status.clone());
                 app.publish_clipboard(false);
                 // The limit's message is set again, so the notes of the Copy's formats do not
-                // replace it. A write failure reported at once stays on the status bar.
+                // replace it, whether they are written later or at once (while the worker has a
+                // save, an export, a print or a recovery copy to finish). A write failure reported
+                // at once stays on the status bar.
                 if let Some(limit) = limit
-                    && app.ui.status == limit
+                    && (app.ui.status == limit || app.clipboard_publishing.shows_notes(&app.ui))
                 {
                     app.status(limit);
                     app.ui.status_notes = None;

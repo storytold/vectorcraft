@@ -235,6 +235,13 @@ fn same_size(a: &Paper, b: &Paper) -> bool {
     (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
 }
 
+/// The paper of `papers` with the name and size of `old`. A Windows paper's key is its name, or its name and size when
+/// the printer lists that name at more than one size, so one printer's key can differ from another's for the same paper.
+fn same_paper<'a>(old: &Paper, papers: &'a [Paper]) -> Option<&'a Paper> {
+    let name = |p: &Paper| p.key.split('\t').next().unwrap_or_default().to_string();
+    papers.iter().find(|p| name(p) == name(old) && same_size(old, p))
+}
+
 /// The print settings of `fields`, with Width and Height at the size of the printer's paper the Size row names.
 fn settings_with_paper(fields: &DialogFields, papers: &[Paper]) -> Value {
     let mut out = settings(fields);
@@ -609,7 +616,8 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         ctx.request_repaint();
     }
     // A paper the new printer doesn't list, or lists under the same keyword at another size, becomes a custom size of
-    // the same Width and Height. One the new printer lists at the size of one of the dialog's own papers becomes that
+    // the same Width and Height. One the new printer lists by the same name and size under another key keeps that
+    // paper. One the new printer lists at the size of one of the dialog's own papers becomes that
     // paper, the choice the new list offers for it.
     if papers_changed
         && media.starts_with(PRINTER_PAPER)
@@ -621,6 +629,19 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
                 let own = own_media_choice(new, &open.papers.1)?;
                 fields.set("media", own.id());
                 return Some((own.id().to_string(), settings(fields)));
+            }
+            // The new printer lists the same paper under another key: it stays chosen.
+            // A built-in paper takes its place only the same way up, since the built-in paper prints at its own size.
+            if let Some(new) = chosen.as_ref().and_then(|old| same_paper(old, &open.papers.1))
+                && let Some(id) = match own_media_choice(new, &open.papers.1) {
+                    None => Some(format!("{PRINTER_PAPER}{}", new.key)),
+                    Some(own) => {
+                        own.size().filter(|&(w, h)| (w - new.width).abs() <= 0.5 && (h - new.height).abs() <= 0.5).map(|_| own.id().to_string())
+                    }
+                }
+            {
+                fields.set("media", id.as_str());
+                return Some((id, settings(fields)));
             }
             if let Some(paper) = &chosen {
                 fields.set("width", paper.width);
@@ -850,8 +871,11 @@ fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &st
     app.run("print.setup", json!({ "settings": settings }))?;
     match answer.finish {
         PrintFinish::Print => {
-            let paper = if applies_paper { driver_paper_key(&answer.fields, &open.papers.1) } else { None };
-            let job = json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf, "paper": paper });
+            let mut job = json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf });
+            // `paper` is left out when there is none: `file.print` refuses a null one.
+            if applies_paper && let Some(paper) = driver_paper_key(&answer.fields, &open.papers.1) {
+                job["paper"] = json!(paper);
+            }
             crate::print::run(app, &job).map(|_| ())
         }
         // Done only keeps the settings.
@@ -1256,7 +1280,7 @@ fn ink_table(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut craft::ui::pa
                         .enabled(!process)
                         .id_salt(("print-ink", name, k))
                         .show(ui);
-                    if let Some(Some(x)) = typed.edit.value() {
+                    if let Some(Some(x)) = typed.edit.events.landed() {
                         set_ink(fields, name, k, json!(x));
                     }
                 }
