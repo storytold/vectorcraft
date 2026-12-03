@@ -1,6 +1,6 @@
 //! The platform features, menu commands and later syntax the analysis recognises.
 
-use super::{Analyzer, COMPOUND, FeatureId, NEWER, OutsideId, Pending, Sig, T, catalog, is, member_mark, newer_number, report, unquote, word};
+use super::{Analyzer, COMPOUND, FeatureId, NEWER, OutsideId, Pending, Sig, T, catalog, exact_unquote, is, member_mark, newer_number, report, unquote, word};
 
 /// Words that start or continue a statement or an expression, never a variable's name.
 const RESERVED: [&str; 24] = [
@@ -592,7 +592,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 && is(h1, "[")
                 && let Some(key) = h0.filter(|s| s.kind == T::Str)
             {
-                self.global_bracket = Some((t.start, unquote(key.text, 256)));
+                self.global_bracket = Some((t.start, exact_unquote(key.text)));
             }
         }
         let changes = t.kind == T::Punct && (t.text == "=" || COMPOUND.contains(&t.text) || matches!(t.text, "++" | "--"));
@@ -673,15 +673,20 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             let global = if is(h1, ".") && h0.is_some_and(|m| m.kind == T::Ident) && write_key(h0) {
                 bracketed(h2)
             } else if is(h0, "]") && is(h2, "[") && h1.is_some_and(|m| m.kind == T::Str) && write_key(h1) {
-                bracketed(h3).or_else(|| h3.filter(|s| s.kind == T::Ident && self.global_member == Some(s.start)).map(|s| s.text.to_string()))
+                bracketed(h3).or_else(|| h3.filter(|s| s.kind == T::Ident && self.global_member == Some(s.start)).map(|s| Some(s.text.to_string())))
             } else {
                 None
             };
-            if let Some(name) = global {
+            match global {
                 // The global variable's value may be saved under a body's or a `catch`'s own variable of
                 // that name, so forget every value of the name.
-                self.forget_writer(&name);
-                self.share_early_as(&name, true);
+                Some(Some(name)) => {
+                    self.forget_writer(&name);
+                    self.share_early_as(&name, true);
+                }
+                // A key that does not decode to one exact name may name any variable.
+                Some(None) => self.forget_writers(),
+                None => {}
             }
         }
         // A name read in a function body that the body does not declare, as a receiver or otherwise. A
@@ -701,20 +706,21 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             // be the global object (`this`, `globalThis`, `$.global`, or any object holding it, as
             // `holder.this`), so the variable of that name may get another value.
             let rebound = if is(h1, ".") {
-                h0.filter(|s| s.kind == T::Ident).map(|s| s.text.to_string())
+                h0.filter(|s| s.kind == T::Ident).map(|s| Some(s.text.to_string()))
             } else if is(h0, "]") && is(h2, "[") && h1.is_some_and(|s| s.kind == T::Str) {
-                h1.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 256))
+                h1.filter(|s| s.kind == T::Str).map(|s| exact_unquote(s.text))
             } else {
                 None
             };
-            if let Some(name) = rebound {
+            if let Some(Some(name)) = rebound {
                 // In a function body: the function may run after a later literal gives the name methods.
                 if !self.scopes.is_empty() {
                     self.reassigned_later(&name);
                 }
                 self.forget_writer(&name);
-            } else if global_index_closed {
-                // `$.global[key] = …`: the key may name any of them.
+            } else if global_index_closed || rebound.is_some() {
+                // `$.global[key] = …`, or a key that does not decode to one exact name: the key may
+                // name any of them.
                 self.forget_writers();
             }
         }

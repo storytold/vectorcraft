@@ -1209,6 +1209,34 @@ fn a_property_assignment_in_a_loop_ends_the_own_save_as() {
         "for (var i = 0; i < 2; i++) { local.saveAs(f); $.global['lo\\u0063al'] = app.activeDocument; }\n",
     ));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3][..]));
+    // Hex escapes and a line continuation in the key.
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var local = {saveAs: function () {}};\n",
+        "for (var i = 0; i < 2; i++) { local.saveAs(f); this['lo\\x63\\\n",
+        "al'] = app.activeDocument; }\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3][..]));
+    // A key longer than 256 characters names the variable of that whole name.
+    let long = "v".repeat(300);
+    let r = report(&format!(
+        "var f = new File(p);\nvar {long} = {{saveAs: function () {{}}}};\nfor (var i = 0; i < 2; i++) {{ {long}.saveAs(f); $.global['{long}'] = app.activeDocument; }}\n"
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3][..]));
+    let r = report(&format!("var f = new File(p);\nvar {long} = {{saveAs: function () {{}}}};\n$.global['{long}'].saveAs = w;\n{long}.saveAs(f);\n"));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4][..]));
+    // A key whose escape does not decode to one exact name may name any variable.
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var local = {saveAs: function () {}};\n",
+        "local.saveAs(f);\n",
+        "this['lo\\u{63}al'] = app.activeDocument;\n",
+        "local.saveAs(f);\n",
+        "var kept = {saveAs: function () {}};\n",
+        "$.global['k\\uD800'].saveAs = w;\n",
+        "kept.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 8][..]));
 }
 
 /// A function that replaces a method through the global object's property (`$.global.local.saveAs`)

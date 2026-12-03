@@ -27,7 +27,7 @@ use crate::catalog::{self, FeatureId};
 use crate::directives;
 use crate::lex::{Lexer, T, Token, expr_after};
 use crate::report::{self, Acc, OutsideId};
-use sig::{COMPOUND, LineBreaks, NEWER, Read, Sig, ends_value, for_in, goes_on_after, goes_on_with, is, member_mark, newer_number, unquote, word};
+use sig::{COMPOUND, LineBreaks, NEWER, Read, Sig, ends_value, exact_unquote, for_in, goes_on_after, goes_on_with, is, member_mark, newer_number, unquote, word};
 
 mod declared;
 mod features;
@@ -717,8 +717,9 @@ struct Analyzer<'s, 'a, 'l> {
     /// The last token was the `]` that closes an index of the global object.
     global_index_closed: bool,
     /// The offset of the last `]` that closes an index of the global object by a string literal
-    /// alone, with the variable name it reads (`$.global['local']`, `this['local']`).
-    global_bracket: Option<(usize, String)>,
+    /// alone, with the variable name it reads (`$.global['local']`, `this['local']`), or `None` when
+    /// the literal does not decode to one exact name.
+    global_bracket: Option<(usize, Option<String>)>,
     /// The offset of the last name read as a property of the global object (`local` in
     /// `$.global.local`, `globalThis.local` or `this.local`).
     global_member: Option<usize>,
