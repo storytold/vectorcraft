@@ -1646,3 +1646,46 @@ fn the_order_revision_follows_what_the_display_order_reads() {
     name_row(&mut app, a, "A");
     assert_ne!(order(&app), closed, "an edit moves it");
 }
+
+/// With a blend and a ruler guide both selected, Delete in the rows deletes both, not only the
+/// blend, and keeps the layer.
+#[test]
+fn delete_with_a_blend_and_a_guide_selected_deletes_both() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let rows = DocLayers::new(&app, app.session.active().unwrap()).selection().layers;
+    assert!(rows.contains(&RowId::Spine(blend)) && rows.contains(&RowId::Guide(0)), "{rows:?}");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend");
+    assert!(doc.ruler_guides().is_empty(), "Delete deletes the guide too");
+    assert!(doc.node(layer).is_some(), "Delete keeps the layer");
+}
+
+/// In isolation mode, Delete Selection with a ruler guide selected and no row highlighted deletes
+/// nothing outside the isolated art: the guide and the art stay.
+#[test]
+fn delete_selection_in_isolation_mode_keeps_a_selected_guide_outside_it() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
+    let a = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let group = NodeId(app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    let _ = app.run("ui.layerDelete", json!({}));
+    let doc = &app.session.active().unwrap().doc;
+    assert_eq!(doc.ruler_guides().len(), 1, "the guide outside the isolated group stays");
+    assert!([layer, group, a, b].iter().all(|id| doc.node(*id).is_some()), "nothing else is deleted");
+}

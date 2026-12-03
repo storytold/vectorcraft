@@ -503,8 +503,14 @@ fn art_drop(st: &DocState, payload: &DropPayload, target: NodeId, position: Laye
 
 /// Delete or Backspace in the rows: the layer, group and object rows and the blends of spine rows
 /// (`ui.layerDelete`, which asks first when a layer among them holds art), else the ruler guides.
+/// Spine rows with guide rows and no other row are the selected blends and guides, which go
+/// together as the trash deletes them (`edit.clear`).
 fn delete_command(rows: &[LayerRowKey<RowId>]) -> Option<(String, Value)> {
     let row_of = |key: &LayerRowKey<RowId>| if let LayerRowKey::Layer(row) = key { Some(*row) } else { None };
+    let kinds = |f: fn(&RowId) -> bool| rows.iter().filter_map(row_of).any(|r| f(&r));
+    if kinds(|r| matches!(r, RowId::Spine(_))) && kinds(|r| matches!(r, RowId::Guide(_))) && !kinds(|r| matches!(r, RowId::Node(_))) {
+        return Some(("edit.clear".into(), json!({})));
+    }
     let node = |r: RowId| if let RowId::Node(id) | RowId::Spine(id) = r { Some(id.0) } else { None };
     let ids: Vec<u64> = rows.iter().filter_map(row_of).filter_map(node).collect();
     if !ids.is_empty() {
