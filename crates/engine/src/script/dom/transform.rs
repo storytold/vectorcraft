@@ -36,13 +36,13 @@ use super::matrix::{self, Matrix};
 use super::{Answer, Coords, Host, Item, arg, atomically, coordinate, edit_item, frame, number, paths, this_item, with_doc};
 
 /// The error for an object on a locked artboard.
-const ON_LOCKED_ARTBOARD: &str = "cannot transform objects on a locked artboard";
+pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot transform objects on a locked artboard";
 
 /// The error for a locked object.
-const LOCKED: &str = "cannot transform locked objects";
+pub(super) const LOCKED: &str = "cannot transform locked objects";
 
 /// The error for a hidden object.
-const HIDDEN: &str = "cannot transform hidden objects";
+pub(super) const HIDDEN: &str = "cannot transform hidden objects";
 
 /// The identity matrix.
 const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];

@@ -473,7 +473,8 @@ fn area_of(m: Affine) -> bool {
 
 /// `matrix = Matrix`: `object.transform` of the image by what takes its pixels to the new matrix.
 /// A matrix with no area, one that puts a corner of the image outside the canvas, or a distorted
-/// image is refused before anything changes; the matrix the image has already changes nothing.
+/// image is refused before anything changes, and so is a locked or hidden image or one on a locked
+/// artboard, as the transform methods refuse them; the matrix the image has already changes nothing.
 fn set_matrix(h: &Host, a: &[Data], cls: &str) -> Answer {
     let item = this_of(h, a, cls)?;
     let m = matrix_value(arg(a, 1))?;
@@ -483,6 +484,22 @@ fn set_matrix(h: &Host, a: &[Data], cls: &str) -> Answer {
         };
         if n.is_distorted_image() {
             return Err(HostError::Error(DISTORTED.into()));
+        }
+        // The transform methods' refusals: a locked or hidden image, one inside a locked or hidden
+        // layer or group, and one on a locked artboard, whether or not the matrix changes.
+        let d = &st.doc;
+        let line = d.ancestry(item.id);
+        let any = |f: fn(&vectorcraft_doc::Node) -> bool| {
+            line.as_ref().is_none_or(|l| l.iter().chain(std::iter::once(&item.id)).any(|i| d.node(*i).is_none_or(f)))
+        };
+        if any(|n| n.locked) {
+            return Err(HostError::Error(format!("{}: {}", super::transform::LOCKED, item.id.0)));
+        }
+        if any(|n| !n.visible) {
+            return Err(HostError::Error(format!("{}: {}", super::transform::HIDDEN, item.id.0)));
+        }
+        if super::on_locked_artboard(h, st, item.id) {
+            return Err(HostError::Error(format!("{}: {}", super::transform::ON_LOCKED_ARTBOARD, item.id.0)));
         }
         let f = frame(st)?;
         let target = Affine::new(match h.dom.coords.get() {
