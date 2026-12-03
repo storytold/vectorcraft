@@ -48,9 +48,6 @@ jobs:
       web-craft-fonts: true
       version: ${{ inputs.version }}
       contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
-      # 0.25.2 skips FreeBSD aarch64 at the maintainer's request: FreeBSD's amd64 and aarch64 lang/rust
-      # packages are out of step. FreeBSD x86_64 is still built.
-      freebsd-architectures: '["x86_64"]'
     secrets:
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
