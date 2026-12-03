@@ -457,8 +457,13 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                 } else {
                     let note = notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default().to_string();
                     if !note.is_empty() && !kept.is_empty() {
-                        kept.insert(0, note.clone());
-                        app.ui.script_print_receipt = Some(note.clone());
+                        if kept.first() == app.ui.script_print_receipt.as_ref() {
+                            kept.remove(0);
+                        }
+                        if !kept.is_empty() {
+                            kept.insert(0, note.clone());
+                            app.ui.script_print_receipt = Some(note.clone());
+                        }
                     }
                     match kept.first().cloned() {
                         Some(first) => io::show_with_notes(app, first, kept),
