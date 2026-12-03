@@ -347,7 +347,7 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
         // undoing it selects them again.
         let mut kept = None;
         if let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid) {
-            kept = Some((st.doc.clone(), st.selection.clone()));
+            kept = Some(st.selection.clone());
             let selection = &mut st.selection;
             if let Some(anchors) = selection.anchors.get_mut(&item.id) {
                 anchors.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.anchors.len()));
@@ -366,12 +366,18 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
             {
                 selection.remove(item.id);
             }
-            if kept.as_ref().is_some_and(|(_, before)| *before == st.selection) {
+            if kept.as_ref().is_some_and(|before| *before == st.selection) {
                 kept = None;
             }
         }
-        edit_item(h, item, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))?;
-        if let Some((doc, selection)) = kept
+        // The document as the edit's step keeps it, read after the switch to it, which can measure
+        // its type again.
+        let doc = super::edit_item_with(h, item, |h| {
+            let doc = h.session.borrow().active().map(|st| st.doc.clone());
+            super::command(h, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))?;
+            Ok(doc)
+        })?;
+        if let Some((doc, selection)) = doc.zip(kept)
             && let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid)
             && let Some(step) = st.history.undo.last_mut().filter(|step| Arc::ptr_eq(&step.doc, &doc))
         {
@@ -2019,6 +2025,31 @@ mod tests {
         assert_eq!(out["log"], json!([1]));
         let id = NodeId(id.as_u64().unwrap());
         let anchors: Vec<(usize, usize)> = s.active().unwrap().selection.anchors.get(&id).map(|a| a.iter().copied().collect()).unwrap_or_default();
+        assert_eq!(anchors, vec![(0, 1), (0, 3)], "the undo puts back the selection the write changed");
+    }
+
+    #[test]
+    fn undoing_a_point_write_in_a_background_document_selects_its_anchors_again() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let text = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Text"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 3]]})).unwrap();
+        let uid = s.active().unwrap().uid;
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let st = s.document_mut(uid).unwrap();
+        let NodeKind::Text(t) = &mut Arc::make_mut(&mut st.doc).node_mut(NodeId(text)).unwrap().kind else { panic!("not a text object") };
+        t.cached_bounds = None;
+        let before_activation = st.doc.clone();
+        let source = "var d; for (var i = 0; i < app.documents.length; i++) { if (app.documents[i].pathItems.length) d = app.documents[i]; } \
+                      d.pathItems[0].setEntirePath([[0, 0], [10, 0], [10, 10]]); app.activeDocument = d; app.undo();";
+        s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+        let id = NodeId(id.as_u64().unwrap());
+        let st = s.documents().iter().find(|d| d.uid == uid).unwrap();
+        assert!(!Arc::ptr_eq(&st.doc, &before_activation));
+        assert!(matches!(&st.doc.node(NodeId(text)).unwrap().kind, NodeKind::Text(t) if t.cached_bounds.is_some()));
+        assert_eq!(st.doc.node(id).and_then(|n| n.path_data()).map(|pd| pd.subpaths[0].anchors.len()), Some(4));
+        let anchors: Vec<(usize, usize)> = st.selection.anchors.get(&id).map(|a| a.iter().copied().collect()).unwrap_or_default();
         assert_eq!(anchors, vec![(0, 1), (0, 3)], "the undo puts back the selection the write changed");
     }
 
