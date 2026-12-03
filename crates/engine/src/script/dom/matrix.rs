@@ -1,9 +1,10 @@
 //! The matrix functions of `app`, as the help pages
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/Matrix/> and
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/Application/> describe them. A matrix is a plain
-//! record with `mValueA`, `mValueB`, `mValueC`, `mValueD`, `mValueTX` and `mValueTY` and the
-//! `typename` `"Matrix"`; each function other than `isEqualMatrix` and `isSingularMatrix` gives a
-//! new record, those two give a boolean, and none changes the records passed to it.
+//! record with the finite numbers `mValueA`, `mValueB`, `mValueC`, `mValueD`, `mValueTX` and
+//! `mValueTY`; a record passed in needs only those six, and each record a function gives also has
+//! the `typename` `"Matrix"`. Each function other than `isEqualMatrix` and `isSingularMatrix` gives
+//! a new record, those two give a boolean, and none changes the records passed to it.
 //!
 //! The record maps a point `(x, y)` to `(a·x + c·y + tx, b·x + d·y + ty)`, as a PDF `cm` matrix
 //! does (ISO 32000-1, 8.3.4), in script coordinates with Y up.
