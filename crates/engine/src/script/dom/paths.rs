@@ -1156,6 +1156,20 @@ pub(super) fn resized_stroke_weight(h: &super::Host, item: Item, percent: f64, c
     Ok(((new_width - width).abs() > 1e-9).then_some(new_width))
 }
 
+/// The largest stroke weight in the path `item`'s own appearance, in points.
+pub(super) fn largest_stroke_weight(h: &super::Host, item: Item) -> std::result::Result<f64, HostError> {
+    read_path(h, item, |_, n, _| {
+        n.appearance
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                vectorcraft_doc::AppearanceItem::Stroke(stroke) => Some(stroke.width),
+                vectorcraft_doc::AppearanceItem::Fill(_) => None,
+            })
+            .fold(0.0, f64::max)
+    })
+}
+
 /// Whether `item` is a path, so [`resized_stroke_weight`] applies to it.
 pub(super) fn is_path(h: &super::Host, item: Item) -> bool {
     with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })))
