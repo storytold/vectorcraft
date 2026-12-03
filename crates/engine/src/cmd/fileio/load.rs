@@ -1160,6 +1160,20 @@ pub(crate) fn size_note(bytes: &[u8]) -> Option<String> {
     (drawn != (w, h)).then(|| format!("an image of {w} × {h} pixels is shown at reduced size"))
 }
 
+/// Whether `bytes` start as a file in a format [`raster_image`] reads, whether or not the rest of
+/// it can be decoded.
+pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
+    super::pcraftread::is_pcraft(bytes)
+        || psdread::is_psd(bytes)
+        || jxlread::is_jxl(bytes)
+        || super::jp2read::is_jpeg2000(bytes)
+        || super::heifread::is_heif(bytes)
+        || super::pxrread::is_pxr(bytes)
+        || craft_image_codecs::detect(bytes).is_some()
+        || super::tgaread::is_targa(bytes)
+        || super::pcxread::is_pcx(bytes)
+}
+
 /// Decode an image's header (and, for formats stored as PNG, its pixels). CMYK TIFFs are kept as
 /// they are, with their ink amounts ([`ImageBlob::cmyk`]), except that ones storing one plane per
 /// ink are written again with their inks together ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]);

@@ -2392,7 +2392,17 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         // Read before it is copied: a file that can't be shown isn't copied.
-        let img = if images.is_empty() { None } else { Some(linked_image(&bytes, Some(&path)).map_err(|e| bad(C, format!("{path}: {e}")))?) };
+        let img = if images.is_empty() {
+            None
+        } else {
+            Some(linked_image(&bytes, Some(&path)).map_err(|e| {
+                // A file in no image format; a damaged image keeps its own error.
+                if s.image_only.get().is_some() && !fileio::is_raster_image(&bytes) && !super::place::dcs::is_dcs(&bytes) {
+                    s.image_only.set(Some(false));
+                }
+                bad(C, format!("{path}: {e}"))
+            })?)
+        };
         // A copy beside the document would point at plate files it can't find there.
         if copy_to.is_some() && img.as_ref().is_some_and(|img| !img.blob.plate_files().is_empty()) {
             return Err(bad(C, format!("{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are")));
