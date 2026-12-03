@@ -3326,6 +3326,9 @@ through `$`:
   deselects only the layer's art (`select.toggle`); the rest of the selection, ruler guides included, stays. A layer
   with nothing to add or deselect runs no command. Each assignment counts the current selection toward the script's
   operation budget, and `true` also counts every node of the layer it looks at, hidden and locked ones included.
+  While an object in the layer is isolated, `true` adds what Select All takes in isolation: the art inside an
+  isolated group, or the isolated object itself. Reading `hasSelectedArtwork` counts each selected object it checks
+  toward the same budget.
   `clipped = true` makes the group's topmost object, which must be a path, a compound path or type, its clipping
   path; `false` releases the mask; the group keeps its id. Changes are refused when the group or its layer is
   hidden or locked, or its artboard is locked, and `true` is also refused when the topmost object is hidden or
