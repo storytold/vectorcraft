@@ -19,8 +19,9 @@
 //! commands may use.
 //!
 //! VectorCraft's own rules, which the help pages do not state:
-//! - `saveAs` without options saves in the format the path's extension names; it writes the file
-//!   at the path as given. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
+//! - `saveAs` without options selects the format from the script's file name before resolving
+//!   symbolic links. A name without a recognized extension uses the document's current format.
+//!   Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
 //!   `exportFile` as PNG24, JPEG or SVG use the defaults a new options object of that class holds.
 //!   `exportFile` adds the format's extension unless the name already ends
 //!   with it (`.png`, `.jpg` or `.jpeg`, `.gif`, `.tif` or `.tiff`, `.svg`, `.svgz`), and writes
@@ -31,8 +32,8 @@
 //!   (`.dxf`) only: `AutoCADExportFileFormat.DWG`, the default, throws an error that says DWG is not
 //!   available. An option an `ExportOptionsAutoCAD` object leaves out takes the default its help page
 //!   gives; `colors`, `rasterFormat`, `unit` and `unitScaleRatio`, which have none there, default to
-//!   true colors, PNG, millimeters and 1. `unitScaleRatio` is the number of drawing units for one
-//!   `unit`, more than 0 and at most 1000.
+//!   true colors, PNG, millimeters and 100. `unitScaleRatio` is a percentage: at 100 one `unit` is
+//!   one drawing unit. It is at least 0.0001 and at most 1000.
 //! - An option the classes here map is applied; a listed option that is not mapped is accepted at
 //!   the default its help page gives and throws an error that says it is not available yet at any
 //!   other value; a property the help pages do not list throws an error that names it, unless it is
@@ -738,10 +739,12 @@ fn autocad_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result:
                 Data::Number(n) if n.is_finite() => *n,
                 _ => return Err(HostError::Type(format!("{what} must be a finite number"))),
             };
-            if !(n > 0.0 && n <= 1000.0) {
-                return Err(HostError::Range(format!("{what} must be more than 0 and at most 1000")));
+            // A percentage: the DXF writer's `scale` is `n / 100`, and its smallest scale (1e-6) is
+            // 0.0001%.
+            if !(0.0001..=1000.0).contains(&n) {
+                return Err(HostError::Range(format!("{what} must be at least 0.0001 and at most 1000")));
             }
-            p.insert("scale".into(), json!(n));
+            p.insert("scale".into(), json!((n / 100.0).max(*vectorcraft_cad::SCALE_RANGE.start())));
         }
         "version" => {
             let version = match pick("AutoCADCompatibility")? {
@@ -878,6 +881,24 @@ pub(super) fn exactly<T>(h: &Host, f: impl FnOnce() -> Result<T, HostError>) -> 
     r
 }
 
+/// Writes each warning in a command's answer `result` to the console after `method`'s name.
+pub(super) fn command_warnings(h: &Host, method: &str, result: &Data) {
+    if let Data::Object(items) = result {
+        for (key, value) in items {
+            let warnings: &[Data] = match (key.as_str(), value) {
+                ("warning", Data::String(_)) => std::slice::from_ref(value),
+                ("warnings", Data::Array(warnings)) => warnings,
+                _ => continue,
+            };
+            for warning in warnings {
+                if let Data::String(warning) = warning {
+                    super::super::each_line(&format!("{method}: {warning}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+                }
+            }
+        }
+    }
+}
+
 /// Runs command `id` with `p` and writes each warning it gives to the console after `method`'s
 /// name, as `app.documents.addDocument` does: what a save or an export leaves out of its file, or
 /// a linked image an open could not read. → the command's answer.
@@ -1006,7 +1027,7 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Error("different horizontalScale and verticalScale are not available yet".into()));
     }
     // A raster file has one pixel per point at 100%, whatever the document's raster effects resolution.
-    // A DXF's `scale` is its drawing units per unit, from `unitScaleRatio`.
+    // A DXF's `scale` is its drawing units per unit, from `unitScaleRatio` divided by 100.
     if !matches!(kind.format, "svg" | "dxf") {
         p.insert("scale".into(), json!(hs / 100.0));
     }
