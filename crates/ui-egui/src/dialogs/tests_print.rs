@@ -814,7 +814,7 @@ fn the_job_asks_the_queue_for_the_driver_paper_chosen() {
     // Without the dialog, the keyword is given as `paper`, and anything else is refused before printing.
     app.run("file.print", json!({"printer": "Card", "paper": "iso_a4_210x297mm"})).unwrap();
     assert_eq!(sent.borrow().last().cloned().flatten().as_deref(), Some("iso_a4_210x297mm"));
-    for bad in [json!("US Letter"), json!(""), json!("a=b"), json!("Letter,Tray1"), json!("Let'ter"), json!("Let\\ter"), json!(4)] {
+    for bad in [json!("US Letter"), json!(""), json!("a=b"), json!("Letter,Tray1"), json!("Let'ter"), json!("Let\\ter"), json!(4), json!(null)] {
         assert!(app.run("file.print", json!({"printer": "Card", "paper": bad})).is_err(), "{bad}");
     }
     assert!(app.run("file.print", json!({"toFile": true, "paper": "Letter"})).is_err());
