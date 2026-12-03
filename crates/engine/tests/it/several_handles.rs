@@ -119,6 +119,23 @@ fn picked_handles_stay_picked_after_they_are_dragged() {
     near(anchor(&s, id, 2).h_in, Point::new(310.0, 170.0));
 }
 
+/// With two handles picked, Cmd/Ctrl held before the press on one of them drags that handle alone
+/// and mirrors its opposite handle; the other picked handle stays where it is.
+#[test]
+fn a_cmd_drag_of_one_of_two_picked_handles_mirrors_its_opposite_handle() {
+    let (mut s, id) = session();
+    click(&mut s, Point::new(180.0, 100.0), Mods::default());
+    click(&mut s, Point::new(300.0, 140.0), shift());
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    drag(&mut s, Point::new(180.0, 100.0), Point::new(180.0, 160.0), cmd);
+    assert_eq!(s.tool_id(), "directSelection");
+    let a = anchor(&s, id, 1);
+    near(a.h_out, Point::new(180.0, 160.0));
+    near(a.h_in, Point::new(20.0, 40.0));
+    assert_eq!(a.kind, AnchorKind::Smooth);
+    near(anchor(&s, id, 2).h_in, Point::new(300.0, 140.0));
+}
+
 /// A Shift-click on a picked handle takes it away, and Escape lets every picked handle go: a drag
 /// then moves only the handle pressed.
 #[test]

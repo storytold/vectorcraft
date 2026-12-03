@@ -1923,9 +1923,10 @@ impl DirectSelectionTool {
         self.state = State::Handle { id, si, ai, out, drag: Some(drag) };
         vec![Action::Preview("path.setHandle".into(), params)]
     }
-    /// A press on the end of the direction handle `(id, si, ai, out)`. Without Shift on one of two or
-    /// more picked handles (`picks`, as they were before the press), a drag moves them all; any
-    /// other press drags that handle alone, as before handles could be picked.
+    /// A press on the end of the direction handle `(id, si, ai, out)`. Without Shift or a mirroring
+    /// Cmd/Ctrl ([`Self::mirrors`]) on one of two or more picked handles (`picks`, as they were
+    /// before the press), a drag moves them all; any other press drags that handle alone, as before
+    /// handles could be picked, so a Cmd/Ctrl drag mirrors its opposite handle.
     fn press_handle(
         &mut self,
         cx: &ToolContext,
@@ -1958,7 +1959,7 @@ impl DirectSelectionTool {
         };
         let handle = (id, (si, ai, out));
         let on = picks.get(&id).is_some_and(|set| set.contains(&handle.1));
-        let several = on && !ev.mods.shift && picks.values().map(BTreeSet::len).sum::<usize>() > 1;
+        let several = on && !ev.mods.shift && !self.mirrors(ev) && picks.values().map(BTreeSet::len).sum::<usize>() > 1;
         let begin = if several {
             let items = picks.iter().flat_map(|(id, set)| set.iter().map(|h| (*id, *h))).collect();
             self.state = State::Handles { handle, from, start: p, items, began: false };
