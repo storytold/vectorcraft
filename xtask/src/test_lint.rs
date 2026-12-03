@@ -2789,7 +2789,8 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
 /// rest of that loop's iteration: one with the loop's `label`, or one without a label that is not
 /// inside a nested `for`, `while` or `loop` body. A labeled `continue` inside a nested loop with the
 /// same label targets that nested loop. Only a `continue` that starts an expression counts, not one
-/// inside a macro's tokens (`stringify!(continue)`) or a raw identifier (`r#continue`). A `break` in
+/// inside the tokens of a macro that does not run them (`stringify!(continue)`) or a raw identifier
+/// (`r#continue`). A `continue` at the start of the body counts. A `break` in
 /// the body already rules out a census hit, so only `continue` is read here.
 fn skips_rest_of_iteration(b: &[u8], open: usize, start: usize, label: Option<&[u8]>) -> bool {
     let label_at = |at: usize| {
@@ -2829,8 +2830,21 @@ fn skips_rest_of_iteration(b: &[u8], open: usize, start: usize, label: Option<&[
             })
             .collect()
     };
+    // Whether `at` sits inside the tokens of a macro that does not run them (`stringify!({ continue; })`).
+    // Other macros (`vec![{ continue; }]`) may run their arguments, so their `continue` still counts.
+    let in_macro = |at: usize| {
+        (open + 1..at).any(|k| {
+            matches!(b[k], b'(' | b'[' | b'{')
+                && matching(b, k).is_some_and(|close| at < close)
+                && b[open + 1..k].trim_ascii_end().strip_suffix(b"!").is_some_and(|h| {
+                    let name = &h[h.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1)..];
+                    matches!(name, b"stringify" | b"concat_idents" | b"macro_rules")
+                })
+        })
+    };
     words(b, b"continue", open + 1, start).into_iter().any(|at| {
-        if !b[open + 1..at].trim_ascii_end().last().is_some_and(|&c| matches!(c, b'{' | b'}' | b';' | b'>')) {
+        // The start of the loop body also starts an expression.
+        if !b[open + 1..at].trim_ascii_end().last().is_none_or(|&c| matches!(c, b'{' | b'}' | b';' | b'>')) || in_macro(at) {
             return false;
         }
         let nested = nested_loops(at);
@@ -10534,6 +10548,21 @@ mod tests {
             census("for _ in &[1] { let _k = stringify!(continue); let r#continue = 1; app.run(c); } assert!(menu(c).is_some());"),
             [],
             "a continue token in a macro or a raw identifier does not skip the call"
+        );
+        assert_eq!(
+            census("for _ in &[1] { let _k = stringify!({ continue; }); app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a continue statement inside a macro's tokens does not skip the call"
+        );
+        assert_eq!(
+            census("for _ in &[1] { let _k = vec![{ if skip { continue; } 0 }]; app.run(c); } assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a continue in a macro argument that runs may skip the call"
+        );
+        assert_eq!(
+            census("for _ in &[1] { continue; app.run(c); } assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a continue at the start of the loop body skips the call"
         );
         assert_eq!(
             census("block_on(((async || app.run(c))())); assert!(menu(c).is_some());"),
