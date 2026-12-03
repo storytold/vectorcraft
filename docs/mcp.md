@@ -3418,8 +3418,9 @@ through `$`:
   `null`, `embedded` is `true` and takes only `true`, and `status` is `RasterLinkState.NODATA`. `transparent` is true
   for an image with an alpha channel or a transparent palette entry. `matrix` is a record of `mValueA` to `mValueTY`
   that maps the image's pixels, row 0 at the top, to script coordinates, and a distorted image has none. Assigning
-  `matrix` runs `object.transform`; a value that is not finite, a matrix with no area and one that puts a corner of
-  the image outside the canvas throw an error with nothing changed. `boundingBox` is the pixel rectangle at one point
+  `matrix` runs `object.transform`, except that a matrix equal to the one `matrix` reads runs no command; a value
+  that is not finite, a matrix with no area, one that puts a corner of the image outside the canvas and one that a
+  nearly singular image cannot reach exactly throw an error with nothing changed. `boundingBox` is the pixel rectangle at one point
   a pixel. `removeAll()` refuses images as `pageItems.removeAll()` refuses objects, and so throws `cannot delete
   objects on a locked artboard` and deletes nothing when an image is on one. Assigning `file` or `matrix` checks the
   item before the value, so a stale item throws `Stale page item` whatever the value. Assigning `matrix` to an `add()`
@@ -11007,7 +11008,8 @@ that category), `name`, `width`/`height`
 rows, spacing, rightToLeft}` (`artboards`, `columns` and `rows` are whole numbers from 1 to 1000, and any other number is an error; `rows` gives a `gridByColumn` layout that many rows, at most one for each artboard, in place of `columns`, and is
 an error with another layout; a preset keeps the rows, and `file.newPresets` lists them as set even when there are
 fewer artboards, until `columns` without `rows`, or another layout, is given; New Document's Columns shows the columns
-the rows give the current number of artboards, and New Document drops the rows when Columns or the layout changes),
+the rows give the current number of artboards, and New Document drops the rows when Columns or the layout changes;
+with neither `columns` nor `rows` set, Columns shows the columns `file.new` lays out: one row of all the artboards in a grid),
 `bleed`, `backgroundContents`, `colorMode`, `rasterEffectsPpi` (1 to 2,400; a saved preset's
 value outside that range is read as the nearer end), `previewMode` and `alignNewObjectsToPixelGrid` (see
 [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
