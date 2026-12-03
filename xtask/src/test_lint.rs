@@ -1296,9 +1296,11 @@ fn calls_at(m: &[u8], from: usize, to: usize) -> Vec<(usize, String, bool)> {
             continue;
         }
         let end = i + m[i..to].iter().take_while(|&&c| is_ident(c)).count();
-        let bang = m.get(end) == Some(&b'!');
-        let after = skip_ws(m, end + usize::from(bang));
-        let after = if bang { after } else { skip_turbofish(m, after) };
+        // Whitespace, a masked comment included, may separate a macro's name from its `!`
+        // (`stringify /* note */ !(…)`); `!=` is an operator.
+        let bang_at = skip_ws(m, end);
+        let bang = m.get(bang_at) == Some(&b'!') && m.get(bang_at + 1) != Some(&b'=');
+        let after = if bang { skip_ws(m, bang_at + 1) } else { skip_turbofish(m, skip_ws(m, end)) };
         if matches!(m.get(after), Some(b'(' | b'[' | b'{')) && (bang || m[after] == b'(') {
             let name = String::from_utf8_lossy(&m[i..end]).into_owned();
             let method = i > 0 && m[i - 1] == b'.';
@@ -2186,7 +2188,7 @@ fn feeds_entry(b: &[u8], pattern: &str, from: usize, to: usize) -> bool {
             continue;
         }
         let Some(end) = closure_params_end(b, at, to) else { continue };
-        let mut until = skip_ws(b, end + 1);
+        let mut until = closure_body_start(b, end, to);
         if b.get(until) == Some(&b'{') {
             until = matching(b, until).unwrap_or(to).min(to);
         } else {
@@ -2370,14 +2372,8 @@ fn feeds_entry(b: &[u8], pattern: &str, from: usize, to: usize) -> bool {
         s.is_empty() || s.starts_with(['"', '\'', '|']) || s.starts_with("move|") || numeric || matches!(s, "true" | "false" | "None")
     };
     // The arguments of `stringify!` are not evaluated, so a call there does not run.
-    let unevaluated: Vec<(usize, usize)> = calls_at(b, from, to)
-        .iter()
-        .filter(|(_, name, _)| name == "stringify!")
-        .filter_map(|(p, name, _)| {
-            let o = skip_ws(b, p + name.len());
-            matching(b, o).map(|c| (o, c))
-        })
-        .collect();
+    let unevaluated: Vec<(usize, usize)> =
+        calls_at(b, from, to).iter().filter(|(_, name, _)| name == "stringify!").filter_map(|&(p, _, _)| macro_args(b, p)).collect();
     (from..to).filter_map(|i| (b[i] == b'(' && i > from).then(|| call_name_end(b, from, i)).flatten().map(|e| (i, e))).any(|(open, name_end)| {
         let mut start = name_end;
         while start > from && is_ident(b[start - 1]) {
@@ -2603,14 +2599,16 @@ fn in_stringify(b: &[u8], from: usize, to: usize, at: usize) -> bool {
 
 /// The brackets around the arguments of each `stringify!` in `b[from..to]`.
 fn stringify_args(b: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
-    calls_at(b, from, to)
-        .into_iter()
-        .filter(|(_, name, _)| name == "stringify!")
-        .filter_map(|(p, name, _)| {
-            let open = skip_ws(b, p + name.len());
-            matching(b, open).map(|close| (open, close))
-        })
-        .collect()
+    calls_at(b, from, to).into_iter().filter(|(_, name, _)| name == "stringify!").filter_map(|(p, _, _)| macro_args(b, p)).collect()
+}
+
+/// The brackets around the arguments of the macro whose name starts at `name` (`stringify!(…)`,
+/// also with whitespace before or after the `!`).
+fn macro_args(b: &[u8], name: usize) -> Option<(usize, usize)> {
+    let end = name + b[name..].iter().take_while(|&&c| is_ident(c)).count();
+    let bang = skip_ws(b, end);
+    let open = (b.get(bang) == Some(&b'!')).then(|| skip_ws(b, bang + 1))?;
+    matching(b, open).map(|close| (open, close))
 }
 
 /// Checks whether `start` runs whenever assertions pass, or may run at all when `may_run` is true.
@@ -2681,6 +2679,8 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
                 return false;
             }
         } else if left_early
+            // A block behind a literal `false` guard (`if false { reset(); }`) never runs.
+            || (may_run && never_runs_guard(prefix))
             || (!may_run
                 && !prefix.ends_with(b"|")
                 && !nested_for
@@ -2915,7 +2915,7 @@ fn closure_params_end(b: &[u8], pipe: usize, to: usize) -> Option<usize> {
                 // A struct pattern follows its path (`Row {`); its braces hold names, labels and `..`.
                 let named = b[pipe + 1..i].trim_ascii_end().last().copied().is_some_and(is_ident);
                 let close = matching(b, i).filter(|&c| c < to && named)?;
-                if b[i + 1..close].iter().any(|c| matches!(c, b'"' | b'=' | b';' | b'{' | b'}')) {
+                if !struct_pattern_braces(b, i, close) {
                     break None;
                 }
                 i = close + 1;
@@ -2923,6 +2923,41 @@ fn closure_params_end(b: &[u8], pipe: usize, to: usize) -> Option<usize> {
             _ => i += 1,
         }
     }
+}
+
+/// Where the body of the closure whose parameter list closes with the `|` at `end` starts. An
+/// explicit return type comes before a block body (`|c: Command| -> Result<(), Error> { … }`).
+fn closure_body_start(b: &[u8], end: usize, to: usize) -> usize {
+    let body = skip_ws(b, end + 1);
+    if !b[body..to.max(body)].starts_with(b"->") {
+        return body;
+    }
+    // Brackets in the return type (`-> [u8; { 1 }]`) hold no body.
+    let mut i = body + 2;
+    while i < to && b[i] != b'{' {
+        i = if matches!(b[i], b'(' | b'[') { matching(b, i).map_or(to, |close| close + 1) } else { i + 1 };
+    }
+    i.min(to)
+}
+
+/// Whether the braces of the struct pattern opening at `open` and closing at `close` hold only names,
+/// labels, `..` and nested struct patterns (`Outer { row: Row { c } }`).
+fn struct_pattern_braces(b: &[u8], open: usize, close: usize) -> bool {
+    let mut i = open + 1;
+    while i < close {
+        match b[i] {
+            b'"' | b'=' | b';' | b'}' => return false,
+            b'{' => {
+                let named = b[open + 1..i].trim_ascii_end().last().copied().is_some_and(is_ident);
+                match matching(b, i).filter(|&c| c < close && named) {
+                    Some(c) if struct_pattern_braces(b, i, c) => i = c + 1,
+                    _ => return false,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
 }
 
 /// The patterns of a closure parameter list `params` without their types: the text of each
@@ -3032,7 +3067,7 @@ fn skips_rest_of_iteration(b: &[u8], open: usize, start: usize, label: Option<&[
         (open + 1..at).any(|k| {
             matches!(b[k], b'(' | b'[' | b'{')
                 && matching(b, k).is_some_and(|close| at < close)
-                && b[open + 1..k].trim_ascii_end().strip_suffix(b"!").is_some_and(|h| {
+                && b[open + 1..k].trim_ascii_end().strip_suffix(b"!").map(<[u8]>::trim_ascii_end).is_some_and(|h| {
                     let name = &h[h.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1)..];
                     matches!(name, b"stringify" | b"concat_idents" | b"macro_rules")
                 })
@@ -3107,7 +3142,7 @@ fn closure_calls(b: &[u8], name: &str, bound: usize, after: usize, to: usize, as
             }
             let Some(close) = matching(b, open) else { return false };
             let next = skip_ws(b, close + 1);
-            let awaited = b[next..].starts_with(b".await") && !b.get(next + 6).copied().is_some_and(is_ident);
+            let awaited = awaits_at(b, next);
             // The future is the whole argument of `block_on` itself, not of a name that ends with it
             // (`discard_block_on`), and not part of a longer expression that may never poll it.
             // Grouping parentheses around the future (`block_on((run()))`) are skipped.
@@ -3267,18 +3302,14 @@ fn exits_before(b: &[u8], open: usize, start: usize, loop_body: bool, definite: 
             && matching(b, open).is_some_and(|close| statement_end(&b[..close], at) < start)
     };
     // The arguments of `stringify!` are not evaluated.
-    let unevaluated: Vec<(usize, usize)> = calls_at(b, open + 1, start)
-        .iter()
-        .filter(|(_, name, _)| name == "stringify!")
-        .filter_map(|(p, name, _)| {
-            let o = skip_ws(b, p + name.len());
-            matching(b, o).map(|c| (o, c))
-        })
-        .collect();
+    let unevaluated: Vec<(usize, usize)> =
+        calls_at(b, open + 1, start).iter().filter(|(_, name, _)| name == "stringify!").filter_map(|&(p, _, _)| macro_args(b, p)).collect();
     let evaluated = |at: usize| !unevaluated.iter().any(|&(o, c)| o < at && at < c);
+    // A raw identifier (`r#return`) names a binding, not the keyword.
+    let keyword = |at: usize| !b[..at].ends_with(b"r#");
     let returns = words(b, b"return", open + 1, start)
         .into_iter()
-        .any(|at| evaluated(at) && !one_expression(at, start) && !nested(at, false) && (!definite || always(at)));
+        .any(|at| keyword(at) && evaluated(at) && !one_expression(at, start) && !nested(at, false) && (!definite || always(at)));
     // A `?` follows an operand: a name, a call or index, or a block expression (`{ prepare() }?`).
     let tries = !definite
         && (open + 2..start).any(|i| {
@@ -3299,9 +3330,9 @@ fn exits_before(b: &[u8], open: usize, start: usize, loop_body: bool, definite: 
         });
     // Without `definite`, [`skips_rest_of_iteration`] reads a `continue`.
     let loops = loop_body
-        && [b"break".as_slice(), b"continue"][..if definite { 2 } else { 1 }]
-            .iter()
-            .any(|kw| words(b, kw, open + 1, start).into_iter().any(|at| evaluated(at) && !nested(at, true) && (!definite || always(at))));
+        && [b"break".as_slice(), b"continue"][..if definite { 2 } else { 1 }].iter().any(|kw| {
+            words(b, kw, open + 1, start).into_iter().any(|at| keyword(at) && evaluated(at) && !nested(at, true) && (!definite || always(at)))
+        });
     if loop_body { loops } else { returns || tries }
 }
 
@@ -3319,19 +3350,45 @@ fn declared_in(b: &[u8], body: usize, start: usize, name: &str) -> bool {
 /// literal `lit` (`false && …`, `true || …`), which decides the operator without its right side.
 fn literal_operand(b: &[u8], stmt: usize, op: usize, lit: &[u8]) -> bool {
     let left = b[stmt..op].trim_ascii_end();
-    let Some(rest) = left.strip_suffix(lit) else { return false };
-    if rest.last().copied().is_some_and(is_ident) {
-        return false;
+    // Parentheses around the literal group it (`(false) && …`); `(ready && true)` stays compound.
+    let grouped = || {
+        left.len()
+            .checked_sub(1)
+            .filter(|&close| left[close] == b')')
+            .and_then(|close| (0..close).rev().find(|&o| left[o] == b'(' && matching(left, o) == Some(close)))
+            .filter(|&open| ungrouped(&left[open..]) == lit)
+            .map(|open| &left[..open])
+    };
+    left.strip_suffix(lit).or_else(grouped).filter(|rest| !rest.last().copied().is_some_and(is_ident)).is_some_and(|rest| {
+        let rest = rest.trim_ascii_end();
+        match rest.last() {
+            None | Some(b'(' | b'{' | b',' | b';') => true,
+            Some(b'=') => !matches!(rest.get(rest.len().wrapping_sub(2)), Some(b'=' | b'!' | b'<' | b'>')),
+            // `a && true || …` has `a && true` as its left operand, while `a && false && …` is still false.
+            Some(b'&') => lit == b"false" && rest.ends_with(b"&&"),
+            Some(b'|') => rest.ends_with(b"||"),
+            _ => false,
+        }
+    })
+}
+
+/// Whether `prefix`, the text of a statement before a block's `{`, is `if false`, `else if false` or
+/// `while false`, also with parentheses around the literal: the block never runs.
+fn never_runs_guard(prefix: &[u8]) -> bool {
+    fn keyword<'a>(text: &'a [u8], kw: &[u8]) -> Option<&'a [u8]> {
+        text.strip_prefix(kw).filter(|rest| !rest.first().copied().is_some_and(is_ident))
     }
-    let rest = rest.trim_ascii_end();
-    match rest.last() {
-        None | Some(b'(' | b'{' | b',' | b';') => true,
-        Some(b'=') => !matches!(rest.get(rest.len().wrapping_sub(2)), Some(b'=' | b'!' | b'<' | b'>')),
-        // `a && true || …` has `a && true` as its left operand, while `a && false && …` is still false.
-        Some(b'&') => lit == b"false" && rest.ends_with(b"&&"),
-        Some(b'|') => rest.ends_with(b"||"),
-        _ => false,
+    let prefix = keyword(prefix, b"else").map_or(prefix, <[u8]>::trim_ascii_start);
+    keyword(prefix, b"if").or_else(|| keyword(prefix, b"while")).is_some_and(|cond| ungrouped(cond) == b"false")
+}
+
+/// `text` without the balanced parentheses that wrap all of it (`((false))` gives `false`).
+fn ungrouped(mut text: &[u8]) -> &[u8] {
+    text = text.trim_ascii();
+    while text.first() == Some(&b'(') && matching(text, 0) == Some(text.len() - 1) {
+        text = text[1..text.len() - 1].trim_ascii();
     }
+    text
 }
 
 /// Whether `head`, the text before a closure's parameters, ends with a call to `drop`, which
@@ -3369,7 +3426,16 @@ fn polled_in_place(b: &[u8], from: usize, kw: usize, open: usize) -> bool {
         before = from + b[from..before - 1].trim_ascii_end().len();
     }
     let next = skip_ws(b, close + 1);
-    (b[next..].starts_with(b".await") && !b.get(next + 6).copied().is_some_and(is_ident)) || passed_to_block_on(b, start, close + 1)
+    awaits_at(b, next) || passed_to_block_on(b, start, close + 1)
+}
+
+/// Whether `.await` starts at `at`, with optional whitespace or a masked comment between the `.`
+/// and the keyword (`. /* poll */ await`), and not `.awaited`.
+fn awaits_at(b: &[u8], at: usize) -> bool {
+    b.get(at) == Some(&b'.') && {
+        let kw = skip_ws(b, at + 1);
+        b[kw..].starts_with(b"await") && !b.get(kw + 5).copied().is_some_and(is_ident)
+    }
 }
 
 /// Where the body of the innermost move closure around `start` that captures `name` ends: neither
@@ -3379,7 +3445,7 @@ fn move_closure_copy_end(b: &[u8], from: usize, to: usize, start: usize, name: &
     words(b, b"move", from, start).into_iter().rev().find_map(|at| {
         let pipe = Some(skip_ws(b, at + 4)).filter(|&pipe| b.get(pipe) == Some(&b'|'))?;
         let end = (pipe + 1..to).find(|&i| b[i] == b'|')?;
-        let body = skip_ws(b, end + 1);
+        let body = closure_body_start(b, end, to);
         let mut until = body;
         if b.get(body) == Some(&b'{') {
             until = matching(b, body).unwrap_or(to).min(to);
@@ -3413,7 +3479,16 @@ fn in_uncalled_closure(b: &[u8], from: usize, to: usize, start: usize, active: &
             b'(' | b'[' if depth > 0 => depth -= 1,
             b'{' if depth > 0 => depth -= 1,
             b'{' => {
-                let Some(params) = b[from..i].trim_ascii_end().strip_suffix(b"|") else { continue };
+                // A return type may follow the parameters (`|| -> () { … }`), but not a statement
+                // after an earlier closure (`|| -> () {}; {`).
+                let head = b[from..i].trim_ascii_end();
+                let head = match head.iter().rposition(|&c| c == b'|') {
+                    Some(p) if head[p + 1..].trim_ascii_start().starts_with(b"->") && !head[p + 1..].iter().any(|c| matches!(c, b'{' | b'}')) => {
+                        &head[..=p]
+                    }
+                    _ => head,
+                };
+                let Some(params) = head.strip_suffix(b"|") else { continue };
                 let Some(pipe) = params.iter().rposition(|&c| c == b'|') else { continue };
                 let text = String::from_utf8_lossy(params[..pipe].trim_ascii_end());
                 let (head, asynchronous) = strip_closure_keywords(&text);
@@ -5684,8 +5759,12 @@ fn polls_or_releases(m: &[u8], at: usize, imports: Imports) -> bool {
         .iter()
         .filter(|(_, name, _)| name == "stringify!" || name == "sleep" || LOG_MACROS.contains(&name.as_str()))
         .filter_map(|(p, name, _)| {
-            let o = skip_ws(m, p + name.len());
-            matching(m, o).map(|c| (o, c))
+            if name.ends_with('!') {
+                macro_args(m, *p)
+            } else {
+                let o = skip_ws(m, p + name.len());
+                matching(m, o).map(|c| (o, c))
+            }
         })
         .collect();
     let before = |p: usize| m[..p].trim_ascii_end();
@@ -11601,6 +11680,40 @@ mod tests {
     }
 
     #[test]
+    fn census_skips_writes_behind_literal_guards() {
+        let loop_of = |body: &str| format!("#[test]\nfn t() {{\n    let mut app = app();\n    for c in COMMANDS {{\n        {body}\n    }}\n}}\n");
+        let census = |body: &str| hits(&loop_of(body)).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        assert_eq!(
+            census(
+                "let mut input = c; let mut reset = || { input = fallback(); }; if false { reset(); } app.run(input); assert!(menu(c).is_some());"
+            ),
+            [],
+            "a block behind if false never runs the reset"
+        );
+        assert_eq!(
+            census(
+                "let mut input = c; let mut reset = || { input = fallback(); }; if ready { reset(); } app.run(input); assert!(menu(c).is_some());"
+            ),
+            [(2, "census")],
+            "a block behind an unknown guard may run the reset"
+        );
+        assert_eq!(
+            census(
+                "let mut input = c; let mut reset = || { input = fallback(); }; (false) && { reset(); true }; app.run(input); assert!(menu(c).is_some());"
+            ),
+            [],
+            "a parenthesized literal false left of && never runs the reset"
+        );
+        assert_eq!(
+            census(
+                "let mut input = c; let mut reset = || { input = fallback(); }; (ready && true) || { reset(); true }; app.run(input); assert!(menu(c).is_some());"
+            ),
+            [(2, "census")],
+            "a parenthesized compound operand is not the literal true"
+        );
+    }
+
+    #[test]
     fn census_exits_count_match_alternatives_and_skip_stringify() {
         let loop_of = |body: &str| format!("#[test]\nfn t() {{\n    let mut app = app();\n    for c in COMMANDS {{\n        {body}\n    }}\n}}\n");
         let census = |body: &str| hits(&loop_of(body)).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
@@ -11669,6 +11782,46 @@ mod tests {
             census("let run = |c::Row { offset }| { render(c, offset); }; run(fallback()); assert!(menu(c).is_some());"),
             [],
             "a path segment in a closure's struct pattern does not bind the name"
+        );
+        assert_eq!(
+            census("let run = |Outer { row: Row { c } }| { render(c, offset); }; run(fallback()); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a nested struct pattern in closure parameters shadows the entry"
+        );
+        assert_eq!(
+            census("let run = |c: Command| -> Result<(), Error> { render(c, offset); Ok(()) }; run(fallback()); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a closure parameter shadows the entry through an explicit return type"
+        );
+        assert_eq!(
+            census("let _ = stringify /* note */ !(verify_entry(c)); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "whitespace between stringify and its ! still leaves the arguments unevaluated"
+        );
+        assert_eq!(
+            census("block_on(async { let r#return = 0; consume(r#return); app.run(c); }); assert!(menu(c).is_some());"),
+            [],
+            "a raw identifier r#return is not an exit"
+        );
+        assert_eq!(
+            census("(async { app.run(c); }). /* poll */ await; assert!(menu(c).is_some());"),
+            [],
+            "an await after a masked comment polls the block"
+        );
+        assert_eq!(
+            census("block_on(async { let _saved = || -> () { prepare(); app.run(c); }; }); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an uncalled closure with a return type does not run its body"
+        );
+        assert_eq!(
+            census("let _saved = || -> () {}; { app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a block after an uncalled closure with a return type is not its body"
+        );
+        assert_eq!(
+            census("let run = |c: Command| -> [u8; { 1 }] { render(c, offset); [0] }; run(fallback()); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a brace inside a closure's return type does not end the parameter's shadow"
         );
         assert_eq!(
             census(
