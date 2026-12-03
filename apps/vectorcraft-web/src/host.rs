@@ -160,7 +160,10 @@ mod bridge {
             }
             let (Some(name), FileData::Bytes(array)) = (name, data) else { return };
             // Copied before the inbox is locked: the lock is never held across a call into the page.
-            let Some(bytes) = super::copied(array.length() as usize, |into| array.copy_to(into)) else {
+            // Exactly the length the size check passed (at most MAX_OPEN_BYTES), whatever the view
+            // reports by the time it is copied.
+            let len = size as usize;
+            let Some(bytes) = super::copied(len, |into| array.subarray(0, len as u32).copy_to(into)) else {
                 let why = format!("{name}: VectorCraft hasn't the memory for its {size} bytes");
                 log::warn!("vectorcraft-web: {why}");
                 self.post_failed(&why);
