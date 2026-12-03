@@ -99,9 +99,12 @@ use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_kept, command_
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
 mod clipboard;
+mod colors;
+mod defaults;
 mod images;
 pub(super) mod layers;
 mod matrix;
+mod paths;
 pub mod preferences;
 mod print;
 mod save_open;
@@ -110,6 +113,9 @@ mod text;
 mod tracing;
 mod transform;
 mod variables;
+
+#[cfg(test)]
+pub(crate) use paths::POINT_LOOKS;
 
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
@@ -123,13 +129,6 @@ pub(super) fn before_command(h: &Host, id: &str) -> Option<(u64, Vec<crate::doc:
 pub(super) fn after_command(h: &Host, before: Option<(u64, Vec<crate::doc::DataSet>)>) {
     variables::after_command(h, before);
 }
-
-mod colors;
-mod defaults;
-mod paths;
-
-#[cfg(test)]
-pub(crate) use paths::POINT_LOOKS;
 
 /// The error for a member read or called with no document open.
 pub const NO_ACTIVE_DOCUMENT: &str = "No active document";
@@ -218,9 +217,6 @@ pub(super) struct State {
     /// Each path whose points the run read, as the run last saw it, by document uid and then path
     /// id ([`paths`]).
     point_nodes: RefCell<std::collections::HashMap<u64, std::collections::HashMap<u64, Arc<crate::doc::Node>>>>,
-    /// The path whose points the object model is writing with `path.setAnchors`, the only path
-    /// that command changes ([`paths`]).
-    one_path: Cell<Option<Item>>,
     /// Each document, by uid, as it was when the run last looked at all the paths in it whose
     /// points it read ([`paths`]).
     point_docs: RefCell<std::collections::HashMap<u64, Arc<Document>>>,
@@ -292,11 +288,13 @@ impl State {
 /// Runs `f`, whose commands are kept together or put back together: when `f` fails, every
 /// document, the selection and the undo histories are as they were before it, with no undo step
 /// and no change to the document's saved state, and the growth its commands were charged is not
-/// counted.
+/// counted. Point changes that wait in [`State`] are written first, so a failure in `f` does not
+/// put them back.
 fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
     if h.dom.saving.get() {
         return f(h);
     }
+    flush(h)?;
     let save = Savepoint::take(&mut h.session.borrow_mut(), "edit.duplicate");
     let styles = text::styles::mark(h);
     let mark = h.growth_mark();

@@ -47,6 +47,17 @@ fn sizes(s: &Session, id: NodeId) -> Vec<(String, f64)> {
 }
 
 #[test]
+fn character_color_attributes_reflect_as_color() {
+    let (mut s, _) = doc_with("color");
+    let out = log(
+        &mut s,
+        "var a = app.activeDocument.textFrames[0].textRange.characterAttributes;\
+         vc.log(a.reflect.find('fillColor').dataType); vc.log(a.reflect.find('strokeColor').dataType);",
+    );
+    assert_eq!(out, [json!("Color"), json!("Color")]);
+}
+
+#[test]
 fn text_frames_add_point_area_and_path_type() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -254,6 +265,131 @@ fn setting_the_value_a_range_has_records_no_undo_step() {
          t.contents = t.contents; r.paragraphAttributes.leftIndent = 0; r.characters[0].characterAttributes.size = 12;",
     );
     assert_eq!(undo_steps(&s), before);
+}
+
+fn paints(s: &Session, id: NodeId) -> Vec<(String, Paint, Paint, f64)> {
+    match &s.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t.runs.iter().map(|r| (r.text.clone(), r.style.fill.clone(), r.style.stroke.clone(), r.style.stroke_width)).collect(),
+        _ => panic!("not text"),
+    }
+}
+
+#[test]
+fn character_attributes_paint_only_their_own_characters() {
+    let (mut s, id) = doc_with("abc");
+    let before = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var r = app.activeDocument.textFrames[0].textRange, b = r.characters[1].characterAttributes;\
+         var red = new RGBColor(); red.red = 255; b.fillColor = red;\
+         var k = new CMYKColor(); k.black = 100; b.strokeColor = k; b.strokeWeight = 2;\
+         vc.log([b.fillColor.typename, b.fillColor.red, b.strokeColor.typename, b.strokeColor.black, b.strokeWeight]);\
+         vc.log([r.characters[0].fillColor.red, r.characters[0].strokeColor.typename]);",
+    );
+    let n = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
+    assert_eq!((out[0][0].as_str(), out[0][2].as_str()), (Some("RGBColor"), Some("CMYKColor")), "{out:?}");
+    assert_eq!((n(&out[0][1]), n(&out[0][3]), n(&out[0][4])), (255.0, 100.0, 2.0), "the paint reads back as given");
+    assert_ne!(n(&out[1][0]), 255.0, "the first character keeps its fill");
+    assert_eq!(out[1][1], json!("NoColor"), "the first character keeps no stroke");
+    let runs = paints(&s, id);
+    let b = runs.iter().find(|r| r.0 == "b").expect("b is a run of its own");
+    assert_eq!(b.1, Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    assert_eq!(b.2, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+    assert!(b.3 > 1.0);
+    assert!(runs.iter().filter(|r| r.0 != "b").all(|r| r.1 != b.1 && r.2 == Paint::None), "{runs:?}");
+    assert!(undo_steps(&s) > before);
+
+    let steps = undo_steps(&s);
+    log(&mut s, "var b = app.activeDocument.textFrames[0].textRange.characters[1]; b.fillColor = b.fillColor; b.strokeWeight = b.strokeWeight;");
+    assert_eq!(undo_steps(&s), steps, "setting the paint a range has records no undo step");
+    log(&mut s, "app.activeDocument.textFrames[0].textRange.characters[1].strokeColor = new NoColor();");
+    assert!(paints(&s, id).iter().all(|r| r.2 == Paint::None), "a NoColor takes the stroke away");
+}
+
+#[test]
+fn stroke_weight_reads_back_in_document_points_on_scaled_type() {
+    let (mut s, id) = doc_with("abc");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let out = log(&mut s, "var r = app.activeDocument.textFrames[0].textRange; r.strokeWeight = 2; vc.log(r.strokeWeight);");
+    assert!((out[0].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-9, "{out:?}");
+    let stored = paints(&s, id)[0].3;
+    assert!(stored < 2.0, "the type's own scale draws the stored width wider: {stored}");
+    let steps = undo_steps(&s);
+    log(&mut s, "var r = app.activeDocument.textFrames[0].textRange; r.strokeWeight = r.strokeWeight;");
+    assert_eq!(undo_steps(&s), steps, "the weight read back is the weight it has");
+}
+
+#[test]
+fn bad_text_paint_is_refused_without_a_change() {
+    let (mut s, id) = doc_with("abc");
+    let before = undo_steps(&s);
+    let runs = paints(&s, id);
+    for (src, want) in [
+        ("r.fillColor = 'red';", "fillColor must be a color object"),
+        ("var c = new RGBColor(); c.red = 300; r.strokeColor = c;", "RGBColor.red"),
+        ("r.fillColor = new GradientColor();", "not available yet"),
+        ("r.strokeWeight = -1;", "strokeWeight must be from 0 to 1000"),
+        ("r.characterAttributes.strokeWeight = 'thick';", "strokeWeight must be a finite number"),
+    ] {
+        let e = failure(&mut s, &format!("var r = app.activeDocument.textFrames[0].textRange; {src}"));
+        assert!(e.contains(want), "{src}: {e}");
+    }
+    assert_eq!(undo_steps(&s), before);
+    assert_eq!(paints(&s, id), runs);
+}
+
+#[test]
+fn hidden_or_locked_type_is_not_edited() {
+    let state = |s: &Session, id: NodeId| match &s.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => (paints(s, id), plain(s, id), sizes(s, id), t.para_at(0).justify),
+        _ => panic!("not text"),
+    };
+    for hide in ["t.locked = true;", "t.hidden = true;"] {
+        for edit in [
+            "r.characters[1].fillColor = red;",
+            "r.size = 30;",
+            "r.contents = 'xyz';",
+            "r.characters.add('!');",
+            "r.justification = Justification.CENTER;",
+            "var b = app.activeDocument.characterStyles.add('Big'); b.characterAttributes.size = 30; b.applyTo(r);",
+            "var b = app.activeDocument.characterStyles.add('Big'); b.characterAttributes.size = 30; b.applyTo(t);",
+            "var c = app.activeDocument.paragraphStyles.add('C'); c.paragraphAttributes.justification = Justification.CENTER; c.applyTo(r);",
+        ] {
+            // Each case starts from a fresh frame, so the hidden cases test a frame that is only hidden.
+            let (mut s, id) = doc_with("abc");
+            let before = state(&s, id);
+            let e = failure(
+                &mut s,
+                &format!("var t = app.activeDocument.textFrames[0], r = t.textRange, red = new RGBColor(); red.red = 255; {hide} {edit}"),
+            );
+            assert!(e.contains("Cannot edit TextFrame"), "{hide} {edit}: {e}");
+            assert_eq!(state(&s, id), before, "{hide} {edit}");
+        }
+    }
+}
+
+#[test]
+fn text_added_after_a_range_ending_inside_a_character_goes_after_that_character() {
+    let (mut s, id) = doc_with("abc");
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0]; t.contents = '\\uD83D\\uDE00X'; var r = t.textRange; r.length = 1;\
+         var x = t.characters.add('!', r); vc.log([x.contents, r.contents]);",
+    );
+    assert_eq!(plain(&s, id), "\u{1F600}!X");
+    // Setting `length` to 1 moves the end out to the end of the emoji, and text added at a range's
+    // end joins the range.
+    assert_eq!(out, vec![json!(["!", "\u{1F600}!"])]);
+    // An empty range there sits after the character too, and styling it changes nothing.
+    let runs = paints(&s, id);
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0]; var r = t.textRange; r.length = 1;\
+         var e = t.characters.add('', r), red = new RGBColor(); red.red = 255; e.fillColor = red; vc.log(e.length);",
+    );
+    assert_eq!(out, vec![json!(0)]);
+    assert_eq!(paints(&s, id), runs);
 }
 
 #[test]
@@ -469,7 +605,7 @@ fn text_fonts_list_and_assign_fonts_by_name() {
         &format!(
             "var f = app.textFonts, m = '';\
              try {{ f.getByName('No Such Font Anywhere'); }} catch (e) {{ m = e.message; }} vc.log(m);\
-             try {{ f.index('No Such Font Anywhere'); }} catch (e) {{ m = e.message; }} vc.log(m);\
+             m = ''; try {{ f.index('No Such Font Anywhere'); }} catch (e) {{ m = e.message; }} vc.log(m);\
              vc.log(f.length > 0); var r = app.activeDocument.textFrames[0].textRange, k = f[{pos}];\
              vc.log([k.family, k.style]); r.textFont = k; vc.log(r.textFont.family === k.family && r.textFont.style === k.style);\
              vc.log(f.getByName(k.family + ' ' + k.style).family === k.family); vc.log(f[f.length] === undefined);"
@@ -551,7 +687,7 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
     }
     // Empty contents add nothing; bad arguments throw before anything changes.
     let (mut s, id) = doc_with("ab");
-    s.execute("text.create", &json!({"x": 20, "y": 200, "text": "other", "size": 12})).unwrap();
+    let other = NodeId(s.execute("text.create", &json!({"x": 20, "y": 200, "text": "other", "size": 12})).unwrap()["id"].as_u64().unwrap());
     let before = undo_steps(&s);
     // `textFrames` lists the topmost first, so the newer "other" is [0].
     let out = log(&mut s, "var n = app.activeDocument.textFrames[0].words.add(''); vc.log([n.length, n.start]);");
@@ -567,7 +703,62 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
         assert!(e.contains(want), "{call}: {e}");
     }
     assert_eq!(undo_steps(&s), before);
+    assert_eq!(plain(&s, other), "other");
     assert_eq!(plain(&s, id), "ab");
+    // A range of a frame that was removed is stale, not of the wrong class.
+    let e = failure(&mut s, "var f = app.activeDocument.textFrames, b = f[0], a = f[1], r = b.textRange; b.remove(); a.characters.add('x', r);");
+    assert!(e.contains("Stale text range"), "{e}");
+    assert_eq!(plain(&s, id), "ab");
+}
+
+/// Type on a locked artboard, and a hidden or locked path given to `areaText` or `pathText`, are
+/// not changed.
+#[test]
+fn protected_type_and_paths_are_not_converted_or_edited() {
+    let (mut s, id) = doc_with("abc");
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    for edit in ["t.contents = 'xyz';", "t.textRange.size = 30;", "t.createOutline();", "t.convertPointObjectToAreaObject();"] {
+        let e = failure(&mut s, &format!("var t = app.activeDocument.textFrames[0]; {edit}"));
+        assert!(e.contains("Cannot edit TextFrame") && e.contains("locked artboard"), "{edit}: {e}");
+    }
+    assert_eq!(plain(&s, id), "abc");
+    assert_eq!(undo_steps(&s), steps);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("path.create", &json!({"anchors": [{"x": 20, "y": 200}, {"x": 300, "y": 220}], "closed": false})).unwrap();
+    for (hide, call) in [("p.locked = true;", "areaText(p)"), ("p.hidden = true;", "pathText(p)")] {
+        let e = failure(&mut s, &format!("var d = app.activeDocument, p = d.pathItems[0]; {hide} d.textFrames.{call};"));
+        assert!(e.contains("Cannot edit PathItem"), "{call}: {e}");
+        assert_eq!(log(&mut s, "var d = app.activeDocument; vc.log([d.pathItems.length, d.textFrames.length]);"), vec![json!([1, 0])]);
+    }
+}
+
+/// Type on a locked artboard stays: `removeAll()` throws and deletes nothing, as
+/// `pathItems.removeAll()` does.
+#[test]
+fn text_frames_remove_all_refuses_type_on_a_locked_artboard() {
+    let (mut s, id) = doc_with("ab");
+    let lock = |s: &mut Session, locked: bool| {
+        s.edit("Lock Artboard", |d, _| {
+            d.artboards[0].locked = locked;
+            Ok(())
+        })
+        .unwrap();
+    };
+    lock(&mut s, true);
+    let steps = undo_steps(&s);
+    let e = failure(&mut s, "app.activeDocument.textFrames.removeAll();");
+    assert!(e.contains("cannot delete objects on a locked artboard") && e.contains(&id.0.to_string()), "{e}");
+    assert_eq!(plain(&s, id), "ab");
+    assert_eq!(undo_steps(&s), steps);
+    lock(&mut s, false);
+    log(&mut s, "app.activeDocument.textFrames.removeAll();");
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.textFrames.length);"), vec![json!(0)]);
 }
 
 #[test]
