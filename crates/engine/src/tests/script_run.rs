@@ -182,6 +182,7 @@ fn failed_script_report_keeps_message_and_adds_origin() {
         ("throw new Error('invalid array length');", "thrown", "Error: invalid array length", "script"),
         ("throw new RangeError('invalid array length');", "thrown", "RangeError: invalid array length", "script"),
         ("throw 'invalid array length';", "thrown", "invalid array length", "script"),
+        // Names the app's own reference errors give a hint for: a script's own text keeps none.
         ("throw 'ReferenceError: BridgeTalk is not defined';", "thrown", "ReferenceError: BridgeTalk is not defined", "script"),
         ("throw new ReferenceError('BridgeTalk is not defined');", "thrown", "ReferenceError: BridgeTalk is not defined", "script"),
         ("throw 'ReferenceError: Window is not defined';", "thrown", "ReferenceError: Window is not defined", "script"),
@@ -402,6 +403,60 @@ fn a_js_script_reads_object_literal_extensions_and_function_names_and_a_jsx_scri
     assert_eq!(legacy["log"], json!([false]), "{legacy}");
     // Script text given without a file keeps the ExtendScript language.
     assert!(run(&mut s, "var a = 1; var o = { a };").unwrap_err().to_string().contains("SyntaxError"));
+}
+
+#[test]
+fn a_js_script_has_proxy_and_reflect_and_a_jsx_script_does_not() {
+    let dir = fresh_folder("proxy");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        json!({"path": p.to_string_lossy()})
+    };
+    let mut s = two_docs();
+    let names = "vc.log(typeof Proxy + ' ' + typeof Reflect);";
+    let modern = s.execute("script.run", &write("names.js", names)).unwrap();
+    assert_eq!(modern["log"], json!(["function object"]), "{modern}");
+    let legacy = s.execute("script.run", &write("names.jsx", names)).unwrap();
+    assert_eq!(legacy["log"], json!(["undefined undefined"]), "{legacy}");
+    assert_eq!(run(&mut s, names).unwrap()["log"], json!(["undefined undefined"]));
+    // A proxy given to the app is refused by name, and its traps do not run.
+    let given = "var ran = false;\nvar p = new Proxy({}, { ownKeys: function () { ran = true; return []; } });\n\
+                 try { vc.run('document.list', p); } catch (e) { vc.log(e.name + ': ' + e.message); }\nvc.log(ran);";
+    let r = s.execute("script.run", &write("given.js", given)).unwrap();
+    let log = r["log"].as_array().unwrap();
+    assert!(log[0].as_str().is_some_and(|m| m.starts_with("TypeError") && m.contains("is a proxy")), "{r}");
+    assert_eq!(log[1], json!(false), "{r}");
+    // An engine that `#targetengine` keeps gets both at its first `.js` run, after a `.jsx` one.
+    let kept = format!("#targetengine proxykept\n{names}");
+    let first = s.execute("script.run", &write("kept.jsx", &kept)).unwrap();
+    assert_eq!(first["log"], json!(["undefined undefined"]), "{first}");
+    let second = s.execute("script.run", &write("kept.js", &kept)).unwrap();
+    assert_eq!(second["log"], json!(["function object"]), "{second}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_js_script_runs_async_functions_and_a_jsx_script_does_not_read_them() {
+    let dir = fresh_folder("es2017");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let mut s = two_docs();
+    let path = |p: &str| json!({"path": p});
+    let src = "async function twice(p) { return 2 * await p; }\nvar half = async x => x / 2;\n\
+               twice(Promise.resolve(3)).then(function (v) { vc.log(v); });\n\
+               (async function () { try { await Promise.reject(new Error('no')); } catch (e) { vc.log(await half(8) + e.message); } })();\n\
+               vc.log('sync');\n";
+    let r = s.execute("script.run", &path(&write("async.js", src))).unwrap();
+    assert_eq!(r["log"], json!(["sync", 6, "4no"]), "{r}");
+    for (name, text) in [("async.jsx", "async function f() {}"), ("arrow.jsx", "var f = async x => x;")] {
+        let e = s.execute("script.run", &path(&write(name, text))).unwrap_err().to_string();
+        assert!(e.contains("SyntaxError"), "{name}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

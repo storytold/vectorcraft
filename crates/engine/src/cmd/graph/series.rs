@@ -1113,7 +1113,7 @@ fn redrawn_on_dark(n: &Node, g: &GraphSpec) -> Option<HashMap<NodeId, bool>> {
 /// on, which lies inside its wedge: the wedge holding it of the series the label names (the nearest one when none holds
 /// it), or of any series when the label names none. When the wedges of the series a label names are all dark or all
 /// light, the label's place does not matter.
-fn legend_on_dark(n: &Node, g: &GraphSpec) -> HashMap<NodeId, bool> {
+pub(super) fn legend_on_dark(n: &Node, g: &GraphSpec) -> HashMap<NodeId, bool> {
     wedge_contrast(&legend_labels(n), &pie_wedges(n), g)
 }
 
@@ -1132,6 +1132,28 @@ fn label_anchor(text: &vectorcraft_doc::TextObject, name: &str, g: &GraphSpec, l
         _ => lines.len().saturating_sub(1) as f64 * ls * 1.2 / 2.0,
     };
     text.xf * vectorcraft_geom::Point::new(0.0, middle - ls * 0.35)
+}
+
+/// Most wedges [`wedge_contrast`] measures for one pie's legend labels together.
+const WEDGE_MEASUREMENTS: usize = 1 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// The limit [`wedge_budget`] gives on this thread: [`WEDGE_MEASUREMENTS`] unless a test sets a lower one, so that a
+    /// test of the limit uses a small pie.
+    pub(super) static WEDGE_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(WEDGE_MEASUREMENTS) };
+}
+
+/// Most wedges [`wedge_contrast`] measures: [`WEDGE_MEASUREMENTS`].
+#[cfg(not(test))]
+fn wedge_budget() -> usize {
+    WEDGE_MEASUREMENTS
+}
+
+/// Most wedges [`wedge_contrast`] measures: [`WEDGE_MEASUREMENTS`], or the lower limit a test set in [`WEDGE_BUDGET`].
+#[cfg(test)]
+fn wedge_budget() -> usize {
+    WEDGE_BUDGET.with(std::cell::Cell::get)
 }
 
 /// [`legend_on_dark`] for legend labels `legend` of a pie of spec `g` with wedges `wedges`.
@@ -1164,7 +1186,7 @@ fn wedge_contrast(legend: &[&Node], wedges: &[Wedge], g: &GraphSpec) -> HashMap<
     let ls = label_size(&g.label_styles, Role::Legend);
     // The search for the nearest wedge looks at this many wedges in all; past it, a label takes the contrast most of the
     // wedges of its series show.
-    let mut budget: usize = 1 << 20;
+    let mut budget = wedge_budget();
     for t in legend {
         let NodeKind::Text(text) = &t.kind else { continue };
         let id = t.id;

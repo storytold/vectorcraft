@@ -1697,4 +1697,99 @@ mod tests {
         let b3d = box3d(r, 30.0, 35.0, 0.0, true, true, true);
         assert!(!b3d.subpaths.is_empty() && b3d.subpaths.iter().all(|s| s.closed && s.anchors.len() == 4));
     }
+
+    /// Rounded with no Randomize still builds the rounded contour, for stars and polygons alike.
+    #[test]
+    fn rounded_shapes_without_randomize_have_handles_on_every_anchor() {
+        let star = star_configured(Point::ZERO, 50.0, 25.0, 5, 0.0, 0.5, 0.0);
+        assert_eq!(star.anchor_count(), 10);
+        assert!(star.subpaths[0].anchors.iter().all(|a| a.has_in() && a.has_out()), "star: {star:?}");
+        let poly = polygon_configured(Point::ZERO, 50.0, 6, 0.0, 0.5, 0.0);
+        assert_eq!(poly.anchor_count(), 6);
+        assert!(poly.subpaths[0].anchors.iter().all(|a| a.has_in() && a.has_out()), "polygon: {poly:?}");
+    }
+
+    /// A rounded square's handles run along the unit tangent at each corner: 0.4 × Rounded of the
+    /// side long, at right angles to the radius.
+    #[test]
+    fn rounding_handles_are_their_share_of_the_side_along_the_tangent() {
+        let radius = 50.0;
+        let path = polygon_configured(Point::ZERO, radius, 4, 0.0, 1.0, 0.0);
+        let side = radius * 2.0_f64.sqrt();
+        let want = 0.4 * side;
+        assert_eq!(path.anchor_count(), 4);
+        for a in &path.subpaths[0].anchors {
+            let (h_out, h_in, out_from_center) = (a.h_out - a.p, a.p - a.h_in, a.p.to_vec2());
+            assert!((h_out.hypot() - want).abs() < 1e-9, "out handle {} long, want {want}", h_out.hypot());
+            assert!((h_in.hypot() - want).abs() < 1e-9, "in handle {} long, want {want}", h_in.hypot());
+            assert!(h_out.dot(out_from_center).abs() < 1e-9, "out handle {h_out:?} is not at right angles to {out_from_center:?}");
+            assert!(h_in.dot(out_from_center).abs() < 1e-9, "in handle {h_in:?} is not at right angles to {out_from_center:?}");
+        }
+    }
+
+    /// A spiral starts at its center (inner radius 0) and ends a radius away, at the angle its turns
+    /// reach: an eighth past three whole turns, clockwise on screen, is down and to the right.
+    #[test]
+    fn a_spiral_runs_from_its_center_to_the_radius_at_its_last_angle() {
+        let (center, radius) = (Point::new(50.0, 60.0), 100.0);
+        let sp = spiral_configured(center, radius, 3.125, 1.0, 0.0, true);
+        let anchors = &sp.subpaths[0].anchors;
+        let (first, last) = (anchors[0].p, anchors[anchors.len() - 1].p);
+        assert!(first.distance(center) < 1e-9, "first anchor {first:?}, center {center:?}");
+        let diagonal = radius / 2.0_f64.sqrt();
+        let want = Point::new(center.x + diagonal, center.y + diagonal);
+        assert!(last.distance(want) < 1e-9, "last anchor {last:?}, want {want:?}");
+        assert!((last.distance(center) - radius).abs() < 1e-9);
+    }
+
+    /// Randomize moves each vertex out or in by at most 45% of its radius per unit of Randomize,
+    /// and does move some.
+    #[test]
+    fn randomize_keeps_vertex_radii_within_their_range() {
+        let distances = |p: &PathData| p.subpaths[0].anchors.iter().map(|a| a.p.distance(Point::ZERO)).collect::<Vec<_>>();
+        let within = |d: f64, base: f64| d >= base * 0.55 - 1e-9 && d <= base * 1.45 + 1e-9;
+
+        let poly = distances(&polygon_configured(Point::ZERO, 50.0, 8, 0.0, 0.0, 1.0));
+        assert_eq!(poly.len(), 8);
+        assert!(poly.iter().all(|&d| within(d, 50.0)), "polygon radii {poly:?}");
+        assert!(poly.iter().any(|&d| (d - 50.0).abs() > 1e-6), "Randomize moved no vertex: {poly:?}");
+
+        let star = distances(&star_configured(Point::ZERO, 50.0, 25.0, 5, 0.0, 0.0, 1.0));
+        assert_eq!(star.len(), 10);
+        let (tips, inner): (Vec<_>, Vec<_>) = star.iter().enumerate().partition(|(i, _)| i % 2 == 0);
+        assert!(tips.iter().all(|&(_, &d)| within(d, 50.0)), "star tips {tips:?}");
+        assert!(inner.iter().all(|&(_, &d)| within(d, 25.0)), "star inner points {inner:?}");
+        assert!(star.iter().zip([50.0, 25.0].iter().cycle()).any(|(d, base)| (d - base).abs() > 1e-6), "{star:?}");
+    }
+
+    /// Every face of a box drawn without perspective is a parallelogram with four distinct
+    /// corners, seen from each side of the box.
+    #[test]
+    fn a_parallel_box_draws_its_faces_as_parallelograms() {
+        let r = Rect::new(0.0, 0.0, 100.0, 80.0);
+        for (ax, ay) in [(30.0, 35.0), (-30.0, 35.0), (30.0, -35.0), (-30.0, -35.0), (150.0, 215.0)] {
+            let b = box3d(r, ax, ay, 0.0, true, true, true);
+            assert!(!b.subpaths.is_empty());
+            for sp in &b.subpaths {
+                let p: Vec<Point> = sp.anchors.iter().map(|a| a.p).collect();
+                assert_eq!(p.len(), 4);
+                let gap = (p[0].to_vec2() + p[2].to_vec2() - p[1].to_vec2() - p[3].to_vec2()).hypot();
+                assert!(gap < 1e-6, "angles ({ax}, {ay}): face {p:?} is not a parallelogram");
+                for i in 0..4 {
+                    for j in i + 1..4 {
+                        assert!(p[i].distance(p[j]) > 1e-6, "angles ({ax}, {ay}): face {p:?} repeats a corner");
+                    }
+                }
+            }
+        }
+    }
+
+    /// An end angle a hair short of a full turn opens the whole shape for Arc instead of cutting it.
+    #[test]
+    fn a_span_within_rounding_of_a_full_turn_opens_the_whole_shape() {
+        let r = Rect::new(0.0, 0.0, 100.0, 60.0);
+        let mut opened = ellipse(r);
+        opened.subpaths[0].closed = false;
+        assert_eq!(apply_shape_arc(ellipse(r), r.center(), 0.0, -1e-10, EllipseMode::Arc), opened);
+    }
 }
