@@ -74,7 +74,7 @@ use serde_json::{Value, json};
 
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
-pub use dxf::{UNSUPPORTED, Unsupported, unsupported};
+pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_with_notes, encode_with_warnings, export_art_bounds,
     note_texts,
@@ -248,6 +248,9 @@ mod tests_eps;
 
 #[cfg(test)]
 mod tests_dxfimport;
+// craft-dwg reads and writes DWG everywhere but wasm32 and FreeBSD on aarch64.
+#[cfg(all(test, not(target_arch = "wasm32"), not(all(target_os = "freebsd", target_arch = "aarch64"))))]
+mod tests_dwgimport;
 #[cfg(test)]
 mod tests_hpgl;
 #[cfg(test)]

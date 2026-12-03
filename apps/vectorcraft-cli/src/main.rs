@@ -209,6 +209,12 @@ fn help() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    // A copy of this program started with `--dwg-worker` alone converts one DWG drawing and exits.
+    if let Some(code) = vectorcraft_engine::dwg::serve_if_asked() {
+        std::process::exit(code);
+    }
+    // DWG drawings open through that copy, so a damaged file can't end this process.
+    vectorcraft_engine::dwg::use_own_worker();
     // Before the first render: the cores the process may run on.
     #[cfg(windows)]
     windows_cores::install();

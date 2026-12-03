@@ -1,4 +1,4 @@
-//! DXF Import Options: opening or placing a DXF drawing asks which layout to import (model space
+//! DXF Import Options: opening or placing a DXF or DWG drawing asks which layout to import (model space
 //! or a paper layout, previewed), its scale (fitted to the artboard, or 1 unit of the art = N
 //! drawing units: by default the drawing at 1:1 in its own unit), whether lineweights scale with
 //! it, whether it is centred, and whether its layers merge into one.
@@ -320,10 +320,15 @@ impl HoldsOk for DxfImportDialog {
     }
 }
 
+/// Is `ext` the extension of a drawing this dialog opens (DXF, or DWG converted to DXF)?
+pub(crate) fn is_drawing_ext(ext: &str) -> bool {
+    matches!(ext, "dxf" | "dwg")
+}
+
 /// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
-/// are a DXF drawing; false when they aren't (or can't be read: the loader then says why).
+/// are a DXF or DWG drawing; false when they aren't (or can't be read: the loader then says why).
 pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    if fileio::detect(name, bytes).is_none_or(|f| f.id != "dxf") {
+    if fileio::detect(name, bytes).is_none_or(|f| !is_drawing_ext(f.id)) {
         return false;
     }
     let Ok(info) = vectorcraft_cad::info(bytes) else { return false };
@@ -347,23 +352,23 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
     open_held(app, dialog, move |app, choices| confirm(app, &source, choices)).is_some()
 }
 
-/// `file.place` with params `p` asks first (true) when they name a `.dxf` drawing and no `dxf`
-/// options.
+/// `file.place` with params `p` asks first (true) when they name a `.dxf` or `.dwg` drawing and no
+/// `dxf` options.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     let named = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension);
-    if p.get("dxf").is_some() || named.as_deref() != Some("dxf") {
+    if p.get("dxf").is_some() || !named.as_deref().is_some_and(is_drawing_ext) {
         return false;
     }
-    let Some((name, bytes, path)) = place_source(app, p, |ext| ext == "dxf") else { return false };
+    let Some((name, bytes, path)) = place_source(app, p, is_drawing_ext) else { return false };
     offer(app, &name, &bytes, path, Some(p))
 }
 
 /// The `dxf` options a drawing `file.place` params `p` name is placed with when Show Import Options
 /// is off: the choices confirmed last (fit, lineweights, centring, layers), the drawing at 1:1 in
-/// its own unit. `None` when `p` names no `.dxf` drawing or already gives `dxf` options.
+/// its own unit. `None` when `p` names no `.dxf` or `.dwg` drawing or already gives `dxf` options.
 pub fn last_options(app: &VectorcraftApp, p: &Value) -> Option<Value> {
     let named = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension);
-    if p.get("dxf").is_some() || named.as_deref() != Some("dxf") {
+    if p.get("dxf").is_some() || !named.as_deref().is_some_and(is_drawing_ext) {
         return None;
     }
     Some(remembered(app))
