@@ -884,7 +884,8 @@ art too large at that scale) keeps the dialog open.
 Placement Options: the Links panel's flyout (or `ui.placementOptionsDialog {ids?}` for agents) opens the
 `placementOptions` dialog for the selected images (fields `ids`, `preserve`: `transforms`/`bounds`/`fileDimensions`/
 `fit`/`fill`, `align`: `topLeft` … `bottomRight`, `clip`). `ui.dialog.confirm` runs `links.placementOptions` with them as
-one undo step, on the images the dialog opened on even when the selection has changed since.
+one undo step, on the images the dialog opened on even when the selection has changed since. After that document is
+reverted, or after an Undo or Redo in it, the confirm is refused and the dialog stays open; reopen it to continue.
 
 Relink: the Links panel's Relink… button and flyout item (or `ui.relinkDialog {ids?}` for agents) open the `relink`
 dialog for the selected images and placed documents (fields `ids`, `links`: `[{name, ids}]`, one row per linked file,

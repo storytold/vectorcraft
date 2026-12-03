@@ -12471,7 +12471,10 @@ panel menu's Unembed… with several embedded images selected asks for one folde
 downloads each image instead and links none).
 `links.placementOptions {ids?, preserve?: transforms|bounds|fileDimensions|fit|fill, align?: topLeft…bottomRight,
 clip?}` decides how a relinked or updated file takes an image's place (default `bounds`: stretched into the old
-bounds; `clip` puts it in a clip group of the old bounds when it is larger). The UI commands `links.editOriginal` and
+bounds; `clip` puts it in a clip group of the old bounds when it is larger).
+MCP clients must reopen the Placement Options dialog (`ui.placementOptionsDialog`) before confirming again after
+Undo, Redo, or a revert in the document where it opened.
+The UI commands `links.editOriginal` and
 `links.reveal` open the linked file in its app or show it in its folder (desktop). Edit Original runs only from the app's window,
 except for a placed document, which opens in a tab. With the preference `editOriginalSystemDefaults` (Preferences ›
 File Handling › Use System Defaults for Edit Original, on by default) off, Edit Original opens a raster image in the app
