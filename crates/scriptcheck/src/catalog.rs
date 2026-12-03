@@ -79,7 +79,7 @@ pub(crate) const DOM_ROOTS: [&str; 4] = ["app", "activeDocument", "documents", "
 // Document methods that write the file they are given, or files in the folder they are given:
 // https://ai-scripting.docsforadobe.dev/jsobjref/Document/ and
 // https://www.indesignjs.de/indesignapi/illustrator/Document.html (exportForScreens)
-pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "exportVariables", "saveAs", "exportForScreens"];
+pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "exportVariables", "imageCapture", "saveAs", "exportForScreens"];
 // Application methods that read the file they are given: https://ai-scripting.docsforadobe.dev/jsobjref/Application/
 pub(crate) const DOM_FILE_READS: &[&str] = &["open"];
 
