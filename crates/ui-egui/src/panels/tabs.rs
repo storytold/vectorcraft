@@ -345,7 +345,8 @@ fn shown_paragraph(app: &VectorcraftApp, t: &TextObject) -> usize {
 }
 
 /// The edit target of the panel's fields for text `n`: the active document and its reverts, the
-/// selected objects, the Type tool's range, and the text and paragraph whose stops the panel shows.
+/// selected objects, the Type tool's range and whether Select All took the threaded story, and the
+/// text and paragraph whose stops the panel shows.
 /// A value typed in a field is dropped when this changes before it is entered, so it does not set
 /// the stops of other text, even text whose stop holds the same values.
 fn edited_paragraph(app: &VectorcraftApp, n: &Node) -> egui::IdSalt {
@@ -354,7 +355,8 @@ fn edited_paragraph(app: &VectorcraftApp, n: &Node) -> egui::IdSalt {
         _ => 0,
     };
     let document = app.session.active().map(|st| (st.uid, st.reverts, &st.selection.objects));
-    egui::IdSalt::new((document, super::character::text_editing(app), n.id, para))
+    let typed = (super::character::text_editing(app), super::character::text_story(app));
+    egui::IdSalt::new((document, typed, n.id, para))
 }
 
 /// [`above_text`], then note the active document and text `n`. A floating panel is

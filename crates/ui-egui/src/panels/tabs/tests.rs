@@ -1303,3 +1303,34 @@ fn an_x_value_typed_before_file_revert_does_not_reach_the_restored_text() {
     panel.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(stops_of(&panel.app(), id), before, "X typed before File › Revert, entered after selecting the restored text");
 }
+
+/// A Leader value typed with the Type tool's selection over all of a threaded frame's text and not
+/// yet entered is dropped when Select All takes the whole story, though the frame's range stays
+/// the same: Enter would set the stops of every frame of the story.
+#[test]
+fn a_field_value_typed_before_select_all_takes_the_story_does_not_reach_it() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let story = (1..=8).map(|i| format!("{i}\t1.5")).collect::<Vec<_>>().join("\n");
+    let a = app.run("text.create", json!({"x": 10, "y": 20, "text": story, "area": {"width": 300, "height": 50}})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("text.tabs.set", json!({"stops": [{"position": 40, "align": "decimal"}]})).unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [10, 300, 300, 200]})).unwrap()["id"].as_u64().unwrap();
+    assert!(!text_of(&app, a).plain_text().is_empty() && !text_of(&app, b).plain_text().is_empty(), "the story runs through both frames");
+    let before = (paragraph_stops(&app, a), paragraph_stops(&app, b));
+    let len = text_of(&app, a).plain_text().len();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": len}));
+    let range = super::super::character::text_editing(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    draft(&mut panel, "Leader:", craft::ui::contract::Role::TEXT_INPUT, "-");
+    panel.app().run("select.all", json!({})).unwrap();
+    assert_eq!(super::super::character::text_editing(&panel.app()), range, "Select All leaves the frame's range as it was");
+    assert!(super::super::character::text_story(&panel.app()).is_some(), "Select All takes the story");
+    panel.frame();
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let after_a = paragraph_stops(&panel.app(), a);
+    let after_b = paragraph_stops(&panel.app(), b);
+    assert_eq!((after_a, after_b), before, "Leader typed for frame {a}'s text, entered after Select All took the story");
+}
