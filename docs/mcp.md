@@ -3245,7 +3245,8 @@ through `$`:
   `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's `pathItems`,
   `groupItems` or `compoundPathItems`, throws and deletes nothing when it would delete the clipping path of a group
   or layer that keeps other objects. The document's `pathItems.removeAll()` still deletes the paths of a group that
-  clips when a visible text object that lays out glyphs stays in it, because the text then clips. Hidden text, text
+  is the clipping path when a visible text object that lays out glyphs stays inside that group, because the text then
+  clips. Text beside the clipping path in the clipping group does not count. Hidden text, text
   in a hidden group, blank text without a list marker, area text too short for its first line, and text that a clipping group nested in
   the mask clips do not keep it clipping, so `removeAll()` then throws and deletes nothing. `remove()` on an object that
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
