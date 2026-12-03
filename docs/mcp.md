@@ -13535,6 +13535,12 @@ server is asked as `localhost` on port 631; another socket path is not asked.
 In the desktop Print dialog, installed printers appear once the background lookup has returned and the dialog has
 applied the list. `ui.dialog.set` accepts a named `printer` once it appears in that list. PDF File is available at once.
 The dialog shows and announces printer discovery. Physical Print is disabled until the list is applied; PDF File and Done remain available.
+A scheduler named without a port is on the port in `IPP_PORT` when it is set. This overrides the "no port or port 631"
+rule above: a loopback name without a port counts as local only when `IPP_PORT` is unset or 631. With `localhost` and
+`IPP_PORT=8631`, the printer sizes come from that server instead of the local PPD folder. An IPv6
+address named as the server without brackets (`fd00::cafe`) is asked in brackets (`ipp://[fd00::cafe]/printers/<queue>`);
+as in CUPS, a last group that starts with a digit (`2001:db8::1`) is read as the port, so such an address needs brackets.
+Scoped addresses encode the zone separator as `%25`, as in `ipp://[fe80::abcd%25eth0]/printers/<queue>`.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}

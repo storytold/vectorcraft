@@ -252,8 +252,16 @@ mod system {
     /// The scheduler CUPS clients use: `CUPS_SERVER`, else the `ServerName` of `~/.cups/client.conf` or
     /// `/etc/cups/client.conf`; `None` for the local default. macOS does not read `ServerName`
     /// (https://openprinting.github.io/cups/doc/man-client.conf.html), so there only `CUPS_SERVER` counts.
+    /// A server named without a port gets the one `IPP_PORT` sets, so `localhost` with `IPP_PORT=8631` is a second
+    /// scheduler rather than the local one.
     #[cfg(not(windows))]
     fn cups_server() -> Option<String> {
+        let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
+        named_cups_server().map(|server| vectorcraft_ui_egui::print::server_with_ipp_port(&server, port))
+    }
+    /// The scheduler `cups_server` names, as written.
+    #[cfg(not(windows))]
+    fn named_cups_server() -> Option<String> {
         if let Some(server) = std::env::var("CUPS_SERVER").ok().filter(|s| !s.trim().is_empty()) {
             return Some(server.trim().to_string());
         }
@@ -650,6 +658,17 @@ mod client_conf_tests {
         ] {
             assert!(!scheduler_is_local(Some(remote)), "{remote}");
         }
+    }
+
+    #[test]
+    fn a_loopback_server_on_another_ipp_port_is_not_local() {
+        use vectorcraft_ui_egui::print::server_with_ipp_port;
+        for named in ["localhost", "127.0.0.1", "[::1]", "localhost/version=1.1"] {
+            assert!(!scheduler_is_local(Some(&server_with_ipp_port(named, Some(8631)))), "{named}");
+            assert!(scheduler_is_local(Some(&server_with_ipp_port(named, Some(631)))), "{named}");
+        }
+        assert!(scheduler_is_local(Some(&server_with_ipp_port("localhost:631", Some(8631)))), "a port in the server name wins");
+        assert!(scheduler_is_local(Some(&server_with_ipp_port("/run/cups/cups.sock", Some(8631)))));
     }
 
     #[test]

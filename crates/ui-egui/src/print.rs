@@ -252,15 +252,51 @@ pub fn ipp_queue_uri(server: Option<&str>, port: Option<u16>, printer: &str) -> 
             name.push_str(&format!("%{b:02X}"));
         }
     }
-    let has_port = match host.strip_prefix('[') {
-        Some(rest) => rest.split_once(']').is_some_and(|(_, after)| after.starts_with(':')),
-        None => host.contains(':'),
+    let (host, suffix) = if host.starts_with('[') {
+        (host, "")
+    } else {
+        host.rsplit_once(':')
+            .filter(|(_, last)| last.starts_with(|c: char| c.is_ascii_digit()))
+            .map_or((host, ""), |(name, _)| host.split_at(name.len()))
     };
+    let has_port =
+        !suffix.is_empty() || host.strip_prefix('[').and_then(|rest| rest.split_once(']')).is_some_and(|(_, after)| after.starts_with(':'));
+    let host = if !host.starts_with('[') && host.contains(':') { format!("[{host}]") } else { host.to_string() };
+    let host = host.replace('%', "%25");
     let port = match port {
         Some(port) if !has_port => format!(":{port}"),
         _ => String::new(),
     };
-    Some(format!("ipp://{host}{port}/printers/{name}"))
+    Some(format!("ipp://{host}{suffix}{port}/printers/{name}"))
+}
+
+/// The server CUPS reaches for `server` (`CUPS_SERVER` or a `ServerName`) when `IPP_PORT` gives `port`: a server
+/// named without a port of its own gets `port`, before any `/version=` suffix, and a bare IPv6 address gets brackets
+/// around it. A domain socket (a path), a server with a port, and any server when `port` is `None` stay as named.
+pub fn server_with_ipp_port(server: &str, port: Option<u16>) -> String {
+    let Some(port) = port else { return server.to_string() };
+    if server.starts_with('/') {
+        return server.to_string();
+    }
+    let (host, suffix) = server.find('/').map_or((server, ""), |at| server.split_at(at));
+    let host = match host.strip_prefix('[') {
+        Some(rest) if rest.split_once(']').is_some_and(|(_, after)| after.starts_with(':')) => return server.to_string(),
+        Some(_) => host.to_string(),
+        None if is_bare_ipv6(host) => format!("[{host}]"),
+        None if host.contains(':') || host.is_empty() => return server.to_string(),
+        None => host.to_string(),
+    };
+    format!("{host}:{port}{suffix}")
+}
+
+/// Whether `host` is an IPv6 address without brackets and without a port. CUPS (`cupsSetServer`) reads the text
+/// after the last `:` of an unbracketed server as its port when it starts with a digit, so `::1` and `2001:db8::1`
+/// are a host and a port there; an address whose last group starts with a letter (`fd00::cafe`) is the whole host,
+/// and a URI needs it in brackets.
+fn is_bare_ipv6(host: &str) -> bool {
+    !host.starts_with('[')
+        && host.matches(':').count() > 1
+        && !host.rsplit_once(':').is_some_and(|(_, last)| last.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// The port CUPS clients use for a server named without one, from the value of `IPP_PORT`: `None` when it is unset,
