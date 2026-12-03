@@ -7484,8 +7484,22 @@ empty row does not count toward Colors. While it is empty and not `added`, the d
 the base color when the empty row is selected), the harmony rules,
 linked moves and the Color Theme Picker leave its new color as it is, and Save All Colors and a new color group saved
 from colors alone leave its new color out. With `limitTo`, a row's `tint` (a percentage, default 100) gives the art
-linked to the global or spot swatch its new color is that share of its tint; `tint` must be a number. `recolor.randomize`
-moves a row's `tint` with its new color and removes it from a color it changes, and moves a row's `model` with its new color. `swatch.editGroup {group, colors, rename?}` rewrites a colour group in one undo
+linked to the global or spot swatch its new color is that share of its tint; `tint` must be a number. A row's
+`swatch: {name, library?}` names the swatch its new color was picked from (`library` is a swatch library id or name,
+default `"document"`): of the swatches with that name, the first with the row's new color (compared as color keys,
+which round) is used. While it is a global or spot swatch and there is no Global Adjust (or `limitTo` is given), the
+row's art takes the swatch as it would with `limitTo`, linked to it at its tints (and its `tint` applies), and a library
+swatch joins the document's swatches. A process swatch, or a swatch or library that is not there (such as a swatch
+deleted after it was picked), links nothing, and the row recolors as its new color alone does; the result's
+`swatchesNotFound` lists the names of the swatches that are not there. With `limitTo`, the library's swatch of the
+row's new color is used instead when the library has one, so a process swatch there links nothing. A global swatch of
+`group` that the group's rewrite gives another color links nothing either: the row's art keeps the row's new color, as
+other recolored art does. A row whose new color is
+picked from a global or spot swatch in the Color Picker's swatch list in Recolor Artwork carries it when the dialog
+has art and no earlier solid swatch (other than a linked tint) in the same library has the same name and color, so with no Limit to
+Library the art still takes the swatch picked; the dialog drops a row's `swatch` when the row's new color changes. A
+`swatch` of `null` is the same as no `swatch`; any other `swatch` that is not `{name, library?}` is an error. `recolor.randomize`
+moves a row's `tint` and `swatch` with its new color and removes them from a color it changes, and moves a row's `model` with its new color. `swatch.editGroup {group, colors, rename?}` rewrites a colour group in one undo
 step (art linked to its global swatches follows); a `null` in `colors` removes the group's swatch at that place, and
 given the group's own colors in order and no new name, it records no undo step. A color key (`recolor.colors`) that
 names a swatch's color, rounded to the key's steps, counts as that color, and the swatch keeps its color unrounded. And `recolor.apply` with `group` recolours the art and rewrites the
@@ -7577,7 +7591,7 @@ before an excluded row or one that removes the color, as `recolor.apply` maps th
 a row's new color, takes that row's new color (its own color when the row is
 excluded), so art linked to the swatch takes the color its row shows, and every other swatch keeps its color. A row whose color was removed (`to: null`) and is not excluded
 removes its swatch, and the colors added on the Edit tab follow the group's other colors, as at OK. After a `save` with art, the rows' new colors take the Global
-Adjust and it goes back to 0%; when the save recolored linked art, the rows are read from the art again and a row with a
+Adjust and it goes back to 0% (an excluded row keeps its new color, swatch and tint); when the save recolored linked art, the rows are read from the art again and a row with a
 color the save gave the art is excluded, also when other art has that color, since a row recolors every use of its
 colors alike. Until the rows or the Global Adjust change, OK changes the saved group only by the name
 in `groupName`. `save` and `delete` with no group selected answer `` missing `group` ``. `save` on a group with a

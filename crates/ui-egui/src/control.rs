@@ -1479,6 +1479,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             };
             let pdf = app.save_pdf.as_ref().map(|open| open.id).filter(|_| method == "ui.dialog.set");
             let reply = dialogs.with(|host| {
+                // A Color Picker whose Recolor Artwork row changed while it was open refuses OK.
+                if method == "ui.dialog.confirm"
+                    && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                {
+                    return Some(Err(reason));
+                }
                 // The answer goes to the dialog the fields went to, even when setting them opens another over it.
                 if answer.is_some()
                     && params["dialog"] == "top"
@@ -1490,6 +1496,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
                 {
                     crate::dialogs::effect::normalize_set_mode(app, id, &mut params);
+                }
+                // A set with `action: confirm` on such a picker changes none of its fields.
+                if answer == Some("ui.dialog.confirm")
+                    && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                {
+                    return Some(Err(reason));
                 }
                 let sets = params.as_object().is_some_and(|o| o.keys().any(|k| k != "dialog"));
                 let set = if answer.is_none() || sets {
