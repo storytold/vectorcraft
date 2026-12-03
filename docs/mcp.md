@@ -9937,6 +9937,31 @@ Absolute target, so it leaves objects that already have that size as they are; r
 {"name":"run_command","arguments":{"command":"object.transformEach","params":{"relative":false,"scaleH":50,"scaleV":50}}}
 ```
 
+## Step and Repeat
+
+`object.stepAndRepeat` (Object › Transform › Step and Repeat…) copies the selection into a grid of `rows` by
+`columns` cells, left to right and top to bottom, the selection itself being the first cell. With `fill: true` the grid
+holds as many cells as fit `sheet` (default: the artboard that holds the selection's center, else the first artboard)
+inside `margin`, and the first cell moves to the sheet's top-left corner plus `margin`. `gap`, `gapX` and `gapY` are
+measured between the geometric bounds of `cutId` (a selected object, such as a cut contour), else of the selection,
+and `fill` places and counts cells by the same bounds, so art outside a cut contour may cross the sheet's edge. A negative gap overlaps neighbors and must
+be smaller than the width or height it is between; a negative `margin` is refused. `rotate: "columns"` or `"rows"`
+turns every other column or row by 180° about its cell's center. Several selected objects are grouped first, so a cut
+contour stays with its artwork. When the selection holds a pixel-aligned object, every cell moves by whole points: the
+pitch is rounded up, with `fill` the first cell's place is rounded toward the inside of the sheet and only the cells
+that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own.
+Turn clearance increases only the horizontal pitch for `rotate: "columns"` or the vertical pitch for `rotate: "rows"`.
+With `fill`, turned cells must fit on both axes including their turn offset. If no turned column or row fits, the grid
+has one unturned column or row. The copies then stay on the pixel grid and the objects in each copy keep
+their places against each other. The grid is one undo step, at most 10,000 cells, and the copies are selected. A grid
+whose new copies (every cell but the first) would hold more than 250,000 objects in all is refused; the count includes
+the art of opacity masks and the group made for a selection of several objects.
+A single cell that neither moves nor groups the artwork and leaves the selection unchanged adds no undo step.
+
+```json
+{"name":"run_command","arguments":{"command":"object.stepAndRepeat","params":{"fill":true,"gap":3,"margin":9,"rotate":"columns"}}}
+```
+
 ## Align to Pixel Grid
 
 `object.setPixelAligned {ids?|id?, on?}` turns the pixel-aligned property of the objects given (default: the selected
