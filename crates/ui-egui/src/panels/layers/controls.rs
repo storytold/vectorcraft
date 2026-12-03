@@ -458,8 +458,8 @@ pub(crate) fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value
             .takes_drops_disabled(true)
             .accepts_drops(move |d: &LayersDrag<RowId>| own(d) && !d.layers().is_empty())
             .also_accepts_drops(move |d: &PanelDrag| d.appearance_for(uid, reverts).is_some()),
-        FooterAction::new(icon("file-plus"), tl!("Create New Layer").to_string()).enabled(new_layer_ok).accepts_drops(duplicate),
-        FooterAction::new(icon("plus"), tl!("Create New Sublayer").to_string()).enabled(new_sublayer_ok),
+        FooterAction::new(icon("dc-new-item"), tl!("Create New Layer").to_string()).enabled(new_layer_ok).accepts_drops(duplicate),
+        FooterAction::new(icon("dc-new-sublayer"), tl!("Create New Sublayer").to_string()).enabled(new_sublayer_ok),
         FooterAction::new(icon("frame"), tl!("Make/Release Clipping Mask").to_string()),
         FooterAction::new(icon("search"), if layers_only { tl!("Locate Layer").to_string() } else { tl!("Locate Object").to_string() })
             .enabled(locate_ok),
@@ -574,17 +574,20 @@ fn listed_current_layer(st: &vectorcraft_engine::DocState) -> Option<NodeId> {
     st.current_layer().filter(|l| in_isolated_art(st, *l))
 }
 
-/// In isolation mode, whether the layer that New Layer (`sublayer` false; `top`: on top of every
-/// layer) or New Sublayer makes would be outside the isolated art, where the panel does not list
-/// it. New Layer goes beside the current layer, New Sublayer into the layer of the last highlighted
-/// row, else into the current layer, as `layer.new` and `layer.newSublayer` place them.
-pub(crate) fn new_layer_unlisted(st: &vectorcraft_engine::DocState, sublayer: bool, top: bool) -> bool {
-    let Some(root) = st.isolation.filter(|i| st.doc.node(*i).is_some()) else { return false };
+/// In isolation mode, whether the layer that New Layer (`sublayer` false) or New Sublayer makes
+/// would be outside the isolated art, where the panel does not list it. New Layer always creates a
+/// top-level layer (so while any node is isolated, it lies outside the isolated art); New Sublayer
+/// goes into the layer of the last highlighted row, else into the current layer, as
+/// `layer.newSublayer` places it.
+pub(crate) fn new_layer_unlisted(st: &vectorcraft_engine::DocState, sublayer: bool, _top: bool) -> bool {
+    if st.isolation.filter(|i| st.doc.node(*i).is_some()).is_none() {
+        return false;
+    }
     if sublayer {
         let row = st.highlighted_rows().last().and_then(|r| st.doc.layer_containing(*r));
         !row.or(st.current_layer()).is_some_and(|p| in_isolated_art(st, p))
     } else {
-        top || !st.current_layer().is_some_and(|c| c != root && in_isolated_art(st, c))
+        true
     }
 }
 
