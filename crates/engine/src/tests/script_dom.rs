@@ -3519,6 +3519,45 @@ fn document_path_items_remove_all_ignores_type_clipped_inside_a_nested_mask() {
     assert_eq!(s.active().unwrap().doc, before);
 }
 
+/// A numbered paragraph whose text is a single space still draws its number, which clips, so the
+/// document's `pathItems.removeAll()` deletes the paths of a clipping group that keeps it.
+#[test]
+fn document_path_items_remove_all_keeps_a_clipping_group_whose_type_draws_only_a_list_number() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList};
+    let (mut s, a, b) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    let u = NodeId(s.execute("text.create", &json!({"x": 10, "y": 300, "text": "yo"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, t.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0, u.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Text(tx)) = d.node_mut(t).map(|n| &mut n.kind) {
+            tx.runs.iter_mut().for_each(|r| r.text = " ".into());
+            let mut styles = tx.paragraph_styles();
+            styles.iter_mut().for_each(|p| p.list = Some(ParaList::numbered(NumberStyle::Arabic)));
+            tx.set_paragraph_styles(styles);
+        }
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    if let Some(NodeKind::Text(tx)) = s.active().unwrap().doc.node(t).map(|n| &n.kind) {
+        assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx).to_bezpath().elements().is_empty());
+    }
+    let steps = undo_steps(&s);
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    assert_eq!(out[0], json!(""), "{out:?}");
+    assert_eq!(out[1], json!(0));
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(a).is_none() && d.node(b).is_none());
+    assert!(d.node(t).is_some() && d.node(u).is_some());
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
 /// Area type too short for its first line lays out no glyphs and gives no clip outline, so a
 /// clipping group whose paths would leave only such type makes the document's
 /// `pathItems.removeAll()` throw and delete nothing.

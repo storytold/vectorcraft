@@ -565,6 +565,26 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         }
         let mut going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
         let mut affected: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        for n in nodes.iter().rev() {
+            if n.children().into_iter().flatten().any(|k| affected.contains(&k.id)) {
+                affected.insert(n.id);
+            }
+        }
+        // Type is laid out only inside a mask that loses a path; no other outline decides a refusal.
+        let mut in_mask = std::collections::HashSet::new();
+        for n in &nodes {
+            if n.clips()
+                && let Some(mask) = n.children().and_then(|k| k.first())
+                && affected.contains(&mask.id)
+            {
+                let mut stack = vec![mask];
+                while let Some(m) = stack.pop() {
+                    if in_mask.insert(m.id) {
+                        stack.extend(m.children().into_iter().flatten());
+                    }
+                }
+            }
+        }
         let mut geometry = std::collections::HashSet::new();
         let mut masks = Vec::new();
         for n in nodes.into_iter().rev() {
@@ -576,17 +596,14 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
             {
                 going.insert(n.id);
             }
-            if kids.iter().any(|k| affected.contains(&k.id)) {
-                affected.insert(n.id);
-            }
             // A clip outline takes in visible paths and the glyphs of visible type, as
-            // `push_clip_shapes` does; type that lays out no glyphs (blank, or overset) gives no outline.
+            // `push_clip_shapes` does; type that lays out no glyphs (blank, or overset) gives no
+            // outline. A list marker is a glyph too, so whitespace-only type is laid out as well.
             let shape = n.visible
                 && match &n.kind {
                     NodeKind::Path { .. } => true,
                     NodeKind::Text(t) => {
-                        t.runs.iter().any(|r| !r.text.trim().is_empty())
-                            && !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).to_bezpath().elements().is_empty()
+                        in_mask.contains(&n.id) && !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).to_bezpath().elements().is_empty()
                     }
                     _ => false,
                 };
