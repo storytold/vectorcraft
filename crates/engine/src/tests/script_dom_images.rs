@@ -537,6 +537,41 @@ fn a_stale_placed_item_is_not_a_relative_object() {
 }
 
 #[test]
+fn image_matrix_refuses_locked_hidden_and_locked_artboard_images() {
+    let base = folder("matrix-locks");
+    let g = base.join("main/g.png");
+    std::fs::write(&g, gray_png(10, 20)).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &g, true);
+    // A moved matrix and the matrix the image already has are refused alike.
+    let sets = [
+        "var p = app.activeDocument.placedItems[0], m = p.matrix; m.mValueTX = m.mValueTX + 5; p.matrix = m;",
+        "var p = app.activeDocument.placedItems[0]; p.matrix = p.matrix;",
+    ];
+    let refused = |s: &mut Session, message: &str| {
+        for set in sets {
+            let (was, before) = (s.active().unwrap().doc.clone(), undo_steps(s));
+            let e = failure(s, &base, set);
+            assert!(e.contains(message), "{set}: {e}");
+            assert_eq!(*s.active().unwrap().doc, *was, "{set}");
+            assert_eq!(undo_steps(s), before, "{set}");
+        }
+    };
+    for (field, set_to, message) in [("locked", true, "cannot transform locked objects"), ("visible", false, "cannot transform hidden objects")] {
+        s.execute("object.setProps", &json!({"ids": [id.0], field: set_to})).unwrap();
+        refused(&mut s, message);
+        s.execute("object.setProps", &json!({"ids": [id.0], field: !set_to})).unwrap();
+    }
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    refused(&mut s, "cannot transform objects on a locked artboard");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn image_matrix_refuses_bad_values_without_changing_the_image() {
     let base = folder("matrix-bad");
     let g = base.join("main/g.png");
