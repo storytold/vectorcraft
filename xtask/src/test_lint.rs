@@ -2566,7 +2566,9 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
         let async_kw = async_block_keyword(b, prefix_at, open).map(|(kw, _)| kw);
         // A closure body, an async block or a nested `for` body can be left before the call
         // (`block_on(async { if skip { return; } app.run(c); })`) while the loop's assertions still run.
-        let left_early = !may_run && (async_kw.is_some() || nested_for || closure_params_head(prefix)) && exits_before(b, open, start, nested_for);
+        // When `may_run` asks whether the call can run at all, only an exit that always runs first
+        // (`|| { return; input = fallback(); }`) rules it out.
+        let left_early = (async_kw.is_some() || nested_for || closure_params_head(prefix)) && exits_before(b, open, start, nested_for, may_run);
         if prefix.ends_with(b"||") || prefix.ends_with(b"&&") {
             if left_early || !runs_with_assertion_within(b, from, to, open, &active, may_run) {
                 return false;
@@ -2930,23 +2932,63 @@ fn closure_params_head(head: &[u8]) -> bool {
 /// a `return` or a `?`, and a loop body (`loop_body`) by a `break` or a `continue` (a `return` or `?`
 /// there leaves the test, and the assertions with it). An exit inside a nested closure or async
 /// block leaves only that one, and a `break` or `continue` inside a nested loop leaves only that loop.
-fn exits_before(b: &[u8], open: usize, start: usize, loop_body: bool) -> bool {
-    let nested = |at: usize, loops: bool| {
-        (open + 1..at).filter(|&i| b[i] == b'{' && matching(b, i).is_some_and(|close| at < close)).any(|inner| {
-            let stmt = (open + 1..inner).rev().find(|&i| matches!(b[i], b';' | b'{' | b'}')).map_or(open + 1, |i| i + 1);
-            let head = b[stmt..inner].trim_ascii();
-            closure_params_head(head)
-                || async_block_keyword(b, stmt, inner).is_some()
-                || (loops
-                    && [b"for".as_slice(), b"while", b"loop"]
-                        .iter()
-                        .any(|kw| head.starts_with(kw) && !head.get(kw.len()).copied().is_some_and(is_ident)))
+/// A `return` whose operand holds `start` (`return app.run(c);`) runs the call first. With `definite`,
+/// only an exit that always runs counts: a `return`, `break` or `continue` statement directly in the
+/// block, not one in a nested block and not a `?`.
+fn exits_before(b: &[u8], open: usize, start: usize, loop_body: bool, definite: bool) -> bool {
+    // The innermost block in `b[open..]` that encloses `at`.
+    let innermost = |at: usize| (open..at).rev().find(|&i| b[i] == b'{' && matching(b, i).is_some_and(|close| at < close)).unwrap_or(open);
+    // Whether `b[from..to]` stays inside one expression: no `;` or `,` and no unmatched closing
+    // bracket outside nested brackets.
+    let one_expression = |from: usize, to: usize| {
+        let mut depth = 0usize;
+        b[from..to].iter().all(|&c| match c {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                true
+            }
+            b')' | b']' | b'}' => depth.checked_sub(1).map(|d| depth = d).is_some(),
+            b';' | b',' => depth > 0,
+            _ => true,
         })
     };
-    let returns = words(b, b"return", open + 1, start).into_iter().any(|at| !nested(at, false));
-    let tries = (open + 2..start).any(|i| b[i] == b'?' && (is_ident(b[i - 1]) || matches!(b[i - 1], b')' | b']')) && !nested(i, false));
-    let loops =
-        loop_body && [b"break".as_slice(), b"continue"].iter().any(|kw| words(b, kw, open + 1, start).into_iter().any(|at| !nested(at, true)));
+    // An expression-bodied closure (`|| return`, `|x| x?`) whose body holds `at`. The pipe at `p`
+    // ends the parameter list, so the `||` of `skip || return` is read as a whole.
+    let in_expression_closure = |at: usize| {
+        let stmt = (open + 1..at).rev().find(|&i| matches!(b[i], b';' | b'{' | b'}')).map_or(open + 1, |i| i + 1);
+        (stmt..at).any(|p| b[p] == b'|' && b[p + 1] != b'|' && closure_params_head(b[stmt..=p].trim_ascii()) && one_expression(p + 1, at))
+    };
+    let nested = |at: usize, loops: bool| {
+        (!loops && in_expression_closure(at))
+            || (open + 1..at).filter(|&i| b[i] == b'{' && matching(b, i).is_some_and(|close| at < close)).any(|inner| {
+                let stmt = (open + 1..inner).rev().find(|&i| matches!(b[i], b';' | b'{' | b'}')).map_or(open + 1, |i| i + 1);
+                let head = b[stmt..inner].trim_ascii();
+                closure_params_head(head)
+                    || async_block_keyword(b, stmt, inner).is_some()
+                    || (loops
+                        && [b"for".as_slice(), b"while", b"loop"]
+                            .iter()
+                            .any(|kw| head.starts_with(kw) && !head.get(kw.len()).copied().is_some_and(is_ident)))
+            })
+    };
+    // A statement that starts at `at` directly in the block, and ends before `start`.
+    let always = |at: usize| {
+        innermost(at) == open
+            && b[open + 1..at].trim_ascii_end().last().is_none_or(|c| matches!(c, b';' | b'{' | b'}'))
+            && matching(b, open).is_some_and(|close| statement_end(&b[..close], at) < start)
+    };
+    let returns =
+        words(b, b"return", open + 1, start).into_iter().any(|at| !one_expression(at, start) && !nested(at, false) && (!definite || always(at)));
+    let tries = !definite
+        && (open + 2..start).any(|i| {
+            b[i] == b'?'
+                && (open + 1..i).rev().find(|&p| !b[p].is_ascii_whitespace()).is_some_and(|p| is_ident(b[p]) || matches!(b[p], b')' | b']'))
+                && !nested(i, false)
+        });
+    let loops = loop_body
+        && [b"break".as_slice(), b"continue"]
+            .iter()
+            .any(|kw| words(b, kw, open + 1, start).into_iter().any(|at| !nested(at, true) && (!definite || always(at))));
     if loop_body { loops } else { returns || tries }
 }
 
@@ -10948,6 +10990,53 @@ mod tests {
             census("block_on(async { let _ready = || -> bool { return true; }; app.run(c); }); assert!(menu(c).is_some());"),
             [],
             "a return in a nested closure with a return type does not leave the async block"
+        );
+        assert_eq!(
+            census("let mut input = c; let mut reset = || { return; input = fallback(); }; reset(); app.run(input); assert!(menu(c).is_some());"),
+            [],
+            "a write after a return statement in a called closure never runs"
+        );
+        assert_eq!(
+            census(
+                "let mut input = c; let mut reset = || { if skip { return; } input = fallback(); }; reset(); app.run(input); assert!(menu(c).is_some());"
+            ),
+            [(2, "census")],
+            "a write after a conditional return in a called closure may run"
+        );
+        assert_eq!(
+            census("block_on(async { let _f = || return; app.run(c); }); assert!(menu(c).is_some());"),
+            [],
+            "a return in a nested expression-bodied closure does not leave the async block"
+        );
+        assert_eq!(
+            census("block_on(async { return app.run(c); }); assert!(menu(c).is_some());"),
+            [],
+            "the operand of a return runs before the return"
+        );
+        assert_eq!(
+            census("block_on(async { let _ = (return, app.run(c)); }); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a call after a bare return in a tuple is not its operand"
+        );
+        assert_eq!(
+            census("block_on(async { let _ = skip || return; app.run(c); }); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a return after a logical or is not in a closure"
+        );
+        assert_eq!(
+            census("block_on(async { let _ = (|| 1, return); app.run(c); }); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a return after a closure in an earlier tuple element is not in that closure"
+        );
+        assert_eq!(
+            census("block_on(async { prepare() /* why */ ?; app.run(c); Ok(()) }); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a ? after a comment can leave a polled async block"
+        );
+        assert_eq!(
+            census("block_on(async { prepare() ?; app.run(c); Ok(()) }); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a ? after whitespace can leave a polled async block"
         );
         assert_eq!(
             census("let mut input = c; block_on(async move { input = fallback(); render(input, offset); }); assert!(menu(c).is_some());"),
