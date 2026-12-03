@@ -121,6 +121,12 @@ impl Publishing {
         ui.status == self.status.0 && ui.status_sets == self.status.1
     }
 
+    /// Does `ui`'s status bar show the notes of a Copy's or Cut's formats ([`show_copy_notes`]),
+    /// with nothing setting the status since?
+    pub(crate) fn shows_notes(&self, ui: &crate::state::UiState) -> bool {
+        self.notes_status.as_ref().is_some_and(|(status, sets)| *status == ui.status && *sets == ui.status_sets)
+    }
+
     /// Is the latest Copy or Cut one whose formats could not be written to `cb`, with nothing
     /// copied since ([`VectorcraftApp::holds_unwritten_copy`])? Different text read from `cb` shows
     /// a later copy: the record of the failed write is then dropped, so the clipboard holding the
