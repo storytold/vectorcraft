@@ -18832,7 +18832,8 @@ script.
 | `removeUnused` | false; true needs `end` |
 
 → `{count (objects changed), ids (numbered, in order), removed}`. Make Numbers Sequence… opens a dialog (`ui.menuDialog
-{command}`, dialog key `addon.type.numbers`) whose fields are the command's parameters, with Preview.
+{command}`, dialog key `addon.type.numbers`) whose fields are the command's parameters, with Preview. Its Digits field takes input only while Leading Zeros
+and Fixed Number of Digits are both on.
 
 ```json
 {"name":"run_command","arguments":{"command":"addon.type.numbers","params":{"start":1,"order":"rows"}}}
