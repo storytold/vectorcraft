@@ -570,7 +570,7 @@ pub(crate) fn reset_all_button(effect: &str, fields: &DialogFields) -> Option<(S
         let tip =
             if effect == REVOLVE { tl!("Reset all Revolve settings to their defaults.") } else { tl!("Reset all 3D settings to their defaults.") };
         let enabled = differs_from(fields, &reset_defaults(effect));
-        (RESET_ALL.to_owned(), FooterButton::new(tl!("Reset all"), DialogRole::Other).enabled(enabled).tooltip(tip))
+        (RESET_ALL.to_owned(), FooterButton::new(tl!("Reset all"), DialogRole::Other).enabled(enabled).tooltip(tip).stays_open(true))
     })
 }
 
