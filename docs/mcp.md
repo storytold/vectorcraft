@@ -3685,7 +3685,9 @@ through `$`:
   than the object model changed the path's points (a command run with `vc.run`, such as `path.setAnchors`,
   `object.move` or `edit.undo`); points stay valid through the object model's other changes to the path or to an
   object that holds it, such as `translate()`. An exception applies when editing another path in an Objects on
-  Path group moves a path inside that group. Its existing `PathPoint` handles throw `Stale path point`.
+  Path group moves a path inside that group, and when Global Edit changes another member's path points.
+  Their existing `PathPoint` handles throw `Stale path point`. An appearance-only change, such as a fill change,
+  leaves the handles valid.
   Read those points again from `pathPoints`. Reading a path's points first writes any waiting point changes of
   another path in the same Objects on Path group. Every point of a path selected as a whole is a selected anchor point,
   and the endpoints of selected segments are not. Independently selected anchors remain selected alongside segment
