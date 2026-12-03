@@ -88,8 +88,8 @@ fn select_stop(s: &mut Session, p: &Value) -> Result<Value> {
 /// paint for (the Live Paint Bucket, or the Shape Builder's Fill proxy). Selecting other art,
 /// picking a part of the instance, toggling the proxy, picking another item or choosing such a
 /// tool or leaving it leaves no stop selected. The Gradient panel keys its selected midpoint
-/// diamond by it as well ([`Session::gradient_owner`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// diamond and its fields' unfinished values by it as well ([`Session::gradient_owner`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StopOwner {
     /// The active document's uid, which stays the same when its tab moves.
     doc: Option<u64>,
