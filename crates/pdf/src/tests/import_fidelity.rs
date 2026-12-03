@@ -370,6 +370,53 @@ fn tiling_patterns_become_pattern_swatches() {
     assert_eq!(colors, vec![Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)]);
 }
 
+/// Links in the chains of nested patterns and soft masks below: more than are read.
+const CHAIN: usize = 12;
+
+/// The warnings of opening a page drawing `content` with `resources`, plus `objects`.
+fn warnings_of(objects: &[String], resources: &str, content: &str) -> Vec<String> {
+    let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
+    open_with(&one_page(content, resources, &extra), |_| {}).warnings
+}
+
+/// Tiling patterns whose cells fill with the next pattern are read only so many levels deep: a
+/// chain of them opens, with a warning.
+#[test]
+fn patterns_nested_too_deeply_stop_with_a_warning() {
+    let first = first_extra(1);
+    let cells: Vec<String> = (0..CHAIN)
+        .map(|i| {
+            let (resources, content) = if i + 1 < CHAIN {
+                (format!("/Pattern << /P0 {} 0 R >>", first + i + 1), "/Pattern cs /P0 scn 0 0 5 5 re f")
+            } else {
+                (String::new(), "1 0 0 rg 0 0 5 5 re f")
+            };
+            let cell = "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10";
+            stream(&format!("{cell} /Resources << {resources} >>"), content)
+        })
+        .collect();
+    let w = warnings_of(&cells, &format!("/Pattern << /P0 {first} 0 R >>"), "/Pattern cs /P0 scn 0 0 100 100 re f");
+    assert!(w.iter().any(|w| w.contains("tiling patterns nested too deeply")), "{w:?}");
+}
+
+/// Soft masks whose groups draw through the next mask are read only so many levels deep: a chain
+/// of them opens, with a warning.
+#[test]
+fn soft_masks_nested_too_deeply_stop_with_a_warning() {
+    let first = first_extra(1);
+    let mask = |i: usize| format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {} 0 R >> >> >>", first + i);
+    let groups: Vec<String> = (0..CHAIN)
+        .map(|i| {
+            let (resources, content) =
+                if i + 1 < CHAIN { (mask(i + 1), "/GS0 gs 1 1 1 rg 0 0 100 100 re f") } else { (String::new(), "1 1 1 rg 0 0 100 100 re f") };
+            let group = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+            stream(&format!("{group} /Resources << {resources} >>"), content)
+        })
+        .collect();
+    let w = warnings_of(&groups, &mask(0), "/GS0 gs 1 0 0 rg 0 0 100 100 re f");
+    assert!(w.iter().any(|w| w.contains("soft masks nested too deeply")), "{w:?}");
+}
+
 // ---------- text ----------
 
 const HELVETICA: &str =
@@ -710,6 +757,85 @@ fn a_mesh_shading_of_thousands_of_patches_becomes_gradient_meshes() {
     let r = open_with(&one_page("/Sh0 sh", &format!("/Shading << /Sh0 {s} 0 R >>"), &[&sh]), |_| {});
     assert!(!r.warnings.iter().any(|w| w.contains("flat grey")), "{:?}", r.warnings);
     assert_eq!(all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Mesh(_))).count(), 5000);
+}
+
+/// The gradient meshes a page drawing shading `sh` (`/Sh0 sh`) comes in as, with the import's
+/// warnings.
+fn meshes_of(sh: &str) -> (Vec<vectorcraft_doc::live::GradientMesh>, Vec<String>) {
+    let s = first_extra(1);
+    let r = open_with(&one_page("/Sh0 sh", &format!("/Shading << /Sh0 {s} 0 R >>"), &[sh]), |_| {});
+    let meshes = all(&r.document).into_iter().filter_map(|n| if let NodeKind::Mesh(m) = n.kind { Some(m) } else { None }).collect();
+    (meshes, r.warnings)
+}
+
+/// A tensor-product patch mesh shading's dictionary for [`tensor_patch`] data.
+const TENSOR_MESH: &str = "/ShadingType 7 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 1 0 1 0 1] /Filter /ASCIIHexDecode";
+
+/// One tensor patch over the same boundary as [`coons_patch`], with its four inner points far
+/// outside it at (250, 250).
+fn tensor_patch() -> Vec<u8> {
+    let mut data = coons_patch();
+    let colors = data.split_off(1 + 24);
+    data.extend([250; 8]);
+    data.extend(colors);
+    data
+}
+
+/// A triangle mesh shading's dictionary (types 4 and 5 share their vertex layout).
+const TRIANGLE_MESH: &str = "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 1 0 1 0 1] /Filter /ASCIIHexDecode";
+
+/// One triangle: red at (10, 10), green at (90, 10), blue at (50, 90), each vertex with flag 0.
+fn triangle() -> Vec<u8> {
+    [[0, 10, 10, 255, 0, 0], [0, 90, 10, 0, 255, 0], [0, 50, 90, 0, 0, 255]].concat()
+}
+
+/// A tensor-product patch mesh (type 7) comes in as the gradient mesh of its boundary, the same
+/// mesh a Coons patch over that boundary gives: its inner points do not move it.
+#[test]
+fn a_tensor_patch_mesh_becomes_the_gradient_mesh_of_its_boundary() {
+    let (tensor, warnings) = meshes_of(&stream(TENSOR_MESH, &hex(&tensor_patch())));
+    let [m] = tensor.as_slice() else { panic!("one mesh: {tensor:?} {warnings:?}") };
+    assert_eq!((m.rows, m.cols), (1, 1));
+    let at = |r, c| &m.points[m.idx(r, c)];
+    assert!((at(0, 0).p - kurbo::Point::new(10.0, 90.0)).hypot() < 0.01, "{:?}", at(0, 0).p);
+    assert!((at(1, 1).p - kurbo::Point::new(90.0, 10.0)).hypot() < 0.01, "{:?}", at(1, 1).p);
+    assert_eq!(at(0, 0).color.to_rgb(), [1.0, 0.0, 0.0]);
+    assert_eq!(at(1, 0).color.to_rgb(), [0.0, 1.0, 0.0]);
+    assert_eq!(at(1, 1).color.to_rgb(), [0.0, 0.0, 1.0]);
+    assert_eq!(at(0, 1).color.to_rgb(), [1.0, 1.0, 1.0]);
+    let (coons, _) = meshes_of(&stream(COONS_MESH, &hex(&coons_patch())));
+    assert_eq!(Some(m), coons.first(), "the mesh of a Coons patch over the same boundary");
+}
+
+/// A triangle mesh (types 4 and 5) comes in as one gradient mesh per triangle, a patch whose last
+/// two corners are the triangle's third vertex, each corner in its vertex's color.
+#[test]
+fn a_triangle_mesh_becomes_a_gradient_mesh() {
+    let (meshes, warnings) = meshes_of(&stream(TRIANGLE_MESH, &hex(&triangle())));
+    let [m] = meshes.as_slice() else { panic!("one mesh: {meshes:?} {warnings:?}") };
+    assert_eq!((m.rows, m.cols), (1, 1));
+    let at = |r, c| &m.points[m.idx(r, c)];
+    // PDF y 10 is page y 90.
+    let want = [((0, 0), (10.0, 90.0), [1.0, 0.0, 0.0]), ((1, 0), (90.0, 90.0), [0.0, 1.0, 0.0]), ((1, 1), (50.0, 10.0), [0.0, 0.0, 1.0])];
+    for ((r, c), (x, y), color) in want {
+        assert!((at(r, c).p - kurbo::Point::new(x, y)).hypot() < 0.01, "({r}, {c}): {:?}", at(r, c).p);
+        assert_eq!(at(r, c).color.to_rgb(), color, "({r}, {c})");
+    }
+    assert_eq!(at(0, 1).p, at(1, 1).p, "the third vertex closes the patch");
+}
+
+/// A tensor patch or triangle mesh of more patches than the importer reads is not a gradient mesh:
+/// it comes in as a flat gray, with a warning.
+#[test]
+fn a_tensor_or_triangle_mesh_over_the_patch_limit_is_a_flat_gray() {
+    let over = 16_385;
+    let tensor: Vec<u8> = std::iter::repeat_n(tensor_patch(), over).flatten().collect();
+    let triangles: Vec<u8> = std::iter::repeat_n(triangle(), over).flatten().collect();
+    for (name, sh) in [("tensor", stream(TENSOR_MESH, &hex(&tensor))), ("triangle", stream(TRIANGLE_MESH, &hex(&triangles)))] {
+        let (meshes, warnings) = meshes_of(&sh);
+        assert!(meshes.is_empty(), "{name}: {} meshes", meshes.len());
+        assert!(warnings.iter().any(|w| w.contains("flat grey")), "{name}: {warnings:?}");
+    }
 }
 
 /// A stroke painted with a mesh shading (how Illustrator writes a freeform gradient on a stroke)

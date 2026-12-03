@@ -5,6 +5,12 @@ use super::{
 use crate::doc_state::{kept_from, objects_only};
 
 impl Session {
+    /// Takes committed swatch renames as (document uid, old name, new name) in execution order and leaves the record empty.
+    /// The uid identifies the originating document through [`crate::DocState::uid`].
+    pub fn take_swatch_renames(&mut self) -> Vec<(u64, String, String)> {
+        std::mem::take(&mut self.swatch_renames)
+    }
+
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
@@ -394,32 +400,34 @@ impl Session {
         // A change the command made to the new-art paints stays when the next preview or a cancel
         // puts back the paints the interaction began with (the Live Paint Bucket's colors); the
         // parts it left alone keep the interaction's. The pattern lists every field, so a field
-        // added to `PaintDefaults` does not compile until it is handled here.
+        // added to `PaintDefaults` does not compile until it is handled here. The paints a preview
+        // took its new-art paints over from take the change as well.
         let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, inherited } = &self.paint;
-        let start = &mut it.paint;
-        if *fill != paint.fill {
-            start.fill.clone_from(fill);
-        }
-        if *stroke != paint.stroke {
-            start.stroke.clone_from(stroke);
-        }
-        if *stroke_width != paint.stroke_width {
-            start.stroke_width = *stroke_width;
-        }
-        if *appearance != paint.appearance {
-            start.appearance.clone_from(appearance);
-        }
-        if *opacity != paint.opacity {
-            start.opacity = *opacity;
-        }
-        if *blend != paint.blend {
-            start.blend = *blend;
-        }
-        if *style != paint.style {
-            start.style.clone_from(style);
-        }
-        if *inherited != paint.inherited {
-            start.inherited = *inherited;
+        for start in std::iter::once(&mut it.paint).chain(it.inherited_preview_paint.as_mut()) {
+            if *fill != paint.fill {
+                start.fill.clone_from(fill);
+            }
+            if *stroke != paint.stroke {
+                start.stroke.clone_from(stroke);
+            }
+            if *stroke_width != paint.stroke_width {
+                start.stroke_width = *stroke_width;
+            }
+            if *appearance != paint.appearance {
+                start.appearance.clone_from(appearance);
+            }
+            if *opacity != paint.opacity {
+                start.opacity = *opacity;
+            }
+            if *blend != paint.blend {
+                start.blend = *blend;
+            }
+            if *style != paint.style {
+                start.style.clone_from(style);
+            }
+            if *inherited != paint.inherited {
+                start.inherited = *inherited;
+            }
         }
         let active = self.active().is_some_and(|d| d.uid == uid);
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
@@ -549,8 +557,13 @@ impl Session {
             revision: st.revision,
             preview: None,
             tool: false,
+            tool_joined: false,
             paint,
             used_defaults_only: false,
+            preserve_paint_on_cancel: false,
+            inherited_preview_paint: None,
+            inherited_preview_paint_used: false,
+            last_preview_paint: None,
             preview_paint: None,
             color_mode_paints: None,
             tool_paints: false,
@@ -581,7 +594,8 @@ impl Session {
         // preview starts from the colors the interaction began with; so does a preview with
         // `defaultsOnly: true`, and one after it.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
-        let (paint, restore_paint) = {
+        let new_art_basic = self.prefs.new_art_basic;
+        let (paint, restore_paint, inherited, last_preview_paint) = {
             let menu = self.menu.clone();
             let st = self.doc_mut()?;
             let Some(it) = &mut st.interaction else { return Err(EngineError::Other("no interaction in progress".into())) };
@@ -596,13 +610,19 @@ impl Session {
             // A batch, or a preview that changed the new-art paints (a pattern rename), started from
             // the paints the interaction began with.
             it.used_defaults_only |= cmd::asks_defaults_only(params);
+            it.preserve_paint_on_cancel |= cmd == "addon.document.floodFillArtboards";
             it.tool_paints |= tool_paints;
             let restore_paint = it.tool_paints
                 || cmd == "command.batch"
                 || it.used_defaults_only
                 || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
-                || it.color_mode_paints.is_some();
+                || it.color_mode_paints.is_some()
+                || (!new_art_basic && it.selection.is_empty() && it.preview.is_some() && cmd.starts_with("paint."));
             let paint = it.paint.clone();
+            let last_preview_paint = it.last_preview_paint.take().filter(|_| it.preview.is_some());
+            // A preview that took the new-art paints from the art it drew puts back the paints it
+            // started from, which an earlier paint preview may have set.
+            let inherited = it.inherited_preview_paint.take();
             it.preview_paint = None;
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
@@ -619,11 +639,25 @@ impl Session {
             // undone with it.
             st.restore_isolation(isolation, &undone);
             cmd::globaledit::follow_history(st);
-            (paint, restore_paint)
+            (paint, restore_paint, inherited, last_preview_paint)
+        };
+        // The paints before the previews that build on each other: a preview that starts from the
+        // interaction's paints (or from the inherited ones) starts a new run of them. A field that
+        // no longer holds what the last preview left was changed outside the previews.
+        let base = if restore_paint || inherited.is_some() {
+            None
+        } else {
+            last_preview_paint.map(|(mut base, left)| {
+                take_changed_paints(&mut base, &left, &self.paint);
+                base
+            })
         };
         if restore_paint {
             self.paint = paint.clone();
+        } else if let Some(before) = &inherited {
+            self.paint.clone_from(before);
         }
+        let base = base.unwrap_or_else(|| self.paint.clone());
         self.pending_paint = None;
         // The previous preview's Assign Profile is undone with it.
         self.sync_front_profiles();
@@ -642,6 +676,13 @@ impl Session {
         }
         let params = self.noted(params);
         let batch_paint = (r.is_ok() && cmd == "command.batch").then(|| self.paint.clone());
+        // A failed preview leaves the document at the snapshot, so the new-art paints that earlier
+        // previews changed (a `paint.*` preview with nothing selected) go back to the paints from
+        // before them as well. A change made outside the previews stays.
+        if r.is_err() {
+            self.paint.clone_from(&base);
+        }
+        let after_paint = r.is_ok().then(|| (base, self.paint.clone()));
         let after_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
         if let Some(it) = &mut st.interaction {
@@ -651,6 +692,14 @@ impl Session {
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
             it.preview = r.is_ok().then(|| (cmd.to_string(), params));
+            it.last_preview_paint = after_paint;
+            // After a failed preview a cancel still puts back the paints the interaction began with.
+            if r.is_err() && !restore_paint && it.inherited_preview_paint.is_none() {
+                it.inherited_preview_paint.clone_from(&inherited);
+            }
+            if r.is_ok() && !restore_paint && inherited.is_some() {
+                it.inherited_preview_paint_used = true;
+            }
             if it.color_mode_paints.is_some() {
                 it.preview_paint = batch_paint.clone();
             }
@@ -682,6 +731,15 @@ impl Session {
         self.decoded_images.empty();
         self.put_back_interaction();
         if let Some(paint) = self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.preview_paint.clone()) {
+            self.paint = paint;
+        }
+        // A failed last preview leaves nothing to commit, so the paints an earlier preview set go too.
+        if let Some(paint) = self
+            .active()
+            .and_then(|st| st.interaction.as_ref())
+            .filter(|it| it.preview.is_none() && (it.inherited_preview_paint.is_some() || it.inherited_preview_paint_used))
+            .map(|it| it.paint.clone())
+        {
             self.paint = paint;
         }
         self.remember_pending_paint();
@@ -790,6 +848,10 @@ impl Session {
         // it does a color previewed with `defaultsOnly: true`.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let used_defaults_only = self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.used_defaults_only);
+        let preserve_paint = self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.preserve_paint_on_cancel);
+        // With New Art Has Basic Appearance off, a preview that selected new art from an empty
+        // selection gave that art's appearance to the new-art paints; after the undo nothing is
+        // selected to take them from, so the cancel puts back the paints the interaction began with.
         if let Some(paint) = self
             .active()
             .and_then(|st| st.interaction.as_ref())
@@ -797,8 +859,12 @@ impl Session {
                 tool_paints
                     || it.tool_paints
                     || it.used_defaults_only
+                    || it.preserve_paint_on_cancel
                     || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
                     || it.color_mode_paints.is_some()
+                    || it.inherited_preview_paint.is_some()
+                    || it.inherited_preview_paint_used
+                    || (!self.prefs.new_art_basic && it.preview.is_some() && it.selection.is_empty())
             })
             .map(|it| it.paint.clone())
         {
@@ -814,7 +880,7 @@ impl Session {
         // With New Art Has Basic Appearance off, new art takes the appearance of the selection as
         // the document has it again, not as a preview left it. An interaction that changed only the
         // defaults (`defaultsOnly: true`) leaves the defaults it began with.
-        if !used_defaults_only {
+        if !used_defaults_only && !preserve_paint {
             self.inherit_new_art();
         }
         if open {
@@ -825,6 +891,40 @@ impl Session {
 
     pub fn in_interaction(&self) -> bool {
         self.active().is_some_and(|d| d.interaction.is_some())
+    }
+}
+
+/// Copy into `target` each field of `now` that differs from `left`. The pattern lists every field,
+/// so a field added to `PaintDefaults` does not compile until it is handled here.
+fn take_changed_paints(
+    target: &mut vectorcraft_tools::PaintDefaults,
+    left: &vectorcraft_tools::PaintDefaults,
+    now: &vectorcraft_tools::PaintDefaults,
+) {
+    let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, inherited } = now;
+    if left.fill != *fill {
+        target.fill.clone_from(fill);
+    }
+    if left.stroke != *stroke {
+        target.stroke.clone_from(stroke);
+    }
+    if left.stroke_width != *stroke_width {
+        target.stroke_width = *stroke_width;
+    }
+    if left.appearance != *appearance {
+        target.appearance.clone_from(appearance);
+    }
+    if left.opacity != *opacity {
+        target.opacity = *opacity;
+    }
+    if left.blend != *blend {
+        target.blend = *blend;
+    }
+    if left.style != *style {
+        target.style.clone_from(style);
+    }
+    if left.inherited != *inherited {
+        target.inherited = *inherited;
     }
 }
 
