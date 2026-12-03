@@ -1272,6 +1272,22 @@ fn unimplemented_tracing_members_are_not_reported() {
 }
 
 #[test]
+fn new_group_at_the_bottom_of_a_tracing_is_refused() {
+    let base = folder("new-group-bottom");
+    let (mut s, id) = session(&base, false);
+    let tid = NodeId(s.execute("imageTrace.make", &json!({"id": id.0})).unwrap()["id"].as_u64().unwrap());
+    let steps = undo_steps(&s);
+    let e = s.execute("object.newGroup", &json!({"parent": tid.0, "index": 0})).unwrap_err().to_string();
+    assert!(e.contains("source image"), "{e}");
+    assert_eq!(traces(&s), [tid]);
+    assert_eq!(undo_steps(&s), steps);
+    let g = NodeId(s.execute("object.newGroup", &json!({"parent": tid.0, "index": 1})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(traces(&s), [tid]);
+    assert_eq!(s.active().unwrap().doc.children(Some(tid)).unwrap()[1].id, g);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn retrace_keeps_the_tracing_opacity_and_blend_mode() {
     let base = folder("retrace-appearance");
     let (mut s, _) = session(&base, false);
