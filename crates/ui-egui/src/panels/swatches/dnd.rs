@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
@@ -365,9 +366,10 @@ fn footer_rows(app: &VectorcraftApp, r: &SwatchRows) -> Vec<String> {
     if !sel.contains(&r.grabbed) {
         return r.names.clone();
     }
-    super::shown_keys(&super::groups(app, super::Kind::All, ""))
+    let sel: HashSet<&str> = sel.iter().map(String::as_str).collect();
+    super::shown_keys(&super::groups(app, &super::index_of(app), super::Kind::All, ""))
         .iter()
-        .filter(|k| matches!(k, SwatchKey::Group(_)) == r.groups && sel.iter().any(|s| s == name_of(k)))
+        .filter(|k| matches!(k, SwatchKey::Group(_)) == r.groups && sel.contains(name_of(k)))
         .map(|k| name_of(k).to_string())
         .collect()
 }
