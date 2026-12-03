@@ -168,6 +168,8 @@ impl VectorcraftApp {
                 carry_target: None,
                 last_drag: None,
                 escaped_press: false,
+                pressed_at: None,
+                keys_at: None,
                 host_caps_lock: None,
                 committed_preview: false,
                 panes: Default::default(),
