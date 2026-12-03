@@ -223,6 +223,32 @@ fn printer_list_is_the_bounded_list_the_frontend_gave() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn prepared_jobs_keep_their_assigned_driver_options() {
+    use crate::script::printing::{JobOptions, OutputColor, Sides};
+
+    let base = folder("driver-options");
+    let mut s = session(&base);
+    s.script_printers = Some(printers());
+    let result = run(
+        &mut s,
+        &base,
+        "var o = new PrintOptions();
+         o.driverColor = 'monochrome'; o.driverDuplex = 'longEdge'; app.activeDocument.print(o);
+         o.driverColor = 'color'; o.driverDuplex = 'oneSided'; app.activeDocument.print(o);
+         app.activeDocument.print();",
+    )
+    .unwrap();
+    assert_eq!(result["prints"], 3);
+    let jobs = s.take_script_prints();
+    assert_eq!(jobs[0].options, JobOptions { color: Some(OutputColor::Monochrome), duplex: Some(Sides::LongEdge) });
+    assert!(jobs[0].grayscale_composed);
+    assert_eq!(jobs[1].options, JobOptions { color: Some(OutputColor::Color), duplex: Some(Sides::OneSided) });
+    assert!(!jobs[1].grayscale_composed);
+    assert_eq!(jobs[2].options, JobOptions::default());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `print` without a file prepares a print-ready PDF for the printer it names, or the default one,
 /// and sends nothing: the session holds the jobs once the run's changes are kept, for the frontend
 /// to take. A name is matched exactly, whatever characters it holds.

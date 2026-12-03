@@ -68,7 +68,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, MemberInfo, host_ref, host_ref_parts};
 
-use super::super::printing::{MAX_JOB_BYTES, MAX_JOBS, MAX_SHEETS, PreparedPrint, Printers};
+use super::super::printing::{JobOptions, MAX_JOB_BYTES, MAX_JOBS, MAX_SHEETS, OutputColor, PreparedPrint, Printers};
 use super::save_open::{exactly, file_path, plain, refused};
 use super::{
     Answer, Described, Doc, Host, Link, MAX_LISTED, MAX_TEXT_BYTES, arg, class, command, command_kept, current, float, get, given, later, method,
@@ -256,6 +256,8 @@ const PRINT_OPTIONS: Class = Class {
         f("postScriptOptions", Kind::Child("PrintPostScriptOptions"), Start::None),
         kept("PPDName", Kind::Text, Start::Text("")),
         f("printerName", Kind::Text, Start::Text("")),
+        f("driverColor", Kind::Text, Start::Text("default")),
+        f("driverDuplex", Kind::Text, Start::Text("default")),
         f("printPreset", Kind::Text, Start::None),
     ],
 };
@@ -533,6 +535,7 @@ struct Job {
     file: Option<Data>,
     /// The assigned `printerName`.
     printer: Option<String>,
+    driver: JobOptions,
     level: Option<u64>,
     /// The assigned `artboardRange`, checked whether or not it picks the artboards.
     range: Option<String>,
@@ -620,6 +623,8 @@ fn map_options(h: &Host, slot: usize, job: &mut Job) -> std::result::Result<(), 
             "flattenerPreset" => job.flattener = Some(string_of(&v)),
             "printPreset" => job.preset = Some(string_of(&v)),
             "printerName" => job.printer = Some(string_of(&v)),
+            "driverColor" => job.driver.color = driver_value(&v, k)?,
+            "driverDuplex" => job.driver.duplex = driver_value(&v, k)?,
             "jobOptions" => map_job(h, child_slot(h, &v, JOB.name)?, job),
             "colorManagementOptions" => map_color(h, child_slot(h, &v, COLOR.name)?, job),
             "colorSeparationOptions" => map_separation(h, child_slot(h, &v, SEPARATION.name)?, job),
@@ -635,6 +640,14 @@ fn map_options(h: &Host, slot: usize, job: &mut Job) -> std::result::Result<(), 
         }
     }
     Ok(())
+}
+
+fn driver_value<T: serde::de::DeserializeOwned>(value: &Data, name: &str) -> std::result::Result<Option<T>, HostError> {
+    let value = string_of(value);
+    if value == "default" {
+        return Ok(None);
+    }
+    serde_json::from_value(Value::String(value)).map(Some).map_err(|error| HostError::Type(format!("PrintOptions.{name}: {error}")))
 }
 
 fn map_job(h: &Host, slot: usize, job: &mut Job) {
@@ -888,6 +901,9 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
         map_options(h, slot, &mut job)?;
     }
     let Some(file) = job.file.take() else { return prepare(h, doc, job) };
+    if job.driver != JobOptions::default() {
+        return Err(HostError::Type("Printer colour and duplex choices require a native print job".into()));
+    }
     check_names(h, doc, &mut job)?;
     let path = file_path(&file, "print")?;
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
@@ -964,6 +980,9 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
         return Err(HostError::Range(format!("a script can print at most {MAX_JOBS} jobs to a printer in a run")));
     }
     check_names(h, doc, &mut job)?;
+    if let Some(color) = job.driver.color {
+        job.group("color").insert("grayscale".into(), json!(color == OutputColor::Monochrome));
+    }
     let mut p = print_params(&mut job);
     if for_printer {
         p.insert("forPrinter".into(), json!(true));
@@ -987,7 +1006,11 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
         }
     }
     let title = with_doc(h, doc, |_, st| st.title());
-    state.jobs.borrow_mut().push(PreparedPrint { printer, title, pdf, sheets: pages });
+    let grayscale_composed = printed["compositeGrayscale"] == true;
+    if grayscale_composed && job.driver.color.is_none() {
+        job.driver.color = Some(OutputColor::Monochrome);
+    }
+    state.jobs.borrow_mut().push(PreparedPrint { printer, title, pdf, sheets: pages, options: job.driver, grayscale_composed });
     Ok(Data::Undefined)
 }
 
