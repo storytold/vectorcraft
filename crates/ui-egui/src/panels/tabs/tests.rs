@@ -1195,3 +1195,111 @@ fn a_field_value_typed_before_another_stop_is_picked_does_not_reach_that_stop() 
         assert_eq!(stops_of(&panel.app(), ids[0]), before, "{label} {typed:?} typed for the first stop, entered after picking the second");
     }
 }
+
+/// An X value typed in one document and not yet entered is dropped when another document becomes
+/// active, also when the text selected there has the same id and the same stops.
+#[test]
+fn an_x_value_typed_before_another_document_is_activated_does_not_reach_it() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ids: Vec<u64> = (0..2)
+        .map(|_| {
+            app.run("file.new", json!({})).unwrap();
+            let id = app.run("text.create", json!({"x": 10, "y": 20, "text": "a\t1.5", "area": {"width": 300, "height": 60}})).unwrap();
+            let id = id["id"].as_u64().unwrap();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            app.run("text.tabs.set", json!({"stops": [{"position": 40, "align": "decimal"}]})).unwrap();
+            id
+        })
+        .collect();
+    assert_eq!(ids[0], ids[1], "the two documents' texts have the same id");
+    let id = ids[0];
+    let before = stops_of(&app, id);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    draft(&mut panel, "X:", craft::ui::contract::Role::SPIN_BUTTON, "70");
+    panel.app().run("document.activate", json!({"index": 0})).unwrap();
+    panel.frame();
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    for index in [0, 1] {
+        panel.app().run("document.activate", json!({"index": index})).unwrap();
+        assert_eq!(stops_of(&panel.app(), id), before, "X typed in the second document, entered after activating the first: document {index}");
+    }
+}
+
+/// The stops of every paragraph of text `id` as (position, leader, align on).
+fn paragraph_stops(app: &VectorcraftApp, id: u64) -> Vec<Vec<(f64, String, char)>> {
+    let t = text_of(app, id);
+    (0..t.paragraph_count()).map(|i| t.para_at(i).tabs.iter().map(|s| (s.position, s.leader.clone(), s.align_on)).collect()).collect()
+}
+
+/// An X value typed with the Type tool's insertion point in the first paragraph and not yet
+/// entered is dropped when the insertion point moves to the second paragraph, or the selection
+/// grows over both, though both paragraphs hold the same stops.
+#[test]
+fn an_x_value_typed_before_the_type_tool_selection_changes_does_not_reach_other_paragraphs() {
+    for (anchor, caret) in [(6, 6), (0, 9)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let id = app.run("text.create", json!({"x": 10, "y": 20, "text": "a\t1.5\nb\t2.5", "area": {"width": 300, "height": 80}})).unwrap();
+        let id = id["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("text.tabs.set", json!({"stops": [{"position": 40, "align": "decimal"}]})).unwrap();
+        let before = paragraph_stops(&app, id);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0], before[1], "both paragraphs hold the same stops");
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 0}));
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        draft(&mut panel, "X:", craft::ui::contract::Role::SPIN_BUTTON, "70");
+        panel.app().session.set_tool_option("textSelection", &json!({"editing": id, "anchor": anchor, "caret": caret}));
+        panel.frame();
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(
+            paragraph_stops(&panel.app(), id),
+            before,
+            "X typed at the start of the text, entered with the Type tool's selection at {anchor}..{caret}"
+        );
+    }
+}
+
+/// An X value typed for the first-line marker and not yet entered is dropped when the ruler picks
+/// the left indent's box at the same position.
+#[test]
+fn an_x_value_typed_before_another_indent_marker_is_picked_does_not_move_it() {
+    let mut app = indent_app(0.0, 0.0);
+    app.ui.tabs_panel.marker = Some(RulerItem::FirstLine);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    draft(&mut panel, "X:", craft::ui::contract::Role::SPIN_BUTTON, "20");
+    panel.app().ui.tabs_panel.marker = Some(RulerItem::LeftBox);
+    panel.frame();
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(indent_values(&panel.app(), 0), (0.0, 0.0), "X typed for the first-line marker, entered after picking the left indent's box");
+}
+
+/// An X value typed and not yet entered is dropped when File › Revert restores the document, also
+/// when the restored text is selected again and holds the same stops.
+#[test]
+fn an_x_value_typed_before_file_revert_does_not_reach_the_restored_text() {
+    struct SavedFile(std::path::PathBuf);
+    impl Drop for SavedFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let (mut app, ids) = decimal_stops_app(1, &[40.0]);
+    let id = ids[0];
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    let path = SavedFile(std::env::temp_dir().join(format!("vc-ui-tabs-draft-revert-{}.vectorcraft", std::process::id())));
+    app.run("file.saveAs", json!({"path": path.0})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 200, "width": 40, "height": 40})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let before = stops_of(&app, id);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    draft(&mut panel, "X:", craft::ui::contract::Role::SPIN_BUTTON, "70");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+    panel.frame();
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(stops_of(&panel.app(), id), before, "X typed before File › Revert, entered after selecting the restored text");
+}
