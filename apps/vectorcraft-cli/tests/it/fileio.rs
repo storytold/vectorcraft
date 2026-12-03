@@ -197,6 +197,19 @@ fn raster_export_takes_width_height_and_background() {
 }
 
 #[test]
+fn raster_export_warns_when_width_is_clamped() {
+    let source = tmp("clamped-size.vectorcraft");
+    ok(&["run", "--cmd", "file.new", "--params", r#"{"width":16,"height":8}"#, "--export", &source]);
+    let output = tmp("clamped-width.png");
+    let r: Value = serde_json::from_str(&ok(&["convert", &source, &output, "--width", "1920"])).unwrap();
+    assert_eq!(png_size(&output).0, 1024);
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|s| s.contains("1920"))), "{r}");
+    for path in [source, output] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
 fn raster_export_rejects_invalid_width_height_and_background() {
     for (flag, value, message) in [
         ("--width", "0", "positive finite number"),
