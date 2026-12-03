@@ -1330,7 +1330,7 @@ fn brush_preview_samples_working_colors_in_rgb_and_cmyk_documents() {
                 let def = serde_json::to_value(brush).unwrap();
                 if mode == ColorMode::Rgb {
                     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), 1.0);
-                    let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def }).render(&BrushThumb::of(0, rect), &request) else {
+                    let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def }).render(&BrushThumb::of(0, rect, false), &request) else {
                         panic!("painted preview")
                     };
                     let actual = image.pixels[image.size[1] / 2 * image.size[0] + image.size[0] / 2].to_srgba_unmultiplied();
@@ -1402,4 +1402,121 @@ fn brush_preview_forces_generated_roots_and_preserves_hidden_descendants() {
     let hidden_group = definition(group);
     assert_eq!(pixels(&doc, &hidden_group).0, painted, "hidden group roots still paint their visible children");
     assert_eq!(sample_definition(&doc, &hidden_group, rect, rect.center(), 1.0), sample);
+}
+
+/// Clicking an already-selected Calligraphic brush and pausing never opens an inline rename field
+/// over the tile, so a subsequent double-click reliably opens Brush Options.
+#[test]
+fn selected_calligraphic_brush_never_opens_inline_rename_and_double_click_opens_options() {
+    let mut t = Trial::new();
+    // Click once to make "3 pt. Round" the sole selected brush, pause, click it again and wait
+    // past the multi-click interval (when slow-click rename used to open a TextField over the tile).
+    t.click("3 pt. Round", Modifiers::NONE);
+    t.fixture.advance(1.0);
+    t.fixture.settle();
+    t.click("3 pt. Round", Modifiers::NONE);
+    t.fixture.advance(1.0);
+    t.fixture.settle();
+    assert!(t.fixture.by_role(Role::TEXT_INPUT).is_empty(), "brush tiles must never open an inline rename field");
+    assert_eq!(t.dialog_key(), None);
+    // A double-click on the already-selected brush opens its Brush Options.
+    t.click("3 pt. Round", Modifiers::NONE);
+    t.click("3 pt. Round", Modifiers::NONE);
+    assert_eq!(t.dialog_key().as_deref(), Some(brush_options::KIND));
+    assert_eq!(t.dialog().unwrap().1["name"], json!("3 pt. Round"));
+    t.answer(false);
+    // And a double-click on another Calligraphic brush opens its Brush Options too.
+    t.fixture.advance(1.0);
+    t.fixture.settle();
+    t.click("6 pt. Flat", Modifiers::NONE);
+    t.click("6 pt. Flat", Modifiers::NONE);
+    assert_eq!(t.dialog_key().as_deref(), Some(brush_options::KIND));
+    assert_eq!(t.dialog().unwrap().1["name"], json!("6 pt. Flat"));
+}
+
+/// Calligraphic brushes preview their centred nib shape (scaled by size and rotated by angle,
+/// unlike an S-curve stroke) and panel tiles render at the enlarged thumbnail size.
+#[test]
+fn calligraphic_panel_previews_render_centred_nibs_and_larger_tiles() {
+    let render_nib = |def: &Value| {
+        let doc = nib_preview_doc(def, 64.0, 28.0).expect("a calligraphic nib preview");
+        vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(0.0, 0.0, 64.0, 28.0), 2.0, false)
+    };
+    let ink_count = |img: &vectorcraft_render::Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).count();
+    let small = json!({"name": "3 pt. Round", "type": "calligraphic", "angle": 0.0, "roundness": 100.0, "size": 3.0});
+    let large = json!({"name": "15 pt. Round", "type": "calligraphic", "angle": 0.0, "roundness": 100.0, "size": 15.0});
+    let flat = json!({"name": "6 pt. Flat", "type": "calligraphic", "angle": 45.0, "roundness": 15.0, "size": 6.0});
+    let (img_small, img_large, img_flat) = (render_nib(&small), render_nib(&large), render_nib(&flat));
+    let (n_small, n_large) = (ink_count(&img_small), ink_count(&img_large));
+    assert!(n_small > 0 && n_large > n_small * 10, "15 pt nib ({n_large} px) must be much larger than 3 pt nib ({n_small} px)");
+    // Centred nib leaves the outer left/right quarters clear (unlike a stroke sweeping across the tile).
+    let edge_ink = img_small
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let x = i % img_small.width as usize;
+            p[3] > 200 && (x < img_small.width as usize / 4 || x >= img_small.width as usize * 3 / 4)
+        })
+        .count();
+    assert_eq!(edge_ink, 0, "nib preview stays centred in the tile");
+    // 45° counter-clockwise flat nib leans `/` (more ink in top-right & bottom-left quadrants than top-left & bottom-right).
+    let (cx, cy) = (img_flat.width as usize / 2, img_flat.height as usize / 2);
+    let (mut slash, mut backslash) = (0usize, 0usize);
+    for (i, p) in img_flat.pixels.as_chunks::<4>().0.iter().enumerate() {
+        if p[3] <= 200 {
+            continue;
+        }
+        let (x, y) = (i % img_flat.width as usize, i / img_flat.width as usize);
+        if (x >= cx && y < cy) || (x < cx && y >= cy) {
+            slash += 1;
+        } else {
+            backslash += 1;
+        }
+    }
+    assert!(slash > backslash * 2, "45° flat nib must lean `/` (slash={slash}, backslash={backslash})");
+    // Panel tiles in Thumbnail View are enlarged (~100 × 46 pt).
+    let t = Trial::new();
+    let tile = t.target("3 pt. Round").rect;
+    assert!(tile.width() >= 90.0 && tile.height() >= 40.0, "expected larger brush preview tile, got {tile:?}");
+}
+
+/// Sampling an Art brush preview taller than the 28 pt reference height matches the painted
+/// thumbnail's ink coverage all the way to the visible edge of a wide stroke.
+#[test]
+fn brush_preview_sampler_matches_painted_art_edge_above_reference_height() {
+    use vectorcraft_brush::{ArtBrush, BrushKind, Colorization};
+
+    let doc = Document::new(100.0, 100.0);
+    let color = Color::rgb(0.9, 0.1, 0.2);
+    let art = Node::path(
+        NodeId(0),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 70.0, 20.0)),
+        Appearance::basic(Paint::solid(color), Paint::None, 0.0),
+    );
+    let brush = Brush { name: "Wide Band".into(), kind: BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() }) };
+    let def = serde_json::to_value(brush).unwrap();
+    // Taller than PREVIEW_HEIGHT (28 pt): pixel-space sampling shrinks the 20 pt band to ±10 px
+    // around center, whereas the scaled 28 pt display extends well past ±16 px from center.
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 80.0));
+    let request = ThumbRequest::for_cell(rect.width().max(rect.height()), 1.0);
+    let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def }).render(&BrushThumb::of(0, rect, false), &request) else {
+        panic!("painted preview")
+    };
+    let [iw, ih] = image.size;
+    assert!(ih > 56, "preview must be well above the 28 pt reference height: {ih}");
+    let (cx, cy) = (iw / 2, ih / 2);
+    let top_ink = (0..cy).find(|&y| image.pixels[y * iw + cx].a() > 240).expect("opaque ink above center");
+    assert!(cy - top_ink > 16, "scaled 20 pt band extends well past ±10 px from center: top_ink={top_ink}, cy={cy}");
+    let sample_y = (top_ink + 2).min(cy.saturating_sub(15));
+    let at = Pos2::new(rect.left() + (cx as f32 + 0.5) / iw as f32 * rect.width(), rect.top() + (sample_y as f32 + 0.5) / ih as f32 * rect.height());
+    let painted = image.pixels[sample_y * iw + cx].to_srgba_unmultiplied();
+    assert!(painted[3] > 240, "chosen edge pixel must be opaque in painted image: {painted:?}");
+    let sampled = sample_definition(&doc, &def, rect, at, 1.0).expect("edge pixel visible in preview must sample ink");
+    let Color::Rgb { r, g, b } = sampled else { panic!("RGB sample") };
+    for (got, want) in [r, g, b].into_iter().zip([0.9_f32, 0.1, 0.2]) {
+        assert!((got - want).abs() < 0.02, "edge sample {sampled:?} should match brush art color");
+    }
 }
