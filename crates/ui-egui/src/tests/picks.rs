@@ -74,11 +74,36 @@ pub(crate) fn scripted_sheets(app: &mut VectorcraftApp, on: bool) -> Picker {
     scripted_files(app, ScriptedFiles::held().sheets(on))
 }
 
+/// [`scripted`] with a browser's file service: picks answer names and contents, not paths.
+pub(crate) fn scripted_browser(app: &mut VectorcraftApp) -> Picker {
+    scripted_files(app, ScriptedFiles::held().in_browser())
+}
+
 /// [`scripted`] with `files` as the app's file service: the app's host carries it, and so does the
 /// window's context, as a frame installs the app's host there.
 fn scripted_files(app: &mut VectorcraftApp, files: ScriptedFiles) -> Picker {
     let files = Arc::new(files);
     install_files(app, files.clone());
+    picker(app, files)
+}
+
+/// [`scripted_browser`] installed as the web shell installs its file service: in the window's context only, while
+/// the app's own host keeps its default service, which has no picker.
+pub(crate) fn scripted_web(app: &mut VectorcraftApp) -> Picker {
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    install_window_files(app, files.clone());
+    picker(app, files)
+}
+
+/// Makes `files` the file service of `app`'s window's context only, as the web shell installs its browser service;
+/// the app's own host keeps its service. An app without a window gets one.
+pub(crate) fn install_window_files(app: &mut VectorcraftApp, files: Arc<ScriptedFiles>) {
+    let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
+    app.host.with_files(files).install(&ctx);
+}
+
+/// The [`Picker`] of `files`, with the reader and writer [`scripted`] describes.
+fn picker(app: &mut VectorcraftApp, files: Arc<ScriptedFiles>) -> Picker {
     let written = Rc::new(RefCell::new(Vec::new()));
     let w = written.clone();
     app.services.read.get_or_insert_with(|| Box::new(|_: &str| Ok(SVG.to_vec())));

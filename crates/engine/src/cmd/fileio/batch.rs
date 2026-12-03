@@ -28,6 +28,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
     let active = s.active;
+    // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
+    let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
     s.batch_stash = Some(vec![]);
     let mut grouped = Vec::with_capacity(cmds.len());
@@ -42,6 +44,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             results
         }
         Err(e) => {
+            s.swatch_renames = swatch_renames;
             roll_back(s, start, &stash);
             // The documents the steps opened are closed again: plug-ins are not told of them.
             s.forget_plugin_opens_since(opens);

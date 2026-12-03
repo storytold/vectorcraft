@@ -19,7 +19,7 @@ use craft::ui::canvas_controls::TaskBar;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::env::{Direction, Env};
+use craft::ui::runtime::env::{Direction, Env, WordsOverride, with_env};
 use vectorcraft_tools::quickpen::{self, Stroke as Action};
 
 use super::{Ui, VectorcraftApp, json};
@@ -31,6 +31,13 @@ pub(super) fn quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canva
     if !app.ui.quick_pen_bar || app.session.tool_id() != quickpen::ID {
         return None;
     }
+    let lang = app.ui_language();
+    let words = super::task_bar::bar_words(lang, "Move Toolbar", "Hide Toolbar", "window.quickPenToolbar.pin", "window.quickPenToolbar.reset");
+    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_quick_pen_bar(app, ui, space))
+}
+
+/// The Quick Pen toolbar of [`quick_pen_bar`], in a scope with the toolbar's words.
+fn shown_quick_pen_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
     // PLAN: assumed `super::tool_adapter::in_gesture(app: &VectorcraftApp, ctx: &egui::Context) -> bool` (cv.S3)
     if super::tool_adapter::in_gesture(app, ui.ctx()) {
         return None;
