@@ -52,6 +52,7 @@ enum Drag {
         many: bool,
         start: Point,
         rect: Rect,
+        bounds: Rect,
         began: bool,
         copy: bool,
     },
@@ -439,15 +440,24 @@ impl Tool for ArtboardTool {
                         self.active = i;
                     }
                     let many = self.selected(cx).len() > 1 && self.selected(cx).contains(&i);
-                    self.drag = Some(Drag::Move { index: i, many, start: p, rect: a.rect, began: false, copy: false });
+                    let moving = self.movable(cx, i, many);
+                    let mut bounds = a.rect;
+                    for &idx in &moving {
+                        if let Some(other) = cx.doc.artboards.get(idx) {
+                            bounds = bounds.union(other.rect);
+                        }
+                    }
+                    self.drag = Some(Drag::Move { index: i, many, start: p, rect: a.rect, bounds, began: false, copy: false });
                 } else {
                     self.others.clear();
+                    let da = cx.doc.drawing_area();
+                    let p = Point::new(p.x.clamp(da.x0, da.x1), p.y.clamp(da.y0, da.y1));
                     let p = self.draw.press(cx, p, &[], None);
                     self.drag = Some(Drag::Create { start: p, cur: p, toggle: None });
                 }
                 vec![]
             }
-            (PointerKind::Drag, Some(Drag::Move { index, many, start, rect, began, copy })) => {
+            (PointerKind::Drag, Some(Drag::Move { index, many, start, rect, bounds, began, copy })) => {
                 let mut out = vec![];
                 let label = |copy: bool| if copy { "Duplicate Artboard" } else { "Move Artboard" };
                 let moving = self.movable(cx, index, many);
@@ -463,12 +473,21 @@ impl Tool for ArtboardTool {
                     out.push(Action::Cancel);
                     out.push(Action::Begin(label(m.alt).into()));
                 }
-                self.drag = Some(Drag::Move { index, many, start, rect, began: true, copy: m.alt });
+                self.drag = Some(Drag::Move { index, many, start, rect, bounds, began: true, copy: m.alt });
                 // Shift held once the drag is under way keeps the move (or copy) to the level,
                 // upright or 45° line, as a Selection tool move does (#8580); a Shift-press draws
                 // or selects instead.
                 let d = move_delta(start, p, m.shift, cx.constrain_angle);
-                let d = if m.shift { self.snap_move_along(cx, rect, d, m.alt) } else { self.snap_move(cx, rect, d, m.alt) };
+                let mut d = if m.shift { self.snap_move_along(cx, rect, d, m.alt) } else { self.snap_move(cx, rect, d, m.alt) };
+                let da = cx.doc.drawing_area();
+                let min_dx = da.x0 - bounds.x0;
+                let max_dx = da.x1 - bounds.x1;
+                let min_dy = da.y0 - bounds.y0;
+                let max_dy = da.y1 - bounds.y1;
+                if min_dx <= max_dx && min_dy <= max_dy {
+                    d.x = d.x.clamp(min_dx, max_dx);
+                    d.y = d.y.clamp(min_dy, max_dy);
+                }
                 self.preview = Some(rect + d);
                 let mut v = json!({ "index": index, "dx": d.x, "dy": d.y, "moveArt": self.move_art, "copy": m.alt });
                 if many {
@@ -490,6 +509,11 @@ impl Tool for ArtboardTool {
                 if proportional {
                     nr = keep_min_side(nr, if m.alt { rect.center() } else { handle.opposite().pos(rect) });
                 }
+                let da = cx.doc.drawing_area();
+                nr.x0 = nr.x0.clamp(da.x0, da.x1);
+                nr.x1 = nr.x1.clamp(da.x0, da.x1);
+                nr.y0 = nr.y0.clamp(da.y0, da.y1);
+                nr.y1 = nr.y1.clamp(da.y0, da.y1);
                 self.preview = Some(nr);
                 let mut v = rect_json(index, nr);
                 if self.scale_art {
@@ -499,7 +523,10 @@ impl Tool for ArtboardTool {
                 out
             }
             (PointerKind::Drag, Some(Drag::Create { start, toggle, .. })) => {
+                let da = cx.doc.drawing_area();
+                let p = Point::new(p.x.clamp(da.x0, da.x1), p.y.clamp(da.y0, da.y1));
                 let cur = self.draw.drag(cx, p, Some(&Leave::diagonal(start, false)));
+                let cur = Point::new(cur.x.clamp(da.x0, da.x1), cur.y.clamp(da.y0, da.y1));
                 self.drag = Some(Drag::Create { start, cur, toggle });
                 vec![]
             }

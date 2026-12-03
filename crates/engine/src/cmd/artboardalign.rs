@@ -132,6 +132,12 @@ fn apply(s: &mut Session, label: &str, p: &Value, b: &Boards, moves: &[(usize, V
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
     s.edit(label, |d, _| {
+        for (i, dv) in &moves {
+            let a = d.artboards.get(*i).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
+            if !d.artboard_fits_drawing_area(a.rect + *dv) {
+                return Err(bad(label, "An artboard cannot be positioned outside the canvas area (result would exceed the canvas)"));
+            }
+        }
         for ((i, dv), (_, art)) in moves.iter().zip(&arts) {
             let a = d.artboards.get_mut(*i).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = a.rect + *dv;

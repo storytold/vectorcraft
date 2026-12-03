@@ -110,9 +110,48 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     // The pasteboard's colour is the canvas's (`Canvas::pasteboard`).
     let out =
         Pasteboard::new("Artboards", &list).border(border(outline)).artboard_edge(ArtboardEdge::Plain).shows_outside().show_at(ui, space.view.rect);
+    paint_drawing_area(app, ui, space, st, outline);
     match kind {
         BodyKind::Live => apply(app, &out),
         BodyKind::Pane => None,
+    }
+}
+
+/// Paints the 16,383 pt (or 163,830 pt for Large Canvas) Drawing Area bounds:
+/// - A 1 pt boundary line separating the Drawing Area from the outer infinite void.
+/// - A void tint covering the infinite space outside the Drawing Area.
+pub(super) fn paint_drawing_area(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, st: &vectorcraft_engine::DocState, outline: bool) {
+    if app.ui.screen_mode == 3 {
+        return;
+    }
+    let da = st.doc.drawing_area();
+    let da_quad = space.view.quad(da);
+    let dark = matches!(app.ui.brightness, crate::theme::Brightness::Dark | crate::theme::Brightness::MediumDark);
+    let border = if outline {
+        if dark { Color32::from_gray(180) } else { Color32::from_gray(80) }
+    } else if dark {
+        Color32::from_black_alpha(140)
+    } else {
+        Color32::from_black_alpha(90)
+    };
+    let void_tint = if outline {
+        Color32::TRANSPARENT
+    } else if dark {
+        Color32::from_black_alpha(40)
+    } else {
+        Color32::from_black_alpha(25)
+    };
+
+    let painter = ui.painter();
+    // 1. Boundary line of the 16,383 pt Drawing Area:
+    painter.add(egui::Shape::convex_polygon(da_quad.to_vec(), Color32::TRANSPARENT, egui::Stroke::new(1.0, border)));
+
+    // 2. Void outside the Drawing Area (infinite pasteboard):
+    if void_tint != Color32::TRANSPARENT {
+        let frame = PageFrame::new(da);
+        for quad in Pasteboard::quads(&space.view, &[frame], &[]) {
+            painter.add(egui::Shape::convex_polygon(quad.to_vec(), void_tint, egui::Stroke::NONE));
+        }
     }
 }
 

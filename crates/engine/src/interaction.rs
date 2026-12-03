@@ -1,5 +1,8 @@
 use super::{Affine, Arc, Document, NodeId, Selection, Value};
 
+/// Error returned when a transformation would move an on-canvas object completely off the drawing area.
+pub(crate) const OFF_DRAWING_AREA_ERR: &str = "The requested transformation would move objects completely off the drawing area";
+
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
@@ -54,6 +57,10 @@ pub struct Interaction {
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
     pub keep_on_switch: bool,
+    /// A preview rejected with an error (e.g. moving off the drawing area): committing the
+    /// interaction fails with the same error so the user is alerted, instead of silently dropping
+    /// the drag.
+    pub rejected: Option<String>,
 }
 
 impl Interaction {

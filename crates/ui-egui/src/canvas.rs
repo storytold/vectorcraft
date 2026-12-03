@@ -168,7 +168,8 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
         app.before_view_command(win, command);
     }
     let ppp = ui.ctx().pixels_per_point();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ui.ctx().zoom_factor());
+    let large = app.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ui.ctx().zoom_factor(), large);
     let Some(view) = doc_windows::view_mut(app, win) else { return false };
     let refit = refits(view);
     let (request, moved) = if measuring {
@@ -189,6 +190,12 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     // A zoom percentage (Actual Size) counts from the density of the display that shows this
     // window: it runs here with that display's zoom stops, which the canvas's own may not be.
     let mut moved = moved;
+    if let Some(pos) = queued.iter().position(|r| r.command() == ViewCommands::FitOnScreen) {
+        let request = queued.remove(pos);
+        if crate::app::view::fit_all_in_window(app, win, &mut cv, ppp, &scheme) && matches!(request, ViewRequest::Command(_)) {
+            moved = Some(ViewMove::Ease(given));
+        }
+    }
     if let Some(request) = queued.first().copied().filter(|r| crate::app::view::fits_window(r.command()) == Some(false)) {
         let layers = move || bounds;
         if request.command().apply(&mut cv, &target, Some(&layers), ppp, &scheme) && matches!(request, ViewRequest::Command(_)) {

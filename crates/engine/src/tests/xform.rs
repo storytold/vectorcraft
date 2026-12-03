@@ -1362,7 +1362,7 @@ fn distort_refuses_corners_type_and_symbol_instances_cannot_follow() {
         assert_eq!(s.doc().unwrap().doc, before);
         assert_eq!(undo_len(&s), undo);
         // Near the edge of the canvas, the corners still reach the handles.
-        s.execute("object.move", &json!({"dx": 0, "dy": 3.9e6})).unwrap();
+        s.execute("object.move", &json!({"dx": 0, "dy": 7500})).unwrap();
         let b = bounds(&s, id);
         let want = [(0.4, 0.0), (0.6, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| Point::new(b.x0 + u * b.width(), b.y0 + v * b.height()));
         s.execute("object.distort", &json!({ "corners": want.map(|p| [p.x, p.y]) })).unwrap();
@@ -2249,4 +2249,54 @@ fn several_artboards_move_and_delete_together() {
     s.execute("artboard.delete", &json!({"indices": [2, 0]})).unwrap();
     let d = &s.doc().unwrap().doc;
     assert_eq!(d.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), [before[1]]);
+}
+
+/// A transformation that moves an object completely off the drawing area is rejected
+/// with the exact alert matching Adobe Illustrator (#2284).
+#[test]
+fn transform_rejects_moving_completely_off_drawing_area() {
+    let mut s = session();
+    let r = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+
+    // 1. Moving an object completely past the 16,383 pt drawing area boundary fails:
+    let err = s.execute("object.move", &json!({"ids": [r.0], "dx": 20_000, "dy": 0})).unwrap_err().to_string();
+    assert_eq!(err, "The requested transformation would move objects completely off the drawing area");
+    assert_eq!(s.doc().unwrap().doc, before, "document untouched");
+    assert_eq!(undo_len(&s), undo, "no undo recorded");
+
+    // 2. Scaling that pushes an object completely outside drawing area fails:
+    let err_scale =
+        s.execute("object.scale", &json!({"ids": [r.0], "sx": 1000.0, "sy": 1000.0, "origin": [-30_000.0, 0.0]})).unwrap_err().to_string();
+    assert_eq!(err_scale, "The requested transformation would move objects completely off the drawing area");
+
+    // 3. Moving an object partially across the drawing area boundary succeeds:
+    // Drawing area extends from 400 - 8191.5 = -7791.5 to 400 + 8191.5 = 8591.5.
+    // Object is at [100, 150]. Moving dx: 8400 puts it at [8500, 8550] (partially overlapping edge 8591.5).
+    s.execute("object.move", &json!({"ids": [r.0], "dx": 8400, "dy": 0})).unwrap();
+    assert_eq!(bounds(&s, r).x0, 8500.0);
+
+    // 4. Direct-selected anchors moved completely off drawing area fails:
+    s.execute("select.anchors", &json!({"id": r.0, "anchors": [[0, 0], [0, 1], [0, 2], [0, 3]]})).unwrap();
+    let err_anchors = s.execute("path.moveAnchors", &json!({"dx": 20_000, "dy": 0})).unwrap_err().to_string();
+    assert_eq!(err_anchors, "The requested transformation would move objects completely off the drawing area");
+
+    // 5. Drag interaction committed after preview was rejected returns the drawing area error:
+    s.begin_interaction("Move").unwrap();
+    let prev_err = s.preview("object.move", &json!({"ids": [r.0], "dx": 20_000, "dy": 0}));
+    assert!(prev_err.is_err());
+    let commit_err = s.commit_interaction().unwrap_err().to_string();
+    assert_eq!(commit_err, "The requested transformation would move objects completely off the drawing area");
+
+    // 6. Reshaping (bending) a curved segment whose handles move completely off the drawing area fails:
+    // Both endpoints are past da.x1 (8591.5) at x=9000, while both handles pull the curve back inside da at x=7000.
+    // Nudging the segment by dx=+3000 moves its handles to x=11000 so the whole curve lies at x >= 9000 (off da).
+    let curve_id =
+        vectorcraft_doc::NodeId(s.execute("path.create", &json!({"d": "M 9000 0 C 7000 0 7000 100 9000 100"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.segments", &json!({"id": curve_id.0, "segments": [[0, 0]], "mode": "set"})).unwrap();
+    let before_bend = s.doc().unwrap().doc.clone();
+    let err_bend = s.execute("object.nudge", &json!({"dx": 3000.0, "dy": 0.0})).unwrap_err().to_string();
+    assert_eq!(err_bend, "The requested transformation would move objects completely off the drawing area");
+    assert_eq!(s.doc().unwrap().doc, before_bend, "rejected bend leaves document unchanged");
 }

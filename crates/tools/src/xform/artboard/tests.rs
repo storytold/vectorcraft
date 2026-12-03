@@ -74,6 +74,22 @@ fn bounds_follow_the_artboard_while_the_document_shows_the_preview() {
 }
 
 #[test]
+fn drag_large_distance_within_drawing_area_is_not_throttled() {
+    let mut d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let mut t = ArtboardTool::default();
+    // Drag artboard 2 across 1500 points in one go:
+    let r1 = drag_board2(&cx(&d, &s, &p), &mut t, 500.0, 0.0);
+    assert_eq!(r1["dx"], 500.0);
+    // Simulating preview update mid-drag:
+    d.artboards[1].rect = Rect::new(1100.0, 0.0, 1300.0, 200.0);
+    let c = cx(&d, &s, &p);
+    // Continue dragging further to 1500 pt:
+    let r2 = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 2200.0, 100.0)));
+    assert_eq!(r2["dx"], 1500.0);
+}
+
+#[test]
 fn moving_snaps_to_other_artboards_with_smart_guides() {
     let d = two_boards();
     let (s, p) = (Selection::default(), paint());

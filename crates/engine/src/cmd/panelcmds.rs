@@ -393,6 +393,9 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
 /// pattern tiles of the art's copies move with them. Duplicate Artboards and Alt-drag.
 pub(crate) fn copy_artboard(d: &mut vectorcraft_doc::Document, i: usize, dv: Vec2, art: &[NodeId], sc: Scaling) -> Result<(usize, Vec<NodeId>)> {
     let src = d.artboards.get(i).cloned().ok_or_else(|| EngineError::Other("no such artboard".into()))?;
+    if !d.artboard_fits_drawing_area(src.rect + dv) {
+        return Err(bad("artboard.duplicate", "An artboard cannot be positioned outside the canvas area"));
+    }
     let index = push_artboard_copy(d, &src, src.rect + dv);
     // Its guides come along.
     if let Some(id) = d.artboards.get(index).map(|a| a.id) {

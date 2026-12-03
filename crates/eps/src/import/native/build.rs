@@ -661,6 +661,9 @@ pub(super) fn build_weighing(
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }
+    if canvas_scale != 1.0 {
+        doc.large_canvas = true;
+    }
     Ok((doc, notes))
 }
 
