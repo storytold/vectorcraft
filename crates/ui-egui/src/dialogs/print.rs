@@ -326,8 +326,9 @@ fn start(
         vec![]
     };
     if mode == PrintMode::Print && app.services.print.as_ref().is_some_and(|s| s.applies_job_options()) {
-        let choices =
-            |entries: &[(&str, &str)]| ParamKind::choice(entries.iter().map(|(key, label)| (key.to_string(), label.to_string())).collect(), None);
+        let choices = |entries: &[(&str, &str)]| {
+            ParamKind::choice(entries.iter().map(|(key, label)| (key.to_string(), label.to_string().into())).collect(), None)
+        };
         header.push(Param::new(
             "driverColor",
             tl!("Color:"),
