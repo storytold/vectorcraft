@@ -146,6 +146,10 @@ fn sent(title: &str, printer: Option<&str>, note: &str) -> String {
     if note.is_empty() { format!("Sent “{title}” to {to}") } else { format!("Sent “{title}” to {to}. The spooler replied: {note}") }
 }
 
+#[cfg(windows)]
+#[path = "legacy_spool_copy.rs"]
+mod legacy_spool_copy;
+
 mod system {
     use super::{Command, Paper, PrintJob, Printer};
     pub fn printers() -> Vec<Printer> {
@@ -347,7 +351,14 @@ mod system {
         if job.direct_pdf {
             return super::direct_pdf::print(job);
         }
-        craft::print::submit(job.pdf, &settings(job)).map_err(|e| e.to_string())
+        let settings = settings(job);
+        #[cfg(windows)]
+        if settings.printer.as_deref().is_some_and(|printer| craft::print::xps_driver(printer) == Some(false))
+            && let Some(flat) = super::legacy_spool_copy::flatten(job.pdf, settings.grayscale)
+        {
+            return craft::print::submit(&flat.pdf, &settings).map_err(|e| e.to_string());
+        }
+        craft::print::submit(job.pdf, &settings).map_err(|e| e.to_string())
     }
     /// The spooler's settings for `job`. Copies, layout, marks and colour management are already in the PDF. Preserve
     /// its physical sheet size and the queue's duplex default without printing copies twice. The driver's paper

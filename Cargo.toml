@@ -195,10 +195,14 @@ codegen-units = 1
 
 [patch.crates-io]
 hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "07e4797abc27223ccf9539469874f8c809e6d36a" }
+hayro = { git = "https://github.com/storytold/craft-libs", rev = "07e4797abc27223ccf9539469874f8c809e6d36a" }
 hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "07e4797abc27223ccf9539469874f8c809e6d36a" }
 hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "07e4797abc27223ccf9539469874f8c809e6d36a" }
 hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "07e4797abc27223ccf9539469874f8c809e6d36a" }
 hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "07e4797abc27223ccf9539469874f8c809e6d36a" }
+# Match Hayro's patched 0.0.8 renderer. The VectorCraft canvas continues to use 0.2.
+vello_common = { git = "https://github.com/storytold/craft-libs", rev = "07e4797abc27223ccf9539469874f8c809e6d36a" }
+vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "07e4797abc27223ccf9539469874f8c809e6d36a" }
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "07e4797abc27223ccf9539469874f8c809e6d36a" }
 linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "07e4797abc27223ccf9539469874f8c809e6d36a" }
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "861d60a65c50850e995bbb3dcee7c1f3b06815f6" }
