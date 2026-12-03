@@ -3714,6 +3714,39 @@ fn a_loop_over_layers_lists_them_once() {
     assert!(scans <= 2 * n, "{scans} nodes looked at for {n} layers");
 }
 
+/// Reading `zOrderPosition` for every layer lists the layers once while the document is unchanged.
+#[test]
+fn z_order_position_of_each_layer_lists_them_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for _ in 0..39 {
+        s.execute("layer.new", &json!({})).unwrap();
+    }
+    let n = s.active().unwrap().doc.layers.len() as u64;
+    crate::script::dom::LAYER_SCANS.with(|c| c.set(0));
+    let out = log(
+        &mut s,
+        "var L = app.activeDocument.layers, k = L.length, z = []; for (var i = 0; i < k; i++) { z.push(L[i].zOrderPosition); } vc.log(z[0]); vc.log(z[k - 1]);",
+    );
+    assert_eq!(out, vec![json!(n), json!(1)]);
+    let scans = crate::script::dom::LAYER_SCANS.with(std::cell::Cell::get);
+    assert!(scans <= 2 * n, "{scans} nodes looked at for {n} layers");
+}
+
+/// `groupItems.createFromFile` on a collection whose group is gone reports the stale object before
+/// the member that is not available yet.
+#[test]
+fn create_from_file_on_a_stale_group_collection_reports_it_stale() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let e = failure(&mut s, "var g = app.activeDocument.groupItems[0], c = g.groupItems; g.remove(); c.createFromFile(new File('x.svg'));");
+    assert!(e.contains("Stale page item"), "{e}");
+    let e = failure(&mut s, "app.activeDocument.groupItems[0].groupItems.createFromFile(new File('x.svg'));");
+    assert!(e.contains("GroupItems.createFromFile is not available yet"), "{e}");
+}
+
 /// Each `getByName` on a layer's `pageItems` is charged to the host budget like one on the
 /// document's `pageItems`, also when the list was already built.
 #[test]

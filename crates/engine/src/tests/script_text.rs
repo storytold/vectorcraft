@@ -731,6 +731,33 @@ fn text_frames_of_a_layer_or_group_put_new_type_in_it() {
     assert_eq!(undo_steps(&s), before);
 }
 
+/// `textFrames.removeAll()` on type that clips a group releases the mask, so the object above the
+/// type stays an ordinary member and is not made the clipping path.
+#[test]
+fn text_frames_remove_all_releases_a_mask_the_type_clips() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let t = s.execute("text.create", &json!({"x": 20, "y": 100, "text": "clip", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b, t]})).unwrap();
+    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let first = |s: &Session| s.active().unwrap().doc.node(g).unwrap().children().unwrap().first().map(|c| c.id);
+    assert_eq!(first(&s), Some(NodeId(t)), "the type is the clipping path");
+    let steps = undo_steps(&s);
+    let out = log(&mut s, "app.activeDocument.textFrames.removeAll(); vc.log(app.activeDocument.groupItems[0].clipped);");
+    assert_eq!(out, [json!(false)]);
+    let st = s.active().unwrap();
+    assert!(!st.doc.node(g).unwrap().clips());
+    assert_eq!(st.doc.node(g).unwrap().children().unwrap().len(), 2);
+    // The run is one undo step, and undoing it puts back both the type and its mask.
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.active().unwrap().doc.node(g).unwrap().clips());
+    assert_eq!(first(&s), Some(NodeId(t)));
+}
+
 /// `textFrames.removeAll()` deletes nothing when a type object it lists is on a locked artboard.
 #[test]
 fn text_frames_remove_all_refuses_type_on_a_locked_artboard() {

@@ -1480,13 +1480,16 @@ fn frames_path_text(h: &Host, a: &[Data]) -> Answer {
 /// locked one, or one on a locked artboard, stops it first, as `PageItems.removeAll()` does.
 fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
     let (doc, c) = frames_scope(h, a)?;
-    let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, released) = with_doc(h, doc, |_, st| {
         let ids = listed(h, st, c)?;
         let ok = |id: &NodeId| editable(&st.doc, *id) && st.doc.node(*id).is_some_and(all_editable);
         let refused: Vec<u64> = ids.iter().filter(|i| !ok(i)).map(|i| i.0).take(20).collect();
         let locks = st.doc.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        Ok::<_, HostError>((ids, refused, on_locked))
+        // Type that clips a group or layer releases its mask, so the object above it is not made
+        // the clipping path.
+        let released = super::masks_cleared_by(&st.doc, &ids);
+        Ok::<_, HostError>((ids, refused, on_locked, released))
     })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -1497,7 +1500,8 @@ fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Error(format!("{}: {list}", super::ON_LOCKED_ARTBOARD)));
     }
     if !ids.is_empty() {
-        on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+        let params = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()});
+        super::atomically(h, |h| on_doc(h, doc.uid, true, |h| super::clear_releasing(h, &released, &params)))?;
     }
     Ok(Data::Undefined)
 }

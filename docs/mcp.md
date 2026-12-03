@@ -3343,7 +3343,8 @@ through `$`:
   one. An index outside the list throws a
   `RangeError`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
   `Stale artboard`. `Layer.pathItems`, `blendingMode`, `artworkKnockout` and `sliced`, `GroupItem.pathItems` and
-  `GroupItems.createFromFile` throw an error that says they are not available yet.
+  `GroupItems.createFromFile` throw an error that says they are not available yet. `GroupItems.createFromFile` on a
+  collection whose document, layer or group was deleted throws `Stale page item` or `Stale document` first.
 - `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;
   default: the current layer), on top of its contents or at `index` (0 is the bottom; in a clipping layer or group,
   index 0 puts it directly above the clipping path), as one undo step named Group, and

@@ -295,14 +295,12 @@ fn layer_to_string(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The layer's place among the layers beside it, from 1 at the bottom. Art beside a sublayer is
-/// not counted.
+/// not counted. The list comes from [`layers_listed`], so reading it for each layer of a loop
+/// lists the layers once. Each read is still charged for the search through the list.
 fn layer_z_position(h: &Host, a: &[Data]) -> Answer {
     let (doc, id) = this_layer(h, a)?;
     let at = with_doc(h, doc, |_, st| {
-        let parent = st.doc.parent_of(id);
-        let count = parent.map_or(st.doc.layers.len(), |p| st.doc.children(Some(p)).map_or(0, Vec::len));
-        h.charge_call(count as u64)?;
-        let list = layer_list(&st.doc, parent);
+        let list = layers_listed(h, st, st.doc.parent_of(id))?;
         h.charge_call(list.len() as u64)?;
         Ok::<_, HostError>(list.iter().position(|l| *l == id).map(|i| list.len() - i))
     })?;
@@ -1356,8 +1354,12 @@ fn layers_to_string(h: &Host, a: &[Data]) -> Answer {
     Ok(text("[Layers]"))
 }
 fn groups_to_string(h: &Host, a: &[Data]) -> Answer {
-    art_scope(h, arg(a, 0), Kind::Group.class())?;
+    check_groups(h, arg(a, 0))?;
     Ok(text("[GroupItems]"))
+}
+/// Fails when `d` is not a `GroupItems` collection or the document, layer or group it lists is gone.
+pub(super) fn check_groups(h: &Host, d: &Data) -> Result<()> {
+    art_scope(h, d, Kind::Group.class()).map(|_| ())
 }
 fn compounds_to_string(h: &Host, a: &[Data]) -> Answer {
     art_scope(h, arg(a, 0), Kind::Compound.class())?;
