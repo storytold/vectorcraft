@@ -303,7 +303,22 @@ fn press(at: Pos2, pressed: bool) -> egui::Event {
 /// object has after that frame's event, and none at the corner it had before it.
 #[test]
 fn a_selection_drag_draws_its_marks_in_the_frame_the_pointer_moves() {
+    selection_drag_marks_follow(drag_app());
+}
+
+/// With Show Bounding Box While Moving and Drawing on, a Selection tool drag draws the bounding box and its handles in
+/// the frame the pointer moves: at the corner the object has after that frame's event, and none at the corner it had
+/// before it.
+#[test]
+fn a_selection_drag_draws_its_bounding_box_in_the_frame_the_pointer_moves() {
     let mut app = drag_app();
+    app.session.prefs.bounding_box_while_moving_and_drawing = true;
+    selection_drag_marks_follow(app);
+}
+
+/// Drags a selected rectangle with the Selection tool in six frames and checks each frame that moved it: a mark at
+/// its corner after the frame's event, none at its corner before.
+fn selection_drag_marks_follow(mut app: VectorcraftApp) {
     let id = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap();
     app.select_tool("selection");
     app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
@@ -409,6 +424,23 @@ fn a_click_activates_its_artboard_and_paste_in_place_goes_onto_it() {
         .collect();
     let b = app.session.active().unwrap().doc.bounds_of(&ids, false).unwrap();
     assert_eq!((b.x0, b.y0), (boards[2].x0 + 10.0, boards[2].y0 + 15.0));
+}
+
+/// Copy uses the active board as its origin even when selected art lies on a different board.
+#[test]
+fn copy_and_paste_use_the_active_source_and_destination_artboards() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 3})).unwrap();
+    let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let origin = Point::new(boards[1].x0 + 10.0, boards[1].y0 + 15.0);
+    app.run("shape.rectangle", json!({"x": origin.x, "y": origin.y, "width": 20, "height": 20})).unwrap();
+    app.views[0].artboard = 0;
+    app.run("edit.copy", json!({})).unwrap();
+    app.views[0].artboard = 2;
+    let pasted = app.run("edit.pasteInPlace", json!({})).unwrap();
+    let id = vectorcraft_doc::NodeId(pasted["ids"][0].as_u64().unwrap());
+    let bounds = app.session.active().unwrap().doc.bounds_of(&[id], false).unwrap();
+    assert_eq!(bounds.origin(), origin + (boards[2].origin() - boards[0].origin()));
 }
 
 /// A Shift-click with the Selection tool on an empty spot inside an artboard makes it the active
@@ -863,6 +895,83 @@ fn the_move_of_a_releasing_frame_counts_for_the_tool_drag() {
     };
     assert_eq!(draw(false), Rect::new(100.0, 100.0, 160.0, 130.0), "the last move sizes the rectangle");
     assert_eq!(draw(true), Rect::new(130.0, 115.0, 160.0, 130.0), "with Space held through the release the last move moves it");
+}
+
+/// How many times each frame of `steps` builds the menus' states again, with the Selection tool and a 60 × 30
+/// rectangle at (100, 100) selected and the pointer resting over its middle (`steps` gets that point). The menus are
+/// also built again when a process-wide catalog changes, so the fonts and plug-ins are held steady against tests
+/// running alongside for the whole run, and the steps run again on a new app, at most 20 times, until the other
+/// catalogs held still through them.
+fn selection_tool_rebuilds(steps: impl Fn(Pos2, &craft::behavior::CanvasView) -> Vec<Vec<egui::Event>>) -> (VectorcraftApp, Vec<u64>) {
+    let fonts = vectorcraft_text::FontDb::global();
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+    let catalogs = || {
+        (
+            crate::menus::plugin_revision(),
+            fonts.generation(),
+            fonts.installed_fonts_ready(),
+            crate::scripts_menu::revision(),
+            crate::dialogs::proof_setup::saved_revision(),
+        )
+    };
+    let run = || {
+        let (mut app, ctx, xf) = rectangle_tool();
+        let id = app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 60, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        app.select_tool("selection");
+        app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let from = xf.to_screen(Point::new(130.0, 115.0));
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+        for _ in 0..2 {
+            app_step(&mut app, &ctx, vec![]);
+        }
+        let mut rebuilt = vec![];
+        for events in steps(from, &xf) {
+            let before = app.menus.rebuilds;
+            app_step(&mut app, &ctx, events);
+            rebuilt.push(app.menus.rebuilds - before);
+        }
+        (app, rebuilt)
+    };
+    (0..20)
+        .find_map(|_| {
+            let before = catalogs();
+            let out = run();
+            (catalogs() == before).then_some(out)
+        })
+        .unwrap_or_else(|| panic!("tests running alongside kept changing the font and plug-in catalogs"))
+}
+
+/// A Selection tool move builds the menus' states again once, for the release that commits it. Its press lands on the
+/// canvas, and the frame the move begins in and the frames of its previews, which change the document's revision, keep
+/// them.
+#[test]
+fn a_selection_move_rebuilds_the_menus_for_its_release_only() {
+    let none = egui::Modifiers::NONE;
+    let (app, rebuilt) = selection_tool_rebuilds(|from, xf| {
+        let to = xf.to_screen(Point::new(170.0, 135.0));
+        let mut steps = vec![vec![primary(from, true, none)]];
+        steps.extend((1..=8).map(|i| vec![egui::Event::PointerMoved(from.lerp(to, i as f32 / 8.0))]));
+        steps.push(vec![primary(to, false, none)]);
+        steps.extend([vec![], vec![], vec![]]);
+        steps
+    });
+    assert_eq!(drawn_paths(&app), vec![Rect::new(140.0, 120.0, 200.0, 150.0)], "the drag moves the rectangle");
+    assert_eq!(rebuilt[..9].iter().sum::<u64>(), 0, "the press and the 8 moves keep the menus: {rebuilt:?}");
+    assert_eq!(rebuilt.iter().sum::<u64>(), 1, "the release that commits the move rebuilds them once: {rebuilt:?}");
+}
+
+/// A click on the selected rectangle that leaves it where it was, and F20 pressed and released with no field or dialog
+/// taking it and no command on it, change nothing the menus show: no frame builds the menus' states again.
+#[test]
+fn a_canvas_click_that_changes_nothing_keeps_the_menus() {
+    let none = egui::Modifiers::NONE;
+    let f20 = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: none };
+    let (app, rebuilt) = selection_tool_rebuilds(|from, _| {
+        vec![vec![primary(from, true, none)], vec![primary(from, false, none)], vec![f20(true)], vec![f20(false)], vec![], vec![]]
+    });
+    assert_eq!(drawn_paths(&app), vec![Rect::new(100.0, 100.0, 160.0, 130.0)], "the click leaves the rectangle where it was");
+    assert_eq!(app.session.active().map(|d| d.selection.objects.len()), Some(1), "the rectangle stays selected");
+    assert_eq!(rebuilt, [0; 6], "rebuilds in each frame: press, release, a key press and release, 2 idle");
 }
 
 /// #6369: only the selection box remains over the temporary halftone, and the original
@@ -4405,6 +4514,38 @@ fn plain(app: &VectorcraftApp, id: u64) -> String {
     }
 }
 
+/// While the Type tool edits text, a click in the text and an arrow key, which move the caret without an edit, build
+/// the menus' states again: the type rows read the caret's range.
+#[test]
+fn a_click_or_a_key_in_edited_text_rebuilds_the_menus() {
+    use egui::Event;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, vec![]);
+    let at = app.canvas_view().unwrap().to_screen(Point::new(101.0, 100.0));
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let left = |pressed| Event::Key { key: egui::Key::ArrowLeft, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let rebuilds = |app: &mut VectorcraftApp, steps: Vec<Vec<Event>>| {
+        let before = app.menus.rebuilds;
+        for events in steps {
+            typing_frame(app, &ctx, events);
+        }
+        app.menus.rebuilds - before
+    };
+    let click = || vec![vec![Event::PointerMoved(at), button(true)], vec![button(false)]];
+    // The first click puts the caret there; the second leaves the document's revision as it is.
+    rebuilds(&mut app, click());
+    let revision = app.session.active().map(|d| d.revision);
+    assert!(rebuilds(&mut app, click()) > 0, "a click in the text");
+    assert_eq!(app.session.active().map(|d| d.revision), revision, "the click changes no revision");
+    assert!(rebuilds(&mut app, vec![vec![left(true)], vec![left(false)]]) > 0, "an arrow key in the text");
+    assert_eq!(plain(&app, id), "abc", "neither edits the text");
+    assert!(app.session.tool_wants_text(), "editing goes on");
+}
+
 /// Starts editing new point type with the Type tool; returns its id.
 fn start_typing(app: &mut VectorcraftApp, ctx: &egui::Context) -> u64 {
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -4857,6 +4998,25 @@ fn a_flip_during_a_press_waits_for_the_release() {
     assert_eq!(app.session.journal.last().unwrap().0, "path.freehand", "the stroke ends with the Paintbrush");
     frame(&mut app, &ctx, vec![]);
     assert_eq!(app.session.tool_id(), "eraser", "the frame after the release");
+}
+
+/// A selected Hand tracks its drag in the framework, outside the document tool's grab.
+#[test]
+fn turning_the_pen_during_a_hand_drag_waits_for_release() {
+    let (mut app, stylus, ctx) = pen_app();
+    app.select_tool("hand");
+    let at = app.canvas_view().unwrap().rect.center();
+    let to = at + egui::vec2(30.0, 20.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    stylus.set(tip(0.5));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), button(at, true)]);
+    stylus.set(eraser_end(0.5));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
+    assert_eq!(app.session.tool_id(), "hand");
+    frame(&mut app, &ctx, vec![button(to, false)]);
+    assert_eq!(app.session.tool_id(), "hand");
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "eraser");
 }
 
 /// #764: a tool chosen while the eraser end stands in (the toolbar and shortcuts call

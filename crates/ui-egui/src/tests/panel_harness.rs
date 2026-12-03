@@ -126,6 +126,12 @@ impl Panel {
         self.aim(name, target)
     }
 
+    /// Moves the pointer over `name` without pressing a button.
+    pub(crate) fn hover(&mut self, name: &str) {
+        let at = self.find_aimed(name).center();
+        self.frame_with(vec![Event::PointerMoved(at)]);
+    }
+
     /// Clicks the control named `name`.
     pub(crate) fn click(&mut self, name: &str) {
         let target = self.find_aimed(name);
@@ -377,6 +383,20 @@ impl Panel {
         seen.is_some_and(|r| r.width() >= 0.0 && r.height() >= 0.0)
     }
 
+    /// The named control the latest frame lays out lowest, where its name finds that control: the control a reader
+    /// reaches last.
+    pub(crate) fn lowest(&self) -> Option<String> {
+        let mut names = self.names();
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .filter_map(|name| self.fixture.by_label(&name).map(|t| (name, t.rect.bottom())))
+            .filter(|(_, bottom)| bottom.is_finite())
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(name, _)| name)
+    }
+
     /// Whether the control named `name` takes input.
     pub(crate) fn enabled(&self, name: &str) -> bool {
         !self.fixture.tree().is_disabled_key(self.look(name).node)
@@ -412,9 +432,19 @@ impl Panel {
         self.texts().into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect()
     }
 
+    /// The clip rects the latest frame painted `text` under, one for each whole run.
+    pub(crate) fn painted_clips(&self, text: &str) -> Vec<Rect> {
+        self.fixture.texts().iter().filter(|t| t.text == text).map(|t| t.clip).collect()
+    }
+
     /// Where the control of `role` named `name` is, where nodes of other roles share the name.
     pub(crate) fn rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Rect {
         self.look_role(name, role).rect
+    }
+
+    /// The pointer-only part of a named control of `role`, such as a side label's filled reset dot.
+    pub(crate) fn part_rect_role(&self, name: &str, role: Role, part: impl Into<PartRef>) -> Option<Rect> {
+        part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())
     }
 
     /// The value text of the control named `name`.
@@ -462,6 +492,12 @@ impl Panel {
     // PLAN: assumed the facade re-exports the behavior crate's `Mixed` as `craft::behavior::Mixed`.
     pub(crate) fn toggled(&self, name: &str) -> Option<craft::behavior::Mixed<bool>> {
         self.fixture.tree().toggled_of(self.look(name).node)
+    }
+
+    /// The selected state of the control of `role` named `name`, where nodes of other roles share the name (a list
+    /// option beside its tooltip).
+    pub(crate) fn selected_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<bool> {
+        self.fixture.tree().selected_of(self.look_role(name, role).node)
     }
 
     /// The kind of popup the control named `name` reports that it opens.

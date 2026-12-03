@@ -27,7 +27,6 @@ pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let gate =
         Gate::default().modal(app.file_dialog_open()).recording_shortcut(recording_shortcut(app)).text_editing(ctx.egui_wants_keyboard_input());
     let Some(menu) = app.services.native_menu.as_mut() else { return };
-    menu.poll(ctx);
     menu.set_gate(gate);
     let clicks = menu.take_clicks(ctx);
     // A menu opening reads the Scripts folder again.
@@ -40,8 +39,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Once per frame, after the UI: bring the native menu up to date. A frame with a click or a key
-/// press reads the menus again, as input may change state the key doesn't list.
+/// Once per frame, after the UI: bring the native menu up to date. A frame with a click away from
+/// the canvas or a key a field or a dialog took reads the menus again, as that input may change
+/// state the key doesn't list ([`last_press`]).
 pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if app.services.native_menu.is_none() {
         return;

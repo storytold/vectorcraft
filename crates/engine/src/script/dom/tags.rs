@@ -74,7 +74,7 @@ fn each(h: &Host, owner: Owner, mut f: impl FnMut(NodeId, &ObjectTag) -> Control
             Ok(())
         }),
         Owner::Doc(doc) => with_doc(h, doc, |_, st| {
-            let ids = page_items(h, st);
+            let ids = page_items(h, st)?;
             h.charge_call(ids.len() as u64)?;
             for id in ids.iter() {
                 if let Some(n) = st.doc.node(*id) {

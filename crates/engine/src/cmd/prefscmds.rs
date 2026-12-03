@@ -371,6 +371,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     ),
     p!("autoCollapseIconPanels", "User Interface", "", "Auto-Collapse Iconic Panels", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
+    p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
     p!("largeTabs", "User Interface", "", "Large Tabs", bool),
     p!("systemTitleBar", "User Interface", "", "System Title Bar", bool),
@@ -725,6 +726,8 @@ impl Session {
         for e in self.prefs.keep_folders(&mut p) {
             log::warn!("{e}");
         }
+        // Tool settings saved by an earlier version are updated once.
+        p.migrate_tool_settings();
         // Saved gradient presets get names no built-in preset or other saved one has.
         for (old, new) in super::gradpresets::rename_clashing_presets(&mut p.gradient_presets) {
             log::warn!("saved gradient preset {old} is listed as {new}: another preset has its name");

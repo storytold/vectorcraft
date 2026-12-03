@@ -88,8 +88,8 @@ fn select_stop(s: &mut Session, p: &Value) -> Result<Value> {
 /// paint for (the Live Paint Bucket, or the Shape Builder's Fill proxy). Selecting other art,
 /// picking a part of the instance, toggling the proxy, picking another item or choosing such a
 /// tool or leaving it leaves no stop selected. The Gradient panel keys its selected midpoint
-/// diamond by it as well ([`Session::gradient_owner`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// diamond and its fields' unfinished values by it as well ([`Session::gradient_owner`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StopOwner {
     /// The active document's uid, which stays the same when its tab moves.
     doc: Option<u64>,
@@ -127,6 +127,13 @@ impl StopOwner {
 /// The drawing paints affected by an edit from the Gradient panel.
 #[derive(PartialEq)]
 pub struct GradientEditPaints(Vec<EditedPaint>);
+
+impl GradientEditPaints {
+    /// Whether every edited paint, including every text run's paint, satisfies `matches`.
+    pub fn all_paints_match(&self, matches: impl FnMut(&Paint) -> bool) -> bool {
+        self.0.iter().flat_map(|target| &target.paints).all(matches)
+    }
+}
 
 #[derive(PartialEq)]
 struct EditedPaint {
@@ -520,12 +527,20 @@ fn apply_gradient_edit_in_model(
             switched = true;
         }
     }
-    let recolor = p.get("stops").is_some() || bool_or(p, "reverse", false);
+    let reverse = bool_or(p, "reverse", false);
+    let recolor = p.get("stops").is_some() || reverse;
     if let Some(stops) = p.get("stops") {
-        gp.gradient.stops = parse_stops(stops)?;
-        gp.swatch = None;
-    }
-    if bool_or(p, "reverse", false) {
+        let stops = parse_stops(stops)?;
+        let before = std::mem::replace(&mut gp.gradient.stops, stops);
+        if reverse {
+            // Midpoints mirrored with their segments.
+            gp.gradient.reverse();
+        }
+        // A paint whose final stops stay as they are keeps its gradient swatch.
+        if gp.gradient.stops != before {
+            gp.swatch = None;
+        }
+    } else if reverse {
         // Midpoints mirrored with their segments.
         gp.gradient.reverse();
     }
@@ -893,4 +908,40 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({ "ids": targets.iter().map(|i| i.0).collect::<Vec<_>>() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_color::Color;
+
+    fn linked(stops: &[(f32, &str)]) -> Paint {
+        let stops = stops.iter().map(|(offset, hex)| GradientStop::new(*offset, Color::from_hex(hex).unwrap())).collect();
+        let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+        paint.swatch = Some("Linked".into());
+        Paint::Gradient(Box::new(paint))
+    }
+
+    fn swatch(paint: &Paint) -> Option<&str> {
+        match paint {
+            Paint::Gradient(g) => g.swatch.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn writing_the_stops_a_paint_already_has_keeps_its_gradient_swatch() {
+        let paint = linked(&[(0.0, "#ffffff"), (1.0, "#000000")]);
+        let same = json!({"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]});
+        assert_eq!(swatch(&apply_gradient_edit(&paint, &same, None).unwrap()), Some("Linked"));
+        let other = json!({"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#000000"}]});
+        assert_eq!(swatch(&apply_gradient_edit(&paint, &other, None).unwrap()), None, "new stops unlink the swatch");
+    }
+
+    #[test]
+    fn writing_the_same_stops_reversed_unlinks_the_gradient_swatch() {
+        let paint = linked(&[(0.0, "#ffffff"), (1.0, "#000000")]);
+        let reversed = json!({"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}], "reverse": true});
+        assert_eq!(swatch(&apply_gradient_edit(&paint, &reversed, None).unwrap()), None, "reversed stops unlink the swatch");
+    }
 }

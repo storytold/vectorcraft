@@ -17,10 +17,15 @@ thread_local! {
 
 // ---------- Image Trace ----------
 
-fn is_trace_group(n: &Node) -> bool {
+pub(crate) fn is_trace_group(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { clip: false, .. })
         && n.name.as_deref() == Some(TRACE_NAME)
         && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
+}
+
+/// Whether object `id` of `d` is the source image an Image Trace object keeps as its first child.
+pub(crate) fn is_trace_source(d: &Document, id: NodeId) -> bool {
+    d.parent_of(id).and_then(|g| d.node(g)).is_some_and(|g| is_trace_group(g) && g.children().and_then(|c| c.first()).is_some_and(|f| f.id == id))
 }
 
 /// The name of the clip group that holds an Abutting trace's seam fills (see [`tr::seam_fills`]).
@@ -32,7 +37,7 @@ const SEAM_FILLS_NAME: &str = "Seam Fills";
 /// it is renamed or its strokes are edited. (Auto Grouping groups are not clip groups.) Traces made
 /// before the seam fills were clipped hold a group without a clip: one named as seam fills, or one
 /// of stroked paths without fills. (Auto Grouping groups hold filled paths.)
-fn is_seam_fills(n: &Node) -> bool {
+pub(crate) fn is_seam_fills(n: &Node) -> bool {
     let path = |m: &Arc<Node>| matches!(m.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let stroke_only = |m: &Arc<Node>| path(m) && m.appearance.fill_paint() == Paint::None && m.appearance.stroke_paint() != Paint::None;
     let fill_only = |m: &Arc<Node>| path(m) && m.appearance.fill_paint() != Paint::None && m.appearance.stroke_paint() == Paint::None;
@@ -774,8 +779,12 @@ pub fn image_trace_target(s: &Session, p: &Value) -> Result<NodeId> {
 fn target_image(s: &Session, c: &str, p: &Value) -> Result<(NodeId, Box<ImageObject>)> {
     let roots = root_ids(s, p)?;
     let d = &s.doc()?.doc;
+    // The source image an Image Trace object keeps is traced through that object, so it is never
+    // the object traced, and naming only such images is an error.
+    let source = |r: &NodeId| is_trace_source(d, *r);
     roots
         .iter()
+        .filter(|r| !source(r))
         .find_map(|r| {
             let n = d.node(*r)?;
             match &n.kind {
@@ -787,7 +796,10 @@ fn target_image(s: &Session, c: &str, p: &Value) -> Result<(NodeId, Box<ImageObj
                 _ => None,
             }
         })
-        .ok_or_else(|| bad(c, "select an image (or an Image Trace group)"))
+        .ok_or_else(|| match roots.iter().find(|r| source(r)) {
+            Some(r) => bad(c, format!("object {} is the source image of an Image Trace object: trace that object", r.0)),
+            None => bad(c, "select an image (or an Image Trace group)"),
+        })
 }
 
 /// What command `c` with params `p` traces, and how, from the session: everything but the trace.
@@ -1076,10 +1088,12 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         let recorded = serde_json::to_value(&q.params).map_err(|e| EngineError::Other(e.to_string()))?;
         s.note_journal("savedPreset", recorded);
     }
-    // A trace handed in for these very inputs ([`TraceRun`]), else one made now.
+    // A trace handed in for these very inputs ([`TraceRun`]), else one made now. A script's trace
+    // stops when the script is asked to stop.
+    let stop = s.script_in_run.then(|| s.script_interrupt());
     let Traced { raster, res, seams: seam_fills, .. } = match s.trace_hand_off.take() {
         Some(traced) if traced.inputs == inputs => traced,
-        _ => trace_now(&inputs, &trace, &|_, _| true)?,
+        _ => trace_now(&inputs, &trace, &|_, _| stop.as_ref().is_none_or(|i| !i.is_set()))?,
     };
     let TraceInputs { target, image: img, .. } = inputs;
     let mut warnings = keep_warnings(&trace, &res);
@@ -1097,6 +1111,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     let mut by_color: HashMap<[u8; 3], &Paint> = HashMap::new();
     for (rgb, paint) in &library {
         by_color.entry(*rgb).or_insert(paint);
+    }
+    // A stop asked for after the trace's last check, or while a handed-in trace is applied, does
+    // not commit the trace.
+    if stop.as_ref().is_some_and(|i| i.is_set()) {
+        return Err(EngineError::Cancelled);
     }
     let id = s.edit(label, |d, sel| {
         let src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
@@ -1206,6 +1225,18 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         let gid = d.alloc_id();
         let mut g = Node::group(gid, children);
         g.name = if expand { None } else { Some(TRACE_NAME.into()) };
+        // Tracing again keeps the tracing's own object settings: opacity, blend mode, its
+        // appearance items, visibility and lock.
+        if !expand && is_trace_group(&src) {
+            g.visible = src.visible;
+            g.locked = src.locked;
+            g.opacity = src.opacity;
+            g.blend = src.blend;
+            g.isolate = src.isolate;
+            g.knockout = src.knockout;
+            g.knockout_shape = src.knockout_shape;
+            g.appearance = src.appearance.clone();
+        }
         if !expand {
             // Tracing again keeps the object's view unless another is asked for, and the Split
             // view's divider.
@@ -1215,6 +1246,10 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                 t["split"] = split.clone();
             }
             g.extras_mut().trace = Some(Box::new(t));
+            // Records the objects this trace made: every object in the tracing.
+            let mut made = vec![];
+            g.walk(&mut |n| made.push(n.id));
+            g.set_trace_made(&vectorcraft_doc::TraceMade::of(made.into_iter().filter(|i| *i != gid)));
         }
         let (par, idx, _) = d.position(target).ok_or(EngineError::NoNode(target))?;
         d.remove(target)?;
@@ -1386,7 +1421,8 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             n.name = None;
             n.extras_mut().trace = None;
             if let Some(ch) = n.children_mut() {
-                ch.retain(|c| !matches!(c.kind, NodeKind::Image(_)));
+                let source = ch.first().map(|c| c.id);
+                ch.retain(|c| Some(c.id) != source);
             }
             if by_color {
                 let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
@@ -1586,6 +1622,8 @@ mod trace_limit_tests {
         // anchors each.
         let strokes = |f: &tr::SeamFills| f.strokes.iter().map(|tp| tp.path.anchor_count()).sum::<usize>();
         let outlined = seams_within(&res, &params, (24, 16), MAX_TRACE_ANCHORS, true, &go).unwrap().unwrap();
+        assert!(!outlined.strokes.is_empty(), "{res:?}");
+        assert_eq!(outlined.strokes.len(), all.as_ref().unwrap().strokes.len(), "one outline for each seam fill: {outlined:?}");
         assert!(outlined.strokes.iter().all(|tp| tp.stroke.is_none() && !tp.path.is_empty()), "{outlined:?}");
         let n = strokes(all.as_ref().unwrap());
         assert!(strokes(&outlined) <= SEAM_OUTLINE_ANCHORS * n, "{} outline anchors, {n} stroke anchors", strokes(&outlined));

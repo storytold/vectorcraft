@@ -81,6 +81,9 @@ pub struct CanvasCache {
     /// The Hand, Zoom and Rotate View tools the Space key and its chords lend the canvas, between
     /// passes; the tool adapter takes it out for its call and puts it back.
     pub momentary: Option<craft::ui::canvas::Momentary>,
+    pub hand: Option<craft::ui::canvas::HandTool>,
+    /// The selected Zoom tool keeps its press and drag rectangle between canvas passes.
+    pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
     /// Measure Type by Glyph Bounds).
     pub selection_box: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<vectorcraft_doc::OrientedBox>)>,
@@ -126,6 +129,12 @@ pub struct CanvasCache {
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,
+    /// The input time of the last pass whose pointer button events all landed on a canvas, with no other layer over it:
+    /// the menus' state key leaves such a press out (`menus::model::last_press`).
+    pub pressed_at: Option<f64>,
+    /// The input time of the last pass in which the canvas or nothing had the focus, so that the canvas or the app's
+    /// shortcuts took its keys: the menus' state key leaves those keys out (`menus::model::last_press`).
+    pub keys_at: Option<f64>,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
     /// next reading; `None` before the first pass.
     pub host_caps_lock: Option<bool>,
@@ -406,4 +415,6 @@ pub struct Perf {
     pub frame_ms: f64,
     pub render_ms: f64,
     pub fps: f64,
+    /// Time plug-in event handlers took before the frame's UI pass, added to its `frame_ms`.
+    pub early_events_ms: f64,
 }

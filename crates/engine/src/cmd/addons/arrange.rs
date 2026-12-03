@@ -5,11 +5,14 @@
 //! others; and Set Size of Each gives every selected object an exact width and height. Places and
 //! sizes are measured and set as `object.setBounds` does. Match Objects gives the other selected
 //! objects the size, bounding-box angle and stacking place of one of them. Group Overlapping Objects groups the
-//! objects whose visual bounds overlap, Randomize Opacity gives each selected object a random
+//! objects whose visual bounds overlap, Group by Row groups them by the rows (or columns) their
+//! visual bounds share, Randomize Opacity gives each selected object a random
 //! opacity, and Sort Objects sorts the selected objects by one attribute and gives them another in
-//! that order. Its submenu (Object › Plug-ins › Arrange Tools), its dialogs and Zoom to Selection
-//! (a view command) are the UI's.
+//! that order. Mark Bounds of Each ([`marks`]) draws marks on the bounds of each selected object.
+//! Its submenu (Object › Plug-ins › Arrange Tools), its dialogs and Zoom to Selection (a view
+//! command) are the UI's.
 
+pub mod marks;
 #[cfg(test)]
 mod tests;
 
@@ -18,7 +21,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
-use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox};
 use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_render::effects;
 
@@ -27,7 +30,11 @@ use super::super::colorcmds::edit_if_changed;
 use super::super::edit::selected_roots;
 use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
-use super::super::object::{aligned_symbols, choice, object_bounds_transform, scaling, snaps_after_edit, transform_node, transform_patterns};
+use super::super::object::{
+    aligned_symbol_transforms, aligned_symbols, choice, keep_aligned_in_with, keep_symbol_instances_aligned, object_bounds_transform, scaling,
+    snaps_after_edit, transform_node, transform_patterns,
+};
+use super::super::objects_on_path;
 use super::super::typecmd::refresh_bounds_of;
 use super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_multi, has_selection, number_or, switch_or};
 use crate::{EngineError, Result, Session};
@@ -59,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Offset Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{direction?: \"row\" (left to right) | \"column\" (top to bottom) (\"row\"), gap?: pt −1000000..1000000 (10; negative: the objects overlap), order?: \"stacking\" (stacking order, from the back) | \"position\" (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (\"stacking\"), reverse?: false (true: the order runs the other way)} chain the selected objects (the top-level ones) one after another in that order, as one undo step: the first stays where it is, and each later one moves only along the direction, so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. Everything is measured by visual bounds (strokes and effects as drawn; a clipping group by its mask). A run that moves nothing makes no step → {count}",
+            "{direction?: \"row\" (left to right) | \"column\" (top to bottom) (\"row\"), gap?: pt −1000000..1000000 (10; negative: the objects overlap), order?: \"stacking\" (stacking order, from the back) | \"position\" (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (\"stacking\"), reverse?: false (true: the order runs the other way)} chain the selected objects (the top-level ones) one after another in that order, as one undo step: the first stays where it is, and each later one moves only along the direction, so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. An object aligned to the pixel grid snaps to it after it moves, so the gap before it can differ from `gap`, and the next one starts from where it snapped. An Objects on Path group is measured with its members put back on the path after it moves. Everything is measured by visual bounds (strokes and effects as drawn; a clipping group by its mask). A run that moves nothing makes no step → {count}",
             has_multi,
             offset
         ),
@@ -109,6 +116,15 @@ pub fn specs() -> Vec<CommandSpec> {
             group_overlapping
         ),
         cmd!(
+            "addon.arrange.groupRows",
+            "Group by Row",
+            ["Object", "Plug-ins", "Arrange Tools"],
+            None,
+            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
+            has_multi,
+            group_rows
+        ),
+        cmd!(
             "addon.arrange.randomizeOpacity",
             "Randomize Opacity",
             ["Object", "Plug-ins", "Arrange Tools"],
@@ -127,6 +143,9 @@ pub fn specs() -> Vec<CommandSpec> {
             sort
         ),
     ]
+    .into_iter()
+    .chain(marks::specs())
+    .collect()
 }
 
 /// Exactly two objects are selected (Swap Objects).
@@ -280,15 +299,62 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The first stays; each later one starts `gap` past where the one before it now ends.
     let mut end: Option<f64> = None;
-    let xfs: Vec<(NodeId, Affine)> = items
-        .iter()
-        .map(|&(id, start, finish)| {
+    let mut moves = false;
+    for &(_, start, finish) in &items {
+        let shift = end.map_or(0.0, |e| e + gap - start);
+        moves |= shift.abs() > 1e-9;
+        end = Some(finish + shift);
+    }
+    if !moves {
+        return Ok(json!({ "count": items.len() }));
+    }
+    let p = json!({ "strokes": false });
+    let ids: Vec<NodeId> = items.iter().map(|(id, _, _)| *id).collect();
+    let mut sc = scaling(s, &p);
+    sc.patterns = transform_patterns(s, &p, &ids)?;
+    let last = items.len().saturating_sub(1);
+    let natural = aligned_symbol_transforms(&s.doc()?.doc);
+    edit_if_changed(s, "Offset Objects", |before, d| {
+        // Each one is moved (a pixel-aligned object snaps as it moves) and measured again, so the
+        // next one starts from where the one before it ends up.
+        let mut end: Option<f64> = None;
+        let mut changed = false;
+        // One copy of the document, made at the first Objects on Path group, to measure the groups on.
+        let mut scratch: Option<Document> = None;
+        for (i, &(id, start, finish)) in items.iter().enumerate() {
             let shift = end.map_or(0.0, |e| e + gap - start);
-            end = Some(finish + shift);
-            (id, Affine::translate(if row { Vec2::new(shift, 0.0) } else { Vec2::new(0.0, shift) }))
-        })
-        .collect();
-    transform_each(s, "Offset Objects", false, &xfs)?;
+            if shift.abs() <= 1e-9 {
+                end = Some(finish);
+                continue;
+            }
+            if let Some(n) = d.node_mut(id) {
+                transform_node(n, Affine::translate(if row { Vec2::new(shift, 0.0) } else { Vec2::new(0.0, shift) }), sc, true);
+            }
+            keep_symbol_instances_aligned(d, id, &natural);
+            changed |= before.node(id) != d.node(id);
+            if i < last {
+                // The edge of an Objects on Path group is measured as the edit leaves it, with its
+                // members back on the path and on the pixel grid, on a copy: the edit places them.
+                let groups = objects_on_path::groups_in(d, id);
+                let m: &Document = if groups.is_empty() {
+                    d
+                } else {
+                    let c = scratch.get_or_insert_with(|| d.clone());
+                    if let (Some(n), Some(slot)) = (d.node(id), c.node_mut(id)) {
+                        *slot = n.clone();
+                    }
+                    let placed = objects_on_path::place_groups(c, &groups);
+                    if !placed.is_empty() {
+                        keep_aligned_in_with(c, &placed, &natural);
+                    }
+                    c
+                };
+                let now = effects::preview::bounds_of(m, &[id], true).map(|b| if row { b.x1 } else { b.y1 });
+                end = Some(now.unwrap_or(finish + shift));
+            }
+        }
+        Ok(((), changed))
+    })?;
     Ok(json!({ "count": items.len() }))
 }
 
@@ -653,11 +719,110 @@ fn group_overlapping(s: &mut Session, _: &Value) -> Result<Value> {
         roots.iter().filter_map(|id| Some((*id, (d.parent_of(*id), effects::preview::bounds_of(d, &[*id], true)?)))).collect();
     let keyed: Vec<(Option<NodeId>, Rect)> = items.iter().map(|(_, k)| *k).collect();
     let sets: Vec<Vec<NodeId>> = overlapping(&keyed).into_iter().map(|set| set.iter().filter_map(|i| Some(items.get(*i)?.0)).collect()).collect();
+    group_each(s, "Group Overlapping Objects", &roots, sets)
+}
+
+/// The rows of `items` (each a key and an extent `(start, end)` along the axis across the rows): the sets of
+/// two or more (each in the order given) among items of the same key whose extents overlap, chains included.
+/// Extents that only touch stay apart. Sorted by start, then by end, each item joins its key's open row when it
+/// starts before that row ends, so the rows come out in order along the axis, and an extent with no length at
+/// another's start stays apart from it whatever their order. Adding 0.0 turns -0.0 into 0.0, which
+/// `total_cmp` would otherwise order first.
+fn rows_of<K: Eq + std::hash::Hash + Copy>(items: &[(K, (f64, f64))]) -> Vec<Vec<usize>> {
+    let items: Vec<(K, (f64, f64))> = items.iter().map(|(k, (start, end))| (*k, (start + 0.0, end + 0.0))).collect();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|a, b| items[*a].1.0.total_cmp(&items[*b].1.0).then(items[*a].1.1.total_cmp(&items[*b].1.1)));
+    let mut rows: Vec<Vec<usize>> = vec![];
+    // Each key's open row: its index in `rows` and where it ends.
+    let mut open: HashMap<K, (usize, f64)> = HashMap::new();
+    for i in order {
+        let (key, (start, end)) = items[i];
+        match open.get_mut(&key) {
+            Some((row, until)) if start < *until => {
+                if let Some(r) = rows.get_mut(*row) {
+                    r.push(i);
+                }
+                *until = until.max(end);
+            }
+            _ => {
+                open.insert(key, (rows.len(), end));
+                rows.push(vec![i]);
+            }
+        }
+    }
+    rows.retain(|r| r.len() > 1);
+    for r in &mut rows {
+        r.sort_unstable();
+    }
+    rows
+}
+
+fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.arrange.groupRows";
+    if !p.is_object() {
+        return Err(bad(C, "parameters must be an object"));
+    }
+    if p.get("direction").is_some_and(Value::is_null) {
+        return Err(bad(C, "`direction` must be row or column"));
+    }
+    let rows = choice(p, C, "direction", &["row", "column"])?.unwrap_or("row") == "row";
+    let roots = selected_roots(s)?;
+    if roots.len() > MAX_OBJECTS {
+        return Err(bad(C, "too many objects selected (at most 20000)"));
+    }
+    let d = &s.doc()?.doc;
+    let editable_roots: Vec<_> = {
+        let editable = d.editable();
+        roots.iter().copied().filter(|id| editable(*id) && d.node(*id).is_some_and(|n| !n.is_layer())).collect()
+    };
+    for id in &editable_roots {
+        let parent = d.parent_of(*id);
+        let valid_parent = parent.and_then(|parent| d.node(parent)).is_some_and(|n| {
+            matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
+                && !n.is_compound_shape()
+                && n.extras().shaper.is_none()
+                && n.extras().objects_on_path.is_none()
+                && !vectorcraft_tools::builder::is_live_paint(n)
+        });
+        let in_graph = parent
+            .and_then(|parent| d.ancestry(parent))
+            .is_some_and(|ancestors| ancestors.iter().any(|ancestor| d.node(*ancestor).is_some_and(|n| n.extras().graph.is_some())));
+        if !valid_parent || in_graph {
+            return Err(bad(C, "selected objects must be in a layer or group without live structural roles"));
+        }
+    }
+    // Each object's row key (its parent and its artboard) and its extent across the rows.
+    type Keyed = ((NodeId, usize), (f64, f64));
+    let symbols = d.symbol_boxes();
+    let items: Vec<(NodeId, Keyed)> = editable_roots
+        .iter()
+        .filter_map(|id| {
+            let parent = d.parent_of(*id)?;
+            let container = d.node(parent)?;
+            if container.clips() && container.children().and_then(|c| c.first()).is_some_and(|c| c.id == *id) {
+                return None;
+            }
+            let b = effects::preview::visual_bounds(&symbols.unmeasured(), d.node(*id)?)?;
+            let extent = if rows { (b.y0, b.y1) } else { (b.x0, b.x1) };
+            Some((*id, ((parent, d.artboard_for_bounds(b)?), extent)))
+        })
+        .collect();
+    let keyed: Vec<_> = items.iter().map(|(_, k)| *k).collect();
+    let sets: Vec<Vec<NodeId>> = rows_of(&keyed).into_iter().map(|set| set.iter().filter_map(|i| Some(items.get(*i)?.0)).collect()).collect();
+    let mut selection = roots;
+    selection.extend(s.doc()?.selection.objects.iter().copied().filter(|id| d.node(*id).is_some_and(|n| n.is_layer())));
+    group_each(s, if rows { "Group by Row" } else { "Group by Column" }, &selection, sets)
+}
+
+/// Put each of `sets` (two or more of the selected top-level objects `roots`, each in stacking order) into a
+/// new group of its own at its frontmost member's place, as undo step `label`, and select the new groups and
+/// the objects of `roots` left alone. No step when `sets` is empty.
+fn group_each(s: &mut Session, label: &str, roots: &[NodeId], sets: Vec<Vec<NodeId>>) -> Result<Value> {
     if sets.is_empty() {
         return Ok(json!({ "groups": [], "grouped": 0 }));
     }
     let grouped: std::collections::HashSet<NodeId> = sets.iter().flatten().copied().collect();
-    let groups = s.edit("Group Overlapping Objects", |d, sel| {
+    let groups = s.edit(label, |d, sel| {
         // Every group at once: the members behind each front one go, then each front one is
         // replaced by its group (one pass over the tree each, however many groups).
         let (mut places, mut behind, mut groups) = (vec![], vec![], vec![]);

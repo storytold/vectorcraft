@@ -371,9 +371,16 @@ fn per_stroke_raster_effects_use_the_single_threaded_pipeline() {
     }
     d.remove(id).unwrap();
     d.insert(Some(l), 0, n).unwrap();
-    let mut r = Renderer::new();
-    r.threads = 4;
-    let _ = r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+    let draw = |threads| {
+        let mut r = Renderer::new();
+        r.threads = threads;
+        r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default())
+    };
+    let (threaded, single) = (draw(4), draw(1));
+    // The stroke's glow shows outside it: red, where nothing else is drawn.
+    let glow = threaded.pixel(40, 14);
+    assert!(glow[3] > 0 && glow[0] > glow[1] && glow[0] > glow[2], "{glow:?}");
+    assert!(threaded.pixels == single.pixels, "four threads draw what one does");
 }
 
 #[test]
@@ -1966,7 +1973,7 @@ fn rasters_made_over_moved_rasters_count_as_moved() {
 /// Reproduce #1257's moving, filtered rectangle: the first frame renders as before a drag,
 /// and the next eight render as the canvas renders a drag's frames (`interacting`). Then the
 /// eighth position renders as the canvas renders the frame after the drag, and that frame
-/// renders once more with every raster cached.
+/// renders once more with every raster cached. Both draw what a fresh renderer draws.
 /// Run with `cargo test -p vectorcraft-render texture_drag_perf -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual timing probe; wall-clock performance depends on machine load"]
@@ -2004,10 +2011,12 @@ fn texture_drag_perf() {
         }
         let mut time = |o: &RenderOptions| {
             let start = std::time::Instant::now();
-            std::hint::black_box(r.render(&doc, 1800, 1500, view, o));
-            start.elapsed().as_secs_f64() * 1000.0
+            let image = r.render(&doc, 1800, 1500, view, o);
+            (start.elapsed().as_secs_f64() * 1000.0, image.pixels)
         };
-        let (after, again) = (time(&opts), time(&opts));
+        let ((after, after_px), (again, again_px)) = (time(&opts), time(&opts));
+        let fresh = Renderer::new().render(&doc, 1800, 1500, view, &opts).pixels;
+        assert!(after_px == fresh && again_px == fresh, "{effect}: the frame after the drag draws what a fresh renderer draws");
         ms.sort_by(f64::total_cmp);
         println!(
             "{effect}: moved CMYK rounded rectangle at 190.07%, DPI 1.5, 1800x1500: median {:.2} ms; samples {ms:?}; the frame after the drag {after:.2} ms, that frame again {again:.2} ms",
@@ -2020,7 +2029,7 @@ fn texture_drag_perf() {
 /// view centered on the rectangle: the first frame renders as before a drag, and the next eight
 /// render as a drag's frames, once with `interacting` alone and once with `dragging` as well (as
 /// the canvas renders them). Then the eighth position renders as the canvas renders the frame
-/// after the drag. The hashes of that frame and of a fresh renderer's frame compare builds.
+/// after the drag, which draws what a fresh renderer draws.
 /// Run with `cargo test -p vectorcraft-render zoomed_drag_perf -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual timing probe; wall-clock performance depends on machine load"]
@@ -2030,12 +2039,6 @@ fn zoomed_drag_perf() {
         ("Gaussian Blur 8 pt", vec![("blur.gaussian", json!({"radius": 8}))]),
         ("Drop Shadow and Craquelure", vec![("stylize.dropShadow", json!({"blur": 7})), ("texture.craquelure", json!({}))]),
     ];
-    let hash = |px: &[u8]| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::hash::DefaultHasher::new();
-        px.hash(&mut h);
-        h.finish()
-    };
     for (name, effects) in sets {
         for zoom in [1.0, 4.0, 16.0, 64.0] {
             let base = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), effects.clone());
@@ -2062,15 +2065,14 @@ fn zoomed_drag_perf() {
                 let still = r.render(&doc, 2560, 1440, view, &opts);
                 let after = start.elapsed().as_secs_f64() * 1000.0;
                 let fresh = Renderer::new().render(&doc, 2560, 1440, view, &opts);
+                assert!(still.pixels == fresh.pixels, "{name} at {zoom}x, dragging {dragging}: the frame after the drag");
                 ms.sort_by(f64::total_cmp);
                 println!(
-                    "{name} at {:.0}%, dragging {dragging}: drag frames median {:.1} ms (min {:.1}, max {:.1}), {previewed} previewed; the frame after the drag {after:.1} ms; hashes {:016x} {:016x}",
+                    "{name} at {:.0}%, dragging {dragging}: drag frames median {:.1} ms (min {:.1}, max {:.1}), {previewed} previewed; the frame after the drag {after:.1} ms",
                     zoom * 100.0,
                     (ms[3] + ms[4]) * 0.5,
                     ms[0],
                     ms[7],
-                    hash(&still.pixels),
-                    hash(&fresh.pixels)
                 );
             }
         }
