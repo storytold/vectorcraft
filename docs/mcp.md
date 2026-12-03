@@ -3587,7 +3587,9 @@ through `$`:
   printer `printerName` names, or to the system's default printer when it is `""` or not assigned
   (https://ai-scripting.docsforadobe.dev/jsobjref/PrintOptions/). The name must be exactly the name of a printer the
   app listed for the run, or `print` throws `PrintOptions.printerName names no installed printer`; with no default
-  printer it throws `There is no default printer`. `print` composes the job as a print-ready PDF when it is called
+  printer it throws `There is no default printer`. For a printer job, `driverColor` accepts
+  `default`, `color` and `monochrome`. `driverDuplex` accepts `default`, `oneSided`, `longEdge`
+  and `shortEdge`. The two choices apply only to that job. `print` composes the job as a print-ready PDF when it is called
   and sends nothing while the run goes on. When the run ends and its changes are kept, the app asks before it sends
   the jobs (dialog kind `scriptPrint`, listing each job's document, printer and pages). The dialog does not open
   while a text field or text being typed on the canvas has the keyboard; it opens once neither does. The jobs are
@@ -13524,7 +13526,10 @@ its raster effects are rendered. In the app, `file.print` with no params opens t
 dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
 default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
-`media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
+`media` on macOS and Linux. `driverOptions.color` accepts `color` or `monochrome`, and
+`driverOptions.duplex` accepts `oneSided`, `longEdge` or `shortEdge`. Omit either field to keep
+the printer's choice. These per-job options require the desktop driver path.
+`paper` is an error on Windows, with file output, with `directPdf`, or when the value is
 not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or
 remote queue), or any printer when `CUPS_SERVER` or `ServerName` names a scheduler other than a domain socket,
 `localhost`, `127.0.0.1` or `::1` (each with no port or port 631), lists the paper sizes `lpoptions -l` reports for it, and when its server has no PPD either, the sizes
