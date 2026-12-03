@@ -14,7 +14,7 @@
 //!   page's script, so what needs the person (installing a plug-in) still waits for them. One with
 //!   no name, over [`MAX_OPEN_BYTES`], or passed as a `File` rather than `bytes` is refused with
 //!   `vectorcraft:failed` before it is copied, and so is one the app hasn't the memory to copy
-//!   ([`copied`]).
+//!   ([`copied`]) or whose bytes it couldn't read.
 //! - `vectorcraft:save` (to the host) carries every file VectorCraft would otherwise download
 //!   (Save, Save As, exports), each under its own name; a save is done once it is posted. The
 //!   shell's downloads and the file service's page saves (`BrowserFiles::page_saves`) both send it
@@ -70,12 +70,11 @@ pub(crate) enum CopyFailed {
 /// A file of `len` bytes from the host, copied into the app's memory by `copy`, which reports a
 /// view it couldn't read. Memory that can't be had is refused, not aborted on: an allocation that
 /// fails aborts, which would end the host's message handler midway and leave the bridge deaf to
-/// every later message. An empty one is never copied: a view whose `ArrayBuffer` was detached
-/// (the page transferred it to a worker) reads as empty, and copying from it throws in the page,
-/// with the same end.
+/// every later message. An empty one is never copied: there is nothing to copy, and a view whose
+/// `ArrayBuffer` was detached (the page transferred it to a worker) reads as empty.
 ///
 /// Interim: this copy belongs in craft-web-host, for every app's bridge (a bounded, fallible copy
-/// on `FileData`, proposed under storytold/craft-contrib#56); it goes when VectorCraft's craft-libs
+/// on `FileData`, storytold/craft-libs#5097); it goes when VectorCraft's craft-libs
 /// `rev` has one.
 pub(crate) fn copied(len: usize, copy: impl FnOnce(&mut [u8]) -> Result<(), ()>) -> Result<Vec<u8>, CopyFailed> {
     let mut bytes = Vec::new();
@@ -218,17 +217,18 @@ mod bridge {
         }
     }
 
-    /// The data's length in bytes, read as the page's number. `FileData::size` reads a typed
-    /// array's `length` as a `u32`, which wraps past 4 GiB: a 4 GiB + 10 byte buffer would read as
-    /// 10 bytes, pass the size check, and then fail to copy. Unreadable reads as NaN, which is
-    /// refused.
+    /// The data's length in bytes, read as the page's number by the typed arrays' own getter
+    /// ([`view_field`]). `FileData::size` reads a typed array's `length` as a `u32`, which wraps
+    /// past 4 GiB: a 4 GiB + 10 byte buffer would read as 10 bytes, pass the size check, and then
+    /// fail to copy. Unreadable reads as NaN, which is refused. A `Blob`'s size isn't read: one is
+    /// refused whatever its size, and its `size` is the page's object to read, which can throw.
     ///
-    /// Interim: `FileData::size` reads the length this way once storytold/craft-libs#5080 is
-    /// merged; this goes when VectorCraft's craft-libs `rev` includes it.
+    /// Interim: this goes once craft-web-host measures and copies a host's bytes itself, by the
+    /// typed arrays' own getters (storytold/craft-libs#5097, after #5080).
     fn byte_length(data: &FileData) -> f64 {
         match data {
             FileData::Bytes(array) => view_field(array, "byteLength").and_then(|length| length.as_f64()).unwrap_or(f64::NAN),
-            FileData::Blob(blob) => blob.size(),
+            FileData::Blob(_) => f64::NAN,
         }
     }
 
@@ -246,9 +246,10 @@ mod bridge {
 
     /// Copies the host's view into `into`, which is no longer than the length the size check
     /// read. The view is built on the view's own buffer and offset, read as [`view_field`] reads
-    /// them, by the page's `Uint8Array` constructor called through `Reflect` (not by the host's
-    /// object: `subarray` would use its constructor), so whatever the page throws (a buffer that
-    /// shrank, or was detached since) is caught and reported, not left to end the handler.
+    /// them, by VectorCraft's own `Uint8Array` constructor (not by the host's object: `subarray`
+    /// would use its constructor). The construction goes through `Reflect`, so anything that
+    /// throws (a constructor the page replaced, a view that no longer fits its buffer) is reported
+    /// as [`CopyFailed::Unreadable`], not left to end the handler.
     fn copy_view(array: &js_sys::Uint8Array, into: &mut [u8]) -> Result<(), ()> {
         use wasm_bindgen::JsCast;
         let buffer = view_field(array, "buffer").ok_or(())?;
