@@ -179,17 +179,21 @@ impl Renderer {
         {
             // Kept under this node from here on: the next frames find it without comparing.
             self.texts.remove(&previous);
-            let kept = self.keep_text(a, g.clone());
+            let kept = self.keep_text(a, t, g.clone());
             return (g, kept);
         }
         let g = Arc::new(text_geom(t));
-        let kept = self.keep_text(a, g.clone());
+        let kept = self.keep_text(a, t, g.clone());
         (g, kept)
     }
 
     /// Keep glyph geometry `g` of text node `a`, as the latest of its id. Whether it was kept.
-    fn keep_text(&mut self, a: &Arc<Node>, g: Arc<TextGeom>) -> bool {
+    fn keep_text(&mut self, a: &Arc<Node>, t: &TextObject, g: Arc<TextGeom>) -> bool {
         let key = Arc::as_ptr(a) as usize;
+        // An object stroke can be added while reusing the preceding fill-only glyph geometry.
+        if has_object_stroke(a) || t.runs.iter().any(|run| run.style.has_stroke()) {
+            g.stroke_outlines();
+        }
         let bytes = g.bytes();
         let kept = self.texts.insert(key, (a.clone(), g), bytes, self.stamp);
         if kept {
@@ -244,11 +248,7 @@ impl Renderer {
             all.apply_affine(t.xf);
             all
         });
-        let stroke_all = if n
-            .appearance
-            .items
-            .iter()
-            .any(|item| matches!(item, AppearanceItem::Stroke(st) if item.visible() && !item.paint().is_none() && st.width > 0.0))
+        let stroke_all = if has_object_stroke(n)
             && let std::borrow::Cow::Owned(mut stroke) = g.stroke(None)
         {
             stroke.apply_affine(t.xf);
@@ -634,6 +634,10 @@ pub(crate) fn edge_coverage(m: TypeAntiAlias, c: u8) -> u8 {
         TypeAntiAlias::Strong => 2 * c,
     };
     shown.clamp(0, 255) as u8
+}
+
+fn has_object_stroke(n: &Node) -> bool {
+    n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(st) if item.visible() && !item.paint().is_none() && st.width > 0.0))
 }
 
 /// Where (document space) type `t` of node `n`, laid out in `g`, paints: its glyphs grown by the

@@ -54,10 +54,10 @@ impl TextGeom {
         std::borrow::Cow::Owned(p)
     }
 
-    /// Keep the actual glyph boundaries for stroke, without joining separate glyphs.
-    pub(crate) fn stroke(&self, run: Option<usize>) -> Cow<'_, BezPath> {
-        let elements = self.all.elements();
-        let outlines = self.stroke_outlines.get_or_init(|| {
+    /// Prepare the normalized outlines before charging a stroked entry to the text cache.
+    pub(crate) fn stroke_outlines(&self) -> &[GlyphOutline] {
+        self.stroke_outlines.get_or_init(|| {
+            let elements = self.all.elements();
             self.stroke_candidates
                 .iter()
                 .filter_map(|range| {
@@ -65,7 +65,13 @@ impl TextGeom {
                     stroke_boundary(&glyph).map(|boundary| (range.clone(), boundary))
                 })
                 .collect()
-        });
+        })
+    }
+
+    /// Keep the actual glyph boundaries for stroke, without joining separate glyphs.
+    pub(crate) fn stroke(&self, run: Option<usize>) -> Cow<'_, BezPath> {
+        let elements = self.all.elements();
+        let outlines = self.stroke_outlines();
         if outlines.is_empty() {
             return run.map_or_else(|| Cow::Borrowed(&self.all), |i| self.run(i));
         }
@@ -148,8 +154,8 @@ impl TextGeom {
 }
 
 /// Same-direction contours can overlap inside the ink. Ignore ordinary counters and separated
-/// components before running the Boolean sweep. Keep the exact original if its filled area is
-/// already that of a simple outline, or if the sweep cannot resolve the glyph.
+/// components before running the Boolean sweep. Keep the exact original if the sweep fails or
+/// yields no boundary. Equal signed areas can still enclose different outlines.
 fn stroke_boundary(glyph: &BezPath) -> Option<BezPath> {
     let path = PathData::from_bezpath(glyph);
     if path.subpaths.iter().any(|part| !part.closed) {
@@ -172,9 +178,7 @@ fn stroke_boundary(glyph: &BezPath) -> Option<BezPath> {
         return None;
     }
     let boundary = vectorcraft_pathops::try_normalize(&path, FillRule::NonZero).ok()?.to_bezpath();
-    let area = glyph.area().abs();
-    let changed = (area - boundary.area().abs()).abs() > 1e-6 * area.max(1.0);
-    (changed && !boundary.elements().is_empty()).then_some(boundary)
+    (!boundary.elements().is_empty()).then_some(boundary)
 }
 
 /// OpenType-substituted form: a ligature (several source characters → one glyph) or a glyph whose
@@ -336,5 +340,46 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
         inlines: layout.inlines,
         images,
         colours,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn glyph(rects: [(Rect, bool); 3]) -> BezPath {
+        let mut path = PathData::default();
+        for (rect, reverse) in rects {
+            let mut part = PathData::from_bezpath(&rect.to_path(0.1));
+            if reverse {
+                part.reverse();
+            }
+            path.subpaths.extend(part.subpaths);
+        }
+        path.to_bezpath()
+    }
+
+    #[test]
+    fn equal_signed_area_does_not_keep_interior_edges() {
+        let original =
+            glyph([(Rect::new(0.0, 0.0, 20.0, 20.0), false), (Rect::new(10.0, 0.0, 30.0, 20.0), false), (Rect::new(10.0, 0.0, 20.0, 20.0), true)]);
+        let boundary = stroke_boundary(&original).expect("overlapping contours have a visible exterior");
+        assert!((boundary.area().abs() - original.area().abs()).abs() < 1e-6);
+        assert_eq!(PathData::from_bezpath(&boundary).subpaths.len(), 1);
+        assert_eq!(boundary.bounding_box(), original.bounding_box());
+    }
+
+    #[test]
+    fn stroke_boundary_keeps_counters_and_skips_separated_components() {
+        let outer = (Rect::new(0.0, 0.0, 20.0, 20.0), false);
+        let counter = (Rect::new(2.0, 4.0, 6.0, 12.0), true);
+        let disjoint = glyph([outer, (Rect::new(25.0, 0.0, 30.0, 20.0), false), counter]);
+        assert!(stroke_boundary(&disjoint).is_none());
+
+        let overlapping = glyph([outer, (Rect::new(10.0, 0.0, 30.0, 20.0), false), counter]);
+        let boundary = stroke_boundary(&overlapping).expect("the two exterior contours overlap");
+        assert_eq!(PathData::from_bezpath(&boundary).subpaths.len(), 2);
+        assert_eq!(boundary.winding(kurbo::Point::new(4.0, 8.0)), 0, "the counter stays open");
+        assert_ne!(boundary.winding(kurbo::Point::new(15.0, 8.0)), 0, "the overlap stays filled");
     }
 }
