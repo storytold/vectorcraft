@@ -684,6 +684,9 @@ space. RGB edits preserve the other native channels; HSB uses those same working
 display sRGB retain their native numeric values. `ui.colorPanel` selects the panel mode and `ui.colorPicker`
 opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does.
+While the picker is open, it adds no dimming of its own over the canvas of the current window, so the live preview shows the picked color. Another open dialog, such as New Swatch, can still dim the canvas with its own scrim.
+The wheel scrolls and zooms the view, and a middle-button drag or a drag with Space held pans it; other presses on the
+canvas do not reach the tools or sample a color.
 `ui.colorPanel {"recentColors": false}` unchecks the panel menu's Show Recent Colors, which hides the Color panel's
 Recent Colors row, and `true` shows it again; applied colors still join the list while it is hidden.
 `ui.colorPanel {"rgbPercent": true}` shows the Color panel's RGB fields in percent, as a double-click right of an RGB
@@ -3721,7 +3724,9 @@ through `$`:
   than the object model changed the path's points (a command run with `vc.run`, such as `path.setAnchors`,
   `object.move` or `edit.undo`); points stay valid through the object model's other changes to the path or to an
   object that holds it, such as `translate()`. An exception applies when editing another path in an Objects on
-  Path group moves a path inside that group. Its existing `PathPoint` handles throw `Stale path point`.
+  Path group moves a path inside that group, and when Global Edit changes another member's path points.
+  Their existing `PathPoint` handles throw `Stale path point`. An appearance-only change, such as a fill change,
+  leaves the handles valid.
   After each command, the script checks each document that holds a path whose points it still holds: it goes down
   through every layer and group the command changed and counts each object directly inside them, changed or not, toward
   the script's operation budget.
@@ -9492,6 +9497,15 @@ of more than half a degree and the anchor is not marked smooth with both handles
 90° or more; segments of no length between them are passed over, and an anchor reached past one is treated as not
 marked smooth), when the circle would reach past the canvas (4,000,000 pt from the
 origin), when `t` is not from 0 to 1, when `id` is a guide, and when the path, subpath or segment does not exist.
+
+`view.curvatureComb` (View › Show Curvature Comb, or Hide Curvature Comb while it is on) turns on the curvature comb
+of the selected paths, and of each path in a selected compound path, while edges show. Each segment gets 16 evenly
+spaced teeth along the normal, on the outer side of the bend, each as long as the curvature at that point, and a line
+joins the teeth's tips, in the path's layer color. A straight segment has teeth of no length, and a point of a curve
+where it has no direction (a handle on its anchor) has no tooth. The length is VectorCraft's own value: a bend with a
+radius of 100 screen points draws 20-point teeth at any zoom. The comb draws about 20,000 teeth at most, shared among
+the selected paths by their number of segments: a larger selection gets 2 teeth per segment, then teeth on every k-th
+segment. The setting belongs to the view: it is not saved in the document and makes no undo step.
 
 The Curvature Circle tool, after the Circle tool in the Ellipse tool's toolbar group, draws with this command. The
 pointer snaps to the nearest path that is not a guide within the tool's Snap Tolerance (`snapTolerance` below, 5
