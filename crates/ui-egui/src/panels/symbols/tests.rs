@@ -1280,7 +1280,12 @@ fn the_control_bar_walks_only_a_selection_of_instances() {
     }
     assert_eq!(scans(), before, "a selected group is not walked");
     assert!(has_instances_selected(&mut app), "the panel's readers walk the group");
-    assert_eq!(selected_shared_symbol(&mut app), None, "a walked group");
+    let lookups = vectorcraft_doc::path_lookups();
+    for _ in 0..3 {
+        assert_eq!(selected_shared_symbol(&mut app), None, "a walked group");
+    }
+    let lookups = vectorcraft_doc::path_lookups() - lookups;
+    assert!(lookups <= 1, "3 reads of a walked group's symbol looked up {lookups} nodes");
     assert_eq!(scans(), before + 1, "one walk for the group");
     app.run("select.set", json!({"ids": [inst]})).unwrap();
     for _ in 0..3 {
