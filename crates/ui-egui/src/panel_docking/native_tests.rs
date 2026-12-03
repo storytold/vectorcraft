@@ -28,6 +28,8 @@ struct Window {
     /// Whether the window shows on the desktop: the builder's visibility when it opened, then each
     /// `Visible` command.
     visible: bool,
+    /// Whether the OS reports the window minimized.
+    minimized: bool,
     frames: usize,
     /// The texts its last frame drew, with their rects in the window.
     texts: Vec<(String, Rect)>,
@@ -59,6 +61,7 @@ impl Host {
         std::iter::once((ViewportId::ROOT, info(ViewportId::ROOT, SCREEN.translate(ORIGIN.to_vec2()))))
             .chain(self.windows.iter().map(|(id, w)| {
                 let mut info = info(*id, w.rect);
+                info.minimized = Some(w.minimized);
                 if w.close_requested {
                     info.events.push(egui::ViewportEvent::Close);
                 }
@@ -96,6 +99,7 @@ impl Host {
                 dropped: Vec::new(),
                 close_requested: false,
                 visible: builder.visible != Some(false),
+                minimized: false,
                 frames: 0,
                 texts: Vec::new(),
                 nodes: Vec::new(),
@@ -632,4 +636,48 @@ fn a_window_menu_panel_stays_shown_while_art_is_selected_and_moved() {
             after.1 - before.1
         );
     }
+}
+
+/// A floating panel's window over the canvas, with the main window holding the keyboard: the window and the point at
+/// its middle, in the main window's points.
+fn palette_over_canvas(h: &mut Harness) -> (ViewportId, Pos2) {
+    let viewport = h.float("graphicStyles");
+    h.host.borrow_mut().focus = ViewportId::ROOT;
+    h.frames(2);
+    let middle = h.host.borrow().windows[&viewport].rect.center() - ORIGIN.to_vec2();
+    let view = h.app.canvas_view().expect("the canvas was drawn");
+    assert!(view.rect.contains(middle), "the window lies over the canvas");
+    assert!(os_window_at(&h.app, &h.ctx, middle), "the shown window covers the canvas under it");
+    (viewport, middle)
+}
+
+/// A minimized palette window leaves the canvas under the place it had uncovered, and covers it again once restored.
+#[test]
+fn a_minimized_palette_window_does_not_cover_the_canvas() {
+    let mut h = Harness::new();
+    let (viewport, middle) = palette_over_canvas(&mut h);
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().minimized = true;
+    h.frames(2);
+    assert!(!os_window_at(&h.app, &h.ctx, middle), "a minimized window covers nothing");
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().minimized = false;
+    h.frames(2);
+    assert!(os_window_at(&h.app, &h.ctx, middle), "the restored window covers the canvas again");
+}
+
+/// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.
+#[test]
+fn a_hidden_palette_window_does_not_cover_the_canvas() {
+    let mut h = Harness::new();
+    let (_, middle) = palette_over_canvas(&mut h);
+    crate::menus::invoke(&mut h.app, "view.rotate", json!({}));
+    h.frames(2);
+    assert!(h.app.any_dialog_open(), "the Rotate View dialog shows");
+    assert!(!os_window_at(&h.app, &h.ctx, middle), "a palette hidden behind a dialog covers nothing");
+    let ctx = h.app.ui_ctx.clone().expect("a frame ran");
+    let id = h.app.dialogs().expect("a window").with(|host| host.open_dialogs().last().map(|d| d.id)).expect("a dialog is open");
+    assert!(h.app.dialogs().expect("a window").with(|host| host.cancel_by_id(&ctx, id)), "the dialog took the answer");
+    crate::dialogs::host::pump(&mut h.app, &ctx);
+    h.frames(2);
+    assert!(!h.app.any_dialog_open(), "the dialog closed");
+    assert!(os_window_at(&h.app, &h.ctx, middle), "the palette covers the canvas again once the dialog closes");
 }
