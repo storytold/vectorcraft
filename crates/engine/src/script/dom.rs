@@ -85,7 +85,7 @@
 //!   more than one type.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -100,9 +100,12 @@ use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_kept, command_
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
 mod clipboard;
+mod colors;
+mod defaults;
 mod images;
 pub(super) mod layers;
 mod matrix;
+mod paths;
 pub mod preferences;
 mod print;
 mod save_open;
@@ -111,6 +114,11 @@ mod text;
 mod tracing;
 mod transform;
 mod variables;
+
+#[cfg(test)]
+pub(crate) use paths::POINT_LOOKS;
+#[cfg(test)]
+pub(crate) use paths::index_builds;
 
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
@@ -124,15 +132,6 @@ pub(super) fn before_command(h: &Host, id: &str) -> Option<(u64, Vec<crate::doc:
 pub(super) fn after_command(h: &Host, before: Option<(u64, Vec<crate::doc::DataSet>)>) {
     variables::after_command(h, before);
 }
-
-mod colors;
-mod defaults;
-mod paths;
-
-#[cfg(test)]
-pub(crate) use paths::POINT_LOOKS;
-#[cfg(test)]
-pub(crate) use paths::index_builds;
 
 /// The error for a member read or called with no document open.
 pub const NO_ACTIVE_DOCUMENT: &str = "No active document";
@@ -216,12 +215,6 @@ pub(super) struct State {
     /// A path and its subpaths with the point changes the run has made to it and not written yet
     /// ([`flush`]).
     pending: RefCell<Option<(Item, Vec<vectorcraft_geom::path::SubPath>)>>,
-    /// Whether the waiting point changes added, removed or replaced points, so that writing them
-    /// deselects the path's direct-selected anchors even when the counts come out the same.
-    pending_reshaped: Cell<bool>,
-    /// The path [`flush`] is writing reshaped changes to, whose direct-selected anchors and
-    /// segments [`on_doc`] does not select again.
-    reshaping: Cell<Option<Item>>,
     /// The index of the first point of each subpath of the path whose points the run read last,
     /// and what they were counted from ([`paths`]).
     point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,
@@ -231,9 +224,6 @@ pub(super) struct State {
     /// Each path whose points the run read, as the run last saw it, by document uid and then path
     /// id ([`paths`]).
     point_nodes: RefCell<std::collections::HashMap<u64, std::collections::HashMap<u64, Arc<crate::doc::Node>>>>,
-    /// The path whose points the object model is writing with `path.setAnchors`, the only path
-    /// that command changes ([`paths`]).
-    one_path: Cell<Option<Item>>,
     /// Each document, by uid, as it was when the run last looked at all the paths in it whose
     /// points it read ([`paths`]).
     point_docs: RefCell<std::collections::HashMap<u64, Arc<Document>>>,
@@ -304,11 +294,13 @@ impl State {
 /// Runs `f`, whose commands are kept together or put back together: when `f` fails, every
 /// document, the selection and the undo histories are as they were before it, with no undo step
 /// and no change to the document's saved state, and the growth its commands were charged is not
-/// counted.
+/// counted. Point changes that wait in [`State`] are written first, so a failure in `f` does not
+/// put them back.
 fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
     if h.dom.saving.get() {
         return f(h);
     }
+    flush(h)?;
     let save = Savepoint::take(&mut h.session.borrow_mut(), "edit.duplicate");
     let styles = text::styles::mark(h);
     let mark = h.growth_mark();
@@ -982,11 +974,11 @@ fn on_doc_steps<T>(
     keep_layer: bool,
     f: impl FnOnce(&Host) -> std::result::Result<T, HostError>,
 ) -> std::result::Result<T, HostError> {
-    let (index, active, mut before, layer, old, activated) = {
+    let (index, active, before, layer, activated) = {
         let s = h.session.borrow();
         let index = s.documents().iter().position(|d| d.uid == uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
         let st = &s.documents()[index];
-        (index, s.active_index(), st.selection.clone(), (st.active_layer, st.highlighted_rows()), st.doc.clone(), st.activated)
+        (index, s.active_index(), st.selection.clone(), (st.active_layer, st.highlighted_rows()), st.activated)
     };
     let switch = active != Some(index);
     if switch {
@@ -1003,66 +995,7 @@ fn on_doc_steps<T>(
     if keep_selection {
         let doc = {
             let s = h.session.borrow();
-            s.active().filter(|st| st.uid == uid).map(|st| st.doc.clone())
-        };
-        // Anchors and segments are selected by index: a path whose points [`paths::flush`] wrote
-        // with added, removed or replaced points is not selected again, so that other anchors of
-        // it are not selected in their place. Anchors and segments a change removed are left out
-        // when the selection is put back ([`restore_selection`]). A path that was opened or closed
-        // keeps its anchors but not the segments it lost: the segments that are gone and the
-        // anchors that only ended them are dropped, and when none of its selected segments is
-        // left it is selected again only when other anchors of it were selected. A member of a compound path
-        // that is not selected again takes the compound path with it ([`crate::cmd::deselect_path`]).
-        if let Some(doc) = &doc {
-            let counts = |d: &Document, id: NodeId| {
-                d.node(id).and_then(|n| n.path_data()).map(|p| p.subpaths.iter().map(|sp| (sp.anchors.len(), sp.segment_count())).collect::<Vec<_>>())
-            };
-            let anchors = |c: &Option<Vec<(usize, usize)>>| c.as_ref().map(|v| v.iter().map(|(a, _)| *a).collect::<Vec<_>>());
-            let reshaped = h.dom.reshaping.get().filter(|it| it.doc.uid == uid).map(|it| it.id);
-            let partial: Vec<NodeId> = before.anchors.keys().chain(before.segments.keys()).copied().collect();
-            for id in partial {
-                let (was, now) = (counts(&old, id), counts(doc, id));
-                let segment_left = |&(p, k): &(usize, usize)| {
-                    doc.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.get(p).is_some_and(|sp| sp.has_segment(k, true)))
-                };
-                let opened = was != now && anchors(&was) == anchors(&now) && before.segments.get(&id).is_some_and(|g| !g.is_empty());
-                let reopened = opened && !before.segments.get(&id).is_some_and(|g| g.iter().any(segment_left));
-                if opened && reshaped != Some(id) {
-                    // Segment k of a subpath of n anchors ends at anchors k and (k + 1) mod n.
-                    let len =
-                        |p: usize| old.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(p)).map_or(1, |sp| sp.anchors.len().max(1));
-                    let ends = |&(p, k): &(usize, usize)| [(p, k), (p, (k + 1) % len(p))];
-                    let (left, gone) =
-                        before.segments.remove(&id).into_iter().flatten().partition::<BTreeSet<(usize, usize)>, _>(|s| segment_left(s));
-                    // The anchors that only ended removed segments are dropped; the ends of the
-                    // segments that are left stay selected.
-                    let still: HashSet<(usize, usize)> = left.iter().flat_map(ends).collect();
-                    let dropped: HashSet<(usize, usize)> = gone.iter().flat_map(ends).filter(|r| !still.contains(r)).collect();
-                    if let Some(kept) = before.anchors.get_mut(&id) {
-                        kept.retain(|r| !dropped.contains(r));
-                    }
-                    before.key_anchor = before.key_anchor.filter(|(k, r)| *k != id || !dropped.contains(r));
-                    if !left.is_empty() {
-                        before.segments.insert(id, left);
-                        continue;
-                    }
-                    if let Some(kept) = before.anchors.get(&id).filter(|a| !a.is_empty()) {
-                        before.key_anchor = before.key_anchor.filter(|(k, r)| *k != id || kept.contains(r));
-                        continue;
-                    }
-                }
-                if reshaped == Some(id) || reopened {
-                    before.anchors.remove(&id);
-                    before.segments.remove(&id);
-                    crate::cmd::deselect_path(doc, &mut before, id);
-                    before.key_anchor = before.key_anchor.filter(|(k, _)| *k != id);
-                    before.key = before.key.filter(|k| *k != id);
-                }
-            }
-        }
-        let doc = {
-            let s = h.session.borrow();
-            doc.filter(|_| s.active().is_some_and(|st| st.selection != before))
+            s.active().filter(|st| st.uid == uid && st.selection != before).map(|st| st.doc.clone())
         };
         if let Some(doc) = doc {
             restored = restore_selection(h, &doc, &before);

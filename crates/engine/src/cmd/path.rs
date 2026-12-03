@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}], reshaped?: bool (true: the anchors were added, removed or replaced, so the path's direct-selected anchors are deselected even when each subpath keeps its count)} replace a path's geometry",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry",
             has_doc,
             set_anchors
         ),
@@ -855,41 +855,12 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect::<Result<Vec<_>>>()?,
     );
-    let replaced = match p.get("reshaped") {
-        None => false,
-        Some(Value::Bool(v)) => *v,
-        Some(_) => return Err(bad("path.setAnchors", "reshaped must be a boolean")),
-    };
-    s.edit("Reshape", |d, sel| {
-        let counts = |pd: &PathData| pd.subpaths.iter().map(|sp| sp.anchors.len()).collect::<Vec<_>>();
-        let path = path_mut(d, id)?;
-        let reshaped = replaced || counts(path) != counts(&data);
-        *path = data;
+    s.edit("Reshape", |d, _| {
+        *path_mut(d, id)? = data;
         super::object::resnap(d, id);
-        // Direct-selected anchors and segments are kept by index: when anchors were added,
-        // removed or replaced, the path is deselected rather than left with other anchors selected.
-        if reshaped && (sel.anchors.remove(&id).is_some() | sel.segments.remove(&id).is_some()) {
-            deselect_path(d, sel, id);
-            sel.prune(d);
-        }
         Ok(())
     })?;
     ok()
-}
-
-/// Removes the path `id`, whose direct-selected anchors and segments were dropped, from
-/// `sel.objects`. A member of a compound path is selected through the compound path, which leaves
-/// the selection too unless another of its members still has anchors or segments selected;
-/// otherwise every open member of the compound path would count as selected.
-pub(crate) fn deselect_path(d: &Document, sel: &mut Selection, id: NodeId) {
-    let top = compound_or_self(d, id);
-    let direct = |c: &Node| sel.anchors.get(&c.id).is_some_and(|a| !a.is_empty()) || sel.segments.get(&c.id).is_some_and(|g| !g.is_empty());
-    let sibling = top != id
-        && d.node(top).is_some_and(|n| match &n.kind {
-            NodeKind::Compound { children, .. } => children.iter().any(|c| c.id != id && direct(c)),
-            _ => false,
-        });
-    sel.objects.retain(|o| *o != id && (sibling || *o != top));
 }
 
 /// The compound path enclosing `id`, or `id` itself if it is not inside a compound path.
