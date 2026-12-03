@@ -381,6 +381,7 @@ struct Filed {
     /// Whether the pending swatch pick applies paint.
     swatch_changes_paints: bool,
     eyedropper: bool,
+    color_picker: bool,
     panels: Vec<ColorPanelOutput>,
     /// Only an actual Shift-cycle changes this; an unchanged local snapshot must not overwrite a menu command.
     mode: Option<ColorPanelMode>,
@@ -537,6 +538,7 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
                 if panel.mode != before {
                     filed.mode = Some(panel.mode);
                 }
+                filed.color_picker |= Button::new(tl!("Color Picker...")).show(ui).clicked();
             }
             Tab::Swatches => swatches(ui, feed, filed),
         }
@@ -835,6 +837,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if filed.eyedropper {
         dialogs.with(|host| host.cancel_by_id(ctx, id));
         crate::panels::gradient::stop_eyedropper(app);
+        return;
+    }
+    if filed.color_picker {
+        let stroke = !owner.key.fill;
+        dialogs.with(|host| host.cancel_by_id(ctx, id));
+        if let Err(e) = super::color_picker::open(app, &json!({ "stroke": stroke })) {
+            app.status(e);
+        }
         return;
     }
     let updated = selected(app).filter(|target| owner.key.matches(app, target)).zip(app.session.gradient_edit_paints(!owner.key.fill).ok());
@@ -1791,5 +1801,22 @@ mod tests {
         let [c, m, y, k] = stop_cmyk(&app.borrow());
         assert!(close([c, m, k, 0.0], [0.40, 0.60, 0.05, 0.0]), "dragged Yellow kept the other channels: {:?}", [c, m, y, k]);
         assert!(y > 0.5, "the drag moved Yellow: {y}");
+    }
+
+    #[test]
+    fn color_picker_button_closes_popover_and_opens_full_picker_for_stop() {
+        let mut app = app();
+        open_popover(&mut app);
+        let ctx = ctx(&app);
+        {
+            let dialogs = app.dialogs().unwrap();
+            dialogs.with(|host| {
+                let popover = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap();
+                popover.filed.color_picker = true;
+            });
+        }
+        host::pump(&mut app, &ctx);
+        assert!(!is_open(&app), "the popover closes when opening the full Color Picker");
+        assert!(super::super::color_picker::open_picker(&app).is_some(), "the full Color Picker opens");
     }
 }
