@@ -304,6 +304,11 @@ pub struct Prefs {
     /// fallback font with the missing-font warning (#4568).
     pub pdf_import_embedded_fonts: bool,
     pub anti_aliased_bitmaps: bool,
+    /// File Handling › Display Bitmaps as Anti-aliased Images: placed and embedded bitmaps drawn
+    /// larger than their pixels are smoothed in every view but Pixel Preview (on by default); off,
+    /// each of their pixels shows as a hard-edged square (#10712). Pixel Preview follows
+    /// `anti_aliased_bitmaps`.
+    pub smooth_bitmaps: bool,
     pub update_links: String,
     /// PDF Text: what the text of a PDF, `.ai` or `.ait` file opened or placed from the app
     /// becomes when the open or place does not say (`text`: editable type in the file's fonts;
@@ -694,6 +699,7 @@ impl Default for Prefs {
             low_res_proxy_eps: false,
             pdf_import_embedded_fonts: true,
             anti_aliased_bitmaps: false,
+            smooth_bitmaps: true,
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
             copy_as_svg: true,

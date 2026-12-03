@@ -325,6 +325,14 @@ pub(super) fn snapped_rect(min: egui::Pos2, size: egui::Vec2, device_ppp: f32) -
     egui::Rect::from_min_size(pos2(snap(min.x), snap(min.y)), size)
 }
 
+/// Whether a view smooths the bitmaps it draws larger than their pixels. While Pixel Preview draws
+/// its own raster (a document pixel larger than a screen pixel) it follows File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview, and in every
+/// other view File Handling › Display Bitmaps as Anti-aliased Images. Off, each image pixel shows as
+/// a hard-edged square. An image marked pixelated is never smoothed (the renderer checks it).
+pub(super) fn smooth_images(prefs: &vectorcraft_engine::Prefs, pixel_preview: bool) -> bool {
+    if pixel_preview { prefs.anti_aliased_bitmaps } else { prefs.smooth_bitmaps }
+}
+
 /// Pixel Preview: the whole document pixels (x0, y0, x1, y1) under the canvas, rotated view
 /// included. None when the view is degenerate, or when a side of the region is more than
 /// `max_side` pixels, the largest texture side the display supports.
@@ -365,9 +373,7 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     // View › Pixel Preview: the art as it rasterizes, one pixel per point, while a document pixel
     // is bigger than a screen pixel (below that the screen render already shows it).
     let pixel = (app.ui.view.pixel_preview && view.zoom * device_ppp as f64 > 1.0).then(|| pixel_region(&view, max_side)).flatten();
-    // File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview: off, images show
-    // their pixels as they rasterize, hard-edged.
-    let smooth_images = pixel.is_none() || app.session.prefs.anti_aliased_bitmaps;
+    let smooth_images = smooth_images(&app.session.prefs, pixel.is_some());
     let plugins = plugin_key(&mut app.canvas.plugin_keys, &app.session, st);
     let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
     let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, plugins, placed));

@@ -3169,6 +3169,32 @@ fn pixel_preview_smooths_bitmaps_only_when_asked() {
     assert!(smooth(&mut app), "Pixel Preview, on");
 }
 
+/// File Handling › Display Bitmaps as Anti-aliased Images (#10712): on by default, the canvas
+/// smooths images out of Pixel Preview as it always has; off, it draws them with each pixel taking
+/// its nearest image pixel. Pixel Preview keeps following its own preference.
+#[test]
+fn every_view_smooths_bitmaps_unless_turned_off() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let ctx = crate::testing::ui_context();
+    let smooth = |app: &mut VectorcraftApp| {
+        let (_, mut delta) = frame_output(app, &ctx);
+        delta.clear();
+        app.canvas.key.as_ref().map(|k| k.smooth_images).unwrap()
+    };
+    assert!(smooth(&mut app), "on by default");
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": false})).unwrap();
+    assert!(!smooth(&mut app), "off: nearest sampling in Preview");
+    app.run("prefs.set", json!({"key": "antiAliasedBitmaps", "value": true})).unwrap();
+    app.ui.view.pixel_preview = true;
+    app.view_mut().unwrap().zoom = 8.0;
+    assert!(smooth(&mut app), "Pixel Preview follows its own preference");
+    app.ui.view.pixel_preview = false;
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": true})).unwrap();
+    assert!(smooth(&mut app), "on again");
+}
+
 /// Appearance of Black › On Screen (#394): Display All Blacks Accurately (the default) shows
 /// pure CMYK black through the CMYK profile, a dark grey; Display All Blacks as Rich Black
 /// shows it as RGB black. A rich black shows the same either way.
