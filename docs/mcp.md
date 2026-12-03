@@ -11700,7 +11700,8 @@ every artboard, and Lock All Except Selected acts on the artboards that are not 
 that is not selected first selects it alone. An entry that cannot run is left out: Cut with a locked artboard or every
 artboard selected, Delete Artboards with no artboard to delete, Select All Artboards with every artboard selected, Fit
 to Artwork Bounds with no art on a selected unlocked artboard, Switch Orientation with no selected artboard to change,
-and a lock entry with no artboard to change. The menu measures the art for Delete Empty Artboards and
+and a lock entry with no artboard to change. When two lock or unlock entries would change the same artboards, the
+menu shows the more specific action. The menu measures the art for Delete Empty Artboards and
 Fit to Artwork Bounds once, at the right-click. Paste centers copied artboards on the right-click's point
 (`edit.paste {artboardsAt: [x, y]}`) and centers copied objects there too (`center`). Chosen from a menu or the command
 palette with the tool in use, `artboard.new` makes the new artboard active, `artboard.duplicate` selects the copies,
