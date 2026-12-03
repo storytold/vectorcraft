@@ -642,17 +642,25 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         if let Some(name) = early {
             self.share_early(name);
         }
-        // A name read in a function body that the body does not declare, as a receiver or otherwise.
-        if let Some(r) = h0.filter(|r| r.kind == T::Ident && !member_mark(h1) && !RESERVED.contains(&r.text)) {
+        // A name read in a function body that the body does not declare, as a receiver or otherwise. A
+        // receiver is settled once its member is read: assigning a property that is not one of the
+        // document methods that write a file (`d.n = 1`) leaves its methods as they are.
+        if let Some(r) = h0.filter(|r| r.kind == T::Ident && !member_mark(h1) && !RESERVED.contains(&r.text) && !t.is(".")) {
             self.share_early(r.text);
         }
+        if let Some(r) = h2.filter(|r| is(h1, ".") && r.kind == T::Ident && !member_mark(h3) && !RESERVED.contains(&r.text)) {
+            let own_property = t.is("=") && h0.is_some_and(|m| m.kind == T::Ident && !catalog::DOM_FILE_WRITES.contains(&m.text));
+            if !own_property {
+                self.share_early(r.text);
+            }
+        }
         if changes {
-            // A property of the global object: `this.local`, `globalThis.local` or `$.global.local`, not
-            // `holder.this.local`; `$.global['local']` and the other indexes of the global object.
-            let global = ((word(h2, "this") || word(h2, "globalThis")) && !member_mark(h3)) || (word(h2, "global") && is(h3, ".") && word(h4, "$"));
-            let rebound = if is(h1, ".") && global {
+            // A member assignment of a property `local` (`o.local = …`, `o['local'] = …`): the object may
+            // be the global object (`this`, `globalThis`, `$.global`, or any object holding it, as
+            // `holder.this`), so the variable of that name may get another value.
+            let rebound = if is(h1, ".") {
                 h0.filter(|s| s.kind == T::Ident).map(|s| s.text.to_string())
-            } else if global_index_closed && is(h0, "]") && is(h2, "[") {
+            } else if is(h0, "]") && is(h2, "[") && h1.is_some_and(|s| s.kind == T::Str) {
                 h1.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 256))
             } else {
                 None

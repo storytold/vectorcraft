@@ -56,6 +56,9 @@ pub(crate) struct Known {
     /// A file gives names values the analysis doesn't read ([`Declared::unsure`]): no object counts
     /// as a Folder object whatever the path names.
     pub unsure: bool,
+    /// The script includes another file ([`Declared::includes`]), whose code may give a file's
+    /// variables values the scan of that file does not read.
+    pub others: bool,
 }
 
 impl Known {
@@ -75,6 +78,7 @@ impl Known {
     /// object only when both sides say so; otherwise it may hold a File object.
     pub fn add(&mut self, other: Known, entries: usize) {
         self.unsure |= other.unsure;
+        self.others |= other.others;
         for (name, chain) in other.bound {
             if self.bound.len() < entries || self.bound.contains_key(&name) {
                 self.bound.entry(name).or_insert(chain);
@@ -286,8 +290,8 @@ struct ObjectValue {
     /// key's whole value, a bit each ([`Analyzer::writers`]).
     bits: u8,
     /// It is the value of the first name a `var` statement declares, and the statement is directly
-    /// in a function body or the global code, not in a block and not after `if (…)`, `else`, `do` or
-    /// a loop's parentheses: only then does the variable hold `bits` after it.
+    /// in a function body or the global code, not in a block and not after `if (…)`, `else`, `do`, a
+    /// loop's parentheses or a label: only then does the variable hold `bits` after it.
     whole: bool,
     /// The bit of the method whose value is being read, and how far that value has been read.
     value: Option<(u8, Value)>,
@@ -721,6 +725,8 @@ struct Analyzer<'s, 'a, 'l> {
     /// A `with` statement had no room in [`Analyzer::withs`]: no call of a literal's own method is
     /// known from then on.
     withs_full: bool,
+    /// The script includes another file ([`Known::others`]): no variable joins [`Analyzer::writers`].
+    others: bool,
     /// The variables that may get another value when code read elsewhere runs: assigned inside a
     /// function body that does not declare them, or as a property of `this` ([`Analyzer::reassigned_later`]).
     /// None of them joins [`Analyzer::writers`].
@@ -816,6 +822,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             with_head: None,
             withs: vec![],
             withs_full: false,
+            others: known.others || declared.includes,
             later: HashSet::new(),
             later_full: false,
             unsure: known.unsure || declared.unsure,
@@ -1555,12 +1562,20 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// The variable of the [`ObjectValue::whole`] literal whose `}` the token before `t` was joins
     /// [`Analyzer::writers`] when `t` ends the value (`;`, `,` or a line break). It is read before `t`
     /// closes a function body, so a literal given to the body's own variable stays inside the body.
-    /// Calls inside a loop that assigns the variable use [`Declared::looped`] to classify its methods.
+    /// No variable joins when code the scan does not follow at that point may give it another value:
+    /// a function body that assigns its name ([`Declared::body_assigned`], [`Analyzer::later`]), a
+    /// function body read before the literal that changes or shares the variable, or assigns a property
+    /// of that name, which may be the global object's ([`Analyzer::shared_early`]), code given as text
+    /// or a `with` statement ([`Analyzer::unsure`]), and an included file ([`Analyzer::others`]). Calls inside a loop that
+    /// assigns the variable use [`Declared::looped`] to classify its methods.
     fn settle_literal(&mut self, t: &Sig<'s>) {
         if let Some((name, bits)) = self.closed.take()
             && (t.is(";") || t.is(",") || (t.nl && !goes_on_with(t)))
             && !self.shared_full
             && self.shared_early.get(&name).is_none_or(|&open| open <= self.scopes.len())
+            && !self.unsure
+            && !self.others
+            && !self.declared.body_assigned.contains(name.as_str())
             && !self.later_full
             && !self.later.contains(&name)
             && !self.declared.looped_full
@@ -1905,7 +1920,13 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         // A variable that any assignment gave a value that may be a File object leaves as one.
         let folders = self.folders.iter().filter(|name| self.folder(name)).cloned().collect();
-        let known = Known { bound: std::mem::take(&mut self.bound), files: std::mem::take(&mut self.files), folders, unsure: self.unsure };
+        let known = Known {
+            bound: std::mem::take(&mut self.bound),
+            files: std::mem::take(&mut self.files),
+            folders,
+            unsure: self.unsure,
+            others: self.others,
+        };
         (std::mem::take(&mut self.includes), module, known)
     }
 }
