@@ -4,7 +4,7 @@ use serde_json::json;
 use vectorcraft_engine::Session;
 use vectorcraft_geom::Shape as _;
 
-use super::super::outline::OVERLAY_MAX_ANCHORS;
+use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
 
 fn id_of(made: &serde_json::Value) -> NodeId {
@@ -240,6 +240,22 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     let st = app.session.active().unwrap();
     assert!(outlines(&app, st)[0].paths[0].elements().len() > 200, "a path of few points is outlined whole");
     assert_eq!(shown_paths(&marks(&app)).len(), 1);
+}
+
+/// Anchors and handles cost far more to draw than outlines: a selection with too many points for them keeps its
+/// outlines but marks no anchors, under the Direct Selection tool too (#10697).
+#[test]
+fn a_selection_with_too_many_points_to_mark_keeps_its_outlines() {
+    let mut app = blank();
+    let points = |n: usize| (0..n).map(|i| format!("L{} {}", 20.0 + 360.0 * i as f64 / n as f64, 100 + (i % 2) * 50)).collect::<String>();
+    app.select_tool("directSelection");
+    app.run("path.create", json!({"d": format!("M20 20 {} Z", points(OVERLAY_MAX_EDIT_ANCHORS + 10))})).unwrap();
+    let st = app.session.active().unwrap();
+    assert!(outlines(&app, st)[0].paths[0].elements().len() > OVERLAY_MAX_EDIT_ANCHORS, "the whole outline, not the bounds");
+    assert!(shown_paths(&marks(&app)).is_empty(), "no anchors");
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("path.create", json!({"d": format!("M20 20 {} Z", points(OVERLAY_MAX_EDIT_ANCHORS - 10))})).unwrap();
+    assert_eq!(shown_paths(&marks(&app)).len(), 1, "fewer points mark their anchors");
 }
 
 #[test]
