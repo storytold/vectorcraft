@@ -3233,7 +3233,7 @@ through `$`:
   `Stale page item`. Layer objects also become stale after their document is reverted, and so do the `pageItems`,
   `groupItems` and `compoundPathItems` of a layer or group, the `pathItems` of a compound path (`Stale page item`)
   and `Artboard` objects (`Stale artboard`); the document's own collections list the reverted document.
-  `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's
+  `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's `pathItems`,
   `groupItems` or `compoundPathItems`, throws and deletes nothing when it would delete the clipping path of a group
   or layer that keeps other objects. `remove()` on an object that
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
