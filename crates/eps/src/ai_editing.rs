@@ -721,7 +721,22 @@ fn assigned_profile(doc: &Document, o: &AiEditingOptions, warnings: &mut Vec<Str
     };
     let name = name.as_deref()?;
     match vectorcraft_color::cms::icc_bytes(name) {
-        Ok(bytes) => Some(bytes),
+        Ok(bytes) => {
+            // Check the resolved bytes: a user profile can be replaced under the same name,
+            // including between a registry lookup and reading the ICC. Its data colour space
+            // is the four-byte signature at offset 16 in the ICC header.
+            let expected = match doc.color_mode {
+                vectorcraft_doc::ColorMode::Cmyk => b"CMYK",
+                vectorcraft_doc::ColorMode::Rgb => b"RGB ",
+            };
+            if bytes.get(16..20) != Some(expected.as_slice()) {
+                warnings.push(format!(
+                    "the assigned colour profile {name} can't be embedded in the editing data for other apps: its colour space does not match the document"
+                ));
+                return None;
+            }
+            Some(bytes)
+        }
         Err(e) => {
             warnings.push(format!("the assigned colour profile {name} can't be embedded in the editing data for other apps: {e}"));
             None
