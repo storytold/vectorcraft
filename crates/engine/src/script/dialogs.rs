@@ -222,6 +222,9 @@ pub(crate) struct Dialogs {
     approved: Cell<Option<OnYes>>,
     /// The error that ended the run when an answer could not reach the script.
     failed: RefCell<Option<RunError>>,
+    /// An answer could not reach the script, so a dialog still open when the run ends is listed
+    /// with the answer `"error"`.
+    answer_failed: Cell<bool>,
     records: RefCell<Vec<Value>>,
     record_bytes: Cell<usize>,
     count: Cell<u64>,
@@ -247,6 +250,7 @@ impl Dialogs {
             on_yes: Cell::new(None),
             approved: Cell::new(None),
             failed: RefCell::default(),
+            answer_failed: Cell::new(false),
             records: RefCell::default(),
             record_bytes: Cell::new(0),
             count: Cell::new(0),
@@ -295,6 +299,7 @@ impl Dialogs {
         self.window_waiting.set(false);
         if let Err(e) = realm.answer(event.data()) {
             *self.failed.borrow_mut() = Some(e);
+            self.answer_failed.set(true);
         }
         Ok(())
     }
@@ -447,24 +452,32 @@ impl Dialogs {
     }
 
     /// Gives the waiting dialog `answer`, which must be for its kind and, for a prompt, at most
-    /// [`MAX_PROMPT_BYTES`]. → false when it is not, or nothing waits.
+    /// [`MAX_PROMPT_BYTES`]. → false when it is not, or nothing waits. The report lists the dialog
+    /// with the answer, or with `"error"` when the answer could not reach the script.
     pub(crate) fn answer(&self, realm: &mut Realm, answer: DialogAnswer) -> bool {
         let fits = match &answer {
             DialogAnswer::Prompt(Some(t)) => t.len() <= MAX_PROMPT_BYTES,
             _ => true,
         };
         let mut waiting = self.waiting.borrow_mut();
-        let Some(d) = waiting.as_ref().filter(|d| d.kind == answer.kind() && fits) else { return false };
-        self.record(d, answer.json());
-        *waiting = None;
+        if !waiting.as_ref().is_some_and(|d| d.kind == answer.kind() && fits) {
+            return false;
+        }
+        let Some(d) = waiting.take() else { return false };
+        drop(waiting);
         let on_yes = self.on_yes.take();
         // A confirm the app opened returns `undefined` to the call that opened it.
         let data = if on_yes.is_some() { Data::Undefined } else { answer.data() };
         if answer == DialogAnswer::Confirm(true) {
             self.approved.set(on_yes);
         }
-        if let Err(e) = realm.answer(data) {
-            *self.failed.borrow_mut() = Some(e);
+        match realm.answer(data) {
+            Ok(()) => self.record(&d, answer.json()),
+            Err(e) => {
+                self.record(&d, json!("error"));
+                *self.failed.borrow_mut() = Some(e);
+                self.answer_failed.set(true);
+            }
         }
         true
     }
@@ -493,15 +506,17 @@ impl Dialogs {
         self.approved.take()
     }
 
-    /// The run ends while a dialog waits: the report lists it with the answer `"stop"`.
+    /// The run ends while a dialog waits: the report lists it with the answer `"stop"`, or
+    /// `"error"` when an answer could not reach the script.
     pub(crate) fn stopped(&self) {
         self.on_yes.set(None);
+        let answer = if self.answer_failed.replace(false) { json!("error") } else { json!("stop") };
         if let Some(d) = self.waiting.borrow_mut().take() {
-            self.record(&d, json!("stop"));
+            self.record(&d, answer.clone());
         }
         self.window_waiting.set(false);
         if let Some(showing) = self.window.borrow_mut().take() {
-            self.end_record(&showing, json!("stop"));
+            self.end_record(&showing, answer);
         }
     }
 

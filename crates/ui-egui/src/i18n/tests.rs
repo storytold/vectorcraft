@@ -1035,6 +1035,7 @@ fn toggled_labels() -> Vec<String> {
         "type.hiddenCharacters",
         "view.gradientAnnotator",
         "view.livePaintGaps",
+        "view.curvatureComb",
         "view.artboards",
         "view.template",
         "view.rulers",
