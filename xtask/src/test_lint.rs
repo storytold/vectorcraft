@@ -2919,13 +2919,16 @@ fn closure_params_head(head: &[u8]) -> bool {
         Some(p) if head[p + 1..].trim_ascii_start().starts_with(b"->") => &head[..=p],
         _ => head,
     };
-    let Some(rest) = head.strip_suffix(b"||") else {
-        return head.ends_with(b"|");
-    };
-    let rest = rest.trim_ascii_end();
-    rest.is_empty()
-        || matches!(rest.last(), Some(b'=' | b'(' | b',' | b'{' | b';'))
-        || [b"move".as_slice(), b"async"].iter().any(|kw| rest.strip_suffix(*kw).is_some_and(|h| !h.last().copied().is_some_and(is_ident)))
+    // A single closing pipe needs its opening pipe in a closure position: `0 | 1` in a match arm and
+    // `a | b` are not parameter lists.
+    let rest =
+        head.strip_suffix(b"||").or_else(|| head.strip_suffix(b"|").and_then(|params| params.iter().rposition(|&c| c == b'|').map(|o| &params[..o])));
+    rest.map(<[u8]>::trim_ascii_end).is_some_and(|rest| {
+        rest.is_empty()
+            || matches!(rest.last(), Some(b'=' | b'(' | b',' | b'{' | b';'))
+            || rest.ends_with(b"=>")
+            || [b"move".as_slice(), b"async"].iter().any(|kw| rest.strip_suffix(*kw).is_some_and(|h| !h.last().copied().is_some_and(is_ident)))
+    })
 }
 
 /// Whether the block opening at `open` can be left before `start`: a closure body or async block by
@@ -2979,9 +2982,19 @@ fn exits_before(b: &[u8], open: usize, start: usize, loop_body: bool, definite: 
     };
     let returns =
         words(b, b"return", open + 1, start).into_iter().any(|at| !one_expression(at, start) && !nested(at, false) && (!definite || always(at)));
+    // The arguments of `stringify!` are not evaluated.
+    let unevaluated: Vec<(usize, usize)> = calls_at(b, open + 1, start)
+        .iter()
+        .filter(|(_, name, _)| name == "stringify!")
+        .filter_map(|(p, name, _)| {
+            let o = skip_ws(b, p + name.len());
+            matching(b, o).map(|c| (o, c))
+        })
+        .collect();
     let tries = !definite
         && (open + 2..start).any(|i| {
             b[i] == b'?'
+                && !unevaluated.iter().any(|&(o, c)| o < i && i < c)
                 && (open + 1..i).rev().find(|&p| !b[p].is_ascii_whitespace()).is_some_and(|p| is_ident(b[p]) || matches!(b[p], b')' | b']'))
                 && !nested(i, false)
         });
@@ -11099,6 +11112,27 @@ mod tests {
             ),
             [(2, "census")],
             "a literal true after && is not the whole left operand of ||"
+        );
+    }
+
+    #[test]
+    fn census_exits_count_match_alternatives_and_skip_stringify() {
+        let loop_of = |body: &str| format!("#[test]\nfn t() {{\n    let mut app = app();\n    for c in COMMANDS {{\n        {body}\n    }}\n}}\n");
+        let census = |body: &str| hits(&loop_of(body)).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        assert_eq!(
+            census("block_on(async { match mode { 0 | 1 => return, _ => {} } app.run(c); }); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a return in a match arm with alternatives can leave a polled async block"
+        );
+        assert_eq!(
+            census("block_on(async { let _f = match mode { _ => |_: ()| return }; app.run(c); }); assert!(menu(c).is_some());"),
+            [],
+            "a return in a closure that a match arm yields leaves only that closure"
+        );
+        assert_eq!(
+            census("block_on(async { let _ = stringify!(prepare() ?); app.run(c); }); assert!(menu(c).is_some());"),
+            [],
+            "a ? inside stringify! is not evaluated"
         );
     }
 
