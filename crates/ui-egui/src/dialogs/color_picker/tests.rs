@@ -451,3 +451,46 @@ fn the_artboard_picker_leaves_restored_artboards_unchanged() {
         assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#abcdef"));
     }
 }
+
+/// The picker keeps the document's canvas open under its modal layer (#10639): the canvas is not dimmed, so the live
+/// preview shows the true color, and the wheel over the canvas still scrolls the view.
+#[test]
+fn the_canvas_stays_open_under_the_picker() {
+    let step = |app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+        crate::testing::app_frame(app, ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+    };
+    let (mut app, ctx) = app();
+    for _ in 0..3 {
+        step(&mut app, &ctx, vec![]);
+    }
+    app.run("ui.colorPicker", json!({})).unwrap();
+    for _ in 0..3 {
+        step(&mut app, &ctx, vec![]);
+    }
+    assert!(!app.color_dialogs.pickers.is_empty(), "the picker is open");
+    let at = app.canvas_view().unwrap().rect.left_top() + egui::vec2(20.0, 20.0);
+    for _ in 0..3 {
+        step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    }
+    let before = app.canvas_view().unwrap().center;
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -3.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..5 {
+        step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), wheel.clone()]);
+    }
+    assert_ne!(app.canvas_view().unwrap().center, before, "the wheel over the canvas scrolls the view under the picker");
+    // A click on the canvas stays blocked: it does not reach the tool and clear the selection.
+    let selected = app.session.doc().unwrap().selection.clone();
+    let press =
+        |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+    step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), press(true)]);
+    step(&mut app, &ctx, vec![press(false)]);
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.doc().unwrap().selection, selected, "the click under the picker leaves the selection");
+}
