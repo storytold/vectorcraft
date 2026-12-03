@@ -45,6 +45,39 @@ fn stroked(join: LineJoin) -> CharStyle {
 }
 
 #[test]
+fn character_and_object_strokes_follow_the_outside_of_overlapping_glyph_contours() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    let mut outline = BezPath::new();
+    // An original H with a crossbar whose ends sit inside the two stems.
+    for rect in [Rect::new(80.0, 0.0, 210.0, 700.0), Rect::new(490.0, 0.0, 620.0, 700.0), Rect::new(170.0, 280.0, 530.0, 420.0)] {
+        outline.extend(rect.to_path(0.1).iter());
+    }
+    let family = "Stroke Contour Test";
+    let info = FileFontInfo {
+        family: family.into(),
+        style: "Regular".into(),
+        postscript: "StrokeContourTest-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        ..Default::default()
+    };
+    let font = build_file_font(&info, &[FileGlyph { ch: 'H', outline, advance: 700.0 }]).unwrap();
+    let _adding = crate::tests_fontchange::adding_fonts();
+    assert!(FontDb::global().add_font(font) > 0);
+    let fill = CharStyle { font_family: family.into(), fill: Paint::solid(Color::rgb(0.92, 0.86, 0.76)), ..Default::default() };
+    let plain = render_text("H", fill.clone(), vec![]);
+    let character = render_text("H", CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 3.0, ..fill.clone() }, vec![]);
+    let object = render_text("H", fill, vec![AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 3.0))]);
+    assert_ne!(plain.pixel(60, 108), plain.pixel(0, 0), "the fixture covers the interior point");
+    for image in [&character, &object] {
+        // Interior at the buried crossbar end, and the outside of the left stem.
+        assert_eq!(image.pixel(60, 108), plain.pixel(60, 108));
+        assert!(dark(image, 50, 108), "the outer stroke still paints");
+    }
+}
+
+#[test]
 fn round_joined_character_strokes_have_no_miter_spikes() {
     // The glyph alone, then stroked 16 pt: a round join reaches at most half the weight past it,
     // the default miter join spikes out further at the sharp corners of the A.
