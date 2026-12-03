@@ -577,6 +577,10 @@ fn main() -> std::process::ExitCode {
     if let Some(code) = craft::print::spool::isolated::helper_main() {
         std::process::exit(code);
     }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--qa-vector-print-receipt")) {
+        return receipt_probe::run();
+    }
     // Interactive launches initialize their profile before the update helper, logging, fonts or
     // saved state. A nightly uses the Launcher's profile or self-isolates. This also handles `--version`.
     let Some(arguments) = prepare_launch() else { return std::process::ExitCode::SUCCESS };
@@ -1118,6 +1122,11 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(windows)]
+mod receipt_probe {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.github/qa/vectorcraft-receipt-probe.rs"));
 }
 
 #[cfg(all(test, feature = "wgpu"))]
