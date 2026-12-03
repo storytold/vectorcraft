@@ -9497,6 +9497,15 @@ of more than half a degree and the anchor is not marked smooth with both handles
 marked smooth), when the circle would reach past the canvas (4,000,000 pt from the
 origin), when `t` is not from 0 to 1, when `id` is a guide, and when the path, subpath or segment does not exist.
 
+`view.curvatureComb` (View › Show Curvature Comb, or Hide Curvature Comb while it is on) turns on the curvature comb
+of the selected paths, and of each path in a selected compound path, while edges show. Each segment gets 16 evenly
+spaced teeth along the normal, on the outer side of the bend, each as long as the curvature at that point, and a line
+joins the teeth's tips, in the path's layer color. A straight segment has teeth of no length, and a point of a curve
+where it has no direction (a handle on its anchor) has no tooth. The length is VectorCraft's own value: a bend with a
+radius of 100 screen points draws 20-point teeth at any zoom. The comb draws about 20,000 teeth at most, shared among
+the selected paths by their number of segments: a larger selection gets 2 teeth per segment, then teeth on every k-th
+segment. The setting belongs to the view: it is not saved in the document and makes no undo step.
+
 The Curvature Circle tool, after the Circle tool in the Ellipse tool's toolbar group, draws with this command. The
 pointer snaps to the nearest path that is not a guide within the tool's Snap Tolerance (`snapTolerance` below, 5
 screen points by default), or within Smart Guides › Snapping Tolerance when that is larger; with Snap with Smart
