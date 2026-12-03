@@ -732,6 +732,10 @@ pub struct UiState {
     /// `script_print_failures`, while those notes are kept. Not saved.
     #[serde(skip)]
     pub script_print_failure_notes: Vec<(u64, usize)>,
+    /// The sent batch's note that heads the status bar's hover notes, so the next sent batch
+    /// replaces it instead of adding another. Not saved.
+    #[serde(skip)]
+    pub script_print_receipt: Option<String>,
     /// The Replace Font request behind the status bar's warning ([`ReplaceFontWarning`]). Not saved.
     #[serde(skip)]
     pub replace_font_warning: Option<ReplaceFontWarning>,
@@ -1542,6 +1546,7 @@ impl Default for UiState {
             status_sets: 0,
             script_print_failures: 0,
             script_print_failure_notes: Vec::new(),
+            script_print_receipt: None,
             replace_font_warning: None,
             last_find: None,
             find_action: None,

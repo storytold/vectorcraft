@@ -411,7 +411,28 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                 if !noted {
                     app.ui.script_print_failure_notes.clear();
                     if !app.ui.status.starts_with(SCRIPT_PRINT_FAILED) {
-                        app.status(notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default());
+                        let note = notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default().to_string();
+                        let shown = app
+                            .ui
+                            .status_notes
+                            .as_ref()
+                            .filter(|(status, notes)| *status == app.ui.status && !notes.is_empty())
+                            .map(|(_, notes)| notes.clone());
+                        match shown {
+                            Some(mut kept) => {
+                                if !note.is_empty() {
+                                    if kept.len() > 1 && kept.first() == app.ui.script_print_receipt.as_ref() {
+                                        kept.remove(0);
+                                    }
+                                    kept.insert(0, note.clone());
+                                    app.ui.script_print_receipt = Some(note);
+                                }
+                                if let Some(first) = kept.first().cloned() {
+                                    io::show_with_notes(app, first, kept);
+                                }
+                            }
+                            None => app.status(note),
+                        }
                     }
                     return Ok(json!({ "sent": count }));
                 }
@@ -437,6 +458,7 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                     let note = notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default().to_string();
                     if !note.is_empty() && !kept.is_empty() {
                         kept.insert(0, note.clone());
+                        app.ui.script_print_receipt = Some(note.clone());
                     }
                     match kept.first().cloned() {
                         Some(first) => io::show_with_notes(app, first, kept),
