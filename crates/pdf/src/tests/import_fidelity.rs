@@ -370,6 +370,53 @@ fn tiling_patterns_become_pattern_swatches() {
     assert_eq!(colors, vec![Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)]);
 }
 
+/// Links in the chains of nested patterns and soft masks below: more than are read.
+const CHAIN: usize = 12;
+
+/// The warnings of opening a page drawing `content` with `resources`, plus `objects`.
+fn warnings_of(objects: &[String], resources: &str, content: &str) -> Vec<String> {
+    let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
+    open_with(&one_page(content, resources, &extra), |_| {}).warnings
+}
+
+/// Tiling patterns whose cells fill with the next pattern are read only so many levels deep: a
+/// chain of them opens, with a warning.
+#[test]
+fn patterns_nested_too_deeply_stop_with_a_warning() {
+    let first = first_extra(1);
+    let cells: Vec<String> = (0..CHAIN)
+        .map(|i| {
+            let (resources, content) = if i + 1 < CHAIN {
+                (format!("/Pattern << /P0 {} 0 R >>", first + i + 1), "/Pattern cs /P0 scn 0 0 5 5 re f")
+            } else {
+                (String::new(), "1 0 0 rg 0 0 5 5 re f")
+            };
+            let cell = "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10";
+            stream(&format!("{cell} /Resources << {resources} >>"), content)
+        })
+        .collect();
+    let w = warnings_of(&cells, &format!("/Pattern << /P0 {first} 0 R >>"), "/Pattern cs /P0 scn 0 0 100 100 re f");
+    assert!(w.iter().any(|w| w.contains("tiling patterns nested too deeply")), "{w:?}");
+}
+
+/// Soft masks whose groups draw through the next mask are read only so many levels deep: a chain
+/// of them opens, with a warning.
+#[test]
+fn soft_masks_nested_too_deeply_stop_with_a_warning() {
+    let first = first_extra(1);
+    let mask = |i: usize| format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {} 0 R >> >> >>", first + i);
+    let groups: Vec<String> = (0..CHAIN)
+        .map(|i| {
+            let (resources, content) =
+                if i + 1 < CHAIN { (mask(i + 1), "/GS0 gs 1 1 1 rg 0 0 100 100 re f") } else { (String::new(), "1 1 1 rg 0 0 100 100 re f") };
+            let group = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+            stream(&format!("{group} /Resources << {resources} >>"), content)
+        })
+        .collect();
+    let w = warnings_of(&groups, &mask(0), "/GS0 gs 1 0 0 rg 0 0 100 100 re f");
+    assert!(w.iter().any(|w| w.contains("soft masks nested too deeply")), "{w:?}");
+}
+
 // ---------- text ----------
 
 const HELVETICA: &str =

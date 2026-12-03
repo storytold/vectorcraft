@@ -150,7 +150,7 @@ const INSIDE: &[(&str, &str)] = &[
          dimPlacedImages dimPlacedImages= groupItems hasSelectedArtwork hasSelectedArtwork= isIsolated layers locked \
          locked= move name name= opacity opacity= pageItems parent pathItems pathItems= placedItems placedItems= preview \
          preview= printable printable= rasterItems rasterItems= remove sliced sliced= symbolItems symbolItems= textFrames \
-         textFrames= toString typename visible visible= zOrder zOrderPosition",
+         toString typename visible visible= zOrder zOrderPosition",
     ),
     ("Layers.", "prototype"),
     ("Layers.prototype.", "add constructor getByName index length parent removeAll toString typename"),
@@ -158,7 +158,7 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "GroupItem.prototype.",
         "clipped clipped= compoundPathItems constructor groupItems pageItems pathItems pathItems= placedItems placedItems= \
-         rasterItems rasterItems= symbolItems symbolItems= textFrames textFrames=",
+         rasterItems rasterItems= symbolItems symbolItems= textFrames",
     ),
     ("GroupItems.", "prototype"),
     ("GroupItems.prototype.", "add constructor createFromFile createFromFile= getByName index length parent removeAll toString typename"),
@@ -450,12 +450,14 @@ const INSIDE: &[(&str, &str)] = &[
         "TextRange.prototype.",
         "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes characterOffset \
          characterOffset= characterStyles characters constructor contents contents= deSelect deSelect= \
-         duplicate duplicate= end end= firstLineIndent firstLineIndent= getLocalCharOverridesJSON getLocalCharOverridesJSON= \
+         duplicate duplicate= end end= fillColor fillColor= firstLineIndent firstLineIndent= getLocalCharOverridesJSON \
+         getLocalCharOverridesJSON= \
          getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength horizontalScale \
          horizontalScale= insertionPoints insertionPoints= justification justification= kerning kerning= leading leading= \
          leftIndent leftIndent= length length= lines lines= move move= paragraphAttributes paragraphStyles \
          paragraphs parent remove rightIndent rightIndent= rotation rotation= select select= size size= spaceAfter spaceAfter= \
-         spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= textFont textFont= textRanges \
+         spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= strokeColor strokeColor= \
+         strokeWeight strokeWeight= textFont textFont= textRanges \
          textRanges= textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
          verticalScale= words",
     ),
@@ -468,9 +470,9 @@ const INSIDE: &[(&str, &str)] = &[
     ("CharacterAttributes.", "prototype"),
     (
         "CharacterAttributes.prototype.",
-        "autoLeading autoLeading= baselineShift baselineShift= constructor horizontalScale horizontalScale= leading leading= \
-         rotation rotation= size size= strikeThrough strikeThrough= textFont textFont= tracking tracking= typename underline \
-         underline= verticalScale verticalScale=",
+        "autoLeading autoLeading= baselineShift baselineShift= constructor fillColor fillColor= horizontalScale horizontalScale= \
+         leading leading= rotation rotation= size size= strikeThrough strikeThrough= strokeColor strokeColor= strokeWeight \
+         strokeWeight= textFont textFont= tracking tracking= typename underline underline= verticalScale verticalScale=",
     ),
     ("ParagraphAttributes.", "prototype"),
     (
@@ -485,9 +487,9 @@ const INSIDE: &[(&str, &str)] = &[
     ("CharacterStyleAttributes.", "prototype"),
     (
         "CharacterStyleAttributes.prototype.",
-        "autoLeading autoLeading= baselineShift baselineShift= constructor horizontalScale horizontalScale= leading leading= \
-         rotation rotation= size size= strikeThrough strikeThrough= textFont textFont= tracking tracking= typename underline \
-         underline= verticalScale verticalScale=",
+        "autoLeading autoLeading= baselineShift baselineShift= constructor fillColor fillColor= horizontalScale horizontalScale= \
+         leading leading= rotation rotation= size size= strikeThrough strikeThrough= strokeColor strokeColor= strokeWeight \
+         strokeWeight= textFont textFont= tracking tracking= typename underline underline= verticalScale verticalScale=",
     ),
     ("ParagraphStyles.", "prototype"),
     ("ParagraphStyles.prototype.", "add constructor getByName index length parent removeAll typename"),
@@ -523,12 +525,12 @@ const INSIDE: &[(&str, &str)] = &[
         "StoryRange.prototype.",
         "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes \
          characterAttributes= characterOffset characterOffset= characterStyles characterStyles= characters constructor \
-         contents contents= deSelect deSelect= duplicate duplicate= end end= getLocalCharOverridesJSON \
+         contents contents= deSelect deSelect= duplicate duplicate= end end= fillColor fillColor= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength \
          getTextRunLength= horizontalScale horizontalScale= insertionPoints insertionPoints= kerning kerning= leading leading= \
          length length= lines lines= move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
          paragraphs parent remove rotation rotation= select select= size size= start start= story strikeThrough \
-         strikeThrough= textFont textFont= textRanges textRanges= textSelection textSelection= tracking tracking= typename \
+         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textRanges= textSelection textSelection= tracking tracking= typename \
          underline underline= verticalScale verticalScale= words",
     ),
     ("StoryCharacters.", "prototype"),
