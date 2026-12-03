@@ -8930,6 +8930,16 @@ is not a whole number of 0 or more, such as 1.5, -1 or "1" ("`subpath` must be a
 an `anchor` or `segment` in the same way. The document does not change and no undo step is recorded.
 `path.moveAnchor` to the point the anchor is at, and `path.setHandle` to the point the handle is at on an anchor that
 keeps its kind, leave the document as it is and record no undo step.
+On a path with rounded Live Corners, `path.moveAnchor` and `path.moveAnchors` (and the arrow keys) move the uncut corner
+each moved anchor belongs to by the drag delta and cut the corners again at their radii. The corners stay live; a live
+rectangle or polygon becomes a path with live corners. The delta is measured from the drawn anchor, but the recut can
+move that anchor again: a grabbed arc end can finish away from a snap target, and `path.moveAnchor` can leave the drawn
+anchor away from `(x, y)`. When the recut changes the anchor layout, all selected anchors of that path are remapped
+through their uncut outline anchors and its selected segments are cleared. An unchanged layout keeps the selection.
+Anchor edits instead make the shape a plain path when it has no rounded corner, when a live rectangle is sheared or
+unevenly scaled, when an arrow-key nudge's selected curved segments bend or hold their anchors, or when a transform of
+direct-selected anchors is other than a move. A nudge that changes nothing records no undo step and leaves Live Corners
+as they are. These fallbacks edit the drawn anchors rather than recutting the uncut outline.
 `path.setHandle` with `symmetric: true` also places the anchor's other handle opposite the moved one at the same
 length, and the anchor keeps its kind. At an open end, where no segment leaves the anchor on the other side,
 `symmetric` has no effect and the handle moves as it would without it. Both `symmetric` and `independent` default to false, and a call with both true is
@@ -9983,7 +9993,9 @@ the corners holding a Direct-Selected anchor, or every corner of a path selected
 hold no corner is left out. The pop-up has the corner kind, the radius (blank while the picked corners differ) and the
 rounding, Relative or Absolute (`relativeRadii`, which applies to each path as a whole; neither is chosen while the
 paths differ). A path without Live Corners is Absolute: Relative leaves it, an ellipse or a line as it is, with no
-undo step. Editing a path's anchors (for example `path.moveAnchors`) ends its Live Corners, so it is Absolute again.
+undo step. Moving a path's anchors with `path.moveAnchor`, `path.moveAnchors` or the arrow keys keeps Live Corners and
+the radius mode under the rules above. An anchor edit that makes the shape a plain path ends Live Corners and resets
+the radius mode to Absolute.
 With Relative rounding, a radius is
 compared as the fraction it stores (its share of the corner's maximum, at most all of it), so typing the radius
 shown again adds no undo step. The Corner Radius field beside the link sets the same corners. Each change runs one

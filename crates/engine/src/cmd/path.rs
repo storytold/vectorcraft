@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchors",
             [],
             None,
-            "{dx, dy (a move by 0 changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints)} move direct-selected anchors (whole paths if fully selected); refused while an object of a symbol instance's art is selected",
+            "{dx, dy (a move by 0 changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints)} move direct-selected anchors (whole paths if fully selected); with rounded Live Corners, each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target; refused while an object of a symbol instance's art is selected",
             has_selection,
             move_anchors
         ),
@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchor Point",
             [],
             None,
-            "{id, subpath?, anchor, x, y} move one anchor to (x, y), its handles with it",
+            "{id, subpath?, anchor, x, y} move one anchor to (x, y), its handles with it; with rounded Live Corners, the uncut corner moves by the delta from the drawn anchor to (x, y) and is recut at its radius, so the drawn anchor can finish away from (x, y)",
             has_doc,
             move_anchor
         ),
@@ -176,6 +176,34 @@ pub(super) fn path_mut(d: &mut vectorcraft_doc::Document, id: NodeId) -> Result<
     }
 }
 
+/// Transform `anchors` of path `id` by `xf` when the path has cut Live Corners: the anchors of its
+/// uncut outline move (with `interpolate` and a move, as [`move_interpolating_handles`] moves
+/// them) and the corners are cut again with the same radii, so they stay live
+/// ([`vectorcraft_doc::edit_corner_anchors`]). Returns the anchors of the path as drawn to keep
+/// selected and whether their layout changed, or `None` for a path without cut corners.
+fn transform_live_corner_anchors(
+    d: &mut vectorcraft_doc::Document,
+    id: NodeId,
+    anchors: &BTreeSet<AnchorRef>,
+    selected: &BTreeSet<AnchorRef>,
+    xf: vectorcraft_geom::Affine,
+    interpolate: bool,
+) -> Option<(BTreeSet<AnchorRef>, bool)> {
+    let NodeKind::Path { path, live, .. } = &mut d.node_mut(id)?.kind else { return None };
+    let c = xf.as_coeffs();
+    vectorcraft_doc::edit_corner_anchors(path, live, anchors, selected, |base, set| {
+        if interpolate && c[..4] == [1.0, 0.0, 0.0, 1.0] {
+            move_interpolating_handles(base, set, Vec2::new(c[4], c[5]));
+        } else {
+            for &(si, ai) in set {
+                if let Some(a) = base.anchor_mut(si, ai) {
+                    *a = a.transform(xf);
+                }
+            }
+        }
+    })
+}
+
 fn append_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "path.appendAnchor")?.ok_or_else(|| bad("path.appendAnchor", "missing id"))?;
     let a = anchor_from_json(p, "path.appendAnchor")?;
@@ -278,6 +306,13 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
     let st = s.doc()?;
     let mut sel = st.selection.clone();
     let (held, bends) = if bend { held_segments(&st.doc, &mut sel, d) } else { (false, vec![]) };
+    // A path with a curved segment that bends or holds its anchors is edited anchor by anchor, so
+    // the segment indices found above stay valid.
+    let plain: BTreeSet<NodeId> = bends
+        .iter()
+        .map(|b| b.0)
+        .chain(sel.anchors.iter().filter(|(id, set)| st.selection.anchors.get(id) != Some(*set)).map(|(id, _)| *id))
+        .collect();
     // Segments that hold their anchors and don't bend, with nothing else to move, change nothing.
     if held && bends.is_empty() && sel.whole().is_empty() && sel.guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
         return ok();
@@ -286,8 +321,8 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
     // `patterns` (default: General › Transform Pattern Tiles) is on.
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &sel.whole())?, ..Scaling::default() };
     let interpolate = interpolates_handles(s, p, C)?;
-    s.edit(if bends.is_empty() { "Move" } else { "Reshape" }, |doc, _| {
-        transform_selected(doc, &sel, vectorcraft_geom::Affine::translate(d), sc, interpolate)?;
+    s.edit(if bends.is_empty() { "Move" } else { "Reshape" }, |doc, live| {
+        transform_selected(doc, &sel, live, &plain, vectorcraft_geom::Affine::translate(d), sc, interpolate)?;
         for &(id, si, seg) in &bends {
             if let Some(sp) = path_mut(doc, id)?.subpaths.get_mut(si) {
                 sp.nudge_segment(seg, d);
@@ -350,7 +385,7 @@ pub(crate) fn transform_anchors(s: &mut Session, label: &str, xf: vectorcraft_ge
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     s.edit(label, |doc, live| {
-        transform_selected(doc, &sel, xf, sc, interpolate)?;
+        transform_selected(doc, &sel, live, &BTreeSet::new(), xf, sc, interpolate)?;
         Ok(if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf) })
     })
 }
@@ -359,14 +394,41 @@ pub(crate) fn transform_anchors(s: &mut Session, label: &str, xf: vectorcraft_ge
 /// objects selected whole (those with no entry in `sel`'s `anchors`). An object inside
 /// another selected object, such as a path in a selected group, moves once, with that object.
 /// When `xf` is a move and `interpolate` is on, the handles of each segment with one moved end
-/// are re-mapped ([`move_interpolating_handles`]).
-fn transform_selected(doc: &mut Document, sel: &Selection, xf: vectorcraft_geom::Affine, sc: Scaling, interpolate: bool) -> Result<()> {
+/// are re-mapped ([`move_interpolating_handles`]). A path with rounded Live Corners keeps them
+/// ([`transform_live_corner_anchors`]), and `live_sel` follows its anchors when the recut changes
+/// them, except for the paths in `plain`, which are edited anchor by anchor.
+fn transform_selected(
+    doc: &mut Document,
+    sel: &Selection,
+    live_sel: &mut Selection,
+    plain: &BTreeSet<NodeId>,
+    xf: vectorcraft_geom::Affine,
+    sc: Scaling,
+    interpolate: bool,
+) -> Result<()> {
     let ids = super::edit::outermost(doc, sel.objects.clone());
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = vectorcraft_geom::Vec2::new(c[4], c[5]);
     for id in &ids {
         match sel.anchors.get(id) {
+            Some(set)
+                if c[..4] == [1.0, 0.0, 0.0, 1.0]
+                    && !plain.contains(id)
+                    && let Some((keep, changed)) =
+                        transform_live_corner_anchors(doc, *id, set, live_sel.anchors.get(id).unwrap_or(&BTreeSet::new()), xf, interpolate) =>
+            {
+                if changed {
+                    if let Some(selected) = live_sel.anchors.get_mut(id) {
+                        *selected = keep;
+                    }
+                    live_sel.segments.remove(id);
+                }
+                let top = compound_or_self(doc, *id);
+                if let Some(n) = doc.node_mut(top) {
+                    super::object::snap_if_aligned(n);
+                }
+            }
             Some(set) => {
                 let path = path_mut(doc, *id)?;
                 // Only an exact move takes the interpolating path: a near-identity scale or
@@ -798,10 +860,30 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return ok();
     }
-    s.edit("Move", |d, _| {
-        let path = path_mut(d, id)?;
-        let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-        *a = a.transform(vectorcraft_geom::Affine::translate(pos - a.p));
+    s.edit("Move", |d, sel| {
+        let old = d.node(id).and_then(|n| n.path_data()).and_then(|p| p.subpaths.get(si)).and_then(|sp| sp.anchors.get(ai)).map(|a| a.p);
+        let moved = BTreeSet::from([(si, ai)]);
+        let kept = old.and_then(|p0| {
+            transform_live_corner_anchors(
+                d,
+                id,
+                &moved,
+                sel.anchors.get(&id).unwrap_or(&BTreeSet::new()),
+                vectorcraft_geom::Affine::translate(pos - p0),
+                false,
+            )
+        });
+        if let Some((keep, true)) = &kept {
+            if let Some(selected) = sel.anchors.get_mut(&id) {
+                *selected = keep.clone();
+            }
+            sel.segments.remove(&id);
+        }
+        if kept.is_none() {
+            let path = path_mut(d, id)?;
+            let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+            *a = a.transform(vectorcraft_geom::Affine::translate(pos - a.p));
+        }
         // A pixel-aligned path, or the pixel-aligned compound path that holds it, snaps to the
         // pixel grid again.
         let top = compound_or_self(d, id);

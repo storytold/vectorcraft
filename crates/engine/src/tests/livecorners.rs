@@ -1241,3 +1241,153 @@ fn a_double_click_on_a_corner_widget_with_the_selection_tool_asks_for_the_transf
     let asked = double_click(&mut s, "directSelection");
     assert!(matches!(asked.as_slice(), [UiRequest::Dialog(k, _)] if k == vectorcraft_tools::corners::DIALOG), "{asked:?}");
 }
+
+/// Live radii of every corner of path `id`, or `None` when it has no Live Corners left.
+fn live_radii(s: &Session, id: NodeId) -> Option<Vec<f64>> {
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    let lc = LiveCorners::of(n)?;
+    let all = lc.all();
+    Some(all.iter().map(|k| lc.drawn_radius(*k)).collect())
+}
+
+/// #10545: moving an anchor of a rounded rectangle moves its corner and keeps every corner live
+/// at its radius, in one undo step.
+#[test]
+fn moving_an_anchor_keeps_the_corners_live() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 0, "x": 0, "y": 25})).unwrap();
+    assert_eq!(live_radii(&s, id), Some(vec![10.0; 4]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    assert_eq!(n.path_data().unwrap().anchor_count(), 8);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(corners(&s, id), ([10.0; 4], [CornerKind::Round; 4], 8));
+}
+
+/// #10545: dragging direct-selected anchors of a rounded rectangle keeps its corners live, and
+/// the corner they belong to moves by the drag.
+#[test]
+fn dragging_selected_anchors_keeps_the_corners_live() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let before = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    // The two ends of the top-left corner's arc.
+    let arc: Vec<[usize; 2]> = {
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        lc.anchors_of(&BTreeSet::from([0])).into_iter().map(|(si, ai)| [si, ai]).collect()
+    };
+    assert_eq!(arc.len(), 2);
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": arc, "mode": "set"})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": -20, "dy": 0})).unwrap();
+    assert_eq!(live_radii(&s, id), Some(vec![10.0; 4]));
+    let after = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    assert!(after.x0 < before.x0 - 10.0 && (after.x1 - before.x1).abs() < 1e-6, "{before:?} -> {after:?}");
+}
+
+#[test]
+fn moving_an_anchor_of_a_distorted_rectangle_edits_the_drawn_path() {
+    for xf in [Affine::scale_non_uniform(2.0, 1.0), Affine::new([1.0, 0.0, 0.5, 1.0, 10.0, 10.0])] {
+        for command in ["path.moveAnchor", "path.moveAnchors"] {
+            let (mut s, id) = session();
+            let live = LiveShape::Rectangle { w: 50.0, h: 60.0, radii: [10.0; 4], kinds: Default::default(), radii_relative: false, xf };
+            let mut expected = live.to_path();
+            {
+                let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let NodeKind::Path { path, live: slot, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("not a path") };
+                *path = expected.clone();
+                *slot = Some(Box::new(live));
+            }
+            let delta = vectorcraft_geom::Vec2::new(-20.0, 5.0);
+            let a = expected.anchor_mut(0, 0).unwrap();
+            *a = a.transform(Affine::translate(delta));
+            let target = a.p;
+            s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+            let params = if command == "path.moveAnchor" {
+                json!({"id": id.0, "anchor": 0, "x": target.x, "y": target.y})
+            } else {
+                json!({"dx": delta.x, "dy": delta.y, "interpolate": false})
+            };
+            s.execute(command, &params).unwrap();
+            let n = s.doc().unwrap().doc.node(id).unwrap();
+            assert!(n.live_shape().is_none(), "{command}: {xf:?}");
+            assert_eq!(n.path_data().unwrap(), &expected, "{command}: {xf:?}");
+        }
+    }
+}
+
+#[test]
+fn a_recut_remaps_the_whole_anchor_selection() {
+    for command in ["path.moveAnchor", "path.moveAnchors"] {
+        let (mut s, id) = session();
+        run(&mut s, json!({"radius": 10}));
+        let (selected, moved, target, sources) = {
+            let n = s.doc().unwrap().doc.node(id).unwrap();
+            let lc = LiveCorners::of(n).unwrap();
+            let selected: BTreeSet<_> = [0, 2].into_iter().map(|k| *lc.anchors_of(&BTreeSet::from([k])).first().unwrap()).collect();
+            let moved = *lc.anchors_of(&BTreeSet::from([0])).first().unwrap();
+            let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + vectorcraft_geom::Vec2::new(50.0, 30.0);
+            (selected, moved, target, lc.sources().to_vec())
+        };
+        s.doc_mut().unwrap().selection.anchors.insert(id, selected);
+        s.doc_mut().unwrap().selection.segments.insert(id, BTreeSet::from([(0, 0)]));
+        let before = s.doc().unwrap().selection.clone();
+        let params = if command == "path.moveAnchor" {
+            json!({"id": id.0, "subpath": moved.0, "anchor": moved.1, "x": target.x, "y": target.y})
+        } else {
+            json!({"dx": 50, "dy": 30, "interpolate": false})
+        };
+        s.execute(command, &params).unwrap();
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        assert_ne!(lc.sources(), sources, "{command}: the corner becomes straight");
+        assert_eq!(selected_anchors(&s, id), Some(lc.anchors_of(&BTreeSet::from([0, 2]))), "{command}");
+        assert!(!s.doc().unwrap().selection.segments.contains_key(&id), "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection, before, "{command}");
+    }
+}
+
+#[test]
+fn a_recut_clears_segments_even_when_selected_anchor_indices_stay_the_same() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let (selected, moved, target, sources) = {
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        let lc = LiveCorners::of(n).unwrap();
+        let selected = lc.anchors_of(&BTreeSet::from([1]));
+        let moved = *lc.anchors_of(&BTreeSet::from([2])).first().unwrap();
+        let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + vectorcraft_geom::Vec2::new(-50.0, -30.0);
+        (selected, moved, target, lc.sources().to_vec())
+    };
+    s.doc_mut().unwrap().selection.anchors.insert(id, selected.clone());
+    s.doc_mut().unwrap().selection.segments.insert(id, BTreeSet::from([(0, 1)]));
+    s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": moved.1, "x": target.x, "y": target.y})).unwrap();
+    let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert_ne!(lc.sources(), sources);
+    assert_eq!(lc.anchors_of(&BTreeSet::from([1])), selected);
+    assert_eq!(selected_anchors(&s, id), Some(selected));
+    assert!(!s.doc().unwrap().selection.segments.contains_key(&id));
+}
+
+#[test]
+fn an_unchanged_corner_layout_keeps_the_selection() {
+    for command in ["path.moveAnchor", "path.moveAnchors"] {
+        let (mut s, id) = session();
+        run(&mut s, json!({"radius": 10}));
+        s.doc_mut().unwrap().selection.anchors.insert(id, anchors(&[0, 1, 2]));
+        s.doc_mut().unwrap().selection.segments.insert(id, BTreeSet::from([(0, 1)]));
+        let before = s.doc().unwrap().selection.clone();
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        let sources = LiveCorners::of(n).unwrap().sources().to_vec();
+        let target = n.path_data().unwrap().subpaths[0].anchors[4].p + vectorcraft_geom::Vec2::new(-20.0, 0.0);
+        let params = if command == "path.moveAnchor" {
+            json!({"id": id.0, "anchor": 4, "x": target.x, "y": target.y})
+        } else {
+            json!({"dx": -20, "dy": 0, "interpolate": false})
+        };
+        s.execute(command, &params).unwrap();
+        assert_eq!(LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().sources(), sources);
+        assert_eq!(s.doc().unwrap().selection, before, "{command}");
+    }
+}
