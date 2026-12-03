@@ -1289,6 +1289,7 @@ fn board_set_safe_areas(h: &Host, a: &[Data]) -> Answer {
 fn board_remove(h: &Host, a: &[Data]) -> Answer {
     let (b, i) = this_board(h, a)?;
     on_doc(h, b.doc.uid, true, |h| command(h, "artboard.delete", &json!({"index": i})))?;
+    follow_active_board(h, b.doc.uid);
     Ok(Data::Undefined)
 }
 
@@ -1401,6 +1402,7 @@ fn add_board(h: &Host, a: &[Data], at: Option<&Data>) -> Answer {
             st.doc.artboards.get(to.unwrap_or(index)).map(|ab| ab.id).ok_or_else(|| HostError::Error("the artboard was not made".into()))
         })
     })?;
+    follow_active_board(h, doc.uid);
     Ok(board_ref(h, doc.uid, id))
 }
 
@@ -1423,7 +1425,21 @@ fn boards_remove(h: &Host, a: &[Data]) -> Answer {
     let len = with_doc(h, doc, |_, st| st.doc.artboards.len());
     let i = board_index_arg(arg(a, 1), len, "index")?;
     on_doc(h, doc.uid, true, |h| command(h, "artboard.delete", &json!({"index": i})))?;
+    follow_active_board(h, doc.uid);
     Ok(Data::Undefined)
+}
+
+/// After the script adds or removes an artboard in document `uid`, the steps `app.doScript` plays
+/// act on the document's active artboard by id, at the index the run's report gives it, as after
+/// `setActiveArtboardIndex`, until the document is reverted.
+fn follow_active_board(h: &Host, uid: u64) {
+    let reverts = reverts_of(h, uid);
+    let mut chosen = h.dom.chosen_artboards.borrow_mut();
+    if let Some((_, generation)) = chosen.iter_mut().find(|(u, _)| *u == uid) {
+        *generation = reverts;
+    } else {
+        chosen.push((uid, reverts));
+    }
 }
 
 fn boards_active(h: &Host, a: &[Data]) -> Answer {
@@ -1444,15 +1460,7 @@ fn boards_set_active(h: &Host, a: &[Data]) -> Answer {
         let st = s.document_mut(doc.uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
         st.active_artboard = st.doc.artboards.get(i).map(|ab| ab.id);
     }
-    {
-        let mut chosen = h.dom.chosen_artboards.borrow_mut();
-        let reverts = reverts_of(h, doc.uid);
-        if let Some((_, generation)) = chosen.iter_mut().find(|(uid, _)| *uid == doc.uid) {
-            *generation = reverts;
-        } else {
-            chosen.push((doc.uid, reverts));
-        }
-    }
+    follow_active_board(h, doc.uid);
     // A document made during the run has no index from the start of the run, so the first choice
     // records one; an artboard inserted before it later still puts it in the report.
     if !h.dom.boards_at_start.iter().any(|(uid, _)| *uid == doc.uid) {

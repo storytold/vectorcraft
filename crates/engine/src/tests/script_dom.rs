@@ -2334,6 +2334,11 @@ fn scoped_remove_all_refuses_art_on_a_locked_artboard() {
     lock(&mut s, true);
     let before = format!("{:?}", s.active().unwrap().doc.layers);
     let steps = undo_steps(&s);
+    // The lengths are read inside the run, after the refusal is caught, so a delete that ran before
+    // the refusal shows here even though a failed run would put the tree back.
+    let lengths = "vc.log([d.pageItems.length, d.layers[0].pageItems.length, d.groupItems.length, d.groupItems.length && d.groupItems[0].pageItems.length, \
+                   d.compoundPathItems.length]);";
+    let counts = log(&mut s, &format!("var d = app.activeDocument; {lengths}"));
     for scope in [
         "app.activeDocument.layers[0].pageItems",
         "app.activeDocument.layers[0].groupItems",
@@ -2342,8 +2347,13 @@ fn scoped_remove_all_refuses_art_on_a_locked_artboard() {
         "app.activeDocument.layers[0].compoundPathItems",
         "app.activeDocument.compoundPathItems",
     ] {
-        let err = failure(&mut s, &format!("{scope}.removeAll();"));
+        let out = log(
+            &mut s,
+            &format!("var d = app.activeDocument; try {{ {scope}.removeAll(); vc.log('ok'); }} catch (e) {{ vc.log(e.message); }} {lengths}"),
+        );
+        let err = out[0].as_str().unwrap_or_default();
         assert!(err.contains("cannot delete objects on a locked artboard"), "{scope}: {err}");
+        assert_eq!(out[1..], counts[..], "{scope}: nothing is deleted before the refusal");
         assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before, "{scope}");
         assert_eq!(undo_steps(&s), steps, "{scope}");
     }

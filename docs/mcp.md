@@ -3284,7 +3284,8 @@ through `$`:
   `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`.
   `clipped` runs `layer.clippingMask.toggle`. `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
   has `length`, `[i]`, `index(key)`, `getByName(name)`, `add(artboardRect)` (runs `artboard.new` and returns
-  the new artboard), `insert(artboardRect, index)` (runs `artboard.new` and `artboard.reorder`, returns nothing;
+  the new artboard), `insert(artboardRect, index)` (runs `artboard.new`, and `artboard.reorder` only when the new artboard is not
+  already at `index`, so an index equal to the length appends it; returns nothing;
   read `artboards[index]` afterward), `remove(index)` (runs
   `artboard.delete`), `getActiveArtboardIndex()` and `setActiveArtboardIndex(index)`. An `Artboard`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Artboard/) has `typename`, `parent`, `artboardRect`, `name`,
@@ -3914,12 +3915,13 @@ through `$`:
   steps. A step that acts on the active artboard (Paste in Place, in Front and in Back, Align, Distribute Objects and
   Distribute Spacing to the artboard, Select › All on Active Artboard, Edit Symbol, Fit to Artwork Bounds and Fit to
   Selected Art) and does not name one acts on the active document's active artboard. Once the script has called
-  `setActiveArtboardIndex` on that document, it is the artboard the script chose while that artboard exists. If it
-  has been deleted, playback uses the same fallback as `getActiveArtboardIndex()`, script coordinates and the view:
-  the saved active artboard if it still exists, otherwise index 0. File > Revert discards the script's stored choice.
-  If the script has not chosen an artboard on that document since its last revert, the step uses the index of its active artboard
-  as the run started: after the script deletes artboards, the artboard now at that index, or the last one past the
-  end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
+  `setActiveArtboardIndex` on that document, or added, inserted or removed one of its artboards through `artboards`
+  or `Artboard.remove()`, it is the artboard `getActiveArtboardIndex()` gives: the artboard the script chose while
+  that artboard exists, otherwise the same fallback as script coordinates and the view use (the saved active artboard
+  if it still exists, otherwise index 0). An undo inside the run that puts artboards back moves it with them. File >
+  Revert discards the script's stored choice. Otherwise the step uses the index of the document's active artboard as
+  the run started: after steps or commands such as `artboard.delete` delete artboards, the artboard now at that index,
+  or the last one past the end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
   Artwork Bounds step act on those instead, as in the panel's playback. A step of a recorded `command.batch` step that
   names its `artboard` acts on that artboard, or the last one past the end, as `command.batch` gives it. VectorCraft's
   own rules: the action and its set are matched by their exact names, and a name that matches no action or more than
@@ -8277,7 +8279,7 @@ and `layerRows`, the rows highlighted in the panel.
   `layer.selectAll {id}` and then `layer.setCurrent {id}`.
 - **Eye and lock**: `layer.setProps {ids?, visible?, locked?, name?}` for any rows, plus Layer Options for layers:
   `template` (also locks the layer and dims its images to 50% unless given), `printable`, `preview` (off: the layer
-  draws and is clicked in outline, Ctrl/Cmd-click its eye), `dimImages` (0–100, or false) and `color` (an index 0–26,
+  draws and is clicked in outline, Ctrl/Cmd-click its eye), `dimImages` (0–100, true for 50, or false) and `color` (an index 0–26,
   `#rrggbb` or a preset name; a hex color with an alpha part, `#rrggbbaa` or `#rgba`, is an error, and so it is in
   `layer.new` and `layer.newSublayer`). Several rows change in one undo step (a drag down the eye or lock column).
   When every row already has every option given, the call records no undo step.

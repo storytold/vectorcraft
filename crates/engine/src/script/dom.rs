@@ -238,7 +238,8 @@ pub(super) struct State {
     layers: RefCell<Vec<layers::LayerList>>,
     /// The uids of the documents whose active artboard `setActiveArtboardIndex` changed.
     pub(super) active_artboards: RefCell<Vec<u64>>,
-    /// Each document's uid and revert generation when `setActiveArtboardIndex` last chose it.
+    /// Each document's uid and revert generation when `setActiveArtboardIndex` last chose its active
+    /// artboard, or the script last added or removed one of its artboards.
     pub(super) chosen_artboards: RefCell<Vec<(u64, u64)>>,
     /// Each open document's uid and the index of its active artboard when the run started.
     pub(super) boards_at_start: Vec<(u64, usize)>,
