@@ -481,16 +481,35 @@ pub(crate) fn dialog_method(app: &mut VectorcraftApp, ctx: &egui::Context, metho
     Some(if confirm { press(app, ctx) } else { Ok(listed(app)) })
 }
 
+/// Whether the dialog's `tab` (its `tab` field: `find`, `replace` or `goTo`) shows the button
+/// `action` presses, enabled. Every tab shows Done. The Find tab shows Find Next, and the Replace tab
+/// shows Find Next, Replace, Replace & Find and Replace All. The Go To tab shows no Find Next: its
+/// first button is Go To, which stays disabled while the dialog has no go-to kinds.
+fn shown_on(tab: &str, action: &str) -> bool {
+    match action {
+        "done" => true,
+        "find" => matches!(tab, "find" | "replace"),
+        _ => tab == "replace",
+    }
+}
+
 /// Presses the button the `action` field names, as a click on it does, and leaves `action` at
 /// `find`. Replace and Replace & Find find a match when Find Next has reached none with the Find
 /// text and the switches as they are now. Done closes the dialog → the dialog as listed, or null
-/// once closed; a refusal is the dialog's message and the error. With an empty Find text every
-/// button but Done runs nothing, as a click does: the press is an error that leaves the message and
-/// `action` as they were.
+/// once closed; a refusal is the dialog's message and the error. A button the open tab does not
+/// show ([`shown_on`]) and, with an empty Find text, every button but Done run nothing, as a click
+/// cannot press them: the press is an error that leaves the document, the message and `action` as
+/// they were.
 fn press(app: &mut VectorcraftApp, ctx: &egui::Context) -> Result<Value, String> {
     let action = app.ui.find_action.clone().unwrap_or_else(|| "find".into());
     let dialogs = app.dialogs().ok_or("no window")?;
-    let form = dialogs.with(|host| host.get::<FindReplaceDialog>().map(form)).ok_or("no hosted dialog is open")?;
+    let (form, tab) = dialogs
+        .with(|host| host.get::<FindReplaceDialog>().map(|d| (form(d), d.json_fields().and_then(|f| f["tab"].as_str().map(str::to_string)))))
+        .ok_or("no hosted dialog is open")?;
+    let tab = tab.unwrap_or_default();
+    if !shown_on(&tab, &action) {
+        return Err(format!("the {tab} tab has no button for `action` {action}"));
+    }
     if action == "done" {
         app.ui.find_action = None;
         dialogs.with(|host| host.cancel::<FindReplaceDialog>(ctx));

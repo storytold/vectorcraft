@@ -222,6 +222,40 @@ fn a_confirm_with_no_find_text_presses_nothing() {
     assert!(!is_open(&p));
 }
 
+/// A confirm presses only a button the open tab shows enabled: on the Find tab the Replace buttons
+/// and on the Go To tab Find Next are refused, naming the tab, and the text, the undo steps, the
+/// message and `action` stay as they were. Find Next runs on the Find tab, and Done closes the
+/// dialog from the Go To tab.
+#[test]
+fn a_confirm_presses_only_a_button_the_tab_shows() {
+    let (app, ids) = app_with(&["cat cat"]);
+    let mut p = Panel::new(app, draw);
+    choose(&p);
+    p.frame();
+    let fields = json!([{"field": "find", "value": "cat"}, {"field": "replace", "value": "dog"}, {"field": "tab", "value": "find"}]);
+    control(&p, "ui.dialog.set", json!({"dialog": "top", "fields": fields})).unwrap();
+    let (before, said) = (undo_steps(&p), message(&p));
+    for action in ["replace", "replaceFind", "replaceAll"] {
+        set_action(&p, action);
+        let r = control(&p, "ui.dialog.confirm", json!({}));
+        assert_eq!(r, Err(format!("the find tab has no button for `action` {action}")), "{action}");
+        assert_eq!((plain(&p, ids[0]), undo_steps(&p), message(&p)), ("cat cat".to_string(), before, said.clone()), "{action}");
+        assert_eq!(listed_action(&p), json!(action));
+    }
+    set_action(&p, "find");
+    control(&p, "ui.dialog.confirm", json!({})).unwrap();
+    assert_eq!(matched(&p), Some((ids[0], 0, 3)), "Find Next is on the Find tab");
+
+    control(&p, "ui.dialog.set", json!({"dialog": "top", "field": "tab", "value": "goTo"})).unwrap();
+    let (at, said) = (from(&p), message(&p));
+    let r = control(&p, "ui.dialog.confirm", json!({}));
+    assert_eq!(r, Err("the goTo tab has no button for `action` find".to_string()));
+    assert_eq!((from(&p), message(&p), listed_action(&p)), (at, said, json!("find")));
+    set_action(&p, "done");
+    assert_eq!(control(&p, "ui.dialog.confirm", json!({})), Ok(Value::Null));
+    assert!(!is_open(&p));
+}
+
 /// `fields` given with `field` or `value` is refused, as the host refuses it, even when the list
 /// holds only `action`; nothing is set.
 #[test]
