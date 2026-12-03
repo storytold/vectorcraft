@@ -588,6 +588,9 @@ impl<'a> Walk<'a> {
             clip_tests: 0,
             warnings: vec![],
             nest: 0,
+            #[cfg(test)]
+            symbol_nodes: crate::expansion_test::initial_used(),
+            #[cfg(not(test))]
             symbol_nodes: 0,
             generated: 0,
             scratch: None,
@@ -740,7 +743,6 @@ impl<'a> Walk<'a> {
             }
             Some(None) => {}
             None => {
-                self.symbol_nodes = vectorcraft_doc::MAX_SYMBOL_NODES;
                 self.warn(SYMBOLS_LEFT_OUT);
             }
         }

@@ -118,6 +118,20 @@ fn pdf_page_footer_ok_opens_the_chosen_range() {
 }
 
 #[test]
+fn confirming_a_desktop_pdf_import_queues_the_read_and_closes_the_dialog() {
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        io::open_bytes(&mut app, "three.pdf", &three_pages(), Some("three.pdf".into())).unwrap();
+        set(&mut app, "allPages", json!(false));
+        set(&mut app, "range", json!("2-3"));
+        confirm(&mut app).unwrap();
+        assert!(!is_open(&app));
+        assert_eq!(app.opening.pending.len(), 1);
+        assert_eq!(app.opening.pending[0].path, "three.pdf");
+    });
+}
+
+#[test]
 fn opening_a_multi_page_pdf_asks_for_the_pages() {
     let mut app = app();
     io::open_bytes(&mut app, "three.pdf", &three_pages(), Some("/tmp/three.pdf".into())).unwrap();
@@ -395,6 +409,52 @@ fn opening_an_ai_with_editing_data_reads_it_without_asking() {
     assert!(!is_open(&app));
 }
 
+/// A PDF with editing data opens on its trim boxes when no box is named. Opening one, Crop To starts
+/// on Trim Box, also once a password unlocks it, and OK with it left so names no box: the pages open
+/// on their trim boxes, as without the dialog. Picking Crop Box opens the crop boxes, and a place
+/// starts on Crop Box.
+#[test]
+fn opening_a_pdf_with_editing_data_keeps_its_trim_boxes_unless_a_box_is_picked() {
+    let trimmed = |password: Option<&str>| {
+        let mut first = PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f");
+        first.entries = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into();
+        first.trim = Some([10.0, 10.0, 90.0, 90.0]);
+        let mut second = PdfPage::new(200.0, 100.0, "1 0 0 rg 0 0 30 30 re f");
+        second.trim = Some([10.0, 10.0, 190.0, 90.0]);
+        pdf(&[first, second], password)
+    };
+    let mut app = app();
+    assert!(import_pdf::offer(&mut app, "two.pdf", &trimmed(None), None, None));
+    assert_eq!(field(&app, "cropTo"), "trim");
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [80.0, 180.0], "the trim boxes");
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "two.pdf", &trimmed(None), None, None));
+    set(&mut app, "cropTo", json!("crop"));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [100.0, 200.0], "an explicit crop box");
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "locked.pdf", &trimmed(Some("pw")), None, None));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "cropTo")), (json!(false), json!("trim")), "unlocked");
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "locked.pdf", &trimmed(Some("pw")), None, None));
+    set(&mut app, "cropTo", json!("media"));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    set(&mut app, "cropTo", json!("crop"));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [100.0, 200.0]);
+
+    let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "two.pdf", &trimmed(None), None, Some(&json!({}))));
+    assert_eq!(field(&app, "cropTo"), "crop", "a place");
+}
+
 /// A `.ai` whose editing data can't be read asks nothing either, and every page opens from the PDF
 /// part. Asking at that point is #6134.
 #[test]
@@ -493,7 +553,7 @@ fn a_pdf_opened_without_the_dialog_takes_the_pdf_text_preference() {
     io::open_document(&mut app, "one.pdf", &one, None, &json!({"textAs": "text"})).unwrap();
     opened(&mut app);
     assert_eq!(type_objects(&app), 1, "an open that gives textAs keeps it");
-    let p = import_pdf::with_preferred_text_as(&app, "one.ai", &one, &serde_json::Value::Null);
+    let p = import_pdf::with_preferred_text_as(&app, "one.ai", &one, serde_json::Value::Null);
     assert!(p.is_null(), "a .ai file opens as it says: {p}");
     // In the dialog too, a .ai file starts from Editable, and its choice is not kept for PDFs.
     assert!(import_pdf::offer(&mut app, "two.ai", &two_pages(false, None), None, None));
@@ -677,4 +737,30 @@ fn an_empty_password_still_asks_for_the_password() {
     let p = json!({"name": "locked.pdf", "dataBase64": data, "password": "pw"});
     assert!(!import_pdf::offer_place_password(&mut app, &p), "a given password is placed with");
     assert!(!is_open(&app));
+}
+
+/// A page number the Page field refuses when Tab leaves it goes back to the page shown before the edit, and OK places
+/// that page.
+#[test]
+fn a_page_the_field_refuses_on_tab_places_the_page_it_restores() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Key, Modifiers};
+
+    let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1000.0, 800.0));
+    place(&mut panel.app(), &three_pages(), json!({"at": [100, 120], "link": false})).unwrap();
+    panel.frame();
+    panel.click("Page");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("2");
+    assert_eq!(field(&panel.app(), "page"), 2);
+    panel.type_text("*");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert!(is_open(&panel.app()));
+    assert_eq!(field(&panel.app(), "page"), 1, "the refused text restores the page from before the edit");
+    panel.click("OK");
+    panel.frame();
+    assert!(!is_open(&panel.app()));
+    let (_, bounds) = placed(&panel.app());
+    assert_eq!((bounds.width(), bounds.height()), (100.0, 100.0), "the first page is placed");
 }

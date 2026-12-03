@@ -10,16 +10,35 @@ pub struct Interaction {
     pub doc: Arc<Document>,
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
+    pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
+    /// The document's [`crate::DocState::revision`] when the interaction began. The previews change the document's
+    /// revision, and this value stays the same until the interaction ends.
+    pub revision: u64,
     pub preview: Option<(String, Value)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
     pub(crate) tool: bool,
+    /// A tool began or joined this interaction through `Action::Begin`.
+    pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// A preview of the interaction gave `defaultsOnly: true`: every later preview and a cancel put
     /// `paint` back, whichever preview is the latest.
     pub(crate) used_defaults_only: bool,
+    /// A Flood Fill Artboards preview ran: a cancel puts `paint` back and does not take the
+    /// selection's appearance as the new-art paints.
+    pub(crate) preserve_paint_on_cancel: bool,
+    /// The preview inherited new-art paints from a selection absent at interaction start: the
+    /// new-art paints from before that, which the next preview starts from.
+    pub(crate) inherited_preview_paint: Option<vectorcraft_tools::PaintDefaults>,
+    /// A successful preview started from `inherited_preview_paint`: the new-art paints changed
+    /// during the interaction, so a cancel, or a commit after a failed preview, puts `paint` back.
+    pub(crate) inherited_preview_paint_used: bool,
+    /// The new-art paints before the successful previews that built on each other, with the
+    /// changes made outside the previews, and the paints the last of them left. A failed preview
+    /// puts back the first where a field still holds what the previews left.
+    pub(crate) last_preview_paint: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
     /// An accepted batch preview uses these final paints after changing the document color mode.
     pub(crate) preview_paint: Option<vectorcraft_tools::PaintDefaults>,
     /// Conversion of new-art paints waits until a color-mode preview is accepted.
@@ -50,6 +69,19 @@ pub struct Interaction {
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
     pub keep_on_switch: bool,
+}
+
+impl Interaction {
+    /// The active tool began it (a drag).
+    pub fn by_tool(&self) -> bool {
+        self.tool
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreviewAppearanceItem {
+    pub(crate) before: Option<crate::cmd::appearance::ActiveItem>,
+    pub(crate) after: Option<crate::cmd::appearance::ActiveItem>,
 }
 
 /// An interaction that a command from outside the tool set aside while it runs

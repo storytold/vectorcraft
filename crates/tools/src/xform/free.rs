@@ -14,7 +14,7 @@ use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag};
-use crate::guides::{PointSnap, Targets};
+use crate::guides::PointSnap;
 use crate::select::{handle_cursor, matrix_json, screen_handle, selection_box};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -273,7 +273,7 @@ impl Tool for FreeTransformTool {
                 self.drag = None;
                 let Some(bx) = selection_box(cx) else { return vec![] };
                 if let Some(op) = self.classify(cx, &bx, p, ev.mods) {
-                    self.targets = op.handle().is_some().then(|| PointSnap::scaling(cx, || Targets::for_scale(cx)));
+                    self.targets = op.handle().is_some().then(|| PointSnap::scaling_selection(cx));
                     self.drag = Some(Drag { op, bx, start: p, began: false });
                 }
                 vec![]
@@ -452,6 +452,38 @@ mod tests {
         let r = matrix(&t.pointer(&cx, &ev(PointerKind::Drag, 213.0, 150.0))).transform_rect_bbox(Rect::new(100.0, 100.0, 200.0, 200.0));
         assert!((r.x1 - 216.0).abs() < 1e-9 && (r.x0 - 100.0).abs() < 1e-9, "{r:?}");
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 213.0, 150.0)), vec![Action::Commit]);
+    }
+
+    /// With Use Preview Bounds on, a handle drags the visual box, and Smart Guides line up the
+    /// selection's geometric edge with the other art's geometric edge.
+    #[test]
+    fn handle_drag_lines_up_geometric_edges_with_use_preview_bounds_on() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Node};
+        let mut d = Document::new(1000.0, 1000.0);
+        let l = d.layers[0].id;
+        let mut add = |r: Rect| {
+            let id = d.alloc_id();
+            let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+            d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), wide)).unwrap();
+            id
+        };
+        let a = add(Rect::new(100.0, 100.0, 200.0, 200.0));
+        add(Rect::new(300.0, 100.0, 400.0, 200.0));
+        let s = Selection { objects: vec![a], ..Default::default() };
+        let p = paint();
+        let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
+        // The right edge of the visual box (90 to 210) after a drag of its right-middle handle.
+        let right = |to: f64| {
+            let mut t = FreeTransformTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, 210.0, 150.0));
+            let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            v["matrix"][0].as_f64().unwrap() * 210.0 + v["matrix"][4].as_f64().unwrap()
+        };
+        // The geometric edge 1 pt short of x = 300 lands on it; the visual edge 1 pt past does not.
+        assert!((right(309.0) - 310.0).abs() < 1e-9, "{}", right(309.0));
+        assert!((right(301.0) - 301.0).abs() < 1e-9, "{}", right(301.0));
     }
 
     /// In a view turned 90° the handles' cursors turn with the view.

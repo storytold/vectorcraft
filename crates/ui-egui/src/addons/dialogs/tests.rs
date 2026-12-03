@@ -87,6 +87,13 @@ fn select_two_rects(app: &mut VectorcraftApp) {
     app.run("select.all", json!({})).unwrap();
 }
 
+/// Two filled rectangles, both selected.
+fn two_rects_filled() -> VectorcraftApp {
+    let mut app = two_rects();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    app
+}
+
 fn two_drawings() -> VectorcraftApp {
     let mut app = two_rects();
     app.run("file.new", json!({"width": 700, "height": 500})).unwrap();
@@ -176,10 +183,10 @@ fn rows() -> Vec<Row> {
         },
         Row {
             group: "Path Precision Tools",
-            label: "Smooth Bridge…",
+            label: "Common Tangents…",
             setup: two_circles,
             refused: Vec::new,
-            values: || vec![("keepOriginals", json!(true))],
+            values: || vec![("tangents", json!("external")), ("sides", json!("curved")), ("keepOriginals", json!(true))],
             check: |app| assert_eq!(count(app), 3, "the circles and the outline above them"),
         },
         Row {
@@ -220,6 +227,20 @@ fn rows() -> Vec<Row> {
                 });
                 let label = label.expect("Ink's label");
                 assert!(label.contains("#123456") && label.contains("C="), "{label}");
+            },
+        },
+        Row {
+            group: "Color Effects",
+            label: "Randomize Fill Colors…",
+            setup: two_rects_filled,
+            refused: || vec![("scheme", json!("gray")), ("min", json!(80)), ("max", json!(20))],
+            values: || vec![("min", json!(40)), ("max", json!(60))],
+            check: |app| {
+                for i in 0..2 {
+                    let fill = app.session.doc().unwrap().doc.layers[0].children().unwrap()[i].appearance.fill_paint();
+                    let Some(vectorcraft_color::Color::Gray { k }) = fill.color() else { panic!("not a gray: {fill:?}") };
+                    assert!((0.4..=0.6).contains(&k), "{k}");
+                }
             },
         },
     ]
@@ -338,6 +359,40 @@ fn an_add_on_confirmation_does_not_edit_another_drawing_before_the_pump() {
     assert_eq!(app.session.active_index(), Some(1));
     activate(&mut app, 0);
     assert_eq!((x0(&app, 1), undo_len(&app)), (100.0, source_undo));
+}
+
+/// Saves the two rectangles of [`two_rects`] to a file in the returned directory, so File › Revert has a copy to restore.
+fn two_saved_rects(tag: &str) -> (VectorcraftApp, vectorcraft_testkit::TempDir) {
+    let mut app = two_rects();
+    let dir = vectorcraft_testkit::TempDir::new(tag);
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+    (app, dir)
+}
+
+#[test]
+fn an_add_on_draft_from_before_file_revert_leaves_the_restored_drawing_alone() {
+    let (mut app, _dir) = two_saved_rects("addon-revert");
+    open_item(&mut app, "Arrange Tools", "Arrange in Grid…");
+    let id = dialog_id(&app);
+    set(&app, id, "layout", json!("row"));
+    set(&app, id, "preview", json!(true));
+    frame(&mut app);
+    assert_eq!(x0(&app, 1), 30.0, "previewed before the revert");
+
+    app.run("file.revert", json!({"confirmed": true})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let restored = app.session.doc().unwrap().doc.clone();
+    let undo = undo_len(&app);
+    frame(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, restored, "the draft does not preview on the restored drawing");
+    assert!(!app.session.in_interaction());
+    assert!(confirm(&app, id));
+    frame(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, restored, "OK leaves the restored drawing unchanged");
+    assert_eq!(undo_len(&app), undo, "OK records no undo step");
+    assert_eq!(app.ui.status, "The document was reverted. Reopen this dialog to continue.");
 }
 
 #[test]

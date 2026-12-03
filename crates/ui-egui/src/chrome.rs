@@ -5,12 +5,13 @@ use std::cell::RefCell;
 
 use craft::behavior::IconId;
 use craft::menu::MenuBarUi;
+use craft::theme::ControlSize;
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::contract::{Bind, BodyCx, Gap, Props, Show, ShowContainer};
 use craft::ui::display::Picture;
 use craft::ui::layout_components::Row;
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::windows::WindowHost;
+use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::{Frame, Title, TitleBar};
 use craft::ui::style::{SurfaceKind, Variant};
 use egui::Ui;
@@ -101,8 +102,9 @@ fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     }
     let mut home = menus::home_showing(app);
     let before = home;
-    // The title bar's Home has no rule after it, as an options bar's `BarHome` does.
-    ToggleButton::new(tl!("Home"), Bind::bound(&mut home)).icon(IconSpec::svg(IconId::new("home"))).icon_only().show(ui);
+    // The title bar's Home has no rule after it, as an options bar's `BarHome` does. It is a small control: its square
+    // and glyph take the small sizes (`size.control.sm`, `size.icon.glyph_sm`).
+    ToggleButton::new(tl!("Home"), Bind::bound(&mut home)).icon(IconSpec::svg(IconId::new("home"))).icon_only().size(ControlSize::Sm).show(ui);
     if home != before {
         app.run("app.home", json!({})).ok();
     }
@@ -142,11 +144,18 @@ pub fn app_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut VectorcraftApp) {
     let end = |ui: &mut Ui, _: &mut BodyCx<'_>| trailing(ui, &mut app.borrow_mut());
     // A nightly's window and Dock entry carry its own name, so they never read as the stable app's.
     let title = if crate::os_window::stable_services_allowed() { tl!("VectorCraft") } else { crate::os_window::name() };
-    let _ = if titled {
+    let out = if titled {
         TitleBar::new().surface(SurfaceKind::Background).show_titled(ui, Title::new(title), start, end)
     } else {
         TitleBar::new().surface(SurfaceKind::Background).show_fitted(ui, start, end)
     };
+    // The title bar reports a caption Close click in its output and never acts on it. The window host sends the close,
+    // and a close of the main window goes through the app's close guard, so the unsaved-changes prompt runs as it does
+    // for an OS close.
+    if out.close_requested {
+        let ctx = ui.ctx().clone();
+        WindowHost::of(&ctx).act(ctx.viewport_id(), WindowAction::Close);
+    }
 }
 
 /// The OS window title: the active document's name suffixed with the app name (a `*` prefix

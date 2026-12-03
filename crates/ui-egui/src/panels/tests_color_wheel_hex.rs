@@ -120,17 +120,32 @@ fn show_hex_field_is_a_setting_of_the_panel() {
 }
 
 /// An explicit null for any `ui.colorWheel` key keeps that key's value, as leaving the key out does,
-/// and the other keys of the same call still apply.
+/// and the other keys of the same call still apply. `contrastBackground` is the exception: null
+/// unpins the background.
 #[test]
 fn ui_color_wheel_keeps_a_key_given_as_null() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let set = json!({
         "view": "box", "channel": "red", "opacity": true, "hexField": true, "sliders": "oklch",
-        "gamut": true, "harmony": true, "harmonyRule": "triad", "vision": true, "documentColors": true
+        "gamut": true, "harmony": true, "harmonyRule": "triad", "contrast": true, "contrastFor": "largeText",
+        "contrastBackground": null, "vision": true, "documentColors": true
     });
     let all = app.run("ui.colorWheel", set.clone()).unwrap();
     assert_eq!(all, set);
-    for key in ["view", "channel", "opacity", "hexField", "sliders", "gamut", "harmony", "harmonyRule", "vision", "documentColors"] {
+    for key in [
+        "view",
+        "channel",
+        "opacity",
+        "hexField",
+        "sliders",
+        "gamut",
+        "harmony",
+        "harmonyRule",
+        "contrast",
+        "contrastFor",
+        "vision",
+        "documentColors",
+    ] {
         assert_eq!(app.run("ui.colorWheel", json!({ key: null })).unwrap(), all, "{key}: null");
     }
     let got = app.run("ui.colorWheel", json!({"view": null, "channel": "blue", "opacity": null, "hexField": false})).unwrap();
@@ -138,7 +153,8 @@ fn ui_color_wheel_keeps_a_key_given_as_null() {
         got,
         json!({
             "view": "box", "channel": "blue", "opacity": true, "hexField": false, "sliders": "oklch",
-            "gamut": true, "harmony": true, "harmonyRule": "triad", "vision": true, "documentColors": true
+            "gamut": true, "harmony": true, "harmonyRule": "triad", "contrast": true, "contrastFor": "largeText",
+            "contrastBackground": null, "vision": true, "documentColors": true
         })
     );
 }
@@ -436,7 +452,7 @@ fn an_opacity_click_in_one_frame_keeps_its_opacity_over_a_typed_alpha() {
     quick_click(&mut p, rail.rect.center());
     let (hex, opacity) = first_stop(&p);
     assert_eq!(hex, "#336699", "the text applies");
-    assert!(opacity > 0.2 && opacity < 0.8, "the press sets the opacity: {opacity}");
+    assert!((opacity - 0.5).abs() < 0.005, "the press sets the opacity: {opacity}");
 }
 
 /// A press on the opacity slider that takes the focus from an edited field applies the text and

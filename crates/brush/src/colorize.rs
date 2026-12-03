@@ -267,10 +267,13 @@ fn turned(c: &Color, degrees: f32) -> Option<Color> {
     }
 }
 
-/// Replace a solid paint's color with what `adjust` gives for it, dropping its swatch link.
+/// Replace a solid paint's color with what `adjust` gives for it, dropping its swatch link. A
+/// color that comes back unchanged (an amount too small to move its components) keeps the paint
+/// and its link.
 fn recolor_paint(p: &mut Paint, adjust: &dyn Fn(&Color) -> Option<Color>) {
     if let Paint::Solid { color, .. } = p
         && let Some(c) = adjust(color)
+        && c != *color
     {
         *p = Paint::solid(c);
     }

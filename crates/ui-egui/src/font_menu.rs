@@ -16,7 +16,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use craft::behavior::{EditEvent, Preview};
+use craft::behavior::{EditEvent, EditPolicy, Preview};
 use craft::font_manager::picker::{FamilySet, FilterLayout, FontFilters, FontPicker, FontPickerSettings, FontPreviewSize, FontScript};
 use craft::ui::contract::{Bind, Entry, Show as _};
 use craft::ui::fonts::{FaceBytes, FaceState};
@@ -114,7 +114,7 @@ pub(crate) fn family_picker<'a>(
         .filters(filters)
         .sets(sets)
         .scripts(&FontScript::ALL)
-        .filter_layout(FilterLayout::Chips)
+        .filter_layout(FilterLayout::Toolbar)
 }
 
 /// What one pass of a picker reads of the app, for a host that has no `app` while it draws (a dialog).
@@ -204,7 +204,7 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let styles = FontDb::global().styles(&s.font_family);
     let entries: Vec<Entry<String>> = styles.iter().map(|name| Entry::new(name.clone(), name.clone())).collect();
     let mut shown = s.font_style.clone();
-    Select::new(tl!("Style"), Bind::bound(&mut shown), &entries).show(ui);
+    Select::new(tl!("Style"), Bind::bound(&mut shown).policy(EditPolicy::OnCommit), &entries).show(ui);
     if shown != s.font_style {
         apply_font(app, &s.font_family, Some(&shown), Live::Released);
     }

@@ -56,10 +56,11 @@ use crate::panel_drag::PanelDrag;
 /// A style of the panel: its name, which is unique in a document.
 pub(crate) type StyleKey = String;
 
-/// A document's graphic style dragged out to the canvas.
+/// A document's graphic style dragged out to the canvas. `reverts` identifies the contents it came from.
 #[derive(Clone, Debug)]
 pub(crate) struct StyleDrag {
     pub(crate) document: u64,
+    pub(crate) reverts: u64,
     pub(crate) name: StyleKey,
 }
 
@@ -481,8 +482,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (alt, linked) = (alt_held(ui), app.session.selection_graphic_style().is_some());
     let thumbs = style_thumbs(app, &doc, &looks, panel.preview);
     let source = style_source(thumbs);
-    // The browser's own state (an open rename field, the scroll position) is kept per document.
-    let browser_id = ui.make_persistent_id(("graphic-styles-browser", uid));
+    // The browser's own state (an open rename field, the scroll position) is kept per document contents: a style
+    // dragged from contents File › Revert replaced is not this list's.
+    let browser_id = ui.make_persistent_id(("graphic-styles-browser", uid, reverts));
     let list = PresetBrowser::<StyleKey>::list_id(browser_id);
     let takes_object = move |drag: &PanelDrag, _: &DropAt<StyleKey>| dropped_object(drag, uid, reverts).is_some();
     // A style dragged from this panel's list.
@@ -524,16 +526,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     .selection(Bind::bound(&mut panel.selection))
                     .view_lock(view.preset_view())
                     .reorder(PresetReorder::items())
-                    .drag_payload(move |drag: &ListDrag<StyleKey>| Some(StyleDrag { document: uid, name: drag.grabbed.clone() }))
+                    .drag_payload(move |drag: &ListDrag<StyleKey>| Some(StyleDrag { document: uid, reverts, name: drag.grabbed.clone() }))
                     .empty(tl!("Select styled art and click New Graphic Style."))
                     .row_items(items)
                     .tip(|ui, key| large_tip(app, &thumbs, ui, key))
                     .takes_drop(PresetDrop::new::<PanelDrag>(DropPlace::Between, takes_object))
                     .takes_drop(PresetDrop::new::<PanelDrag>(DropPlace::Onto, takes_object))
-                    .takes_drop(PresetDrop::new::<ListDrag<StyleKey>>(
-                        DropPlace::Onto,
-                        |drag, at| matches!(at, DropAt::Onto(name) if !drag.keys.contains(name)),
-                    ))
+                    .takes_drop(PresetDrop::new::<ListDrag<StyleKey>>(DropPlace::Onto, move |drag, at| {
+                        ours(drag) && matches!(at, DropAt::Onto(name) if !drag.keys.contains(name))
+                    }))
                     .show(ui)
             })
     };
@@ -871,6 +872,19 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(app.ui.graphic_styles_view == v));
     }
+    let names = [
+        ("new", "New Graphic Style…"),
+        ("duplicate", "Duplicate Graphic Style"),
+        ("merge", "Merge Graphic Styles"),
+        ("delete", "Delete Graphic Style"),
+        ("selectUnused", "Select All Unused"),
+        ("square", "Use Square for Previews"),
+        ("text", "Use Text for Previews"),
+        ("options", "Graphic Style Options…"),
+    ];
+    let rows = names.into_iter().map(|(row, label)| (CommandRef::new(id(row)), label));
+    let views = View::ALL.into_iter().map(|(v, label)| (view_ref(v), label));
+    crate::panels::name_rows(states, rows.chain(views).chain([(override_ref(app), "Override Character Color")]));
 }
 
 /// Run the panel-menu row `id` (an id under `ui.graphicStyles`).
@@ -989,6 +1003,9 @@ impl LibraryKind for GraphicStyleLibraries {
     }
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.style_libraries.path(id).map(str::to_string)
+    }
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        Arc::ptr_eq(a, b)
     }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibStyle>> {
         lib.iter().map(|s| Row { name: &s.style().name, item: Some(s) }).collect()
@@ -1574,9 +1591,10 @@ mod tests {
 
         let mut p = PanelHarness::new(app, appearance_and_styles);
         let hold = |p: &mut PanelHarness| {
-            // The thumbnail is the first part of the object row, at its start.
+            // The thumbnail is the first part of the object row, after the empty disclosure column that lines the row's
+            // label up with the Stroke and Fill labels.
             let row = p.rect("Rectangle: Drop Target");
-            let (from, to) = (row.left_center() + egui::vec2(14.0, 0.0), p.rect("Drop Target").center());
+            let (from, to) = (row.left_center() + egui::vec2(34.0, 0.0), p.rect("Drop Target").center());
             p.drag_hold_between(from, to);
             let carried = drag::active::<PanelDrag>(p.ctx());
             assert!(
@@ -1609,6 +1627,41 @@ mod tests {
         hold(&mut p);
         p.release();
         assert_eq!(names(&p.app()).len(), before.len() + 1, "a thumbnail drag started after the revert still makes a style");
+    }
+
+    /// A style of the list held across File › Revert and released on New Graphic Style duplicates no style of the
+    /// restored contents; the same drag started after the revert still duplicates it.
+    #[test]
+    fn a_style_held_across_file_revert_is_not_dropped_on_the_footer() {
+        use crate::tests::panel_harness::Panel as PanelHarness;
+        use craft::ui::runtime::drag;
+
+        let mut app = app();
+        app.run("graphicStyle.new", json!({"name": "Held"})).unwrap();
+        let folder = vectorcraft_testkit::TempDir::new("graphic-styles-footer-revert");
+        let path = folder.join("drawing.vectorcraft");
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|err| err.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())));
+        app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+        app.run("shape.ellipse", json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap();
+
+        let mut p = PanelHarness::new(app, show);
+        let hold = |p: &mut PanelHarness| {
+            let (from, to) = (p.rect("Held").center(), p.rect("New Graphic Style (Alt-click to name it)").center());
+            p.drag_hold_between(from, to);
+        };
+        hold(&mut p);
+        assert!(drag::mark(p.ctx()).is_some(), "New Graphic Style takes a style of the current contents");
+        p.app().run("file.revert", json!({"confirmed": true})).unwrap();
+        p.frame();
+        let before = names(&p.app());
+        assert!(drag::mark(p.ctx()).is_none(), "New Graphic Style refuses a style of the contents File › Revert replaced");
+        p.release();
+        assert_eq!(names(&p.app()), before, "the stale drop duplicates nothing");
+
+        hold(&mut p);
+        p.release();
+        assert_eq!(names(&p.app()).len(), before.len() + 1, "a drag started after the revert still duplicates the style");
     }
 
     /// A style dropped on another with Alt takes that style's look; on itself it does nothing.
@@ -1703,7 +1756,8 @@ mod tests {
         let app = panel.app();
         let names: Vec<Vec<String>> =
             app.session.documents().iter().map(|st| st.doc.graphic_styles.iter().map(|g| g.name.clone()).collect()).collect();
-        assert!(names.iter().all(|n| n.iter().any(|g| g == "Mine")), "no style is renamed: {names:?}");
+        let kept = names.iter().filter(|n| n.iter().any(|g| g == "Mine")).count();
+        assert_eq!(kept, 2, "both documents keep their style named Mine: {names:?}");
     }
 
     /// The New and Delete buttons name what an Alt-click does, and an Alt-click does it: New asks for a name, Delete

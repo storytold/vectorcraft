@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Direction Handles",
             [],
             None,
-            "{handles: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...], dx, dy, independent?: bool} move several direction handles by (dx, dy) as one undo step; an anchor with one handle listed moves it as path.setHandle does (a smooth anchor turns its other handle in line at its own length), and an anchor with both handles listed moves both and becomes a corner; independent (default false) makes every listed handle's anchor a corner and leaves its other handle; a handle listed twice moves once; an empty list, a missing or unknown path, subpath or anchor, or a which other than \"in\" or \"out\" is refused",
+            "{handles: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...], dx, dy, independent?: bool} move several direction handles by (dx, dy) as one undo step; an anchor with one handle listed moves it as path.setHandle does (a smooth anchor turns its other handle in line at its own length), and an anchor with both handles listed moves both and becomes a corner; independent (default false) makes every listed handle's anchor a corner and leaves its other handle; a handle listed twice moves once; a move by 0, 0 changes only the anchors it makes corners, so a live shape with no such anchor stays live and one with such an anchor becomes a plain path, and with none it changes nothing and records no undo step; an empty list, a missing or unknown path, subpath or anchor, or a which other than \"in\" or \"out\" is refused",
             has_doc,
             move_handles
         ),
@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?}], closed}]} replace a path's geometry",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry",
             has_doc,
             set_anchors
         ),
@@ -643,8 +643,9 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A move by nothing changes only the kind of anchors that become corners: those with both
     // handles listed, or every listed one with `independent`.
+    // The other anchors are left out, so a live shape that only they lie on is not expanded.
     if d == Vec2::ZERO {
-        let corners = anchors.iter().any(|(&(id, si, ai), &(inn, out))| {
+        anchors.retain(|&(id, si, ai), &mut (inn, out)| {
             (independent || (inn && out))
                 && doc
                     .node(id)
@@ -652,7 +653,7 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
                     .and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai))
                     .is_some_and(|a| a.kind != AnchorKind::Corner)
         });
-        if !corners {
+        if anchors.is_empty() {
             return ok();
         }
     }
@@ -1593,6 +1594,91 @@ fn join_pair(d: &mut Document, (a, sa): (NodeId, usize), (b, sb): (NodeId, usize
     Ok(compound_or_self(d, a))
 }
 
+/// An end of an open subpath of an editable path (not a guide) at `at`: the path, the subpath and
+/// whether the end is the subpath's first anchor. In isolation mode (`scope`), only a path inside
+/// the isolated node counts. Among several, one in or inside the selection `selected` comes first,
+/// then the last in paint order.
+pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeId], at: Point) -> Option<(NodeId, usize, bool)> {
+    let editable = d.editable();
+    let mut found: Option<((NodeId, usize, bool), bool)> = None;
+    d.walk(|n| {
+        let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
+        if !editable(n.id) {
+            return;
+        }
+        let chain = d.ancestry(n.id).unwrap_or_default();
+        if scope.is_some_and(|s| !chain.contains(&s)) {
+            return;
+        }
+        let chosen = chain.iter().any(|id| selected.contains(id));
+        for (si, sp) in path.subpaths.iter().enumerate().filter(|(_, sp)| !sp.closed) {
+            let Some((first, last)) = end_points(sp) else { continue };
+            let end = if last.distance(at) < 1e-6 {
+                false
+            } else if first.distance(at) < 1e-6 {
+                true
+            } else {
+                continue;
+            };
+            if found.is_none_or(|(_, was)| chosen || !was) {
+                found = Some(((n.id, si, end), chosen));
+            }
+        }
+    });
+    found.map(|(end, _)| end)
+}
+
+/// `sp`, an open subpath whose end (its first anchor when `at_first`) lies on an end of `arc`
+/// (its first anchor when `arc_at_start`), with `arc` added there: one subpath running the way
+/// `sp` runs. The anchor where they meet is `sp`'s, with its handle on the arc's side taken from
+/// the arc.
+fn splice(sp: &SubPath, at_first: bool, arc: &SubPath, arc_at_start: bool) -> SubPath {
+    let mut arc = arc.clone();
+    if arc_at_start == at_first {
+        arc.reverse();
+    }
+    let mut out = sp.clone();
+    if at_first {
+        let meet = arc.anchors.pop();
+        if let (Some(meet), Some(first)) = (meet, out.anchors.first_mut()) {
+            first.h_in = meet.h_in;
+        }
+        arc.anchors.extend(out.anchors);
+        out.anchors = arc.anchors;
+    } else {
+        if !arc.anchors.is_empty() {
+            let meet = arc.anchors.remove(0);
+            if let Some(last) = out.anchors.last_mut() {
+                last.h_out = meet.h_out;
+            }
+        }
+        out.anchors.extend(arc.anchors);
+    }
+    out
+}
+
+/// The arc `arc` joined to the open path ends `start` (at its first anchor) and `end` (at its
+/// last), as [`open_end_at`] gives them, at least one of them. The arc joins the path at `start`
+/// first, keeping that path's direction and look, and then, when `end` is an end of another open
+/// subpath, that subpath joins it as Join joins two paths; when `end` is the other end of the same
+/// subpath, the subpath closes. Returns what to select: the joined path, or its compound path.
+pub(super) fn join_arc(d: &mut Document, arc: &SubPath, start: Option<(NodeId, usize, bool)>, end: Option<(NodeId, usize, bool)>) -> Result<NodeId> {
+    let err = || EngineError::Other("join needs open paths".into());
+    let ((id, si, at_first), arc_at_start, rest) = match (start, end) {
+        (Some(s), e) => (s, true, e),
+        (None, Some(e)) => (e, false, None),
+        (None, None) => return Err(err()),
+    };
+    let path = path_mut(d, id)?;
+    let sp = path.subpaths.get_mut(si).filter(|sp| !sp.closed && !sp.anchors.is_empty()).ok_or_else(err)?;
+    *sp = splice(sp, at_first, arc, arc_at_start);
+    match rest {
+        // The arc's far end is the first anchor of the joined subpath when it was added before it.
+        Some((other, osi, other_first)) => join_pair(d, (id, si), (other, osi), (at_first, !other_first), None),
+        None => Ok(compound_or_self(d, id)),
+    }
+}
+
 pub(super) type AnchorTargets = Vec<(NodeId, Vec<(usize, usize)>)>;
 
 pub(super) fn anchor_targets(s: &Session) -> Result<AnchorTargets> {
@@ -1835,6 +1921,7 @@ pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: boo
             .copied()
             .filter(|id| !d.ancestry(*id).unwrap_or_default().iter().rev().skip(1).any(|ancestor| targets.contains(ancestor)))
             .collect();
+        let clipped = super::edit::clipped_ancestors(d, whole_ids.iter().chain(sel.keys()).chain(segments.keys()).copied());
         // The compound paths that hold a deleted object; one left with no members goes too, unless `keepEmpty`.
         let compounds: BTreeSet<NodeId> = if keep_empty {
             BTreeSet::new()
@@ -1916,6 +2003,7 @@ pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: boo
                 d.remove(p)?;
             }
         }
+        super::edit::release_empty_clips(d, clipped);
         selection.set(survivors);
         for (id, next) in following {
             if !next.is_empty() {

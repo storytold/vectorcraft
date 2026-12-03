@@ -62,6 +62,7 @@ mod lab_spot;
 mod linearize;
 mod marks;
 mod output;
+mod page_widths;
 mod pages;
 mod patch;
 mod pdfx;
@@ -88,12 +89,13 @@ pub use import_scan::form_content_limit;
 pub use import_shading::function_evaluation_limit;
 pub use marks::{leaves_out_bleed, page_bleed, printer_marks};
 pub use output::ActiveProfiles;
-#[cfg(any(test, feature = "read-count"))]
-pub use pages::reads_of;
+pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,
     is_postscript, open_pdf, read_illustrator_data_without_pdf_part, read_illustrator_data_without_pdf_part_with,
 };
+#[cfg(any(test, feature = "read-count"))]
+pub use pages::{read_mark, reads_of, reads_of_since};
 pub use piece_info::{PRIVATE_CHUNK, PrivateData};
 pub use post::{THUMBNAIL_SIZE, Thumbnail};
 pub use print::*;

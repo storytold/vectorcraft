@@ -1,17 +1,18 @@
 use craft::behavior::CanvasView;
 use craft::behavior::{IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
+use craft::i18n::WordSet as _;
 use craft::theme::{Srgba, Variant};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::canvas::CanvasSpace;
-use craft::ui::canvas_controls::{TaskBar, TaskBarGrip, TaskBarHang};
+use craft::ui::canvas_controls::{CanvasControlWords, TaskBar, TaskBarGrip, TaskBarHang};
 use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::display::Text;
 use craft::ui::menu::PanelRow;
 use craft::ui::popover::Popover;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::text::TextKind;
 use vectorcraft_geom::{Point, Rect};
@@ -442,12 +443,43 @@ fn more_rows(offer: &Offer) -> Vec<PanelRow> {
     ]
 }
 
+/// VectorCraft's words for a canvas bar's More Options button, its grip (`grip`) and the rows the framework puts in
+/// More Options (`hide`, and the commands `pin` and `reset`, named by their titles), over the framework's words. Outside
+/// English, a word the language's catalog does not translate keeps the framework's translation.
+pub(crate) fn bar_words(lang: crate::i18n::Lang, grip: &'static str, hide: &'static str, pin: &str, reset: &str) -> WordRows {
+    fn plain(lang: crate::i18n::Lang, english: &'static str) -> (&'static str, &'static str) {
+        (english, crate::i18n::tr(lang, english))
+    }
+    fn command(lang: crate::i18n::Lang, id: &str) -> (&'static str, &'static str) {
+        let english = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map_or("", |c| c.1);
+        (english, crate::i18n::tr_id(lang, id, english))
+    }
+    let words = [
+        ("taskBar.more", plain(lang, "More Options")),
+        ("taskBar.move", plain(lang, grip)),
+        ("taskBar.hide", plain(lang, hide)),
+        ("taskBar.pin", command(lang, pin)),
+        ("taskBar.reset", command(lang, reset)),
+    ];
+    words
+        .into_iter()
+        .filter(|(_, (english, shown))| !english.is_empty() && (lang == crate::i18n::Lang::EN || shown != english))
+        .filter_map(|(id, (_, shown))| Some((CanvasControlWords::word(id)?, shown)))
+        .fold(WordRows::new(), |rows, (word, shown)| rows.row(word, shown))
+}
+
 /// The Contextual Task Bar: a floating pill under the selection with the most likely next actions
 /// ([`offered`]). Its grip drags it anywhere on the canvas; unpinned it keeps that offset as it follows the
 /// selection, pinned it stays put ([`super::bar_place::KeyedPlace`]). More Options › Bar Actions turns each action
 /// and chip the bar offers on or off ([`TASK_BAR_ACTIONS`], [`TASK_BAR_CHIPS`]); with every one of them off, the
 /// bar still shows its grip and More Options, where they turn back on. Returns the bar's rect on screen.
 pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
+    let words = bar_words(app.ui_language(), "Move Bar", "Hide Bar", "window.taskBar.pin", "window.taskBar.reset");
+    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_task_bar(app, ui, space))
+}
+
+/// The Contextual Task Bar of [`task_bar`], in a scope with the bar's words.
+fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
     let offer = offered(app)?;
     let key = (app.session.active()?.uid, false);
     let mut local = app.ui.task_bar_place.for_key(key);
@@ -464,10 +496,12 @@ pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpac
         .show(ui, space.view.rect, |ui, _| {
             for (label, icon, cmd, params) in &offer.actions {
                 if *cmd == TASK_BAR_FIDELITY {
-                    // The Smooth tool's Fidelity, labeled, sets the tool's option as it is typed or stepped.
+                    // The Smooth tool's Fidelity, labeled, sets the tool's option once a typed or stepped value is
+                    // committed; Escape leaves the option as it was.
                     if let Some(v) = offer.fidelity {
                         Text::new(*label).show(ui);
-                        if let Some(x) = crate::dialogs::freehand::fidelity_field(ui, "task-bar-fidelity", v, "smooth").filter(|x| *x != v) {
+                        let events = crate::dialogs::freehand::fidelity_field(ui, "task-bar-fidelity", v, "smooth");
+                        if let Some(x) = events.committed().and_then(|typed| typed.to_owned()).filter(|x| *x != v) {
                             run = Some(("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": x}})));
                         }
                     }
