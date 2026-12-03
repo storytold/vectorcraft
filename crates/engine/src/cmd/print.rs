@@ -253,9 +253,6 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     let too_many = |pages: usize| max_pages.is_some_and(|m| pages as u64 > m);
     let doc = &s.doc()?.doc;
     let mut set = preset_or_saved(PRINT, s, doc, p)?;
-    if let Some(gray) = p.get("compositeGrayscale").and_then(Value::as_bool) {
-        set.color.grayscale = gray;
-    }
     if postscript {
         // PostScript has no transparency: `flattenerPreset`, else the Advanced preset, else medium.
         let given = str_param(p, "flattenerPreset").filter(|n| !n.trim().is_empty());
