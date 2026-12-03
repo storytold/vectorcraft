@@ -68,6 +68,78 @@ fn pixels(f: &[u8]) -> Vec<[u8; 4]> {
     decode(f, 1 << 30, naive).unwrap().pixels().map(|p| p.0).collect()
 }
 
+/// A synthetic layered TIFF whose merged RGB image is the supplied composite and whose
+/// Photoshop layer data is built independently from the layer pixels.
+fn layered_tiff(layer: &[u8], composite: &[u8]) -> Vec<u8> {
+    use craft_psd::{LayerSpec, PixelData, PsdBuilder};
+
+    assert!(layer.len().is_multiple_of(4));
+    let layer_width = (layer.len() / 4) as u32;
+    let width = layer_width + 1;
+    assert_eq!(composite.len(), width as usize * 4);
+    let mut psd = PsdBuilder::new(width, 1);
+    psd.push_layer(LayerSpec::new("Synthetic layer", 1, 0, layer_width, 1, PixelData::Rgba8(layer.to_vec())));
+    psd.composite(PixelData::Rgba8(composite.to_vec()));
+    let mut psd = psd.build().unwrap();
+    let source = craft_psd::tiff::ImageSourceData::take_from_psd(&mut psd);
+    let (source, warnings) = source.into_bytes(craft_psd::tiff::ByteOrder::Little).unwrap();
+    assert!(warnings.is_empty());
+
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut encoder = tiff::encoder::TiffEncoder::new(&mut cursor).unwrap();
+        let mut image = encoder.new_image::<tiff::encoder::colortype::RGB8>(width, 1).unwrap();
+        image.encoder().write_tag(tiff::tags::Tag::Unknown(37724), source.as_slice()).unwrap();
+        let rgb: Vec<_> = composite.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+        image.write_data(&rgb).unwrap();
+    }
+    cursor.into_inner()
+}
+
+/// Reads one image through the real file-open or linked-place command and checks the decoded alpha.
+fn assert_tiff_layer_alpha(bytes: &[u8], linked_path: Option<&str>, expected: &[u8]) {
+    let mut session = Session::new();
+    let id = if let Some(path) = linked_path {
+        session.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        let result = session.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        let id = NodeId(result["ids"][0].as_u64().unwrap());
+        let NodeKind::Image(image) = &session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a linked image") };
+        assert!(image.link.is_some());
+        id
+    } else {
+        session.execute("document.open", &json!({"name": "layered.tif", "dataBase64": vectorcraft_format::base64_encode(bytes)})).unwrap();
+        session.doc().unwrap().doc.layers[0].children().unwrap()[0].id
+    };
+    let doc = &session.doc().unwrap().doc;
+    let NodeKind::Image(image) = &doc.node(id).unwrap().kind else { panic!("an image") };
+    let blob = doc.images.get(&image.key).unwrap();
+    let decoded = craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8();
+    assert_eq!(decoded.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn layered_tiff_layer_alpha_is_restored_only_for_matching_white_composite() {
+    let layer = [
+        17, 29, 41, 0, // fully transparent
+        240, 32, 16, 128, // partially transparent
+        12, 200, 70, 255, // opaque
+    ];
+    let composite = [255, 255, 255, 255, 255, 255, 255, 255, 247, 143, 135, 255, 12, 200, 70, 255];
+    let matching = layered_tiff(&layer, &composite);
+    assert_tiff_layer_alpha(&matching, None, &[0, 0, 128, 255]);
+
+    let dir = vectorcraft_testkit::TempDir::new("layered-tiff-alpha");
+    let path = write_file(&dir, "matching.tif", &matching);
+    assert_tiff_layer_alpha(&matching, Some(&path), &[0, 0, 128, 255]);
+
+    let mut different_composite = composite;
+    different_composite[4] ^= 1;
+    let mismatch = layered_tiff(&layer, &different_composite);
+    assert_tiff_layer_alpha(&mismatch, None, &[255, 255, 255, 255]);
+    let path = write_file(&dir, "mismatch.tif", &mismatch);
+    assert_tiff_layer_alpha(&mismatch, Some(&path), &[255, 255, 255, 255]);
+}
+
 #[test]
 fn every_colour_mode_and_depth_reads() {
     // Grayscale, 16 bits.
