@@ -277,12 +277,20 @@ impl Renderer {
             if path.elements().is_empty() {
                 continue;
             }
+            let translucent_fill = run.style.fill_opacity < 1.0 && !run.style.fill.is_none();
+            if translucent_fill {
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, None, Some(run.style.fill_opacity), None, None);
+            }
             ctx.set_transform(xf);
             ctx.set_fill_rule(peniko::Fill::NonZero);
             if paint::set_fill_paint(ctx, &run.style.fill, g.bounds, f) {
                 self.fold_alpha(ctx, f.ink, &run.style.fill);
                 overprint(ctx, run.style.overprint_fill);
                 ctx.fill_path(path);
+            }
+            if translucent_fill {
+                ctx.pop_layer();
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
@@ -480,6 +488,8 @@ impl Renderer {
             for r in &mut ink.runs {
                 black(&mut r.style.fill);
                 black(&mut r.style.stroke);
+                r.style.fill_opacity = 1.0;
+                r.style.stroke_opacity = 1.0;
             }
             for item in &mut inked.appearance.items {
                 black(item.paint_mut());
@@ -667,10 +677,10 @@ fn type_paints(n: &Node, t: &TextObject, g: &TextGeom, opaque: bool) -> Option<V
         if g.run(i).elements().is_empty() {
             continue;
         }
-        let fill = (!run.style.fill.is_none()).then_some((TypePaint::Fill(i), &run.style.fill));
-        let stroke = run.style.has_stroke().then_some((TypePaint::Stroke(i), &run.style.stroke));
-        for (p, paint) in [fill, stroke].into_iter().flatten() {
-            let solid = opaque && matches!(paint, vectorcraft_color::Paint::Solid { .. });
+        let fill = (!run.style.fill.is_none()).then_some((TypePaint::Fill(i), &run.style.fill, run.style.fill_opacity));
+        let stroke = run.style.has_stroke().then_some((TypePaint::Stroke(i), &run.style.stroke, run.style.stroke_opacity));
+        for (p, paint, opacity) in [fill, stroke].into_iter().flatten() {
+            let solid = opaque && opacity >= 1.0 && matches!(paint, vectorcraft_color::Paint::Solid { .. });
             // A run's fill and stroke overlap along every outline, so they never share a group.
             let own_fill = matches!(p, TypePaint::Stroke(_)) && groups.last().is_some_and(|last| last.contains(&TypePaint::Fill(i)));
             match groups.last_mut() {

@@ -93,8 +93,22 @@ fn variation_settings(v: &str) -> Option<std::collections::BTreeMap<String, f64>
     Some(out)
 }
 
-fn solid(c: svgtypes::Color) -> Paint {
-    Paint::solid(Color::rgb8(c.red, c.green, c.blue))
+fn solid(c: svgtypes::Color, opacity: f32) -> (Paint, Option<String>, f32) {
+    (Paint::solid(Color::rgb8(c.red, c.green, c.blue)), None, opacity * (f32::from(c.alpha) / 255.0))
+}
+
+/// An SVG paint opacity is a unitless number or percentage. Invalid values leave inheritance intact.
+fn paint_opacity(value: &str) -> Option<f32> {
+    if value.trim().eq_ignore_ascii_case("initial") {
+        return Some(1.0);
+    }
+    let length = svgtypes::Length::from_str(value.trim()).ok()?;
+    let amount = match length.unit {
+        svgtypes::LengthUnit::None => length.number,
+        svgtypes::LengthUnit::Percent => length.number / 100.0,
+        _ => return None,
+    };
+    amount.is_finite().then(|| amount.clamp(0.0, 1.0) as f32)
 }
 
 fn parse_transform(s: Option<&str>) -> Affine {
@@ -745,7 +759,8 @@ fn placeholder(
     }
     let _ = write!(out, " style=\"{}display:inline\">", xml_escape(&style));
     let d = format!("M{} {}H{}V{}H{}Z", b.x0, b.y0, b.x1, b.y1, b.x0);
-    const REST: &str = "stroke:none;opacity:1;display:inline;marker:none;clip-path:none;mask:none;filter:none";
+    // The character style carries fill opacity. The paths only identify text or resolve paint servers.
+    const REST: &str = "stroke:none;fill-opacity:1;opacity:1;display:inline;marker:none;clip-path:none;mask:none;filter:none";
     let _ = write!(out, "<{q}path id=\"{prefix}{index}\" style=\"fill:#{:06x};{REST}\" d=\"{d}\"/>", index & 0xff_ffff);
     for p in paints {
         let _ = write!(out, "<{q}path style=\"fill:{};{REST}\" d=\"{d}\"/>", xml_escape(p));
@@ -930,18 +945,20 @@ impl Ctx {
         w
     }
 
-    /// A fill or stroke: a ready paint, or a `url(#…)` paint for usvg to resolve.
-    fn paint(&self, n: XNode, prop: &str) -> (Paint, Option<String>) {
+    /// A fill or stroke and its opacity. usvg resolves any `url(#…)` paint separately.
+    fn paint(&self, n: XNode, prop: &str, opacity_prop: &str) -> (Paint, Option<String>, f32) {
+        let opacity = self.lineage(n).find_map(|a| self.css.own(a, opacity_prop).and_then(|v| paint_opacity(&v))).unwrap_or(1.0);
         let initial = if prop == "fill" { Paint::solid(Color::BLACK) } else { Paint::None };
-        let Some(v) = self.prop(n, prop) else { return (initial, None) };
+        let Some(v) = self.prop(n, prop) else { return (initial, None, opacity) };
         match svgtypes::Paint::from_str(&v) {
-            Ok(svgtypes::Paint::None) => (Paint::None, None),
-            Ok(svgtypes::Paint::Color(c)) => (solid(c), None),
-            Ok(svgtypes::Paint::CurrentColor) => {
-                (self.prop(n, "color").and_then(|c| svgtypes::Color::from_str(&c).ok()).map_or(Paint::solid(Color::BLACK), solid), None)
-            }
-            Ok(svgtypes::Paint::FuncIRI(..)) => (Paint::None, Some(v)),
-            _ => (initial, None),
+            Ok(svgtypes::Paint::None) => (Paint::None, None, opacity),
+            Ok(svgtypes::Paint::Color(c)) => solid(c, opacity),
+            Ok(svgtypes::Paint::CurrentColor) => self
+                .prop(n, "color")
+                .and_then(|c| svgtypes::Color::from_str(&c).ok())
+                .map_or((Paint::solid(Color::BLACK), None, opacity), |c| solid(c, opacity)),
+            Ok(svgtypes::Paint::FuncIRI(..)) => (Paint::None, Some(v), opacity),
+            _ => (initial, None, opacity),
         }
     }
 
@@ -966,11 +983,13 @@ impl Ctx {
         let inherits = |v: &String| ["inherit", "unset", "revert", "revert-layer"].iter().any(|k| v.trim().eq_ignore_ascii_case(k));
         let own = |a: XNode| css.own(a, "font-variation-settings").filter(|v| !inherits(v)).and_then(|v| variation_settings(&v));
         st.font_axes = self.lineage(n).find_map(own).unwrap_or_default();
-        let (fill, mut fill_url) = self.paint(n, "fill");
+        let (fill, mut fill_url, fill_opacity) = self.paint(n, "fill", "fill-opacity");
         st.fill = fill;
-        let (stroke, mut stroke_url) = self.paint(n, "stroke");
+        st.fill_opacity = fill_opacity;
+        let (stroke, mut stroke_url, stroke_opacity) = self.paint(n, "stroke", "stroke-opacity");
         if !stroke.is_none() || stroke_url.is_some() {
             st.stroke = stroke;
+            st.stroke_opacity = stroke_opacity;
             st.stroke_width = self.prop(n, "stroke-width").and_then(|w| self.length(&w, size, size)).unwrap_or(1.0);
             st.stroke_cap = match self.prop(n, "stroke-linecap").as_deref() {
                 Some("round") => LineCap::Round,

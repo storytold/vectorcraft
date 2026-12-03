@@ -50,8 +50,7 @@ impl Writer<'_> {
         {
             self.warn("dithered gradients on characters are written without dither");
         }
-        let fill = self.paint(&st.fill, Some(bounds));
-        p.push(("fill", fill));
+        self.fill_props(&st.fill_layer(), FillRule::NonZero, Some(bounds), &mut p);
         // An inside or outside stroke is drawn on the glyph outlines instead
         // ([`Self::aligned_char_strokes`]): SVG strokes text centred only.
         if st.has_stroke() && !aligned(st) {
@@ -720,7 +719,7 @@ fn initial_value(k: &str) -> Option<&'static str> {
     Some(match k {
         "font-weight" | "font-style" | "font-stretch" | "font-feature-settings" | "font-variation-settings" => "normal",
         "stroke" | "stroke-dasharray" => "none",
-        "stroke-width" | "stroke-opacity" => "1",
+        "stroke-width" | "fill-opacity" | "stroke-opacity" => "1",
         "stroke-linecap" => "butt",
         "stroke-linejoin" => "miter",
         "stroke-miterlimit" => "4",
