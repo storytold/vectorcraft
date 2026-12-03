@@ -3,7 +3,8 @@
 //! `paragraphAttributes`, and `app.textFonts`, as the help pages
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItems/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItem/>,
-//! <https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/> and
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/>,
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/CharacterAttributes/> and
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/> describe them.
 //!
 //! VectorCraft's own rules, which the help pages do not state:
@@ -36,6 +37,8 @@
 //!   value; set on an empty range it changes nothing. A paragraph attribute reads the first
 //!   paragraph the range touches and sets every one of them. A text range has the members of
 //!   both its `characterAttributes` and its `paragraphAttributes`.
+//! - `fillColor` and `strokeColor` take and give color objects as a path's do; a `NoColor` takes
+//!   the paint away. `strokeWeight` is 0 to 1000 points.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -43,13 +46,14 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextObject};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 
 use super::{
-    Answer, Described, Doc, Host, Item, Link, NOT_FOUND, STALE_ITEM, all_editable, arg, boolean, class, command, doc_of, doc_ref, edit_item,
-    editable, float, frame, function, get, handle_of, id_parts, item_of, item_ref, method, named, num, number, on_doc, page_items, point, property,
-    returns, text, typed, typename_of, whole, with_doc,
+    Answer, Described, Doc, Host, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, all_editable, arg, boolean, class, colors, command, doc_of,
+    doc_ref, edit_item, editable, float, frame, function, get, handle_of, id_parts, item_of, item_ref, method, named, num, number, on_doc,
+    page_items, point, property, returns, text, typed, typename_of, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
@@ -149,13 +153,6 @@ impl Index {
 
     fn char_span(&self, i: usize) -> Option<(usize, usize)> {
         Some((*self.chars.get(i)?, *self.chars.get(i + 1)?))
-    }
-
-    /// UTF-16 offset `u` on a character boundary: inside a surrogate pair, the start of its
-    /// character, or with `up` the end of it.
-    fn boundary(&self, u: usize, up: bool) -> usize {
-        let b = self.byte(u, up);
-        self.chars.get(self.bytes.partition_point(|&x| x < b)).copied().unwrap_or_else(|| self.len())
     }
 }
 
@@ -362,6 +359,27 @@ fn resolve(h: &Host, r: Span) -> std::result::Result<(Rc<Index>, usize, usize, u
     })
 }
 
+/// Runs command `id` with `params` on the text frame of `item`. Throws `Cannot edit`, with nothing
+/// changed, when the frame or a layer or group it is in is hidden or locked, or the frame is on a
+/// locked artboard.
+fn edit_text(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Result<Data, HostError> {
+    refuse_protected(h, item, "TextFrame")?;
+    edit_item(h, item, id, params)
+}
+
+/// Throws `Cannot edit` for the `class` object of `item` when it or a layer or group it is in is
+/// hidden or locked, or it is on a locked artboard.
+fn refuse_protected(h: &Host, item: Item, class: &str) -> std::result::Result<(), HostError> {
+    let (ok, on_locked) = with_doc(h, item.doc, |_, st| (editable(&st.doc, item.id), super::on_locked_artboard(h, st, item.id)));
+    if !ok {
+        return Err(HostError::Error(format!("Cannot edit {class} {}: it, or a layer or group it is in, is hidden or locked", item.id.0)));
+    }
+    if on_locked {
+        return Err(HostError::Error(format!("Cannot edit {class} {}: it is on a locked artboard", item.id.0)));
+    }
+    Ok(())
+}
+
 /// Records an edit the model made to the frame: `removed` units at `at` replaced by `inserted`.
 /// When the text is not what that edit gives, every earlier range goes stale.
 fn record(h: &Host, item: Item, before: &Index, at: usize, removed: usize, inserted: &str) -> std::result::Result<(), HostError> {
@@ -512,7 +530,7 @@ fn write_contents(h: &Host, r: Span, value: &Data) -> Answer {
         return Ok(Data::Undefined);
     }
     let (s, e) = (index.text[..a].encode_utf16().count(), index.text[..b].encode_utf16().count());
-    edit_item(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": a, "end": b, "insert": insert}))?;
+    edit_text(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": a, "end": b, "insert": insert}))?;
     record(h, r.item, &index, s, e - s, &insert)?;
     Ok(Data::Undefined)
 }
@@ -606,6 +624,7 @@ fn new_ref(h: &Host, doc: Doc, id: Option<NodeId>) -> Answer {
 /// `null` when the type has nothing to outline and the command removed it.
 fn frame_outline(h: &Host, a: &[Data]) -> Answer {
     let item = this_frame(h, a)?;
+    refuse_protected(h, item, "TextFrame")?;
     let (_, r) = on_doc(h, item.doc.uid, true, |h| {
         command(h, "select.set", &json!({"ids": [item.id.0]}))?;
         super::command_value(h, "type.createOutlines", &json!({}))
@@ -627,6 +646,7 @@ fn convert(h: &Host, a: &[Data], to_area: bool) -> Answer {
         Some(false) => return Err(HostError::Error(format!("the text frame is not {} type", if to_area { "point" } else { "area" }))),
         Some(true) => {}
     }
+    refuse_protected(h, item, "TextFrame")?;
     let id = if to_area { "type.convertToAreaType" } else { "type.convertToPointType" };
     let (_, r) = on_doc(h, item.doc.uid, true, |h| super::command_value(h, id, &json!({"ids": [item.id.0]})))?;
     new_ref(h, item.doc, result_id(&r).or(Some(item.id)))
@@ -789,6 +809,7 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
     let (r, part) = this_part(h, a)?;
     let contents = contents_of(arg(a, 1))?;
     let (index, s, e, _) = resolve(h, r)?;
+    // The place, and whether it is the end of a range, which rounds up to a character boundary.
     let (at, after) = if before || matches!(arg(a, 2), Data::Undefined) {
         let (items, spans) = part_spans(&index, part, s, e);
         let span = |k: usize| match spans {
@@ -804,6 +825,8 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
         let rel = arg(a, 2);
         let target = if handle_of(rel, "TextFrame").is_some() {
             whole_span(h, item_of(h, rel)?)?.1
+        } else if handle_of(rel, "TextRange").is_some() {
+            span_of(h, rel, &["TextRange"])?
         } else {
             // A range of a removed frame keeps its own error.
             span_of(h, rel, &["TextRange"]).map_err(|e| match e {
@@ -817,14 +840,13 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
         let (_, ts, te, _) = resolve(h, target)?;
         if text_placement(arg(a, 3))? { (te, true) } else { (ts, false) }
     };
-    // An offset inside a character goes to its end for an insertion after, else to its start, for
-    // the edit, the edit log and the range returned alike.
-    let at = index.boundary(at, after);
+    // A place inside a character (between the two halves of a surrogate pair) moves to its edge.
+    let b = index.byte(at, after);
+    let at = index.text[..b].encode_utf16().count();
     if contents.is_empty() {
         let (_, stamp) = with_doc(h, r.item.doc, |_, st| observe(h, st, r.item.id))?;
         return Ok(range_ref(h, r.item, at, at, stamp, "TextRange"));
     }
-    let b = index.byte(at, after);
     let (prev, next) = (index.text[..b].chars().next_back(), index.text[b..].chars().next());
     let (lead, trail) = match part {
         Part::Characters => ("", ""),
@@ -840,7 +862,7 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
         ),
     };
     let insert = format!("{lead}{contents}{trail}");
-    edit_item(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": b, "end": b, "insert": insert}))?;
+    edit_text(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": b, "end": b, "insert": insert}))?;
     record(h, r.item, &index, at, 0, &insert)?;
     let (_, stamp) = with_doc(h, r.item.doc, |_, st| observe(h, st, r.item.id))?;
     let start = at + lead.encode_utf16().count();
@@ -870,9 +892,12 @@ enum Attr {
     Underline,
     StrikeThrough,
     TextFont,
+    FillColor,
+    StrokeColor,
+    StrokeWeight,
 }
 
-const ATTRS: [(&str, Attr); 11] = [
+const ATTRS: [(&str, Attr); 14] = [
     ("size", Attr::Size),
     ("leading", Attr::Leading),
     ("autoLeading", Attr::AutoLeading),
@@ -884,6 +909,9 @@ const ATTRS: [(&str, Attr); 11] = [
     ("underline", Attr::Underline),
     ("strikeThrough", Attr::StrikeThrough),
     ("textFont", Attr::TextFont),
+    ("fillColor", Attr::FillColor),
+    ("strokeColor", Attr::StrokeColor),
+    ("strokeWeight", Attr::StrokeWeight),
 ];
 
 /// The styles of the characters in bytes `a..b`, effective as the Character panel shows them, with
@@ -986,7 +1014,16 @@ fn attr_value(h: &Host, attr: Attr, t: &TextObject, s: &CharStyle, para: usize) 
         Attr::Underline => Data::Bool(s.underline),
         Attr::StrikeThrough => Data::Bool(s.strikethrough),
         Attr::TextFont => font_ref(h, &s.font_family, &s.font_style),
+        Attr::FillColor => colors::of_paint(&s.fill),
+        Attr::StrokeColor => colors::of_paint(&s.stroke),
+        Attr::StrokeWeight => num(s.stroke_width * stroke_scale(t)),
     }
+}
+
+/// Document points per text-space point of a character stroke, as `text.setRangeStyle` scales a
+/// `strokeWidth` it is given.
+fn stroke_scale(t: &TextObject) -> f64 {
+    vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0)
 }
 
 /// The `text.setRangeStyle` parameter for `attr` set to `v`, and the value it reads as after.
@@ -1057,6 +1094,20 @@ fn attr_param(h: &Host, attr: Attr, name: &str, v: &Data, first: (&TextObject, &
             let (family, style) = font_of(h, v)?;
             (json!({"font": family, "style": style}), font_ref(h, &family, &style))
         }
+        Attr::FillColor | Attr::StrokeColor => {
+            let color = colors::assigned(v, name)?;
+            let paint = color.map_or(Paint::None, Paint::solid);
+            let given = color.map_or_else(|| json!("none"), |c| colors::param(&c));
+            let key = if matches!(attr, Attr::FillColor) { "fill" } else { "stroke" };
+            (json!({ key: given }), colors::of_paint(&paint))
+        }
+        Attr::StrokeWeight => {
+            let n = finite()?;
+            if !(0.0..=1000.0).contains(&n) {
+                return Err(HostError::Range("strokeWeight must be from 0 to 1000 points".into()));
+            }
+            (json!({"strokeWidth": n}), num(n))
+        }
     })
 }
 
@@ -1090,7 +1141,8 @@ fn write_attr(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
         let (param, wants) = attr_param(h, attr, name, arg(a, 1), (t, &first.0, first.1))?;
         // A leading set on characters with auto leading fixes it even where auto gives that value.
         let has = |st: &CharStyle, p: usize| (!matches!(attr, Attr::Leading) || st.leading.is_some()) && same(&attr_value(h, attr, t, st, p), &wants);
-        let unchanged = ba == bb || styles.iter().all(|(st, p)| has(st, *p));
+        // An empty range changes nothing, also one inside a character that `ba..bb` widens to it.
+        let unchanged = s == e || ba == bb || styles.iter().all(|(st, p)| has(st, *p));
         let fixed = match (attr, &wants) {
             (Attr::AutoLeading, Data::Bool(false)) if !unchanged => Some(auto_leading_spans(t, ba, bb)?),
             _ => None,
@@ -1108,7 +1160,7 @@ fn write_attr(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
         super::atomically(h, |h| {
             for (start, end, leading) in &spans {
                 let p = json!({"id": r.item.id.0, "start": start, "end": end, "leading": leading});
-                edit_item(h, r.item, "text.setRangeStyle", &p)?;
+                edit_text(h, r.item, "text.setRangeStyle", &p)?;
             }
             Ok(())
         })?;
@@ -1120,7 +1172,7 @@ fn write_attr(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
         o.insert("start".into(), json!(ba));
         o.insert("end".into(), json!(bb));
     }
-    let answer = edit_item(h, r.item, "text.setRangeStyle", &p)?;
+    let answer = edit_text(h, r.item, "text.setRangeStyle", &p)?;
     if let Attr::TextFont = attr {
         let wants = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         font_applied(h, r.item, (ba, bb), (&wants("font"), &wants("style")), &answer)?;
@@ -1282,7 +1334,7 @@ fn write_para(h: &Host, a: &[Data], attr: ParaAttr, name: &str) -> Answer {
         o.insert("start".into(), json!(ba));
         o.insert("end".into(), json!(bb));
     }
-    edit_item(h, r.item, id, &p)?;
+    edit_text(h, r.item, id, &p)?;
     Ok(Data::Undefined)
 }
 
@@ -1427,6 +1479,7 @@ fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
     if rest.iter().any(|i| !matches!(arg(a, *i), Data::Undefined)) {
         return Err(HostError::Error("TextFrames: path positions are not available yet".into()));
     }
+    refuse_protected(h, path, "PathItem")?;
     let (orientation, base) = if on_path { (4, 5) } else { (2, 3) };
     let vertical = vertical_of(arg(a, orientation))?;
     let base = threads::base_frame(h, doc, arg(a, base), arg(a, base + 1))?;
@@ -1498,7 +1551,7 @@ fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
     }
     if !on_locked.is_empty() {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
-        return Err(HostError::Error(format!("{}: {list}", super::ON_LOCKED_ARTBOARD)));
+        return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
     // A clip group named as a tracing, released with an image left first, would become one.
     if tracing {
@@ -1680,6 +1733,7 @@ fn attr_type(attr: Attr) -> &'static str {
     match attr {
         Attr::AutoLeading | Attr::Underline | Attr::StrikeThrough => "boolean",
         Attr::TextFont => "TextFont",
+        Attr::FillColor | Attr::StrokeColor => "Color",
         _ => "number",
     }
 }
