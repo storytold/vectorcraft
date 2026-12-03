@@ -16809,10 +16809,9 @@ bounding-box edges divided by their mean width (left and right edges) or height 
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
 keys without bounds make 1 step. `starts` gives, per object, the anchor of its first subpath the blend starts
 from (as the Blend tool's clicks on anchor points do; an open path's last anchor runs it the other way). Steps
-between two live rectangles with the same corner kinds and the same rotation, reflection and shear are live
-rectangles whose width, height, position and corner radii lie between the keys'. Rounded corners stay circular
-arcs only when the keys are not sheared and have no nonuniform scale in their transforms; a shared shear draws
-elliptical corners on the canvas. Other path and live-shape pairs use anchor matching. A start anchor given in
+between two live rectangles with the same corner kinds and the same rotation and reflection, and with no scale
+or shear left in their transforms, are live rectangles whose width, height, position and corner radii lie between
+the keys', so their rounded corners stay circular arcs. Other path and live-shape pairs use anchor matching. A start anchor given in
 `starts` for either key also sends live rectangles through anchor matching; an all-null `starts` does not. With the
 Blend tool, `press_key` Escape drops the object clicked first and stops the next click adding to the blend
 just made; the document and the selection stay as they are. A blend

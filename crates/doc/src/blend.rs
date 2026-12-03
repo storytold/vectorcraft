@@ -1034,7 +1034,7 @@ enum Shape {
     /// compound paths.
     Path { pair: PathPair, rules: (FillRule, FillRule), members: Option<(Vec<usize>, Vec<usize>)> },
     /// Two live rectangles: each step is a live rectangle whose size, transform and corner radii
-    /// lie between the keys'. A shared shear or nonuniform scale makes the corners elliptical.
+    /// lie between the keys', so their rounded corners stay circular arcs.
     LiveRect(Box<(LiveRectParts, LiveRectParts)>),
     /// Text, symbols and images: their transforms interpolate.
     Placed,
@@ -1076,19 +1076,15 @@ fn live_rect(s: &LiveShape) -> Option<LiveRectParts> {
 }
 
 /// The parts of `a` and `b` when steps between them can be live rectangles: both are live
-/// rectangles with the same corner kinds and the same rotation, reflection and shear, so each step
-/// only moves and resizes.
+/// rectangles with the same corner kinds, turned and reflected alike, and with no scale or shear
+/// left in their transforms, so each step only moves and resizes and its corners stay circular.
 fn live_rect_pair(a: &LiveShape, b: &LiveShape) -> Option<(LiveRectParts, LiveRectParts)> {
     let (x, y) = (live_rect(a)?, live_rect(b)?);
     let (p, q) = (x.xf.as_coeffs(), y.xf.as_coeffs());
-    let scale = p[..4].iter().chain(&q[..4]).map(|c| c.abs()).fold(0.0, f64::max);
-    let determinant_sign = |c: [f64; 6]| {
-        let scale = if scale > 0.0 { scale } else { 1.0 };
-        let det = (c[0] / scale) * (c[3] / scale) - (c[1] / scale) * (c[2] / scale);
-        (det > 0.0, det < 0.0)
-    };
-    (x.kinds == y.kinds && p[..4].iter().zip(&q[..4]).all(|(a, b)| (a - b).abs() <= 1e-9 * scale) && determinant_sign(p) == determinant_sign(q))
-        .then_some((x, y))
+    // A rotation or a reflection: unit columns at right angles.
+    let rigid =
+        |c: [f64; 6]| (c[0].hypot(c[1]) - 1.0).abs() < 1e-9 && (c[2].hypot(c[3]) - 1.0).abs() < 1e-9 && (c[0] * c[2] + c[1] * c[3]).abs() < 1e-9;
+    (x.kinds == y.kinds && rigid(p) && rigid(q) && p[..4].iter().zip(&q[..4]).all(|(a, b)| (a - b).abs() < 1e-9)).then_some((x, y))
 }
 
 /// `n` shrunk to a point at `c`: the counterpart of an object only one of two groups has.
