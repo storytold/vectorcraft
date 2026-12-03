@@ -25,7 +25,7 @@ pub(super) fn flatten(bytes: &[u8], grayscale: bool, grayscale_composed: bool) -
         .map(|page| {
             let id = page.raw().obj_id()?;
             let object = ObjRef::new(id.obj_number.try_into().ok()?, id.gen_number.try_into().ok()?);
-            if !spool_raster::page_draws_transparently(&doc, doc.get(object).as_dict()?) {
+            if !page_draws_transparently(&doc, doc.get(object).as_dict()?) {
                 return None;
             }
             let (width, height) = page.render_dimensions();
@@ -64,6 +64,113 @@ pub(super) fn flatten(bytes: &[u8], grayscale: bool, grayscale_composed: bool) -
     )
     .ok()
     .flatten()
+}
+
+/// Whether the content of `page` paints with transparency: a `gs` that sets a soft mask, a constant
+/// alpha below 1 or a blend mode other than `Normal` or `Compatible`, an image with a soft mask, or
+/// such paint inside a form XObject or tiling pattern it draws. Only what the content uses counts,
+/// so a page that shares a transparent resource without painting with it keeps its vectors. Content
+/// past the walk's budgets counts as transparent, which only costs a raster sheet.
+fn page_draws_transparently(doc: &Document, page: &Dict) -> bool {
+    let Some(contents) = page.get(b"Contents") else { return false };
+    let resources = page.get(b"Resources").map(|r| doc.resolve(r));
+    let mut walk = Walk { budget: DecodeBudget::page(), seen: Vec::new() };
+    walk.content(doc, contents, resources.as_deref().and_then(Object::as_dict), 0)
+}
+
+/// The budgets of one page's transparency walk.
+struct Walk {
+    budget: DecodeBudget,
+    /// The forms and patterns already walked: shared content is read once.
+    seen: Vec<ObjRef>,
+}
+
+impl Walk {
+    const MAX_DEPTH: usize = 16;
+    const MAX_STREAMS: usize = 4096;
+
+    fn content(&mut self, doc: &Document, contents: &Object, resources: Option<&Dict>, depth: usize) -> bool {
+        if depth > Self::MAX_DEPTH {
+            return true;
+        }
+        for read in self.budget.decode_contents_with_damage(doc, contents) {
+            let Ok((bytes, _)) = read else { return true };
+            for op in content::ops(&bytes) {
+                let transparent = match op.op.as_slice() {
+                    b"gs" => op.last_name().is_some_and(|name| self.named(doc, resources, b"ExtGState", name, depth, Self::state)),
+                    b"Do" => op.last_name().is_some_and(|name| self.named(doc, resources, b"XObject", name, depth, Self::xobject)),
+                    b"scn" | b"SCN" => op.last_name().is_some_and(|name| self.named(doc, resources, b"Pattern", name, depth, Self::xobject)),
+                    b"BI" => op.inline.as_ref().is_some_and(|(dict, _)| soft_masked(dict)),
+                    _ => false,
+                };
+                if transparent {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Looks `name` up in the `category` of `resources` and asks `check` about it.
+    fn named(
+        &mut self,
+        doc: &Document,
+        resources: Option<&Dict>,
+        category: &[u8],
+        name: &[u8],
+        depth: usize,
+        check: fn(&mut Self, &Document, Option<ObjRef>, &Dict, usize) -> bool,
+    ) -> bool {
+        let Some(group) = resources.and_then(|r| r.get(category)).map(|g| doc.resolve(g)) else { return false };
+        let Some(entry) = group.as_dict().and_then(|g| g.get(name)) else { return false };
+        let id = entry.as_ref();
+        let object = doc.resolve(entry);
+        object.as_dict().is_some_and(|dict| check(self, doc, id, dict, depth))
+    }
+
+    fn state(&mut self, doc: &Document, _: Option<ObjRef>, state: &Dict, _: usize) -> bool {
+        let alpha = |key: &[u8]| state.get(key).map(|v| doc.resolve(v)).and_then(|v| v.as_f64()).is_some_and(|a| a < 1.0);
+        let mask = state.get(b"SMask").map(|v| doc.resolve(v)).is_some_and(|m| m.as_name() != Some(b"None"));
+        let blend = state.get(b"BM").map(|v| doc.resolve(v)).is_some_and(|bm| {
+            let normal = |o: &Object| matches!(o.as_name(), Some(b"Normal" | b"Compatible"));
+            match bm.as_ref() {
+                Object::Array(modes) => !modes.first().is_none_or(normal),
+                other => !normal(other),
+            }
+        });
+        alpha(b"CA") || alpha(b"ca") || mask || blend
+    }
+
+    /// An image, form XObject or pattern: a soft-masked image, or transparent paint inside the
+    /// form's or tiling pattern's content (with its own resources) or a shading pattern's state.
+    fn xobject(&mut self, doc: &Document, id: Option<ObjRef>, dict: &Dict, depth: usize) -> bool {
+        if dict.get(b"Subtype").and_then(Object::as_name) == Some(b"Image") {
+            return soft_masked(dict);
+        }
+        if let Some(state) = dict.get(b"ExtGState").map(|s| doc.resolve(s))
+            && state.as_dict().is_some_and(|s| self.state(doc, None, s, depth))
+        {
+            return true;
+        }
+        if !paints_content(dict) {
+            return false;
+        }
+        let Some(id) = id else { return true };
+        if self.seen.contains(&id) {
+            return false;
+        }
+        if self.seen.len() >= Self::MAX_STREAMS {
+            return true;
+        }
+        self.seen.push(id);
+        let resources = dict.get(b"Resources").map(|r| doc.resolve(r));
+        self.content(doc, &Object::Ref(id), resources.as_deref().and_then(Object::as_dict), depth + 1)
+    }
+}
+
+/// An image that carries its own soft mask, or alpha in its JPEG 2000 data.
+fn soft_masked(dict: &Dict) -> bool {
+    dict.get(b"SMask").is_some_and(|m| m.as_name() != Some(b"None")) || dict.get(b"SMaskInData").and_then(Object::as_int).is_some_and(|n| n > 0)
 }
 
 /// RGB tiles cannot preserve profiled output, process or spot plates, or driver-side overprint.

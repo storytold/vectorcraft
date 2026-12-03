@@ -579,6 +579,34 @@ fn discovery_valid(p: &mut HostedPrint, mode: PrintMode, pending: bool) {
     p.set_settings_valid(mode != PrintMode::Print || !(pending || p.state().discovering()) || !physical);
 }
 
+/// Another printer, or its paper lookup ending: the papers the dialog lists become the printer's, and a held answer
+/// that names a paper from the previous list keeps that paper's size. True once the new list has come.
+fn follow_printer(app: &mut VectorcraftApp, open: &mut Open, d: &mut Drained) -> bool {
+    let printer_changed = d.printer != open.papers.0;
+    let mut papers_changed = false;
+    if printer_changed || open.papers_pending {
+        let (papers, pending) = papers_of(app, open.mode, &d.printer, printer_changed);
+        // The held answer still names a paper from the previous list.
+        if let Some(answer) = &mut d.ok
+            && let Some(paper) = printer_paper(&answer.fields, &open.papers.1)
+            && (pending || !printer_paper(&answer.fields, &papers).is_some_and(|new| same_size(paper, new)))
+        {
+            answer.fields.set("width", paper.width);
+            answer.fields.set("height", paper.height);
+            answer.fields.set("media", Media::Custom.id());
+        }
+        // While the new printer's lookup runs, the Size list keeps the sizes before it, so the paper chosen keeps its
+        // name and size until the driver answers.
+        papers_changed = !pending;
+        open.papers.0 = d.printer.clone();
+        if !pending {
+            open.papers.1 = papers;
+        }
+        open.papers_pending = pending;
+    }
+    papers_changed
+}
+
 /// One pass of the pump over the open dialog; false once it has closed.
 fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs, open: &mut Open) -> bool {
     // Setup… looks the printers up again on some systems, so the row shows it once the discovery has ended.
@@ -618,30 +646,9 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     // choose a size the list lacks, so the Size row is read after the preset events and the list is made again to
     // hold it.
     let mut media = on(dialogs, |p| p.fields().text("media").map(str::to_string)).flatten().unwrap_or_default();
-    let printer_changed = d.printer != open.papers.0;
-    let mut papers_changed = false;
     // The paper chosen from the previous list, read before the list is replaced.
     let chosen = on(dialogs, |p| printer_paper(p.fields(), &open.papers.1).cloned()).flatten();
-    if printer_changed || open.papers_pending {
-        let (papers, pending) = papers_of(app, open.mode, &d.printer, printer_changed);
-        // The held answer still names a paper from the previous list.
-        if let Some(answer) = &mut d.ok
-            && let Some(paper) = printer_paper(&answer.fields, &open.papers.1)
-            && (pending || !printer_paper(&answer.fields, &papers).is_some_and(|new| same_size(paper, new)))
-        {
-            answer.fields.set("width", paper.width);
-            answer.fields.set("height", paper.height);
-            answer.fields.set("media", Media::Custom.id());
-        }
-        // While the new printer's lookup runs, the Size list keeps the sizes before it, so the paper chosen keeps its
-        // name and size until the driver answers.
-        papers_changed = !pending;
-        open.papers.0 = d.printer.clone();
-        if !pending {
-            open.papers.1 = papers;
-        }
-        open.papers_pending = pending;
-    }
+    let papers_changed = follow_printer(app, open, &mut d);
     if open.papers_pending {
         ctx.request_repaint();
     }
