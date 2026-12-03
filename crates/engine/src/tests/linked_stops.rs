@@ -137,12 +137,14 @@ fn spot_gradients_export_as_separation_shadings() {
     run(
         &mut s,
         "paint.editGradient",
-        json!({"stops": [{"offset": 0, "swatch": "Ink", "tint": 80, "midpoint": 30}, {"offset": 1, "color": "#ffffff"}]}),
+        json!({"stops": [{"offset": 0, "swatch": "Ink", "tint": 80, "midpoint": 0.3}, {"offset": 1, "color": "#ffffff"}]}),
     );
     let (pdf, _) = pdf_of(&s);
     assert!(pdf.contains("/Separation/Ink/DeviceCMYK") && !pdf.contains("/DeviceN"), "still one spot ink");
     let functions: Vec<_> = pdf.match_indices("/C0[").filter_map(|(i, _)| pdf.get(i..i + 24)).collect();
     assert!(pdf.contains("/C0[0.8]/C1[0.4]") && pdf.contains("/C0[0.4]/C1[0]"), "the tints through the midpoint: {functions:?}");
+    let bounds: Vec<_> = pdf.match_indices("/Bounds").filter_map(|(i, _)| pdf.get(i..i + 16)).collect();
+    assert!(pdf.contains("/Bounds[0.3]"), "the midpoint stop sits at 30 %: {bounds:?}");
     // Mixing the spot ink with an RGB color writes the gradient without the spot ink, with a warning.
     run(&mut s, "paint.editGradient", json!({"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00"}]}));
     let (pdf, warnings) = pdf_of(&s);
