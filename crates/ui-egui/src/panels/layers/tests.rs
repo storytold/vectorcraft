@@ -260,6 +260,81 @@ fn delete_selection_refusals_and_a_document_change() {
     assert!(first.node(NodeId(art)).is_some(), "the first document keeps the layer");
 }
 
+/// Delete in the rows on the panel's selection: what [`LayerTree::selection`] lists, as the rows
+/// report it, answered OK when the panel asks.
+fn delete_the_selected_rows(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let rows = DocLayers::new(app, app.session.active().unwrap()).selection().layers;
+    feed(app, vec![LayersEvent::Delete(rows.into_iter().map(LayerRowKey::Layer).collect())]);
+    answer(app, ctx, true);
+}
+
+/// A plain click on a ruler guide's row, after an object row in another layer made that layer
+/// current, highlights only the guide's row, and Delete, the trash and the menu's Delete
+/// Selection each delete the guide and keep both layers and the art (#10599).
+#[test]
+fn delete_after_a_guide_row_click_deletes_the_guide_not_the_current_layer() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+    let first = app.session.active().unwrap().doc.layers[0].id;
+    run(&mut app, "guide.add", json!({"vertical": false, "pos": 50, "layer": first.0}));
+    let second = NodeId(run(&mut app, "layer.new", json!({"top": true}))["id"].as_u64().unwrap());
+    let rect = NodeId(run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+    run(&mut app, "select.none", json!({}));
+    let click_the_guide = |app: &mut VectorcraftApp| {
+        select_with(app, rect, Mods::NONE);
+        assert_eq!(app.session.active().unwrap().current_layer(), Some(second), "the object's row makes Layer 2 current");
+        feed(app, vec![LayersEvent::Select(LayerSelect::new(SelectionChange::Set(vec![RowId::Guide(0)]), None))]);
+        let st = app.session.active().unwrap();
+        assert_eq!(vectorcraft_engine::cmd::guide_indexes(&st.doc, &st.selection.guides), [0], "the guide is selected");
+        assert_eq!(DocLayers::new(app, st).selection().layers, [RowId::Guide(0)], "only the guide's row is highlighted");
+    };
+    let kept = |app: &VectorcraftApp, how: &str| {
+        let st = app.session.active().unwrap();
+        assert!(st.doc.ruler_guides().is_empty(), "{how} deletes the guide");
+        assert!([first, second, rect].iter().all(|id| st.doc.node(*id).is_some()), "{how} keeps both layers and the art");
+        assert!(!app.any_dialog_open(), "{how} asks nothing");
+    };
+
+    click_the_guide(&mut app);
+    delete_the_selected_rows(&mut app, &ctx);
+    kept(&app, "Delete");
+
+    for how in ["The trash", "Delete Selection"] {
+        run(&mut app, "edit.undo", json!({}));
+        click_the_guide(&mut app);
+        let (id, params) = match how {
+            "The trash" => controls::footer_pick(&DocLayers::new(&app, app.session.active().unwrap()), controls::DELETE, Mods::NONE).unwrap(),
+            _ => ("ui.layerDelete".to_string(), json!({})),
+        };
+        app.run(&id, params).unwrap();
+        answer(&mut app, &ctx, true);
+        kept(&app, how);
+    }
+}
+
+/// With a blend selected and no row highlighted, Delete in the rows deletes the blend its spine's
+/// row stands for, not the current layer, and that row alone is highlighted.
+#[test]
+fn delete_on_a_spine_row_deletes_the_blend_not_the_current_layer() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let blend = NodeId(app.run("object.blend.make", json!({"smooth": true})).unwrap()["id"].as_u64().unwrap());
+    let st = app.session.active().unwrap();
+    assert!(st.highlighted_rows().is_empty() && st.current_layer() == Some(layer));
+    assert_eq!(DocLayers::new(&app, st).selection().layers, [RowId::Spine(blend)], "only the spine's row is highlighted");
+    delete_the_selected_rows(&mut app, &ctx);
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(blend).is_none(), "Delete deletes the blend");
+    assert!(doc.node(layer).is_some(), "Delete keeps the current layer");
+}
+
 /// Mask editing lists only the mask's layer, and ending it lists the rows again.
 #[test]
 fn mask_editing_lists_only_the_mask() {

@@ -501,11 +501,12 @@ fn art_drop(st: &DocState, payload: &DropPayload, target: NodeId, position: Laye
     Some(("layer.move".into(), json!({"ids": ids, "target": target.0, "place": place(position), "copy": copy})))
 }
 
-/// Delete or Backspace in the rows: the layer, group and object rows (`ui.layerDelete`, which asks
-/// first when a layer among them holds art), else the ruler guides.
+/// Delete or Backspace in the rows: the layer, group and object rows and the blends of spine rows
+/// (`ui.layerDelete`, which asks first when a layer among them holds art), else the ruler guides.
 fn delete_command(rows: &[LayerRowKey<RowId>]) -> Option<(String, Value)> {
     let row_of = |key: &LayerRowKey<RowId>| if let LayerRowKey::Layer(row) = key { Some(*row) } else { None };
-    let ids: Vec<u64> = rows.iter().filter_map(row_of).filter_map(|r| if let RowId::Node(id) = r { Some(id.0) } else { None }).collect();
+    let node = |r: RowId| if let RowId::Node(id) | RowId::Spine(id) = r { Some(id.0) } else { None };
+    let ids: Vec<u64> = rows.iter().filter_map(row_of).filter_map(node).collect();
     if !ids.is_empty() {
         return Some(("ui.layerDelete".into(), json!({"ids": ids})));
     }

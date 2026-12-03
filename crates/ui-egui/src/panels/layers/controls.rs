@@ -20,7 +20,7 @@ use crate::panel_drag::PanelDrag;
 const RECALL: &str = "ui.layers.recall";
 
 // The footer's actions, in the order given to the bar.
-const DELETE: usize = 0;
+pub(super) const DELETE: usize = 0;
 const NEW_LAYER: usize = 1;
 const NEW_SUBLAYER: usize = 2;
 const MASK: usize = 3;
@@ -523,6 +523,11 @@ fn delete_rows(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         (None, Some(v)) => row(v).map(|id| vec![id]),
         (None, None) => {
             let rows = listed_highlighted_rows(st);
+            // Selected ruler guides or blends, not the current layer, are what the panel shows
+            // selected: they go as the trash deletes them (#10599).
+            if rows.is_empty() && !confirmed && (!st.selection.guides.is_empty() || selects_a_blend(st)) {
+                return app.run("edit.clear", json!({}));
+            }
             if rows.is_empty() && st.current_layer().is_some() && listed_current_layer(st).is_none() {
                 return Err("the object is outside the isolated group".into());
             }
@@ -561,6 +566,11 @@ fn delete_rows(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 fn in_isolated_art(st: &vectorcraft_engine::DocState, id: NodeId) -> bool {
     let root = st.isolation.filter(|i| st.doc.node(*i).is_some());
     root.is_none_or(|r| st.doc.ancestry(id).is_some_and(|a| a.contains(&r)))
+}
+
+/// Whether a blend is selected: the panel shows its spine's row selected.
+fn selects_a_blend(st: &vectorcraft_engine::DocState) -> bool {
+    st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. })))
 }
 
 /// The highlighted rows the panel lists: in isolation mode only those in the isolated art.
