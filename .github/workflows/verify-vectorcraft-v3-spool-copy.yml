@@ -86,6 +86,11 @@ jobs:
               sources = [p["source"] for p in packages if p["name"] == crate]
               print(crate, sources)
               assert len(sources) == 1 and sources[0].endswith("#" + os.environ["SHARED_REV"])
+          vello = {(p["name"], p["version"]): p["source"] for p in packages if p["name"] in ("vello_cpu", "vello_common")}
+          print(vello)
+          for crate in ("vello_cpu", "vello_common"):
+              assert vello[crate, "0.0.8"].endswith("#" + os.environ["SHARED_REV"])
+          assert any(name == "vello_cpu" and version.startswith("0.2.") and source.startswith("registry+") for (name, version), source in vello.items())
           PY
           cat >> apps/vectorcraft/src/printing.rs <<'RUST'
 
@@ -94,7 +99,22 @@ jobs:
               include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.github/qa/vectorcraft-legacy-queue.rs"));
           }
           RUST
-          cargo test --locked -p vectorcraft --bin vectorcraft printing:: -- --nocapture
+          cargo test --locked -p vectorcraft --bin vectorcraft --no-run --message-format=json > "$RUNNER_TEMP/vector-v3-build.jsonl"
+          python - <<'PY'
+          import json, os, pathlib, shutil
+          temporary = pathlib.Path(os.environ["RUNNER_TEMP"])
+          events = (temporary / "vector-v3-build.jsonl").read_text(encoding="utf-8").splitlines()
+          binaries = {
+              event["executable"] for event in map(json.loads, events)
+              if event.get("reason") == "compiler-artifact" and event.get("executable")
+              and event["target"]["name"] == "vectorcraft" and event["profile"]["test"]
+          }
+          assert len(binaries) == 1, binaries
+          destination = pathlib.Path("vectorcraft-test-bin")
+          destination.mkdir()
+          shutil.copyfile(binaries.pop(), destination / "vectorcraft-print-test.exe")
+          PY
+          ./vectorcraft-test-bin/vectorcraft-print-test.exe printing:: --nocapture
       - name: Capture actual output on the signed inbox v3 and v4 file-port queues
         shell: pwsh
         run: ./.github/qa/prepare-legacy-queue-capture.ps1
@@ -104,6 +124,13 @@ jobs:
           name: vectorcraft-legacy-queue-captures
           path: captured-postscript/
           if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: vectorcraft-legacy-queue-test-binary
+          path: vectorcraft-test-bin/vectorcraft-print-test.exe
+          if-no-files-found: ignore
           retention-days: 7
 
   inspect:

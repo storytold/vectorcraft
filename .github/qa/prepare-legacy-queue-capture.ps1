@@ -12,11 +12,15 @@ $env:VECTORCRAFT_CAPTURE_QUEUE = $queue
 $env:VECTORCRAFT_CAPTURE_DRIVER = $model.Key
 $env:VECTORCRAFT_CAPTURE_CASE = $case
 $env:VECTORCRAFT_CAPTURE_REPORT = $folder.FullName
-cargo test --locked -p vectorcraft --bin vectorcraft capture_legacy_queue_through_the_vectorcraft_print_service -- --ignored --nocapture 2>&1 |
+& $exe.FullName printing::legacy_queue_capture::capture_legacy_queue_through_the_vectorcraft_print_service --exact --ignored --nocapture 2>&1 |
     Tee-Object -FilePath (Join-Path $folder.FullName "$case-receipt.log")
+if (!$LASTEXITCODE -and !(Select-String -LiteralPath (Join-Path $folder.FullName "$case-receipt.log") -SimpleMatch 'test result: ok. 1 passed')) {
+    throw 'The exact app capture test did not run.'
+}
 '@
 if (!$native.Contains($kitCall)) { throw 'The verified queue fixture submission changed.' }
 $native = $native.Replace($kitCall, $appCall)
 $file = Join-Path $env:RUNNER_TEMP 'vectorcraft-legacy-queue.ps1'
 [IO.File]::WriteAllText($file, $native)
+$exe = Get-Item -LiteralPath './vectorcraft-test-bin/vectorcraft-print-test.exe'
 & $file
