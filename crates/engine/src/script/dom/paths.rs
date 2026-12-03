@@ -540,7 +540,7 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
 /// path, one in a hidden or locked layer or group, or one on a locked artboard stops it before
 /// anything is deleted, as `PageItems.removeAll()` does. So does the clipping path of a group or
 /// layer that keeps other objects, or a compound path or group that clips one and would be left
-/// with no visible path or text.
+/// with no visible path or visible type that lays out glyphs to clip by.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     if super::layers::is_scoped(a, "PathItems") {
         return super::layers::scoped_remove_all(h, a);
@@ -579,9 +579,21 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
             if kids.iter().any(|k| affected.contains(&k.id)) {
                 affected.insert(n.id);
             }
-            if (matches!(n.kind, NodeKind::Path { .. } | NodeKind::Text(_)) && n.visible && !going.contains(&n.id))
-                || kids.iter().any(|k| k.visible && geometry.contains(&k.id))
-            {
+            // A clip outline takes in visible paths and the glyphs of visible type, as
+            // `push_clip_shapes` does; type that lays out no glyphs (blank, or overset) gives no outline.
+            let shape = n.visible
+                && match &n.kind {
+                    NodeKind::Path { .. } => true,
+                    NodeKind::Text(t) => {
+                        t.runs.iter().any(|r| !r.text.trim().is_empty())
+                            && !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).to_bezpath().elements().is_empty()
+                    }
+                    _ => false,
+                };
+            // A clipping group's outline is its first member's alone.
+            let inner =
+                if n.clips() { kids.first().is_some_and(|k| geometry.contains(&k.id)) } else { kids.iter().any(|k| geometry.contains(&k.id)) };
+            if n.visible && ((shape && !going.contains(&n.id)) || inner) {
                 geometry.insert(n.id);
             }
             if n.clips()
