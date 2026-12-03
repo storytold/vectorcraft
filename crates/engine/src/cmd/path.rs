@@ -179,19 +179,18 @@ pub(super) fn path_mut(d: &mut vectorcraft_doc::Document, id: NodeId) -> Result<
 /// Transform `anchors` of path `id` by `xf` when the path has cut Live Corners: the anchors of its
 /// uncut outline move (with `interpolate` and a move, as [`move_interpolating_handles`] moves
 /// them) and the corners are cut again with the same radii, so they stay live
-/// ([`vectorcraft_doc::edit_corner_anchors`]). Returns the anchors of the path as drawn to keep
-/// selected and whether their layout changed, or `None` for a path without cut corners.
+/// ([`vectorcraft_doc::edit_corner_anchors`]). Returns `None`, changing nothing, for a path
+/// without cut corners.
 fn transform_live_corner_anchors(
     d: &mut vectorcraft_doc::Document,
     id: NodeId,
     anchors: &BTreeSet<AnchorRef>,
-    selected: &BTreeSet<AnchorRef>,
     xf: vectorcraft_geom::Affine,
     interpolate: bool,
-) -> Option<(BTreeSet<AnchorRef>, bool)> {
+) -> Option<()> {
     let NodeKind::Path { path, live, .. } = &mut d.node_mut(id)?.kind else { return None };
     let c = xf.as_coeffs();
-    vectorcraft_doc::edit_corner_anchors(path, live, anchors, selected, |base, set| {
+    vectorcraft_doc::edit_corner_anchors(path, live, anchors, |base, set| {
         if interpolate && c[..4] == [1.0, 0.0, 0.0, 1.0] {
             move_interpolating_handles(base, set, Vec2::new(c[4], c[5]));
         } else {
@@ -202,6 +201,65 @@ fn transform_live_corner_anchors(
             }
         }
     })
+}
+
+/// For each anchor of path `id` as drawn (per subpath), the anchor of its uncut outline it comes
+/// from ([`vectorcraft_doc::LiveCorners::sources`]), or `None` when `id` is not a path.
+fn corner_sources(d: &Document, id: NodeId) -> Option<Vec<Vec<usize>>> {
+    let NodeKind::Path { path, live, .. } = &d.node(id)?.kind else { return None };
+    Some(vectorcraft_doc::LiveCorners::new(path, live.as_deref())?.sources().to_vec())
+}
+
+/// After the anchors of path `id` as drawn changed from `before` to `after` (each listing the
+/// corners they come from, as [`corner_sources`] gives them), point the selected anchors and the
+/// key anchor of `sel` on that path at the anchors of the same corners, and drop the path's
+/// selected segments. An unchanged layout leaves `sel` as it is.
+fn remap_corner_anchors(sel: &mut Selection, id: NodeId, before: &[Vec<usize>], after: &[Vec<usize>]) {
+    if before == after {
+        return;
+    }
+    let source = |(si, ai): AnchorRef| before.get(si).and_then(|v| v.get(ai)).copied();
+    let drawn =
+        |k: usize| after.iter().enumerate().flat_map(move |(si, v)| v.iter().enumerate().filter(move |(_, s)| **s == k).map(move |(ai, _)| (si, ai)));
+    if let Some(set) = sel.anchors.get_mut(&id) {
+        let corners: BTreeSet<usize> = set.iter().filter_map(|r| source(*r)).collect();
+        *set = corners.into_iter().flat_map(drawn).collect();
+    }
+    if let Some((key, r)) = sel.key_anchor
+        && key == id
+    {
+        sel.key_anchor = source(r).and_then(|k| drawn(k).next()).map(|r| (id, r));
+    }
+    sel.segments.remove(&id);
+}
+
+/// Snap pixel-aligned path `id`, or the pixel-aligned compound path that holds it, to the pixel
+/// grid again, with `sel` following its anchors when the snap cuts its Live Corners again with a
+/// different layout ([`remap_corner_anchors`]).
+fn snap_keeping_selection(d: &mut Document, id: NodeId, sel: &mut Selection, before: Option<&[Vec<usize>]>) {
+    let top = compound_or_self(d, id);
+    if let Some(n) = d.node_mut(top) {
+        super::object::snap_if_aligned(n);
+    }
+    if let (Some(before), Some(after)) = (before, corner_sources(d, id)) {
+        remap_corner_anchors(sel, id, before, &after);
+    }
+}
+
+/// Whether `apply` on a copy of the active document, followed by the pixel-grid snap that
+/// [`Session::edit`] makes, leaves the document as it was (a nudge that the snap of a
+/// pixel-aligned path takes back). Without a pixel-aligned path among `ids` (or a compound path
+/// holding one) the answer is `false` without trying.
+fn snap_undoes(s: &Session, ids: impl IntoIterator<Item = NodeId>, apply: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<bool> {
+    let st = s.doc()?;
+    if !ids.into_iter().any(|id| st.doc.node(compound_or_self(&st.doc, id)).is_some_and(|n| n.extras().pixel_aligned)) {
+        return Ok(false);
+    }
+    let mut doc = (*st.doc).clone();
+    let mut sel = st.selection.clone();
+    apply(&mut doc, &mut sel)?;
+    super::refresh_pixel_aligned(&st.doc, &mut doc);
+    Ok(doc == *st.doc)
 }
 
 fn append_anchor(s: &mut Session, p: &Value) -> Result<Value> {
@@ -321,7 +379,7 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
     // `patterns` (default: General › Transform Pattern Tiles) is on.
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &sel.whole())?, ..Scaling::default() };
     let interpolate = interpolates_handles(s, p, C)?;
-    s.edit(if bends.is_empty() { "Move" } else { "Reshape" }, |doc, live| {
+    let apply = |doc: &mut Document, live: &mut Selection| -> Result<()> {
         transform_selected(doc, &sel, live, &plain, vectorcraft_geom::Affine::translate(d), sc, interpolate)?;
         for &(id, si, seg) in &bends {
             if let Some(sp) = path_mut(doc, id)?.subpaths.get_mut(si) {
@@ -329,7 +387,13 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
             }
         }
         Ok(())
-    })?;
+    };
+    // Anchors that the pixel-grid snap puts back where they were change nothing, and record no
+    // undo step.
+    if sel.whole().is_empty() && sel.guides.is_empty() && snap_undoes(s, sel.anchors.keys().copied(), apply)? {
+        return ok();
+    }
+    s.edit(if bends.is_empty() { "Move" } else { "Reshape" }, apply)?;
     // Transform Again repeats a move that moved something; a drag records it when it commits. A
     // move that held segments' anchors is not one move of the selection.
     let st = s.doc_mut()?;
@@ -415,19 +479,10 @@ fn transform_selected(
             Some(set)
                 if c[..4] == [1.0, 0.0, 0.0, 1.0]
                     && !plain.contains(id)
-                    && let Some((keep, changed)) =
-                        transform_live_corner_anchors(doc, *id, set, live_sel.anchors.get(id).unwrap_or(&BTreeSet::new()), xf, interpolate) =>
+                    && let Some(before) = corner_sources(doc, *id)
+                    && transform_live_corner_anchors(doc, *id, set, xf, interpolate).is_some() =>
             {
-                if changed {
-                    if let Some(selected) = live_sel.anchors.get_mut(id) {
-                        *selected = keep;
-                    }
-                    live_sel.segments.remove(id);
-                }
-                let top = compound_or_self(doc, *id);
-                if let Some(n) = doc.node_mut(top) {
-                    super::object::snap_if_aligned(n);
-                }
+                snap_keeping_selection(doc, *id, live_sel, Some(&before));
             }
             Some(set) => {
                 let path = path_mut(doc, *id)?;
@@ -862,34 +917,17 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit("Move", |d, sel| {
         let old = d.node(id).and_then(|n| n.path_data()).and_then(|p| p.subpaths.get(si)).and_then(|sp| sp.anchors.get(ai)).map(|a| a.p);
+        let before = corner_sources(d, id);
         let moved = BTreeSet::from([(si, ai)]);
-        let kept = old.and_then(|p0| {
-            transform_live_corner_anchors(
-                d,
-                id,
-                &moved,
-                sel.anchors.get(&id).unwrap_or(&BTreeSet::new()),
-                vectorcraft_geom::Affine::translate(pos - p0),
-                false,
-            )
-        });
-        if let Some((keep, true)) = &kept {
-            if let Some(selected) = sel.anchors.get_mut(&id) {
-                *selected = keep.clone();
-            }
-            sel.segments.remove(&id);
-        }
+        let kept = old.and_then(|p0| transform_live_corner_anchors(d, id, &moved, vectorcraft_geom::Affine::translate(pos - p0), false));
         if kept.is_none() {
             let path = path_mut(d, id)?;
             let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
             *a = a.transform(vectorcraft_geom::Affine::translate(pos - a.p));
         }
         // A pixel-aligned path, or the pixel-aligned compound path that holds it, snaps to the
-        // pixel grid again.
-        let top = compound_or_self(d, id);
-        if let Some(n) = d.node_mut(top) {
-            super::object::snap_if_aligned(n);
-        }
+        // pixel grid again, and the selection follows a path whose corners were cut again.
+        snap_keeping_selection(d, id, sel, kept.and(before.as_deref()));
         Ok(())
     })?;
     ok()

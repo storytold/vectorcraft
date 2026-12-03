@@ -280,17 +280,16 @@ pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corne
 /// Edit the anchors of the uncut outline that `anchors` (of the path as drawn) come from, while the
 /// path keeps its Live Corners: `edit` gets the outline in document space and those of its anchors,
 /// and the path is cut again with the same radii and kinds. A live rectangle or polygon becomes a
-/// [`LiveShape::Path`] with that outline. Returns `selected` remapped to the new drawn anchors and
-/// whether the anchor layout changed. An unchanged layout keeps `selected` as it is.
+/// [`LiveShape::Path`] with that outline. [`LiveCorners::sources`] before and after the edit map
+/// the anchors as drawn to the corners they come from.
 /// Returns `None`, leaving the path unchanged, when the path has no live shape or
 /// no cut corner, or is a rectangle sheared or scaled unevenly.
 pub fn edit_corner_anchors(
     path: &mut PathData,
     live: &mut Option<Box<LiveShape>>,
     anchors: &BTreeSet<AnchorRef>,
-    selected: &BTreeSet<AnchorRef>,
     edit: impl FnOnce(&mut PathData, &BTreeSet<AnchorRef>),
-) -> Option<(BTreeSet<AnchorRef>, bool)> {
+) -> Option<()> {
     live.as_ref()?;
     if let Some(LiveShape::Rectangle { xf, .. }) = live.as_deref() {
         let [a, b, c, d, _, _] = xf.as_coeffs();
@@ -299,7 +298,7 @@ pub fn edit_corner_anchors(
             return None;
         }
     }
-    let (mut base, moved, picked, radii, kinds, relative, sources) = {
+    let (mut base, moved, radii, kinds, relative) = {
         let lc = LiveCorners::new(path, live.as_deref())?;
         if !lc.drawn.iter().any(|r| *r > 0.0) {
             return None;
@@ -310,8 +309,7 @@ pub fn edit_corner_anchors(
         }
         let mut radii = lc.radii.clone();
         radii.resize(lc.base.anchor_count(), 0.0);
-        let picked: BTreeSet<usize> = selected.iter().filter_map(|(si, ai)| lc.sources.get(*si)?.get(*ai).copied()).collect();
-        (lc.base.transformed(lc.xf), moved, picked, radii, lc.kinds.clone(), lc.relative, lc.sources.clone())
+        (lc.base.transformed(lc.xf), moved, radii, lc.kinds.clone(), lc.relative)
     };
     let mut on_base = BTreeSet::new();
     let mut k = 0;
@@ -327,9 +325,7 @@ pub fn edit_corner_anchors(
     let l = LiveShape::Path { base, radii, kinds, radii_relative: relative };
     *path = l.to_path();
     *live = Some(Box::new(l));
-    let lc = LiveCorners::new(path, live.as_deref())?;
-    let changed = lc.sources != sources;
-    Some((if changed { lc.anchors_of(&picked) } else { selected.clone() }, changed))
+    Some(())
 }
 
 #[cfg(test)]

@@ -1391,3 +1391,58 @@ fn an_unchanged_corner_layout_keeps_the_selection() {
         assert_eq!(s.doc().unwrap().selection, before, "{command}");
     }
 }
+
+#[test]
+fn a_recut_keeps_the_key_anchor_on_its_corner() {
+    for command in ["path.moveAnchor", "path.moveAnchors"] {
+        let (mut s, id) = session();
+        run(&mut s, json!({"radius": 10}));
+        let (selected, moved, key, target, sources) = {
+            let n = s.doc().unwrap().doc.node(id).unwrap();
+            let lc = LiveCorners::of(n).unwrap();
+            // The top right corner moves to the middle of the rectangle.
+            let moved = *lc.anchors_of(&BTreeSet::from([1])).first().unwrap();
+            let key = *lc.anchors_of(&BTreeSet::from([3])).first().unwrap();
+            let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + vectorcraft_geom::Vec2::new(-50.0, 30.0);
+            (BTreeSet::from([moved, key]), moved, key, target, lc.sources().to_vec())
+        };
+        let sel = &mut s.doc_mut().unwrap().selection;
+        sel.anchors.insert(id, selected);
+        sel.key_anchor = Some((id, key));
+        let params = if command == "path.moveAnchor" {
+            json!({"id": id.0, "subpath": moved.0, "anchor": moved.1, "x": target.x, "y": target.y})
+        } else {
+            json!({"dx": -50, "dy": 30, "interpolate": false})
+        };
+        s.execute(command, &params).unwrap();
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        assert_ne!(lc.sources(), sources, "{command}: the corner becomes straight");
+        let now = s.doc().unwrap().selection.key_anchor;
+        assert_eq!(now, lc.anchors_of(&BTreeSet::from([3])).first().map(|r| (id, *r)), "{command}");
+        assert_ne!(now, Some((id, key)), "{command}: the key anchor's index changed with the recut");
+    }
+}
+
+/// A nudge of a pixel-aligned rounded rectangle's edge that the pixel-grid snap takes back
+/// changes nothing and records no undo step.
+#[test]
+fn a_nudge_the_pixel_grid_takes_back_records_no_undo_step() {
+    let (mut s, id) = session();
+    s.execute("object.setPixelAligned", &json!({"ids": [id.0]})).unwrap();
+    run(&mut s, json!({"radius": 10}));
+    let left: Vec<[usize; 2]> = {
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        lc.anchors_of(&BTreeSet::from([0, 3])).into_iter().map(|(si, ai)| [si, ai]).collect()
+    };
+    assert_eq!(left.len(), 4);
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": left, "mode": "set"})).unwrap();
+    // A first move by a whole point makes the rectangle a live path; the snap keeps that move.
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.moveAnchors", &json!({"dx": 1, "dy": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let doc = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.moveAnchors", &json!({"dx": 0.2, "dy": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
