@@ -13712,6 +13712,12 @@ server is asked as `localhost` on port 631; another socket path is not asked.
 In the desktop Print dialog, installed printers appear once the background lookup has returned and the dialog has
 applied the list. `ui.dialog.set` accepts a named `printer` once it appears in that list. PDF File is available at once.
 The dialog shows and announces printer discovery. Physical Print is disabled until the list is applied; PDF File and Done remain available.
+After a `printer` change, read `media` again once the new printer's sizes have loaded. Until then, the dialog keeps
+the previous printer's paper list. A printer paper the new printer lists by the same name and size stays chosen under
+the new printer's `printer:` id or as the built-in paper when the new list offers it. With the same key, the built-in
+paper can replace it either way up. With a different key, the built-in paper replaces it only when its orientation
+matches; otherwise, it becomes `custom` at its Width and Height. Any other printer paper also becomes `custom` at
+its Width and Height.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}
