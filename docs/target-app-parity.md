@@ -2993,7 +2993,9 @@ panel run `addon.cleanup.*`: Simplify Anchors (Keep Shape) on the shared kernel
 Show, Fix Selected and Fix All (each one undo step), Deep Ungroup and Rejoin Path Pieces. Tests: `addons::` in
 `vectorcraft-pathops`, `cmd::addons::cleanup::tests` in `vectorcraft-engine` (each kind found, fixed and clean art left
 alone; Fix All as one step; scopes; rejoin within the gap only) and `addons::cleanup::tests` in `vectorcraft-ui-egui`
-(the submenu opens the panel; Check lists what it finds). Commands: `docs/mcp.md` › Artwork Cleanup add-on.
+(the submenu opens the panel; Check lists what it finds). A result row's context menu shows the artwork for that
+finding or fixes the selected findings. Opening the menu on a selected row keeps the other selected rows.
+Commands: `docs/mcp.md` › Artwork Cleanup add-on.
 
 The add-on's text tools (2026-10-31) work on the shared text layout: Break Text into lines, paragraphs, words or glyphs
 and Split Text at Cursor make point type pieces placed by the glyph of their first character, Combine Point Text merges
