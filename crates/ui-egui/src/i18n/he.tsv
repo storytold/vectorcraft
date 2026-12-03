@@ -882,7 +882,7 @@ font-technology	Variable	משתנה
 	Disable Auto Add/Delete	השבתת הוספה/מחיקה אוטומטית
 	Interpolate Control Points When Moving Anchors	ביצוע אינטרפולציה של נקודות בקרה בעת הזזת נקודות עוגן
 	Disable Opacity Mask	השבתת מסכת אטימות
-	Discard	התעלמות
+	Discard	ביטול
 	Preserve	שמירה
 	TIFF (Black & White)	TIFF (שחור-לבן)
 	TIFF (8-bit Color)	TIFF (צבע 8 סיביות)
@@ -961,7 +961,7 @@ font-technology	Variable	משתנה
 	Show Character Alternates	הצגת חלופות תו
 	Select one character with the Type tool first.	יש לבחור תחילה תו אחד באמצעות כלי הטקסט.
 	{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font}).	{glyph} הוא גליף של {font}, ולא של הגופן שבו מוגדר הטקסט הנבחר ({text_font}).
-	{glyph} belongs to {base} (U+{base_code}) {place}; your selection is {sel} (U+{code}).	{glyph} שייך ל-{base} (U+{base_code}) {place}; הבחירה שלך היא {sel} (U+{code}).
+	{glyph} belongs to {base} (U+{base_code}) {place}; your selection is {sel} (U+{code}).	{glyph} שייך ל-{base} (U+{base_code}) {place}; הבחירה הנוכחית היא {sel} (U+{code}).
 	at the start of a word	בתחילת מילה
 	in the middle of a word	באמצע מילה
 	at the end of a word	בסוף מילה
@@ -1208,7 +1208,7 @@ font-technology	Variable	משתנה
 @msg	asset {id} isn't a 3D asset	נכס {id} אינו נכס תלת-ממד
 @msg	asset {id} is a 3D asset: assets.export3D writes it	נכס {id} הוא נכס תלת-ממד: assets.export3D כותב אותו
 @msg	no 3D assets yet: collect an object with a 3D effect first (assets.add3D)	אין עדיין נכסי תלת-ממד: יש לאסוף תחילה אובייקט עם אפקט תלת-ממד (assets.add3D)
-@msg	select an object with a 3D effect (or give its ids)	יש לבחור אובייקט עם אפקט תלת-ממד (או ציין את ה-ids שלו)
+@msg	select an object with a 3D effect (or give its ids)	יש לבחור אובייקט עם אפקט תלת-ממד (או לציין את ה-ids שלו)
 	Export As…	ייצוא בשם…
 	Export CSS	ייצוא CSS
 	Export CSS…	ייצוא CSS…
@@ -1979,7 +1979,7 @@ file-filter	Templates	תבניות
 	The file writes keys and modifiers as codes. Check the proposed meanings and answer the codes that are not known yet.	הקובץ כותב מקשים ומקשי שינוי כקודים. יש לבדוק את המשמעויות המוצעות ולהשלים את הקודים שטרם ידועים.
 	Click, then press the key this code stands for (Esc cancels)	יש ללחוץ, ולאחר מכן להקיש על המקש שקוד זה מייצג (Esc לביטול)
 	Press a key…	יש להקיש על מקש…
-	from your earlier imports	מייבואים קודמים שלך
+	from your earlier imports	מייבואים קודמים
 	from the format's public description	מהתיאור הציבורי של התבנית
 	not known yet	טרם ידוע
 	Shortcuts	קיצורים
@@ -3064,7 +3064,7 @@ digits	Malayalam	מליאלאם
 @plural	{n} folder skipped, such as another app's or the system's folder or a hidden one|{n} folders skipped, such as other apps' and the system's folders and hidden ones	דולגה {n} תיקייה, כגון תיקייה של יישום אחר, של המערכת או תיקייה מוסתרת|דולגו {n} תיקיות, כגון תיקיות של יישומים אחרים, של המערכת ותיקיות מוסתרות|דולגו {n} תיקיות, כגון תיקיות של יישומים אחרים, של המערכת ותיקיות מוסתרות
 @plural	{n} folder or file couldn't be read|{n} folders or files couldn't be read	לא ניתן היה לקרוא {n} תיקייה או קובץ|לא ניתן היה לקרוא {n} תיקיות או קבצים|לא ניתן היה לקרוא {n} תיקיות או קבצים
 	The search stopped at its limit: search a smaller folder.	החיפוש נעצר במגבלה שלו: יש לחפש בתיקייה קטנה יותר.
-	Copy only fonts you own or are licensed to install.	יש להעתיק רק גופנים שבבעלותך או שיש לך רישיון להתקין.
+	Copy only fonts you own or are licensed to install.	יש להעתיק רק גופנים בבעלות מתאימה או עם רישיון התקנה.
 	VectorCraft copies the fonts to {folder}.	VectorCraft מעתיקה את הגופנים אל {folder}.
 	Registered Trademark Symbol	סמל סימן מסחרי רשום
 	Registration marks	סימני התאמה (Registration)
@@ -3358,7 +3358,7 @@ digits	Malayalam	מליאלאם
 	New type takes this language while Document Setup's language is English: USA and [Normal Character Style] sets none; type already in a document keeps its own language.	טקסט חדש מקבל שפה זו כל עוד שפת הגדרת המסמך היא English: USA ו-[Normal Character Style] אינו מגדיר שפה; טקסט שכבר במסמך שומר על שפתו.
 	In paragraphs with Hyphenate on, a listed word breaks only at the hyphens typed in it, or nowhere when it has none, whatever its case; Korean words take no hyphen, and Indian-language words do not break inside a character cluster.	בפסקאות עם מיקוף פעיל, מילה ברשימה נשברת רק במקפים שהוקלדו בה, או כלל לא כשאין לה כאלה, ללא תלות ברישיות; מילים בקוריאנית אינן מקבלות מקף, ומילים בשפות הודיות אינן נשברות בתוך צבר תווים.
 	Reset all preferences to their defaults?	לאפס את כל ההעדפות לברירות המחדל שלהן?
-	The defaults are applied when you click OK in Preferences. Cancel there keeps your current preferences.	ברירות המחדל מוחלות בעת לחיצה על אישור בהעדפות. לחיצה על ביטול שם שומרת על ההעדפות הנוכחיות שלך.
+	The defaults are applied when you click OK in Preferences. Cancel there keeps your current preferences.	ברירות המחדל מוחלות בעת לחיצה על אישור בהעדפות. לחיצה על ביטול שם שומרת על ההעדפות הנוכחיות.
 	Restore Recovered Documents	שחזור מסמכים משוחזרים
 	Restored documents open unsaved: save them to keep them.	מסמכים משוחזרים נפתחים ללא שמירה: יש לשמור אותם כדי להשאירם.
 	Restrict printing, editing and other tasks	הגבלת הדפסה, עריכה ומשימות אחרות
@@ -4023,7 +4023,7 @@ effect	Points	נקודות
 	Swap start and end arrowheads	החלפת ראשי חץ של התחלה וסיום
 	Swap the selected object for the file, keeping its place and transform	החלפת האובייקט הנבחר בקובץ, תוך שמירה על מיקומו ושינוי הצורה שלו
 	Show Import Options	הצגת אפשרויות ייבוא
-	Ask for each PDF, DXF or text file's import options before placing it; off, use the options chosen last	בקש אפשרויות ייבוא עבור כל קובץ PDF, DXF או טקסט לפני מיקומו; כשהאפשרות כבויה, השתמש באפשרויות שנבחרו לאחרונה
+	Ask for each PDF, DXF or text file's import options before placing it; off, use the options chosen last	בקשת אפשרויות ייבוא עבור כל קובץ PDF, DXF או טקסט לפני מיקומו; כשהאפשרות כבויה, שימוש באפשרויות שנבחרו לאחרונה
 	Stylistic Alternates	חלופות סגנוניות
 	Ligatures	ליגטורות
 	Ornaments	קישוטים
@@ -5029,7 +5029,7 @@ liquify-list-end	{0}, {1}	{0} ו{1}
 @msg	`{name}` is a process colour: tints apply to global and spot colours	`{name}` הוא צבע פרוצס: גוונים חלים על צבעים גלובליים וצבעי ספוט
 @msg	`{name}` is no recovery entry name	`{name}` אינו שם רשומת שחזור
 @msg	`{name}` isn't a colour swatch	`{name}` אינה דוגמית צבע
-@msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	צבע פרוצס אינו יכול לצבוע תמונת גווני אפור עם שקיפות: השתמש בצבע ספוט, בשחור או בלבן
+@msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	צבע פרוצס אינו יכול לצבוע תמונת גווני אפור עם שקיפות: יש להשתמש בצבע ספוט, בשחור או בלבן
 @msg	`{path}` must be a bool or an object of bools	`{path}` חייב להיות ערך בוליאני או אובייקט של ערכים בוליאניים
 @msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` אינו צבע (#rrggbb או שם מוגדר מראש)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` אינו כלי נזילות (Liquify)
@@ -6339,7 +6339,7 @@ lighting	Light	תאורה
 @msg	lightColor must be an opaque RGB color in #rrggbb form	lightColor חייב להיות צבע RGB אטום בתבנית #rrggbb
 @msg	lights must contain one to ten lights	lights חייב להכיל בין תאורה אחת לעשר תאורות
 @msg	each light must be an object	כל תאורה חייבת להיות אובייקט
-@msg	unknown light setting: use color, intensity, rotation, height, softness or behind	הגדרת תאורה לא מוכרת: השתמש ב-color, intensity, rotation, height, softness או behind
+@msg	unknown light setting: use color, intensity, rotation, height, softness or behind	הגדרת תאורה לא מוכרת: יש להשתמש ב-color, intensity, rotation, height, softness או behind
 @msg	light {key} must be a number from {min} to {max}	תאורה: {key} חייב להיות מספר מ-{min} עד {max}
 @msg	light color must use opaque #rrggbb	color של תאורה חייב להיות #rrggbb אטום
 @msg	light behind must be true or false	behind של תאורה חייב להיות true או false
@@ -6354,7 +6354,7 @@ lighting	Light	תאורה
 @msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` חייב להיות מערך
 @msg	Graphics map onto the Plane, Extrude and Revolve object types	גרפיקה ממופה על סוגי האובייקטים מישור, משיכה וסיבוב סביב ציר
 @msg	Revolve maps graphics onto its side: map them onto the front	סיבוב סביב ציר ממפה גרפיקה על הדופן שלו: מפה אותה על החזית
-@msg	The graphics are too complex for this surface: simplify the symbols' art or reduce Segments	הגרפיקה מורכבת מדי עבור משטח זה: יש לפשט את הגרפיקה של הסמלים או הפחת מקטעים
+@msg	The graphics are too complex for this surface: simplify the symbols' art or reduce Segments	הגרפיקה מורכבת מדי עבור משטח זה: יש לפשט את הגרפיקה של הסמלים או להפחית מקטעים
 @msg	`{GRAPHICS}` takes at most {MAX_GRAPHICS} graphics	`{GRAPHICS}` מקבל לכל היותר {MAX_GRAPHICS} פריטי גרפיקה
 @msg	A plane has one face: map its graphics onto the front	למישור יש פאה אחת: מפה את הגרפיקה שלו על החזית
 @msg	The graphics are too complex: simplify the symbols' art	הגרפיקה מורכבת מדי: יש לפשט את הגרפיקה של הסמלים
@@ -6378,7 +6378,7 @@ lighting	Light	תאורה
 @msg	EPS doesn't take it (see document.formats)	EPS אינו מקבל זאת (ראו document.formats)
 @msg	DXF doesn't take it (see document.formats)	DXF אינו מקבל זאת (ראו document.formats)
 @msg	{name} must be {range} (got {v})	{name} חייב להיות {range} (התקבל {v})
-@msg	The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)	המעבד הגרפי שנוסה תחילה לא הצליח להציג את החלון, ולכן VectorCraft הופעלה מחדש על {summary} (הגדרות › ביצועים › מעבד גרפי › אוטומטי משתמש בזה שמפעיל את הצג שלך)
+@msg	The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)	המעבד הגרפי שנוסה תחילה לא הצליח להציג את החלון, ולכן VectorCraft הופעלה מחדש על {summary} (הגדרות › ביצועים › מעבד גרפי › אוטומטי משתמש בזה שמפעיל את הצג)
 @msg	Sent “{title}” to {to}	“{title}” נשלח אל {to}
 @msg	Sent “{title}” to {to}. The spooler replied: {note}	“{title}” נשלח אל {to}. תור ההדפסה השיב: {note}
 @msg	the default printer	מדפסת ברירת המחדל
@@ -6447,7 +6447,7 @@ effect	Soft	רך
 	Preview (1 inch on the page)	תצוגה מקדימה (1 אינץ' בעמוד)
 	Set as Default	הגדרה כברירת מחדל
 	 out from a highlighted edge to place its dimension  |  	 החוצה מצלע מודגשת להצבת המידה שלה  |  
-	 two points, then move and click to place an aligned, horizontal or vertical dimension  |  	 על שתי נקודות, ולאחר מכן הזז ולחץ כדי להציב מידה מיושרת, אופקית או אנכית  |  
+	 two points, then move and click to place an aligned, horizontal or vertical dimension  |  	 על שתי נקודות, ולאחר מכן להזיז וללחוץ כדי להציב מידה מיושרת, אופקית או אנכית  |  
 	 cancels  |  Double-click the tool for options	 לביטול  |  לחיצה כפולה על הכלי לאפשרויות
 	Linear	לינארי
 	Angular	זוויתי
@@ -6532,7 +6532,7 @@ effect	Soft	רך
 	Accent Color	צבע הדגשה
 	Amber	ענבר
 	Coral	אלמוג (Coral)
-	Violet	סגלגל
+	Violet	סגול
 	Pink	ורוד
 	Sketch	סקיצה
 	Halftone Pattern…	תבנית רשת הדפסה…
@@ -6754,8 +6754,8 @@ axis	Y Axis	ציר Y
 @msg	expected {{"objects": [...]}}	נדרש {{"objects": [...]}}
 @msg	export `{name}`: {e}	ייצוא `{name}`: {e}
 @msg	extension {e} is listed twice	הסיומת {e} מופיעה פעמיים ברשימה
-@msg	extension {e}: use 1-16 lower-case letters and digits, without the dot	סיומת {e}: השתמש ב-1-16 אותיות קטנות וספרות, ללא הנקודה
-@msg	invalid id {_1}: use 1-64 characters from A-Z a-z 0-9 . _ -	מזהה לא תקין {_1}: השתמש ב-1-64 תווים מבין A-Z a-z 0-9 . _ -
+@msg	extension {e}: use 1-16 lower-case letters and digits, without the dot	סיומת {e}: יש להשתמש ב-1-16 אותיות קטנות וספרות, ללא הנקודה
+@msg	invalid id {_1}: use 1-64 characters from A-Z a-z 0-9 . _ -	מזהה לא תקין {_1}: יש להשתמש ב-1-64 תווים מבין A-Z a-z 0-9 . _ -
 @msg	invalid parameter name {k}	שם פרמטר לא תקין {k}
 @msg	manifest is not UTF-8	המניפסט אינו בקידוד UTF-8
 @msg	manifest is too long (limit {MAX_MANIFEST_BYTES} bytes)	המניפסט ארוך מדי (המגבלה היא {MAX_MANIFEST_BYTES} בתים)
@@ -6921,7 +6921,7 @@ axis	Y Axis	ציר Y
 @msg	permission `{shown}` doesn't apply to a plug-in of kind `{_1}`	ההרשאה `{shown}` אינה חלה על תוסף מסוג `{_1}`
 @msg	permission `{shown}` is listed twice	ההרשאה `{shown}` מופיעה פעמיים ברשימה
 @msg	only a filter declares `inputs`	רק מסנן מצהיר על `inputs`
-@msg	`inputs` names an unknown object kind `{shown}`: use type, image or symbolInstance	`inputs` מציין סוג אובייקט לא ידוע `{shown}`: השתמש ב-type, image או symbolInstance
+@msg	`inputs` names an unknown object kind `{shown}`: use type, image or symbolInstance	`inputs` מציין סוג אובייקט לא ידוע `{shown}`: יש להשתמש ב-type, image או symbolInstance
 @msg	`inputs` lists `{shown}` twice	`inputs` מציין את `{shown}` פעמיים
 @msg	`inputs` needs `api` 2 or later	`inputs` דורש `api` 2 ומעלה
 @msg	`inputs` needs the permission `doc.read`	`inputs` דורש את ההרשאה `doc.read`
@@ -6942,7 +6942,7 @@ axis	Y Axis	ציר Y
 @msg	at most {MAX_COMMANDS} `commands`	לכל היותר {MAX_COMMANDS} `commands`
 @msg	command {name} is declared twice	הפקודה {name} מוצהרת פעמיים
 @msg	command {name}: `label` must be 1-64 printable characters	פקודה {name}: `label` חייב להיות באורך 1-64 תווים הניתנים להדפסה
-@msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	פקודה {name}: השתמש במזהה באורך 1-{MAX_COMMAND_ID} תווים מבין a-z 0-9 _ המתחיל באות
+@msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	פקודה {name}: יש להשתמש במזהה באורך 1-{MAX_COMMAND_ID} תווים מבין a-z 0-9 _ המתחיל באות
 @msg	command {name}: {e}	פקודה {name}: {e}
 @msg	manifest: {e}	מניפסט: {e}
 @msg	manifest: {e} at line {line} column {column}	מניפסט: {e} בשורה {line} עמודה {column}
@@ -7698,7 +7698,7 @@ anchor	Points:	נקודות:
 	Join Point Text	חיבור טקסט נקודתי
 	Remove Breaks	הסרת מעברים
 	Split Text at Cursor	פיצול טקסט במיקום הסמן
-	Set Alignment, Keep Position	הגדרת יישור, שמור מיקום
+	Set Alignment, Keep Position	הגדרת יישור, שמירת מיקום
 	Reset Text Transform	איפוס שינוי צורה של טקסט
 	Replace Missing Fonts…	החלפת גופנים חסרים…
 	Replace Missing Fonts	החלפת גופנים חסרים
@@ -7709,7 +7709,7 @@ anchor	Points:	נקודות:
 	Break Text into Words	פיצול טקסט למילים
 	Break Text into Glyphs	פיצול טקסט לגליפים
 	Reset Text Transform and Scale	איפוס שינוי צורה וקנה מידה של טקסט
-	Set Alignment, Keep Position:	הגדרת יישור, שמור מיקום:
+	Set Alignment, Keep Position:	הגדרת יישור, שמירת מיקום:
 	Break Text into:	פיצול טקסט ל:
 	Split at Cursor	פיצול במיקום הסמן
 	Reset Transform	איפוס שינוי צורה
@@ -7817,7 +7817,7 @@ breakText	Glyphs	גליפים
 	Gap:	מרווח:
 	Fit to Corners and Ends	התאמה לפינות ולקצוות
 	Remove Gaps	הסרת מרווחים
-@msg	that makes too many pieces (at most 100000): make the dashes longer	זה יוצר יותר מדי חלקים (לכל היותר 100000): הארך את הקווים
+@msg	that makes too many pieces (at most 100000): make the dashes longer	זה יוצר יותר מדי חלקים (לכל היותר 100000): יש להאריך את הקווים
 @msg	select paths, or segments, to divide	יש לבחור נתיבים, או מקטעים, לחלוקה
 	Smooth Bridge…	גשר חלק…
 	Smooth Bridge	גשר חלק
@@ -8018,7 +8018,7 @@ breakText	Glyphs	גליפים
 	Open With	פתיחה באמצעות
 	No importer plug-ins installed	לא מותקנים תוספים לייבוא
 	Read files you open in its format and make documents from them	קריאת קבצים שנפתחים בתבנית שלו ויצירת מסמכים מהם
-@msg	{_1} is an importer (File › Open With)	{_1} הוא מייבא (קובץ › פתח באמצעות)
+@msg	{_1} is an importer (File › Open With)	{_1} הוא מייבא (קובץ › פתיחה באמצעות)
 @msg	missing `importer` (see document.formats)	חסר `importer` (ראו document.formats)
 @msg	`importer` must be a plug-in format id (see document.formats)	`importer` חייב להיות מזהה תבנית של תוסף (ראו document.formats)
 @msg	“{shown}” opens {_1} files, not `{_2}`	“{shown}” פותח קובצי {_1}, לא `{_2}`
@@ -8147,7 +8147,7 @@ breakText	Glyphs	גליפים
 @msg	Boolean.prototype.{name} was called on a value that is not a Boolean	Boolean.prototype.{name} נקרא עבור ערך שאינו ערך בוליאני
 @msg	CMYK images whose samples couldn't be read in CMYK were imported in RGB	תמונות CMYK שלא ניתן היה לקרוא את הדגימות שלהן ב-CMYK יובאו ב-RGB
 @msg	Cannot write to the location of “{name}”; choose where to save it	לא ניתן לכתוב למיקום של “{name}”; יש לבחור היכן לשמור אותו
-@msg	DCS files can only be placed linked: use File › Place with Link on	ניתן למקם קובצי DCS רק כמקושרים: השתמש בקובץ › מקם כאשר 'קישור' מופעל
+@msg	DCS files can only be placed linked: use File › Place with Link on	ניתן למקם קובצי DCS רק כמקושרים: יש להשתמש בקובץ › מיקום כאשר 'קישור' מופעל
 @msg	Date.prototype method called on a value that is not a Date object	מתודה של Date.prototype נקראה עבור ערך שאינו אובייקט Date
 @msg	Error.prototype.toString was called on a value that is not an object	Error.prototype.toString נקרא עבור ערך שאינו אובייקט
 @msg	Function.prototype.toString was called on a value that is not a function	Function.prototype.toString נקרא עבור ערך שאינו פונקציה
@@ -8433,7 +8433,7 @@ breakText	Glyphs	גליפים
 @msg	table must be true or false	table חייב להיות true או false
 @msg	takes one name	מקבל שם אחד
 @msg	target text transform is collapsed or unrepresentable	טרנספורמציית טקסט היעד קרסה או שאינה ניתנת לייצוג
-@msg	that makes too many pieces (at most 100000) or dash steps: simplify the dash pattern or make the dashes longer	זה יוצר יותר מדי חלקים (לכל היותר 100000) או שלבי קווקוו: יש לפשט את תבנית הקווקוו או הארך את הקווים
+@msg	that makes too many pieces (at most 100000) or dash steps: simplify the dash pattern or make the dashes longer	זה יוצר יותר מדי חלקים (לכל היותר 100000) או שלבי קווקוו: יש לפשט את תבנית הקווקוו או להאריך את הקווים
 @msg	the Layers panel is not shown	חלונית השכבות אינה מוצגת
 @msg	the Layers panel's search, filter or Show Layers Only hides its row	החיפוש, המסנן או 'הצג שכבות בלבד' בחלונית השכבות מסתירים את השורה שלו
 @msg	the Objects on Path group is hidden or locked	קבוצת 'אובייקטים על נתיב' מוסתרת או נעולה
@@ -8459,7 +8459,7 @@ breakText	Glyphs	גליפים
 @msg	the custom dictionary couldn't be saved to {_1}: {e}	לא ניתן היה לשמור את המילון המותאם אישית אל {_1}: {e}
 @msg	the custom dictionary {_1} can't be read ({why}), so it is left as it is	לא ניתן לקרוא את המילון המותאם אישית {_1} ({why}), לכן הוא נשאר כפי שהוא
 @msg	the document already has an SVG filter named {name}	למסמך כבר יש מסנן SVG בשם {name}
-@msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	במסמך יש מסנן SVG אחר בשם {name}: השתמש ב-svgFilter.apply, או ב-svgFilter.define עם `replace` כדי לערוך אותו
+@msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	במסמך יש מסנן SVG אחר בשם {name}: יש להשתמש ב-svgFilter.apply, או ב-svgFilter.define עם `replace` כדי לערוך אותו
 @msg	the document has no SVG filter named {name}	למסמך אין מסנן SVG בשם {name}
 @msg	the document has no SVG filter named {r}	למסמך אין מסנן SVG בשם {r}
 @msg	the document has no color swatches	למסמך אין דוגמיות צבע
@@ -8494,7 +8494,7 @@ breakText	Glyphs	גליפים
 @msg	the weeding lines would be more than {max_pieces} pieces	קווי קילוף העודפים ייצרו יותר מ-{max_pieces} חלקים
 @msg	the {_1} plate lies outside the file	לוח ההדפסה {_1} נמצא מחוץ לקובץ
 @msg	this is a binary DXF file, which can't be read: save it from the CAD app as an ASCII DXF and open that	זהו קובץ DXF בינארי שלא ניתן לקרוא אותו: יש לשמור אותו מיישום ה-CAD כ-ASCII DXF ולפתוח אותו
-@msg	this warp's points can't be edited: use Reset with Mesh first	לא ניתן לערוך את הנקודות של עיוות זה: השתמש תחילה ב'אפס עם רשת'
+@msg	this warp's points can't be edited: use Reset with Mesh first	לא ניתן לערוך את הנקודות של עיוות זה: יש להשתמש תחילה ב'איפוס עם רשת'
 @msg	toExponential() digits must be between 0 and 20	הספרות עבור toExponential() חייבות להיות בין 0 ל-20
 @msg	toFixed() digits must be between 0 and 20	הספרות עבור toFixed() חייבות להיות בין 0 ל-20
 @msg	toISOString is not a function	toISOString אינה פונקציה
@@ -8557,7 +8557,7 @@ breakText	Glyphs	גליפים
 @msg	Dimension is locked or hidden	המידה נעולה או מוסתרת
 @msg	Dimension mode does not match its source	מצב המידה אינו תואם למקור שלו
 @msg	Draw Inside needs exactly one selected path, compound path or text	'צייר בפנים' דורש נתיב אחד, נתיב מורכב אחד או אובייקט טקסט אחד בלבד שנבחרו
-@msg	EPS Save writes all artwork: use document.export for selected-only EPS	שמירת EPS כותבת את כל הגרפיקה: השתמש ב-document.export עבור EPS של הבחירה בלבד
+@msg	EPS Save writes all artwork: use document.export for selected-only EPS	שמירת EPS כותבת את כל הגרפיקה: יש להשתמש ב-document.export עבור EPS של הבחירה בלבד
 @msg	EPS flattener: {e}	משטח שקיפות EPS: {e}
 @msg	EPS options: {e}	אפשרויות EPS: {e}
 @msg	EPS {field} `{s}`: {allowed}	EPS {field} `{s}`: {allowed}
@@ -8782,7 +8782,7 @@ breakText	Glyphs	גליפים
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}` חייב להיות בין {lo} ל-{hi} עבור {key}
 @msg	`{k}` must be {what}, not {v}	`{k}` חייב להיות {what}, לא {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` אינו צבע גלובלי או צבע ספוט
-@msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` אינו מפת סיביות: השתמש ב-clipboard.importSvg, importPdf או importText
+@msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` אינו מפת סיביות: יש להשתמש ב-clipboard.importSvg, importPdf או importText
 @msg	`{name}` can't be deleted	לא ניתן למחוק את `{name}`
 @msg	`{name}` can't be duplicated	לא ניתן לשכפל את `{name}`
 @msg	`{name}` can't be edited	לא ניתן לערוך את `{name}`
@@ -8957,7 +8957,7 @@ breakText	Glyphs	גליפים
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	לא ניתן למקם את `{name}`: אינו בפורמט ש-VectorCraft קוראת (ראו document.formats)
 @msg	can't read back the written PDF: {e}	לא ניתן לקרוא בחזרה את ה-PDF שנכתב: {e}
 @msg	can't read this Word document: {why}	לא ניתן לקרוא מסמך Word זה: {why}
-@msg	can't write .{e} images: use .png, .jpg, .gif, .webp, .tif or .bmp	לא ניתן לכתוב תמונות מסוג .{e}: השתמש ב-.png, .jpg, .gif, .webp, .tif או .bmp
+@msg	can't write .{e} images: use .png, .jpg, .gif, .webp, .tif or .bmp	לא ניתן לכתוב תמונות מסוג .{e}: יש להשתמש ב-.png, .jpg, .gif, .webp, .tif או .bmp
 @msg	can't write PDF layers, overprint or invisible text: {why}	לא ניתן לכתוב שכבות PDF, הדפסת-על או טקסט בלתי נראה: {why}
 @msg	can't write the file's copyright: {why}	לא ניתן לכתוב את זכויות היוצרים של הקובץ: {why}
 @msg	can't write the file's modification date: {why}	לא ניתן לכתוב את תאריך השינוי של הקובץ: {why}
@@ -9092,7 +9092,7 @@ breakText	Glyphs	גליפים
 @msg	give `id` or `guide`, not both	יש לציין `id` או `guide`, לא את שניהם
 @msg	give `length` or `to`	יש לציין `length` או `to`
 @msg	give `matches`: [{kind, name, target}]	יש לציין `matches`: [{kind, name, target}]
-@msg	give `name` (or edit a pattern)	יש לציין `name` (או ערוך דוגמת מילוי)
+@msg	give `name` (or edit a pattern)	יש לציין `name` (או לערוך דוגמת מילוי)
 @msg	give `name` or `names`	יש לציין `name` או `names`
 @msg	give `path` (a .wasm file) or `dataBase64` (the module)	יש לציין `path` (קובץ .wasm) או `dataBase64` (המודול)
 @msg	give `path`, `data` or `dataBase64`	יש לציין `path`, `data` או `dataBase64`
@@ -9146,7 +9146,7 @@ breakText	Glyphs	גליפים
 @msg	highlight a layer to merge into	יש לסמן שכבה למיזוג לתוכה
 @msg	highlight two or more rows in one layer or group	יש לסמן שתי שורות או יותר בשכבה או בקבוצה אחת
 @msg	highlight two or more rows to merge	יש לסמן שתי שורות או יותר למיזוג
-@msg	icon docks a panel in the icon column: use window.panel.dock	icon מעגן חלונית בעמודת הסמלים: השתמש ב-window.panel.dock
+@msg	icon docks a panel in the icon column: use window.panel.dock	icon מעגן חלונית בעמודת הסמלים: יש להשתמש ב-window.panel.dock
 @msg	id must be a dimension id	id חייב להיות מזהה מידה
 @msg	image has no bounds	לתמונה אין גבולות
 @msg	image {_1} is linked already	התמונה {_1} כבר מקושרת
@@ -9174,7 +9174,7 @@ breakText	Glyphs	גליפים
 @msg	kbps must be a positive number, not {kbps}	kbps חייב להיות מספר חיובי, לא {kbps}
 @msg	keywords must be a list of words or a comma-separated string	keywords חייב להיות רשימה של מילים או מחרוזת מופרדת בפסיקים
 @msg	keywords must be at most {MAX_KEYWORD} characters, without control characters	keywords חייב להיות באורך של לכל היותר {MAX_KEYWORD} תווים, ללא תווי בקרה
-@msg	kind must be 1, 2 or 3, or give a preset `name` (see perspective.presets.list)	kind חייב להיות 1, 2 או 3, או ציין `name` של הגדרה קבועה מראש (ראו perspective.presets.list)
+@msg	kind must be 1, 2 or 3, or give a preset `name` (see perspective.presets.list)	kind חייב להיות 1, 2 או 3, או שיש לציין `name` של הגדרה קבועה מראש (ראו perspective.presets.list)
 @msg	kind must be graphic, fillColor, strokeColor, fillGradient, strokeGradient, fillPattern, strokePattern, charStyle or paraStyle	kind חייב להיות graphic, fillColor, strokeColor, fillGradient, strokeGradient, fillPattern, strokePattern, charStyle או paraStyle
 @msg	knockout must be "on", "off", "neutral" or a bool, not {v}	knockout חייב להיות "on", "off", "neutral" או ערך בוליאני, לא {v}
 @msg	layer `{name}` has no art to export	לשכבה `{name}` אין גרפיקה לייצוא
@@ -9318,7 +9318,7 @@ breakText	Glyphs	גליפים
 @msg	no graphic style `{n}` in `{_1}`	אין סגנון גרפי `{n}` בתוך `{_1}`
 @msg	no graphic style library `{key}` (see graphicStyle.libraries)	אין ספריית סגנונות גרפיים `{key}` (ראו graphicStyle.libraries)
 @msg	no guide selected	לא נבחר קו עזר
-@msg	no guide selected (or give an index)	לא נבחר קו עזר (או ציין אינדקס)
+@msg	no guide selected (or give an index)	לא נבחר קו עזר (או שיש לציין אינדקס)
 @msg	no guide {i}	אין קו עזר {i}
 @msg	no images in the folder	אין תמונות בתיקייה
 @msg	no item at index {_1}	אין פריט באינדקס {_1}
@@ -9381,7 +9381,7 @@ breakText	Glyphs	גליפים
 @msg	no toolbar named `{_1}`	אין סרגל כלים בשם `{_1}`
 @msg	no toolbar named `{name}`	אין סרגל כלים בשם `{name}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	אין ערכת עקיבה מוגדרת מראש `{preset}` (ראו imageTrace.presets)
-@msg	no user library folder here (save with a path, or without one to get the data)	אין כאן תיקיית ספריית משתמש (שמור עם נתיב, או ללא נתיב כדי לקבל את הנתונים)
+@msg	no user library folder here (save with a path, or without one to get the data)	אין כאן תיקיית ספריית משתמש (יש לשמור עם נתיב, או ללא נתיב כדי לקבל את הנתונים)
 @msg	no variable named `{from}`	אין משתנה בשם `{from}`
 @msg	no variable named `{name}`	אין משתנה בשם `{name}`
 @msg	no variable named `{var}`	אין משתנה בשם `{var}`
@@ -9447,7 +9447,7 @@ breakText	Glyphs	גליפים
 @msg	only interior mesh lines can be deleted	ניתן למחוק רק קווי רשת פנימיים
 @msg	only solid colours can be added (not gradients or patterns)	ניתן להוסיף רק צבעים אחידים (לא מעברי צבע או דוגמאות מילוי)
 @msg	only solid-colour swatches can be spot colours	רק דוגמיות של צבע אחיד יכולות להיות צבעי ספוט
-@msg	only this Affinity file's embedded preview could be read: use File › Open to see it with its warning, or export SVG or PDF from Affinity first	ניתן היה לקרוא רק את התצוגה המקדימה המוטבעת של קובץ Affinity זה: השתמש ב'קובץ › פתח' כדי לראות אותו עם האזהרה שלו, או ייצא תחילה SVG או PDF מתוך Affinity
+@msg	only this Affinity file's embedded preview could be read: use File › Open to see it with its warning, or export SVG or PDF from Affinity first	ניתן היה לקרוא רק את התצוגה המקדימה המוטבעת של קובץ Affinity זה: יש להשתמש ב'קובץ › פתיחה' כדי לראות אותו עם האזהרה שלו, או לייצא תחילה SVG או PDF מתוך Affinity
 @msg	only this Affinity file's embedded preview could be read; use File › Open to see it with its warning	ניתן היה לקרוא רק את התצוגה המקדימה המוטבעת של קובץ Affinity זה; השתמש ב'קובץ › פתח' כדי לראות אותו עם האזהרה שלו
 @msg	onto, above, below, icon and a column place belong to window.panel.float and window.panel.dock	onto, above, below, icon ומיקום עמודה שייכים אל window.panel.float ואל window.panel.dock
 @msg	onto, above, below, icon and a column place take no anchor, side, zone or before	onto, above, below, icon ומיקום עמודה אינם מקבלים anchor, side, zone או before
@@ -9588,13 +9588,13 @@ breakText	Glyphs	גליפים
 @msg	select the art for the design	יש לבחור את הגרפיקה לעיצוב
 @msg	select the art for the pattern tile	יש לבחור את הגרפיקה לאריח דוגמת המילוי
 @msg	select the art to add first	יש לבחור תחילה את הגרפיקה להוספה
-@msg	select the art to collect (or give its ids)	יש לבחור את הגרפיקה לאיסוף (או ציין את ה-ids שלה)
+@msg	select the art to collect (or give its ids)	יש לבחור את הגרפיקה לאיסוף (או לציין את ה-ids שלה)
 @msg	select the content and a path on top	יש לבחור את התוכן ונתיב מעליו
 @msg	select the images to relink, or pass ids	יש לבחור את התמונות לקישור מחדש, או להעביר ids
 @msg	select the images, or pass ids	יש לבחור את התמונות, או להעביר ids
 @msg	select the linked images or placed documents, or pass ids	יש לבחור את התמונות המקושרות או המסמכים הממוקמים, או להעביר ids
 @msg	select the object to copy from	יש לבחור את האובייקט שממנו להעתיק
-@msg	select the objects (or give their ids)	יש לבחור את האובייקטים (או ציין את ה-ids שלהם)
+@msg	select the objects (or give their ids)	יש לבחור את האובייקטים (או לציין את ה-ids שלהם)
 @msg	select the objects to attach to the path	יש לבחור את האובייקטים להצמדה לנתיב
 @msg	select the objects to bind	יש לבחור את האובייקטים לקישור
 @msg	select two or more objects to intertwine	יש לבחור שני אובייקטים או יותר לשזירה
@@ -9628,7 +9628,7 @@ breakText	Glyphs	גליפים
 @msg	text must be {characterSet?, platform?, removeLineReturns?, removeParagraphReturns?, replaceSpaces?}	text חייב להיות {characterSet?, platform?, removeLineReturns?, removeParagraphReturns?, replaceSpaces?}
 @msg	text transform is collapsed or unrepresentable	טרנספורמציית הטקסט קרסה או שאינה ניתנת לייצוג
 @msg	text.replaceSpaces must be a whole number from 2 to 100	text.replaceSpaces חייב להיות מספר שלם מ-2 עד 100
-@msg	text.{key} `{v}`: use "{_1}" or "{_2}"	text.{key} `{v}`: השתמש ב-"{_1}" או ב-"{_2}"
+@msg	text.{key} `{v}`: use "{_1}" or "{_2}"	text.{key} `{v}`: יש להשתמש ב-"{_1}" או ב-"{_2}"
 @msg	textureImage: give {path} or {name, dataBase64} of an image file, or a texture as effect.list gives it	textureImage: יש לציין {path} או {name, dataBase64} של קובץ תמונה, או טקסטורה כפי ש-effect.list מחזיר אותה
 @msg	textureImage: {e}	textureImage: {e}
 @msg	that makes more than {MAX_PIECES} slices	זה יוצר יותר מ-{MAX_PIECES} גזירים
@@ -9898,8 +9898,8 @@ breakText	Glyphs	גליפים
 @msg	{_1} options: {e}	אפשרויות {_1}: {e}
 @msg	{_1} paints nothing to rasterize	{_1} אינו מצייר דבר להמרה לרסטר
 @msg	{_1} passwords can have up to {MAX_LEGACY_PASSWORD} ASCII characters (PDF 1.7 and later take any)	סיסמאות {_1} יכולות להכיל עד {MAX_LEGACY_PASSWORD} תווי ASCII (PDF 1.7 ואילך מקבלים כל תו)
-@msg	{_1} with linked images or an image map writes several files: use document.export	{_1} עם תמונות מקושרות או מפת תמונה כותב מספר קבצים: השתמש ב-document.export
-@msg	{_1} writes one file per artboard here: use document.export, or name one artboard	{_1} כותב כאן קובץ אחד לכל משטח יצירה: השתמש ב-document.export, או ציין משטח יצירה אחד
+@msg	{_1} with linked images or an image map writes several files: use document.export	{_1} עם תמונות מקושרות או מפת תמונה כותב מספר קבצים: יש להשתמש ב-document.export
+@msg	{_1} writes one file per artboard here: use document.export, or name one artboard	{_1} כותב כאן קובץ אחד לכל משטח יצירה: יש להשתמש ב-document.export, או לציין משטח יצירה אחד
 @msg	{_1} × {_2} pixels is too large for {_3} (at most {max} pixels a side): lower the scale	{_1} × {_2} פיקסלים גדול מדי עבור {_3} (לכל היותר {max} פיקסלים לצלע): יש להקטין את קנה המידה
 @msg	{_1}: belongs to another account	{_1}: שייך לחשבון אחר
 @msg	{_1}: not a folder of its own	{_1}: אינו תיקייה משל עצמו
@@ -9944,7 +9944,7 @@ breakText	Glyphs	גליפים
 @msg	{name} `{s}`: {ids}	{name} `{s}`: {ids}
 @msg	{name} is built in and can't be deleted	{name} מובנה ואינו ניתן למחיקה
 @msg	{name}: CRC or size mismatch	{name}: אי-התאמה של CRC או גודל
-@msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: ניתן היה לקרוא רק את התצוגה המקדימה המוטבעת של קובץ Affinity זה; השתמש ב'קובץ › פתח' כדי לראות אותו עם האזהרה שלו, או ייצא SVG או PDF מתוך Affinity לפני המיקום
+@msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: ניתן היה לקרוא רק את התצוגה המקדימה המוטבעת של קובץ Affinity זה; יש להשתמש ב'קובץ › פתיחה' כדי לראות אותו עם האזהרה שלו, או לייצא SVG או PDF מתוך Affinity לפני המיקום
 @msg	{name}: {e}	{name}: {e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; לא ניתן לקרוא גם את התצוגה המקדימה המוטבעת שלו ({e})
 @msg	{std} files are CMYK, and the file would have colours in {_1}	קובצי {std} הם CMYK, והקובץ היה מכיל צבעים ב-{_1}
@@ -10012,7 +10012,7 @@ breakText	Glyphs	גליפים
 @msg	Too many Revolve faces for visibility evaluation	יותר מדי פאות של סיבוב סביב ציר להערכת נראות
 @msg	VectorCraft reads at most {ASE_MAX_ENTRIES} colors and groups from a swatch exchange file, and this library has {entries}	VectorCraft קוראת לכל היותר {ASE_MAX_ENTRIES} צבעים וקבוצות מקובץ חילופי דוגמיות, ובספרייה זו יש {entries}
 @msg	WebP encoding failed: {e}	קידוד WebP נכשל: {e}
-@msg	WebP encoding failed: the image is too large for lossy WebP: lower the resolution or choose Lossless	קידוד WebP נכשל: התמונה גדולה מדי עבור WebP מאבד נתונים: הנמך את הרזולוציה או בחר 'ללא אובדן'
+@msg	WebP encoding failed: the image is too large for lossy WebP: lower the resolution or choose Lossless	קידוד WebP נכשל: התמונה גדולה מדי עבור WebP מאבד נתונים: יש להנמיך את הרזולוציה או לבחור באפשרות 'ללא אובדן'
 @msg	[{j}] `{_1}`: {why}	[{j}] `{_1}`: {why}
 @msg	`answers[{i}]` {e}	`answers[{i}]` {e}
 @msg	`view` is smallThumb, mediumThumb, largeThumb, smallList or largeList	`view` הוא smallThumb, mediumThumb, largeThumb, smallList או largeList
@@ -10166,7 +10166,7 @@ breakText	Glyphs	גליפים
 	A quick press of a key runs its shortcut. Holding the key for the delay runs the tool or command in its Hold column instead. A hold shortcut is a letter, digit or punctuation key, alone or with Shift.	לחיצה קצרה על מקש מפעילה את קיצור הדרך שלו. החזקת המקש למשך ההשהיה מפעילה במקום זאת את הכלי או הפקודה שבעמודת 'החזק' שלו. קיצור החזקה הוא מקש של אות, ספרה או סימן פיסוק, לבדו או עם Shift.
 @msg	Hold {_1} is already used by {_2}	החזקת {_1} כבר נמצאת בשימוש על ידי {_2}
 @msg	a hold shortcut is a key that types a character, alone or with Shift ({shown} has Cmd, Ctrl or Alt)	קיצור דרך להחזקה הוא מקש שמקליד תו, לבדו או עם Shift ({shown} כולל Cmd, Ctrl או Alt)
-@msg	{shown} can't be a hold shortcut: use a letter, a digit or a punctuation key	{shown} אינו יכול להיות קיצור דרך בלחיצה ממושכת: השתמש באות, בספרה או במקש סימן פיסוק
+@msg	{shown} can't be a hold shortcut: use a letter, a digit or a punctuation key	{shown} אינו יכול להיות קיצור דרך בלחיצה ממושכת: יש להשתמש באות, בספרה או במקש סימן פיסוק
 	Check	בדיקה
 	Check Fold Lines	בדיקת קווי קיפול
 @msg	No cut lines are in the selection.	אין קווי חיתוך בבחירה.
