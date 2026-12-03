@@ -342,7 +342,12 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
     let subpaths: Vec<Value> =
         subs.iter().map(|sp| json!({"anchors": sp.anchors.iter().map(anchor_json).collect::<Vec<_>>(), "closed": sp.closed})).collect();
     super::atomically(h, |h| {
+        // The anchors and segments the new points no longer have leave the selection before the
+        // points are written. The undo step of the edit keeps the selection from before that, so
+        // undoing it selects them again.
+        let mut kept = None;
         if let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid) {
+            kept = Some((st.doc.clone(), st.selection.clone()));
             let selection = &mut st.selection;
             if let Some(anchors) = selection.anchors.get_mut(&item.id) {
                 anchors.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.anchors.len()));
@@ -361,8 +366,18 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
             {
                 selection.remove(item.id);
             }
+            if kept.as_ref().is_some_and(|(_, before)| *before == st.selection) {
+                kept = None;
+            }
         }
-        edit_item(h, item, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))
+        edit_item(h, item, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))?;
+        if let Some((doc, selection)) = kept
+            && let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid)
+            && let Some(step) = st.history.undo.last_mut().filter(|step| Arc::ptr_eq(&step.doc, &doc))
+        {
+            step.selection = Arc::new(selection);
+        }
+        Ok(())
     })?;
     Ok(())
 }
@@ -1990,6 +2005,21 @@ mod tests {
             .unwrap();
         assert_eq!(out["log"], json!([2]));
         LOCATE_STEPS.with(|steps| assert!(steps.get() <= 512, "subpath visits: {}", steps.get()));
+    }
+
+    #[test]
+    fn undoing_a_point_write_selects_the_anchors_it_removed_again() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 3]]})).unwrap();
+        let source = "var p = app.activeDocument.pathItems[0]; p.setEntirePath([[0, 0], [10, 0], [10, 10]]); \
+                      vc.log(p.selectedPathPoints.length); app.undo();";
+        let out = s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+        assert_eq!(out["log"], json!([1]));
+        let id = NodeId(id.as_u64().unwrap());
+        let anchors: Vec<(usize, usize)> = s.active().unwrap().selection.anchors.get(&id).map(|a| a.iter().copied().collect()).unwrap_or_default();
+        assert_eq!(anchors, vec![(0, 1), (0, 3)], "the undo puts back the selection the write changed");
     }
 
     #[test]
