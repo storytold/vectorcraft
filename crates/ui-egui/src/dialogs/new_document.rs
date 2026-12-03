@@ -535,8 +535,12 @@ fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
         }
     });
     Field::new(effects.clone()).show(ui, |ui, _| {
-        let current = s.raster_effects_ppi.clamp(1.0, 2400.0).round() as u32;
-        if let Some(v) = Select::new(effects.clone(), Bind::given(current), &ppi).show(ui).events.committed().copied() {
+        // A resolution none of the entries is (a saved preset's 144 ppi) shows as its own value, under the entry value 0.
+        let current = RASTER_PPI.iter().find(|(v, _)| *v == s.raster_effects_ppi).map_or(0, |(v, _)| *v as u32);
+        let shown = (s.raster_effects_ppi * 100.0).round() / 100.0;
+        let unlisted = text(&crate::i18n::fmt(tl!("{n} ppi"), &[("n", &shown.to_string())]));
+        let select = Select::new(effects.clone(), Bind::given(current), &ppi).unlisted_label(unlisted);
+        if let Some(v) = select.show(ui).events.committed().copied() {
             s.raster_effects_ppi = f64::from(v);
         }
     });
@@ -1042,6 +1046,41 @@ mod tests {
         assert_eq!(fields(&panel.app())["basedOn"], CUSTOM);
         let expected = fields(&panel.app());
         actual_create(&mut panel, &expected);
+    }
+
+    /// A saved preset's Raster Effects resolution that the menu does not list shows as its own value, Create keeps it,
+    /// and a pick from the menu still replaces it.
+    #[test]
+    fn a_saved_presets_unlisted_raster_effects_resolution_shows_and_reaches_the_document() {
+        for (ppi, pick) in [(144.0, false), (144.5, false), (72.4, false), (144.0, true)] {
+            let mut app = app();
+            app.session.prefs.new_doc_presets =
+                vec![DocSettings { name: "Resolution fixture".into(), raster_effects_ppi: ppi, ..DocSettings::default() }];
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1100.0));
+            open(&mut panel.app());
+            set(&panel.app(), "preset", json!("Resolution fixture")).unwrap();
+            panel.frame();
+            panel.frame();
+            panel.click("Advanced Options");
+            let shown = format!("{ppi} ppi");
+            assert_eq!(panel.value_role("Raster Effects", Role::COMBO_BOX).as_deref(), Some(shown.as_str()), "the closed menu reads {ppi} ppi");
+            assert!(panel.painted(&shown).iter().any(|r| r.width() > 0.0), "the closed menu draws {shown}");
+            assert_eq!(fields(&panel.app())["rasterEffectsPpi"], json!(ppi));
+            let mut want = ppi;
+            if pick {
+                panel.click_role("Raster Effects", Role::COMBO_BOX);
+                panel.key(Key::End, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
+                panel.frame();
+                want = 300.0;
+                assert_eq!(panel.value_role("Raster Effects", Role::COMBO_BOX).as_deref(), Some("High (300 ppi)"));
+            }
+            assert_eq!(fields(&panel.app())["rasterEffectsPpi"], json!(want));
+            let expected = fields(&panel.app());
+            actual_create(&mut panel, &expected);
+            assert_eq!(panel.app().session.active().unwrap().doc.raster_effects_ppi, want, "the document takes {want} ppi");
+        }
     }
 
     #[test]

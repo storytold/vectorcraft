@@ -37,7 +37,7 @@
 //! another document is active; the dialog stays open and says why.
 
 // PLAN: the app's manifest depends on `craft-ui`, not on the `craft` facade, so the `craft::` paths below need hub-w2's manifest change.
-use craft::behavior::Mixed;
+use craft::behavior::{CancelReason, Mixed};
 use craft::theme::variant::Tone;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
@@ -51,6 +51,7 @@ use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::{NumberField, link_toggle};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use vectorcraft_doc::{Unit, WidthProfile};
 use vectorcraft_engine::doc::NodeId;
 use vectorcraft_engine::width_point_pair;
@@ -106,13 +107,21 @@ fn halves(app: &VectorcraftApp, id: u64, index: usize) -> Option<(usize, usize)>
 /// One of several width points being edited: its profile index, its place, its side widths
 /// (points) and the sets of side widths that edit it, `[incoming, outgoing]` (both for a continuous
 /// point).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 struct Entry {
     index: usize,
     t: f64,
     left: f64,
     right: f64,
     sets: [bool; 2],
+    writes: Writes,
+}
+
+// Equality compares the values OK and Delete answer on, excluding write identities.
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && self.t == other.t && self.left == other.left && self.right == other.right && self.sets == other.sets
+    }
 }
 
 /// What set `set` of `es` shows: Side 1, Side 2 and Total Width, each none where the points differ.
@@ -147,10 +156,36 @@ fn edited_pair(left: f64, right: f64, edit: Edit, linked: bool) -> (f64, f64) {
     (l.max(0.0), r.max(0.0))
 }
 
+/// The identities of the last writes to each side, separate from value equality.
+#[derive(Clone, Debug, Default)]
+struct Writes([Option<Arc<()>>; 2]);
+
+/// Assigns a side and gives the write a fresh identity, including assignments of equal values.
+fn write_side(current: &mut f64, identity: &mut Option<Arc<()>>, value: f64) {
+    *current = value;
+    *identity = Some(Arc::new(()));
+}
+
+/// Applies an edit, records the sides it writes, and returns which sides were written.
+fn write_pair(left: &mut f64, right: &mut f64, writes: &mut Writes, edit: Edit, linked: bool) -> [bool; 2] {
+    let values = edited_pair(*left, *right, edit, linked);
+    let written = match edit {
+        Edit::Side1(_) => [true, linked],
+        Edit::Side2(_) => [linked, true],
+        Edit::Total(_) => [true; 2],
+    };
+    for (((current, identity), value), written) in [left, right].into_iter().zip(&mut writes.0).zip([values.0, values.1]).zip(written) {
+        if written {
+            write_side(current, identity, value);
+        }
+    }
+    written
+}
+
 /// Apply `edit` to every point that set `set` edits.
 fn apply(es: &mut [Entry], set: usize, edit: Edit, linked: bool) {
     for e in es.iter_mut().filter(|e| e.sets[set]) {
-        (e.left, e.right) = edited_pair(e.left, e.right, edit, linked);
+        write_pair(&mut e.left, &mut e.right, &mut e.writes, edit, linked);
     }
 }
 
@@ -247,35 +282,43 @@ fn target(app: &VectorcraftApp, id: u64, indices: &Value) -> Result<Resolved, St
     let half = st.width / 2.0;
     let entry = |i: usize| {
         let (t, l, r) = points[i];
-        Entry { index: i, t, left: l * half, right: r * half, sets: sets(&pairs, i) }
+        Entry { index: i, t, left: l * half, right: r * half, sets: sets(&pairs, i), writes: Writes::default() }
     };
     Ok(Resolved::Several(picked.into_iter().map(entry).collect()))
 }
 
 /// The two side widths of one set (points) and whether the link keeps them equal.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 struct Sides {
     left: f64,
     right: f64,
     linked: bool,
+    writes: Writes,
+}
+
+// Equality compares the values OK and Delete answer on, excluding write identities.
+impl PartialEq for Sides {
+    fn eq(&self, other: &Self) -> bool {
+        self.left == other.left && self.right == other.right && self.linked == other.linked
+    }
 }
 
 impl Sides {
     /// The widths `left` and `right`, linked when they are equal.
     fn of(left: f64, right: f64) -> Self {
-        Sides { left, right, linked: (left - right).abs() < 1e-9 }
+        Sides { left, right, linked: (left - right).abs() < 1e-9, writes: Writes::default() }
     }
 
     /// Applies `edit` as entering it in the field does.
     fn edit(&mut self, edit: Edit) {
-        (self.left, self.right) = edited_pair(self.left, self.right, edit, self.linked);
+        write_pair(&mut self.left, &mut self.right, &mut self.writes, edit, self.linked);
     }
 
     /// Turns the link on or off; on, Side 2 takes Side 1's width.
     fn link(&mut self, on: bool) {
         self.linked = on;
         if on {
-            self.right = self.left;
+            write_side(&mut self.right, &mut self.writes.0[1], self.left);
         }
     }
 }
@@ -387,6 +430,66 @@ struct Filed {
     form: Form,
 }
 
+/// An entry's opening widths and the identities of the gesture's last writes.
+struct GestureEntry {
+    index: usize,
+    opening: [f64; 2],
+    last: Writes,
+}
+
+/// A field's opening widths and last writes, in increasing entry order.
+#[derive(Default)]
+struct Gesture {
+    entries: Vec<GestureEntry>,
+}
+
+impl Gesture {
+    /// Applies a proposal or restores sides whose last write still belongs to this gesture.
+    fn land<'a>(
+        &mut self,
+        field: FieldEdit,
+        edit: fn(f64) -> Edit,
+        linked: bool,
+        entries: impl Iterator<Item = (usize, &'a mut f64, &'a mut f64, &'a mut Writes)>,
+    ) {
+        if field.value.is_none() && !field.ended {
+            return;
+        }
+        let starts = field.cancel.is_none() && field.value.is_some() && self.entries.is_empty();
+        let mut at = 0;
+        // Entry indices and set membership stay fixed during a gesture. Both walks are ordered.
+        for (index, left, right, writes) in entries {
+            if starts {
+                self.entries.push(GestureEntry { index, opening: [*left, *right], last: Writes::default() });
+            }
+            while self.entries.get(at).is_some_and(|saved| saved.index < index) {
+                at += 1;
+            }
+            let Some(saved) = self.entries.get_mut(at).filter(|saved| saved.index == index) else { continue };
+            at += 1;
+            if matches!(field.cancel, Some(CancelReason::Escape | CancelReason::Blur)) {
+                for (((current, identity), opening), last) in [left, right].into_iter().zip(&mut writes.0).zip(saved.opening).zip(&saved.last.0) {
+                    if identity.as_ref().zip(last.as_ref()).is_some_and(|(current, last)| Arc::ptr_eq(current, last)) {
+                        write_side(current, identity, opening);
+                    }
+                }
+            } else if field.cancel.is_none()
+                && let Some(value) = field.value
+            {
+                let written = write_pair(left, right, writes, edit(value), linked);
+                for ((last, current), written) in saved.last.0.iter_mut().zip(&writes.0).zip(written) {
+                    if written {
+                        *last = current.clone();
+                    }
+                }
+            }
+        }
+        if field.ended {
+            self.entries.clear();
+        }
+    }
+}
+
 /// The Width Point Edit dialog on the window's dialog host.
 pub(crate) struct WidthPointDialog {
     id: DialogId,
@@ -397,60 +500,65 @@ pub(crate) struct WidthPointDialog {
     held: HeldAnswer<Filed>,
     /// The answer automation's `choice` names for the next confirm.
     choice: Pressed,
+    /// Per-field gesture state outside the values OK and Delete compare.
+    gestures: [[Gesture; 3]; 2],
 }
 
 impl WidthPointDialog {
     fn new(form: Form, lengths: LengthUnits) -> Self {
-        WidthPointDialog { id: dialog_id(KIND), form, lengths, held: HeldAnswer::new(), choice: Pressed::Ok }
+        WidthPointDialog { id: dialog_id(KIND), form, lengths, held: HeldAnswer::new(), choice: Pressed::Ok, gestures: Default::default() }
     }
 }
 
+/// A width field's proposed value and gesture ending.
+#[derive(Clone, Copy, Default)]
+struct FieldEdit {
+    value: Option<f64>,
+    ended: bool,
+    cancel: Option<CancelReason>,
+}
+
 /// One set of side widths: Side 1 with its link, Side 2 and Total Width, showing `values` (none is
-/// mixed). Returns the edit entered and the link's new state.
-fn set_rows(ui: &mut egui::Ui, title: &Label, lengths: LengthUnits, values: [Option<f64>; 3], linked: bool) -> (Option<Edit>, Option<bool>) {
-    let (mut edit, mut link) = (None, None);
+/// mixed). Returns each field's edit and gesture ending and the link's new state.
+fn set_rows(ui: &mut egui::Ui, title: &Label, lengths: LengthUnits, values: [Option<f64>; 3], linked: bool) -> ([FieldEdit; 3], Option<bool>) {
+    let (mut edits, mut link) = ([FieldEdit::default(); 3], None);
     let field = |ui: &mut egui::Ui, caption: &Label, value: Option<f64>| {
         let bind = match value {
             Some(v) => Bind::<Option<f64>>::given(Some(v)),
             None => Bind::<Option<f64>>::given(Mixed::Mixed),
         };
-        NumberField::length(caption.clone(), bind, lengths).range(0.0..=MAX_WIDTH).show(ui).value().copied().flatten()
+        let events = NumberField::length(caption.clone(), bind, lengths).range(0.0..=MAX_WIDTH).show(ui).edit.events;
+        FieldEdit { value: events.landed().copied().flatten(), ended: events.ended().is_some(), cancel: events.cancel_reason() }
     };
     FieldGroup::new(title.clone()).show(ui, |ui, _| {
         let (side1, side2, total) = (word(tl!("Side 1")), word(tl!("Side 2")), word(tl!("Total Width")));
         Field::new(side1.clone()).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
-                if let Some(v) = field(ui, &side1, values[0]) {
-                    edit = Some(Edit::Side1(v));
-                }
+                edits[0] = field(ui, &side1, values[0]);
                 let toggle = link_toggle(word(tl!("Keep both sides the same width")), Bind::given(linked)).show(ui);
                 link = toggle.value().copied();
             });
         });
         Field::new(side2.clone()).show(ui, |ui, _| {
-            if let Some(v) = field(ui, &side2, values[1]) {
-                edit = Some(Edit::Side2(v));
-            }
+            edits[1] = field(ui, &side2, values[1]);
         });
         Field::new(total.clone()).show(ui, |ui, _| {
-            if let Some(v) = field(ui, &total, values[2]) {
-                edit = Some(Edit::Total(v));
-            }
+            edits[2] = field(ui, &total, values[2]);
         });
     });
-    (edit, link)
+    (edits, link)
 }
 
 /// The rows of the dialog; whether the values can be accepted.
-fn body(ui: &mut egui::Ui, form: &mut Form, lengths: LengthUnits, refusal: Option<&Label>) -> bool {
+fn body(ui: &mut egui::Ui, form: &mut Form, gestures: &mut [[Gesture; 3]; 2], lengths: LengthUnits, refusal: Option<&Label>) -> bool {
     let titles = if form.target.sets() > 1 { [word(tl!("Incoming")), word(tl!("Outgoing"))] } else { [word(tl!("Width Point Edit")), Label::Empty] };
     match &mut form.target {
         Target::One { sides, out, single, .. } => {
-            let rows = |ui: &mut egui::Ui, title: &Label, sides: &mut Sides| {
+            let mut rows = |ui: &mut egui::Ui, set: usize, sides: &mut Sides| {
                 let values = [Some(sides.left), Some(sides.right), Some(sides.left + sides.right)];
-                let (edit, link) = set_rows(ui, title, lengths, values, sides.linked);
-                if let Some(edit) = edit {
-                    sides.edit(edit);
+                let (edits, link) = set_rows(ui, &titles[set], lengths, values, sides.linked);
+                for ((field, edit), gesture) in edits.into_iter().zip([Edit::Side1, Edit::Side2, Edit::Total]).zip(&mut gestures[set]) {
+                    gesture.land(field, edit, sides.linked, std::iter::once((set, &mut sides.left, &mut sides.right, &mut sides.writes)));
                 }
                 if let Some(on) = link {
                     sides.link(on);
@@ -458,8 +566,8 @@ fn body(ui: &mut egui::Ui, form: &mut Form, lengths: LengthUnits, refusal: Optio
             };
             match out {
                 Some((_, out)) => {
-                    crate::panels::section(titles[0].clone()).show(ui, |ui, _| rows(ui, &titles[0], sides));
-                    crate::panels::section(titles[1].clone()).show(ui, |ui, _| rows(ui, &titles[1], out));
+                    crate::panels::section(titles[0].clone()).show(ui, |ui, _| rows(ui, 0, sides));
+                    crate::panels::section(titles[1].clone()).show(ui, |ui, _| rows(ui, 1, out));
                     crate::panels::section(word(tl!("Single Width Only"))).show(ui, |ui, _| {
                         RadioGroup::new(word(tl!("Single Width Only")), Bind::bound(single)).show(ui, |ui, _| {
                             Row::new().show(ui, |ui, _| {
@@ -472,14 +580,15 @@ fn body(ui: &mut egui::Ui, form: &mut Form, lengths: LengthUnits, refusal: Optio
                         });
                     });
                 }
-                None => rows(ui, &titles[0], sides),
+                None => rows(ui, 0, sides),
             }
         }
         Target::Several { points, discontinuous, linked, .. } => {
             let mut rows = |ui: &mut egui::Ui, set: usize| {
-                let (edit, link) = set_rows(ui, &titles[set], lengths, shown(points, set), linked[set]);
-                if let Some(edit) = edit {
-                    apply(points, set, edit, linked[set]);
+                let (edits, link) = set_rows(ui, &titles[set], lengths, shown(points, set), linked[set]);
+                for ((field, edit), gesture) in edits.into_iter().zip([Edit::Side1, Edit::Side2, Edit::Total]).zip(&mut gestures[set]) {
+                    let entries = points.iter_mut().filter(|e| e.sets[set]).map(|e| (e.index, &mut e.left, &mut e.right, &mut e.writes));
+                    gesture.land(field, edit, linked[set], entries);
                 }
                 if let Some(on) = link {
                     linked[set] = on;
@@ -523,17 +632,18 @@ impl StackDialog for WidthPointDialog {
         let footer = ResetFooter::new(ui, None, false);
         let refusal = self.held.refusal().filter(|(_, filed)| filed.form == self.form).map(|(reason, _)| reason.clone());
         let lengths = self.lengths;
+        let gestures = &mut self.gestures;
         let shown = FormDialog::new(word(tl!("Width Point Edit")), Bind::bound(&mut self.form))
             .alt_resets(false)
             .accept_stays_open(true)
             .ok_enabled(!waiting)
-            .extra_buttons([FooterButton::new(word(tl!("Delete")), DialogRole::Other).enabled(!waiting)])
+            .extra_buttons([FooterButton::new(word(tl!("Delete")), DialogRole::Other).enabled(!waiting).stays_open(true)])
             .show(ui, |ui, cx, form| {
                 // A measuring run closes nothing: the real run of the pass makes the close.
                 if finish && !craft::ui::runtime::measure::active(ui.ctx()) {
                     cx.request_close_as(CloseReason::Activated);
                 }
-                body(ui, form, lengths, refusal.as_ref())
+                body(ui, form, gestures, lengths, refusal.as_ref())
             });
         // `picked` is this pass's press: a second pass of the frame has none, so a press is filed once.
         let pressed = match footer.pick(shown.picked) {

@@ -88,6 +88,9 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
         if files.len() > 1 {
             for (p, _) in &files {
                 super::access::may_write_file(p)?;
+                if std::fs::metadata(p).is_ok_and(|meta| meta.permissions().readonly()) {
+                    return Err(super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+                }
             }
         }
         for (p, bytes) in &files {

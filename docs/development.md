@@ -178,8 +178,8 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   that face lacks and that doesn't fit a Latin row, such as Georgian), then the other scripts'
   faces, then the installed fonts it finds for other scripts on the desktop. On the web the
   `startup` and `demand` faces of `crates/text/web-fonts.txt` are served under `fonts/ui/`
-  instead: the stack fetches the UI language's at once and the others the first time text needs
-  them.
+  instead (`cargo xtask web-fonts`, the Trunk hook, publishes them there): the stack fetches the UI
+  language's at once and the others the first time text needs them.
 - Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
   checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
   The interface font stack draws document tab titles in it, scaled to the x-height of the
@@ -363,6 +363,10 @@ The app decides which cursors exist; whoever draws them works from the list. For
   doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps.
 - The test build leaves out the examples (`--lib --bins --tests`); clippy (`--all-targets`) still
   checks them.
+- PDF open consumers compose the embedded-font preference before Text As without cloning the
+  composed options again; explicit options win in both synchronous and background opens.
+  `opening::tests::synchronous_and_background_pdf_open_honor_embedded_font_preferences_and_overrides`
+  exercises both paths with a generated embedded font and checks rendered font ownership (#9286).
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.
@@ -579,6 +583,7 @@ Scores and hour estimates are unchanged.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-02 | patch | Fonts (#10567): the Trunk hook `cargo xtask web-fonts` also publishes the interface's `startup` and `demand` faces under `fonts/ui/`, where `SERVED_FONTS` points; before, the site lacked them and the web interface drew those scripts as missing-glyph boxes. |
 | 2026-11-24 | minor | Fonts: the interface font stack is the framework's, set up by `ui_fonts()` and installed by `embed::install` (craft-fonts faces, the web's served faces, embedders); `theme::install_fonts` is gone and `interface-fonts` changes nothing. |
 | 2026-11-12 | minor | Tests (#6860): compare preset refusal roots after canonicalization and Windows display normalization; canonicalize the script fixture base before constructing `MAIN`. This keeps macOS `/var` → `/private/var` aliases from masking the case-sensitivity checks; no production-code change. |
 | 2026-11-12 | minor | Compile the clipboard failure helper only for Linux/BSD worker callers and unit tests; keep production macOS free of the unused helper without suppressing workspace dead-code warnings. |

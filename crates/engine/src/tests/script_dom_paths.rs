@@ -1151,6 +1151,42 @@ fn editing_one_point_on_each_of_many_paths_looks_at_each_path_a_few_times() {
     assert!(looks < 3000, "{looks} looks at paths for 300 one-point edits");
 }
 
+/// After a run reads a path's points, each command makes the run look through the document's
+/// changed layers for paths whose points it read, and that look is charged by the objects it
+/// looks at: a loop of commands on a large layer ends at the limit on data passed to commands.
+#[test]
+fn looking_for_changed_points_after_each_command_is_charged() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let mut last = NodeId(0);
+    for i in 0..2000 {
+        last = rect(&mut s, f64::from(i % 40) * 10.0, f64::from(i / 40) * 5.0, 4.0, 4.0);
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let source = format!(
+        "vc.log(app.activeDocument.pathItems[0].pathPoints[0].anchor.length);\
+         for (var i = 0; i < 100; i++) vc.run('object.move', {{ids: [{}], dx: 1, dy: 0}});",
+        last.0
+    );
+    let r = run(&mut s, &source).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(r["log"], json!([2]));
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let e = run(&mut s, &source).map(|r| r.to_string());
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let e = e.map(|r| panic!("100 commands, each followed by a look at 2,000 objects, ran: {r}")).unwrap_err();
+    assert!(e.to_string().ends_with("(limit)"), "{e}");
+    // Once the path whose points the run read is gone, later commands look for nothing.
+    let source = format!(
+        "var p = app.activeDocument.pathItems[1]; vc.log(p.pathPoints[0].anchor.length); p.remove();\
+         for (var i = 0; i < 100; i++) vc.run('object.move', {{ids: [{}], dx: 1, dy: 0}});",
+        last.0
+    );
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let r = run(&mut s, &source);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e}"))["log"], json!([2]));
+}
+
 #[test]
 fn point_edits_are_written_before_the_next_other_member_reads() {
     let (mut s, a, _) = doc();

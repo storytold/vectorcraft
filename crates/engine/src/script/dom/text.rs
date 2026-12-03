@@ -1,4 +1,4 @@
-//! Type in the script object model: `document.textFrames`, each `TextFrame`, the `TextRange` of its
+//! Type in the script object model: the `textFrames` of a document, a layer and a group, each `TextFrame`, the `TextRange` of its
 //! text with the `characters`, `words` and `paragraphs` in it, their `characterAttributes` and
 //! `paragraphAttributes`, and `app.textFonts`, as the help pages
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItems/>,
@@ -8,6 +8,9 @@
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/> describe them.
 //!
 //! VectorCraft's own rules, which the help pages do not state:
+//! - A layer's or group's `textFrames` list the type directly in it, topmost first. Their `add()`,
+//!   `pointText`, `areaText` and `pathText` put the new type on top of its contents, and a hidden
+//!   or locked layer or group throws.
 //! - Offsets and lengths count UTF-16 code units, as a JavaScript string does, so
 //!   `frame.contents.length` is `frame.textRange.length`. An offset inside a surrogate pair moves
 //!   out to the whole character. One item of `characters` is one code point.
@@ -63,6 +66,10 @@ pub const STALE_RANGE: &str = "Stale text range";
 /// The most edits a frame keeps for moving its ranges; a range made before the oldest kept edit
 /// is stale.
 const MAX_EDITS: usize = 100_000;
+/// The most bytes the offset tables of the frames' indexes hold in a run. Past it the tables of
+/// the other frames are given up; their text, generations and edits stay, and each frame's tables
+/// are made again when it is next read.
+const INDEX_BUDGET: usize = 64 << 20;
 
 /// A frame's text with the offsets of its characters, words and paragraphs, in UTF-16 units.
 pub(super) struct Index {
@@ -104,6 +111,22 @@ impl Index {
         chars.push(u);
         bytes.push(text.len());
         Self { text, chars, bytes, words, paras }
+    }
+
+    /// The text alone, without its offset tables, for a frame whose tables were given up under
+    /// [`INDEX_BUDGET`]; [`observe`] makes them again before the index is read.
+    fn bare(text: String) -> Self {
+        Self { text, chars: Vec::new(), bytes: Vec::new(), words: Vec::new(), paras: Vec::new() }
+    }
+
+    fn is_bare(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    /// The bytes the offset tables hold.
+    fn table_bytes(&self) -> usize {
+        let pairs = self.words.capacity() + self.paras.capacity();
+        (self.chars.capacity() + self.bytes.capacity()) * size_of::<usize>() + pairs * size_of::<(usize, usize)>()
     }
 
     fn len(&self) -> usize {
@@ -206,8 +229,30 @@ pub(in crate::script) struct TextState {
     made: Cell<u64>,
     /// The span of each range object, by its number, whose `length` the script set.
     resized: RefCell<HashMap<u64, (usize, usize, u64)>>,
+    /// The bytes the offset tables of the frames' indexes hold ([`INDEX_BUDGET`]).
+    table_bytes: Cell<usize>,
     /// The styles the run's style objects name.
     styles: styles::StyleState,
+}
+
+/// Puts `index` in the log of frame `key` and keeps the offset tables of all the frames within
+/// [`INDEX_BUDGET`], giving up the tables of other frames first.
+fn set_index(state: &TextState, frames: &mut HashMap<(u64, u64), Log>, key: (u64, u64), index: Index) {
+    let mut total = state.table_bytes.get() + index.table_bytes();
+    if let Some(l) = frames.get_mut(&key) {
+        total -= l.index.table_bytes();
+        l.index = Rc::new(index);
+    }
+    for (k, l) in frames.iter_mut() {
+        if total <= INDEX_BUDGET {
+            break;
+        }
+        if *k != key && !l.index.is_bare() {
+            total -= l.index.table_bytes();
+            l.index = Rc::new(Index::bare(l.index.text.clone()));
+        }
+    }
+    state.table_bytes.set(total);
 }
 
 fn text_of(st: &DocState, id: NodeId) -> Option<&TextObject> {
@@ -235,29 +280,36 @@ fn observe(h: &Host, st: &DocState, id: NodeId) -> std::result::Result<(Rc<Index
     let mut frames = h.dom.text.frames.borrow_mut();
     let key = (st.uid, id.0);
     let now = Arc::as_ptr(&st.doc);
-    match frames.get_mut(&key) {
-        Some(l) if std::ptr::eq(l.doc.as_ptr(), now) && l.reverts == st.reverts => {}
+    let fresh = match frames.get_mut(&key) {
+        Some(l) if std::ptr::eq(l.doc.as_ptr(), now) && l.reverts == st.reverts => None,
         Some(l) => {
-            if l.reverts != st.reverts || !same_text(t, &l.index.text) {
+            let changed = l.reverts != st.reverts || !same_text(t, &l.index.text);
+            if changed {
                 l.stamp += 1;
                 l.floor = l.stamp;
                 l.edits.clear();
-                l.index = Rc::new(Index::new(t.plain_text()));
             }
             l.doc = Arc::downgrade(&st.doc);
             l.reverts = st.reverts;
+            changed.then(|| t.plain_text())
         }
         None => {
             let l = Log {
                 doc: Arc::downgrade(&st.doc),
                 reverts: st.reverts,
-                index: Rc::new(Index::new(t.plain_text())),
+                index: Rc::new(Index::bare(String::new())),
                 stamp: 0,
                 floor: 0,
                 edits: VecDeque::new(),
             };
             frames.insert(key, l);
+            Some(t.plain_text())
         }
+    };
+    // Tables given up under the budget are made again from the text the log keeps.
+    let fresh = fresh.or_else(|| frames.get(&key).filter(|l| l.index.is_bare()).map(|l| l.index.text.clone()));
+    if let Some(text) = fresh {
+        set_index(&h.dom.text, &mut frames, key, Index::new(text));
     }
     let l = frames.get(&key).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
     Ok((l.index.clone(), l.stamp))
@@ -348,9 +400,9 @@ fn record(h: &Host, item: Item, before: &Index, at: usize, removed: usize, inser
             l.floor = l.stamp;
             l.edits.clear();
         }
-        l.index = Rc::new(Index::new(now));
         l.doc = Arc::downgrade(&st.doc);
         l.reverts = st.reverts;
+        set_index(&h.dom.text, &mut frames, (st.uid, item.id.0), Index::new(now));
         Ok(())
     })
 }
@@ -776,7 +828,11 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
         } else if handle_of(rel, "TextRange").is_some() {
             span_of(h, rel, &["TextRange"])?
         } else {
-            return Err(HostError::Type("relativeObject must be a TextRange or a TextFrame".into()));
+            // A range of a removed frame keeps its own error.
+            span_of(h, rel, &["TextRange"]).map_err(|e| match e {
+                HostError::Error(m) if m == STALE_RANGE => HostError::Error(m),
+                _ => HostError::Type("relativeObject must be a TextRange or a TextFrame".into()),
+            })?
         };
         if target.item.doc.uid != r.item.doc.uid || target.item.id != r.item.id {
             return Err(HostError::Error("relativeObject must be text of the same text frame".into()));
@@ -970,8 +1026,16 @@ fn stroke_scale(t: &TextObject) -> f64 {
     vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0)
 }
 
-/// The `text.setRangeStyle` parameter for `attr` set to `v`, and the value it reads as after.
-fn attr_param(h: &Host, attr: Attr, name: &str, v: &Data, first: (&TextObject, &CharStyle, usize)) -> std::result::Result<(Value, Data), HostError> {
+/// The `text.setRangeStyle` parameter for `attr` set to `v`, and the value it reads as after in
+/// the document `doc` (a color as given when there is none).
+fn attr_param(
+    h: &Host,
+    attr: Attr,
+    name: &str,
+    v: &Data,
+    first: (&TextObject, &CharStyle, usize),
+    doc: Option<&vectorcraft_doc::Document>,
+) -> std::result::Result<(Value, Data), HostError> {
     let finite = || number(v, name);
     Ok(match attr {
         Attr::Size => {
@@ -1040,8 +1104,9 @@ fn attr_param(h: &Host, attr: Attr, name: &str, v: &Data, first: (&TextObject, &
         }
         Attr::FillColor | Attr::StrokeColor => {
             let color = colors::assigned(v, name)?;
-            let paint = color.map_or(Paint::None, Paint::solid);
             let given = color.map_or_else(|| json!("none"), |c| colors::param(&c));
+            // The paint reads back as the text's document stores it: an RGB color in a CMYK document as CMYK.
+            let paint = color.map_or(Paint::None, |c| Paint::solid(doc.map_or(c, |d| crate::cmd::newart::stored_color_in(d, c))));
             let key = if matches!(attr, Attr::FillColor) { "fill" } else { "stroke" };
             (json!({ key: given }), colors::of_paint(&paint))
         }
@@ -1082,7 +1147,7 @@ fn write_attr(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
         let t = text_of(st, r.item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
         let styles = styles_in(t, ba, bb, false)?;
         let first = styles.first().map(|(s, p)| (s.clone(), *p)).unwrap_or_else(|| (CharStyle::default(), 0));
-        let (param, wants) = attr_param(h, attr, name, arg(a, 1), (t, &first.0, first.1))?;
+        let (param, wants) = attr_param(h, attr, name, arg(a, 1), (t, &first.0, first.1), Some(&st.doc))?;
         // A leading set on characters with auto leading fixes it even where auto gives that value.
         let has = |st: &CharStyle, p: usize| (!matches!(attr, Attr::Leading) || st.leading.is_some()) && same(&attr_value(h, attr, t, st, p), &wants);
         // An empty range changes nothing, also one inside a character that `ba..bb` widens to it.
@@ -1312,32 +1377,46 @@ fn frame_ids(h: &Host, st: &DocState) -> std::result::Result<Rc<Vec<NodeId>>, Ho
     Ok(ids)
 }
 
+/// The document and the layer or group (`None`: the whole document) a `TextFrames` lists.
+fn frames_scope(h: &Host, a: &[Data]) -> std::result::Result<(Doc, Option<NodeId>), HostError> {
+    super::layers::text_scope(h, arg(a, 0))
+}
+
 fn frames_doc(h: &Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
-    doc_of(h, arg(a, 0), "TextFrames")
+    Ok(frames_scope(h, a)?.0)
+}
+
+/// The type objects a `TextFrames` of `container` lists: the document's ([`frame_ids`]), or those
+/// directly in a layer or group, topmost first.
+fn listed(h: &Host, st: &DocState, container: Option<NodeId>) -> std::result::Result<Rc<Vec<NodeId>>, HostError> {
+    match container {
+        None => frame_ids(h, st),
+        Some(c) => super::layers::text_list(h, st, c),
+    }
 }
 
 fn frames_length(h: &Host, a: &[Data]) -> Answer {
-    let doc = frames_doc(h, a)?;
-    Ok(num(float(with_doc(h, doc, |_, st| frame_ids(h, st).map(|ids| ids.len()))? as u64)))
+    let (doc, c) = frames_scope(h, a)?;
+    Ok(num(float(with_doc(h, doc, |_, st| listed(h, st, c).map(|l| l.len()))? as u64)))
 }
 
 fn frames_parent(h: &Host, a: &[Data]) -> Answer {
-    let doc = frames_doc(h, a)?;
-    Ok(doc_ref(h, doc.uid))
+    let (doc, c) = frames_scope(h, a)?;
+    Ok(with_doc(h, doc, |_, st| c.map_or_else(|| doc_ref(h, st.uid), |c| item_ref(h, st, c))))
 }
 
 fn frames_at(h: &Host, a: &[Data]) -> Answer {
-    let doc = frames_doc(h, a)?;
+    let (doc, c) = frames_scope(h, a)?;
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = usize_of(*n) else { return Ok(Data::Undefined) };
-    with_doc(h, doc, |_, st| Ok(frame_ids(h, st)?.get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id))))
+    with_doc(h, doc, |_, st| Ok(listed(h, st, c)?.get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id))))
 }
 
 fn frames_by_name(h: &Host, a: &[Data]) -> Answer {
-    let doc = frames_doc(h, a)?;
+    let (doc, c) = frames_scope(h, a)?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     with_doc(h, doc, |_, st| {
-        let ids = frame_ids(h, st)?;
+        let ids = listed(h, st, c)?;
         h.charge_call(ids.len() as u64)?;
         let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
         id.map(|id| item_ref(h, st, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
@@ -1365,29 +1444,40 @@ fn vertical_of(d: &Data) -> std::result::Result<bool, HostError> {
     }
 }
 
-/// Makes point type at `anchor` (script coordinates; `None`: the origin) with `text.create`.
-fn point_text(h: &Host, doc: Doc, anchor: Option<[f64; 2]>, vertical: bool) -> Answer {
+/// Makes point type at `anchor` (script coordinates; `None`: the origin) with `text.create`, on
+/// top of the contents of `container` when there is one.
+fn point_text(h: &Host, (doc, container): (Doc, Option<NodeId>), anchor: Option<[f64; 2]>, vertical: bool) -> Answer {
     let at = with_doc(h, doc, |_, st| Ok::<_, HostError>(frame(st)?.to_document(h.dom.coords.get(), anchor.unwrap_or([0.0, 0.0]))))?;
-    let (_, r) =
-        on_doc(h, doc.uid, true, |h| super::command_value(h, "text.create", &json!({"x": at.x, "y": at.y, "text": "", "vertical": vertical})))?;
+    let mut params = json!({"x": at.x, "y": at.y, "text": "", "vertical": vertical});
+    if let Some(c) = container {
+        check_open(h, doc, c)?;
+        if let Some(o) = params.as_object_mut() {
+            o.insert("parent".into(), json!(c.0));
+        }
+    }
+    let (_, r) = on_doc(h, doc.uid, true, |h| super::command_value(h, "text.create", &params))?;
     new_ref(h, doc, result_id(&r))
 }
 
+/// The error for a layer or group that takes no new type.
+const SHUT_CONTAINER: &str = "the layer or group is hidden or locked";
+
 /// `add()`: empty point type at the origin.
 fn frames_add(h: &Host, a: &[Data]) -> Answer {
-    point_text(h, frames_doc(h, a)?, None, false)
+    point_text(h, frames_scope(h, a)?, None, false)
 }
 
 /// `pointText(anchor, orientation?)`.
 fn frames_point_text(h: &Host, a: &[Data]) -> Answer {
-    let doc = frames_doc(h, a)?;
+    let scope = frames_scope(h, a)?;
     let anchor = point(arg(a, 1), "anchor")?;
-    point_text(h, doc, Some(anchor), vertical_of(arg(a, 2))?)
+    point_text(h, scope, Some(anchor), vertical_of(arg(a, 2))?)
 }
 
-/// Turns the path `d` names into area type or type on a path with `text.createInPath`.
+/// Turns the path `d` names into area type or type on a path with `text.createInPath`, and moves
+/// it on top of the contents of the collection's layer or group when there is one.
 fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
-    let doc = frames_doc(h, a)?;
+    let (doc, container) = frames_scope(h, a)?;
     if handle_of(arg(a, 1), "PathItem").is_none() {
         return Err(HostError::Type("textPath must be a PathItem".into()));
     }
@@ -1407,12 +1497,35 @@ fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
     }
     let mode = if on_path { "onPath" } else { "area" };
     let params = json!({"path": path.id.0, "mode": mode, "text": "", "vertical": vertical});
-    let (_, r) = on_doc(h, doc.uid, true, |h| super::command_value(h, "text.createInPath", &params))?;
-    let id = result_id(&r);
-    if let (Some((base, postfix)), Some(id)) = (base, id) {
-        threads::thread_new(h, base, id, postfix)?;
+    // Makes the type, threaded after or before the base frame when there is one.
+    let make = |h: &Host| -> std::result::Result<Option<NodeId>, HostError> {
+        let (_, r) = on_doc(h, doc.uid, true, |h| super::command_value(h, "text.createInPath", &params))?;
+        let id = result_id(&r);
+        if let (Some((base, postfix)), Some(id)) = (base, id) {
+            threads::thread_new(h, base, id, postfix)?;
+        }
+        Ok(id)
+    };
+    let Some(c) = container else {
+        return new_ref(h, doc, make(h)?);
+    };
+    check_open(h, doc, c)?;
+    // The path is moved as well as converted, so it must be one that `move` takes.
+    if !with_doc(h, doc, |_, st| editable(&st.doc, path.id)) {
+        return Err(HostError::Error(format!("Cannot move PathItem {}: it is hidden or locked", path.id.0)));
     }
-    new_ref(h, doc, id)
+    super::refuse_protected_edit(h, path)?;
+    let id = super::atomically(h, |h| {
+        let id = make(h)?.ok_or_else(|| HostError::Error("the command made no object".into()))?;
+        super::place(h, doc, id, &super::Destination { parent: c, beside: None, how: super::Placement::Top })?;
+        Ok(id)
+    })?;
+    new_ref(h, doc, Some(id))
+}
+
+/// Refuses a hidden or locked layer or group as the place for new type.
+fn check_open(h: &Host, doc: Doc, container: NodeId) -> std::result::Result<(), HostError> {
+    if with_doc(h, doc, |_, st| st.doc.is_editable(container)) { Ok(()) } else { Err(HostError::Error(SHUT_CONTAINER.into())) }
 }
 
 /// `areaText(textPath, orientation?, baseFrame?, postFix?)`.
@@ -1425,17 +1538,22 @@ fn frames_path_text(h: &Host, a: &[Data]) -> Answer {
     in_path(h, a, true, &[2, 3])
 }
 
-/// `removeAll()`: deletes every type object in one command; a hidden or locked one, or one on a
-/// locked artboard, stops it first, as `PageItems.removeAll()` does.
+/// `removeAll()`: deletes every type object the collection lists in one command; a hidden or
+/// locked one, or one on a locked artboard, stops it first, as `PageItems.removeAll()` does.
 fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
-    let doc = frames_doc(h, a)?;
-    let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
-        let ids = frame_ids(h, st)?;
+    let (doc, c) = frames_scope(h, a)?;
+    let (ids, refused, on_locked, released, tracing) = with_doc(h, doc, |_, st| {
+        let ids = listed(h, st, c)?;
         let ok = |id: &NodeId| editable(&st.doc, *id) && st.doc.node(*id).is_some_and(all_editable);
         let refused: Vec<u64> = ids.iter().filter(|i| !ok(i)).map(|i| i.0).take(20).collect();
         let locks = st.doc.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        Ok::<_, HostError>((ids, refused, on_locked))
+        // Type that clips a group or layer releases its mask, so the object above it is not made
+        // the clipping path.
+        let released = super::masks_cleared_by(&st.doc, &ids);
+        // So would deleting the type above an image in an ordinary group named as a tracing.
+        let tracing = super::release_makes_tracing(&st.doc, &released, &ids) || super::removal_makes_tracing(&st.doc, &ids);
+        Ok::<_, HostError>((ids, refused, on_locked, released, tracing))
     })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -1445,8 +1563,13 @@ fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
+    // A clip group named as a tracing, released with an image left first, would become one.
+    if tracing {
+        return Err(HostError::Error(super::NOT_A_TRACING.into()));
+    }
     if !ids.is_empty() {
-        on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+        let params = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()});
+        super::atomically(h, |h| on_doc(h, doc.uid, true, |h| super::clear_releasing(h, &released, &params)))?;
     }
     Ok(Data::Undefined)
 }
@@ -1802,8 +1925,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             named(vec![
                 ("typename", get(l, frames_typename), typed("string")),
                 ("length", get(l, frames_length), typed("number")),
-                ("parent", get(l, frames_parent), typed("Document")),
-                ("index", method(l, frames_index), returns("number", &[("itemKey", "*")])),
+                ("parent", get(l, frames_parent), typed("*")),
+                ("index", method(l, frames_index), returns("TextFrame", &[("itemKey", "*")])),
                 ("getByName", method(l, frames_by_name), returns("TextFrame", &[("name", "string")])),
                 ("add", method(l, frames_add), returns("TextFrame", &[])),
                 ("pointText", method(l, frames_point_text), returns("TextFrame", &[("anchor", "Array"), ("orientation", "TextOrientation")])),

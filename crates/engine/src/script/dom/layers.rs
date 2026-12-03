@@ -12,8 +12,8 @@
 //!
 //! VectorCraft's own rules, which the help pages do not state:
 //! - `layers` lists layers top first, as the Layers panel shows them. A layer's or group's
-//!   `pageItems`, `groupItems` and `compoundPathItems`, and a compound path's `pathItems`, list the
-//!   objects directly in it, topmost first. The document's `groupItems` and `compoundPathItems`
+//!   `pageItems`, `groupItems`, `compoundPathItems` and `textFrames`, and a compound path's
+//!   `pathItems`, list the objects directly in it, topmost first. The document's `groupItems` and `compoundPathItems`
 //!   hold every group or compound path at any depth, in the order of the document's `pageItems`.
 //! - `layers.add()` on the document makes a layer above every top-level layer; on a layer it makes
 //!   a sublayer on top of that layer's contents. The new layer becomes the current one.
@@ -68,6 +68,8 @@ enum Kind {
     Compound,
     /// Paths (`PathItem`).
     Path,
+    /// Type (`TextFrame`), whose collection's other members are in `text.rs`.
+    Text,
 }
 
 impl Kind {
@@ -77,6 +79,7 @@ impl Kind {
             Kind::Group => "GroupItems",
             Kind::Compound => "CompoundPathItems",
             Kind::Path => "PathItems",
+            Kind::Text => "TextFrames",
         }
     }
 
@@ -86,6 +89,7 @@ impl Kind {
             Kind::Group => typename(n) == Some("GroupItem"),
             Kind::Compound => typename(n) == Some("CompoundPathItem"),
             Kind::Path => typename(n) == Some("PathItem"),
+            Kind::Text => typename(n) == Some("TextFrame"),
         }
     }
 }
@@ -245,7 +249,9 @@ fn layer_set_opacity(h: &Host, a: &[Data]) -> Answer {
     if !(0.0..=100.0).contains(&v) {
         return Err(HostError::Range("opacity must be from 0 to 100".into()));
     }
-    set_layer(h, a, "object.setProps", |n| reported_opacity(n.opacity) == v, json!({"opacity": v}))
+    // The number the getter reports, or one that stores as the opacity the layer has, leaves the
+    // layer as it is.
+    set_layer(h, a, "object.setProps", |n| reported_opacity(n.opacity) == v || n.opacity == (v / 100.0) as f32, json!({"opacity": v}))
 }
 
 fn layer_color(h: &Host, a: &[Data]) -> Answer {
@@ -289,14 +295,12 @@ fn layer_to_string(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The layer's place among the layers beside it, from 1 at the bottom. Art beside a sublayer is
-/// not counted.
+/// not counted. The list comes from [`layers_listed`], so reading it for each layer of a loop
+/// lists the layers once. Each read is still charged for the search through the list.
 fn layer_z_position(h: &Host, a: &[Data]) -> Answer {
     let (doc, id) = this_layer(h, a)?;
     let at = with_doc(h, doc, |_, st| {
-        let parent = st.doc.parent_of(id);
-        let count = parent.map_or(st.doc.layers.len(), |p| st.doc.children(Some(p)).map_or(0, Vec::len));
-        h.charge_call(count as u64)?;
-        let list = layer_list(&st.doc, parent);
+        let list = layers_listed(h, st, st.doc.parent_of(id))?;
         h.charge_call(list.len() as u64)?;
         Ok::<_, HostError>(list.iter().position(|l| *l == id).map(|i| list.len() - i))
     })?;
@@ -305,7 +309,14 @@ fn layer_z_position(h: &Host, a: &[Data]) -> Answer {
 
 fn layer_has_selected(h: &Host, a: &[Data]) -> Answer {
     let (doc, id) = this_layer(h, a)?;
-    Ok(Data::Bool(with_doc(h, doc, |_, st| st.selection.objects.iter().any(|o| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id))))))
+    let selected = with_doc(h, doc, |_, st| {
+        // The scan is charged by every selected object it looks at.
+        let objects = &st.selection.objects;
+        let found = objects.iter().position(|o| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id)));
+        h.charge_call(found.map_or(objects.len(), |i| i + 1) as u64)?;
+        Ok::<_, HostError>(found.is_some())
+    })?;
+    Ok(Data::Bool(selected))
 }
 
 /// Collects visible, unlocked art through non-template sublayers, bottom first, and counts every
@@ -332,7 +343,7 @@ fn collect_editable_art(n: &crate::doc::Node, out: &mut Vec<NodeId>) -> u64 {
 fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "hasSelectedArtwork")?;
     let (doc, id) = this_layer(h, a)?;
-    let (ids, over) = with_doc(h, doc, |_, st| {
+    let (ids, over) = with_doc(h, doc, |s, st| {
         let inside = |o: &NodeId| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id));
         let selected = &st.selection.objects;
         h.charge_call(selected.len() as u64)?;
@@ -345,10 +356,31 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
         // The walk is charged by every node it looks at, hidden and locked ones included, whether
         // or not anything is added.
         h.charge_call(count)?;
+        // While an object is isolated, the art that holds it is replaced by the isolated object,
+        // or by what an isolated group or other container holds, as Select All takes it.
+        let isolated = st.isolation.and_then(|i| st.doc.node(i));
+        let path = isolated.and_then(|c| st.doc.ancestry(c.id)).unwrap_or_default();
+        let editable = path.iter().all(|i| st.doc.node(*i).is_some_and(|n| n.visible && !n.locked && !n.is_template()));
+        let mut candidates = Vec::with_capacity(art.len());
+        for o in art {
+            match isolated {
+                Some(_) if path.contains(&o) && !editable => {}
+                Some(c) if path.contains(&o) && c.is_container() => {
+                    // The same walk as the layer's, through any sublayer the container holds.
+                    let visited = collect_editable_art(c, &mut candidates);
+                    h.charge_call(visited)?;
+                }
+                Some(c) if path.contains(&o) => candidates.push(c.id),
+                _ => candidates.push(o),
+            }
+        }
         let mut have: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
         let mut ids = Vec::new();
-        for o in art {
-            if have.contains(&o) || !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o) {
+        for o in candidates {
+            if have.contains(&o)
+                || !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o)
+                || (s.guides_locked() && crate::is_guide_path(&st.doc, o))
+            {
                 continue;
             }
             // Only art that would be added counts toward the limit.
@@ -642,6 +674,10 @@ fn layers_remove_all(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Error("a document needs at least one layer".into()));
     }
     let ids = with_doc(h, doc, |_, st| layers_listed(h, st, parent))?;
+    // `layer.delete` takes at most this many rows; more is refused before anything is deleted.
+    if ids.len() > crate::cmd::layer::MAX_ROWS {
+        return Err(HostError::Range(format!("removeAll deletes at most {} layers at once", crate::cmd::layer::MAX_ROWS)));
+    }
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| command(h, "layer.delete", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
     }
@@ -760,8 +796,17 @@ fn art_at(h: &Host, a: &[Data], kind: Kind) -> Answer {
         };
     }
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
-    let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
-    with_doc(h, doc, |_, st| Ok(art_list(h, st, kind, c)?.get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id))))
+    match whole(*n).filter(|i| *i < u64::from(u32::MAX)).and_then(|i| usize::try_from(i).ok()) {
+        Some(i) => with_doc(h, doc, |_, st| Ok(art_list(h, st, kind, c)?.get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id)))),
+        // The text of a number that is not an array index is looked up as a name.
+        None => with_doc(h, doc, |_, st| {
+            let ids = art_list(h, st, kind, c)?;
+            h.charge_call(ids.len() as u64)?;
+            let name = vectorcraft_js::number_to_string(*n);
+            let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
+            Ok(id.map_or(Data::Undefined, |id| item_ref(h, st, *id)))
+        }),
+    }
 }
 
 fn art_by_name(h: &Host, a: &[Data], kind: Kind) -> Answer {
@@ -778,6 +823,11 @@ fn art_by_name(h: &Host, a: &[Data], kind: Kind) -> Answer {
 fn art_index(h: &Host, a: &[Data], kind: Kind) -> Answer {
     match arg(a, 1) {
         Data::String(_) => art_by_name(h, a, kind),
+        // A number is a position only. A stale collection throws its stale error first.
+        Data::Number(n) if whole(*n).is_none_or(|i| i >= u64::from(u32::MAX)) => {
+            art_scope(h, arg(a, 0), kind.class())?;
+            Err(HostError::Error(NOT_FOUND.into()))
+        }
         Data::Number(_) => match art_at(h, a, kind)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
@@ -832,6 +882,10 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
         return Err(HostError::Error(format!(
             "cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}"
         )));
+    }
+    // Deleting the objects above an image in an ordinary group named as a tracing would make it one.
+    if with_doc(h, doc, |_, st| super::removal_makes_tracing(&st.doc, &ids)) {
+        return Err(HostError::Error(super::NOT_A_TRACING.into()));
     }
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "keepEmpty": true})))?;
@@ -982,6 +1036,20 @@ fn held_compounds(h: &Host, a: &[Data]) -> Answer {
     held(h, a, Kind::Compound)
 }
 
+fn held_text(h: &Host, a: &[Data]) -> Answer {
+    held(h, a, Kind::Text)
+}
+
+/// The document and the layer or group (`None`: the whole document) a `TextFrames` lists.
+pub(super) fn text_scope(h: &Host, d: &Data) -> Result<(Doc, Option<NodeId>)> {
+    art_scope(h, d, Kind::Text.class())
+}
+
+/// The type objects directly in `container`, topmost first.
+pub(super) fn text_list(h: &Host, st: &DocState, container: NodeId) -> Result<Rc<Vec<NodeId>>> {
+    art_list(h, st, Kind::Text, Some(container))
+}
+
 // ---- GroupItem and CompoundPathItem ----
 
 fn this_item_of(h: &Host, a: &[Data], what: &str) -> Result<Item> {
@@ -1005,17 +1073,25 @@ fn group_clipped(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `clipped = true`: the group's topmost object becomes its clipping path; `false` releases the
-/// clipping mask. The group keeps its id either way.
+/// clipping mask. The group keeps its id either way. A hidden or locked topmost object is refused
+/// before it loses its paint.
 fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "clipped")?;
     let item = this_item_of(h, a, "GroupItem")?;
-    let (now, ok) = with_doc(h, item.doc, |_, st| (st.doc.node(item.id).is_some_and(crate::doc::Node::clips), editable(&st.doc, item.id)));
+    let (now, ok, top) = with_doc(h, item.doc, |_, st| {
+        let d = &st.doc;
+        let top = d.node(item.id).and_then(|n| n.children()).and_then(|c| c.iter().rev().find(|c| !c.is_ruler_guide())).map(|c| c.id);
+        (d.node(item.id).is_some_and(crate::doc::Node::clips), editable(d, item.id), top.filter(|t| !editable(d, *t)))
+    });
     if now == on {
         return Ok(Data::Undefined);
     }
     super::refuse_protected_edit(h, item)?;
     if !ok {
         return Err(HostError::Error(format!("Cannot change GroupItem {}: it is hidden or locked", item.id.0)));
+    }
+    if let Some(t) = top.filter(|_| on) {
+        return Err(HostError::Error(format!("Cannot clip GroupItem {}: its topmost object {} is hidden or locked", item.id.0, t.0)));
     }
     on_doc(h, item.doc.uid, true, |h| command(h, "layer.clippingMask.toggle", &json!({"id": item.id.0})))?;
     Ok(Data::Undefined)
@@ -1035,8 +1111,9 @@ pub(super) fn members(class: &str, l: &Link) -> Vec<Described> {
                 ("pageItems", get(l, held_page_items), listed("PageItems")),
                 ("groupItems", get(l, held_groups), listed("GroupItems")),
                 ("compoundPathItems", get(l, held_compounds), listed("CompoundPathItems")),
+                ("textFrames", get(l, held_text), listed("TextFrames")),
             ]);
-            m.extend(["pathItems", "textFrames", "symbolItems", "placedItems", "rasterItems"].map(|m| later(l, "GroupItem", m)));
+            m.extend(["pathItems", "symbolItems", "placedItems", "rasterItems"].map(|m| later(l, "GroupItem", m)));
             m
         }
         "CompoundPathItem" => named(vec![("pathItems", get(l, held_paths), listed("PathItems"))]),
@@ -1317,8 +1394,12 @@ fn layers_to_string(h: &Host, a: &[Data]) -> Answer {
     Ok(text("[Layers]"))
 }
 fn groups_to_string(h: &Host, a: &[Data]) -> Answer {
-    art_scope(h, arg(a, 0), Kind::Group.class())?;
+    check_groups(h, arg(a, 0))?;
     Ok(text("[GroupItems]"))
+}
+/// Fails when `d` is not a `GroupItems` collection or the document, layer or group it lists is gone.
+pub(super) fn check_groups(h: &Host, d: &Data) -> Result<()> {
+    art_scope(h, d, Kind::Group.class()).map(|_| ())
 }
 fn compounds_to_string(h: &Host, a: &[Data]) -> Answer {
     art_scope(h, arg(a, 0), Kind::Compound.class())?;
@@ -1511,17 +1592,17 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("pageItems", get(l, held_page_items), listed("PageItems")),
         ("groupItems", get(l, held_groups), listed("GroupItems")),
         ("compoundPathItems", get(l, held_compounds), listed("CompoundPathItems")),
+        ("textFrames", get(l, held_text), listed("TextFrames")),
         ("zOrderPosition", get(l, layer_z_position), typed("number")),
         ("hasSelectedArtwork", property(l, layer_has_selected, layer_set_has_selected), typed("boolean")),
         ("isIsolated", get(l, layer_is_isolated), typed("boolean")),
-        ("move", method(l, layer_move), typed("Layer")),
+        ("move", method(l, layer_move), returns("Layer", &[("relativeObject", "*"), ("insertionLocation", "ElementPlacement")])),
         ("remove", method(l, layer_remove), returns("undefined", &[])),
-        ("zOrder", method(l, layer_z_order), typed("undefined")),
+        ("zOrder", method(l, layer_z_order), returns("undefined", &[("zOrderCmd", "ZOrderMethod")])),
         ("toString", method(l, layer_to_string), returns("string", &[])),
     ]);
     layer.extend(
-        ["pathItems", "textFrames", "symbolItems", "placedItems", "rasterItems", "blendingMode", "artworkKnockout", "sliced"]
-            .map(|m| later(l, "Layer", m)),
+        ["pathItems", "symbolItems", "placedItems", "rasterItems", "blendingMode", "artworkKnockout", "sliced"].map(|m| later(l, "Layer", m)),
     );
     vec![
         class("Layer", None, layer, None),

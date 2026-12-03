@@ -54,7 +54,7 @@
 //!   [`TOOL_NAME_PREFIX`], and the tool becomes the current tool when the run ends without an
 //!   error. A run that fails leaves the tool as it was.
 //! - `controlBounds` is the visible bounds, widened to take in the anchors and direction points of
-//!   the paths in the object; a clipping group counts its clipping path only.
+//!   the shown paths in the object; a clip group or clipping layer takes in only its clipping path's.
 //! - `Document.views` holds the document's drawn windows ([`crate::Session::window_views`]),
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
@@ -107,6 +107,9 @@ mod matrix;
 mod paths;
 pub mod preferences;
 mod print;
+mod raster_capture;
+#[cfg(test)]
+pub(crate) use raster_capture::BEFORE_CAPTURE_EXPORT;
 mod save_open;
 mod tags;
 mod text;
@@ -122,6 +125,7 @@ pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 /// What [`after_command`] compares with, taken before each command a script runs
 /// ([`variables::before_command`]).
 pub(super) fn before_command(h: &Host, id: &str) -> Option<(u64, Vec<crate::doc::DataSet>)> {
+    tracing::before_command(h);
     variables::before_command(h, id)
 }
 
@@ -424,7 +428,7 @@ pub(super) fn flush(h: &Host) -> std::result::Result<(), HostError> {
 
 /// Notes the changes a command made to the points of the paths the run has read
 /// ([`paths::see_all_points`]).
-pub(super) fn see_points(h: &Host) {
+pub(super) fn see_points(h: &Host) -> std::result::Result<(), HostError> {
     paths::see_all_points(h)
 }
 
@@ -457,7 +461,7 @@ fn point_method(link: &Link, f: Member) -> HostMember {
 pub(super) type Described = (String, HostMember, MemberInfo);
 
 /// A property's or a method's result's type for `reflect`.
-fn typed(data_type: &str) -> MemberInfo {
+pub(super) fn typed(data_type: &str) -> MemberInfo {
     MemberInfo { data_type: data_type.into(), ..MemberInfo::default() }
 }
 
@@ -468,7 +472,8 @@ pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo
 }
 
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
-/// the check that a document, layer, page item, path point or text range `this` is still there.
+/// the check that a document, layer, page item, path point, text range or `GroupItems` collection
+/// `this` is still there.
 /// `hasOwnProperty` is false for it, so a script that checks for the member first skips it, and
 /// `reflect` leaves it out.
 pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
@@ -492,6 +497,9 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
             }
             "TextRange" => {
                 text::check_range(&h, arg(&a, 0))?;
+            }
+            "GroupItems" => {
+                layers::check_groups(&h, arg(&a, 0))?;
             }
             _ => {}
         }
@@ -1063,7 +1071,7 @@ fn edit_item(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Res
 /// is made active, so bounds it reads take in type that the switch measured again (in the
 /// document's own composite fonts, [`Session::set_active`]).
 fn edit_item_with<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
-    paths::see_all_points(h);
+    paths::see_all_points(h)?;
     let kept = h.dom.editing.replace(Some(item));
     let r = atomically(h, |h| on_doc(h, item.doc.uid, true, f));
     h.dom.editing.set(kept);
@@ -2331,13 +2339,17 @@ fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
         return layers::scoped_remove_all(h, a);
     }
     let doc = items_doc(h, a)?;
-    let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, released, tracing) = with_doc(h, doc, |_, st| {
         let ids = top_items(&st.doc);
         let whole = |id: &NodeId| editable(&st.doc, *id) && st.doc.node(*id).is_some_and(all_editable);
         let refused: Vec<u64> = ids.iter().filter(|i| !whole(i)).map(|i| i.0).take(20).collect();
         let locks = st.doc.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        (ids, refused, on_locked)
+        // A clipping layer emptied of its art releases its mask, so art added later is not made its
+        // clipping path.
+        let released = masks_cleared_by(&st.doc, &ids);
+        let tracing = release_makes_tracing(&st.doc, &released, &ids);
+        (ids, refused, on_locked, released, tracing)
     });
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -2347,8 +2359,11 @@ fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
+    if tracing {
+        return Err(HostError::Error(NOT_A_TRACING.into()));
+    }
     if !ids.is_empty() {
-        on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+        on_doc(h, doc.uid, true, |h| clear_releasing(h, &released, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
     }
     Ok(Data::Undefined)
 }
@@ -2636,26 +2651,39 @@ fn item_visible(h: &Host, a: &[Data]) -> Answer {
     bounds(h, a, true)
 }
 
-/// `controlBounds`: the visible bounds and the Bézier handles of the item's paths, zeros for an
-/// object with nothing in it.
+/// `controlBounds`: the visible bounds, taking in the anchors and direction handles of the paths
+/// in the item.
 fn item_control(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
-    let (r, f) = item_rect(h, item, true)?;
-    let handles = with_doc(h, item.doc, |_, st| st.doc.node(item.id).and_then(handle_bounds));
-    match r.into_iter().chain(handles).reduce(|a, b| a.union(b)) {
-        Some(r) => Ok(f.bounds(h.dom.coords.get(), r)),
-        None => Ok(Data::Array(vec![num(0.0), num(0.0), num(0.0), num(0.0)])),
-    }
+    // An object with nothing in it reads zeros, as its other bounds do.
+    let (Some(r), f) = item_rect(h, item, true)? else { return Ok(Data::Array(vec![num(0.0), num(0.0), num(0.0), num(0.0)])) };
+    // Each object and anchor the walk visits is charged, so reading a large group's bounds again
+    // and again counts against the run.
+    let mut steps = 0u64;
+    let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps)));
+    h.charge_call(steps)?;
+    Ok(f.bounds(h.dom.coords.get(), r))
 }
 
-/// The bounds of the anchors and handles of `n`'s paths: a path's own, and those of the shown
-/// paths in its children (a clip group's from its clipping path).
-fn handle_bounds(n: &crate::doc::Node) -> Option<Rect> {
-    match &n.kind {
-        NodeKind::Path { path, .. } => path.control_bounds(),
-        NodeKind::Group { children, clip: true } => children.first().and_then(|c| handle_bounds(c)),
-        _ => n.children().and_then(|children| children.iter().filter(|c| c.visible).filter_map(|c| handle_bounds(c)).reduce(|a, b| a.union(b))),
+/// `r` with the anchors and direction handles of the shown paths in `n`, adding the objects and
+/// anchors it visits to `steps`. Hidden objects, the objects in them and guides are left out, as
+/// the visible bounds leave them out, and a clip group or clipping layer gives only its clipping
+/// path's.
+fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64) -> Rect {
+    *steps += 1;
+    if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+        return r;
     }
+    for a in n.path_data().iter().flat_map(|p| p.subpaths.iter()).flat_map(|s| s.anchors.iter()) {
+        *steps += 1;
+        r = r.union_pt(a.p).union_pt(a.h_in).union_pt(a.h_out);
+    }
+    let children = n.children().map_or(&[][..], Vec::as_slice);
+    let children = if n.clips() { &children[..children.len().min(1)] } else { children };
+    for c in children {
+        r = take_in_handles(c, r, steps);
+    }
+    r
 }
 
 fn item_position(h: &Host, a: &[Data]) -> Answer {
@@ -2828,9 +2856,53 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
     if with_doc(h, item.doc, |_, st| st.doc.parent_of(item.id).is_some_and(|p| makes_tracing(&st.doc, p, item.id, None))) {
         return Err(HostError::Error(NOT_A_TRACING.into()));
     }
+    let released = with_doc(h, item.doc, |_, st| masks_cleared_by(&st.doc, &[item.id]));
+    // A clip group named as a tracing, released with an image left first, would become one too.
+    if with_doc(h, item.doc, |_, st| release_makes_tracing(&st.doc, &released, &[item.id])) {
+        return Err(HostError::Error(NOT_A_TRACING.into()));
+    }
     // A compound path whose last path this is stays, empty, as it does after `move`.
-    edit_item(h, item, "edit.clear", &json!({"ids": [item.id.0], "keepEmpty": true}))?;
+    let params = json!({"ids": [item.id.0], "keepEmpty": true});
+    paths::see_all_points(h)?;
+    let kept = h.dom.editing.replace(Some(item));
+    let r = atomically(h, |h| on_doc(h, item.doc.uid, true, |h| clear_releasing(h, &released, &params)));
+    h.dom.editing.set(kept);
+    r?;
     Ok(Data::Undefined)
+}
+
+/// The clip groups and clipping layers whose clipping path is one of `ids`. Deleting a clipping
+/// path releases its mask, so the object above it does not become the clipping path.
+pub(super) fn masks_cleared_by(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    ids.iter()
+        .filter_map(|i| {
+            let p = d.parent_of(*i)?;
+            let n = d.node(p)?;
+            (n.clips() && n.children()?.first().is_some_and(|c| c.id == *i)).then_some(p)
+        })
+        .collect()
+}
+
+/// Whether releasing the masks of `released` and deleting `removed` would leave one of those groups
+/// an ordinary group named as a tracing with an image first in it, which would make it a tracing.
+pub(super) fn release_makes_tracing(d: &Document, released: &[NodeId], removed: &[NodeId]) -> bool {
+    if released.is_empty() {
+        return false;
+    }
+    let removed: std::collections::HashSet<NodeId> = removed.iter().copied().collect();
+    released.iter().filter_map(|g| d.node(*g)).any(|g| {
+        matches!(g.kind, NodeKind::Group { .. })
+            && g.name.as_deref() == Some(crate::cmd::TRACE_NAME)
+            && g.children().and_then(|c| c.iter().find(|n| !removed.contains(&n.id))).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)))
+    })
+}
+
+/// Releases the masks of `released` ([`masks_cleared_by`]), then runs `edit.clear` with `params`.
+pub(super) fn clear_releasing(h: &Host, released: &[NodeId], params: &Value) -> std::result::Result<Data, HostError> {
+    for g in released {
+        command(h, "layer.clippingMask.toggle", &json!({"id": g.0}))?;
+    }
+    command(h, "edit.clear", params)
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
@@ -2981,6 +3053,19 @@ fn makes_tracing(d: &Document, parent: NodeId, id: NodeId, at: Option<usize>) ->
     }
 }
 
+/// Whether deleting every object in `removed` together would leave one of their parents, an
+/// ordinary group named as a tracing, with an image first in it, which would make it a tracing.
+pub(super) fn removal_makes_tracing(d: &Document, removed: &[NodeId]) -> bool {
+    let going: std::collections::HashSet<NodeId> = removed.iter().copied().collect();
+    let mut parents: Vec<NodeId> = removed.iter().filter_map(|i| d.parent_of(*i)).collect();
+    parents.sort_unstable_by_key(|p| p.0);
+    parents.dedup();
+    parents
+        .into_iter()
+        .filter(|p| named_as_tracing(d, *p))
+        .any(|p| d.children(Some(p)).and_then(|c| c.iter().find(|n| !going.contains(&n.id))).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))))
+}
+
 /// Moves the object `id` to `to` with `node.move`, its index worked out once it has left its place.
 fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Result<(), HostError> {
     let index = with_doc(h, doc, |_, st| {
@@ -2996,6 +3081,8 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
             return Err(HostError::Error("a tracing's source image cannot leave its tracing".into()));
         }
         let clips = d.node(to.parent).is_some_and(|n| n.clips() || crate::cmd::is_trace_group(n)) && count > 0;
+        // The clipping path itself, put back where it is, stays the clipping path.
+        let mask_stays = from.is_some_and(|(p, j, _)| p == Some(to.parent) && j == 0);
         let at = match (to.how, to.beside) {
             (Placement::Top, _) => count,
             (Placement::Bottom, _) => 0,
@@ -3007,11 +3094,19 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
                 {
                     i -= 1;
                 }
-                if how == Placement::Above { i + 1 } else { i }
+                let at = if how == Placement::Above { i + 1 } else { i };
+                // A place behind a clipping path is refused; an object put into the clip group
+                // itself goes directly above the clipping path.
+                if clips && at == 0 && !mask_stays {
+                    return Err(HostError::Error("an object cannot go below a clipping mask".into()));
+                }
+                at
             }
             (_, None) => count,
         };
-        let at = if clips { at.max(1) } else { at };
+        // Any other place for the clipping path is left to `node.move`, which refuses it.
+        let stays = mask_stays && at == 0;
+        let at = if clips && !stays { at.max(1) } else { at };
         // The index `node.move` puts the object at: art stays below the ruler guides.
         // This is `Node::insert_index` on the parent's children without the object, read in place
         // so that no list of them is copied.
@@ -3170,7 +3265,7 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `toString()` of an object with a name: `[Class name]`, `[PathItem ]` for an object with no name.
-fn named_text(class: &str, name: Answer) -> Answer {
+pub(super) fn named_text(class: &str, name: Answer) -> Answer {
     match name? {
         Data::String(n) => Ok(text(format!("[{class} {n}]"))),
         _ => Ok(text(format!("[{class} ]"))),
@@ -3253,7 +3348,9 @@ const ENUMS: &[(&str, &[&str])] = &[
 /// holds.
 pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(), RunError> {
     text::install_enums(realm)?;
-    for (name, members) in ENUMS.iter().chain(save_open::ENUMS).chain(print::ENUMS).chain(images::ENUMS).chain(tracing::ENUMS) {
+    for (name, members) in
+        ENUMS.iter().chain(save_open::ENUMS).chain(print::ENUMS).chain(raster_capture::ENUMS).chain(images::ENUMS).chain(tracing::ENUMS)
+    {
         let mut items: Vec<_> = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         let aliases = save_open::ALIASES.iter().filter(|(e, _, _)| e == name);
         items.extend(aliases.map(|(_, alias, m)| (alias.to_string(), HostItem::Value(text(format!("{name}.{m}"))))));
@@ -3384,6 +3481,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     document.extend(print::document_members(l));
     document.extend(images::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
+    document.extend(raster_capture::document_members(l));
     classes.push(class("Document", None, document, None));
     classes.push(class(
         "Views",
@@ -3548,6 +3646,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(tracing::classes(l));
     classes.extend(save_open::classes(l));
     classes.extend(print::classes(l));
+    classes.extend(raster_capture::classes(l));
     classes.extend(tags::classes(l));
     classes
 }

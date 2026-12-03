@@ -109,6 +109,13 @@ pub(crate) fn stored_color(s: &Session, c: vectorcraft_color::Color) -> vectorcr
     super::paint::new_color(s, &json!({}), c)
 }
 
+/// `c` as a paint command without `keepModel` stores it in `d`: an RGB color in a CMYK document
+/// becomes CMYK through the document's own color settings ([`super::colormgmt::doc_cms`]).
+pub(crate) fn stored_color_in(d: &vectorcraft_doc::Document, c: vectorcraft_color::Color) -> vectorcraft_color::Color {
+    let model = (d.color_mode != vectorcraft_doc::ColorMode::Rgb).then(|| d.color_mode.model());
+    vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(d), || super::paint::stored_color(model, c))
+}
+
 /// `appearance.setNewArt`: new art's fill, stroke and stroke options, every value checked before
 /// anything changes.
 fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
@@ -407,6 +414,14 @@ impl Session {
         let Some(source) = self.new_art_source() else { return };
         if matches!(&self.defaults_only_ran, Some(Some(ran)) if *ran == source) {
             return;
+        }
+        if self.previewing
+            && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.selection.is_empty() && it.inherited_preview_paint.is_none())
+        {
+            let before = self.paint.clone();
+            if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+                it.inherited_preview_paint = Some(before);
+            }
         }
         let NewArtSource { appearance, opacity, blend, style, .. } = source;
         let kept_fill = fill.then(|| self.paint.fill.clone());

@@ -497,3 +497,60 @@ impl Writer<'_> {
         s.push_str("/End X!\n");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A closed outline through `points`, each side a straight segment.
+    fn outline(points: &[(f64, f64)]) -> PathData {
+        let mut bp = kurbo::BezPath::new();
+        for (i, &(x, y)) in points.iter().enumerate() {
+            if i == 0 {
+                bp.move_to((x, y));
+            } else {
+                bp.line_to((x, y));
+            }
+        }
+        bp.close_path();
+        PathData::from_bezpath(&bp)
+    }
+
+    fn assert_near(got: Option<Point>, want: (f64, f64)) {
+        let Some(got) = got else { panic!("no grid point") };
+        assert!(got.distance(Point::new(want.0, want.1)) < 1e-9, "{got:?} is not {want:?}");
+    }
+
+    /// A top object with two segments on each side is written as a 2 × 2 grid whose middle point
+    /// blends the four sides' middles less the four corners.
+    #[test]
+    fn a_top_object_with_two_segments_a_side_gets_its_middle_point_from_the_sides() {
+        let path = outline(&[(30.0, 10.0), (100.0, 0.0), (170.0, 10.0), (180.0, 50.0), (170.0, 90.0), (100.0, 90.0), (30.0, 90.0), (30.0, 50.0)]);
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 2, 4, 6])) else { panic!("the outline is written as a grid") };
+        assert_eq!((rows, cols), (2, 2));
+        // (100, 0) and (100, 90) halved, (30, 50) and (180, 50) halved, less the corners' mean.
+        assert_near(pts.get(4).map(|q| q.0), (105.0, 45.0));
+    }
+
+    /// Three segments across and two down: each middle point is weighted by its column across and
+    /// its row down, not the other way around.
+    #[test]
+    fn a_top_object_wider_than_it_is_tall_blends_by_column_across_and_row_down() {
+        let path = outline(&[
+            (0.0, 0.0),
+            (40.0, -6.0),
+            (80.0, 4.0),
+            (120.0, 0.0),
+            (126.0, 40.0),
+            (120.0, 80.0),
+            (80.0, 86.0),
+            (40.0, 84.0),
+            (0.0, 80.0),
+            (-4.0, 40.0),
+        ]);
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 3, 5, 8])) else { panic!("the outline is written as a grid") };
+        assert_eq!((rows, cols), (2, 3));
+        assert_near(pts.get(5).map(|q| q.0), (39.0 + 1.0 / 3.0, 39.0));
+        assert_near(pts.get(6).map(|q| q.0), (82.0 + 2.0 / 3.0, 45.0));
+    }
+}
