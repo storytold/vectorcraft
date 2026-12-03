@@ -190,6 +190,33 @@ mod alias_tests {
         assert!(!sys.misses.contains(&'\u{E000}'), "an unsearched character is not a remembered miss");
     }
 
+    /// The file search for a character no loaded font covers skips font files over 40 MiB
+    /// without reading them, and loads the same font at its own length.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_file_search_skips_font_files_over_40_mib() {
+        use crate::{FileFontInfo, FileGlyph, build_file_font};
+        use kurbo::Shape;
+        let pua = '\u{E123}';
+        let info = FileFontInfo { family: "Fallback Size Limit Regression".into(), style: "Regular".into(), ..Default::default() };
+        let glyph = FileGlyph { ch: pua, outline: kurbo::Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+        let font = build_file_font(&info, &[glyph]).unwrap();
+        let search = |name: &str, bytes: &[u8]| {
+            let dir = std::env::temp_dir().join(format!("vc-fallback-size-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("Pua.ttf"), bytes).unwrap();
+            let db = FontDb::with_font_dirs(vec![dir.clone()]);
+            let found = db.system_fallback(pua);
+            std::fs::remove_dir_all(&dir).unwrap();
+            found
+        };
+        assert!(search("small", &font), "a font at its own length is loaded");
+        let mut padded = font.clone();
+        padded.resize(41 << 20, 0);
+        assert!(!search("padded", &padded), "the same font padded to 41 MiB is skipped");
+    }
+
     #[test]
     fn a_collection_lists_at_most_max_faces() {
         let mut font = name_font(&[(3, 0x0409, 1, "Fam"), (3, 0x0409, 2, "Regular")]);
