@@ -96,6 +96,7 @@ impl crate::Renderer {
     /// renderer draws copies of the objects (`proof::prepare`), so they are measured afresh and
     /// nothing is held.
     pub fn changed(&mut self, old: &Document, new: &Document, opts: &crate::RenderOptions) -> Changed {
+        self.measuring = true;
         // Trim View clips each draw when blending reaches the page and clips one composited
         // layer otherwise. Changing modes can change unchanged art at an artboard edge.
         if opts.trim && !old.artboards.is_empty() {
