@@ -380,15 +380,15 @@ impl Live<'_> {
 
 impl PreferencesModel for Live<'_> {
     fn pages(&self) -> Vec<PageSpec<'_>> {
-        let mut pages: Vec<PageSpec<'_>> = PREF_CATEGORIES.iter().map(|&cat| self.page(cat)).collect();
+        let pages = PREF_CATEGORIES.iter().map(|&cat| self.page(cat));
         // The agent settings, drawn whole by the framework's Agents page, on the desktop.
         #[cfg(not(target_arch = "wasm32"))]
-        if self.app.agents.is_some() {
+        let pages = pages.chain(self.app.agents.is_some().then(|| {
             use crate::agents::PAGE_TITLE;
             let keywords = "agents AI MCP ArtCraft Launcher control port folders";
-            pages.push(PageSpec::custom(PAGE_TITLE, tl!(PAGE_TITLE)).keywords(keywords).resettable(false));
-        }
-        pages
+            PageSpec::custom(PAGE_TITLE, tl!(PAGE_TITLE)).keywords(keywords).resettable(false)
+        }));
+        pages.collect()
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
