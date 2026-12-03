@@ -1239,6 +1239,45 @@ fn a_method_replaced_through_the_global_object_ends_the_own_save_as() {
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 9, 12, 16][..]));
 }
 
+/// Bracket forms of the global object's property (`$.global['local'].saveAs`, `this['local'].saveAs`,
+/// `$.global.local['saveAs']`) change the variable's methods, as the dot forms do.
+#[test]
+fn a_method_replaced_through_a_bracketed_global_member_ends_the_own_save_as() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "function install() {\n",
+        "    $.global['local'].saveAs = function (f) {\n",
+        "        app.activeDocument.saveAs(f);\n",
+        "    };\n",
+        "}\n",
+        "var local = {saveAs: function () {}};\n",
+        "install();\n",
+        "local.saveAs(f);\n",
+        "var mine = {saveAs: function () {}};\n",
+        "this['mine'].saveAs = w;\n",
+        "mine.saveAs(f);\n",
+        "var third = {saveAs: function () {}};\n",
+        "$.global.third['saveAs'] = w;\n",
+        "third.saveAs(f);\n",
+        "var fourth = {saveAs: function () {}};\n",
+        "globalThis['fourth']['saveAs'] = w;\n",
+        "fourth.saveAs(f);\n",
+        "var safe = {saveAs: function () {}};\n",
+        "holder.global['safe'].saveAs = w;\n",
+        "safe.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 9, 12, 15, 18][..]));
+    // A body's own variable of the same name does not keep the global variable's methods.
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var local = {saveAs: function () {}};\n",
+        "function g() { var local = {saveAs: function () {}}; $.global['local'].saveAs = w; }\n",
+        "g();\n",
+        "local.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5][..]));
+}
+
 /// Only a `var` statement directly in a function body or the global code that gives its first name
 /// the literal as its whole value makes the literal's `saveAs` the script's own, from the end of the
 /// statement. A literal given in a branch, one the value goes on from, one given by an assignment

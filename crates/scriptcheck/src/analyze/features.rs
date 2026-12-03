@@ -587,6 +587,13 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             let depth = self.depth();
             self.global_index_closed = self.global_indexes.last() == Some(&(depth + 1));
             self.global_indexes.retain(|d| *d <= depth);
+            // `$.global['local']` or `this['local']`: the `]` reads the global variable `local`.
+            if self.global_index_closed
+                && is(h1, "[")
+                && let Some(key) = h0.filter(|s| s.kind == T::Str)
+            {
+                self.global_bracket = Some((t.start, unquote(key.text, 256)));
+            }
         }
         let changes = t.kind == T::Punct && (t.text == "=" || COMPOUND.contains(&t.text) || matches!(t.text, "++" | "--"));
         let key = t.is(":") && (is(h1, "{") || is(h1, ","));
@@ -656,6 +663,26 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         if let Some(name) = early {
             self.share_early(name);
+        }
+        // A document write method of a global variable replaced through a bracket form:
+        // `$.global['local'].saveAs = …`, `this['local']['saveAs'] = …` or `$.global.local['saveAs'] = …`.
+        if changes {
+            let write_key = |s: Option<Sig<'s>>| s.is_some_and(|m| catalog::DOM_FILE_WRITES.contains(&unquote(m.text, 32).as_str()));
+            let bracketed =
+                |s: Option<Sig<'s>>| s.and_then(|s| self.global_bracket.as_ref().filter(|(at, _)| *at == s.start).map(|(_, name)| name.clone()));
+            let global = if is(h1, ".") && h0.is_some_and(|m| m.kind == T::Ident) && write_key(h0) {
+                bracketed(h2)
+            } else if is(h0, "]") && is(h2, "[") && h1.is_some_and(|m| m.kind == T::Str) && write_key(h1) {
+                bracketed(h3).or_else(|| h3.filter(|s| s.kind == T::Ident && self.global_member == Some(s.start)).map(|s| s.text.to_string()))
+            } else {
+                None
+            };
+            if let Some(name) = global {
+                // The global variable's value may be saved under a body's or a `catch`'s own variable of
+                // that name, so forget every value of the name.
+                self.forget_writer(&name);
+                self.share_early_as(&name, true);
+            }
         }
         // A name read in a function body that the body does not declare, as a receiver or otherwise. A
         // receiver is settled once its member is read: assigning a property that is not one of the

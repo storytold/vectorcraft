@@ -716,6 +716,9 @@ struct Analyzer<'s, 'a, 'l> {
     global_indexes: Vec<usize>,
     /// The last token was the `]` that closes an index of the global object.
     global_index_closed: bool,
+    /// The offset of the last `]` that closes an index of the global object by a string literal
+    /// alone, with the variable name it reads (`$.global['local']`, `this['local']`).
+    global_bracket: Option<(usize, String)>,
     /// The offset of the last name read as a property of the global object (`local` in
     /// `$.global.local`, `globalThis.local` or `this.local`).
     global_member: Option<usize>,
@@ -822,6 +825,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             index_stable: false,
             global_indexes: vec![],
             global_index_closed: false,
+            global_bracket: None,
             global_member: None,
             with_head: None,
             withs: vec![],
