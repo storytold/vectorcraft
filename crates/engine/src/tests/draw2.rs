@@ -6802,6 +6802,80 @@ fn join_two_subpaths_of_same_path_node() {
     assert_eq!(pd.subpaths[0].anchors[3].p, Point::new(250.0, 0.0));
 }
 
+/// A path with one open two-anchor subpath per pair of points.
+fn path_of_lines(s: &mut Session, lines: &[[Point; 2]]) -> NodeId {
+    let p = line(s, lines[0][0].x, lines[0][0].y, lines[0][1].x, lines[0][1].y);
+    let rest: Vec<_> = lines[1..].iter().map(|l| vectorcraft_geom::SubPath::polyline(l, false)).collect();
+    s.edit("Add Subpaths", |d, _| {
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(p).unwrap().kind {
+            path.subpaths.extend(rest);
+        }
+        Ok(())
+    })
+    .unwrap();
+    p
+}
+
+fn subpath_points(s: &Session, id: NodeId) -> Vec<Vec<Point>> {
+    path(s, id).subpaths.iter().map(|sp| sp.anchors.iter().map(|a| a.p).collect()).collect()
+}
+
+/// `path.join` with the same id twice and `subpaths` joins two subpaths of one path. Here the later
+/// subpath comes first, so the earlier one is removed and the joined subpath takes the later one's
+/// place, the coincident junction anchors become one, and the subpath between them stays as it was.
+/// One undo step brings back all three subpaths.
+#[test]
+fn join_of_one_path_by_ids_and_subpaths_merges_the_junction_and_keeps_the_other_subpath() {
+    let mut s = session();
+    let pt = Point::new;
+    let p = path_of_lines(&mut s, &[[pt(100.0, 0.0), pt(110.0, 0.0)], [pt(500.0, 0.0), pt(510.0, 0.0)], [pt(0.0, 0.0), pt(100.0, 0.0)]]);
+    let before = subpath_points(&s, p);
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.join", &json!({"ids": [p.0, p.0], "subpaths": [2, 0], "ends": ["last", "first"]})).unwrap();
+
+    assert_eq!(subpath_points(&s, p), vec![vec![pt(500.0, 0.0), pt(510.0, 0.0)], vec![pt(0.0, 0.0), pt(100.0, 0.0), pt(110.0, 0.0)]]);
+    assert!(path(&s, p).subpaths.iter().all(|sp| !sp.closed));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![p]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(subpath_points(&s, p), before);
+}
+
+/// With both ends of one open subpath direct-selected, Join closes that subpath and leaves the
+/// other open subpath of the same path as it is, instead of joining the two.
+#[test]
+fn join_with_both_ends_of_one_subpath_selected_closes_that_subpath() {
+    let mut s = session();
+    let pt = Point::new;
+    let p = path_of_lines(&mut s, &[[pt(0.0, 0.0), pt(100.0, 0.0)], [pt(0.0, 50.0), pt(100.0, 50.0)]]);
+    s.execute("select.anchors", &json!({"id": p.0, "anchors": [[1, 0], [1, 1]], "mode": "set"})).unwrap();
+    s.execute("path.join", &json!({})).unwrap();
+
+    assert_eq!(subpath_points(&s, p), vec![vec![pt(0.0, 0.0), pt(100.0, 0.0)], vec![pt(0.0, 50.0), pt(100.0, 50.0)]]);
+    let pd = path(&s, p);
+    assert!(!pd.subpaths[0].closed, "the other subpath stays open");
+    assert!(pd.subpaths[1].closed, "the subpath with both ends selected is closed");
+}
+
+/// With both ends of one line selected and only the first end of another, Join takes the nearest
+/// pair of selected ends: the second line's unselected end is nearer but is not joined.
+#[test]
+fn join_with_both_ends_of_one_line_selected_takes_the_nearest_selected_pair() {
+    let mut s = session();
+    let pt = Point::new;
+    let a = line(&mut s, 0.0, 0.0, 100.0, 0.0);
+    let b = line(&mut s, 300.0, 0.0, 105.0, 0.0);
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.anchors", &json!({"id": b.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    s.execute("path.join", &json!({})).unwrap();
+
+    let joined = paths(&s);
+    assert_eq!(joined.len(), 1, "{joined:?}");
+    let pts: Vec<Point> = joined[0].1.subpaths[0].anchors.iter().map(|a| a.p).collect();
+    assert_eq!(pts, vec![pt(0.0, 0.0), pt(100.0, 0.0), pt(300.0, 0.0), pt(105.0, 0.0)]);
+}
+
 /// Direct-selecting 2 open endpoints in a complex compound path with multiple open segments joins only those 2.
 #[test]
 fn join_complex_compound_path_direct_endpoints() {
