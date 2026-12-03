@@ -204,6 +204,17 @@ fn a_block_function_whose_variable_cannot_be_declared_stays_in_its_block() {
 }
 
 #[test]
+fn a_block_function_in_eval_in_a_default_parameter_leaves_a_parameter_of_its_name_alone() {
+    // A parameter between the eval code and its variable environment has the name, so the block
+    // function gets no variable (Annex B.3.2.3) and the parameter keeps its value.
+    truth("function f(a = eval('{ function a() {} }'), b = a) { return typeof b; } f() === 'undefined'");
+    truth("function f(a = 1, b = eval('{ function a() {} }'), c = a) { return c + typeof a; } f() === '1number'");
+    truth("function f(a = 2, b = eval('{ function a() {} }')) { return a; } f() === 2");
+    // A name that no parameter has still gets the variable.
+    truth("function f(x = eval('{ function a() { return 3; } }'), b = a) { return b(); } f() === 3");
+}
+
+#[test]
 fn a_labelled_function_in_a_block_is_made_when_the_block_is_entered() {
     truth("let f = 0; { var value = f(); label: function f() { return 7; } } value === 7 && f === 0");
     truth("{ var early = g(); a: b: function g() { return 8; } } early === 8 && g() === 8");

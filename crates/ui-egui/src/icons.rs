@@ -21,6 +21,102 @@ pub fn register() {
     craft::ui::primitives::register_app_icons(&LUCIDE_APP_ICONS);
 }
 
+/// The Classic tool icons whose names the framework's catalog also has: the app's own drawings, as 0.24 drew
+/// them, under names of their own (the catalog's icon of the same name would be drawn in their place).
+const CLASSIC: &[(&str, &[u8])] = &[
+    ("classic-brush", include_bytes!("../../../assets/icons/brush.svg")),
+    ("classic-eraser", include_bytes!("../../../assets/icons/eraser.svg")),
+    ("classic-hand", include_bytes!("../../../assets/icons/hand.svg")),
+    ("classic-lasso", include_bytes!("../../../assets/icons/lasso.svg")),
+    ("classic-pencil", include_bytes!("../../../assets/icons/pencil.svg")),
+    ("classic-ruler", include_bytes!("../../../assets/icons/ruler.svg")),
+    ("classic-scaling", include_bytes!("../../../assets/icons/scaling.svg")),
+    ("classic-scissors", include_bytes!("../../../assets/icons/scissors.svg")),
+    ("classic-spline", include_bytes!("../../../assets/icons/spline.svg")),
+    ("classic-square", include_bytes!("../../../assets/icons/square.svg")),
+    ("classic-star", include_bytes!("../../../assets/icons/star.svg")),
+];
+
+/// The Classic tool icons the app's set does not hold, for `register_app_icons`.
+pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(1.6), CLASSIC);
+
+/// The pictures the tools are shown with (Preferences › User Interface › Tool Icons, `uiToolIcons`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ToolIcons {
+    /// The tool icons of this version.
+    Current,
+    /// The tool icons of version 0.24.
+    #[default]
+    Classic,
+}
+
+impl ToolIcons {
+    /// The set `prefs` choose: Current for `current`, else Classic.
+    pub fn of(prefs: &vectorcraft_engine::Prefs) -> Self {
+        if prefs.ui_tool_icons == "current" { ToolIcons::Current } else { ToolIcons::Classic }
+    }
+
+    /// The icon this set shows for the tool-catalogue icon name `name`.
+    pub fn tool_icon(self, name: &str) -> &'static str {
+        match self {
+            ToolIcons::Current => tool_icon(name),
+            ToolIcons::Classic => classic_tool_icon(name).unwrap_or_else(|| tool_icon(name)),
+        }
+    }
+}
+
+/// The icon 0.24 showed for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s or the
+/// framework's catalog now draws it. `None` for a tool that shows the same icon in both sets, and for the tools added
+/// since 0.24 and the 3D Box tool, which had no icon of its own then.
+fn classic_tool_icon(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "tool-magic-wand" => "wand-sparkles",
+        "tool-lasso" | "tool-lasso-enclosing" => "classic-lasso",
+        "tool-curvature" => "classic-spline",
+        "tool-spiral" => "tornado",
+        "tool-rect" => "classic-square",
+        "tool-star" => "classic-star",
+        "tool-blob-brush" => "classic-brush",
+        "tool-shaper" => "shapes",
+        "tool-pencil" => "classic-pencil",
+        "tool-eraser" => "classic-eraser",
+        "tool-scissors" => "classic-scissors",
+        "tool-rotate" => "rotate-ccw",
+        "tool-scale" => "classic-scaling",
+        "tool-warp" => "waves",
+        "tool-perspective-select" => "dc-perspective",
+        "tool-eyedropper" => "pipette",
+        "tool-symbol-shifter"
+        | "tool-symbol-scruncher"
+        | "tool-symbol-sizer"
+        | "tool-symbol-spinner"
+        | "tool-symbol-stainer"
+        | "tool-symbol-screener"
+        | "tool-symbol-styler" => "dc-symbol-sprayer",
+        "tool-graph"
+        | "tool-graph-stacked-column"
+        | "tool-graph-bar"
+        | "tool-graph-stacked-bar"
+        | "tool-graph-line"
+        | "tool-graph-area"
+        | "tool-graph-scatter"
+        | "tool-graph-pie"
+        | "tool-graph-radar" => "chart-column",
+        "tool-artboard" => "frame",
+        "tool-slice" | "tool-slice-select" => "slice",
+        "tool-hand" => "classic-hand",
+        "tool-print-tiling" => "printer",
+        "tool-zoom" => "zoom-in",
+        // The Path Precision Tools add-on's tools.
+        "dc-measure-inspect" => "classic-ruler",
+        "dc-parametric-shape" => "hexagon",
+        "dc-corner-tool" => "dc-rounded-rect",
+        "dc-slide-anchor" => "dc-anchor",
+        "dc-shared-edge" => "dc-join",
+        _ => return None,
+    })
+}
+
 /// Map tool-catalogue icon names to the names of icons that resolve.
 pub fn tool_icon(name: &str) -> &'static str {
     match name {
@@ -375,6 +471,59 @@ mod tests {
         let catalog = icon_names();
         for (name, _) in APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons) {
             assert!(!catalog.contains(name), "{name} is in the catalog: the app's copy is refused");
+        }
+    }
+
+    /// Tool Icons › Classic has an icon for every tool the Current set has: one that resolves and is not a
+    /// placeholder. None of the Classic set's own icons is refused for a name the catalog or the app's set has.
+    #[test]
+    fn the_classic_set_has_an_icon_for_every_tool() {
+        register();
+        craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
+        for tool in vectorcraft_tools::catalog::all_tools() {
+            let name = ToolIcons::Classic.tool_icon(tool.icon);
+            assert!(resolves(name) && name != "rect_dashed" && name != "square-dashed", "{} has no Classic icon: {name}", tool.id);
+        }
+        let catalog = icon_names();
+        for (name, _) in CLASSIC_ICONS.icons {
+            assert!(!catalog.contains(name) && !APP_ICONS.icons.iter().any(|(n, _)| n == name), "{name} would be refused");
+        }
+    }
+
+    /// Classic shows the tool icons of 0.24: the app's own drawings where the catalog now has an icon of the same
+    /// name, and the tools that shared an icon then share it again. Classic is the default; Current keeps this
+    /// version's icons; the tools added since 0.24 show the same icon in both sets.
+    #[test]
+    fn classic_shows_the_tool_icons_of_0_24_and_is_the_default() {
+        assert_eq!(ToolIcons::default(), ToolIcons::Classic);
+        assert_eq!(ToolIcons::of(&vectorcraft_engine::Prefs::default()), ToolIcons::Classic);
+        let current = vectorcraft_engine::Prefs { ui_tool_icons: "current".into(), ..Default::default() };
+        assert_eq!(ToolIcons::of(&current), ToolIcons::Current);
+        let icon = |set: ToolIcons, id: &str| set.tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
+        let then = [
+            ("spiral", "tornado"),
+            ("rectangle", "classic-square"),
+            ("zoom", "zoom-in"),
+            ("eyedropper", "pipette"),
+            ("hand", "classic-hand"),
+            ("warp", "waves"),
+            ("measureInspect", "classic-ruler"),
+            ("barGraph", "chart-column"),
+            ("pieGraph", "chart-column"),
+            ("symbolSizer", "dc-symbol-sprayer"),
+        ];
+        for (id, icon_then) in then {
+            assert_eq!(icon(ToolIcons::Classic, id), icon_then, "{id}");
+            assert_ne!(icon(ToolIcons::Current, id), icon_then, "{id}");
+        }
+        for id in ["selection", "pen", "circle", "fillArea", "box3d"] {
+            assert_eq!(icon(ToolIcons::Classic, id), icon(ToolIcons::Current, id), "{id}");
+        }
+        // The Classic set's own icons are the app's drawings of the same name.
+        for (name, svg) in CLASSIC_ICONS.icons {
+            let file = name.strip_prefix("classic-").unwrap_or_else(|| panic!("{name}"));
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../assets/icons/{file}.svg"));
+            assert_eq!(std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())), *svg, "{name}");
         }
     }
 }
