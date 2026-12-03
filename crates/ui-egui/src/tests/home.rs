@@ -179,11 +179,8 @@ fn home_heads_the_recent_files_recent_files() {
     assert!(!home.shows("Recent"), "not Recent alone");
     let home = shown("de");
     let german = crate::i18n::tr(crate::i18n::Lang::from_code("de").expect("German is registered"), "Recent Files");
-    if german == "Recent Files" {
-        assert!(!home.shows("Recent Files"), "without a catalog row German keeps the framework's heading");
-    } else {
-        assert!(home.shows(german), "German shows the catalog's Recent Files, {german}");
-    }
+    assert_ne!(german, "Recent Files", "the German catalog translates Recent Files");
+    assert!(home.shows(german), "German shows the catalog's Recent Files, {german}");
 }
 
 /// The Home screen has a Learn section: every tutorial of the Learn panel under its skill. A
