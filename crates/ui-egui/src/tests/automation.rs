@@ -161,6 +161,26 @@ fn control_saves_leave_out_the_documents_file_outside_the_read_root() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A confirm's reply held on a dialog's OK, sent once the app answers it, shows a path outside the read root that the
+/// request sent by its file name only, as a reply sent at once does.
+#[test]
+fn a_held_confirm_hides_the_paths_outside_the_read_root() {
+    let (mut app, _tx, base) = confined("held-confirm");
+    let outside = s(base.join("outside/b.svg"));
+    let params = json!({"fields": [{"field": "file", "value": outside}], "action": "confirm"});
+    let (mut req, reply) = ControlRequest::new("ui.dialog.set", params);
+    app.held_confirms.push(crate::control::HeldConfirm::hold(&mut req, None));
+    // The control channel answers the held confirm with the app's refusal.
+    req.reply.send(json!({"ok": false, "error": format!("cannot read {outside}")})).unwrap();
+    app.poll_held();
+    let r = reply.try_recv().expect("the reply is sent once the answer has come");
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(!r.to_string().contains(&s(base.join("outside"))), "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("b.svg")), "{r}");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// In one session with a library loaded from outside the read root: the library keeps its file-name
 /// id, a reply that names its path shows the file name, a save without a path leaves out the
 /// document's file, and a save or export to a path the client gave in the write root keeps that path
@@ -1782,6 +1802,13 @@ fn dialog_set_allows_hidden_controls() {
     let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "__search", "value": "grid"}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(crate::prefs_dialog::fields(&app).unwrap()["__search"], "grid");
+    // With an `action`, Preferences replies `{dialog, result}` as the hosted dialogs do.
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "__search", "value": "rulers", "action": "cancel"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["kind"], "preferences", "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["__search"], "rulers", "{r}");
+    assert_eq!(r["result"].get("result"), Some(&Value::Null), "{r}");
+    assert!(!crate::prefs_dialog::is_open(&app), "canceled in the same request");
 }
 
 /// Save PDF's and Print's OK export and print: `ui.dialog.set` can't add a preset name to turn OK
