@@ -532,8 +532,10 @@ impl PreferencesDraft for Live<'_> {
         if !values.is_empty()
             && let Err(e) = self.app.run("prefs.set", json!({ "values": values, "documentUnits": document_units }))
         {
-            // The agent settings were saved: the window shows them as applied, and Apply doesn't send them again.
+            // The agent settings were saved: the window shows them as saved (its own edits among them, a change made
+            // outside it kept), and Apply doesn't send them again.
             if let Some(agents) = super::agent_settings(self.app) {
+                self.w.draft.set(AGENTS_KEY, &agents);
                 self.w.source.set(AGENTS_KEY, &agents);
                 self.w.opened.set(AGENTS_KEY, &agents);
             }
