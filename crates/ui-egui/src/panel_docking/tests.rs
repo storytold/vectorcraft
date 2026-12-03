@@ -1257,6 +1257,20 @@ fn the_overflow_menu_of_a_docked_group_is_reached_and_used_from_the_keyboard() {
     assert!(h.strip_has_focus(), "the focus stays on the strip after the pick");
 }
 
+/// A key that a panel's control takes builds the menus' states again: the control can change what a panel menu row
+/// reads without running a command.
+#[test]
+fn a_key_a_panel_control_takes_rebuilds_the_menus() {
+    let mut h = Harness::new();
+    let strip = h.named("Panels", egui::accesskit::Role::TabList).expect("a group's tab strip");
+    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip");
+    let before = h.app.menus.rebuilds;
+    h.press(egui::Key::F20, egui::Modifiers::NONE);
+    h.frames(2);
+    assert!(h.app.menus.rebuilds > before, "the key the strip took rebuilds the menus");
+}
+
 /// A tab group dragged out of the icon column by its grip floats as an expanded panel: its tabs show
 /// in the window, and a click on each tab shows that panel.
 #[test]

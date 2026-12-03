@@ -91,9 +91,11 @@ pub(crate) fn translate_label(english: &'static str) -> String {
 /// What the menus' rows depend on, cheaply (no allocation): commands run, the active document,
 /// its revision (edits, selection and view changes), history and clipboard, the filter plug-in that ran last, the language,
 /// shortcuts, plug-ins, the Scripts folder's listing, an open file dialog and the fonts (Type › Font lists the loaded fonts
-/// until the installed ones are scanned, then all of them, #5483). `input`, the pass of the last frame with a pointer
-/// button pressed or released or a key pressed ([`last_press`]), changes once for each, which covers what the hash
-/// doesn't list (panels shown, a tool picked). While an
+/// until the installed ones are scanned, then all of them, #5483), the tool, whether the panels show, the open panel
+/// flyout, the dock workspace's identity and revision, the current window and whether a dialog is open or a shortcut
+/// is being recorded. `input`, the pass of the last frame with a click away from the canvas or a key a field or a dialog
+/// took ([`last_press`]), changes once for each, which covers what the hash
+/// doesn't list (a panel's own state, a dialog's fields). While an
 /// interaction is open (for example a move, scale or shape drag, a dialog's or the font menu's
 /// preview, or a typing session), the hash takes the revision the interaction began from in place of the current one,
 /// which each of its previews changes, and changes as it ends. The hash stays the same as a tool's drag begins. An
@@ -125,6 +127,14 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     // Apply Last Filter and Last Filter… are named after the filter that ran last.
     app.last_filters.last_id().hash(&mut h);
     app.file_dialog_open().hash(&mut h);
+    // What a click on the canvas or a key no field takes changes without a command: the tool (a tool's key, a held
+    // Space), the panels shown (Tab), the open panel flyout and the dock workspace's identity and revision (panels
+    // shown, hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard
+    // (a selection tool's press on one), and a dialog opened or closed (Escape, Enter).
+    (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
+    (&app.ui.open_panel, std::sync::Arc::as_ptr(&app.ui.dock_workspace).addr(), app.ui.dock_workspace.revision()).hash(&mut h);
+    app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
+    (app.any_dialog_open(), recording_shortcut(app)).hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
     hash_listed_names(&app.ui, &mut h);
     let fonts = vectorcraft_text::FontDb::global();
@@ -215,20 +225,33 @@ fn lay_out(app: &mut VectorcraftApp, target: Target) {
     }
 }
 
-/// The pass number of the last frame with a pointer button pressed or released or a key pressed, the frame `ctx` read
-/// last included: the `input` of [`state_key`]. It stays the same over the frames after that one, so each of them
-/// changes the key once.
+/// The pass number of the last frame with a press that [`pressed_pass`] counts, the frame `ctx` read last included: the
+/// `input` of [`state_key`]. It stays the same over the frames after that one, so each of them changes the key once.
 pub(crate) fn last_press(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
-    if let Some(pass) = pressed_pass(ctx) {
+    if let Some(pass) = pressed_pass(app, ctx) {
         app.menus.pressed = Some(pass);
     }
     app.menus.pressed
 }
 
-/// The frame's pass number when it has a pointer button pressed or released (a click ends at the release) or a key
-/// pressed.
-fn pressed_pass(ctx: &egui::Context) -> Option<u64> {
-    let pressed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::Key { pressed: true, .. })));
+/// The frame's pass number when it has a pointer button pressed or released (a click ends at the release) away from
+/// the canvas, or a key pressed while a text field, a dialog or a panel's control has the keys. A click on the canvas
+/// changes the rows only through the document, the tool or a command, and a key the canvas or the app's shortcuts take
+/// only through those, the panels shown (Tab) or a dialog it opens or closes, which [`rows_key`] reads. While the tool
+/// edits text, a click or a key on the canvas counts too: it moves the caret or the selected range, which the type rows
+/// read.
+fn pressed_pass(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    let editing = app.session.tool_wants_text();
+    let typing = editing || WindowHost::of(ctx).typing() || app.any_dialog_open();
+    let pressed = ctx.input(|i| {
+        let on_canvas = !editing && app.canvas.pressed_at == Some(i.time);
+        let canvas_keys = !typing && app.canvas.keys_at == Some(i.time);
+        i.events.iter().any(|e| match e {
+            egui::Event::PointerButton { .. } => !on_canvas,
+            egui::Event::Key { pressed: true, .. } => !canvas_keys,
+            _ => false,
+        })
+    });
     pressed.then(|| ctx.cumulative_pass_nr())
 }
 
