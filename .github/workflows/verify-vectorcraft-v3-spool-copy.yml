@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: verify-vectorcraft-v3-spool-copy-4859
+  cancel-in-progress: true
+
 env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
@@ -46,6 +50,7 @@ jobs:
           cargo test --locked -p craft-pdf --features content,raster --lib vectorcraft_legacy_spool_qa | tee "$RUNNER_TEMP/vector-spool.log"
           grep -F 'transparent_rgb_sheet_is_opaque_and_the_vector_sheet_is_retained ... ok' "$RUNNER_TEMP/vector-spool.log"
           grep -F 'live_process_colour_overprint_and_plain_vectors_are_preserved ... ok' "$RUNNER_TEMP/vector-spool.log"
+          grep -F 'a_soft_masked_rgb_image_does_not_need_vector_colour_operators ... ok' "$RUNNER_TEMP/vector-spool.log"
 
   windows:
     needs: eligibility
