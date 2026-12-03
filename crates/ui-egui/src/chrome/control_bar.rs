@@ -284,18 +284,18 @@ fn fill_and_stroke(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// field, showing `opacity`. Only a selection takes the edit.
 fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: bool) {
     let label = tl!("Opacity:");
-    let (mut link, mut typed) = (false, None);
+    let mut typed = None;
     group(ui, rank::OPACITY, |ui| {
-        Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
+        let field = Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
             let number =
                 NumberField::new(label, Bind::given(Some(f64::from(opacity) * 100.0))).range(0.0..=100.0).unit("%").scrub_by_label().show(ui);
-            link |= number.link;
             typed = number.edit.events.committed().copied().flatten().or(typed);
+            number.link
         });
+        if let Some(clicked) = field.inner {
+            crate::panels::linked_panel(app, ui, &field.output, clicked, tl!("Transparency"), crate::panels::transparency::show);
+        }
     });
-    if link {
-        app.ui.open_panel = Some("transparency".into());
-    }
     if let Some(o) = typed.filter(|_| selected) {
         app.run("transparency.set", json!({"opacity": o.clamp(0.0, 100.0)})).ok();
     }

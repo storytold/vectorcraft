@@ -90,7 +90,7 @@ use craft::ui::shell::embed;
 use craft::window::Prefix;
 use craft::window::policy::{TitleBarPref, decide_for};
 use craft::window::restore::Store;
-use craft::window::system::SystemWindows;
+mod window_system;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
@@ -116,20 +116,9 @@ const MIN_SIZE: [f32; 2] = [800.0, 500.0];
 /// framework maximizes the window when its default size would not fit the current screen.
 fn restore_main_window(window: &winit::window::Window, store: &Store, legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>, wayland: bool) {
     use craft::behavior::placement::{Defaults, Placement, place};
-    use craft::behavior::{Monitor, MonitorKey};
     use winit::dpi::{LogicalSize, PhysicalPosition};
 
-    let handles: Vec<_> = window.available_monitors().collect();
-    let monitors: Vec<_> = handles
-        .iter()
-        .map(|monitor| {
-            let size = monitor.size();
-            let size = [size.width, size.height];
-            let position = monitor.position();
-            Monitor::new(MonitorKey::new(monitor.name().unwrap_or_default(), size), [position.x, position.y], size, monitor.scale_factor() as f32)
-        })
-        .collect();
-    let home = window.current_monitor().or_else(|| window.primary_monitor()).and_then(|monitor| handles.iter().position(|m| *m == monitor));
+    let (monitors, home) = window_system::monitor_layout(window);
     let defaults = Defaults::new(DEFAULT_SIZE, MIN_SIZE).with_no_position(wayland);
     let saved = store.get(craft::window::restore::MAIN).or_else(|| {
         let old = legacy?;
@@ -849,7 +838,7 @@ fn main() -> std::process::ExitCode {
                 if let Some(window) = &winit_window {
                     restore_main_window(window, &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
-                let spec = InstallSpec::new(shell_info, Arc::new(SystemWindows))
+                let spec = InstallSpec::new(shell_info, Arc::new(window_system::DesktopWindows::new(winit_window.as_ref())))
                     .app_id(vectorcraft_ui_egui::os_window::app_id())
                     .placement(Arc::new(Mutex::new(placement)))
                     .frame(decision);

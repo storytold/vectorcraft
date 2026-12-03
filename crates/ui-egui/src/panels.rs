@@ -1398,3 +1398,26 @@ mod tests_style_libraries;
 mod tests_symbol_libraries;
 #[cfg(test)]
 mod tests_units;
+
+/// Open the panel below the particular field whose link fired. Multiple bars can show the same setting.
+pub(crate) fn linked_panel(
+    app: &mut VectorcraftApp,
+    ui: &mut Ui,
+    opener: &egui::Response,
+    activated: bool,
+    label: &'static str,
+    body: fn(&mut VectorcraftApp, &mut Ui),
+) {
+    if ui.is_sizing_pass() {
+        return;
+    }
+    let mut open = app.ui.option_panel == Some(opener.id);
+    if activated {
+        open = !open;
+        app.ui.option_panel = open.then_some(opener.id);
+    }
+    Popover::new(label, Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| body(app, ui));
+    if !open && app.ui.option_panel == Some(opener.id) {
+        app.ui.option_panel = None;
+    }
+}

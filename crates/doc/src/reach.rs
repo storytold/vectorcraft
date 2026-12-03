@@ -316,9 +316,10 @@ impl StrokeLayer {
                 }
             }
         }
-        for (at, _, end) in head_ends(self, bp) {
-            let r = self.head_reach(end);
-            out = out.union(Rect::from_center_size(at, (2.0 * r, 2.0 * r)));
+        for head in crate::arrow::stroke_pieces(bp, self).heads {
+            if !head.outline.elements().is_empty() {
+                out = out.union(head.outline.bounding_box());
+            }
         }
         even.map_or(out, |e| out.union(e.inflate(side_max, side_max)))
     }
@@ -681,9 +682,12 @@ mod tests {
             })
         };
         let (small, big) = (at(100.0).bounds_on(&l, b), at(300.0).bounds_on(&l, b));
-        assert!(big.x1 > small.x1 + 15.0 && big.y1 > small.y1 + 7.0, "{small:?} → {big:?}");
-        // A 300% head on a 2 pt stroke is 24 pt long and wide: its tip, past the end, is inside.
-        assert!(big.x1 >= 100.0 + 24.0 && big.y1 >= 12.0 && big.x0 == 0.0, "{big:?}");
+        // The triangle straddles its path end in Extend mode and ends exactly on it in Tip mode.
+        assert_eq!(small, Rect::new(0.0, -4.0, 104.0, 4.0));
+        assert_eq!(big, Rect::new(0.0, -12.0, 112.0, 12.0));
+        let mut tip = at(300.0);
+        tip.arrow_align = ArrowAlign::Tip;
+        assert_eq!(tip.bounds_on(&l, b), Rect::new(0.0, -12.0, 100.0, 12.0));
         // The start has no head.
         assert_eq!(at(300.0).head_reach(false), 0.0);
     }

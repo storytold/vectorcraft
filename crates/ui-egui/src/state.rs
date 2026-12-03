@@ -1101,6 +1101,9 @@ pub struct UiState {
     /// The open Fill/Stroke chip popover of the Control bar or the Properties panel. Not saved.
     #[serde(skip)]
     pub paint_popover: Option<crate::panels::PaintPopover>,
+    /// The individual Stroke or Opacity field whose linked panel is open.
+    #[serde(skip)]
+    pub option_panel: Option<egui::Id>,
     /// The Image Trace panel's shown settings and preset picker. Not saved.
     #[serde(skip)]
     pub(crate) image_trace_panel: crate::panels::image_trace::ImageTraceUi,
@@ -1634,6 +1637,7 @@ impl Default for UiState {
             transform_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             paint_popover: None,
+            option_panel: None,
             image_trace_panel: Default::default(),
             asset_export_panel: Default::default(),
             pattern_options_panel: Default::default(),
