@@ -13709,12 +13709,13 @@ default printer) or, with `toFile`, a `path` or no printing available, saves the
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
 not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or
-remote queue), or any printer when `CUPS_SERVER` or `ServerName` names a scheduler other than a domain socket,
+remote queue), or any printer when `CUPS_SERVER` or `ServerName` names a scheduler other than CUPS's own domain socket, a socket a `Listen` line of `/etc/cups/cupsd.conf` names (or a link to either),
 `localhost`, `127.0.0.1` or `::1` (each with no port or port 631), lists the paper sizes `lpoptions -l` reports for it, and when its server has no PPD either, the sizes
 of its IPP `media-supported` attribute. That lookup asks the server named by `CUPS_SERVER` or, on Linux,
 `client.conf`'s `ServerName`; a server named without a port, or `localhost` when no server is named and CUPS has no domain socket, is
-asked on the port in `IPP_PORT` when it is set, and a port in the server name takes precedence. CUPS's own domain socket named as the
-server is asked as `localhost` on port 631; another socket path is not asked.
+asked on the port in `IPP_PORT` when it is set, and a port in the server name takes precedence. When CUPS's own domain socket
+or a link to one is named as the server, the lookup asks `localhost` on port 631. Other socket paths, including those added only by
+`cupsd.conf` `Listen` lines, are not asked.
 In the desktop Print dialog, installed printers appear once the background lookup has returned and the dialog has
 applied the list. `ui.dialog.set` accepts a named `printer` once it appears in that list. PDF File is available at once.
 The dialog shows and announces printer discovery. Physical Print is disabled until the list is applied; PDF File and Done remain available.

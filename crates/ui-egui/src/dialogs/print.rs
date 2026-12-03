@@ -871,8 +871,11 @@ fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &st
     app.run("print.setup", json!({ "settings": settings }))?;
     match answer.finish {
         PrintFinish::Print => {
-            let paper = if applies_paper { driver_paper_key(&answer.fields, &open.papers.1) } else { None };
-            let job = json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf, "paper": paper });
+            let mut job = json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf });
+            // `paper` is left out when there is none: `file.print` refuses a null one.
+            if applies_paper && let Some(paper) = driver_paper_key(&answer.fields, &open.papers.1) {
+                job["paper"] = json!(paper);
+            }
             crate::print::run(app, &job).map(|_| ())
         }
         // Done only keeps the settings.
