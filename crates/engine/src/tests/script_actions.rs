@@ -262,6 +262,82 @@ fn steps_act_on_the_artboard_active_as_they_run() {
     assert_eq!(left(&s), was[0].x0, "a step that names artboard 0 keeps it");
 }
 
+/// After the script makes another artboard active with `setActiveArtboardIndex`, a step that acts
+/// on the active artboard acts on that one.
+#[test]
+fn steps_act_on_the_artboard_the_script_made_active() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 3})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let was: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    make_active(&mut s, 0);
+    let actions = set(&[("Fit", vec![json!({"command": "artboard.fitToSelection"})])]);
+    log_with(&mut s, "app.activeDocument.artboards.setActiveArtboardIndex(1); app.doScript('Fit', 'Set');", &actions);
+    let now: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(now[0], was[0], "the artboard active as the run started is unchanged");
+    assert_ne!(now[1], was[1], "the artboard the script made active is fitted");
+    // Choosing the artboard that is already active, after an insert moved it, also counts.
+    make_active(&mut s, 0);
+    let was: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    log_with(
+        &mut s,
+        "var b = app.activeDocument.artboards; b.insert([300, 300, 400, 200], 0); b.setActiveArtboardIndex(1); app.doScript('Fit', 'Set');",
+        &actions,
+    );
+    let now: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    assert_ne!(now[1], was[0], "the artboard chosen again is fitted");
+}
+
+#[test]
+fn steps_use_the_chosen_index_when_the_chosen_artboard_is_deleted() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 3})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let was: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    make_active(&mut s, 2);
+    let actions = set(&[("Fit", vec![json!({"command": "artboard.fitToSelection"})])]);
+    let report = run_with(
+        &mut s,
+        "var b = app.activeDocument.artboards; b.setActiveArtboardIndex(2); b.remove(2);\
+         vc.log(b.getActiveArtboardIndex()); app.coordinateSystem = CoordinateSystem.ARTBOARDCOORDINATESYSTEM;\
+         vc.log(app.activeDocument.selection[0].position); app.doScript('Fit', 'Set');",
+        &actions,
+    )
+    .unwrap();
+    assert_eq!(report["log"], json!([0, [10, 10]]));
+    assert_eq!(report["activeArtboards"], json!([{"document": 0, "artboard": 0}]));
+    let now: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(now.len(), 2);
+    assert_ne!(now[0], was[0], "the fallback artboard is fitted");
+    assert_eq!(now[1], was[1], "the other artboard is unchanged");
+}
+
+#[test]
+fn steps_discard_the_chosen_artboard_after_revert() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 3})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 30})).unwrap();
+    let folder = vectorcraft_testkit::TempDir::new("script-actions-revert-artboard");
+    let path = folder.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let was: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    make_active(&mut s, 2);
+    let actions = set(&[("Fit", vec![json!({"command": "artboard.fitToSelection"})])]);
+    log_with(
+        &mut s,
+        "app.activeDocument.artboards.setActiveArtboardIndex(0); app.activeDocument.pageItems[0].name = 'changed'; vc.run('file.revert');\
+         app.activeDocument.selection = app.activeDocument.pageItems[0]; app.doScript('Fit', 'Set');",
+        &actions,
+    );
+    let now: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(now[..2], was[..2]);
+    assert_ne!(now[2], was[2], "playback uses the run's original index after revert");
+}
+
 /// A recorded `command.batch` step that names its `artboard` gives it to its steps that name none,
 /// past the last artboard the last one, as `command.batch` does; a step that names its own keeps it.
 #[test]
@@ -382,6 +458,18 @@ fn a_run_keeps_the_artboard_tools_selection_for_its_steps() {
     log_with(&mut s, "app.doScript('Fit', 'Set');", &actions);
     let boards: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
     assert_eq!(boards, [art[0], was[1], art[2]], "the selected artboards fit their art");
+    // Once the script makes an artboard active, the selection from the start of the run no longer holds.
+    let (mut s, was, _) = setup();
+    let before = objects(&s);
+    log_with(&mut s, "app.activeDocument.artboards.setActiveArtboardIndex(1); app.doScript('Paste', 'Set');", &actions);
+    assert_eq!(objects(&s), before + 1, "one copy, on the artboard the script made active");
+    let pasted = s.active().unwrap().selection.objects.clone();
+    let copy = s.active().unwrap().doc.bounds_of(&pasted, false).unwrap();
+    assert!(copy.x0 >= was[1].x0 && copy.x1 <= was[1].x1, "the copy is on artboard 1: {copy:?}");
+    let (mut s, was, art) = setup();
+    log_with(&mut s, "app.activeDocument.artboards.setActiveArtboardIndex(2); app.doScript('Fit', 'Set');", &actions);
+    let boards: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(boards, [was[0], was[1], art[2]], "only the artboard the script made active fits its art");
     // A kept artboard past the last one is left out; with fewer than two left, the active one applies.
     let (mut s, ..) = setup();
     s.reset_tool();

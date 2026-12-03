@@ -45,7 +45,7 @@ fn params() -> Vec<Param> {
 /// Open the dialog on the placement options of images `ids` (default: the selected ones).
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let active = app.session.active().ok_or("no document open")?;
-    let source = (active.uid, active.reverts);
+    let source = (active.uid, active.reverts, active.history_restores);
     let ids = p.get("ids").cloned().unwrap_or(Value::Null);
     let r = app.session.execute(CMD, &json!({ "ids": ids })).map_err(|e| e.to_string())?;
     // The images read: OK applies to these, whatever is selected by then.
@@ -57,7 +57,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         ("align", FieldValue::Int(align as i64)),
         ("clip", FieldValue::Bool(placement["clip"].as_bool().unwrap_or(false))),
     ]);
-    fields.set(OPENING, FieldValue::Json(json!({"uid": source.0, "reverts": source.1, "ids": ids})));
+    fields.set(OPENING, FieldValue::Json(json!({"uid": source.0, "reverts": source.1, "historyRestores": source.2, "ids": ids})));
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let dialog = HostedParamDialog::new(&ctx, KEY, fields, |fields| {
         ParamDialog::new(KEY, tl!("Placement Options"), params())
@@ -73,6 +73,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         };
         if Some(active.reverts) != opening["reverts"].as_u64() {
             return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+        }
+        if Some(active.history_restores) != opening["historyRestores"].as_u64() {
+            return Err(tl!("Reopen Placement Options after Undo or Redo.").to_owned());
         }
         let align = f.int("align").and_then(|i| usize::try_from(i).ok()).and_then(|i| ALIGN.get(i).copied()).unwrap_or(ALIGN[CENTRE]);
         let params = json!({ "ids": opening["ids"], "preserve": f.text("preserve"), "align": align, "clip": f.bool("clip").unwrap_or(false) });
@@ -169,5 +172,36 @@ mod tests {
         open(&mut app, &json!({"ids": [link]})).unwrap();
         crate::tests::picks::answer_dialog(&mut app, dialog, &[("preserve", json!("fit"))], true);
         assert_eq!(placement(&mut app)["preserve"], "fit");
+    }
+
+    #[test]
+    fn held_placement_options_do_not_edit_an_image_placed_after_undo() {
+        let dir = vectorcraft_testkit::TempDir::new("placement-options-undo");
+        let path = dir.join("linked.png");
+        let image = Image::from_raw(2, 2, ChannelLayout::Rgba, SampleType::U8, vec![255; 16]).unwrap();
+        std::fs::write(&path, craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap()).unwrap();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let place = |app: &mut VectorcraftApp| {
+            app.run("file.place", json!({"path": path, "at": [100, 100], "link": true})).unwrap()["ids"][0].as_u64().unwrap()
+        };
+        let link = place(&mut app);
+        let placement = |app: &mut VectorcraftApp| app.run(CMD, json!({"ids": [link]})).unwrap()["placement"].clone();
+        open(&mut app, &json!({"ids": [link]})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let dialog = dialog_id(KEY);
+        let host = app.dialogs().unwrap();
+        host.with(|h| {
+            h.set_json_field(&ctx, dialog, "preserve", json!("fit")).unwrap();
+            assert!(!h.confirm_by_id(&ctx, dialog));
+        });
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(place(&mut app), link, "the replacement image takes the undone image's id");
+        let original = placement(&mut app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(placement(&mut app), original, "the replacement image keeps its Placement Options");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        assert!(matches!(host.with(|h| h.held_state(dialog)), Some(HeldOk::Refused(_))));
     }
 }

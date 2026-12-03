@@ -64,7 +64,7 @@ fn active_document(app: &VectorcraftApp) -> Option<(u64, u64)> {
 }
 
 /// Closes the open add-on dialog without an answer and rolls its preview back.
-fn close_open(app: &mut VectorcraftApp) {
+pub(crate) fn close_open(app: &mut VectorcraftApp) {
     let Some(open) = app.addon_dialogs.open.take() else { return };
     app.addon_dialogs.preview_error = None;
     let id = open.id;
@@ -100,8 +100,9 @@ pub(crate) fn open(
 
 /// The dialog the menu item of command `id` opens, with no params; `None` for another command.
 pub(crate) fn open_from_menu(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, String>> {
-    use super::{color, pathtools, select, typetools};
+    use super::{color, document, pathtools, select, typetools};
     let open: fn(&mut VectorcraftApp) -> Result<Value, String> = match id {
+        document::FLOOD_FILL => document::open_flood_fill,
         pathtools::set_corners::COMMAND => pathtools::set_corners::open,
         pathtools::dashes::COMMAND => pathtools::dashes::open,
         pathtools::COMMON_TANGENTS => pathtools::tangents::open,
