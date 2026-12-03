@@ -212,7 +212,8 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if let Some((document, _, index, _)) = artboard {
         dialog = dialog.instance((document, index));
     }
-    // The canvas stays undimmed under the picker, so its live preview shows the true color. Presses on it stay blocked:
+    // The picker adds no dimming of its own over the canvas, so its live preview shows the true color; another open
+    // dialog's scrim can still dim the canvas. Presses on it stay blocked:
     // the app does not take the picker's canvas eyedropper request.
     if let Some(canvas) = crate::doc_windows::current(app).map(crate::canvas::canvas_id) {
         dialog = dialog.canvas(canvas).canvas_samples(false);
