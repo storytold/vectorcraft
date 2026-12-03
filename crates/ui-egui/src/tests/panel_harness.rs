@@ -432,6 +432,11 @@ impl Panel {
         self.texts().into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect()
     }
 
+    /// The clip rects the latest frame painted `text` under, one for each whole run.
+    pub(crate) fn painted_clips(&self, text: &str) -> Vec<Rect> {
+        self.fixture.texts().iter().filter(|t| t.text == text).map(|t| t.clip).collect()
+    }
+
     /// Where the control of `role` named `name` is, where nodes of other roles share the name.
     pub(crate) fn rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Rect {
         self.look_role(name, role).rect
