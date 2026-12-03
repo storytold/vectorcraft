@@ -286,6 +286,8 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
         super::effect_rows::clamp_blur_center(&mut values);
     } else if id == vectorcraft_effects::RASTERIZE {
         super::raster_effects::preset_of(&mut values);
+    } else if id == vectorcraft_effects::addons::halftone::HALFTONE {
+        super::halftone::canonical_style(&mut values);
     }
     values
 }
@@ -703,6 +705,19 @@ mod tests {
 
     fn steps(app: &VectorcraftApp) -> usize {
         app.session.doc().unwrap().history.undo.len()
+    }
+
+    #[test]
+    fn halftone_dialog_normalizes_stored_style_case() {
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        let effect = vectorcraft_effects::addons::halftone::HALFTONE;
+        app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null, "params": {"style": "GRIDDOTS"}})).unwrap();
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+        let open = app.effect_dialogs.effect.as_ref().unwrap();
+        assert_eq!(open.opened["style"], json!("gridDots"));
+        assert_eq!(fields(&app, id(&app)).text("style"), Some("gridDots"));
     }
 
     #[test]

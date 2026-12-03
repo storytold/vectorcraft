@@ -4276,6 +4276,62 @@ fn has_selected_artwork_charges_the_walk_when_nothing_is_added() {
     assert!(error.contains("passed more data"), "{error}");
 }
 
+/// Reading `hasSelectedArtwork` is charged for every selected object it looks at.
+#[test]
+fn has_selected_artwork_charges_the_selection_it_reads() {
+    let repeated = |n: usize| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let ids: Vec<u64> = (0..n).map(|i| rect(&mut s, i as f64, 0.0, 1.0, 1.0).0).collect();
+        s.execute("layer.new", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 13)));
+        let r = run(&mut s, "var l = app.activeDocument.layers[0]; for (var i = 0; i < 50; i++) l.hasSelectedArtwork;");
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        r
+    };
+    repeated(1).unwrap();
+    let error = repeated(200).unwrap_err().to_string();
+    assert!(error.contains("passed more data"), "{error}");
+}
+
+/// While a group is isolated, `hasSelectedArtwork = true` selects the art inside the group, as
+/// Select All does.
+#[test]
+fn has_selected_artwork_selects_inside_an_isolated_group() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let out = log(&mut s, "var l = app.activeDocument.layers[0]; l.hasSelectedArtwork = true; vc.log(l.hasSelectedArtwork);");
+    assert_eq!(out, [json!(true)]);
+    let sel = &s.active().unwrap().selection.objects;
+    assert!(sel.contains(&a) && sel.contains(&b), "{sel:?}");
+}
+
+/// While Lock Guides is on, a path made into a guide is not counted as art to add, so a selection
+/// at the limit does not refuse a layer that holds only such a path.
+#[test]
+fn has_selected_artwork_skips_locked_guide_paths() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("view.guides.make", &json!({})).unwrap();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    s.execute("layer.new", &json!({})).unwrap();
+    let other = rect(&mut s, 220.0, 30.0, 10.0, 10.0);
+    s.active_mut().unwrap().selection.objects = vec![other; 10_000];
+    run(&mut s, "app.activeDocument.layers.getByName('Layer 1').hasSelectedArtwork = true;").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(s.active().unwrap().selection.objects.len(), 10_000);
+    s.execute("select.none", &json!({})).unwrap();
+    let steps = undo_steps(&s);
+    run(&mut s, "app.activeDocument.layers.getByName('Layer 1').hasSelectedArtwork = true;").unwrap();
+    assert_eq!(undo_steps(&s), steps);
+    assert!(s.active().unwrap().selection.objects.is_empty());
+}
+
 #[test]
 fn the_report_gives_the_active_artboard_the_run_leaves() {
     let (mut s, _, _) = doc();
