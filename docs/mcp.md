@@ -6837,7 +6837,7 @@ other recolored art does. A row whose new color is
 picked from a global or spot swatch in the Color Picker's swatch list in Recolor Artwork carries it when the dialog
 has art and no earlier solid swatch (other than a linked tint) in the same library has the same name and color, so with no Limit to
 Library the art still takes the swatch picked; the dialog drops a row's `swatch` when the row's new color changes. A
-`swatch` that is not `{name, library?}` is an error. `recolor.randomize`
+`swatch` of `null` is the same as no `swatch`; any other `swatch` that is not `{name, library?}` is an error. `recolor.randomize`
 moves a row's `tint` and `swatch` with its new color and removes them from a color it changes, and moves a row's `model` with its new color. `swatch.editGroup {group, colors, rename?}` rewrites a colour group in one undo
 step (art linked to its global swatches follows); a `null` in `colors` removes the group's swatch at that place, and
 given the group's own colors in order and no new name, it records no undo step. A color key (`recolor.colors`) that

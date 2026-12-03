@@ -321,7 +321,7 @@ pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::Dial
 }
 
 /// Why a picker's OK answers nothing over Recolor Artwork.
-fn rows_changed() -> String {
+pub(super) fn rows_changed() -> String {
     tl!("The Recolor Artwork rows changed while the Color Picker was open").to_string()
 }
 
@@ -436,6 +436,8 @@ fn finish(
             {
                 super::recolor::answer_swatch(dialogs, *parent, key, swatch);
             }
+            // The pump applies the answer later; it drops it when the row changed in between.
+            super::recolor::answer_row(dialogs, *parent, open.row.clone());
             if !super::save_for_web::take_palette_pick(app, *parent, key, open.start, r.picked.color) {
                 dialogs.with(|h| h.answer_color(*parent, key, r.picked.color));
             }
