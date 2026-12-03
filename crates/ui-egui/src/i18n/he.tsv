@@ -882,7 +882,7 @@ font-technology	Variable	משתנה
 	Disable Auto Add/Delete	השבתת הוספה/מחיקה אוטומטית
 	Interpolate Control Points When Moving Anchors	ביצוע אינטרפולציה של נקודות בקרה בעת הזזת נקודות עוגן
 	Disable Opacity Mask	השבתת מסכת אטימות
-	Discard	ביטול
+	Discard	השמטה
 	Preserve	שמירה
 	TIFF (Black & White)	TIFF (שחור-לבן)
 	TIFF (8-bit Color)	TIFF (צבע 8 סיביות)
@@ -3064,7 +3064,7 @@ digits	Malayalam	מליאלאם
 @plural	{n} folder skipped, such as another app's or the system's folder or a hidden one|{n} folders skipped, such as other apps' and the system's folders and hidden ones	דולגה {n} תיקייה, כגון תיקייה של יישום אחר, של המערכת או תיקייה מוסתרת|דולגו {n} תיקיות, כגון תיקיות של יישומים אחרים, של המערכת ותיקיות מוסתרות|דולגו {n} תיקיות, כגון תיקיות של יישומים אחרים, של המערכת ותיקיות מוסתרות
 @plural	{n} folder or file couldn't be read|{n} folders or files couldn't be read	לא ניתן היה לקרוא {n} תיקייה או קובץ|לא ניתן היה לקרוא {n} תיקיות או קבצים|לא ניתן היה לקרוא {n} תיקיות או קבצים
 	The search stopped at its limit: search a smaller folder.	החיפוש נעצר במגבלה שלו: יש לחפש בתיקייה קטנה יותר.
-	Copy only fonts you own or are licensed to install.	יש להעתיק רק גופנים בבעלות מתאימה או עם רישיון התקנה.
+	Copy only fonts you own or are licensed to install.	יש להעתיק רק גופנים שיש בעלות עליהם או רישיון להתקנתם.
 	VectorCraft copies the fonts to {folder}.	VectorCraft מעתיקה את הגופנים אל {folder}.
 	Registered Trademark Symbol	סמל סימן מסחרי רשום
 	Registration marks	סימני התאמה (Registration)
@@ -6532,7 +6532,7 @@ effect	Soft	רך
 	Accent Color	צבע הדגשה
 	Amber	ענבר
 	Coral	אלמוג (Coral)
-	Violet	סגול
+	Violet	סיגלי
 	Pink	ורוד
 	Sketch	סקיצה
 	Halftone Pattern…	תבנית רשת הדפסה…
