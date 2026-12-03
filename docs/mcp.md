@@ -3883,7 +3883,8 @@ through `$`:
   If the script has not chosen an artboard on that document since its last revert, the step uses the index of its active artboard
   as the run started: after the script deletes artboards, the artboard now at that index, or the last one past the
   end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
-  Artwork Bounds step act on those instead, as in the panel's playback. A step of a recorded `command.batch` step that
+  Artwork Bounds step act on those instead, as in the panel's playback, until the script calls
+  `setActiveArtboardIndex` on that document; after a revert discards that choice, the selection applies again. A step of a recorded `command.batch` step that
   names its `artboard` acts on that artboard, or the last one past the end, as `command.batch` gives it. VectorCraft's
   own rules: the action and its set are matched by their exact names, and a name that matches no action or more than
   one throws an error before any step runs, as does an action with no included step. A stop, and a step whose command a script may not run or the engine does not have
