@@ -604,8 +604,9 @@ pub struct SaveJob {
     stamped: Option<i64>,
     /// The artboards also saved to files of their own (`separateArtboards`).
     boards: Vec<usize>,
-    /// Whether a refusal names a file by its file name: the plan was given no path
-    /// ([`SavePlan::path_given`]).
+    /// The client did not give the path ([`SavePlan::path_given`]): a file the file access refuses
+    /// before anything is written is named as [`super::access::naming_in_error`] names it
+    /// ([`SaveJob::naming_refusals`]).
     redact_paths: bool,
 }
 
@@ -977,6 +978,14 @@ impl SaveJob {
         &self.plan
     }
 
+    /// The job for a save whose path the client did not give: a file the file access refuses
+    /// before anything is written is named in the error as the request being served may see it
+    /// ([`super::access::naming_in_error`]).
+    pub(crate) fn naming_refusals(mut self) -> Self {
+        self.redact_paths = true;
+        self
+    }
+
     /// The document when the job was made (what counts as saved once the file is written).
     pub(crate) fn snapshot(&self) -> &Arc<Document> {
         &self.snapshot
@@ -1252,8 +1261,9 @@ pub fn save_with(s: &mut Session, plan: SavePlan, write: impl FnMut(&str, &[u8])
 pub(crate) fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> {
     let plan = save_plan(s, mode, p)?;
     let job = save_job(s, plan)?;
-    let uid = s.doc()?.uid;
     let given = job.plan.path_given;
+    let job = if given { job } else { job.naming_refusals() };
+    let uid = s.doc()?.uid;
     // Without a path, the files written are the document's own file and those beside it.
     let mut write = |path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
         super::write_save_file_with(path, fill).map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })
