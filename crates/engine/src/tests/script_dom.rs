@@ -1138,6 +1138,34 @@ fn a_copy_goes_beside_its_source() {
     assert!(e.contains("into itself"), "{e}");
 }
 
+/// A clipping group's clipping path stays at the bottom of the group, so an object cannot go
+/// below it; above it is the bottom of the clipped art.
+#[test]
+fn nothing_goes_below_a_clipping_path() {
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
+    s.execute("object.setProps", &json!({"ids": [b.0], "name": "mask"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [c.0], "name": "loose"})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let children = |s: &Session| -> Vec<NodeId> { s.active().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect() };
+    assert_eq!(children(&s)[0], b, "the clipping path is the group's first child");
+    let before = format!("{:?}", s.active().unwrap().doc.layers);
+    let steps = undo_steps(&s);
+    for source in [
+        "var p = app.activeDocument.pageItems; p.getByName('loose').move(p.getByName('mask'), ElementPlacement.PLACEAFTER);",
+        "var p = app.activeDocument.pageItems; p.getByName('loose').duplicate(p.getByName('mask'), ElementPlacement.PLACEAFTER);",
+    ] {
+        let e = failure(&mut s, source);
+        assert!(e.contains("an object cannot go below a clipping mask"), "{source}: {e}");
+    }
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before, "a refused move changes nothing");
+    assert_eq!(undo_steps(&s), steps);
+    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('loose').move(p.getByName('mask'), ElementPlacement.PLACEBEFORE);");
+    assert_eq!(children(&s), [b, c, a]);
+}
+
 #[test]
 fn a_copy_that_cannot_be_placed_is_deleted() {
     let mut s = Session::new();
@@ -2202,6 +2230,63 @@ fn add_document_takes_only_a_document_preset() {
     assert!(s.documents().is_empty(), "a refused preset makes no document");
     let out = log(&mut s, "var p = new DocumentPreset(); p.width = 500; vc.log(app.documents.addDocument('Print', p).width);");
     assert_eq!(out, vec![json!(500)]);
+}
+
+#[test]
+fn document_preset_settings_are_limited_in_bytes() {
+    use crate::script::TEST_ENGINE_HEAP;
+    TEST_ENGINE_HEAP.with(|h| h.set(Some(2 << 20)));
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        "#targetengine presets\nvar title = 'a'; while (title.length < 4092) title += 'a';\
+         var presets = [];\
+         for (var k = 0; k < 1000; k++) { var p = new DocumentPreset(); p.title = 'old'; presets.push(p); }\
+         var message = '';\
+         try { for (var k = 0; k < presets.length; k++) presets[k].title = title; }\
+         catch (e) { message = e.name + ': ' + e.message; }\
+         vc.log(message); vc.log(k > 0 && k < presets.length); vc.log(presets[k].title);\
+         presets[0].title = 'x'; presets[k].title = title;\
+         vc.log(presets[0].title); vc.log(presets[k].title === title);",
+    );
+    TEST_ENGINE_HEAP.with(|h| h.set(None));
+    assert_eq!(
+        out,
+        vec![
+            json!(format!("RangeError: the DocumentPreset settings would hold more than {} bytes", 2 << 20)),
+            json!(true),
+            json!("old"),
+            json!("x"),
+            json!(true),
+        ]
+    );
+}
+
+#[test]
+fn a_new_document_preset_is_refused_past_the_byte_limit() {
+    use crate::script::TEST_ENGINE_HEAP;
+    let preset_bytes = 6 * std::mem::size_of::<vectorcraft_js::Data>() + "DocumentArtboardLayout.GridByRow".len();
+    TEST_ENGINE_HEAP.with(|h| h.set(Some(2 << 20)));
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        &format!(
+            "#targetengine presets\nvar title = 'a'; while (title.length < 4092) title += 'a';\
+             var first = new DocumentPreset(); first.title = title;\
+             try {{ for (var k = 0; k < 2000; k++) {{ var p = new DocumentPreset(); p.title = title; }} }} catch (e) {{}}\
+             var message = '';\
+             try {{ for (var k = 0; k < 10000; k++) new DocumentPreset(); }}\
+             catch (e) {{ message = e.name + ': ' + e.message; }}\
+             vc.log(message); vc.log(k < 10000);\
+             first.title = title.substring({preset_bytes});\
+             vc.log((new DocumentPreset()).width);\
+             var again = ''; try {{ new DocumentPreset(); }} catch (e) {{ again = e.name + ': ' + e.message; }}\
+             vc.log(again);"
+        ),
+    );
+    TEST_ENGINE_HEAP.with(|h| h.set(None));
+    let message = json!(format!("RangeError: the DocumentPreset settings would hold more than {} bytes", 2 << 20));
+    assert_eq!(out, vec![message.clone(), json!(true), json!(612), message]);
 }
 
 #[test]
@@ -3548,6 +3633,35 @@ fn clipped_setter_refuses_locked_artboards_layers_and_groups() {
 }
 
 #[test]
+fn clipped_setter_refuses_a_hidden_or_locked_topmost_object() {
+    for hidden in [false, true] {
+        let (mut s, a, b) = doc();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.edit("Protect", |d, _| {
+            let n = d.node_mut(b).unwrap();
+            if hidden {
+                n.visible = false;
+            } else {
+                n.locked = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = format!("{:?}", s.active().unwrap().doc.node(b).unwrap().appearance);
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            "var g = app.activeDocument.groupItems[0]; try { g.clipped = true; vc.log('changed'); } catch (e) { vc.log(e.message); } vc.log(g.clipped);",
+        );
+        assert!(out[0].as_str().unwrap().contains("hidden or locked"), "hidden {hidden}: {out:?}");
+        assert_eq!(out[1], json!(false));
+        assert_eq!(format!("{:?}", s.active().unwrap().doc.node(b).unwrap().appearance), before);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+#[test]
 fn scoped_collections_convert_to_strings() {
     let (mut s, ..) = doc();
     let out = log(
@@ -4186,6 +4300,62 @@ fn has_selected_artwork_charges_the_walk_when_nothing_is_added() {
     deselect(1).unwrap();
     let error = deselect(200).unwrap_err().to_string();
     assert!(error.contains("passed more data"), "{error}");
+}
+
+/// Reading `hasSelectedArtwork` is charged for every selected object it looks at.
+#[test]
+fn has_selected_artwork_charges_the_selection_it_reads() {
+    let repeated = |n: usize| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let ids: Vec<u64> = (0..n).map(|i| rect(&mut s, i as f64, 0.0, 1.0, 1.0).0).collect();
+        s.execute("layer.new", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 13)));
+        let r = run(&mut s, "var l = app.activeDocument.layers[0]; for (var i = 0; i < 50; i++) l.hasSelectedArtwork;");
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        r
+    };
+    repeated(1).unwrap();
+    let error = repeated(200).unwrap_err().to_string();
+    assert!(error.contains("passed more data"), "{error}");
+}
+
+/// While a group is isolated, `hasSelectedArtwork = true` selects the art inside the group, as
+/// Select All does.
+#[test]
+fn has_selected_artwork_selects_inside_an_isolated_group() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let out = log(&mut s, "var l = app.activeDocument.layers[0]; l.hasSelectedArtwork = true; vc.log(l.hasSelectedArtwork);");
+    assert_eq!(out, [json!(true)]);
+    let sel = &s.active().unwrap().selection.objects;
+    assert!(sel.contains(&a) && sel.contains(&b), "{sel:?}");
+}
+
+/// While Lock Guides is on, a path made into a guide is not counted as art to add, so a selection
+/// at the limit does not refuse a layer that holds only such a path.
+#[test]
+fn has_selected_artwork_skips_locked_guide_paths() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("view.guides.make", &json!({})).unwrap();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    s.execute("layer.new", &json!({})).unwrap();
+    let other = rect(&mut s, 220.0, 30.0, 10.0, 10.0);
+    s.active_mut().unwrap().selection.objects = vec![other; 10_000];
+    run(&mut s, "app.activeDocument.layers.getByName('Layer 1').hasSelectedArtwork = true;").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(s.active().unwrap().selection.objects.len(), 10_000);
+    s.execute("select.none", &json!({})).unwrap();
+    let steps = undo_steps(&s);
+    run(&mut s, "app.activeDocument.layers.getByName('Layer 1').hasSelectedArtwork = true;").unwrap();
+    assert_eq!(undo_steps(&s), steps);
+    assert!(s.active().unwrap().selection.objects.is_empty());
 }
 
 #[test]

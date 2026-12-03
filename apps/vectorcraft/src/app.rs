@@ -46,7 +46,7 @@ impl eframe::App for App {
         }
         // The keypad digits of Alt + keypad codes leave the frame (#5108).
         #[cfg(windows)]
-        super::windows_alt_codes::raw_input_hook(raw);
+        super::windows_alt_codes::raw_input_hook(ctx, raw);
         // Symbol-font characters a keyboard tool typed (NHM Writer legacy Tamil).
         #[cfg(windows)]
         super::windows_symbol_chars::raw_input_hook(raw);

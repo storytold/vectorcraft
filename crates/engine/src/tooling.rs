@@ -1360,6 +1360,11 @@ impl Session {
         self.tool.busy()
     }
 
+    /// Whether a tool began or joined the active document's interaction.
+    pub fn interaction_joined_by_tool(&self) -> bool {
+        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool_joined)
+    }
+
     /// Is the pointer button held: was the last pointer event a press or a drag, not a release or a
     /// move? A tool that is busy while the button is not held is waiting between its clicks (the
     /// Dimension tool after its first point).
@@ -1865,10 +1870,11 @@ impl Session {
                     // The snapshot of the interaction open before, which the tool's drag then joins.
                     let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
                     self.begin_interaction(&label)?;
-                    if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
-                        && open != Some(std::sync::Arc::as_ptr(&it.doc))
-                    {
-                        it.tool = true;
+                    if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+                        it.tool_joined = true;
+                        if open != Some(std::sync::Arc::as_ptr(&it.doc)) {
+                            it.tool = true;
+                        }
                     }
                 }
                 Action::Preview(cmd, p) => {

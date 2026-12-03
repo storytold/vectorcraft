@@ -81,7 +81,7 @@ impl View {
 }
 
 /// Swatch-kind filter (Show Swatch Kinds menu).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Kind {
     #[default]
     All,
@@ -210,6 +210,44 @@ impl Model {
         s.items = s.items.iter().filter_map(moved).collect();
         s.lead = s.lead.as_ref().and_then(moved);
         s.anchor = s.anchor.as_ref().and_then(moved);
+    }
+}
+
+/// The browser settings and selection shared with the paint chip popover, without its document caches.
+#[derive(MemoProps)]
+pub(crate) struct BodyInputs {
+    view: PresetView,
+    zoom: f64,
+    toggled: Vec<(bool, String)>,
+    filter: String,
+    selected: Vec<SwatchKey>,
+    lead: Option<SwatchKey>,
+    anchor: Option<SwatchKey>,
+    rename: Option<SwatchKey>,
+    #[memo_props(hash = "the Show Swatch Kinds filter")]
+    kind: Kind,
+    show_find: bool,
+}
+
+impl BodyInputs {
+    pub(crate) fn of(app: &VectorcraftApp) -> Self {
+        let model = &app.ui.swatches_panel;
+        let state = &model.state;
+        let browser = &state.browser;
+        let mut toggled: Vec<_> = browser.toggled.iter().map(|key| (matches!(key, SwatchKey::Group(_)), name_of(key).to_owned())).collect();
+        toggled.sort_unstable();
+        Self {
+            view: browser.view,
+            zoom: browser.zoom,
+            toggled,
+            filter: browser.filter.clone(),
+            selected: state.selection.items.clone(),
+            lead: state.selection.lead.clone(),
+            anchor: state.selection.anchor.clone(),
+            rename: state.rename.clone(),
+            kind: model.kind,
+            show_find: model.show_find,
+        }
     }
 }
 

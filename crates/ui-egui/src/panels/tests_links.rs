@@ -1076,6 +1076,7 @@ fn switching_documents_dismisses_a_links_row_menu() {
 fn right_click_context_menu_in_links_panel() {
     let dir = Folder::new("context-menu");
     let (mut app, linked, embedded) = app(&dir);
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
 
     let revealed: Rc<RefCell<Vec<String>>> = Rc::default();
     let rev = revealed.clone();
