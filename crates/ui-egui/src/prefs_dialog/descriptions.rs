@@ -343,10 +343,15 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "When a document opens, a linked EPS image that shows its saved preview keeps it instead of reading the EPS file again; changed files still follow Update Links.",
     ),
     ("pdfImportEmbeddedFonts", "Uses a PDF's embedded glyphs for imported text when its font is missing; off, it uses the fallback font."),
-    ("smoothBitmaps", "Outside Pixel Preview, images are drawn smoothed; off, their pixels show with hard edges."),
+    (
+        "smoothBitmaps",
+        "Smooths images unless Pixel Preview draws its own pixel raster and uses the setting below. \
+         When off, image pixels have hard edges except inside pattern fills.",
+    ),
     (
         "antiAliasedBitmaps",
-        "In Pixel Preview, images are drawn smoothed; off, their pixels show with hard edges. Outside Pixel Preview, the setting above applies.",
+        "Smooths images while Pixel Preview draws its own pixel raster; otherwise the setting above applies. \
+         When off, image pixels have hard edges except inside pattern fills.",
     ),
     (
         "updateLinks",
