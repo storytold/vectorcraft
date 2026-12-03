@@ -1099,12 +1099,14 @@ fn a_palette_list_change_after_an_item_s_text_changed_throws() {
 fn a_palette_list_change_throws_when_an_item_s_text_getter_replaces_the_items() {
     let (mut r, _) = palette_realm(vec![seen_list_change(1.0)]);
     // The event reads the first item's text twice: for the palette's description, then to compare
-    // it with the items the person saw. The second read replaces the items with ones of the same
-    // texts.
+    // it with the items the person saw. The second read turns the getter back into a plain text and
+    // replaces the items with ones of the same texts, so only the list's revision tells them apart.
     r.run(
         "var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; \
-         l.onChange = function () { got.push(String(l.selection)); }; var reads = -1; \
-         Object.defineProperty(l.items[0], 'text', {get: function () { if (reads >= 0 && ++reads == 2) { l.removeAll(); l.add('item', 'a'); l.add('item', 'b'); } return 'a'; }}); \
+         l.onChange = function () { got.push(String(l.selection)); }; var reads = -1; var first = l.items[0]; \
+         Object.defineProperty(first, 'text', {configurable: true, get: function () { if (reads >= 0 && ++reads == 2) { \
+         Object.defineProperty(first, 'text', {value: 'a', writable: true, enumerable: true, configurable: true}); \
+         l.removeAll(); l.add('item', 'a'); l.add('item', 'b'); } return 'a'; }}); \
          p.show();",
     )
     .unwrap();

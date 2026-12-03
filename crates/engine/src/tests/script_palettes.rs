@@ -742,17 +742,22 @@ fn after_a_handler_that_update_runs_throws_the_run_plays_its_own_actions() {
 #[test]
 fn after_a_limit_ends_a_handler_that_update_runs_the_refresh_plays_the_run_s_own_actions() {
     let mut s = one_doc();
-    let (id, _) = acts_palette(&mut s, "for (;;) {}");
+    let (id, _) = acts_palette(&mut s, "started = true; for (;;) {}");
+    // The getter records what it plays only once the handler has started, so a read before the
+    // click is taken does not count.
     run(
         &mut s,
-        "#targetengine acts\nvar played = 'none'; Object.defineProperty(p, 'text', {get: function () { \
-         try { app.doScript('Box', 'Set'); played = 'palette'; } catch (e) { played = 'own'; } return 'P'; }});",
+        "#targetengine acts\nvar started = false; var after = []; Object.defineProperty(p, 'text', {get: function () { \
+         var played; try { app.doScript('Box', 'Set'); played = 'palette'; } catch (e) { played = 'own'; } \
+         if (started) { after.push(played); } return 'P'; }});",
     )
     .unwrap();
     assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
-    assert!(run(&mut s, "#targetengine acts\nplayed = 'none'; p.update();").is_err(), "the handler's loop ends the run");
-    let log = run(&mut s, "#targetengine acts\nvc.log(played);").unwrap()["log"].clone();
-    assert_eq!(log, json!(["own"]), "the refresh after the limit plays the run's own actions, not the palette's");
+    assert!(run(&mut s, "#targetengine acts\nstarted = false; after = []; p.update();").is_err(), "the handler's loop ends the run");
+    let log = run(&mut s, "#targetengine acts\nvc.log(after.join(' '));").unwrap()["log"].clone();
+    let after = log[0].as_str().unwrap_or_default();
+    assert!(!after.is_empty(), "the palette is refreshed after the handler hit its limit: {log}");
+    assert!(after.split(' ').all(|p| p == "own"), "the refresh after the limit plays the run's own actions, not the palette's: {log}");
 }
 
 #[test]
