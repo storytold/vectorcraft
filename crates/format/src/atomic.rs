@@ -473,8 +473,17 @@ fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() ->
         remove_tmp: &|| {
             let _ = std::fs::remove_file(tmp);
         },
-        open_target: &|write| if write { OpenOptions::new().write(true).create(true).truncate(false).open(target) } else { File::open(target) },
-        #[cfg(unix)]
+        // A missing target is created by `create_target`, after the last check. An existing one is
+        // opened with `O_CREAT` as before, so Linux's `fs.protected_regular` still applies to it.
+        open_target: &|write| {
+            if !write {
+                return File::open(target);
+            }
+            if matches!(std::fs::symlink_metadata(target), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            OpenOptions::new().write(true).create(true).truncate(false).open(target)
+        },
         create_target: &|| create_new(target),
         synced: &|| sync_written_parent(target),
         still_allowed: check,
@@ -497,10 +506,9 @@ struct Over<'a> {
     /// Best effort.
     remove_tmp: &'a dyn Fn(),
     /// Opens the target without truncating it for writing when `true`, or for reading when `false`.
-    /// Checked Unix writes defer creation of a missing target to `create_target`.
+    /// It never creates a missing target: `create_target` does that, after the final check.
     open_target: &'a dyn Fn(bool) -> io::Result<File>,
     /// Creates a missing target after the final check and fails if its name is taken.
-    #[cfg(unix)]
     create_target: &'a dyn Fn() -> io::Result<File>,
     /// The target's folder flushed, after the target is written.
     synced: &'a dyn Fn() -> io::Result<()>,
@@ -510,7 +518,7 @@ struct Over<'a> {
 
 /// [`write_over`] through `over`.
 fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
-    // Checked Unix writes create a missing target only after the final check.
+    // A missing target is created only after the final check.
     if let Err(e) = (over.still_allowed)() {
         (over.remove_tmp)();
         return Err(e);
@@ -518,7 +526,6 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
     let opened = (over.open_tmp)().and_then(|from| {
         let to = match (over.open_target)(true) {
             Ok(to) => Some(to),
-            #[cfg(unix)]
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
@@ -563,7 +570,6 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
     }
     let mut to = match to {
         Some(to) => to,
-        #[cfg(unix)]
         None => match (over.create_target)() {
             Ok(to) => to,
             // A file put at the name meanwhile is left alone, and reported as there.
@@ -576,11 +582,6 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
                 return Err(refused);
             }
         },
-        #[cfg(not(unix))]
-        None => {
-            (over.remove_tmp)();
-            return Err(refused);
-        }
     };
     let copied = to.set_len(0).and_then(|()| io::copy(&mut from, &mut to)).and_then(|_| sync_file(&to));
     drop((from, to));
@@ -1116,6 +1117,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A refused rename onto a missing file that is no longer allowed at the final check does not
+    /// create the file.
+    #[test]
+    fn a_refused_rename_does_not_create_a_missing_file_once_no_longer_allowed() {
+        let d = dir("no-rename-missing-disallowed");
+        let (path, tmp) = (d.join("doc.txt"), d.join("doc.tmp"));
+        std::fs::write(&tmp, b"new").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let check = || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 1 { Ok(()) } else { Err(io::Error::other("moved outside")) }
+        };
+        let e = write_over(&tmp, &path, denied::<()>().unwrap_err(), &check).unwrap_err();
+        assert_eq!(checks.get(), 2);
+        assert!(e.to_string().contains("moved outside"), "{e}");
+        assert!(!path.exists(), "the refused write created {}", path.display());
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     /// A refused rename whose folder is no longer allowed by the time the file would be overwritten
     /// leaves the file as it was, and neither copy stays behind.
     #[test]
@@ -1137,7 +1158,6 @@ mod tests {
                 let _ = std::fs::remove_file(&tmp);
             },
             open_target: &|write| if write { OpenOptions::new().write(true).open(&path) } else { File::open(&path) },
-            #[cfg(unix)]
             create_target: &|| create_new(&path),
             synced: &|| Ok(()),
             still_allowed: &|| {
