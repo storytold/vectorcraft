@@ -10420,6 +10420,7 @@ version = "0.25.1"
 dependencies = [
  "craft-fonts-build",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
