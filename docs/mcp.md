@@ -18265,7 +18265,8 @@ so with the ids in another order the same seed can give each object a different 
 An id naming a nested member targets the outermost compound.
 Paths, compound paths and live compound shapes with no fill, clipping paths (a compound path that
 clips included), hidden and locked objects and the objects in hidden or locked groups and layers or on a locked artboard (also when `ids` names them; new art made there while it is still selected takes a color), generated graph design art, paths a user groups inside a graph series, type, images, symbol instances, blends and envelopes keep their fills; a gradient or pattern fill is replaced by
-the color. On paths directly in a graph series whose fill changes, the graph stores the fill of the frontmost of them
+the color. A user compound path or live compound shape directly inside a graph series group takes a color unless that series is set to draw a compound design: a marker design while it draws markers, or a column design while it draws columns.
+On paths directly in a graph series whose fill changes, the graph stores the fill of the frontmost of them
 for its next redraw, so after the redraw every mark of the series has that one color. It returns the
 `count` of objects whose fill changed. An unknown scheme, `min` or `max` with `color`, `swatch` without `tint`, a
 percent outside 0 to 100, `min` above `max`, a missing or process swatch, a tint swatch whose base cannot produce tints and a seed that is not a whole number are
