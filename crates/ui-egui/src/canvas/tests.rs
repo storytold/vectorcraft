@@ -6997,4 +6997,8 @@ fn alt_arrows_step_the_type_being_edited() {
     // The caret did not move by a word: typing goes in where it was.
     typing_frame(&mut app, &ctx, vec![egui::Event::Text("x".into())]);
     assert_eq!(plain(&app, id), "abxcd");
+    // In one frame the steps run in the order the keys came: Alt+Right tracks "abx" before a plain Left collapses it.
+    typing_frame(&mut app, &ctx, key(egui::Key::Home, shift));
+    typing_frame(&mut app, &ctx, [key(egui::Key::ArrowRight, alt), key(egui::Key::ArrowLeft, egui::Modifiers::NONE)].concat());
+    assert_eq!(style(&app, 0).tracking, inc, "the step ran on the range, before the move that collapsed it");
 }
