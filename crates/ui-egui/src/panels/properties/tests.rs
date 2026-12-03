@@ -1823,6 +1823,107 @@ fn objects_on_path_options_set_pivot_and_rotate_in_one_undo_step() {
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step for both groups");
 }
 
+/// Clicks Rotate, selects its text and types `3+`, leaving the value unfinished.
+fn unfinished_rotate(panel: &mut Panel) {
+    use craft::ui::contract::Role;
+    panel.click_role("Rotate", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("3+");
+}
+
+/// Types `1` into the focused field and presses Enter.
+fn finish_with_one(panel: &mut Panel) {
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+}
+
+/// A Rotate value typed for one Objects on Path group and not yet entered stays with that group:
+/// with the selection unchanged, `3+` then `1` and Enter gives 4°. After another group with the
+/// same Rotate is selected, the field shows that group's value and `1` and Enter gives it 1°. The
+/// same groups selected in another order keep the value.
+#[test]
+fn an_unfinished_rotate_value_does_not_reach_another_group() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let a = objects_on_path(&mut app, 150.0, 0.0);
+    let b = objects_on_path(&mut app, 250.0, 0.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, objects_on_path_options);
+    let rotates = |panel: &Panel| {
+        let app = panel.app();
+        (pivot_rotate(&app, &a).1, pivot_rotate(&app, &b).1)
+    };
+    unfinished_rotate(&mut panel);
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(rotates(&panel), (4.0, 0.0), "an unchanged target keeps the typed value");
+    panel.app().run("object.objectsOnPath.options", json!({"ids": [a], "rotate": 0})).unwrap();
+    panel.frame();
+
+    unfinished_rotate(&mut panel);
+    panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+    panel.frame();
+    assert_ne!(panel.value_role("Rotate", Role::SPIN_BUTTON).as_deref(), Some("3+"), "the field drops the value typed for a");
+    finish_with_one(&mut panel);
+    assert_eq!(rotates(&panel), (0.0, 1.0), "b takes 1°, not 3+1");
+
+    // The same groups selected in another order keep the value typed so far.
+    panel.app().run("object.objectsOnPath.options", json!({"ids": [b], "rotate": 0})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    unfinished_rotate(&mut panel);
+    panel.app().run("select.set", json!({"ids": [b, a]})).unwrap();
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(rotates(&panel), (4.0, 4.0), "the same groups in another order keep the typed value");
+}
+
+/// A Rotate value typed and not yet entered is dropped when another document becomes active, even
+/// where its group has the same id and Rotate.
+#[test]
+fn an_unfinished_rotate_value_is_dropped_by_another_document() {
+    let mut app = new_app();
+    let first = objects_on_path(&mut app, 150.0, 0.0);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let second = objects_on_path(&mut app, 150.0, 0.0);
+    assert_eq!(first, second, "both documents' groups have the same id");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let mut panel = Panel::new(app, objects_on_path_options);
+    let rotate = |panel: &mut Panel, index: u64| {
+        panel.app().run("document.activate", json!({"index": index})).unwrap();
+        pivot_rotate(&panel.app(), &first).1
+    };
+
+    unfinished_rotate(&mut panel);
+    panel.app().run("document.activate", json!({"index": 1})).unwrap();
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!((rotate(&mut panel, 0), rotate(&mut panel, 1)), (0.0, 1.0), "the other document takes 1°");
+}
+
+/// A Rotate value typed and not yet entered is dropped when File › Revert replaces the document's
+/// content, even where the restored group, selected again, has the same id and Rotate.
+#[test]
+fn an_unfinished_rotate_value_is_dropped_by_file_revert() {
+    let mut app = new_app();
+    let group = objects_on_path(&mut app, 150.0, 0.0);
+    let dir = vectorcraft_testkit::TempDir::new("objects-on-path-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Objects on Path.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the group as saved.
+    rect(&mut app, 300.0, 20.0, 20.0, 20.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    let mut panel = Panel::new(app, objects_on_path_options);
+    unfinished_rotate(&mut panel);
+
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [group]})).unwrap();
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(pivot_rotate(&panel.app(), &group).1, 1.0, "Revert drops the unfinished value");
+}
+
 /// The objects of the Objects on Path group `id`, in their order along the path.
 fn on_path(app: &VectorcraftApp, id: &Value) -> Vec<u64> {
     let d = &app.session.active().unwrap().doc;
