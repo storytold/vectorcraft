@@ -412,14 +412,14 @@ fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Opti
 }
 
 /// The chip after Background Contents: the paper white, or No Color for transparent. It shows the choice and opens
-/// nothing.
+/// nothing. It is display-only: it is not a Tab stop, offers no click and draws in full color.
 fn background_chip(ui: &mut egui::Ui, background: Background) {
     let paint = match background {
         Background::White => Paint::Solid(Srgba::WHITE),
         Background::Transparent => Paint::None,
     };
     let name = crate::i18n::fmt(tl!("{row} swatch"), &[("row", tl!("Background Contents"))]);
-    PaintChip::new(name, Bind::given(paint), Srgba::WHITE).popover(false).chip_size(PaintChipSize::Swatch).show(ui);
+    PaintChip::new(name, Bind::given(paint), Srgba::WHITE).chip_size(PaintChipSize::Swatch).display_only().show(ui);
 }
 
 /// A label with the text `s`, already translated.
@@ -1627,7 +1627,7 @@ mod tests {
     /// White. Before, the list stood alone.
     #[test]
     fn new_document_background_contents_shows_its_chip() {
-        use egui::accesskit::Role;
+        use egui::accesskit::{Action, Role};
         let chip_name = "Background Contents swatch";
         let mut app = app();
         open(&mut app);
@@ -1643,6 +1643,10 @@ mod tests {
             };
             let (list, _) = find("Background Contents", Role::ComboBox);
             let (chip, value) = find(chip_name, Role::ColorWell);
+            let node = nodes.iter().find(|(_, n)| n.role() == Role::ColorWell && n.label() == Some(chip_name)).map(|(_, n)| n).expect("the chip");
+            assert!(!node.supports_action(Action::Click), "the chip opens nothing, so it offers no click");
+            assert!(!node.supports_action(Action::Focus), "the chip is not a Tab stop");
+            assert!(!node.is_disabled(), "the chip is not disabled, so it draws in full color");
             let dialog = nodes.iter().find(|(_, n)| n.role() == Role::Dialog).and_then(|(_, n)| n.bounds()).expect("the dialog");
             assert!(list.x1 <= chip.x0, "the chip {chip:?} follows the list {list:?}");
             assert!(chip.y0 < list.y1 && list.y0 < chip.y1, "the chip {chip:?} shares the list's row {list:?}");
