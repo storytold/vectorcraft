@@ -386,11 +386,13 @@ fn patterns_nested_too_deeply_stop_with_a_warning() {
     let first = first_extra(1);
     let cells: Vec<String> = (0..CHAIN)
         .map(|i| {
-            let (resources, content) = match i + 1 < CHAIN {
-                true => (format!("/Pattern << /P0 {} 0 R >>", first + i + 1), "/Pattern cs /P0 scn 0 0 5 5 re f"),
-                false => (String::new(), "1 0 0 rg 0 0 5 5 re f"),
+            let (resources, content) = if i + 1 < CHAIN {
+                (format!("/Pattern << /P0 {} 0 R >>", first + i + 1), "/Pattern cs /P0 scn 0 0 5 5 re f")
+            } else {
+                (String::new(), "1 0 0 rg 0 0 5 5 re f")
             };
-            stream(&format!("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << {resources} >>"), content)
+            let cell = "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10";
+            stream(&format!("{cell} /Resources << {resources} >>"), content)
         })
         .collect();
     let w = warnings_of(&cells, &format!("/Pattern << /P0 {first} 0 R >>"), "/Pattern cs /P0 scn 0 0 100 100 re f");
@@ -402,14 +404,13 @@ fn patterns_nested_too_deeply_stop_with_a_warning() {
 #[test]
 fn soft_masks_nested_too_deeply_stop_with_a_warning() {
     let first = first_extra(1);
-    let mask =|i: usize| format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {} 0 R >> >> >>", first + i);
+    let mask = |i: usize| format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {} 0 R >> >> >>", first + i);
     let groups: Vec<String> = (0..CHAIN)
         .map(|i| {
-            let (resources, content) = match i + 1 < CHAIN {
-                true => (mask(i + 1), "/GS0 gs 1 1 1 rg 0 0 100 100 re f"),
-                false => (String::new(), "1 1 1 rg 0 0 100 100 re f"),
-            };
-            stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> /Resources << {resources} >>"), content)
+            let (resources, content) =
+                if i + 1 < CHAIN { (mask(i + 1), "/GS0 gs 1 1 1 rg 0 0 100 100 re f") } else { (String::new(), "1 1 1 rg 0 0 100 100 re f") };
+            let group = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+            stream(&format!("{group} /Resources << {resources} >>"), content)
         })
         .collect();
     let w = warnings_of(&groups, &mask(0), "/GS0 gs 1 0 0 rg 0 0 100 100 re f");
