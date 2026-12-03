@@ -2746,8 +2746,8 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   whose argument isn't a string literal.
 - `outside` lists what the script does outside the document: `filesWritten` (with the open modes used; setting a
   File object's `length`, `hidden` or `readonly` counts too, on any object that may be a File object; only
-  `new Folder(…)` and the `Folder` places such as `Folder.temp`, other than `Folder.current`, are left out, and
-  nothing is left out in a check whose files use `with`, name `eval`, `Function`, `evalFile` or `constructor` as a
+  `new Folder(…)` and the `Folder` places such as `Folder.temp`, other than `Folder.current`, are left out; a
+  document's `saveAs` or `exportFile` counts too, and nothing is left out in a check whose files use `with`, name `eval`, `Function`, `evalFile` or `constructor` as a
   word or as a string literal in brackets, read, call or assign a property in brackets (a `[` after a value, not an
   array literal) when the brackets hold anything but one number or string literal (`o[k]`, `this['ev' + 'al'](s)`,
   `this[('eval')](s)`, `this[0, 'eval'](s)`, `o[a[0]]`, or a preprocessor line inside the brackets) or the `[` opens
@@ -2846,8 +2846,8 @@ VectorCraft's own. Spread,
 closed when its `next()` throws or gives a result that is not an object, when reading the result's `done` or `value`
 throws, or when the result says it is done. Destructuring `undefined` or `null` throws a `TypeError`. Object rest properties
 (`{ a, ...rest }`, ECMAScript 2018) are syntax errors. In an engine that `#targetengine` keeps and a `.jsx` script
-started, which has no `Symbol`, spread, `for`-`of` and array patterns read arrays, `arguments` objects and strings
-(by code point), by index, and throw a `TypeError` for any other value; that rule is VectorCraft's own. Object
+started, which has no `Symbol`, spread, `for`-`of` and array patterns read arrays, proxies of arrays (through their
+traps, reading the length again before each element), `arguments` objects and strings (by code point), by index, and throw a `TypeError` for any other value; that rule is VectorCraft's own. Object
 literals there also take methods (`{m() {}}`, `{[key]() {}}`), and `__proto__: value` sets the new object's
 prototype (https://262.ecma-international.org/6.0/, sections 14.3 and B.3.1). Functions get a `name` property
 (section 9.2.11): a declaration's or expression's own name, or else the name of the binding, parameter, default
@@ -2863,11 +2863,102 @@ generator object whose `next`, `return` and `throw` run its body to the next `yi
 `finally` blocks, and resuming a generator while its body runs throws a `TypeError`. Each resumption takes fuel and
 counts against the call depth. A generator function called in an engine that `#targetengine` kept from a `.jsx` run
 throws a `TypeError`, since that engine was made without the ECMAScript 2015 built-ins. `eval`, `Function`, `#include` files and `$.evalFile` read code the way the script does, and
-an engine that `#targetengine` keeps reads each run the way that run's script does. A
-`.jsx` file and a `source` string read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
+an engine that `#targetengine` keeps reads each run the way that run's script does. A `.js` script, a `.mjs` file,
+and a run with `module: true` also have the
+globals `Proxy`, with `Proxy.revocable`, and `Reflect` (https://262.ecma-international.org/11.0/, sections 9.5, 26.1
+and 26.2), with string and Symbol property keys. A trap is a script call: it takes fuel and counts against the limit on nested calls.
+The copy of the property name it is given, key lists retained by enumeration callers, and the names retained during
+a `for-in` prototype walk count against the heap limit. Each name an `ownKeys` trap returns takes fuel for its
+UTF-16 code units. The `ownKeys` invariant check takes one unit of fuel for each of the target's own keys. When the
+target is non-extensible or has a non-configurable property, the check also looks names up in the trap's result, and
+each name it looks up takes fuel for its UTF-16 code units. A trap result that breaks one of the proxy invariants,
+or an operation that uses a revoked proxy's internal methods (reading, writing or deleting a property, `in`, `Object.keys`,
+a call or `new`), throws a `TypeError`. `typeof` on a revoked proxy does not throw: it gives `"function"` or
+`"object"` as it did before the proxy was revoked. A
+proxy in a command's params throws a `TypeError` without running its traps. An engine that `#targetengine` keeps gets
+`Proxy` and `Reflect` at its first ECMAScript 2015 run and keeps them for later `.jsx` runs.
+A `.jsx` script or a `source` string run as a script has neither global in a fresh engine.
+Existing globals with either name are preserved. If a missing global cannot be added because the global object
+is nonextensible, sealed or frozen, the run fails with an installation error before the script executes.
+An empty-handler proxy forwards construction of built-ins, including bound built-ins such as `Map.bind(null)`
+and bound typed-array constructors, and reads the proxy's `prototype` for the constructed object.
+Typed-array `from` and `of` accept proxy constructors and run their `construct` traps.
+A proxy constructor must return a typed array with at least the requested length; otherwise the method throws `TypeError`.
+`Reflect.construct` also accepts a distinct constructor
+as `newTarget` for `Map`, `Set`, `WeakMap`, `WeakSet` and typed arrays and uses its `prototype` for the new object.
+`Map`, `Set`, `WeakMap` and `WeakSet` initialize iterable arguments through the requested prototype's
+`set` or `add` method. A missing or noncallable adder throws `TypeError` before the iterable is read;
+an omitted or nullish iterable does not require an adder. An adder that throws closes the iterator.
+An empty-handler proxy also forwards construction of host classes. A distinct host subclass remains unsupported
+and throws `TypeError`. For a host constructor, an explicit distinct `newTarget`, including a proxy wrapping that constructor,
+throws `TypeError` before the host constructor runs. In a realm with `Symbol.toStringTag`, `Reflect` has the tag `Reflect`;
+its symbol property is nonwritable, nonenumerable and configurable.
+`ArrayBuffer` and typed arrays constructed from primitive lengths convert the length before reading
+`newTarget.prototype`. `DataView` validates its buffer, byte offset and byte length before reading that prototype.
+A failure during conversion or validation throws before the prototype getter runs. `Reflect.construct(Promise, args, newTarget)`
+rejects a missing or noncallable executor with `TypeError` before reading `newTarget.prototype`.
+For a callable executor, it reads that prototype before calling the executor; a throwing prototype getter prevents the call.
+`Function` and `GeneratorFunction` convert and parse their source arguments before reading `newTarget.prototype`.
+A conversion or syntax error throws before that prototype getter runs.
+`Reflect.has` and an empty-handler proxy's
+membership checks use host collection indexers, including numeric indices and named items.
+`JSON.stringify` uses `ToLength` for proxy array lengths and proxy replacer-array lengths, so negative lengths
+become zero and fractional lengths are truncated. It checks run limits before allocating array traversal keys
+or iterating either list. Array traversal keys count against the heap limit until their writing frame is dropped,
+and each distinct name a replacer array keeps counts against it until the call returns.
+Its `toJSON` lookup skips host collection indexers through empty-handler proxies
+and calls an explicit `get` trap when present.
+`concat` and `JSON.parse` reviver traversal also use `ToLength` for proxy arrays. They check lengths before
+walking indices or allocating traversal keys. `concat` throws `TypeError` if the combined length exceeds
+the maximum safe integer. Reviver traversal keys count against the heap limit until their traversal frame is dropped.
+`concat` reads `Symbol.isConcatSpreadable` through proxy `get` traps. A defined value controls whether the object
+is spread; an undefined value uses the array check.
+In E4X mode, a bare call resolves each scope once. An object binding still checks property membership again
+when reading its value; a binding removed between those checks does not select an outer function.
+The legacy `Object.prototype.reflect` getter throws `TypeError` for a proxy receiver without enumerating
+its properties or calling descriptor traps. Its `find` method reads a receiver's own properties without
+calling proxy traps, so a proxy receiver throws `TypeError`. Symbol property reads, writes, deletion, descriptor operations
+and symbol enumeration on a revoked proxy also throw `TypeError`.
+A Symbol key on a proxy goes through the same traps as a string key (`get`, `set`, `has`, `deleteProperty`,
+`defineProperty` and `getOwnPropertyDescriptor`), which receive the Symbol itself; without a trap the operation
+reaches the target. `Reflect`'s functions take Symbol keys too.
+`Object.keys` and `Object.getOwnPropertyNames` keep the target's key order through empty-handler proxies.
+For an ordinary object, `Reflect.ownKeys` returns the string keys, then the Symbols in insertion order. Ordinary
+targets list array-index keys in ascending order, then other strings in insertion order; an array's `length` precedes
+its other non-index strings. A proxy's `ownKeys` trap determines its key order, with strings and Symbols mixed as the
+trap gives them. The trap may return strings and Symbols; any other value, or
+the same key twice (two Symbols are the same key only when they are the same Symbol), throws `TypeError`, and the
+result is checked against the target's non-configurable keys of both kinds. A `for-in` prototype walk keeps the current proxy reachable
+through key collection and its `getPrototypeOf` call, even if `ownKeys` removes it from the receiver's prototype chain.
+A `for-in` loop checks each proxy candidate's descriptor
+when iteration reaches that name, and asks only the proxies whose `ownKeys` trap returned the name, or a new proxy of
+the same target that the same `getPrototypeOf` trap returns in its place (such a trap may return a new proxy on each call), wherever they sit on the chain then; a typed array without the element a name gives does not hide that name on its prototypes. An `ownKeys` result is read and its elements are validated before duplicate
+names are rejected; a later getter's exception takes precedence over the duplicate-name error.
+Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
+trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
+reachable during proxy callbacks, including callbacks that revoke a nested target proxy.
+A `with` scope checks `Symbol.unscopables` after finding a property. If that lookup returns an object whose
+property for the binding name is truthy, resolution continues in the outer scope. Each read calls a proxy's `get` trap
+when its receiver is a proxy.
+`Reflect.set` and ordinary assignment ignore invalid numeric indices found on a typed-array prototype
+without creating a property on the receiver; when that typed array is the receiver, the value is converted to a
+number first. `Object.freeze`, `Object.seal`, `Object.isFrozen` and `Object.isSealed` include a proxy's Symbol
+keys. `new Proxy` and `Proxy.revocable` throw `TypeError` when the target or the handler is a revoked proxy.
+`Reflect.set` and a write a proxy forwards return false when the lookup reaches a module namespace
+object before it finds the property. `Reflect.getOwnPropertyDescriptor`
+and forwarded proxy descriptors throw `ReferenceError` for an uninitialized namespace export. Proxy invariant
+checks that read a target descriptor also throw `ReferenceError` for an uninitialized namespace export.
+The function returned as `Proxy.revocable(...).revoke` has an own empty-string `name` and a `length` of zero;
+both properties are nonwritable, nonenumerable and configurable. Its first call clears the revoker's reference
+to the proxy. Later calls return `undefined` without revoking another object. A
+`.jsx` file and a `source` string run as scripts read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
 `yield` is a name like any other. A `.js` file
 `.jsx` file and a `source` string read ES5.1 when run as scripts. With `module: true`, they run as modules and
-accept the ECMAScript 2015 forms listed here. A `.js` file
+accept the ECMAScript 2015 forms listed here. A
+`.js` file also has `Promise` (described below), and so does a `.jsx` file or a `source` string run with
+`module: true`; a `.jsx` file and a `source` string run as scripts do not, except that a named engine
+(`#targetengine`) has `Promise` from the first `.js` run that names it and keeps it for every later run, as it keeps
+its globals. A `.js` file
 also reads two ECMAScript 2020 forms (https://262.ecma-international.org/11.0/): optional chains (`a?.b`, `a?.[key]`,
 `f?.(args)`), which give `undefined` and skip the rest of the chain when the value before `?.` is `undefined` or
 `null`, and `??`, which evaluates its right side only when its left side is `undefined` or `null`. Mixing `??` with `&&`
@@ -2981,7 +3072,7 @@ through `$`:
   `add` throws a `RangeError`), and `addDocument(startupPreset, presetSettings?, showOptionsDialog?)`, which runs `file.new`
   with the New Document profile `startupPreset` names (`Print`, `Web`, `Mobile`, `Video`, another profile of
   `file.newPresets`, or `Basic CMYK` and `Basic RGB` for no profile), starting from the first preset
-  `file.newPresets` lists for that profile, and the settings of a `new DocumentPreset()`
+  `file.newPresets` lists for that profile (a saved preset of the same name is not used), and the settings of a `new DocumentPreset()`
   (https://ai-scripting.docsforadobe.dev/jsobjref/DocumentPreset/) in place of the preset's. A `DocumentPreset`
   starts with the defaults that page gives. Assigning one of its settings checks the value's kind: a value of the
   setting's enumeration, a finite number, a `title` string, `true` or `false` for `documentBleedLink`, or an array
@@ -2993,10 +3084,12 @@ through `$`:
   `transparencyGrid` also take `null` and can be assigned, but `addDocument` throws an error that says they are not available yet when
   the preset it is given holds one of them with a value other than `null`, and makes no document. A
   `presetSettings` that is omitted, `undefined` or `null` gives the preset's settings unchanged; any other value
-  that is not a `DocumentPreset` (a plain object such as `{width: 500}` included) throws a `TypeError`. A script's `file.new` reads the profile's file in the profiles folder as the person's does, under the
+  that is not a `DocumentPreset` (a plain object such as `{width: 500}` included) throws a `TypeError`. A script's `file.new` reads the profile's file in the profiles folder, and the files its symbols, patterns and brushes link to, as the person's does, under the
   automation roots in force; when `file.new` reports a `profileError`, `addDocument` throws an error that names the
   profile and the reason, and makes no document. Each warning from reading the profile's file (a color profile in it
   that cannot be used, for example) goes to the Script Console as a line `addDocument: <warning>`. A `previewMode` of
+  `DocumentPreviewMode.OverprintPreview` turns Overprint Preview on when the run ends; a run that fails does not turn
+  it on. A `previewMode` of
   `DocumentPreviewMode.PixelPreview` throws an error that says it is not available yet, and no document is made.
   `showOptionsDialog` true throws `Dialog unavailable` with no document made. `addDocumentNoUI(startupPreset)`
   makes the document `addDocument(startupPreset)` makes and ignores any further arguments. A `DocumentPreset` kept
@@ -3029,20 +3122,29 @@ through `$`:
   100), `blendingMode` (the object's own blend mode as a `BlendModes` value such as `"BlendModes.MULTIPLY"`
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), set with `object.setProps`; `COLORBLEND` and `SATURATIONBLEND` are the Color and Saturation modes, and any other value
   throws `blendingMode needs a BlendModes value`), `position`, `left`, `top`, `width`, `height`, `geometricBounds`, `visibleBounds`, `controlBounds` (the
-  visible bounds, widened to take in the direction points of every path in the object), `editable` (false for an
+  visible bounds with the anchors and Bézier handles of the object's paths, and of the shown paths in its groups and
+  compound paths; a clip group's come from its clipping path; in a document in the back, type
+  not measured yet is measured first, as the switch to that document would measure it; a valid
+  `position`, `left`, `top`, `width` or `height` equal to the value an object that holds no type, symbol instance
+  or placed document already has is not applied, and its document stays in the back), `editable` (false for an
   object that is hidden or locked, in a hidden or locked layer or group, or on a locked artboard), `zOrderPosition`,
   `duplicate(relativeObject?, insertionLocation?)`,
-  `move(relativeObject, insertionLocation?)`, `remove()` and `zOrder(method)`
-  (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/). `move` runs `node.move` unless the object is already in
-  the place it names. `duplicate` runs `edit.duplicate`, and with a relative object it then runs `node.move` on the
-  copy the same way; without one, the copy stays where `edit.duplicate` puts it. The relative object is a page item or a layer of the same
+  `move(relativeObject, insertionLocation?)`, `remove()`, `zOrder(method)`, `translate`, `rotate`, `resize` and
+  `transform` (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/). `move` runs `node.move` unless the object is
+  already in the place it names. `duplicate` runs `edit.duplicate`, and with a relative object it then runs `node.move`
+  on the copy the same way; without one, the copy stays where `edit.duplicate` puts it. The relative object is a page item or a layer of the same
   document; `ElementPlacement.INSIDE` and `PLACEATBEGINNING` (the default) put the object on top of a layer's or a
   group's contents, `PLACEATEND` under them, `PLACEBEFORE` directly above the relative object and `PLACEAFTER`
-  directly below it. The clipping path of a clip group or clipping layer stays at its bottom: `PLACEATEND` puts the
+  directly below it. A move that leaves the object where it is runs no command. The clipping path of a clip group or clipping layer stays at its bottom: `PLACEATEND` puts the
   object directly above the clipping path, and `PLACEAFTER` with the clipping path as the relative object throws
   `an object cannot go below a clipping mask` and moves or copies nothing (VectorCraft's own rule). The one exception
   is `mask.move(mask, ElementPlacement.PLACEAFTER)` on the clipping path itself, which succeeds and leaves the
-  document unchanged; `mask.duplicate(mask, ElementPlacement.PLACEAFTER)` still throws. An object of
+  document unchanged; `mask.duplicate(mask, ElementPlacement.PLACEAFTER)` still throws. Moving a tracing's visible,
+  unlocked source image (`TracingObject.sourceArt`) out of its tracing throws `a tracing's source image cannot leave
+  its tracing` and changes nothing; a hidden source image (the default) throws `Cannot move`. Moving or duplicating
+  an image to the bottom of an ordinary group named `Image Trace` throws `Only Image Trace can make a tracing` before
+  the document changes, as renaming such a group does. `move`, `remove()` and `zOrder` throw the same error, with
+  nothing changed, when they would leave an image at the bottom of such a group. An object of
   another document throws `Cross-document placement is not available`, and when
   `node.move` refuses the place of a copy, `duplicate` throws that error and leaves the documents, the selection and
   the undo history as they were before the call. `move` on an object that is hidden or locked, inside a hidden or
@@ -3064,11 +3166,38 @@ through `$`:
   as an empty group or that compound path, reads its bounds, `position`, `width` and `height` as zeros, and
   assigning them does nothing (VectorCraft's own rule). `duplicate` on a path inside a compound path throws
   `Duplicating a path inside a compound path is not available yet`, and `zOrder` on one throws
-  `Reordering a path inside a compound path is not available yet` and leaves the document unchanged. A script that
-  holds a placed image keeps the same object when the image is embedded: the next read gives that object, now a
-  `RasterItem`. The enumerations `ElementPlacement`, `ZOrderMethod`, `BlendModes`, `RulerUnits`, `DocumentColorSpace`, `CoordinateSystem`,
-  `DocumentArtboardLayout`, `DocumentPresetType`, `DocumentPreviewMode`, `DocumentRasterResolution` and
+  `Reordering a path inside a compound path is not available yet` and leaves the document unchanged. When a placed image is embedded, an
+  object a script holds for it is stale, and the next read gives a new `RasterItem` object. The
+  enumerations `ElementPlacement`, `ZOrderMethod`, `BlendModes`, `RulerUnits`, `DocumentColorSpace`, `CoordinateSystem`,
+  `Transformation`, `DocumentArtboardLayout`, `DocumentPresetType`, `DocumentPreviewMode`, `DocumentRasterResolution` and
   `DocumentTransparencyGrid` hold strings such as `"ZOrderMethod.BRINGTOFRONT"`.
+  `translate(deltaX?, deltaY?, transformObjects?, transformFillPatterns?, transformFillGradients?,
+  transformStrokePatterns?)` moves the object by the offsets in points, `rotate(angle, changePositions?,
+  changeFillPatterns?, changeFillGradients?, changeStrokePattern?, rotateAbout?)` turns it by `angle` degrees,
+  `resize(scaleX, scaleY, changePositions?, changeFillPatterns?, changeFillGradients?, changeStrokePattern?,
+  changeLineWidths?, scaleAbout?)` scales it by the percentages, and `transform(transformationMatrix, changePositions?,
+  changeFillPatterns?, changeFillGradients?, changeStrokePattern?, changeLineWidths?, transformAbout?)` applies a
+  `Matrix` record (https://ai-scripting.docsforadobe.dev/jsobjref/PageItem/). Each one runs `object.transform` on the
+  object. VectorCraft's own rules for them: offsets, angles and matrices have Y up whatever `app.coordinateSystem` is,
+  so `translate(0, 10)` moves the object up and a positive angle turns it counterclockwise. `rotate`, `resize` and
+  `transform` act about the center of the geometric bounds unless a `Transformation` value names another point of
+  them; `Transformation.DOCUMENTORIGIN` is the bottom-left corner of the first artboard. Positions and gradients
+  default to `true` and patterns to the Transform Pattern Tiles preference. Fill and stroke patterns with different
+  values, and gradients different from positions, counting the defaults of arguments left out, throw an error that
+  says they are not available yet.
+  `changeLineWidths` is 100 (the default; stroke weights stay) or the transformation's own scale in percent, the
+  square root of the area it scales by (stroke weights and effects scale with it). `resize` on a path also takes any
+  other percent from 0 to 100000, which sets the stroke weight to that percent of what it was (through `stroke.set`,
+  at most 1000 points). On a member of a compound path or compound shape, the compound's stroke weight follows the
+  percent through `stroke.set`; when the percent is the resize's own scale, the member's own strokes and effects also
+  scale with it. `transform` with `changeLineWidths` at the matrix's own scale sets the compound's stroke weight the
+  same way, which changes the stroke every member of the compound shows. Another value throws the same
+  error. A locked object, one inside a locked layer or group, a
+  group that holds one, a hidden object or one inside a hidden layer or group, and an object on a locked artboard
+  throw `cannot transform locked objects`, `cannot transform hidden objects` or
+  `cannot transform objects on a locked artboard`. A scale of 0, a
+  matrix whose determinant is 0 and a transformation that would take the object past the canvas also throw an error.
+  In each of these cases the document does not change. A call that changes nothing runs no command.
   `pageItems` lists the art topmost first, as the example on
   [CMYKColor](https://ai-scripting.docsforadobe.dev/jsobjref/CMYKColor/) reads the frontmost path as `pathItems[0]`,
   and a document's `selection` lists the selected objects in the same order, whatever order they were selected or
@@ -3119,7 +3248,7 @@ through `$`:
   `..`, a network path, a NUL character or more than 4,096 bytes throws an error. `app.redraw()` returns `undefined`
   and does not change the documents or add an undo step. In the app, the documents are drawn as they were before the
   run until the run ends, with or without the call. Some members the Application,
-  Document and PageItem pages list, such as `Document.layers`, `PageItem.isIsolated`, `PageItem.rotate` and
+  Document and PageItem pages list, such as `Document.layers`, `PageItem.isIsolated`, `PageItem.bringInPerspective` and
   `app.beep`, throw an error that says they are not available yet when they are read or assigned.
   `hasOwnProperty` and `propertyIsEnumerable` are false for those members and true for every other member of an
   object's class, so `item.hasOwnProperty("opacity")` is true on a page item, and `for (k in item)` lists the
@@ -3129,6 +3258,45 @@ through `$`:
   strict-mode code, which throws a `TypeError`. On a collection it throws `Not found`, except for the text of a number that is not an array index, as described above. Other members
   those pages list, such as `app.version` and `Document.save()`, and the members of the pages of the page-item kinds
   themselves that this page does not describe are not defined yet and read as `undefined`.
+- `app.preferences` (https://ai-scripting.docsforadobe.dev/jsobjref/Preferences/) has `getBooleanPreference(key)`,
+  `getIntegerPreference(key)`, `getRealPreference(key)`, `getStringPreference(key)`, the four matching `set…(key,
+  value)` and `removePreference(key)`. The key `ShowExternalJSXWarning` is the preference `showExternalScriptWarning`.
+  Setting it to `true` or removing it turns the warning on. VectorCraft's own rule: setting it to `false` while the
+  warning is on shows a confirm, with No as its default, and turns the warning off only after Yes; with nobody to ask
+  (a run with `script.run` outside the app, or a call from a callback of a built-in function) it throws an error that
+  names `ShowExternalJSXWarning` and changes nothing, and `answers` cannot answer that confirm. Other keys are
+  stored with the preferences under `scriptPreferences`, with the type they were set as, and are kept across runs and restarts; a run that fails or is stopped puts them back.
+  VectorCraft's own rules: a key that was never set reads as `false`, `0`, `0` or `""`; a getter of another type
+  converts the value as `Boolean`, `Number` and `String` do, and `getIntegerPreference` drops the fraction and gives
+  `0` for a value that is not a number. A key has a `length` of 1 to 256 UTF-16 code units (a character outside
+  the Basic Multilingual Plane, such as an emoji, counts 2) and no control characters, a string value at most
+  65,536 bytes, and the store at most 4,096 keys and 1,048,576 bytes (each value that is not a string counts 8);
+  `setIntegerPreference` takes a whole number within ±2^53 and `setRealPreference` a finite number. A value of the
+  wrong type or past a limit throws an error and stores nothing, and removing a key that is not stored does nothing.
+- `app.getIdentityMatrix()`, `getTranslationMatrix(deltaX?, deltaY?)` (points), `getScaleMatrix(scaleX?, scaleY?)`
+  (percent), `getRotationMatrix(angle?)` (degrees, counterclockwise), `concatenateMatrix(matrix, secondMatrix)`,
+  `concatenateTranslationMatrix(matrix, deltaX?, deltaY?)`, `concatenateScaleMatrix(matrix, scaleX?, scaleY?)`,
+  `concatenateRotationMatrix(matrix, angle?)`, `invertMatrix(matrix)`, `isEqualMatrix(matrix, secondMatrix)` and
+  `isSingularMatrix(matrix)` work on `Matrix` records (https://ai-scripting.docsforadobe.dev/jsobjref/Matrix/): plain
+  objects with `mValueA`, `mValueB`, `mValueC`, `mValueD`, `mValueTX`, `mValueTY` and `typename` `"Matrix"`. Each
+  function other than `isEqualMatrix` and `isSingularMatrix` gives a new record; those two give `true` or `false`.
+  No function changes the records passed to it. A record maps `(x, y)` to
+  `(a·x + c·y + tx, b·x + d·y + ty)`, as a PDF `cm` matrix does (ISO 32000-1, 8.3.4), with Y up. VectorCraft's own
+  rules: `concatenateMatrix(m, n)` applies `m` and then `n`, and the other `concatenate…` functions apply the record
+  and then the transformation they make; a left-out move or angle is 0, a left-out `scaleX` is 100 and a left-out
+  `scaleY` is `scaleX`; quarter turns are exact; each value `concatenateMatrix` gives is its exact sum of products
+  rounded once; a matrix whose determinant is 0 is singular, and `invertMatrix` of one
+  throws; `isEqualMatrix` compares the six values exactly. A value that is not a finite number throws a `TypeError`,
+  and a result too large for a number throws a `RangeError`.
+- `app.copy()`, `app.cut()` and `app.paste()` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) run
+  `edit.copy`, `edit.cut` and `edit.paste` on the active document inside the run's transaction. With nothing selected
+  `copy` and `cut` do nothing, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
+  `No active document`. VectorCraft's own rules: `paste` takes what VectorCraft's clipboard holds (a Copy or Cut in
+  VectorCraft, or what the last Paste took from another app), not art another app copied since. A run that finishes
+  after a Copy or Cut (these functions, or `edit.copy`, `edit.cut`, `artboard.copy` or `artboard.cut` through
+  `vc.run`, also inside `command.batch` or an action), with the clipboard still holding what the Copy or Cut put
+  there and not what a `clipboard.import…` command put there since, has `copied: true` in its report, and the desktop
+  app then offers the clipboard to other apps as Edit › Copy does.
 - `Document.saveAs(file, options?)` runs `file.saveAs`, and the document then has the new file.
   When the format is selected by a `.vctemplate` path, `saveAs` writes a template copy and leaves the document's
   file and saved state unchanged.
@@ -3152,9 +3320,22 @@ through `$`:
   and `new ExportOptionsSVG()` (https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsPNG24/,
   https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsJPEG/, https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsSVG/),
   with `antiAliasing`, `artBoardClipping`, `horizontalScale` and `verticalScale` (the same value, from 1 to
-  776.19; 100 writes one pixel per point whatever the raster effects resolution), `transparency` (PNG24), `qualitySetting` (0 to 100) and `optimization` (JPEG), and
+  776.19; 100 writes one pixel per point whatever the raster effects resolution) for PNG24 and JPEG, `matteColor` (PNG24 and JPEG; only white, an `RGBColor` of 255, 255, 255, is accepted, and another color is an error), `transparency` (PNG24), `qualitySetting` (0 to 100) and `optimization` (JPEG), and
   `coordinatePrecision` (1 to 7), `embedRasterImages`, `compressed`, `preserveEditability` and
-  `includeVariablesAndDatasets` (SVG); `PNG8`, `GIF` and `TIFF` take no options. `app.open`'s
+  `includeVariablesAndDatasets` (SVG); `PNG8`, `GIF` and `TIFF` take no options. `AutoCAD` (also written
+  `ExportType.AUTOCAD`) takes `new ExportOptionsAutoCAD()` (https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsAutoCAD/)
+  and writes a DXF file, as `document.export {format: dxf}` does, with `exportFileFormat`, `version`
+  (`AutoCADRelease13`, `14`, `15`, `18`, `21` and `24` as the R13, R14, 2000, 2004, 2007 and 2010 formats), `unit`,
+  `unitScaleRatio` (the drawing units for one `unit`, more than 0 and at most 1000), `colors`, `rasterFormat`,
+  `exportOption`, `alterPathsForAppearance`, `convertTextToOutlines`, `exportSelectedArtOnly` and `scaleLineweights`.
+  An option the object leaves out takes its help page's default; `colors`, `rasterFormat`, `unit` and
+  `unitScaleRatio`, which have none there, default to true colors, PNG, millimeters and 1, VectorCraft's own values.
+  `AutoCADRelease13`, `14` and `15` hold no true color: with them `colors` defaults to `Max256Colors`, and
+  `AutoCADColors.TrueColors` throws an error.
+  `AutoCADExportFileFormat.DWG`, the help page's default, throws an error that says DWG is not available, so an
+  AutoCAD export sets `exportFileFormat` to `AutoCADExportFileFormat.DXF`. The enumerations `AutoCADColors`,
+  `AutoCADCompatibility`, `AutoCADExportFileFormat`, `AutoCADExportOption`, `AutoCADRasterFormat` and `AutoCADUnit`
+  hold the members the scripting constants page lists. `app.open`'s
   `options` is a `PDFFileOptions` record (https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/) with
   `pageToOpen` and `pDFCropToBox`. These options require PDF content, including PDF-compatible `.ai` and `.ait` files.
   `app.open` rejects a file over 128 MiB before reading it.
@@ -3177,12 +3358,13 @@ through `$`:
   files a command reads or writes besides the one named, such as an SVG's linked files, are
   read and written only where the script's folders allow. `userInteractionLevel` does not change what a command
   does or where it may read and write, since a command a script runs never shows a dialog. `exportFile` adds the
-  format's extension unless the name already ends with it (`.jpg` or `.jpeg`, `.tif` or `.tiff`, `.svgz` with
+  format's extension unless the name already ends with it (`.jpg` or `.jpeg`, `.tif` or `.tiff`, `.dxf`, `.svgz` with
   `compressed`), and writes one file: the active artboard with `artBoardClipping`, otherwise the bounds of the
-  visible art. An SVG with `embedRasterImages` false also writes the document's embedded images beside it, and
-  when the script's folders refuse one of those files, none of them is written; a write that fails once the
+  visible art. An SVG with `embedRasterImages` false also writes the document's embedded images beside it, and a
+  DXF of a drawing with placed raster images writes each image it exports beside it as a PNG file, or a JPEG
+  file with `rasterFormat` `AutoCADRasterFormat.JPEG`; those files must travel with the DXF. When the script's folders refuse one of those files, none of them is written; a write that fails once the
   first file is in place leaves the files written before it. A listed option that is not mapped is accepted at its help page's default, and any other value throws
-  an error that says it is not available yet, as do `ExportType.FLASH` and `ExportType.AutoCAD`. A property the help
+  an error that says it is not available yet, as does `ExportType.FLASH`. A property the help
   pages do not list throws an error that names it (`PDFFileOptions` also accepts its read-only `typename` and
   `parent`), and an `undefined` one is left out. With `pDFPreset` named, a `PDFSaveOptions` option still at a new object's default
   keeps the preset's value. A `pDFPreset` in square brackets, such as `[Smallest File Size]`, names the built-in
@@ -3195,7 +3377,8 @@ through `$`:
   writes only the file at the path, holding that artboard. Without `saveMultipleArtboards`, a `.ai` or EPS
   `artboardRange` is not checked against the document's artboards, but one that is not written as a range of
   artboard numbers (such as `abc` or `0-`) throws. `Document.path` is a `Folder` for the folder of the document's
-  file. A document that has no file has a `fullName` of a `File` for its name in `Folder.current` and a `path` of
+  file. A relative path that a file is saved or opened under is resolved against the working folder of the process that wrote or read it,
+  for `fullName`, `path` and `close` alike. A document that has no file has a `fullName` of a `File` for its name in `Folder.current` and a `path` of
   `""`. `fullName` and `path` of a document whose file the automation read roots do not allow throw
   `Script file access denied`. Changing `saved` runs `document.setSaved`: `true` records the document as saved
   without saving it, so `close()` then closes it, and `false` records it as having unsaved changes; neither adds an
@@ -3206,7 +3389,7 @@ through `$`:
   and leaves the document open when the document has no file (a converted or recovered document included) or when
   the save would omit artboards. These refusals occur before writing any files. An SVG or SVGZ save of several
   artboards requires Preserve Editing Capabilities to close with `SaveOptions.SAVECHANGES`. A PDF last saved with
-  `useArtboards: false` omits artboards; a native file saved with `separateArtboards` and a `.ai` or `.ait` file other
+  `useArtboards: false` omits artboards; a native file (its `range` names only the separate files of `separateArtboards`) and a `.ai` or `.ait` file other
   than a version 7 `.ai` file keep every artboard whatever their range names. An SVG file saved with Preserve
   Editing Capabilities carries the native document with every artboard, so `close(SaveOptions.SAVECHANGES)` does not
   refuse it for omitted artboards. The SVG drawing still shows one artboard, or the art bounds with
@@ -3215,6 +3398,74 @@ through `$`:
   show the prompt. A bad value throws an error before anything is written. The warnings of the save or export that
   `saveAs`, `exportFile`, `app.open` and `close` run go to the console, each after the method's name
   (`saveAs: …`).
+- `Document.placedItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItems/) lists the document's linked
+  images and `Document.rasterItems` (https://ai-scripting.docsforadobe.dev/jsobjref/RasterItems/) its embedded ones,
+  topmost first as `pageItems` lists them, each with `length`, `[i]`, `index(key)`, `getByName(name)` and `removeAll()`. `placedItems.add()`
+  gives a `PlacedItem` with no file; assigning a `File` to its `file` runs `file.place` with `link: true`, and every
+  other member of it throws `PlacedItem.file is required` until then. A `PlacedItem`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItem/) has `file`, `relink(file)` (`links.relink`), `embed()`
+  (`links.embed`), `matrix` and `boundingBox`. A `RasterItem` (https://ai-scripting.docsforadobe.dev/jsobjref/RasterItem/)
+  has `bitsPerChannel`, `channels`, `imageColorSpace` and `transparent`, read from the header of its encoded pixels,
+  and `colorizedGrayscale`, `embedded`, `file`, `status`, `matrix` and `boundingBox`. The enumeration values are
+  strings such as `"ImageColorSpace.Grayscale"` and `"RasterLinkState.NODATA"`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/). VectorCraft's own rules: `file` is assigned
+  once, on a `placedItems.add()` result, and is read-only after (`PlacedItem.file is read-only: use relink`). A file
+  to place or relink must be a `File` the script may read, checked as `app.open` checks its file, of at most
+  256 MiB, holding an image; its size is read before its contents, and anything else throws an error with nothing
+  changed (`Script file access denied` names no path). Reading `file` of an image whose file the script may not read
+  throws `Script file access denied`. After `embed()` the object is stale and `rasterItems` has the image under the
+  same id; an image whose file is missing throws `Linked image is missing` and stays linked. `RasterItem.file` is
+  `null`, `embedded` is `true` and takes only `true`, and `status` is `RasterLinkState.NODATA`. `transparent` is true
+  for an image with an alpha channel or a transparent palette entry. `matrix` is a record of `mValueA` to `mValueTY`
+  that maps the image's pixels, row 0 at the top, to script coordinates, and a distorted image has none. Assigning
+  `matrix` runs `object.transform`; a value that is not finite, a matrix with no area and one that puts a corner of
+  the image outside the canvas throw an error with nothing changed. `boundingBox` is the pixel rectangle at one point
+  a pixel. `removeAll()` refuses images as `pageItems.removeAll()` refuses objects, and so throws `cannot delete
+  objects on a locked artboard` and deletes nothing when an image is on one. Assigning `file` or `matrix` checks the
+  item before the value, so a stale item throws `Stale page item` whatever the value. Assigning `matrix` to an `add()`
+  result without a file throws `PlacedItem.file is required` whatever the value, and assigning `file` to one checks
+  the file and places the image. A run keeps at most 1,024 `placedItems.add()` results, and one that was not given a
+  file is dropped at the end of the run. `contentVariable` works as the variables paragraph below describes, and
+  `colorants`, `colorize` and `overprint` are not available yet.
+- `PlacedItem.trace()` and `RasterItem.trace()` trace the image with `imageTrace.make` and the Default preset and
+  return the Image Trace object as a `PluginItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PluginItem/), whose
+  `isTracing` is `true` and whose `tracing` is its `TracingObject`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/TracingObject/). A `TracingObject` has `sourceArt` (the traced image),
+  `pathCount`, `anchorCount`, `usedColorCount`, `imageResolution`, `tracingOptions`, `parent`, `expandTracing()`
+  (`imageTrace.expand`, which returns the expanded group) and `releaseTracing()` (`imageTrace.release`, which returns
+  the image). `TracingOptions` (https://ai-scripting.docsforadobe.dev/jsobjref/TracingOptions/) has `tracingMode`,
+  `threshold`, `maxColors`, `palette`, `fills`, `strokes`, `ignoreWhite`, `minArea`, `viewRaster`, `viewVector`,
+  `preset`, `parent`, `loadFromPreset(name)` and `storeToPreset(name)`, and the enumerations `TracingModeType`,
+  `ViewRasterType` and `ViewVectorType` hold strings such as `"TracingModeType.TRACINGMODECOLOR"`. VectorCraft's own
+  rules: `trace()` returns once the trace is made. It throws `The image is the source art of a tracing` on an image an
+  Image Trace object holds, and `Linked image is missing` on a linked image whose file is missing. `pathCount` does not
+  count the seam fills of an Abutting trace, `usedColorCount` counts the different fill and stroke paints, and
+  `imageResolution` is the image's pixels per inch as placed, an error for an image placed at different resolutions
+  across and down. Assigning an option, or `loadFromPreset(name)`, traces again with `imageTrace.make`, keeps the
+  source image and the view, and a value the tracing already has runs no command. Assigning `viewRaster` or
+  `viewVector` does not trace again: it runs `imageTrace.setView`. The `PluginItem`, `TracingObject`
+  and `TracingOptions` follow the new object, and a run traces again at most 10,000 times. Tracing again throws
+  `Cannot retrace a tracing containing added artwork`, with nothing changed, when the tracing holds an object its trace
+  did not make, whether this run, an earlier run or a command added it, and `releaseTracing()` throws
+  `Cannot release a tracing containing added artwork` in the same case. When no object was added, both throw
+  `Cannot edit page item <id>`, with nothing changed, when an object the trace made is locked. `imageTrace.make` records the objects it made in
+  the tracing's `trace` settings as `made`, ranges of ids `[[first, last], ...]`, and a copy of the tracing records
+  their copies. A tracing saved without `made` is checked only for objects added in the same run. `threshold` takes a whole
+  number from 0 to 255, `maxColors` from 2 to 256 and `minArea` (the Noise setting, in pixels) from 0 to the largest
+  image the tracer reads; `fills` and `strokes` cannot both be `false`; `palette` is `""` (automatic), `"Limited"`,
+  `"Full Tone"` or `"Document Library"`; `viewRaster` and `viewVector` take only the pairs that match an Image Trace
+  view. A value of the wrong type throws a `TypeError`, a number out of range a `RangeError`, and nothing changes.
+  `expandTracing(true)` throws `TracingObject.expandTracing(true) is not implemented` with nothing changed. A preset
+  name is a string of at most 256 bytes without `/`, `\`, `:` or control characters. `storeToPreset` returns `false`
+  for a built-in preset name and `Custom`, and throws for any other name, since a script cannot run
+  `imageTrace.presets.save`. A tracing that was expanded, released, deleted, traced again by a command, or whose
+  source image was deleted throws `Stale page item`. A script gets the source image from `sourceArt`, and `pageItems`,
+  `placedItems` and `rasterItems` do not list it. Assigning a different `name` to a `PluginItem` throws
+  `The name of a tracing cannot be changed`, and assigning `Image Trace` as the `name` of a group whose first object
+  is an image throws `Only Image Trace can make a tracing`. `areaCount`, `cornerAngle`, `livePaintOutput`,
+  `maxStrokeWeight`, `minStrokeLength`, `outputToSwatches`, `pathFitting`, `preprocessBlur`, `resample` and
+  `resampleResolution` throw an error that says they are not implemented. With a script running, `imageTrace.make`
+  stops at the run's stop request and changes nothing.
 - `Document.print(options?)` runs `file.print` on the document, with the options a script assigned over the
   document's print settings, or over the preset's when `printPreset` is assigned. The document's print settings
   stay as they are, and `print` adds no undo step
@@ -3277,7 +3528,7 @@ through `$`:
   `print` starts from. `print` throws before anything is written when an assigned `artboardRange` names an
   artboard the document does not have, also with `printAllArtboards` true, when `printPreset` or `flattenerPreset`
   is not a preset's name (any case), when `colorManagementOptions.name` is not an RGB or CMYK profile's name (any
-  case), when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
+  case) or `colorProfileMode` is assigned `CUSTOMPROFILE` without a `name`, when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
   and `width` or `height` is assigned above 0. An assigned name that is empty or only spaces, or holds `/`, `\` or
   a control character (also at either end), throws too, and each checked name is sent without the spaces around it.
   `PPDName` takes only `""`. A listed option that is not mapped, or a value that is not mapped such as
@@ -3288,8 +3539,11 @@ through `$`:
   the Script Console as a line that starts with `Document.print: `. `vc.run` still cannot run `file.print` or
   `print.*`.
 - `Document.pathItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItems/) lists the document's paths in the
-  order of `pageItems`, paths inside groups and compound paths included, with `length`, `[i]`, `index(key)`,
-  `getByName(name)`, `removeAll()`, `add()` (a path with no points, from `path.create`, painted as new art; when new
+  order of `pageItems`, paths inside groups and compound paths included, with `length`, `[i]`, `[name]` (read as
+  `pageItems["name"]` is read), `index(key)`,
+  `getByName(name)`, `removeAll()` (it deletes nothing and throws `cannot delete hidden or locked paths` when any path is
+  hidden or locked or is inside a hidden or locked object, and otherwise `cannot delete objects on a locked artboard`
+  when any path is on a locked artboard; each message is followed by a colon and the ids of up to 20 of those paths), `add()` (a path with no points, from `path.create`, painted as new art; when new
   art has no fill and no stroke, the path has neither), and the shape creators
   `rectangle(top, left, width, height, reversed?)`, `roundedRectangle(top, left, width, height, horizontalRadius = 15,
   verticalRadius = 20, reversed?)`, `ellipse(top = 100, left = 100, width = 50, height = 100, reversed?, inscribed?)`,
@@ -3301,11 +3555,10 @@ through `$`:
   members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
   `guides`, `clipping`, `selectedPathPoints`, `setEntirePath(points)`, `filled`, `fillColor`, `fillOverprint`,
   `stroked`, `strokeColor`, `strokeOverprint`, `strokeWidth`, `strokeCap`, `strokeJoin`, `strokeMiterLimit` (1 to
-  500), `strokeDashes`, `strokeDashOffset`, `translate(deltaX?, deltaY?, ...)`, `rotate(angle, ..., rotateAbout?)`
-  (counterclockwise for a positive angle) and `resize(scaleX, scaleY, ..., changeLineWidths?, scaleAbout?)`. The
+  500), `strokeDashes` and `strokeDashOffset`, and takes the page item transforms above. The
   geometry changes through `path.setAnchors`, the fill and stroke through `paint.setFill` and `paint.setStroke`, the
   stroke options through `stroke.set`, the fill rule through `path.setFillRule`, overprint through
-  `object.setOverprint` and the transforms through `object.move`, `object.rotate` and `object.scale`. Changes to the
+  `object.setOverprint`. Changes to the
   points of a path (`closed`, `setEntirePath`, `pathPoints` and each `PathPoint`) are written together with one
   `path.setAnchors` before the script uses any other member or command, edits the points of another path, or reads
   the points of another path in the same Objects on Path group, and when the script ends;
@@ -3365,8 +3618,10 @@ through `$`:
   `changeStrokePattern` given as different values throw an error, and `changeFillGradients` false and `ellipse` with
   `inscribed` true throw an error that says they are not available yet. A change to the geometry or paint of a path
   that is hidden or locked, that is in a hidden or locked layer or group, or that is on a locked artboard throws
-  `Cannot edit` with nothing changed, and `pathItems.removeAll()` when any path is on a locked artboard throws
-  `cannot delete objects on a locked artboard` and deletes nothing. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
+  `Cannot edit` with nothing changed. `pathItems.removeAll()` deletes nothing and throws an error when any path is
+  hidden or locked or is inside a hidden or locked layer, group, compound path or other object (`cannot delete hidden or locked paths`), and otherwise
+  when any path is on a locked artboard (`cannot delete objects on a locked artboard`), each followed by a colon and
+  the ids of up to 20 of those paths. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
   shape, which the paint commands paint in its place. A change to a path's paint or stroke leaves the paint for new
   art, the active Fill or Stroke proxy and Recent Colors as they were. `transform`, `polarity` and the gradient stops
   are not available yet.
@@ -3558,7 +3813,9 @@ through `$`:
   `$.writeln(...values)` does the same and ends the line. Each call counts as a host call.
 - `$.evalFile(path, timeout?)` runs the file `path` names, relative to the file being run, in the same global
   environment, so its functions and variables stay defined, and returns its last value (`undefined` for an empty
-  file). Its preprocessor lines are read as the script's are. `timeout` is a number of milliseconds from 0; the file
+  file). Its preprocessor lines are read as the script's are. An absolute path in a `File`'s URI notation, as
+  `File.parent` gives it, is read too: when the path as written names no file it may read, `%20` and the other
+  escapes are decoded, and on Windows `/c/…` names the drive `C:`. `timeout` is a number of milliseconds from 0; the file
   is read at once and `timeout` is not waited on. The run's fuel and limits apply to the file. An empty path, a
   missing file and a refused path throw errors the script can catch.
 - `$.fileName` is the file of the code that reads it: the script, a file it included with `#include`, or a file
@@ -3614,6 +3871,19 @@ are not defined. A `.js` script that starts a new engine has them, through the J
 has them only when a `.js` script started it, and then a later `.jsx` run in it has them too while it reads ES5.1 only.
 In such a `.jsx` run, `Object.prototype.toString` gives the ES5.1 result, `[object Object]` or another class name,
 and does not read `Symbol.toStringTag`.
+
+A `.js` script, and a `.jsx` file or a `source` string run with `module: true`, also read async functions and `await` as ECMA-262 2017 section 25.5 defines them
+(https://262.ecma-international.org/8.0/#sec-async-function-objects): `async function` declarations and expressions,
+async arrow functions and async methods in object literals. A call returns a `Promise` that the function's `return`
+resolves and an uncaught exception rejects. `await` suspends the function until its operand settles, and the function
+goes on in a promise job with the value, or with the rejection thrown at the `await`, so `try`, `catch` and `finally`
+work around it. Async functions cannot be called with `new` and have no `prototype` property. `AsyncFunction` is
+reached through `Object.getPrototypeOf(async function () {}).constructor` and is not a global. In script code
+outside an async function `await` is an ordinary name; module code does not accept `await` as a name. In a `.jsx`
+file or a `source` string run as a script, `async` and `await` are ordinary names and an async function is a syntax
+error. These are VectorCraft's own rules: each time a function resumes
+counts as a job and takes 1 unit of fuel, and a function still waiting when no job is left stays suspended, and the
+run ends.
 
 Before any of the script runs, its preprocessor lines are read. The help page
 https://extendscript.docsforadobe.dev/extendscript-tools-features/preprocessor-directives/ describes these lines, and
@@ -3749,7 +4019,9 @@ while the run went on keeps that change. On an uncaught error, a limit or `scrip
 session go back to their state before the run. A script can write files through the commands it runs, such as
 export commands. A file written before the run failed stays on disk, and the error names it. A run from the menu
 shows a warning first, unless you ticked Do not show this warning again or set the preference
-`showExternalScriptWarning` to false.
+`showExternalScriptWarning` to false. A script asks for it with
+`app.preferences.setBooleanPreference("ShowExternalJSXWarning", false)`, which turns the warning off only after you
+answer Yes.
 
 While a script runs, every other command that changes anything ends with the error `a script is running: stop it or
 wait for it to finish`. MCP reports that error as JSON-RPC error `-32003`. `script.stop {}` stops the run and
@@ -3834,7 +4106,8 @@ In the app, a script past the growth limit stops at a question to continue or to
 `ui.dialog.cancel` all stop the run. A run with nobody to ask, such as a call over MCP or the command line, ends
 with an error at that limit. The headless reply is `{ok: true, name, changed, written, log, fuelUsed, hostCalls,
 runTimeMs, timingAvailable, hostCallCounts, slowestCommands, console, dialogs, dialogCount, dialogsTruncated}`, with
-`unhandledRejections` and `unhandledRejectionCount` as well when a `.js` script left rejected promises unhandled. In
+`copied: true` after a Copy or Cut whose art the clipboard still holds, and `unhandledRejections` and
+`unhandledRejectionCount` as well when a `.js` script left rejected promises unhandled. In
 the app the reply is `{running: true, name}`, and the report appears later as `scriptReport` in `ui.inspect`, with
 `prints`, the number of jobs the run prepared for a printer, when it prepared any. The
 report of a failed run has the same fields after `kind`, `message`, `messageOrigin`, `line`, `column`, `file` (when
@@ -4444,7 +4717,11 @@ disabled, truncated, unreadable}`, with `then` holding `script.run`'s reply. In 
 reply is `{reason, skipped: false, running, queued, failed, disabled, truncated, unreadable}`, with `failed` naming
 the runs that could not start before the first one did. Each run then reports as a `script.run` in the app does, the
 next one starts at the frame after, and a later run that cannot start, the chosen script included, is named in the
-status bar. Stop (`script.stop`) asked for between two runs stops the run that starts next. In the app, stopping the runs from
+status bar. A queued run also waits while the jobs the previous run prepared for a printer wait for Print or Cancel.
+Each queued run lists the printers listed when the runs were queued; the runs with reason `launch` list no
+printers, so they cannot print to a printer. A job that fails to spool is reported in the status bar even when a
+later run or a later job's note took it.
+Stop (`script.stop`) asked for between two runs stops the run that starts next. In the app, stopping the runs from
 the prompt shown on quitting, between two runs, drops the runs not yet started, and the status bar says so. While that prompt is open, the next run does not start. Under `--automation-read-root` it reads the folder only when the folder lies inside a
 read root. With the preference on, `ui.runScript` and `ui.runInstalledScript` still return `script.run`'s reply,
 or its error when the chosen script cannot start, and add `startup` holding the `script.startup.run` reply. While a
@@ -10723,7 +11000,9 @@ and goes back to Document Setup, whose OK runs `document.setup`; its Cancel goes
 
 ## New Document
 
-`file.new` takes everything New Document sets: `preset` (a name from `file.newPresets`), `name`, `width`/`height`
+`file.new` takes everything New Document sets: `preset` (a name from `file.newPresets`, a saved preset before a
+built-in one of the same name; with `presetCategory`, a category of `file.newPresets`, the preset of that name in
+that category), `name`, `width`/`height`
 (points, or lengths such as `"210 mm"`), `units`, `orientation`, `artboards` with `artboardLayout {layout, columns,
 rows, spacing, rightToLeft}` (`artboards`, `columns` and `rows` are whole numbers from 1 to 1000, and any other number is an error; `rows` gives a `gridByColumn` layout that many rows, at most one for each artboard, in place of `columns`, and is
 an error with another layout; a preset keeps the rows, and `file.newPresets` lists them as set even when there are
@@ -13142,9 +13421,13 @@ and, with copies per sheet, each copy's artboard on the page (`copies`), plus `t
 `inks` of a separation and `warnings`. `file.print {settings?, path?}` writes the job as a print-ready PDF (one page per
 sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
 prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
-`{pages, format}`. In the app, `file.print` with no params opens the Print
+`{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
+its raster effects are rendered. In the app, `file.print` with no params opens the Print
 dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
 default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
+In the desktop Print dialog, installed printers appear once the background lookup has returned and the dialog has
+applied the list. `ui.dialog.set` accepts a named `printer` once it appears in that list. PDF File is available at once.
+The dialog shows and announces printer discovery. Physical Print is disabled until the list is applied; PDF File and Done remain available.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}
@@ -13656,14 +13939,17 @@ glyphs may become separate objects that paint the overlap twice. When the split 
 shortest runs is checked, then the other complete splits in order, up to 32 splits per shape for exact matches and 32
 for near matches; when none passes, the shape stays an outline. Glyphs fused into one contour are not split, and a compound path of more than 256 groups, 512 contours
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
-matched whole only. Near matching compares a shape with at most the 256 glyphs closest to it in proportion, in at
+matched whole only. Near matching compares a shape with the glyphs of at most the 256 outlines closest to it in
+proportion; glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
+outline and are fitted once. It takes at
 most 50 million point comparisons per shape and 2 billion per command, ranking a glyph by proportion counting as one
-comparison per contour and one more; past them, the glyphs not yet ranked or compared are left out. Those 256 can
-all be glyphs of other fonts drawn alike (a period or a dot): a shape matched whole, whose matches are all near
-matches in other fonts than that of the line before it, is also compared with the 256 glyphs of that line's font
-closest to it in proportion when it does not join the line, and joins the line when one of them fits. A shape with an
-exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an unmatched
-shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
+comparison per contour and one more, and comparing its outline with one of at most 4 others that hash alike counting
+as one per element of its outline; past them, the glyphs not yet ranked or compared are left out. Those 256 outlines
+can all be glyphs of other fonts drawn alike (a period or a dot): a shape matched whole, whose matches are all near
+matches in other fonts than that of the line before it, is also compared with the glyphs of the 256 outlines of that
+line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits. A
+shape with an exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an
+unmatched shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
 selection order, then the runs of groups of the compound paths. Glyphs close only to the shapes and runs past that
 limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
@@ -15480,7 +15766,16 @@ while it runs, through `vc_call`: the calls and its output are one undo step, an
 fails leaves the documents, selections and history as they were. Without `doc.read` every call fails. A command that
 reads or writes files, uses the clipboard, changes preferences or the view, runs a script, an action or a plug-in,
 switches documents or undoes is never called; `plugin.install` refuses a manifest that lists one, and `plugin.inspect` lists such ids as
-`refusedCommands` and ids no command has as `unknownCommands` (`plugin.install` lists those too). A live-effect plug-in is an effect with
+`refusedCommands` and ids no command has as `unknownCommands`; `plugin.install` also lists the `unknownCommands`. A plug-in
+at API level 2 whose manifest lists the `events` permission and `events` (in its `plugin.list` entry) is given the events
+of the kinds its `events` list names, from `selection.changed`, `document.opened`, `document.saved` and `layer.changed`,
+through `vc_event` once the change has finished. Headless tool gestures deliver events after their actions finish.
+An open drag, including one temporarily set aside by a command, holds events until it ends. Documents created or
+opened in a batch are compared with their state when added, and background plug-in loads record the event baseline
+when they install, or after the drag ends if one is open. Each UI frame calls at most four event handlers across
+background delivery and all UI passes; runnable recipients still queued request another frame, even without notices.
+The handler only reads, and `plugin.info` gives `eventsOff` and `lastEventError` (see `docs/plugins.md`).
+Both reset when a module is installed under the plug-in's id again, including the same module. A live-effect plug-in is an effect with
 id `plugin.<id>`: `effect.apply`, `effect.setParams` and `effect.expandAppearance` work as for built-in effects, and
 `effect.list` lists it. One whose manifest declares `paintOutput` (at plug-in API level 2; `plugin.list` gives `api`
 and `paintOutput: true`) draws the pieces it returns with paints of their own, and `effect.expandAppearance` writes them
@@ -17904,7 +18199,7 @@ with strokes and vector effects included and raster effects left out (see its ro
 | `addon.arrange.groupRows` | `direction`: `row` (vertical extents), `column` (horizontal extents) (`row` when omitted; `null` is invalid). Parameters must be an object. | Groups the selected objects (at most 20000) into one group for each row (column): an object joins a row when its visual bounds overlap the row's extent from top to bottom (left to right). Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is. Each new group goes where its frontmost member was in the stacking order, and the groups (top to bottom, or left to right) and the objects left alone stay selected; with no row of two objects or more it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.randomizeOpacity` | `min`, `max` % 0…100 (30, 100; `min` not more than `max`); `seed` whole number (0); `ids` (the selection) | Gives each selected object its own opacity (the object opacity the Transparency panel sets), picked at random and evenly from `min` to `max`; the same seed, objects and range give the same opacities. Groups take one opacity of their own; the objects inside keep theirs. A run that changes no opacity, such as `min` and `max` both at the opacity every object has, records no undo step. → `{count}` |
 | `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
-| `addon.arrange.markBounds` | `style`: `corners`, `rectangle` (`corners`); `bounds`: `geometric` (strokes not counted), `visual` (strokes, brush art and effects as drawn) (`geometric`); `length` pt 0.001…1000000 (10, for `corners`); `weight` pt 0.01…1000 (1); `color` (`#ff0000`; an RGB color takes the document's color mode) | Draws marks on the bounds of each selected object (at most 20000), not around the whole selection: a group named Corner Marks of four L-shaped marks, one on each corner with its two legs running inward along the edges (each leg at most half the side it runs along), or a rectangle named Bounds. The marks have no fill and the stroke given, and go directly above their object, or above the outermost clip group or clipping sublayer that holds it. A clip group is measured by its clipping path and other groups by their members together. Guides and objects without bounds, such as empty groups, get no marks, and a selection with nothing to mark is an error that makes no step. The marks are selected. → `{ids, count}` |
+| `addon.arrange.markBounds` | `style`: `corners`, `rectangle` (`corners`); `bounds`: `geometric` (strokes not counted), `visual` (strokes, brush art and effects as drawn) (`geometric`); `length` pt 0.001…1000000 (10, for `corners`); `weight` pt 0.01…1000 (1); `color` (`#ff0000`; an RGB color takes the document's color mode) | Draws marks on the bounds of each selected object (at most 20000), not around the whole selection: a group named Corner Marks of four L-shaped marks, one on each corner with its two legs running inward along the edges (each leg at most half the side it runs along), or a rectangle named Bounds. The marks have no fill and the stroke given, and go directly above their object, or above the outermost clip group or clipping sublayer that holds it. A clip group is measured by its clipping path and other groups by their members together. Guides and objects without bounds, such as empty groups, get no marks, and with `corners` neither does an object whose sides are too short for any leg; a selection with nothing to mark is an error that makes no step. The marks are selected. → `{ids, count}` |
 
 Zoom to Selection is the UI command `addon.arrange.zoomSelection {}` (remote mode only): it zooms and centres the
 active view so the selection's visual bounds fill the window with a margin, as `view.fitArtboard` fits the artboard,
@@ -18286,7 +18581,7 @@ enabled only when a selected image has a mask. → `{changed, ids}`
 
 ## Type Tools add-on
 
-Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker` and `addon.type.releasePath`, and
+Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker`, `addon.type.releasePath` and `addon.type.numbers`, and
 in the desktop app it lives in Object › Plug-ins › Type Tools (#4924, #5532). Text Tweaker gives one character attribute to the characters letter by letter,
 from a start value to an end value along a shape, as one undo step; the text stays live and editable. Each value is set
 as `text.setRangeStyle` sets it (the Character panel), in its units and ranges ([formatting type](https://helpx.adobe.com/illustrator/using/formatting-type.html)), so on scaled
@@ -18349,6 +18644,49 @@ Path Options' Preview does (#5360).
 ```json
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{}}}
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{"mode":"path","keepOriginal":true}}}
+```
+
+### Make Numbers Sequence
+
+`addon.type.numbers` numbers the type objects among `ids` (or `id`, else the selection), groups included, from `start`
+by `step`, as one undo step. Each number replaces the object's whole text, every number in it, or every `{%n}`
+placeholder in it. It is based on Sergey Osokin's MIT-licensed
+[MakeNumbersSequence](https://github.com/creold/illustrator-scripts/blob/master/md/Text.md#makenumberssequence)
+script.
+
+- With `end` omitted the numbers run to the last object. With `end`, they stop past it and the objects after the last
+  number keep their text, or are deleted with `removeUnused`. A type object that is the mask of a clipping group or layer
+  is not deleted. The sign of `step` is set to run toward `end`.
+- Locked or hidden type, also inside a selected group, is not numbered or deleted.
+- With `replace` `numbers` or `placeholder`, objects that hold no number or placeholder are skipped and get no number,
+  and `order` leaves them out. The remaining objects are ordered before `end` limits the sequence, so objects past
+  `end` still count for rows and columns. A number is a run of digits with any `.` or `,` between digits,
+  and a `-` before it that does not follow a letter or digit. Replaced text takes the style of the text it replaces;
+  a number or placeholder that already reads the new number keeps its text and style. With `numbers` or
+  `placeholder`, one run replaces at most 10,000 numbers or placeholders; more is an error, and nothing changes.
+- Values are rounded to the most decimal places among `start`, `step` and `end` (at most 6), so 0.1 by 0.1 gives
+  0.1, 0.2, 0.3.
+- Objects that already read so are left as they are; when nothing changes no undo step is made.
+- A frame of threaded type among the objects is an error, and nothing changes.
+
+| Parameter | Values (default) |
+|---|---|
+| `start`, `step` | numbers −1e12…1e12 (1, 1; `step` 0: every object gets `start`) |
+| `end` | number −1e12…1e12 (omitted: to the last object) |
+| `order` | `stacking` (from the back), `rows` (top to bottom, each row left to right), `columns` (left to right, each column top to bottom) (`stacking`). Objects whose centers are within half the median height (width for columns) of a row's first object share its row |
+| `replace` | `all`, `numbers`, `placeholder` (`all`) |
+| `shuffle`, `seed` | false; true: the numbers go to the objects in random order, the same `seed` (a whole number, 0) giving the same order, and `order` is not used. A `seed` that is not a whole number is an error even with `shuffle` off |
+| `leadingZeros` | true: non-negative numbers are padded with zeros to the whole digits of the wider of `start` and `end` (or the last number) |
+| `digits` | 1…30: with `leadingZeros`, at least this many whole digits |
+| `trailingZeros` | false; true: every number gets as many decimal places as the one with the most |
+| `removeUnused` | false; true needs `end` |
+
+→ `{count (objects changed), ids (numbered, in order), removed}`. Make Numbers Sequence… opens a dialog (`ui.menuDialog
+{command}`, dialog key `addon.type.numbers`) whose fields are the command's parameters, with Preview.
+
+```json
+{"name":"run_command","arguments":{"command":"addon.type.numbers","params":{"start":1,"order":"rows"}}}
+{"name":"run_command","arguments":{"command":"addon.type.numbers","params":{"start":5,"end":50,"step":5,"replace":"placeholder","digits":3}}}
 ```
 
 ## Unit Converter add-on

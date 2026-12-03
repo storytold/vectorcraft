@@ -1,15 +1,19 @@
 //! File › Scripts › Other Script… (`ui.runScript`): the chooser, the warning and its preference,
 //! a run advanced frame by frame, Stop, and the questions a run and quitting ask.
 
+use std::sync::{Arc, Mutex};
+
 use craft::host::{PickKind, Picked};
 use craft::ui::dialog::{DialogResult, StackDialog};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::clipboard::SVG;
 use vectorcraft_engine::cmd::scripts::TOO_LARGE;
 use vectorcraft_engine::script::MAX_SOURCE_BYTES;
 use vectorcraft_engine::script::folder::Clock;
 
 use super::script_dialogs::{cancel, confirm, fields, frame, is_open, key, open_id, pump, set};
+use super::sysclip::{Board, fake, writes, written};
 use crate::dialogs::script_check;
 use crate::dialogs::script_run::{
     self, BY_PERSON, CLOSE_KIND, FilesAnswer, GROWTH_KIND, GrowthQuestion, KIND, PICKER_KIND, RunQuestion, ScriptFiles,
@@ -321,6 +325,51 @@ fn finished_background_work_waits_for_the_run_to_end() {
     assert!(app.opening.activate.is_empty());
 }
 
+/// The selection a script changes reaches a plug-in that reacts to `selection.changed` in the
+/// frame the script ends in: once it has ended, nothing asks for another frame.
+#[test]
+fn a_finished_run_delivers_its_plugin_events_in_the_frame_it_ends() {
+    use vectorcraft_plugins::wat as tpl;
+
+    /// Removes the plug-in when the test ends, failed or not: the registry serves every session in
+    /// the process.
+    struct Remove(&'static str);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            vectorcraft_plugins::registry::remove(self.0);
+        }
+    }
+
+    let mut app = app();
+    app.session.prefs.show_external_script_warning = false;
+    app.session.allow_plugin_grants_from_requests();
+    let id = "test.UI.script_run_events";
+    let _remove = Remove(id);
+    let grant = json!(["progress", "events"]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Run Events","kind":"filter","api":2,"permissions":{grant},"events":["selection.changed"]}}"#);
+    // The handler writes the event as an information line, which the status bar does not show, so
+    // the plug-in leaves the status bar of other tests' sessions alone; this thread's app keeps
+    // what it took ([`VectorcraftApp::take_event_notices_taken`]).
+    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})).unwrap();
+    app.poll_finished_work();
+    let _ = crate::VectorcraftApp::take_event_notices_taken();
+    let source = format!("{DRAW} vc.run('select.all', {{}});");
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": source })).unwrap().unwrap();
+    let ctx = egui::Context::default();
+    for _ in 0..10_000 {
+        if !app.session.script_running() {
+            break;
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.tick(ui.ctx()));
+        out.textures_delta.clear();
+    }
+    assert!(!app.session.script_running(), "the script did not end");
+    let ran: Vec<String> = crate::VectorcraftApp::take_event_notices_taken().into_iter().filter(|n| n.plugin == id).map(|n| n.text).collect();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(ran[0].contains("selection.changed"), "{ran:?}");
+}
+
 #[test]
 fn quitting_asks_to_stop_and_stop_undoes_the_run() {
     let mut app = app();
@@ -622,6 +671,76 @@ fn a_scripts_file_dialog_keeps_at_most_2048_picked_files() {
     assert_eq!(files_fields(&app).unwrap()["leftOut"], true);
     cancel(&mut app, PICKER_KIND);
     finish(&mut app);
+}
+
+/// Whether the app wrote the fake system clipboard since `seen` writes, once the formats it is making
+/// are written. `seen` becomes the new count.
+fn offered(app: &mut VectorcraftApp, board: &Arc<Mutex<Board>>, seen: &mut usize) -> bool {
+    let _ = app.written_clipboard_text();
+    let now = writes(board);
+    std::mem::replace(seen, now) != now
+}
+
+#[test]
+fn a_scripts_copy_is_offered_to_other_apps_when_the_run_ends() {
+    let (fake, board) = fake();
+    let services = crate::Services { clipboard: Some(Box::new(fake)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({})).unwrap();
+    app.session.prefs.show_external_script_warning = false;
+    let mut seen = writes(&board);
+    let draw = "vc.run('shape.rectangle', {x:0,y:0,width:10,height:10});";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": draw })).unwrap().unwrap();
+    finish(&mut app);
+    assert!(!offered(&mut app, &board, &mut seen), "a run without a Copy offers nothing");
+    let copy = "vc.run('select.all', {}); app.copy();";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": copy })).unwrap().unwrap();
+    finish(&mut app);
+    assert!(offered(&mut app, &board, &mut seen));
+    assert!(written(&board).contains(&SVG), "{:?}", written(&board));
+    // A Copy of what the clipboard already holds is offered again.
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": copy })).unwrap().unwrap();
+    finish(&mut app);
+    assert!(offered(&mut app, &board, &mut seen));
+    // A Copy inside a batch of commands counts too, also of what the clipboard already holds.
+    let batch = "vc.run('select.all', {}); vc.run('command.batch', {commands: [{command: 'edit.copy', params: {}}]});";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": batch })).unwrap().unwrap();
+    finish(&mut app);
+    assert!(offered(&mut app, &board, &mut seen));
+    assert!(written(&board).contains(&SVG), "{:?}", written(&board));
+    // A clipboard an import replaced after the Copy is not offered.
+    let import =
+        "app.copy(); vc.run('clipboard.importSvg', {svg: '<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"5\" height=\"5\"/></svg>'});";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": import })).unwrap().unwrap();
+    finish(&mut app);
+    assert_eq!(app.ui.status, "Ran script");
+    assert!(!offered(&mut app, &board, &mut seen));
+    // An import in a batch that fails and is rolled back leaves the copied clipboard to be offered.
+    let rolled_back = "app.copy(); try { vc.run('command.batch', {commands: [{command: 'clipboard.importSvg', params: {svg: '<svg \
+                       xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"5\" height=\"5\"/></svg>'}}, {command: 'no.such', params: {}}]}); } \
+                       catch (e) {}";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": rolled_back })).unwrap().unwrap();
+    finish(&mut app);
+    assert_eq!(app.ui.status, "Ran script");
+    assert!(offered(&mut app, &board, &mut seen));
+    // A run that copies and then fails leaves the clipboard and what other apps were offered alone.
+    let fails = "app.cut(); throw new Error('stop');";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": fails })).unwrap().unwrap();
+    finish(&mut app);
+    assert!(!offered(&mut app, &board, &mut seen));
+    assert_eq!(objects(&app), 1);
+    // A Copy with nothing selected copies nothing, and other apps keep what they were offered.
+    let empty = "vc.run('select.none', {}); app.copy();";
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": empty })).unwrap().unwrap();
+    finish(&mut app);
+    assert_eq!(app.ui.status, "Ran script");
+    assert!(!offered(&mut app, &board, &mut seen));
+    // A run that automation takes to its end at once offers its Copy too.
+    app.session.script_frames = false;
+    let reply = app.run("script.run", json!({ "source": copy, "name": "t.js" })).unwrap();
+    assert_eq!(reply["copied"], true);
+    assert!(offered(&mut app, &board, &mut seen));
+    assert!(written(&board).contains(&SVG), "{:?}", written(&board));
 }
 
 /// The texts the open warning draws, after a few frames of the whole app.

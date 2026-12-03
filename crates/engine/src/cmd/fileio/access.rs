@@ -1,5 +1,3 @@
-#[cfg(not(target_arch = "wasm32"))]
-use super::write_atomic;
 use super::{EngineError, Result, Session, Value, bad, json};
 
 // ---------- the file system (none on the web, where commands take and return bytes) ----------
@@ -267,6 +265,17 @@ pub(crate) fn may_write(path: &str) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Other)
 }
 
+/// [`may_write`], and an error when something other than a regular file is at `path` (a folder):
+/// the check each file of a set gets before the first of them is written.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_write_file(path: &str) -> Result<()> {
+    may_write(path)?;
+    match std::fs::metadata(path) {
+        Ok(m) if !m.is_file() => Err(EngineError::Other(format!("{path}: not a file"))),
+        _ => Ok(()),
+    }
+}
+
 /// The most a file read during a script command holds, the limit an importer reads.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SCRIPT_OPEN_MAX_BYTES: usize = vectorcraft_plugins::import::MAX_INPUT_BYTES;
@@ -325,8 +334,30 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     // Work that stops early for a cancel can leave a truncated result: none of it is written.
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    // Never a half-written file: see [`write_atomic`].
-    write_atomic(std::path::Path::new(path), bytes).map_err(|e| write_error(path, e))
+    // Never a half-written file: see [`vectorcraft_format::write_atomic`].
+    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
+}
+
+/// [`vectorcraft_format::write_atomic_with`] for `path`, which [`may_write`] allowed. While writes
+/// are checked ([`crate::file_access::writes_checked`]), the folder that receives the file is
+/// checked again as it is opened, and the file goes into that open folder
+/// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
+/// check does not redirect the write.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let path = std::path::Path::new(path);
+    if !crate::file_access::writes_checked() {
+        return vectorcraft_format::write_atomic_with(path, fill);
+    }
+    vectorcraft_format::write_atomic_checked(path, fill, |opened| {
+        // On Unix `opened` is the open folder's real path with the file's name: compared as it is,
+        // without looking the folder up again. Elsewhere it is `path` itself.
+        #[cfg(unix)]
+        let checked = crate::file_access::check_write_real(opened);
+        #[cfg(not(unix))]
+        let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+        checked.map_err(std::io::Error::other)
+    })
 }
 
 /// The error writing `path` failed with: [`EngineError::Cancelled`] for work canceled before the
@@ -344,7 +375,7 @@ fn write_error(path: &str, error: std::io::Error) -> EngineError {
 pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    vectorcraft_format::write_atomic_with(std::path::Path::new(path), |f| fill(f)).map_err(|e| write_error(path, e))
+    write_checked(path, |f| fill(f)).map_err(|e| write_error(path, e))
 }
 
 /// The save commands' writer: preserves a filesystem location refusal as a typed error. Other
@@ -358,7 +389,7 @@ pub fn write_save_file(path: &str, bytes: &[u8]) -> Result<()> {
 pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    vectorcraft_format::write_atomic_with(std::path::Path::new(path), |f| fill(f)).map_err(|e| save_write_error(path, e))
+    write_checked(path, |f| fill(f)).map_err(|e| save_write_error(path, e))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -749,6 +780,45 @@ mod tests {
         let inside = text(&a.join("x.svg"));
         assert_eq!(named(EngineError::Other(format!("{inside}: denied")), &inside), format!("{inside}: denied"));
         assert_eq!(naming_in_error(EngineError::Other(raw.clone()), &file).to_string(), raw);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The second check of a checked write compares the open folder's real path as it is: a folder
+    /// on that path replaced afterwards by a link into the write root does not make a place outside
+    /// the root pass.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_compares_the_open_folder_without_looking_it_up_again() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(out.join("x")).unwrap();
+        let real = out.join("x/doc.svg");
+        std::fs::remove_dir(out.join("x")).unwrap();
+        std::os::unix::fs::symlink(&root, out.join("x")).unwrap();
+        let roots = AutomationRoots::new(&[], &[root.as_path()]).unwrap();
+        assert!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real.to_string_lossy())).is_ok(), "looked up, it passes");
+        let checked = confine(roots.as_ref(), || crate::file_access::check_write_real(&real));
+        assert!(checked.is_err_and(|e| e.contains("outside the write root")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A checked write through a link to a folder whose name is not valid UTF-8, inside the write
+    /// root, is saved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checked_write_saves_into_a_folder_whose_name_is_not_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bytes = base.join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+        std::fs::create_dir_all(&bytes).unwrap();
+        std::os::unix::fs::symlink(&bytes, base.join("text")).unwrap();
+        let roots = AutomationRoots::new(&[], &[base.as_path()]).unwrap();
+        let path = base.join("text/doc.svg").to_string_lossy().into_owned();
+        confine(roots.as_ref(), || write_file(&path, b"new")).unwrap();
+        assert_eq!(std::fs::read(bytes.join("doc.svg")).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(base);
     }
 }

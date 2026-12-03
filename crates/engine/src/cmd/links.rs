@@ -415,6 +415,10 @@ fn locate(link: &LinkInfo, base: LinkBase) -> Option<Found> {
     Some(f)
 }
 
+pub(crate) fn located_path(link: &LinkInfo, base: LinkBase) -> Option<String> {
+    locate(link, base).map(|f| f.path)
+}
+
 /// The files the links of `d` (a document looking from `base`) lead to now: where [`locate`]
 /// finds each linked image's and placed document's file from `base` and from no document (as
 /// output reads them, [`full_linked_images`]), the plate files of their own of images placed from
