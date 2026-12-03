@@ -1094,3 +1094,104 @@ fn above_text_puts_the_panel_at_the_top_when_below_the_text_does_not_fit() {
         assert_eq!(top, 0.0, "view centered at y {center_y}: panel top {top}, canvas {canvas:?}");
     }
 }
+
+/// An app with area texts that each have decimal stops, aligned on a period with no leader, at
+/// `positions`, and the first text selected. → the app and the texts' ids.
+fn decimal_stops_app(texts: usize, positions: &[f64]) -> (VectorcraftApp, Vec<u64>) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let stops: Vec<_> = positions.iter().map(|p| json!({"position": p, "align": "decimal"})).collect();
+    let ids: Vec<u64> = (0..texts)
+        .map(|i| {
+            let y = 20.0 + 80.0 * i as f64;
+            let id = app.run("text.create", json!({"x": 10, "y": y, "text": "a\t1.5", "area": {"width": 300, "height": 60}})).unwrap();
+            let id = id["id"].as_u64().unwrap();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            app.run("text.tabs.set", json!({"stops": stops})).unwrap();
+            id
+        })
+        .collect();
+    app.run("select.set", json!({"ids": [ids[0]]})).unwrap();
+    (app, ids)
+}
+
+/// The stops of the first paragraph of text `id` as (position, leader, align on).
+fn stops_of(app: &VectorcraftApp, id: u64) -> Vec<(f64, String, char)> {
+    text_of(app, id).para_at(0).tabs.iter().map(|s| (s.position, s.leader.clone(), s.align_on)).collect()
+}
+
+/// Selects all of the focused field's text, types `text` and leaves it unentered.
+fn draft(panel: &mut crate::tests::panel_harness::Panel, label: &str, role: craft::ui::contract::Role, text: &str) {
+    panel.click_role(label, role);
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text(text);
+}
+
+/// A value typed in the X, Leader or Align On field and not yet entered is dropped when the
+/// selection moves to another text whose stop holds the same values: Enter then leaves both texts'
+/// stops as they were. A value typed for the newly selected text still sets its stop.
+#[test]
+fn a_field_value_typed_before_the_selection_changes_does_not_reach_the_new_text() {
+    use craft::ui::contract::Role;
+    for (label, role, typed) in [("X:", Role::SPIN_BUTTON, "70"), ("Leader:", Role::TEXT_INPUT, "-"), ("Align On:", Role::TEXT_INPUT, ",")] {
+        let (app, ids) = decimal_stops_app(2, &[40.0]);
+        let (a, b) = (ids[0], ids[1]);
+        let before = stops_of(&app, a);
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        draft(&mut panel, label, role, typed);
+        panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+        panel.frame();
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        for id in [a, b] {
+            assert_eq!(stops_of(&panel.app(), id), before, "{label} {typed:?} typed for text {a}, entered after selecting text {b}: text {id}");
+        }
+        draft(&mut panel, label, role, typed);
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(stops_of(&panel.app(), a), before, "{label} {typed:?} typed for text {b}: text {a}");
+        assert_ne!(stops_of(&panel.app(), b), before, "{label} {typed:?} typed for text {b} sets its stop");
+    }
+}
+
+/// A Leader value typed with two texts selected and not yet entered is dropped when the selection
+/// changes to the first text and a third one: the panel still shows the first text, but Enter
+/// would set every selected text's stops.
+#[test]
+fn a_field_value_typed_before_other_texts_join_the_selection_does_not_reach_them() {
+    let (app, ids) = decimal_stops_app(3, &[40.0]);
+    let before = stops_of(&app, ids[0]);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.app().run("select.set", json!({"ids": [ids[0], ids[1]]})).unwrap();
+    draft(&mut panel, "Leader:", craft::ui::contract::Role::TEXT_INPUT, "-");
+    panel.app().run("select.set", json!({"ids": [ids[0], ids[2]]})).unwrap();
+    panel.frame();
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    for &id in &ids {
+        assert_eq!(
+            stops_of(&panel.app(), id),
+            before,
+            "Leader typed for texts {} and {}, entered after selecting {} and {}: text {id}",
+            ids[0],
+            ids[1],
+            ids[0],
+            ids[2]
+        );
+    }
+}
+
+/// A Leader or Align On value typed for one stop and not yet entered is dropped when the ruler
+/// picks another stop of the paragraph with the same leader and alignment character.
+#[test]
+fn a_field_value_typed_before_another_stop_is_picked_does_not_reach_that_stop() {
+    use craft::ui::contract::Role;
+    for (label, typed) in [("Leader:", "-"), ("Align On:", ",")] {
+        let (app, ids) = decimal_stops_app(1, &[30.0, 60.0]);
+        let before = stops_of(&app, ids[0]);
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        panel.app().ui.tabs_panel.stop = 0;
+        draft(&mut panel, label, Role::TEXT_INPUT, typed);
+        panel.app().ui.tabs_panel.stop = 1;
+        panel.frame();
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(stops_of(&panel.app(), ids[0]), before, "{label} {typed:?} typed for the first stop, entered after picking the second");
+    }
+}
