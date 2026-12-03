@@ -424,7 +424,7 @@ pub(super) fn flush(h: &Host) -> std::result::Result<(), HostError> {
 
 /// Notes the changes a command made to the points of the paths the run has read
 /// ([`paths::see_all_points`]).
-pub(super) fn see_points(h: &Host) {
+pub(super) fn see_points(h: &Host) -> std::result::Result<(), HostError> {
     paths::see_all_points(h)
 }
 
@@ -1063,7 +1063,7 @@ fn edit_item(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Res
 /// is made active, so bounds it reads take in type that the switch measured again (in the
 /// document's own composite fonts, [`Session::set_active`]).
 fn edit_item_with<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
-    paths::see_all_points(h);
+    paths::see_all_points(h)?;
     let kept = h.dom.editing.replace(Some(item));
     let r = atomically(h, |h| on_doc(h, item.doc.uid, true, f));
     h.dom.editing.set(kept);
