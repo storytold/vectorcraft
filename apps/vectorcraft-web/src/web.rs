@@ -354,7 +354,12 @@ fn fresh_canvas(old: &web_sys::HtmlCanvasElement) -> Result<web_sys::HtmlCanvasE
 /// the page says what to do.
 fn give_up(app: Option<VectorcraftApp>, kept: bool, bridge: Option<&crate::host::Bridge>) {
     if let Some(bridge) = bridge {
-        bridge.post_failed("The graphics were lost and couldn't be restarted");
+        // The host hears what the page says: whether a reload gets the unsaved changes back.
+        bridge.post_failed(if kept {
+            "The graphics were lost and couldn't be restarted. Unsaved changes are kept in this browser: reloading the page gets them back."
+        } else {
+            "The graphics were lost and couldn't be restarted. Changes not saved yet may be lost."
+        });
     }
     if let Some(mut app) = app {
         recovery::leave(&mut app.session);

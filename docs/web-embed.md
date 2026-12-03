@@ -61,7 +61,8 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   mode the first frame after a graphics restart sends it again), also while the tab is hidden.
 - **Once.** `ready` is sent once: if the app loses its graphics and starts again, its documents
   stay and `ready` isn't sent again (in page mode `dirty` is, as above). If it can't start again,
-  it sends `failed`.
+  it sends `failed`, whose `error` says whether the unsaved changes are kept in the browser for a
+  reload to get back.
 - **The rest of the contract.** `host`, `saved` and `handoff-done` change nothing, and an
   `attach-pdf` is answered with `failed` (open a PDF with `vectorcraft:open`); one missing a
   field the contract requires (`bytes`, a whole `page` from 1, three `insertion` numbers, a
