@@ -219,11 +219,332 @@ pub fn circular_arc(c: CubicBez) -> Option<(Point, f64)> {
     ((l0 - handle).abs() <= HANDLE_TOL * handle && (l3 - handle).abs() <= HANDLE_TOL * handle).then_some((center, radius))
 }
 
+/// One tooth of a curvature comb: it starts on the curve at `at` and ends at `tip`, along the
+/// curve's normal on the side away from its center of curvature, `scale` times the curvature long.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CombTooth {
+    pub at: Point,
+    pub tip: Point,
+    /// The first tooth of the comb, the first after a point or segment that has no tooth, or the
+    /// first after the curve turns back on itself (a cusp between two teeth): a line through the
+    /// tips starts again here.
+    pub start: bool,
+    /// The index of the segment the tooth sits on.
+    pub segment: usize,
+}
+
+/// The most teeth a curvature comb draws in all.
+pub const MAX_COMB_TEETH: usize = 20_000;
+
+/// The curvature comb of `sp`: `samples` teeth on each segment (at least 2), evenly spaced in `t`
+/// from 0 to 1, each `scale` times the signed curvature long ([`CombTooth`]). A straight segment
+/// gives teeth of no length, its ends included. A point of a curved segment where it has no
+/// direction (a handle drawn back onto its anchor) gives no tooth, and neither does a segment
+/// with no length, a segment whose points are not finite, or a `scale` that is not finite. When
+/// `samples` teeth on every segment would pass `max_teeth`, every segment gets 2 teeth, and when
+/// that would still pass it, only every k-th segment gets teeth, spread along the whole subpath.
+pub fn curvature_comb(sp: &SubPath, samples: usize, scale: f64, max_teeth: usize) -> Vec<CombTooth> {
+    let n = sp.segment_count();
+    if n == 0 || !scale.is_finite() || max_teeth < 2 {
+        return vec![];
+    }
+    let per = if samples.max(2).saturating_mul(n) <= max_teeth { samples.max(2) } else { 2 };
+    let stride = (per * n).div_ceil(max_teeth).max(1);
+    let mut teeth = Vec::with_capacity((per * n / stride).min(max_teeth));
+    let mut start = true;
+    // The direction of the last curved tooth, carried across segments so that a cusp at an
+    // anchor also starts a new line through the tips.
+    let mut previous_direction: Option<Vec2> = None;
+    for seg in (0..n).step_by(stride) {
+        if stride > 1 {
+            start = true;
+            previous_direction = None;
+        }
+        let c = sp.segment(seg);
+        if ![c.p0, c.p1, c.p2, c.p3].iter().all(|p| p.is_finite()) {
+            start = true;
+            previous_direction = None;
+            continue;
+        }
+        let (d1, d2) = (c.deriv(), c.deriv().deriv());
+        // The control polygon's length sets what counts as no speed.
+        let size = (c.p1 - c.p0).hypot() + (c.p2 - c.p1).hypot() + (c.p3 - c.p2).hypot();
+        let chord = c.p3 - c.p0;
+        let line = sp.segment_is_line(seg) && chord.hypot() > 0.0;
+        for i in 0..per {
+            if teeth.len() >= max_teeth {
+                return teeth;
+            }
+            let t = i as f64 / (per - 1) as f64;
+            if line {
+                // A line stored with its handles on its anchors has no speed at its ends, but a
+                // direction and no curvature all along.
+                let at = c.eval(t);
+                previous_direction = None;
+                if !at.is_finite() {
+                    start = true;
+                    continue;
+                }
+                teeth.push(CombTooth { at, tip: at, start, segment: seg });
+                start = false;
+                continue;
+            }
+            let (v, a) = (d1.eval(t).to_vec2(), d2.eval(t).to_vec2());
+            let speed = v.hypot();
+            if speed <= CUSP_SHARE * size || !speed.is_finite() {
+                start = true;
+                previous_direction = None;
+                continue;
+            }
+            let k = v.cross(a) / (speed * speed * speed);
+            let direction = v / speed;
+            start |= previous_direction.is_some_and(|previous| previous.dot(direction) < 0.0);
+            previous_direction = Some(direction);
+            let normal = Vec2::new(-direction.y, direction.x);
+            let at = c.eval(t);
+            let tip = at - normal * (k * scale);
+            if !at.is_finite() || !tip.is_finite() {
+                start = true;
+                previous_direction = None;
+                continue;
+            }
+            teeth.push(CombTooth { at, tip, start, segment: seg });
+            start = false;
+        }
+    }
+    teeth
+}
+
+/// Does the line through the tips of `teeth`, the comb of `sp` ([`curvature_comb`]), close where
+/// it starts: `sp` is closed, only segments with no length lie between its last tooth and its
+/// first across the seam, the two sit on the same point, and the curve does not turn back on itself at its
+/// first anchor. A comb that skips segments to keep to its budget does not close across the ones
+/// it skipped at the end.
+pub fn comb_closes(sp: &SubPath, teeth: &[CombTooth]) -> bool {
+    let (Some(first), Some(last)) = (teeth.first(), teeth.last()) else {
+        return false;
+    };
+    let n = sp.segment_count();
+    if !sp.closed || teeth.len() < 2 || first.at.distance(last.at) >= 1e-9 {
+        return false;
+    }
+    // Only segments with no length may lie between the last tooth and the first across the seam.
+    let no_length = |i: usize| start_direction(sp.segment(i)) == Vec2::ZERO;
+    if !(last.segment + 1..n).chain(0..first.segment).all(no_length) {
+        return false;
+    }
+    match (neighbor(sp, 0, false), neighbor(sp, n.saturating_sub(1), true)) {
+        (Some((into, _)), Some((out, _))) => end_direction(into).dot(start_direction(out)) >= 0.0,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Anchor, shapes};
     use kurbo::Rect;
+
+    fn tooth_len(t: &CombTooth) -> f64 {
+        t.at.distance(t.tip)
+    }
+
+    /// A circle's comb points away from the center, each tooth `scale` times the cubic's own
+    /// curvature at its point ([`curvature_circle_with`] without arcs), all within 3% of
+    /// `scale / r` (the usual cubic of a quarter turn strays that little from its circle).
+    #[test]
+    fn the_comb_of_a_circle_has_teeth_of_one_length() {
+        let pd = shapes::ellipse(Rect::new(50.0, 50.0, 250.0, 250.0));
+        let sp = &pd.subpaths[0];
+        let teeth = curvature_comb(sp, 9, 1000.0, MAX_COMB_TEETH);
+        assert_eq!(teeth.len(), 9 * sp.segment_count());
+        assert_eq!(teeth.iter().filter(|t| t.start).count(), 1, "one unbroken comb");
+        let center = Point::new(150.0, 150.0);
+        for (i, t) in teeth.iter().enumerate() {
+            let (seg, at) = (i / 9, (i % 9) as f64 / 8.0);
+            let r = curvature_circle_with(sp.segment(seg), at, false, false).unwrap().radius;
+            assert!((tooth_len(t) * r - 1000.0).abs() < 1e-6, "{t:?} {r}");
+            assert!((tooth_len(t) - 10.0).abs() < 0.3, "{t:?}");
+            assert!(t.tip.distance(center) > t.at.distance(center), "outward: {t:?}");
+        }
+    }
+
+    /// A straight line has teeth of no length, its two ends included.
+    #[test]
+    fn the_comb_of_a_line_is_flat() {
+        let sp = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 40.0), Point::new(200.0, 0.0)], false);
+        let teeth = curvature_comb(&sp, 5, 1000.0, MAX_COMB_TEETH);
+        assert_eq!(teeth.len(), 10);
+        assert!(teeth.iter().all(|t| tooth_len(t) < 1e-9), "{teeth:?}");
+        assert_eq!(teeth[4].at, Point::new(100.0, 40.0), "the corner has a tooth on each side");
+    }
+
+    /// Two quarter circles of radius 100 and 50 that meet in one direction: the teeth double in
+    /// length at the anchor they share.
+    #[test]
+    fn the_comb_jumps_where_the_curvature_does() {
+        let k = 4.0 / 3.0 * (std::f64::consts::FRAC_PI_8).tan();
+        let a0 = Anchor { h_out: Point::new(100.0 * k, 0.0), ..Anchor::corner(Point::new(0.0, 0.0)) };
+        let a1 = Anchor {
+            h_in: Point::new(100.0, 100.0 - 100.0 * k),
+            h_out: Point::new(100.0, 100.0 + 50.0 * k),
+            ..Anchor::corner(Point::new(100.0, 100.0))
+        };
+        let a2 = Anchor { h_in: Point::new(50.0 + 50.0 * k, 150.0), ..Anchor::corner(Point::new(50.0, 150.0)) };
+        let sp = SubPath::new(vec![a0, a1, a2], false);
+        let teeth = curvature_comb(&sp, 3, 1000.0, MAX_COMB_TEETH);
+        assert_eq!(teeth.len(), 6);
+        let (before, after) = (tooth_len(&teeth[2]), tooth_len(&teeth[3]));
+        assert!((after / before - 2.0).abs() < 1e-9, "{before} {after}");
+        assert!((before - 10.0).abs() < 0.3, "{before}");
+        assert!(teeth[2].at.distance(teeth[3].at) < 1e-9, "both teeth start on the shared anchor");
+        assert_eq!(teeth.iter().filter(|t| t.start).count(), 1, "a smooth anchor keeps one unbroken comb");
+    }
+
+    /// Two segments that meet at a cusp on their shared anchor: the first segment ends heading
+    /// down and the second starts heading up, so the line through the tips starts again there.
+    #[test]
+    fn the_comb_breaks_at_a_cusp_on_an_anchor() {
+        let a0 = Anchor { h_out: Point::new(0.0, -50.0), ..Anchor::corner(Point::new(0.0, 0.0)) };
+        let a1 = Anchor { h_in: Point::new(100.0, -50.0), h_out: Point::new(100.0, -25.0), ..Anchor::corner(Point::new(100.0, 0.0)) };
+        let a2 = Anchor { h_in: Point::new(200.0, -25.0), ..Anchor::corner(Point::new(200.0, 0.0)) };
+        let sp = SubPath::new(vec![a0, a1, a2], false);
+        let teeth = curvature_comb(&sp, 3, 1000.0, MAX_COMB_TEETH);
+        assert_eq!(teeth.len(), 6);
+        assert_eq!(teeth.iter().map(|t| t.start).collect::<Vec<_>>(), [true, false, false, true, false, false]);
+        assert!(!comb_closes(&sp, &teeth), "an open subpath does not close");
+    }
+
+    /// A closed comb closes at its first anchor when the curve goes on smoothly there, even with a
+    /// cusp elsewhere, and stays open when the first anchor is the cusp.
+    #[test]
+    fn the_comb_closes_unless_its_first_anchor_is_a_cusp() {
+        let closed = |h_in: Point| {
+            let a0 = Anchor { h_in, h_out: Point::new(0.0, -50.0), ..Anchor::corner(Point::new(0.0, 0.0)) };
+            let a1 = Anchor { h_in: Point::new(100.0, -50.0), h_out: Point::new(100.0, -25.0), ..Anchor::corner(Point::new(100.0, 0.0)) };
+            let a2 = Anchor { h_in: Point::new(200.0, -25.0), h_out: Point::new(200.0, 50.0), ..Anchor::corner(Point::new(200.0, 0.0)) };
+            SubPath::new(vec![a0, a1, a2], true)
+        };
+        let smooth = closed(Point::new(0.0, 50.0));
+        let teeth = curvature_comb(&smooth, 3, 1000.0, MAX_COMB_TEETH);
+        assert_eq!(teeth.iter().filter(|t| t.start).count(), 2, "the cusp at the second anchor breaks the comb");
+        assert!(comb_closes(&smooth, &teeth));
+        let cusp = closed(Point::new(0.0, -50.0));
+        assert!(!comb_closes(&cusp, &curvature_comb(&cusp, 3, 1000.0, MAX_COMB_TEETH)));
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let sp = &circle.subpaths[0];
+        assert!(comb_closes(sp, &curvature_comb(sp, 5, 1000.0, MAX_COMB_TEETH)));
+    }
+
+    /// A segment with no length and a handle drawn back onto its anchor do not panic and give no
+    /// tooth where the curve has no direction; a scale that is not finite gives no comb.
+    #[test]
+    fn the_comb_skips_points_with_no_direction() {
+        let p = Point::new(10.0, 10.0);
+        assert!(curvature_comb(&SubPath::polyline(&[p, p], false), 4, 1000.0, MAX_COMB_TEETH).is_empty());
+        let curve = SubPath::new(
+            vec![Anchor { h_out: Point::new(50.0, 0.0), ..Anchor::corner(Point::new(0.0, 0.0)) }, Anchor::corner(Point::new(100.0, 100.0))],
+            false,
+        );
+        let teeth = curvature_comb(&curve, 5, 1000.0, MAX_COMB_TEETH);
+        assert_eq!(teeth.len(), 4, "the end whose handle sits on its anchor has no tooth: {teeth:?}");
+        assert_eq!(teeth.iter().map(|t| t.start).collect::<Vec<_>>(), [true, false, false, false]);
+        let back = SubPath::new(
+            vec![Anchor::corner(Point::new(0.0, 0.0)), Anchor { h_in: Point::new(50.0, 0.0), ..Anchor::corner(Point::new(100.0, 100.0)) }],
+            false,
+        );
+        let teeth = curvature_comb(&back, 5, 1000.0, MAX_COMB_TEETH);
+        assert_eq!(teeth.len(), 4, "the start, whose handle sits on its anchor, has no tooth: {teeth:?}");
+        assert!(teeth[0].start, "the comb starts after the point with no tooth");
+        assert!(teeth.iter().all(|t| t.at.is_finite() && t.tip.is_finite()), "{teeth:?}");
+        assert!(curvature_comb(&curve, 5, f64::NAN, MAX_COMB_TEETH).is_empty());
+    }
+
+    /// A cusp between samples starts a new line through the comb's tips after the cusp.
+    #[test]
+    fn the_comb_breaks_at_a_cusp_between_samples() {
+        let bp = kurbo::BezPath::from_svg("M0 0 C100 100 0 100 100 0").unwrap();
+        let sp = &crate::PathData::from_bezpath(&bp).subpaths[0];
+        let teeth = curvature_comb(sp, 6, 1000.0, MAX_COMB_TEETH);
+        assert_eq!(teeth.len(), 6, "the cusp falls between teeth");
+        assert_eq!(teeth.iter().map(|t| t.start).collect::<Vec<_>>(), [true, false, false, true, false, false]);
+        assert!(teeth.iter().all(|t| t.at.is_finite() && t.tip.is_finite()), "{teeth:?}");
+    }
+
+    /// A tooth whose tip overflows is skipped, and the next finite tooth starts a new envelope.
+    #[test]
+    fn the_comb_breaks_after_a_nonfinite_tip() {
+        let sp = SubPath::new(
+            vec![
+                Anchor::with_handles(Point::new(-1.0, 1.0), Point::new(-1.0, 1.0), Point::new(-1.0 / 3.0, -1.0 / 3.0)),
+                Anchor::with_handles(Point::new(1.0, 1.0), Point::new(1.0 / 3.0, -1.0 / 3.0), Point::new(1.0, 1.0)),
+            ],
+            false,
+        );
+        let teeth = curvature_comb(&sp, 5, f64::MAX, MAX_COMB_TEETH);
+        assert_eq!(teeth.len(), 4, "the middle tooth overflows");
+        assert!(teeth.iter().all(|t| t.at.is_finite() && t.tip.is_finite()), "{teeth:?}");
+        assert_eq!(teeth.iter().map(|t| t.start).collect::<Vec<_>>(), [true, false, true, false]);
+        assert!(teeth[1].at.x < 0.0 && teeth[2].at.x > 0.0, "the gap is inside the segment");
+    }
+
+    /// A speed whose cube underflows gives no tooth, and the first finite tooth starts the comb.
+    #[test]
+    fn the_comb_skips_a_tip_when_speed_cubed_underflows() {
+        let sp = SubPath::new(
+            vec![
+                Anchor::with_handles(Point::ORIGIN, Point::ORIGIN, Point::new(1e-109, 0.0)),
+                Anchor::with_handles(Point::ORIGIN, Point::new(1e-101, 1e-101), Point::ORIGIN),
+            ],
+            false,
+        );
+        let teeth = curvature_comb(&sp, 5, 1.0, MAX_COMB_TEETH);
+        assert_eq!(teeth.len(), 4, "the first tooth has a nonfinite tip");
+        assert!(teeth.iter().all(|t| t.at.is_finite() && t.tip.is_finite()), "{teeth:?}");
+        assert!(teeth[0].start && teeth[0].at.x > 0.0, "the comb starts after the skipped tooth");
+    }
+
+    /// A subpath with more segments than the budget allows keeps to it, with teeth spread to its
+    /// far end rather than stopping part way.
+    #[test]
+    fn the_comb_is_capped_and_spread() {
+        let points: Vec<Point> = (0..30_001).map(|i| Point::new(i as f64, (i % 2) as f64)).collect();
+        let sp = SubPath::polyline(&points, false);
+        let teeth = curvature_comb(&sp, 16, 1.0, 1000);
+        assert!(teeth.len() <= 1000 && teeth.len() >= 900, "{}", teeth.len());
+        assert!(teeth.last().is_some_and(|t| t.at.x > 29_000.0), "{:?}", teeth.last());
+        assert_eq!(teeth.iter().filter(|t| t.start).count() * 2, teeth.len(), "each sampled segment starts a new line through the tips");
+        let few = curvature_comb(&sp, 16, 1.0, 100_000);
+        assert_eq!(few.len(), 60_000, "too many for 16 on each, so 2 on each");
+    }
+
+    /// A capped comb that skips the last segment does not close, even when the last segment it
+    /// samples ends on the first anchor: the line through the tips would cross the skipped loop.
+    #[test]
+    fn a_capped_comb_does_not_close_across_a_skipped_segment() {
+        let sp = SubPath::new(
+            vec![
+                Anchor::with_handles(Point::new(0.0, 0.0), Point::new(-50.0, -50.0), Point::new(50.0, 50.0)),
+                Anchor::with_handles(Point::new(100.0, 0.0), Point::new(80.0, 40.0), Point::new(120.0, 20.0)),
+                Anchor::with_handles(Point::new(100.0, 100.0), Point::new(140.0, 80.0), Point::new(60.0, 140.0)),
+                Anchor::with_handles(Point::new(0.0, 0.0), Point::new(30.0, 120.0), Point::new(-60.0, 60.0)),
+            ],
+            true,
+        );
+        let teeth = curvature_comb(&sp, 16, 1000.0, 4);
+        let (first, last) = (&teeth[0], &teeth[teeth.len() - 1]);
+        assert!(last.segment < 3, "the closing segment is skipped: {teeth:?}");
+        assert!(first.at.distance(last.at) < 1e-9, "the last sampled tooth sits on the first anchor");
+        assert!(!comb_closes(&sp, &teeth), "the comb does not close across the skipped last segment");
+        assert!(comb_closes(&sp, &curvature_comb(&sp, 16, 1000.0, MAX_COMB_TEETH)), "the full comb closes");
+        let mut anchors: Vec<Anchor> = sp.anchors.iter().copied().collect();
+        anchors[0].h_in = anchors[0].p;
+        anchors.insert(0, Anchor { h_in: Point::new(-50.0, -50.0), ..Anchor::corner(Point::new(0.0, 0.0)) });
+        let seam = SubPath::new(anchors, true);
+        let full = curvature_comb(&seam, 16, 1000.0, MAX_COMB_TEETH);
+        assert_eq!(full.first().map(|t| t.segment), Some(1), "the segment of no length at the seam has no teeth");
+        assert!(comb_closes(&seam, &full), "the comb closes across a segment of no length");
+    }
 
     /// Every segment of a circle drawn by [`shapes::ellipse`] is the usual cubic of a quarter
     /// turn, and the circle at any point of it is the circle itself: radius 100, center (150, 150).
@@ -314,6 +635,33 @@ mod tests {
         let s = CubicBez::new(Point::new(0.0, 0.0), Point::new(50.0, 50.0), Point::new(50.0, -50.0), Point::new(100.0, 0.0));
         assert_eq!(curvature_circle(s, 0.5, false), Err(NoCircle::Straight));
         assert!(curvature_circle(s, 0.25, false).is_ok());
+    }
+
+    /// A segment that bends by a billionth of a point over 300 points is straight: the limit grows
+    /// with the segment's speed, so a fast segment needs a larger bend to count as curved. A bend
+    /// a million times larger is curved.
+    #[test]
+    fn a_fast_segment_that_barely_bends_is_straight() {
+        let nearly = |dy: f64| CubicBez::new(Point::new(0.0, 0.0), Point::new(100.0, dy), Point::new(200.0, 0.0), Point::new(300.0, 0.0));
+        assert_eq!(curvature_circle_with(nearly(1e-9), 0.5, false, false), Err(NoCircle::Straight));
+        assert_eq!(osculating(nearly(1e-9), 0.5), Err(NoCircle::Straight));
+        assert!(curvature_circle_with(nearly(1e-3), 0.5, false, false).is_ok());
+    }
+
+    /// The ends of a 60° cubic at radii 100 and 105 from where their normals cross are not the
+    /// cubic of a circular arc, even with handles of the right length for the mean radius; the
+    /// same cubic with both ends at radius 100 is one.
+    #[test]
+    fn ends_at_different_radii_are_not_a_circular_arc() {
+        let turn = 60f64.to_radians();
+        let arc = |r3: f64, mean: f64| {
+            let handle = 4.0 / 3.0 * (turn / 4.0).tan() * mean;
+            let (p0, p3) = (Point::new(100.0, 0.0), Point::new(r3 * turn.cos(), r3 * turn.sin()));
+            CubicBez::new(p0, p0 + Vec2::new(0.0, handle), p3 - Vec2::new(-turn.sin(), turn.cos()) * handle, p3)
+        };
+        assert_eq!(circular_arc(arc(105.0, 102.5)), None);
+        let (center, radius) = circular_arc(arc(100.0, 100.0)).unwrap();
+        assert!(center.distance(Point::ORIGIN) < 1e-9 && (radius - 100.0).abs() < 1e-9, "{center:?} {radius}");
     }
 
     /// A cusp, a handle drawn back onto its anchor at that end, a segment with no length, points

@@ -458,6 +458,18 @@ fn a_run_keeps_the_artboard_tools_selection_for_its_steps() {
     log_with(&mut s, "app.doScript('Fit', 'Set');", &actions);
     let boards: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
     assert_eq!(boards, [art[0], was[1], art[2]], "the selected artboards fit their art");
+    // Once the script makes an artboard active, the selection from the start of the run no longer holds.
+    let (mut s, was, _) = setup();
+    let before = objects(&s);
+    log_with(&mut s, "app.activeDocument.artboards.setActiveArtboardIndex(1); app.doScript('Paste', 'Set');", &actions);
+    assert_eq!(objects(&s), before + 1, "one copy, on the artboard the script made active");
+    let pasted = s.active().unwrap().selection.objects.clone();
+    let copy = s.active().unwrap().doc.bounds_of(&pasted, false).unwrap();
+    assert!(copy.x0 >= was[1].x0 && copy.x1 <= was[1].x1, "the copy is on artboard 1: {copy:?}");
+    let (mut s, was, art) = setup();
+    log_with(&mut s, "app.activeDocument.artboards.setActiveArtboardIndex(2); app.doScript('Fit', 'Set');", &actions);
+    let boards: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(boards, [was[0], was[1], art[2]], "only the artboard the script made active fits its art");
     // A kept artboard past the last one is left out; with fewer than two left, the active one applies.
     let (mut s, ..) = setup();
     s.reset_tool();

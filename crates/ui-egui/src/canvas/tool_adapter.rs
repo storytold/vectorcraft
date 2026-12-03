@@ -656,6 +656,17 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     if ui.ctx().current_pass_index() == 0 && view_press {
         app.session.tool_press_elsewhere();
     }
+    // A press on the canvas, and a key while the canvas or nothing has the focus, change what the menus show only through
+    // the document, the tool or a command, which the menus' state key reads, so the key leaves them out
+    // (`menus::model::last_press`).
+    let presses: Vec<egui::Pos2> =
+        ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PointerButton { pos, .. } = e { Some(*pos) } else { None }).collect());
+    if !presses.is_empty() && presses.iter().all(|&at| over(Some(at)) && ui.ctx().layer_id_at(at) == Some(ui.layer_id())) {
+        app.canvas.pressed_at = Some(ui.input(|i| i.time));
+    }
+    if ui.ctx().memory(|m| m.focused()).is_none_or(|id| id == pass.id) {
+        app.canvas.keys_at = Some(ui.input(|i| i.time));
+    }
     let view_info = app.view_info();
     let mut picked = ToolHostResponse::default();
     let mut response = if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool)) {
@@ -770,6 +781,9 @@ fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass, view_in
         }
         if app.ui.view.live_paint_gaps {
             extra.extend(super::marks::live_paint_gap_overlays(app));
+        }
+        if app.ui.view.curvature_comb {
+            extra.extend(super::marks::curvature_comb_overlays(app, space.view.zoom));
         }
     }
     super::overlays::show(app, ui, &space, &list, &extra);

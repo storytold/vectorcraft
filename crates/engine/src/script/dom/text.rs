@@ -1026,8 +1026,16 @@ fn stroke_scale(t: &TextObject) -> f64 {
     vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0)
 }
 
-/// The `text.setRangeStyle` parameter for `attr` set to `v`, and the value it reads as after.
-fn attr_param(h: &Host, attr: Attr, name: &str, v: &Data, first: (&TextObject, &CharStyle, usize)) -> std::result::Result<(Value, Data), HostError> {
+/// The `text.setRangeStyle` parameter for `attr` set to `v`, and the value it reads as after in
+/// the document `doc` (a color as given when there is none).
+fn attr_param(
+    h: &Host,
+    attr: Attr,
+    name: &str,
+    v: &Data,
+    first: (&TextObject, &CharStyle, usize),
+    doc: Option<&vectorcraft_doc::Document>,
+) -> std::result::Result<(Value, Data), HostError> {
     let finite = || number(v, name);
     Ok(match attr {
         Attr::Size => {
@@ -1096,8 +1104,9 @@ fn attr_param(h: &Host, attr: Attr, name: &str, v: &Data, first: (&TextObject, &
         }
         Attr::FillColor | Attr::StrokeColor => {
             let color = colors::assigned(v, name)?;
-            let paint = color.map_or(Paint::None, Paint::solid);
             let given = color.map_or_else(|| json!("none"), |c| colors::param(&c));
+            // The paint reads back as the text's document stores it: an RGB color in a CMYK document as CMYK.
+            let paint = color.map_or(Paint::None, |c| Paint::solid(doc.map_or(c, |d| crate::cmd::newart::stored_color_in(d, c))));
             let key = if matches!(attr, Attr::FillColor) { "fill" } else { "stroke" };
             (json!({ key: given }), colors::of_paint(&paint))
         }
@@ -1138,7 +1147,7 @@ fn write_attr(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
         let t = text_of(st, r.item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
         let styles = styles_in(t, ba, bb, false)?;
         let first = styles.first().map(|(s, p)| (s.clone(), *p)).unwrap_or_else(|| (CharStyle::default(), 0));
-        let (param, wants) = attr_param(h, attr, name, arg(a, 1), (t, &first.0, first.1))?;
+        let (param, wants) = attr_param(h, attr, name, arg(a, 1), (t, &first.0, first.1), Some(&st.doc))?;
         // A leading set on characters with auto leading fixes it even where auto gives that value.
         let has = |st: &CharStyle, p: usize| (!matches!(attr, Attr::Leading) || st.leading.is_some()) && same(&attr_value(h, attr, t, st, p), &wants);
         // An empty range changes nothing, also one inside a character that `ba..bb` widens to it.
