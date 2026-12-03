@@ -1583,7 +1583,7 @@ fn assert_params_text_matches_ui_inspect(command: &str, fields: &[&str]) {
     pump(&mut app);
     let ui = crate::control::inspect(&app, &ctx(&app));
     let entry = ui["dialogs"].as_array().and_then(|d| d.last()).cloned().expect("a dialog");
-    assert!(entry["key"].is_null(), "{command}: {entry}");
+    assert_eq!(entry.get("key"), Some(&Value::Null), "{command}: {entry}");
     assert!(doc.contains("with key null"), "{command} opens a dialog with key null, which its params text does not say");
     for field in fields {
         assert!(entry["fields"].get(field).is_some(), "{command}: ui.inspect does not list `{field}`");
