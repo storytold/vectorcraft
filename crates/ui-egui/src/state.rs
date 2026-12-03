@@ -410,6 +410,9 @@ pub struct ViewFlags {
     /// Preview Color.
     #[serde(default)]
     pub live_paint_gaps: bool,
+    /// View → Show/Hide Curvature Comb: draw the curvature comb of the selected paths.
+    #[serde(default)]
+    pub curvature_comb: bool,
     /// Type → Show Hidden Characters.
     pub hidden_chars: bool,
     /// Edit › Spelling › Auto Spell Check: a red underline under the words of the type its
@@ -443,6 +446,7 @@ impl Default for ViewFlags {
             text_threads: true,
             gradient_annotator: true,
             live_paint_gaps: false,
+            curvature_comb: false,
             hidden_chars: false,
             auto_spell_check: false,
             templates: true,
