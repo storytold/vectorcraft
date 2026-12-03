@@ -610,7 +610,7 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
 /// path of a group or layer that keeps other objects.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     let (doc, c) = items_scope(h, a)?;
-    let (ids, refused, on_locked, masks) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, masks, tracing) = with_doc(h, doc, |_, st| {
         let ids = path_items(h, st, c)?;
         if h.session.borrow().menu.guides_locked
             && let Some(id) = ids.iter().find(|id| st.doc.node(**id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: true, .. })))
@@ -638,7 +638,9 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
             }
         }
         let masks = super::layers::kept_clipping_paths(&st.doc, &going);
-        Ok::<_, HostError>((ids, refused, on_locked, masks))
+        // Deleting the objects above an image in an ordinary group named as a tracing would make it one.
+        let tracing = super::removal_makes_tracing(&st.doc, &going);
+        Ok::<_, HostError>((ids, refused, on_locked, masks, tracing))
     })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -649,6 +651,9 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
     super::layers::refuse_kept_clipping_paths(&masks)?;
+    if tracing {
+        return Err(HostError::Error(super::NOT_A_TRACING.into()));
+    }
     if !ids.is_empty() {
         let params = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "keepEmpty": c.is_some()});
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &params))?;
