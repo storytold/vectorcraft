@@ -22,6 +22,7 @@
 //! keeps open brackets and the levels of an XML literal on capped stacks. Its work is linear in the
 //! input's size, and no input can overflow the stack.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod analyze;
 mod catalog;
