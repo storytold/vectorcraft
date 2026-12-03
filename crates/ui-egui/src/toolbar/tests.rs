@@ -483,6 +483,30 @@ fn window_float_tools_floats_and_puts_back_a_group() {
     assert!(strip_rect(&app, "rectangle").is_none() && !is_floating(&app, None, "pen"));
 }
 
+/// `window.floatTools` run before a view has been laid out (right after a document opens, or with none open) floats the
+/// strip beside the docked Tools rail, not over it, and the strip stays clear of the rail once the frames are drawn.
+#[test]
+fn a_strip_floated_before_a_view_is_laid_out_opens_beside_the_tools_rail() {
+    for (case, document) in [("document just opened", true), ("no document", false)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        settled(&mut app, &ctx, 0.0, 900.0);
+        if document {
+            app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        }
+        assert!(app.canvas_view().is_none(), "{case}: no view has been laid out yet");
+        let rail = crate::panel_docking::column_rect(&app, TOOLS).unwrap_or_else(|| panic!("{case}: the Tools rail is docked"));
+        app.run("window.floatTools", json!({"tool": "pen"})).unwrap();
+        let strip = strip_rect(&app, "pen").unwrap_or_else(|| panic!("{case}: the Pen strip floats"));
+        assert!(strip.left() >= rail.right(), "{case}: the strip {strip:?} opens right of the rail {rail:?}");
+        assert!((strip.top() - rail.top()).abs() <= f32::EPSILON, "{case}: the strip {strip:?} is level with the rail {rail:?}");
+        settled(&mut app, &ctx, 1.0, 900.0);
+        let rail = crate::panel_docking::column_rect(&app, TOOLS).unwrap_or_else(|| panic!("{case}: the Tools rail stays docked"));
+        let strip = strip_rect(&app, "pen").unwrap_or_else(|| panic!("{case}: the Pen strip still floats"));
+        assert!(!strip.intersects(rail), "{case}: the strip {strip:?} is clear of the rail {rail:?}");
+    }
+}
+
 /// A floated group is a panel of the workspace's layout: a saved workspace brings it back, the built-in ones have none.
 #[test]
 fn workspaces_keep_floating_flyouts_and_reset_puts_them_back() {
