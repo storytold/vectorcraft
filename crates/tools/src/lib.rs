@@ -685,6 +685,7 @@ pub(crate) mod testutil {
             selection_tolerance: 3.0,
             anchor_size: 3,
             path_only: false,
+            unfilled_interiors: false,
             type_path_only: false,
             double_click_isolate: true,
             double_click_adds_anchor: false,
