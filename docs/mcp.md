@@ -17923,7 +17923,7 @@ Another artboard's group lying on an artboard that is duplicated, Alt-dragged, c
 it is copied with that artboard when that one is copied too, and otherwise stays where it is. A group whose artboard was
 deleted is copied like other art. With art enabled, moves and cuts also take marks by their recorded owner, even when
 the marks lie outside every artboard, subject to `lockedAndHidden`. When the marks layer was
-deleted while named "Screen Print Marks", pasting an artboard with its marks makes the layer again, and the command uses that layer. Marks
+deleted, or the document pasted into has none, pasting an artboard with its marks makes a new marks layer named "Screen Print Marks" at the top level, and the command uses that layer. Marks
 outside the artboard (a negative `inset`) appear in an export or a print clipped to the artboard only as far as its
 bleed reaches. It is one undo step, and none when the marks come out the same (`changed: false`). The selection is
 kept. An unknown position or one named twice, a number out of range, an `ink` that is not [Registration] or a spot

@@ -400,6 +400,78 @@ fn marks_pasted_into_another_document_go_into_its_marks_layer_not_a_layer_of_the
 }
 
 #[test]
+fn marks_pasted_without_a_marks_layer_make_one_and_skip_a_layer_of_the_same_name() {
+    for props in [json!({}), json!({"visible": false}), json!({"locked": true})] {
+        let mut s = session();
+        run(&mut s, json!({}));
+        s.execute("artboard.copy", &json!({"index": 0, "art": true, "lockedAndHidden": true})).unwrap();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        let plain = s.execute("layer.new", &json!({"name": LAYER_NAME})).unwrap()["id"].clone();
+        let mut set = props.clone();
+        set["id"] = plain.clone();
+        s.execute("layer.setProps", &set).unwrap();
+        let plain = NodeId(plain.as_u64().unwrap());
+        s.execute("edit.paste", &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.artboards.len(), 2, "{props}");
+        assert_eq!(doc.node(plain).and_then(|l| l.children().map(|k| k.len())), Some(0), "the ordinary layer stays empty: {props}");
+        let made: Vec<_> = doc.layers.iter().filter(|l| l.id != plain && l.name.as_deref() == Some(LAYER_NAME)).collect();
+        assert_eq!(made.len(), 1, "a marks layer is made: {props}");
+        assert_eq!(made[0].children().map_or(0, |k| k.len()), 1, "the pasted marks go into it: {props}");
+        let made = made[0].id.0;
+        let r = run(&mut s, json!({"artboard": 1, "size": 30}));
+        assert_eq!(r["layer"], json!(made), "the command uses the made layer: {props}");
+    }
+}
+
+#[test]
+fn marks_and_art_from_a_layer_of_the_same_name_paste_into_separate_layers() {
+    let mut s = session();
+    let r = run(&mut s, json!({}));
+    s.execute("layer.setProps", &json!({"id": r["layer"], "name": "Renamed Marks"})).unwrap();
+    s.execute("layer.new", &json!({"name": LAYER_NAME})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
+    s.execute("artboard.copy", &json!({"index": 0, "art": true, "lockedAndHidden": true})).unwrap();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    for paste in 1..=2 {
+        s.execute("edit.paste", &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let marks = super::layer_id(doc).expect("a marks layer is made");
+        let named: Vec<_> = doc.layers.iter().filter(|l| l.name.as_deref() == Some(LAYER_NAME)).collect();
+        assert_eq!(named.len(), 2, "the marks layer and the ordinary layer are separate: paste {paste}");
+        for l in named {
+            let items = l.children().unwrap().len();
+            assert_eq!(items, paste, "each paste adds one item to each layer: paste {paste}, marks {}", l.id == marks);
+        }
+        let ordinary = doc.layers.iter().find(|l| l.name.as_deref() == Some(LAYER_NAME) && l.id != marks).unwrap();
+        assert!(
+            ordinary.children().unwrap().iter().all(|k| k.children().is_none()),
+            "only the rectangle goes into the ordinary layer: paste {paste}"
+        );
+    }
+}
+
+#[test]
+fn art_pasted_again_skips_a_marks_layer_above_its_ordinary_layer() {
+    let mut s = session();
+    run(&mut s, json!({}));
+    s.execute("layer.new", &json!({"name": LAYER_NAME})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
+    s.execute("artboard.copy", &json!({"index": 0, "art": true, "lockedAndHidden": true})).unwrap();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let ordinary = NodeId(s.execute("layer.new", &json!({"name": LAYER_NAME})).unwrap()["id"].as_u64().unwrap());
+    for paste in 1..=2 {
+        s.execute("edit.paste", &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let marks = super::layer_id(doc).expect("a marks layer is made");
+        assert_ne!(marks, ordinary);
+        let kids = |l: NodeId| doc.node(l).unwrap().children().unwrap().iter().map(|k| k.children().is_none()).collect::<Vec<_>>();
+        assert_eq!(kids(ordinary), vec![true; paste], "the rectangles go into the ordinary layer: paste {paste}");
+        assert_eq!(kids(marks), vec![false; paste], "only marks go into the marks layer: paste {paste}");
+    }
+}
+
+#[test]
 fn marks_lying_off_an_artboard_go_with_its_copy_made_by_moving_it() {
     let mut s = session();
     let r = run(&mut s, json!({"positions": ["right"], "inset": -200}));

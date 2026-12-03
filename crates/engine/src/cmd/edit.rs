@@ -1685,6 +1685,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
             .collect();
         // The layers made for remembered layers the document lacks, by parent and name.
         let mut made = HashMap::new();
+        // The marks layer made for screen print marks, kept apart from ordinary layers of its name.
+        let mut made_marks: HashMap<(Option<NodeId>, String), NodeId> = HashMap::new();
         // Objects pasted into each parent so far (keeps their order in front and back pastes).
         let mut placed: BTreeMap<Option<NodeId>, usize> = BTreeMap::new();
         let mut new_ids = vec![];
@@ -1708,17 +1710,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 }
                 let layer = match remembered.get(k) {
                     Some(Some(Remembered::Layer(l))) => Some(*l),
-                    Some(Some(Remembered::Make { parent, names })) => {
-                        let last = make_layers(d, &mut made, *parent, names)?;
-                        // The marks layer made again for a copy of an artboard's marks is the marks
-                        // layer, so Create Screen Print Marks finds the copy there.
-                        if let (true, None, [name], Some(l)) = (marks, parent, names.as_slice(), last)
-                            && name == super::addons::SCREEN_MARKS_LAYER
-                        {
-                            super::addons::adopt_screen_marks_layer(d, l);
-                        }
-                        last
-                    }
+                    Some(Some(Remembered::Make { parent, names })) => make_remembered(d, &mut made, &mut made_marks, marks, *parent, names)?,
                     _ => None,
                 };
                 // In a clip group or a clipping layer the bottom child is the clipping path: art pasted
@@ -1886,12 +1878,15 @@ fn remembered_layers(d: &Document, sources: &[Option<SourceLayer>], marks: &[boo
 /// layers match the most names, a shown and unlocked one first). The names left unmatched are
 /// made. A matched layer that is hidden or locked, or inside one that is, is an error. A screen
 /// print marks group (`marks`) goes into the document's marks layer, locked or hidden as it is,
-/// when the document has one.
+/// or into a new top-level marks layer when the document has none.
 fn remembered_layer(d: &Document, src: &SourceLayer, marks: bool, same_doc: bool) -> Result<Remembered> {
-    // A marks group goes into the document's marks layer when it has one, not into an ordinary
-    // layer of the same name.
-    if marks && let Some(l) = super::addons::screen_marks_layer(d) {
-        return Ok(Remembered::Layer(l));
+    // A marks group goes into the document's marks layer, never into an ordinary layer of the
+    // same name.
+    if marks {
+        return Ok(match super::addons::screen_marks_layer(d) {
+            Some(l) => Remembered::Layer(l),
+            None => Remembered::Make { parent: None, names: vec![super::addons::SCREEN_MARKS_LAYER.to_string()] },
+        });
     }
     let held = |id: &NodeId| d.node(*id).is_some_and(|n| n.is_layer() && n.name.as_ref() == src.names.last());
     let kept = if same_doc && src.ids.last().is_some_and(held) {
@@ -1927,7 +1922,9 @@ fn named_chain(d: &Document, parent: Option<NodeId>, names: &[String]) -> (Optio
         None => Some(&d.layers),
         Some(p) => d.node(p).and_then(Node::children),
     };
-    for l in siblings.into_iter().flatten().rev().filter(|l| l.is_layer() && l.name.as_deref() == Some(name.as_str())) {
+    // Ordinary art never goes into the screen print marks layer by its name.
+    let marks_layer = parent.is_none().then(|| super::addons::screen_marks_layer(d)).flatten();
+    for l in siblings.into_iter().flatten().rev().filter(|l| l.is_layer() && l.name.as_deref() == Some(name.as_str()) && Some(l.id) != marks_layer) {
         let (end, n, open) = named_chain(d, Some(l.id), rest);
         let chain = (end, n + 1, open && l.visible && !l.locked);
         if (chain.1, chain.2) > (best.1, best.2) {
@@ -1935,6 +1932,25 @@ fn named_chain(d: &Document, parent: Option<NodeId>, names: &[String]) -> (Optio
         }
     }
     best
+}
+
+/// Makes the layers of a `Remembered::Make` for one pasted object. The marks layer for a screen
+/// print marks group (`marks`) is made apart from ordinary layers of its name (`made_marks`) and
+/// becomes the marks layer, so Create Screen Print Marks finds the copy there.
+fn make_remembered(
+    d: &mut Document,
+    made: &mut HashMap<(Option<NodeId>, String), NodeId>,
+    made_marks: &mut HashMap<(Option<NodeId>, String), NodeId>,
+    marks: bool,
+    parent: Option<NodeId>,
+    names: &[String],
+) -> Result<Option<NodeId>> {
+    let is_marks = marks && parent.is_none() && matches!(names, [n] if n == super::addons::SCREEN_MARKS_LAYER);
+    let last = make_layers(d, if is_marks { made_marks } else { made }, parent, names)?;
+    if let (true, Some(l)) = (is_marks, last) {
+        super::addons::adopt_screen_marks_layer(d, l);
+    }
+    Ok(last)
 }
 
 /// Layers `names`, each inside the one before, the first under `parent` (none: on top); `made`
