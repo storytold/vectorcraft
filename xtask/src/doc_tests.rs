@@ -63,14 +63,21 @@ fn problem(src: &str) -> Option<&'static str> {
     }
 }
 
-/// The body of every `#![...]` attribute in `src`, without whitespace, read across line breaks.
-/// Comments are skipped, and string and character literals are read as empty.
+/// The body of every crate-level `#![...]` attribute in `src`, without whitespace, read across
+/// line breaks. Attributes inside braces (a module, a function) are skipped, comments are
+/// skipped, and string and character literals are read as empty.
 fn inner_attributes(src: &str) -> Vec<String> {
     let code: Vec<char> = code_only(src).chars().filter(|c| !c.is_whitespace()).collect();
     let mut out = Vec::new();
+    let mut braces = 0usize;
     let mut i = 0;
     while i + 2 < code.len() {
-        if code[i] != '#' || code[i + 1] != '!' || code[i + 2] != '[' {
+        if code[i] == '{' {
+            braces += 1;
+        } else if code[i] == '}' {
+            braces = braces.saturating_sub(1);
+        }
+        if braces > 0 || code[i] != '#' || code[i + 1] != '!' || code[i + 2] != '[' {
             i += 1;
             continue;
         }
@@ -258,6 +265,14 @@ mod tests {
         assert_eq!(problem("#![deny(unsafe_code)]\n"), NEEDS_DENY);
         assert_eq!(problem("// #![forbid(unsafe_code)]\n#![doc(test(attr(deny(unsafe_code))))]\n"), None);
         assert_eq!(problem("#![forbid(unsafe_code)]\n// #![doc(test(attr(forbid(unsafe_code))))]\n"), NEEDS_FORBID);
+    }
+
+    #[test]
+    fn attributes_inside_a_module_do_not_count() {
+        assert_eq!(problem("mod tests {\n    #![doc(test(attr(deny(unsafe_code))))]\n}\n"), NEEDS_DENY);
+        assert_eq!(problem("#![forbid(unsafe_code)]\nmod a { #![doc(test(attr(forbid(unsafe_code))))] }\n"), NEEDS_FORBID);
+        assert_eq!(problem("#![doc(test(attr(deny(unsafe_code))))]\nmod a { #![forbid(unsafe_code)] }\n"), None);
+        assert_eq!(problem("#![doc(test(attr(deny(unsafe_code))))]\nmod a {\n    fn f() {}\n}\n"), None);
     }
 
     #[test]
