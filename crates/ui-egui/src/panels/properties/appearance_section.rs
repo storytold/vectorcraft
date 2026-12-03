@@ -43,9 +43,12 @@ fn panel_button<'a>(icon: &'static str, panel: &str, label: &'static str) -> Ico
 fn opacity_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     Row::new().labels(LabelScheme::Inspector).show(ui, |ui, _| {
         let shown = Some(n.opacity as f64 * 100.0);
+        let target = panels::selection_target(app);
         let out = Field::new(tl!("Opacity"))
             .sizing(Sizing::Content)
-            .show(ui, |ui, _| NumberField::new(tl!("Opacity"), Bind::given(shown)).range(0.0..=100.0).unit("%").fixed_decimals(0).show(ui))
+            .show(ui, |ui, _| {
+                NumberField::new(tl!("Opacity"), Bind::given(shown)).range(0.0..=100.0).unit("%").fixed_decimals(0).edit_target(&target).show(ui)
+            })
             .inner;
         if let Some(out) = out {
             apply_edits(app, &out.edit, EditPath::Scope, |app, value, _| {

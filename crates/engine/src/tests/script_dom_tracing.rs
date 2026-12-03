@@ -507,6 +507,57 @@ fn a_tracing_saved_without_its_record_is_checked_only_within_a_run() {
 }
 
 #[test]
+fn a_tracing_saved_without_its_record_counts_artwork_added_through_its_paths() {
+    let base = folder("retrace-legacy-paths");
+    let (mut s, image) = session(&base, false);
+    let group = NodeId(s.execute("imageTrace.make", &json!({"id": image.0})).unwrap()["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+    let trace = doc.node_mut(group).and_then(|g| g.extras_if_any()).and_then(|e| e.trace.as_deref_mut()).unwrap();
+    trace.as_object_mut().unwrap().remove(crate::doc::trace::TRACE_MADE);
+    let held = members(&s, group);
+    // The script reaches the tracing's paths before the tracing itself.
+    let add = "var d = app.activeDocument, p = d.pathItems[0], r = d.pathItems.rectangle(20, 20, 10, 10);\
+               r.name = 'added'; r.move(p, ElementPlacement.PLACEBEFORE);";
+    let out = log(&mut s, &base, &format!("{add} {}", retrace_item(0)));
+    assert_eq!(out, [json!(ADDED_ARTWORK)]);
+    assert_eq!(members(&s, group).len(), held.len() + 1, "the added path stays in the tracing");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_tracing_saved_without_its_record_is_checked_again_after_a_revert() {
+    let base = folder("retrace-legacy-revert");
+    let path = base.join("main/legacy.vectorcraft");
+    for seen_first in [false, true] {
+        for added in [false, true] {
+            let (mut s, image) = session(&base, false);
+            let group = NodeId(s.execute("imageTrace.make", &json!({"id": image.0})).unwrap()["id"].as_u64().unwrap());
+            let doc = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+            let trace = doc.node_mut(group).and_then(|g| g.extras_if_any()).and_then(|e| e.trace.as_deref_mut()).unwrap();
+            trace.as_object_mut().unwrap().remove(crate::doc::trace::TRACE_MADE);
+            s.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+            let held = members(&s, group);
+            s.execute("edit.clear", &json!({"ids": [held[held.len() - 1].0]})).unwrap();
+            let seen = if seen_first { "var p = app.activeDocument.pageItems[0];" } else { "app.activeDocument.pathItems[0].name = 'x';" };
+            let add = if added {
+                format!(
+                    "var d = app.activeDocument, r = d.pathItems.rectangle(20, 20, 10, 10);\
+                     r.move(d.pageItems[1], ElementPlacement.PLACEATEND); vc.run('file.saveAs', {{path: {}}}); r.name = 'after';",
+                    json!(path.to_string_lossy())
+                )
+            } else {
+                String::new()
+            };
+            let out = log(&mut s, &base, &format!("{seen} {add} vc.run('file.revert'); {}", retrace_item(0)));
+            // A revert keeps the snapshot taken before it.
+            let message = if added || seen_first { ADDED_ARTWORK } else { "" };
+            assert_eq!(out, [json!(message)], "seen first: {seen_first}, added: {added}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn engine_trace_can_be_retraced_by_a_script() {
     let base = folder("retrace-engine-artwork");
     let (mut s, image) = session(&base, false);
@@ -1386,6 +1437,22 @@ fn unimplemented_tracing_members_are_not_reported() {
          try { t.areaCount; } catch (e) { m = e.message; } vc.log(m);",
     );
     assert_eq!(out, [json!([false, false, true]), json!([true, true, false]), json!("TracingObject.areaCount is not implemented")]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn new_group_at_the_bottom_of_a_tracing_is_refused() {
+    let base = folder("new-group-bottom");
+    let (mut s, id) = session(&base, false);
+    let tid = NodeId(s.execute("imageTrace.make", &json!({"id": id.0})).unwrap()["id"].as_u64().unwrap());
+    let steps = undo_steps(&s);
+    let e = s.execute("object.newGroup", &json!({"parent": tid.0, "index": 0})).unwrap_err().to_string();
+    assert!(e.contains("source image"), "{e}");
+    assert_eq!(traces(&s), [tid]);
+    assert_eq!(undo_steps(&s), steps);
+    let g = NodeId(s.execute("object.newGroup", &json!({"parent": tid.0, "index": 1})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(traces(&s), [tid]);
+    assert_eq!(s.active().unwrap().doc.children(Some(tid)).unwrap()[1].id, g);
     let _ = std::fs::remove_dir_all(base);
 }
 

@@ -9,7 +9,7 @@ mod tests;
 
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject, TextRun};
 use vectorcraft_geom::Rect;
 use vectorcraft_render::effects;
 use vectorcraft_text::edit;
@@ -273,6 +273,109 @@ pub(crate) fn edits(text: &str, spans: Vec<(usize, usize)>, number: &str) -> Vec
     spans.into_iter().rev().filter(|(a, b)| text.get(*a..*b) != Some(number)).map(|(a, b)| (a, b, number.to_string())).collect()
 }
 
+thread_local! {
+    /// [`text_passes`] of this thread.
+    static TEXT_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times Make Numbers Sequence has gone over a type object's text or style runs on this
+/// thread: once to build the text an object would read, and once for each part of the object it
+/// changes, however many numbers the text holds.
+#[cfg(test)]
+pub(crate) fn text_passes() -> u64 {
+    TEXT_PASSES.get()
+}
+
+/// Adds one to [`text_passes`].
+fn note_text_pass() {
+    TEXT_PASSES.set(TEXT_PASSES.get().saturating_add(1));
+}
+
+/// `text` with `changes` (from the last to the first, as [`edits`] gives them) made.
+pub(crate) fn replaced(text: &str, changes: &[Edit]) -> String {
+    note_text_pass();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (a, b, n) in changes.iter().rev() {
+        out.push_str(text.get(at..*a).unwrap_or_default());
+        out.push_str(n);
+        at = *b;
+    }
+    out.push_str(text.get(at..).unwrap_or_default());
+    out
+}
+
+/// Makes `changes` (from the last to the first, as [`edits`] gives them) in `t`, with the
+/// paragraphs, style runs and ruby that replacing each range by itself with
+/// [`edit::replace_range`] would give, in one pass over each.
+pub(crate) fn apply(t: &mut TextObject, changes: &[Edit]) {
+    if changes.len() < 2 || !t.ruby.is_empty() || t.runs.iter().any(|r| r.inline.is_some()) || {
+        let text = t.plain_text();
+        changes.iter().any(|(a, b, n)| n.contains('\n') || text.get(*a..*b).is_none_or(|s| s.contains('\n')))
+    } {
+        // One change (a whole text), one that adds or removes paragraphs, or text with ruby or
+        // inline art, whose spans each replacement moves or drops in turn.
+        for (a, b, n) in changes {
+            note_text_pass();
+            t.splice_paras(*a, *b, n);
+            edit::replace_range(&mut t.runs, *a, *b, n);
+            t.ruby_after_replace(*a, *b, n.len());
+        }
+        return;
+    }
+    // Changes inside paragraphs leave every paragraph's style where it is: one splice sets the
+    // paragraph list as each of them would.
+    if let Some((a, b, n)) = changes.first() {
+        t.splice_paras(*a, *b, n);
+    }
+    replace_runs(&mut t.runs, changes);
+}
+
+/// The runs with each range of `changes` replaced by its number in the style of the range's first
+/// character, without a glyph choice, as [`edit::replace_range`] gives it.
+fn replace_runs(runs: &mut Vec<TextRun>, changes: &[Edit]) {
+    note_text_pass();
+    let old = std::mem::take(runs);
+    let mut out: Vec<TextRun> = Vec::with_capacity(old.len());
+    let mut pending = changes.iter().rev().peekable();
+    // Where the run starts and where the last replaced range ends.
+    let (mut off, mut cut) = (0, 0);
+    for r in old {
+        let (start, end) = (off, off + r.text.len());
+        off = end;
+        // The run's style without a glyph choice, for pieces that start inside it and numbers.
+        let plain = CharStyle { glyph_alternate: None, ..r.style.clone() };
+        // A piece of the run from `a` to `b`: one that starts inside it has no glyph choice.
+        let piece = |out: &mut Vec<TextRun>, a: usize, b: usize| {
+            let style = if a == start { &r.style } else { &plain };
+            push(out, r.text.get(a - start..b - start).unwrap_or_default(), style);
+        };
+        let mut pos = start.max(cut).min(end);
+        while let Some((a, b, n)) = pending.next_if(|(a, _, _)| *a < end) {
+            if pos < *a {
+                piece(&mut out, pos, *a);
+            }
+            push(&mut out, n, &plain);
+            cut = *b;
+            pos = cut.min(end);
+        }
+        if pos < end {
+            piece(&mut out, pos, end);
+        }
+    }
+    edit::normalize(&mut out);
+    *runs = out;
+}
+
+/// Adds `text` in `style` to the end of `out`, onto the last run when it has the same style, so a
+/// style is copied once for each change of style rather than once for each number.
+fn push(out: &mut Vec<TextRun>, text: &str, style: &CharStyle) {
+    match out.last_mut() {
+        Some(last) if last.style == *style && last.inline.is_none() && style.glyph_alternate.is_none() => last.text.push_str(text),
+        _ => out.push(TextRun { text: text.to_string(), style: style.clone(), inline: None }),
+    }
+}
+
 pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = COMMAND;
     let o = Options::parse(p)?;
@@ -292,24 +395,43 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
     if texts.len() > MAX_TEXTS {
         return Err(bad(C, format!("too many type objects: at most {MAX_TEXTS}")));
     }
-    let threads = threads::ThreadIndex::of(d);
-    if texts.iter().any(|id| threads.threaded(*id)) {
-        return Err(bad(C, "threaded type can't be numbered: its frames share one story"));
-    }
     let plain = |id: NodeId| match d.node(id).map(|n| &n.kind) {
         Some(NodeKind::Text(t)) => t.plain_text(),
         _ => String::new(),
     };
-    // Only objects that hold a number or the placeholder count, for the order too.
-    let mut texts: Vec<(NodeId, String)> = texts
-        .into_iter()
-        .map(|id| (id, plain(id)))
-        .filter(|(_, t)| match o.replace {
-            "numbers" => t.bytes().any(|b| b.is_ascii_digit()),
-            "placeholder" => !placeholder_spans(t).is_empty(),
-            _ => true,
-        })
-        .collect();
+    let threads = threads::ThreadIndex::of(d);
+    let threaded = || bad(C, "threaded type can't be numbered: its frames share one story");
+    if o.replace == "all" && texts.iter().any(|id| threads.threaded(*id)) {
+        return Err(threaded());
+    }
+    let holds = |t: &str| match o.replace {
+        "numbers" => t.bytes().any(|b| b.is_ascii_digit()),
+        "placeholder" => !placeholder_spans(t).is_empty(),
+        _ => true,
+    };
+    // Only objects that hold a number or the placeholder count, for the order too. Threaded type
+    // is skipped like other type when its whole story holds none, so a placeholder split across
+    // two frames is still refused.
+    let mut kept: Vec<(NodeId, String)> = Vec::with_capacity(texts.len());
+    let mut checked_threads = std::collections::HashSet::<usize>::new();
+    for id in texts {
+        if threads.threaded(id) {
+            if threads.first_thread_index(id).is_some_and(|index| !checked_threads.insert(index)) {
+                continue;
+            }
+            let frames = threads.story(id);
+            let story: String = frames.iter().copied().map(plain).collect();
+            if holds(&story) {
+                return Err(threaded());
+            }
+            continue;
+        }
+        let t = plain(id);
+        if holds(&t) {
+            kept.push((id, t));
+        }
+    }
+    let mut texts = kept;
     if o.order != "stacking" && o.shuffle.is_none() {
         let placed: Vec<(NodeId, Rect)> = texts
             .iter()
@@ -345,11 +467,7 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
             _ => vec![(0, text.len(), number.clone())],
         };
         // The text it would have, to leave out objects that already read so.
-        let mut after = text.clone();
-        for (a, b, n) in &changes {
-            after.replace_range(*a..*b, n);
-        }
-        if after != *text {
+        if replaced(text, &changes) != *text {
             plans.push((*id, changes));
         }
     }
@@ -367,11 +485,7 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Make Numbers Sequence", |d, sel| {
         for (id, changes) in &plans {
             let t = text_mut(d, *id).ok_or(EngineError::NoNode(*id))?;
-            for (a, b, n) in changes {
-                t.splice_paras(*a, *b, n);
-                edit::replace_range(&mut t.runs, *a, *b, n);
-                t.ruby_after_replace(*a, *b, n.len());
-            }
+            apply(t, changes);
             refresh_bounds(t);
         }
         d.remove_many(&removed)?;
