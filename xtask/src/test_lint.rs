@@ -2353,13 +2353,27 @@ fn feeds_entry(b: &[u8], pattern: &str, from: usize, to: usize) -> bool {
         let numeric = numeric && operands > 0;
         s.is_empty() || s.starts_with(['"', '\'', '|']) || s.starts_with("move|") || numeric || matches!(s, "true" | "false" | "None")
     };
+    // The arguments of `stringify!` are not evaluated, so a call there does not run.
+    let unevaluated: Vec<(usize, usize)> = calls_at(b, from, to)
+        .iter()
+        .filter(|(_, name, _)| name == "stringify!")
+        .filter_map(|(p, name, _)| {
+            let o = skip_ws(b, p + name.len());
+            matching(b, o).map(|c| (o, c))
+        })
+        .collect();
     (from..to).filter_map(|i| (b[i] == b'(' && i > from).then(|| call_name_end(b, from, i)).flatten().map(|e| (i, e))).any(|(open, name_end)| {
         let mut start = name_end;
         while start > from && is_ident(b[start - 1]) {
             start -= 1;
         }
         let name = String::from_utf8_lossy(&b[start..name_end]);
-        if start == name_end || LOOKUPS.contains(&name.as_ref()) || b[start].is_ascii_digit() || !runs_with_assertion(b, from, to, start) {
+        if start == name_end
+            || LOOKUPS.contains(&name.as_ref())
+            || b[start].is_ascii_digit()
+            || unevaluated.iter().any(|&(o, c)| o < start && start < c)
+            || !runs_with_assertion(b, from, to, start)
+        {
             return false;
         }
         let Some(close) = matching(b, open).filter(|&c| c < to) else { return false };
@@ -2655,6 +2669,9 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
         .collect();
     let mut closure = None;
     let mut sibling = false;
+    // Set after an `||` that may run the call: every `&&` further left belongs to its left operand
+    // (`false && ready || reset()`), so it does not guard the call, until an enclosing group opens.
+    let mut alternative = false;
     for i in (stmt + 1..start).rev() {
         if let Some(&(pipe, _)) = params.iter().find(|&&(pipe, end)| pipe <= i && i <= end) {
             // A closure that encloses the call at its own level, not a sibling element.
@@ -2665,7 +2682,10 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
         }
         match b[i] {
             b')' | b']' | b'}' => depth += 1,
-            b'(' | b'[' | b'{' if depth == 0 => sibling = false,
+            b'(' | b'[' | b'{' if depth == 0 => {
+                sibling = false;
+                alternative = false;
+            }
             b'(' | b'[' | b'{' => depth -= 1,
             _ => {}
         }
@@ -2683,6 +2703,7 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
         }
         if b[i] == b'&'
             && b[i - 1] == b'&'
+            && !alternative
             && ((!may_run
                 && b[stmt..i - 1].trim_ascii_end().last().is_some_and(|&c| is_ident(c) || matches!(c, b')' | b']' | b'"' | b'\'' | b'?' | b'}'))
                 && !asserted_conjunction(b, from, to, i - 1))
@@ -2701,6 +2722,7 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
             {
                 // A literal `true` always skips the right side; any other operand may let it run.
                 if may_run && !literal_operand(b, stmt, i - 1, b"true") {
+                    alternative = true;
                     continue;
                 }
                 return false;
@@ -2980,8 +3002,6 @@ fn exits_before(b: &[u8], open: usize, start: usize, loop_body: bool, definite: 
             && b[open + 1..at].trim_ascii_end().last().is_none_or(|c| matches!(c, b';' | b'{' | b'}'))
             && matching(b, open).is_some_and(|close| statement_end(&b[..close], at) < start)
     };
-    let returns =
-        words(b, b"return", open + 1, start).into_iter().any(|at| !one_expression(at, start) && !nested(at, false) && (!definite || always(at)));
     // The arguments of `stringify!` are not evaluated.
     let unevaluated: Vec<(usize, usize)> = calls_at(b, open + 1, start)
         .iter()
@@ -2991,17 +3011,32 @@ fn exits_before(b: &[u8], open: usize, start: usize, loop_body: bool, definite: 
             matching(b, o).map(|c| (o, c))
         })
         .collect();
+    let evaluated = |at: usize| !unevaluated.iter().any(|&(o, c)| o < at && at < c);
+    let returns = words(b, b"return", open + 1, start)
+        .into_iter()
+        .any(|at| evaluated(at) && !one_expression(at, start) && !nested(at, false) && (!definite || always(at)));
+    // A `?` follows an operand: a name, a call or index, or a block expression (`{ prepare() }?`).
     let tries = !definite
         && (open + 2..start).any(|i| {
             b[i] == b'?'
-                && !unevaluated.iter().any(|&(o, c)| o < i && i < c)
-                && (open + 1..i).rev().find(|&p| !b[p].is_ascii_whitespace()).is_some_and(|p| is_ident(b[p]) || matches!(b[p], b')' | b']'))
+                && evaluated(i)
+                && (open + 1..i).rev().find(|&p| !b[p].is_ascii_whitespace()).is_some_and(|p| {
+                    is_ident(b[p])
+                        || matches!(b[p], b')' | b']')
+                        // A block operand that is the body of an expression closure
+                        // (`|| { … }?`) leaves only that closure.
+                        || (b[p] == b'}'
+                            && (open + 1..p)
+                                .rev()
+                                .find(|&o| b[o] == b'{' && matching(b, o) == Some(p))
+                                .is_some_and(|o| !in_expression_closure(o)))
+                })
                 && !nested(i, false)
         });
     let loops = loop_body
         && [b"break".as_slice(), b"continue"]
             .iter()
-            .any(|kw| words(b, kw, open + 1, start).into_iter().any(|at| !nested(at, true) && (!definite || always(at))));
+            .any(|kw| words(b, kw, open + 1, start).into_iter().any(|at| evaluated(at) && !nested(at, true) && (!definite || always(at))));
     if loop_body { loops } else { returns || tries }
 }
 
@@ -11133,6 +11168,50 @@ mod tests {
             census("block_on(async { let _ = stringify!(prepare() ?); app.run(c); }); assert!(menu(c).is_some());"),
             [],
             "a ? inside stringify! is not evaluated"
+        );
+        assert_eq!(
+            census("block_on(async { let _ = stringify!(return); app.run(c); }); assert!(menu(c).is_some());"),
+            [],
+            "a return inside stringify! is not evaluated"
+        );
+        assert_eq!(
+            census("for _ in [1] { let _ = stringify!(continue); app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a continue inside stringify! does not skip the call in a nested for body"
+        );
+        assert_eq!(
+            census("block_on(async { return; let _ = stringify!(x); app.run(c); }); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a return outside stringify! still leaves the block"
+        );
+        assert_eq!(
+            census("block_on(async { { prepare() }?; app.run(c); Ok(()) }); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a ? after a block expression can leave a polled async block"
+        );
+        assert_eq!(
+            census("block_on(async { let _f = || { Some(Some(())) }?; app.run(c); }); assert!(menu(c).is_some());"),
+            [],
+            "a ? after the block body of an expression closure leaves only that closure"
+        );
+        assert_eq!(
+            census("let _ = stringify!(app.run(c)); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a call inside stringify! does not run, so it does not feed the entry"
+        );
+        assert_eq!(
+            census(
+                "let mut input = c; let mut reset = || { input = fallback(); }; false && ready || { reset(); true }; app.run(input); assert!(menu(c).is_some());"
+            ),
+            [(2, "census")],
+            "a literal false left of && guards only its own operand, not the || alternative"
+        );
+        assert_eq!(
+            census(
+                "let mut input = c; let mut reset = || { input = fallback(); }; false && (ready || { reset(); true }); app.run(input); assert!(menu(c).is_some());"
+            ),
+            [],
+            "a literal false left of && still guards a group that holds the || alternative"
         );
     }
 
