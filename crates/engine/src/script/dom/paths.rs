@@ -1985,6 +1985,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             None,
             named(vec![
                 ("typename", get(l, items_typename), typed("string")),
+                ("toString", super::class_text("PathItems"), returns("string", &[])),
                 ("length", get(l, items_length), typed("number")),
                 ("parent", get(l, items_parent), typed("*")),
                 ("index", method(l, items_index), returns("PathItem", &[("itemKey", "*")])),
@@ -2004,7 +2005,6 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                     method(l, items_star),
                     returns("PathItem", &with(&center, &[("innerRadius", "number"), ("points", "number"), ("reversed", "boolean")])),
                 ),
-                ("toString", class_text("PathItems"), returns("string", &[])),
             ]),
             Some(super::function(l, items_at)),
         ),

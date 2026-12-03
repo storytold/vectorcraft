@@ -18,7 +18,8 @@
 //!
 //! Collections are counted from 0, and `pageItems` lists art topmost first, as
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/CMYKColor/> reads the frontmost path as
-//! `pathItems[0]`. A collection read with a name, `pageItems["name"]`, gives the object `getByName`
+//! `pathItems[0]`; the `layers` module gives the order of a layer's, a group's and a compound
+//! path's lists. A collection read with a name, `pageItems["name"]`, gives the object `getByName`
 //! gives, and a script may name the application's members without `app.`, as
 //! <https://ai-scripting.docsforadobe.dev/scriptingJavascript/objectReferences/> describes; here
 //! that holds for `activeDocument`, `documents` and `selection`. `documents[0]` is the active
@@ -100,6 +101,7 @@ use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
 mod clipboard;
 mod images;
+pub(super) mod layers;
 mod matrix;
 pub mod preferences;
 mod print;
@@ -125,7 +127,6 @@ pub(super) fn after_command(h: &Host, before: Option<(u64, Vec<crate::doc::DataS
 
 mod colors;
 mod defaults;
-pub(super) mod layers;
 mod paths;
 
 #[cfg(test)]
@@ -186,6 +187,14 @@ pub(super) enum Coords {
 const DOCUMENT_COORDS: &str = "CoordinateSystem.DOCUMENTCOORDINATESYSTEM";
 const ARTBOARD_COORDS: &str = "CoordinateSystem.ARTBOARDCOORDINATESYSTEM";
 
+#[cfg(test)]
+thread_local! {
+    /// How many nodes the layer lists of `Layers` objects have looked at on this thread.
+    pub(crate) static LAYER_SCANS: Cell<u64> = const { Cell::new(0) };
+    /// How many lists of art the art collections have built on this thread.
+    pub(crate) static ART_SCANS: Cell<u64> = const { Cell::new(0) };
+}
+
 /// What the object model keeps for one run: its coordinate system, the lists of page items and the
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
@@ -240,8 +249,13 @@ pub(super) struct State {
     layer_lists: RefCell<Vec<layers::LayerList>>,
     /// The uids of the documents whose active artboard `setActiveArtboardIndex` changed.
     pub(super) active_artboards: RefCell<Vec<u64>>,
+    /// Each document's uid and revert generation when `setActiveArtboardIndex` last chose it.
+    pub(super) chosen_artboards: RefCell<Vec<(u64, u64)>>,
     /// Each open document's uid and the index of its active artboard when the run started.
     pub(super) boards_at_start: Vec<(u64, usize)>,
+    /// Each document made during the run whose active artboard `setActiveArtboardIndex` chose,
+    /// with the index it chose the first time.
+    pub(super) boards_chosen_in_new: RefCell<Vec<(u64, usize)>>,
     /// `app.userInteractionLevel` ([`save_open`]).
     save_options: save_open::State,
     /// The print option objects ([`print`]).
@@ -259,8 +273,7 @@ pub(super) struct State {
 }
 
 impl State {
-    /// The state of a run that starts with the documents `docs` open and whose heap is
-    /// `heap_bytes`.
+    /// The state of a run that starts with the documents `docs` open and whose heap is `heap_bytes`.
     pub(super) fn new(docs: &[DocState], heap_bytes: usize) -> Self {
         Self { boards_at_start: docs.iter().map(|st| (st.uid, active_artboard(st))).collect(), preset_limit: heap_bytes as u64, ..Self::default() }
     }
@@ -2307,6 +2320,10 @@ fn items_typename(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn items_to_string(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a) {
+        layers::scoped_typename(h, a)?;
+        return Ok(text("[PageItems]"));
+    }
     items_doc(h, a)?;
     Ok(text("[PageItems]"))
 }
@@ -2601,8 +2618,14 @@ fn item_set_locked(h: &Host, a: &[Data]) -> Answer {
     set_props(h, a, |n| n.locked == locked, json!({"locked": locked}))
 }
 
+/// The percentage a page item's or a layer's `opacity` reports for `opacity`, rounded to four
+/// decimals.
+fn reported_opacity(opacity: f32) -> f64 {
+    (f64::from(opacity) * 100.0 * 1e4).round() / 1e4
+}
+
 fn item_opacity(h: &Host, a: &[Data]) -> Answer {
-    read_item(h, a, |_, n| Ok(num((f64::from(n.opacity) * 100.0 * 1e4).round() / 1e4)))
+    read_item(h, a, |_, n| Ok(num(reported_opacity(n.opacity))))
 }
 
 fn item_set_opacity(h: &Host, a: &[Data]) -> Answer {
@@ -2619,7 +2642,7 @@ fn item_set_opacity(h: &Host, a: &[Data]) -> Answer {
     let (now, keeps_other) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         // Only the exact number the getter reports counts as the same opacity.
-        let now = d.node(item.id).map(|n| f64::from(n.opacity) * 100.0).filter(|now| (now * 1e4).round() / 1e4 == v);
+        let now = d.node(item.id).filter(|n| reported_opacity(n.opacity) == v).map(|n| f64::from(n.opacity) * 100.0);
         let keeps_other =
             crate::cmd::graph::series_object_opacity_differs(d, &[item.id]) || crate::cmd::graph::label_object_opacity_differs(d, &[item.id]);
         (now, keeps_other)
@@ -3624,19 +3647,18 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.push(class("PageItem", None, page_item, None));
     let own = |c: &&&str| **c == "TextFrame" || images::CLASSES.contains(c) || tracing::CLASSES.contains(c);
     classes.extend(ITEM_CLASSES.iter().filter(|c| !own(c)).map(|c| {
-        let mut members = variables::item_members(l, c);
+        let mut members = layers::members(c, l);
+        members.extend(variables::item_members(l, c));
         if *c == "PathItem" {
             members.extend(paths::path_item_members(l));
-        } else {
-            members.extend(layers::members(c, l));
         }
         class(c, Some("PageItem"), members, None)
     }));
-    classes.extend(layers::classes(l));
     classes.extend(paths::classes(l));
     classes.extend(colors::classes(l));
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));
+    classes.extend(layers::classes(l));
     classes.extend(images::classes(l));
     tracing::add_trace(&mut classes, l);
     classes.extend(tracing::classes(l));
