@@ -3105,3 +3105,28 @@ fn pixel_snapping_options_read_set_and_reset() {
     s.execute("prefs.reset", &json!({})).unwrap();
     assert_eq!(s.execute("view.snapToPixel.options", &json!({})).unwrap(), all);
 }
+
+/// User Interface › Tool Icons is Classic by default and in preferences saved before it existed. Current,
+/// once set, is saved and read back by a new session; a value that is neither is refused and changes nothing.
+#[test]
+fn tool_icons_default_to_classic_and_current_survives_a_restart() {
+    assert_eq!(Prefs::default().ui_tool_icons, "classic");
+    let older: Prefs = serde_json::from_value(json!({"keyboardIncrement": 4})).unwrap();
+    assert_eq!(older.ui_tool_icons, "classic");
+
+    let mut first = Session::new();
+    assert_eq!(first.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("classic"));
+    for bad in [json!("modern"), json!(""), json!(true), json!(1)] {
+        assert!(first.execute("prefs.set", &json!({"key": "uiToolIcons", "value": bad})).is_err(), "{bad}");
+        assert_eq!(first.prefs.ui_tool_icons, "classic", "{bad} left the preference as it was");
+    }
+    first.execute("prefs.set", &json!({"key": "uiToolIcons", "value": "current"})).unwrap();
+    let saved = first.prefs.to_json();
+    assert_eq!(saved["uiToolIcons"], "current");
+
+    let mut restarted = Session::new();
+    restarted.apply_prefs(serde_json::from_value(saved).unwrap());
+    assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("current"));
+    restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+    assert_eq!(restarted.prefs.ui_tool_icons, "classic");
+}

@@ -26,6 +26,7 @@ pub struct VisibleFace {
     pub illumination: [f64; 3],
     pub light_gradient: Option<crate::LightGradient>,
     pub rgb_gradient: Option<crate::RgbGradient>,
+    pub highlight: Option<crate::Highlight>,
 }
 
 struct Polygon {
@@ -273,6 +274,7 @@ pub fn visible_faces(faces: &[Face]) -> Result<Vec<VisibleFace>, String> {
             illumination: face.illumination,
             light_gradient: face.light_gradient,
             rgb_gradient: face.rgb_gradient,
+            highlight: face.highlight,
         });
         // A completely covered face need not occupy the grid. Its coverage already belongs
         // to nearer faces; this keeps repeated overlapping surfaces bounded in practice.
@@ -302,6 +304,7 @@ mod tests {
             illumination: [brightness; 3],
             light_gradient: None,
             rgb_gradient: None,
+            highlight: None,
             outline: None,
             cap: false,
             visibility_pieces: None,

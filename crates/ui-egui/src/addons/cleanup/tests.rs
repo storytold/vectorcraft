@@ -3,6 +3,7 @@ use vectorcraft_engine::Session;
 
 use super::{check, current, fix};
 use crate::VectorcraftApp;
+use crate::tests::panel_harness::Panel;
 
 /// An app with a rectangle and a stray point (a path of one anchor), nothing selected.
 fn app() -> VectorcraftApp {
@@ -45,4 +46,53 @@ fn a_fix_with_no_results_does_nothing() {
     fix(&mut app, vec!["strayPoints".into()]);
     assert!(app.addon_panels.cleanup.is_none());
     assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "nothing was fixed without a check");
+}
+
+#[test]
+fn a_selected_rows_menu_shows_its_own_artwork_and_fixes_the_whole_selection() {
+    let mut app = app();
+    let outside = app.run("shape.rectangle", json!({"x": 500, "y": 500, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.none", json!({})).unwrap();
+    check(&mut app, None);
+    let mut panel = Panel::new(app, super::show);
+    panel.click("Off-Artboard Art");
+    panel.click_with("Stray Points", egui::Modifiers::SHIFT);
+    panel.secondary_click("Off-Artboard Art");
+    panel.click_menu_item("Show Affected Artwork");
+    assert_eq!(panel.app().session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(outside)]);
+    panel.secondary_click("Off-Artboard Art");
+    panel.click_menu_item("Fix Selected");
+    assert!(current(&panel.app()).unwrap().rows.is_empty(), "both findings were fixed");
+}
+
+#[test]
+fn opening_the_menu_on_an_unselected_row_fixes_only_that_finding() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 500, "y": 500, "width": 20, "height": 20})).unwrap();
+    check(&mut app, Some("document"));
+    let mut panel = Panel::new(app, super::show);
+    panel.click("Stray Points");
+    panel.secondary_click("Off-Artboard Art");
+    panel.click_menu_item("Fix Selected");
+    let app = panel.app();
+    let remaining = &current(&app).unwrap().rows;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].0, "strayPoints");
+}
+
+#[test]
+fn dismissing_the_keyboard_menu_returns_focus_to_the_finding() {
+    let mut app = app();
+    check(&mut app, None);
+    let mut panel = Panel::new(app, super::show);
+    panel.focus("Stray Points");
+    panel.key(egui::Key::F10, egui::Modifiers::SHIFT);
+    panel.frame();
+    panel.frame();
+    assert!(panel.focused("Show Affected Artwork"));
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.frame();
+    panel.frame();
+    assert!(panel.focused("Stray Points"));
+    assert!(!panel.shows("Show Affected Artwork"));
 }
