@@ -6930,7 +6930,7 @@ before an excluded row or one that removes the color, as `recolor.apply` maps th
 a row's new color, takes that row's new color (its own color when the row is
 excluded), so art linked to the swatch takes the color its row shows, and every other swatch keeps its color. A row whose color was removed (`to: null`) and is not excluded
 removes its swatch, and the colors added on the Edit tab follow the group's other colors, as at OK. After a `save` with art, the rows' new colors take the Global
-Adjust and it goes back to 0%; when the save recolored linked art, the rows are read from the art again and a row with a
+Adjust and it goes back to 0% (an excluded row keeps its new color, swatch and tint); when the save recolored linked art, the rows are read from the art again and a row with a
 color the save gave the art is excluded, also when other art has that color, since a row recolors every use of its
 colors alike. Until the rows or the Global Adjust change, OK changes the saved group only by the name
 in `groupName`. `save` and `delete` with no group selected answer `` missing `group` ``. `save` on a group with a

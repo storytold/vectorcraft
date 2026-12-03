@@ -64,7 +64,8 @@
 //! Swatches panel shows. When the art has colors of the group, Save Changes keeps the group's
 //! swatches in order: a swatch whose color a row lists takes that row's new color (its own color
 //! when the row is excluded), and every other swatch keeps its color. After a save with art the
-//! rows' new colors take the Global Adjust, which goes back to 0%. When the save recolors art
+//! rows' new colors take the Global Adjust, which goes back to 0%; an excluded row keeps its new
+//! color, swatch and tint. When the save recolors art
 //! linked to the group's global swatches, the rows are read from the art again (a color the save
 //! gave the art is excluded, and a color the art had before keeps its row's new color). Until the
 //! rows or the Global Adjust change, OK changes the saved group only by its name. After a Delete
@@ -931,7 +932,8 @@ fn bake_adjust(app: &VectorcraftApp, d: &mut Fields) {
     }
     let mut rs = rows(d);
     let suppresses_links = d.str("limitTo").is_empty();
-    for r in &mut rs {
+    // An excluded row recolors no art, so it keeps its new color, swatch and tint.
+    for r in rs.iter_mut().filter(|r| !excluded(r)) {
         if to_color(r).is_some()
             && let Some(c) = group_colors(app, d, std::iter::once(&*r)).into_iter().next()
         {
@@ -4942,6 +4944,21 @@ mod tests {
         assert_ne!(new_shown(&app, &d, &links, &row), red);
         row["exclude"] = json!(true);
         assert_eq!(new_shown(&app, &d, &links, &row), red);
+    }
+
+    /// Save Changes bakes the Global Adjust into the rows that recolor art only: an excluded row
+    /// keeps its new color, its picked swatch and its tint.
+    #[test]
+    fn baking_the_global_adjust_leaves_excluded_rows_as_they_are() {
+        let app = app(100);
+        let row = json!({"from": ["rgb 128 128 128"], "to": "cmyk 0 100 0 0", "swatch": {"name": "Ink", "library": "document"}, "tint": 40.0, "exclude": true});
+        let mut d = Fields::new(
+            json!({"globalAdjust": {"brightness": -50}, "limitTo": "", "rows": [row.clone(), {"from": ["rgb 255 0 0"], "to": "rgb 255 0 0"}]}),
+        );
+        bake_adjust(&app, &mut d);
+        let rs = super::rows(&d);
+        assert_eq!(rs[0], row, "the excluded row is unchanged: {}", rs[0]);
+        assert_ne!(rs[1]["to"], json!("rgb 255 0 0"), "the other row takes the adjustment: {}", rs[1]);
     }
 
     /// A row picked from a global process swatch shows the swatch's own color, which the art takes,
