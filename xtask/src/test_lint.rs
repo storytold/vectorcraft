@@ -5931,6 +5931,8 @@ fn screaming_or_camel(name: &str) -> bool {
 fn inert(op: &str, local: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
     let b = op.as_bytes();
     let mut reads_local = false;
+    // Where the path that ends at the current name starts: `Vec` in `Vec::<u8>::new`.
+    let mut path_start = 0;
     let mut i = 0;
     while i < b.len() {
         if !is_ident(b[i]) || b[i].is_ascii_digit() || (i > 0 && is_ident(b[i - 1])) {
@@ -5949,6 +5951,9 @@ fn inert(op: &str, local: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
         let after = &op[rest..];
         let method = op[..i].ends_with('.') && !op[..i].ends_with("..");
         let path_tail = op[..i].ends_with("::");
+        if !path_tail {
+            path_start = i;
+        }
         if method {
             if after.starts_with('(') && !FIXTURE_READS.contains(&name) {
                 return None;
@@ -5962,7 +5967,7 @@ fn inert(op: &str, local: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
         } else if after.starts_with('(') {
             let builder = ["Some", "Ok", "Err"].contains(&name)
                 || (path_tail && {
-                    let path = without_turbofish(&op[..end]);
+                    let path = without_turbofish(&op[path_start..end]);
                     ["Box::new", "String::from", "Vec::new"].iter().any(|p| path.ends_with(p))
                 })
                 || (!path_tail && screaming_or_camel(name));
@@ -9007,6 +9012,8 @@ mod tests {
     fn echoes_read_through_turbofish_arguments() {
         let empty = "#[test]\nfn t() {\n    assert_eq!(Vec::<Amount>::new(), EXPECTED);\n}\n";
         assert_eq!(only("constant-echo", empty), [(2, "constant-echo")], "a builder with a turbofish");
+        let later = "#[test]\nfn t() {\n    assert_eq!(vec![Box::new(1), std::vec::Vec::<u8>::new()], EXPECTED);\n}\n";
+        assert_eq!(only("constant-echo", later), [(2, "constant-echo")], "a builder path after other elements");
         let ok = "#[test]\nfn t() {\n    assert_eq!(Ok::<_, String>(1), Ok(1));\n}\n";
         assert_eq!(only("constant-echo", ok), [(2, "constant-echo")], "a variant with a turbofish");
         let call = "#[test]\nfn t() {\n    assert_eq!(parse::<u8>(\"1\"), 1);\n}\n";
