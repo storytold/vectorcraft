@@ -3642,7 +3642,11 @@ through `$`:
   radius = 50, innerRadius = 20, points = 5, reversed?)`, which run `shape.rectangle`, `path.create`,
   `shape.ellipse`, `shape.polygon` and `shape.star` (and `path.reverse` for `reversed`) and paint the new path as new
   art is painted. `add()` and the shape creators put the new path on top of the active layer whatever the drawing
-  mode, which stays as it was. These creation commands take `onLayer: layerId` to draw normally on that layer and
+  mode, which stays as it was. For ordinary layer placement, when the active layer is locked or hidden, the new
+  path goes on the topmost shown, unlocked layer. While an opacity mask, pattern or symbol is being edited, the
+  new path goes on that editing layer, and the call throws and makes no path when that layer is locked or hidden.
+  The call also throws and makes no path when the document has layers and every one is locked or hidden.
+  These creation commands take `onLayer: layerId` to draw normally on that layer and
   record this placement for replay. A null `onLayer` draws normally on the active layer.
   A `PathItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item
   members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
