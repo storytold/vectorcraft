@@ -118,6 +118,9 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if any(|k| matches!(k, NodeKind::Compound { .. })) {
             v.push(c("Release Compound Path", "object.compoundPath.release"));
         }
+        if vectorcraft_engine::can_create_outlines(&app.session) {
+            v.push(c("Create Outlines", "type.createOutlines"));
+        }
         // The paragraphs of the selected type, or those the Type tool's selection touches.
         if crate::panels::character::text_style(app).is_some() {
             v.push(sub("Bullets and Numbering", vec![c("Apply Bullets", "type.applyBullets"), c("Apply Numbers", "type.applyNumbers")]));
@@ -298,6 +301,25 @@ fn prune(app: &VectorcraftApp, mut items: Vec<Node>) -> Vec<Node> {
     retain_runnable(app, &mut items);
     tidy(&mut items);
     items
+}
+
+/// Gives each item of `items` (and of its submenus, at every depth) the label the menus draw for it
+/// ([`super::shown_label`]): Undo and Redo name the step, as the Edit menu does. The English label stays for the
+/// item's letter.
+pub(crate) fn shown_labels(app: &VectorcraftApp, items: &mut [Node]) {
+    for n in items {
+        match n {
+            Node::Item(i) => {
+                let shown = super::shown_label(app, &i.command.id, &i.command.params, &i.label);
+                if shown != i.label {
+                    i.english.get_or_insert_with(|| i.label.clone());
+                    i.label = shown;
+                }
+            }
+            Node::Submenu { children, .. } => shown_labels(app, children),
+            _ => {}
+        }
+    }
 }
 
 /// Drops the items of `items` (and of its submenus, at every depth) whose command can't run now.

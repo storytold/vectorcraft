@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_geom::{Rect, shapes};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
@@ -145,6 +145,56 @@ fn an_alpha_soft_mask_of_an_image_uses_the_images_alpha() {
 #[test]
 fn a_luminosity_soft_mask_of_an_image_keeps_the_images_colour() {
     assert_eq!(mask_image_pixels("Luminosity"), [[0, 0, 0, 255], [0, 0, 0, 0]]);
+}
+
+/// Whether PNG `png` stores its pixels at the fastest level a zlib header names (RFC 1950 §2.2,
+/// FLEVEL 0).
+fn fastest_png(png: &[u8]) -> bool {
+    let mut at = 8;
+    while let (Some(len), Some(kind)) = (png.get(at..at + 4), png.get(at + 4..at + 8)) {
+        if kind == b"IDAT" {
+            return png.get(at + 9).is_some_and(|flg| flg >> 6 == 0);
+        }
+        at += 12 + u32::from_be_bytes(len.try_into().unwrap()) as usize;
+    }
+    panic!("a PNG with image data: {png:?}");
+}
+
+/// Images come in as PNGs written with fast compression, which keeps a file with large images
+/// quick to open: an RGB image with a soft mask, the soft mask of a CMYK image as its opacity
+/// mask, a gray image and an image mask painted in a color.
+#[test]
+fn imported_images_are_stored_with_fast_compression() {
+    let g = first_extra(1);
+    let image = |space: &str, data: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /{space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /SMask {} 0 R",
+                g + 4
+            ),
+            data,
+        )
+    };
+    let rgb = image("DeviceRGB", "FF000000FF00>");
+    let cmyk = image("DeviceCMYK", "0A141E28 00667F08>");
+    let gray =
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode", "2080>");
+    let stencil = stream("/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /BitsPerComponent 1 /Filter /ASCIIHexDecode", "F0>");
+    let smask =
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode", "FF40>");
+    let bytes = one_page(
+        "q 40 0 0 40 0 0 cm /Im0 Do Q q 40 0 0 40 50 0 cm /Im1 Do Q q 40 0 0 40 0 50 cm /Im2 Do Q 0 0 1 rg q 40 0 0 40 50 50 cm /Im3 Do Q",
+        &format!("/XObject << /Im0 {g} 0 R /Im1 {} 0 R /Im2 {} 0 R /Im3 {} 0 R >>", g + 1, g + 2, g + 3),
+        &[&rgb, &cmyk, &gray, &stencil, &smask],
+    );
+    let d = open(&bytes);
+    let masks = all(&d).iter().filter(|n| n.extras().mask.is_some()).count();
+    assert_eq!(masks, 1, "the CMYK image's soft mask as an opacity mask");
+    let pngs: Vec<&ImageBlob> = d.images.values().filter(|b| b.mime == "image/png").collect();
+    assert_eq!(pngs.len(), 4, "the RGB image, the CMYK image's mask, the gray image and the image mask: {:?}", d.images.keys());
+    for b in pngs {
+        assert!(fastest_png(&b.bytes), "{:?}", &b.bytes[..b.bytes.len().min(48)]);
+    }
 }
 
 #[test]
@@ -505,6 +555,39 @@ fn a_form_drawn_many_times_reads_its_font_resources_once() {
     let walk = crate::import_scan::walk_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream());
     assert_eq!(walk.font_dicts.len(), 1);
     assert_eq!(walk.fonts.len(), 1);
+}
+
+/// Inline images with the same dictionary but other samples come in with their own pixels: the
+/// stencil glyphs of a Type 3 font (#9247) and raster images on the page.
+#[test]
+fn inline_images_with_the_same_dictionary_keep_their_own_pixels() {
+    let n = first_extra(1);
+    let glyph = |hex: &str| {
+        stream("", &format!("1000 0 0 0 1000 1000 d1 q 1000 0 0 1000 0 0 cm BI /IM true /W 8 /H 8 /BPC 1 /D [1 0] /F /AHx ID\n{hex}>\nEI Q"))
+    };
+    let objects = [
+        format!(
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {} 0 R /b {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [1000 1000] /Resources << >> >>",
+            n + 1,
+            n + 2
+        ),
+        glyph("1818181818181818"),
+        glyph("000000FFFF000000"),
+    ];
+    let raster = |hex: &str| format!("q 10 0 0 10 0 0 cm BI /W 2 /H 1 /CS /RGB /BPC 8 /F /AHx ID\n{hex}>\nEI Q ");
+    let content = format!("BT /T3 24 Tf 10 30 Td (ab) Tj ET {}{}", raster("FF000000FF00"), raster("0000FFFFFFFF"));
+    let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let d = open(&one_page(&content, &format!("/Font << /T3 {n} 0 R >>"), &extra));
+    let blobs: Vec<Arc<Vec<u8>>> = all(&d)
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Image(im) => Some(d.images[&im.key].bytes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blobs.len(), 4, "two glyphs and two raster images");
+    let distinct: std::collections::HashSet<&Arc<Vec<u8>>> = blobs.iter().collect();
+    assert_eq!(distinct.len(), blobs.len(), "each image has its own pixels");
 }
 
 /// A Type 3 font that every page lists in a font dictionary of its own, and a form lists in its

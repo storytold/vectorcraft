@@ -88,7 +88,7 @@ impl Outcome for CellOutput {
     }
 }
 
-/// A row's target circle: a ring, doubled while the row is targeted, with a dot when it has an
+/// A row's target circle: a ring, doubled while the row is targeted, with a diamond when it has an
 /// appearance or transparency of its own ([`target_marks`]).
 #[derive(Component, Props)]
 #[component(sample = TargetCircle::sample)]
@@ -107,7 +107,13 @@ pub(super) struct TargetCircle {
 
 impl TargetCircle {
     fn new(document: (u64, u64), id: NodeId, targeted: bool, styled: bool) -> Self {
-        Self { common: Common::new(), document, id, targeted, styled, held: false, pick: None }
+        let state = match (targeted, styled) {
+            (true, true) => tl!("Target appearance: targeted, additional appearance or transparency"),
+            (true, false) => tl!("Target appearance: targeted, basic appearance"),
+            (false, true) => tl!("Target appearance: not targeted, additional appearance or transparency"),
+            (false, false) => tl!("Target appearance: not targeted, basic appearance"),
+        };
+        Self { common: Common::new(), document, id, targeted, styled, held: false, pick: None }.tooltip(state).description(state).selected(targeted)
     }
 
     /// A targeted circle with an appearance, for the suite.
@@ -186,12 +192,13 @@ impl Component for TargetCircle {
         let draw = ui.draw();
         let (ring, width) = if self.held { (cx.style.accent, StrokeWidth::Medium) } else { (cx.style.ink, StrokeWidth::Thin) };
         draw.stroke(&PaintShape::Circle(center, TARGET_RADIUS), width, ring);
-        let (inner, dot) = target_marks(self.targeted, self.styled);
+        let (inner, mark) = target_marks(self.targeted, self.styled);
         if let Some(radius) = inner {
             draw.stroke(&PaintShape::Circle(center, radius), StrokeWidth::Thin, cx.style.ink);
         }
-        if let Some(radius) = dot {
-            draw.fill(&PaintShape::Circle(center, radius), cx.style.ink);
+        if let Some(radius) = mark {
+            let points = vec![center - vec2(0.0, radius), center + vec2(radius, 0.0), center + vec2(0.0, radius), center - vec2(radius, 0.0)];
+            draw.stroke(&PaintShape::Polygon(points), StrokeWidth::Thin, cx.style.ink);
         }
     }
 
@@ -357,15 +364,11 @@ impl Component for Cells {
 
 /// The marks of node row `n`'s selection square in the panel over `tree`: whether it shows the
 /// full-sized square (the row is selected, or it is a layer or sublayer whose visible, unlocked art
-/// is all selected), and whether it shows the small one (it holds selected art otherwise).
+/// is all selected), and whether it shows the small one (it holds selected art otherwise). It reads
+/// the nodes that hold selected art from the rows, which list them once per revision.
 pub(super) fn square_marks(tree: &DocLayers<'_>, n: &Node) -> (bool, bool) {
     let full = tree.is_selected(n.id) || tree.is_full(n.id);
-    let holds = !full && {
-        let mut any = false;
-        n.walk(&mut |c| any |= c.id != n.id && tree.is_selected(c.id));
-        any
-    };
-    (full, holds)
+    (full, !full && tree.holds_selected(n.id))
 }
 
 /// The cells of row `row` (shown as `info`) of the panel over `tree`.

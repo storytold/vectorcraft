@@ -13,6 +13,7 @@ use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, S
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::list::{Finding, FindingsList, FindingsWords, ListRow, Severity};
+use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::frame::clock;
@@ -30,6 +31,8 @@ const RECHECK: f64 = 2.0;
 pub(crate) struct PreflightPanel {
     pub(crate) options: Options,
     pub(crate) cache: Cache,
+    /// The document and finding for the open row menu. Report positions can change on recheck.
+    menu: Option<(u64, Value)>,
 }
 
 /// What the user chose to check.
@@ -213,6 +216,15 @@ fn heading_row<'r>(check: &Value, pending: &'r Pending) -> ListRow<'r> {
     row
 }
 
+fn link_action(finding: &Value) -> Option<(&str, &'static str, u64)> {
+    let id = finding["sourceId"].as_u64()?;
+    match finding["code"].as_str()? {
+        "missingLink" => Some((tl!("Relink…"), "ui.relinkDialog", id)),
+        "modifiedLink" => Some((tl!("Update Link"), "links.update", id)),
+        _ => None,
+    }
+}
+
 /// The row of one finding, with the button that repairs a link under it.
 fn finding_row<'r>(key: u64, finding: &Value, words: &FindingsWords, pending: &'r Pending) -> ListRow<'r> {
     let code = finding["code"].as_str().unwrap_or_default();
@@ -221,14 +233,9 @@ fn finding_row<'r>(key: u64, finding: &Value, words: &FindingsWords, pending: &'
         let values = ppi.iter().filter_map(Value::as_f64).map(|n| format!("{n:.0}")).collect::<Vec<_>>();
         detail = format!("{detail}; {}", effective_ppi_line(&values));
     }
-    let row = Finding::new(key, Severity::Warning, finding["name"].as_str().unwrap_or_default()).detail(detail).row(words);
-    let action = match code {
-        "missingLink" => Some((tl!("Relink…"), "ui.relinkDialog")),
-        "modifiedLink" => Some((tl!("Update Link"), "links.update")),
-        _ => None,
-    };
-    match (action, finding["sourceId"].as_u64()) {
-        (Some((label, command)), Some(id)) => row.below(Button::new(label.to_owned()), move |out| {
+    let row = Finding::new(key, Severity::Warning, finding["name"].as_str().unwrap_or_default()).detail(detail).row(words).row_menu();
+    match link_action(finding) {
+        Some((label, command, id)) => row.below(Button::new(label.to_owned()), move |out| {
             if out.clicks == 1 {
                 pending.borrow_mut().push((command, json!({ "ids": [id] })));
             }
@@ -280,42 +287,73 @@ fn options(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    if app.session.active().is_none() {
+    let Some(document) = app.session.active().map(|st| st.uid) else {
+        app.ui.preflight_panel.menu = None;
         Notice::new(Tone::Neutral, tl!("Open a document to check it before delivery.").to_owned())
             .title(tl!("Production Preflight").to_owned())
             .layout(NoticeLayout::Centred)
             .show(ui);
         return;
-    }
+    };
     let force = options(app, ui);
     Divider::horizontal().show(ui);
     if app.session.active().is_some_and(|st| st.interaction.is_some()) || app.session.tool_busy() {
+        app.ui.preflight_panel.menu = None;
         Notice::new(Tone::Neutral, tl!("Preflight updates when the edit finishes.").to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
     let cache = cached(app, ui, force);
     if let Some(error) = cache.error {
+        app.ui.preflight_panel.menu = None;
         Notice::new(Tone::Bad, crate::i18n::msg(&error)).title(tl!("Preflight could not complete").to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
-    results(app, ui, &cache.report);
+    results(app, ui, document, &cache.report);
 }
 
-fn results(app: &mut VectorcraftApp, ui: &mut Ui, report: &Value) {
+fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value) {
     let rows = PreflightRows::new(report);
     let pending = Pending::default();
-    let out = FindingsList::new(tl!("Findings")).show_items(ui, &rows, &mut |key, icx| match rows.entries.get(*key as usize) {
+    let list = FindingsList::new(tl!("Findings")).id(ui.scope_id().with(("preflight-findings", document)));
+    let out = list.show_items(ui, &rows, &mut |key, icx| match rows.entries.get(*key as usize) {
         Some(Entry_::Heading(c)) => heading_row(&rows.checks[*c], &pending),
         Some(Entry_::Finding(f)) => finding_row(*key, &rows.findings[*f], &icx.words::<FindingsWords>(), &pending),
         None => ListRow::new(String::new()),
     });
     let mut located = None;
+    let finding_at = |key: u64| match rows.entries.get(rows.index_of(&key)?)? {
+        Entry_::Finding(f) => rows.findings.get(*f),
+        Entry_::Heading(_) => None,
+    };
+    let menu = &mut app.ui.preflight_panel.menu;
     for event in out.events {
-        if let CollectionEvent::Activate(key) = event
-            && let Some(Entry_::Finding(f)) = usize::try_from(key).ok().and_then(|at| rows.entries.get(at))
-        {
-            located = rows.findings.get(*f);
+        match event {
+            CollectionEvent::ContextMenu(request) => *menu = finding_at(request.key).map(|f| (document, f.clone())),
+            CollectionEvent::Activate(key) => located = finding_at(key),
+            _ => {}
         }
+    }
+    // Resolve the captured finding in the current report even if another row now occupies its old slot.
+    let target = menu.as_ref().filter(|(uid, _)| *uid == document).and_then(|(_, saved)| rows.findings.iter().find(|f| *f == saved));
+    if let Some(finding) = target {
+        let shown = Menu::context(tl!("Findings"), &out.response).show(ui, |ui, _| {
+            if MenuItem::new(tl!("Select and Zoom")).show(ui).ran {
+                located = Some(finding);
+            }
+            if finding["kind"] == "fonts" && MenuItem::new(tl!("Find Font…")).show(ui).ran {
+                pending.borrow_mut().push(("type.findFont", json!({})));
+            }
+            if let Some((label, command, id)) = link_action(finding)
+                && MenuItem::new(label.to_owned()).show(ui).ran
+            {
+                pending.borrow_mut().push((command, json!({ "ids": [id] })));
+            }
+        });
+        if shown.output.closed.is_some() || located.is_some() || !pending.borrow().is_empty() {
+            *menu = None;
+        }
+    } else {
+        *menu = None;
     }
     if let Some(finding) = located {
         locate(app, finding);

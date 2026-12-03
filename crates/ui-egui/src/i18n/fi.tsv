@@ -2152,6 +2152,7 @@ digits	Malayalam	Malajalam
 	Fail	Ei läpäise
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2:n vähimmäiskontrastit: tavallinen teksti AA 4.5:1 (1.4.3) ja AAA 7:1 (1.4.6), suuri teksti AA 3:1 ja AAA 4.5:1, grafiikka ja säätimet AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Tausta luetaan valinnan keskeltä.
+	The closest color that passes {level}: click to apply it.	Lähin väri, joka läpäisee tason {level}: käytä sitä napsauttamalla.
 	Local Libraries	Paikalliset kirjastot
 	Add Content	Lisää sisältöä
 	Click to apply to the selected type	Käytä valittuun tekstiin napsauttamalla
@@ -5177,7 +5178,7 @@ imageTrace	Outline	Ääriviiva
 	Do not show this warning again	Älä näytä tätä varoitusta uudelleen
 	Stop the script and undo what it did? Then quit again.	Pysäytetäänkö komentosarja ja kumotaan sen muutokset? Lopeta sitten uudelleen.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Tämä komentosarja on lisännyt hyvin paljon objekteja. Jatketaanko, vai pysäytetäänkö se ja kumotaan sen muutokset?
-@msg	Choose a .js or .jsx script	Valitse .js- tai .jsx-komentosarja
+@msg	Choose a .js, .mjs or .jsx script	Valitse .js-, .mjs- tai .jsx-komentosarja
 @msg	Ran {name}	Suoritettu: {name}
 @msg	The script was stopped and its changes were undone	Komentosarja pysäytettiin ja sen muutokset kumottiin
 @msg	a script is running: stop it or wait for it to finish	komentosarja on käynnissä: pysäytä se tai odota sen valmistumista
@@ -5187,6 +5188,7 @@ imageTrace	Outline	Ääriviiva
 @msg	a drag or an undo group is open; finish it before running a script	vetäminen tai kumousryhmä on kesken; viimeistele se ennen komentosarjan suorittamista
 @msg	the script left a document that cannot be kept	komentosarja jätti asiakirjan, jota ei voi säilyttää
 @msg	the script is no longer in the Scripts folder	komentosarja ei ole enää Scripts-kansiossa
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Komentosarja pyytää poistamaan käytöstä varoituksen, joka näytetään ennen kuin komennolla Tiedosto › Komentosarjat › Muu komentosarja… valittu komentosarja suoritetaan. Myöhemmin valitut komentosarjat suoritettaisiin silloin ilman sitä. Poistetaanko varoitus käytöstä?
 	Some scripts were not listed	Kaikkia komentosarjoja ei ole lueteltu
 	The Scripts folder cannot be read	Scripts-kansiota ei voi lukea
 	Loading scripts…	Ladataan komentosarjoja…
@@ -5349,7 +5351,7 @@ liquify-list-end	{0}, {1}	{0} ja {1}
 @msg	`args` is larger than 1 MiB	`args` on suurempi kuin 1 MiB
 @msg	`path` is empty	`path` on tyhjä
 @msg	`installed` takes a `path`, not a `source`	`installed` ottaa `path`-arvon, ei `source`-arvoa
-@msg	`path` must name a .js or .jsx file	`path` on oltava .js- tai .jsx-tiedosto
+@msg	`path` must name a .js, .mjs or .jsx file	`path` on oltava .js-, .mjs- tai .jsx-tiedosto
 @msg	give exactly one of `path` and `source`	anna tasan yksi arvoista `path` ja `source`
 @msg	Running a script	Suoritetaan komentosarjaa
 @msg	Copied the script report	Komentosarjan raportti kopioitiin
@@ -7585,6 +7587,7 @@ axis	Y Axis	Y-akseli
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Asennetaanko ”{name}”, joka pyytää näitä käyttöoikeuksia?
 	ID: {id}	Tunnus: {id}
+	Manifest name: {name}	Nimi manifestissa: {name}
 	Version: {version}	Versio: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Asennetaanko ”{name}” samaa tunnusta käyttävän laajennuksen tilalle?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Tämä tiedosto ei ole laajennus, joka oli aiemmin asennettu tällä tunnuksella. Se saa tälle tunnukselle säilytetyt asetukset ja välimuistin.
@@ -7698,6 +7701,11 @@ axis	Y Axis	Y-akseli
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	”{name}” ei saanut käyttöoikeutta `{p}`, jota sen tulos tarvitsee: mitään ei muutettu
 @msg	a heavy filter runs in the background, so it can't declare `commands`	raskas suodin suoritetaan taustalla, joten se ei voi määritellä `commands`-kohtaa
 @msg	at most {MAX_COMMANDS} `commands`	enintään {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` antaa enintään {MAX_LANGUAGES} kieltä
+@msg	{at} gives two options the same label	{at} antaa kahdelle vaihtoehdolle saman nimen
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} ei ole kielikoodi kuten `de` tai `pt-BR`, tai toistaa aiemmin annetun koodin
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} saa olla 1-{max} tulostettavaa merkkiä ilman suunta- tai rivinerotinmerkkejä
+@msg	{at} names or translates something the manifest doesn't declare	{at} nimeää tai kääntää jotain, mitä manifesti ei määrittele
 @msg	command {name} is declared twice	komento {name} on määritelty kahdesti
 @msg	command {name}: `label` must be 1-64 printable characters	komento {name}: `label`-kentässä on oltava 1-64 tulostettavaa merkkiä
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	komento {name}: käytä 1-{MAX_COMMAND_ID} merkin tunnusta merkeistä a-z 0-9 _, joka alkaa kirjaimella

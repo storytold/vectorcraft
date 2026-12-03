@@ -913,9 +913,9 @@ fn set_paint(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
     apply_paint_opacity(s, p, paint, opacity, fill)
 }
 
-/// The `opacity` param of `paint.setFill` and `paint.setStroke` (a percentage) as 0..1; `None`
-/// when it is left out or null.
-fn opacity_param(p: &Value, cmd: &str) -> Result<Option<f32>> {
+/// The `opacity` param of `paint.setFill`, `paint.setStroke` and `color.format` (a percentage) as
+/// 0..1; `None` when it is left out or null.
+pub(crate) fn opacity_param(p: &Value, cmd: &str) -> Result<Option<f32>> {
     match p.get("opacity") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_f64() {
@@ -1470,12 +1470,13 @@ fn in_live_paint(d: &Document, id: NodeId) -> bool {
 
 impl DocState {
     /// [`live_paint_covered`] for `ids`, the selected objects or the selection's subjects: none
-    /// when the [`SelectionPaints`] of the selection say no selected object is in a Live Paint group.
+    /// when the [`SelectionPaints`] of the selection say no selected object is in a Live Paint group,
+    /// else as [`DocState::live_paint_covered_kept`] keeps it for this version of the document.
     pub(crate) fn selection_live_paint_covered(&self, ids: &[NodeId]) -> std::collections::HashSet<NodeId> {
         if self.selection_paints().is_some_and(|p| !p.in_live_paint()) {
             return std::collections::HashSet::new();
         }
-        live_paint_covered(&self.doc, ids)
+        self.live_paint_covered_kept(ids)
     }
 }
 
@@ -2000,6 +2001,8 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         Some(ids) => ids,
         None => super::edit::selected_roots(s)?,
     };
+    // Read before the default is recolored, so that a bad `target` or `aligned` is refused with nothing selected too.
+    let item = item_target(s, p, cmd)?;
     if ids.is_empty() {
         let def = if stroke { &mut s.paint.stroke } else { &mut s.paint.fill };
         let changed = super::colorcmds::map_paint(def, f);
@@ -2007,7 +2010,7 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         s.remember_paint(&shown);
         return Ok(json!({ "changed": changed as usize }));
     }
-    let item = item_target(s, p, cmd)?.of_kind(s, !stroke);
+    let item = item.of_kind(s, !stroke);
     // Read before the check below, so that a bad param (such as `target` or `aligned`, or an explicit `item` the art has
     // no row for) is still an error.
     let targets = super::appearance::drop_design_art_rows(s, item.targets_for(s, p, !stroke)?, item, !stroke, cmd)?;

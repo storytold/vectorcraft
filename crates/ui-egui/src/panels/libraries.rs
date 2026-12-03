@@ -205,6 +205,9 @@ impl Membership {
 
     /// The item of this library that `drag` holds, or what it would add. `library.add` reads object IDs in the current document.
     fn grabbed(&self, drag: &PanelDrag) -> Option<Grab> {
+        if drag.stale_rows(self.active_document) {
+            return None;
+        }
         let library = &self.library;
         match drag {
             PanelDrag::Paint { library: Some((l, item)), .. } if l == library => Some(Grab::Item(ItemKind::Color, item.clone())),

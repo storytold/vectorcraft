@@ -348,6 +348,36 @@ fn direct_selection_cut_timing() {
     }
 }
 
+/// Finding the selected roots (for the menus, for Move and its siblings, for Copy and Cut, and
+/// inside an isolated group) walks the tree once for the paint order and the roots together, in
+/// paint order whatever order the objects were selected in.
+#[test]
+fn finding_the_selected_roots_walks_the_tree_once() {
+    let mut s = session(2_000, square);
+    let all = crate::tests_large_edits::layer(&s, 0);
+    let reversed: Vec<u64> = all.iter().rev().map(|id| id.0).collect();
+    s.execute("select.set", &json!({"ids": reversed})).unwrap();
+    type Find = fn(&Session) -> Vec<NodeId>;
+    let finds: [(&str, Find); 3] = [
+        ("the selected roots", |s| selected_roots(s).unwrap()),
+        ("the roots to transform", |s| selected_roots_to_transform(s).unwrap()),
+        ("Copy's targets", |s| copy_cut_targets(s).unwrap().1),
+    ];
+    for (what, find) in finds {
+        let walks = tree_walks();
+        assert!(find(&s) == all, "{what} in paint order");
+        assert_eq!(tree_walks() - walks, 1, "finding {what} walked the tree {} times", tree_walks() - walks);
+    }
+    s.execute("object.group", &json!({})).unwrap();
+    let group = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+    s.execute("select.set", &json!({"ids": reversed})).unwrap();
+    // The first call also builds the lookup cache that the isolation check reads.
+    assert!(selected_roots_inside(&s, group, false).unwrap() == all, "the roots inside the group in paint order");
+    let walks = tree_walks();
+    assert!(selected_roots_inside(&s, group, false).unwrap() == all);
+    assert_eq!(tree_walks() - walks, 1, "finding the roots inside the group walked the tree {} times", tree_walks() - walks);
+}
+
 /// The selected roots are found once for a document version and its selected objects, however many enabled checks
 /// read them, and found again after the selection changes, after an edit, and for another selection.
 #[test]

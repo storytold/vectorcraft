@@ -13,12 +13,13 @@
 
 use std::rc::Rc;
 
+use crate::LimitKind;
 use crate::bytecode::{Code, NamePrefix};
 use crate::heap::{
     Binding, CONFIGURABLE, Class, ENUMERABLE, ENV_BYTES, Env, EnvId, Func, HIDDEN, OBJECT_BYTES, ObjId, Object, Prop, PropMap, WRITABLE, key,
     string_bytes,
 };
-use crate::interp::{ARROW_THIS, Abrupt, Desc, Entry, ErrorType, Interp, JsResult, binding_bytes, closure_bytes, internal};
+use crate::interp::{ARROW_THIS, Abrupt, Desc, Entry, ErrorType, Interp, JsResult, ProxyCall, binding_bytes, closure_bytes, internal};
 use crate::symbol::PropKey;
 use crate::value::{Str, Value};
 
@@ -150,8 +151,11 @@ impl Interp {
     pub(crate) fn is_constructor(&self, v: &Value) -> bool {
         let mut v = v.clone();
         for _ in 0..MAX_BOUND_CHAIN {
+            if let Some(Class::Proxy(p)) = v.as_object().and_then(|o| self.heap.object(o)).map(|o| &o.class) {
+                return p.constructor;
+            }
             match self.func_of(&v) {
-                Some(Func::Closure { code, .. }) => return !(code.arrow || code.method || code.generator),
+                Some(Func::Closure { code, .. }) => return !(code.arrow || code.method || code.generator || code.is_async),
                 Some(Func::Native { constructor, .. }) => return constructor,
                 Some(Func::Data { read: crate::host::ArgRead::Hosted, .. }) => return v.as_object().is_some_and(|o| self.is_host_constructor(o)),
                 Some(Func::Bound { target, .. }) => v = Value::Object(target),
@@ -164,7 +168,7 @@ impl Interp {
     /// Does the built-in constructor `f` make objects that a subclass may give its own
     /// prototype? It does when its `prototype` is one of the realm's built-in prototypes.
     fn subclassable(&self, f: ObjId) -> JsResult<bool> {
-        let Some(Prop::Data { value: Value::Object(p), .. }) = self.get_own_property(f, &key("prototype"))? else { return Ok(false) };
+        let Some(Prop::Data { value: Value::Object(p), .. }) = self.ordinary_own_property(f, &key("prototype"))? else { return Ok(false) };
         let i = &self.intrinsics;
         Ok([i.object_proto, i.function_proto, i.array_proto, i.string_proto, i.number_proto, i.boolean_proto, i.regexp_proto, i.date_proto]
             .contains(&p)
@@ -172,10 +176,32 @@ impl Interp {
     }
 
     /// `new.target`'s `prototype` when it is an object, otherwise `fallback` (section 9.1.14).
-    fn prototype_from(&mut self, new_target: ObjId, fallback: ObjId) -> JsResult<ObjId> {
+    /// Before falling back it runs GetFunctionRealm (section 7.3.22) on `new.target`, which
+    /// throws a `TypeError` for a revoked proxy in its bound or proxy chain.
+    pub(crate) fn prototype_from(&mut self, new_target: ObjId, fallback: ObjId) -> JsResult<ObjId> {
         match self.get_from(new_target, &key("prototype"), &Value::Object(new_target))? {
             Value::Object(p) => Ok(p),
-            _ => Ok(fallback),
+            _ => {
+                self.function_realm(new_target)?;
+                Ok(fallback)
+            }
+        }
+    }
+
+    /// GetFunctionRealm (section 7.3.22). There is one realm, so this only walks the bound
+    /// and proxy chain of `f` and throws a `TypeError` when it reaches a revoked proxy.
+    /// Each hop takes a unit of fuel.
+    fn function_realm(&mut self, mut f: ObjId) -> JsResult<()> {
+        loop {
+            let next = match self.symbol_lookup_target(f)? {
+                Some(t) => t,
+                None => match self.func_of(&Value::Object(f)) {
+                    Some(Func::Bound { target, .. }) => target,
+                    _ => return Ok(()),
+                },
+            };
+            self.use_fuel()?;
+            f = next;
         }
     }
 
@@ -199,17 +225,73 @@ impl Interp {
     /// Constructs `f` with `args` and `new_target` (`f` itself when `None`) and pushes the
     /// result, or the frame that makes it, after taking the stack back to `start`. The operands
     /// at `start` and above keep `f` and `args` reachable.
-    pub(crate) fn construct(&mut self, start: usize, f: Value, mut args: Vec<Value>, new_target: Option<ObjId>) -> JsResult<()> {
+    pub(crate) fn construct(&mut self, start: usize, f: Value, args: Vec<Value>, new_target: Option<ObjId>) -> JsResult<()> {
+        self.construct_at(start, f, args, new_target, false)
+    }
+
+    /// Construct (ECMA-262 2020 section 7.3.13) from Rust, as `Reflect.construct` needs it: runs
+    /// a constructor written in JavaScript to its end and gives the new object.
+    pub(crate) fn construct_value(&mut self, f: &Value, args: &[Value], new_target: &Value) -> JsResult<Value> {
+        if self.reentry >= self.limits.reentry {
+            return Err(Abrupt::Limit(LimitKind::Reentry));
+        }
+        self.reentry += 1;
+        let start = self.stack.len();
+        let frames = self.frames.len();
+        // The operands keep `f`, `new_target` and the arguments reachable, as for `new`.
+        let r = self.push(f.clone()).and_then(|()| self.push(new_target.clone())).and_then(|()| {
+            for a in args {
+                self.push(a.clone())?;
+            }
+            self.construct_at(start, f.clone(), args.to_vec(), new_target.as_object(), true)
+        });
+        let r = match r {
+            Ok(()) if self.frames.len() > frames => self.execute(),
+            Ok(()) => self.pop(),
+            Err(e) => Err(e),
+        };
+        self.stack.truncate(start);
+        self.reentry -= 1;
+        r
+    }
+
+    /// [`Interp::construct`], the frame a constructor written in JavaScript enters marked as a
+    /// boundary when `boundary` is set. A proxy runs its `construct` trap, or without one
+    /// constructs its target with the same `new.target` (section 9.5.13).
+    fn construct_at(&mut self, start: usize, f: Value, mut args: Vec<Value>, new_target: Option<ObjId>, boundary: bool) -> JsResult<()> {
+        let forwarding = new_target.is_none() || new_target == f.as_object();
         let mut f = f;
         let mut new_target = new_target;
         // A bound function constructs its target with its arguments first, and a `new.target`
         // that is the bound function becomes the target (section 9.4.1.2).
         let mut steps = 0usize;
-        while let Some(Func::Bound { target, args: bound_args, .. }) = self.func_of(&f) {
-            self.use_fuel()?;
+        let mark = self.temp_roots.len();
+        let r = loop {
+            if let Some(p) = f.as_object().filter(|&p| self.is_proxy(p)) {
+                let nt = Value::Object(new_target.unwrap_or(p));
+                new_target = nt.as_object();
+                match self.proxy_construct(p, &args, &nt) {
+                    Ok(ProxyCall::Target(target)) => {
+                        f = Value::Object(target);
+                        self.temp_roots.push(f.clone());
+                        continue;
+                    }
+                    Ok(ProxyCall::Done(v)) => {
+                        self.stack.truncate(start);
+                        break self.push(v);
+                    }
+                    Err(e) => break Err(e),
+                }
+            }
+            let Some(Func::Bound { target, args: bound_args, .. }) = self.func_of(&f) else {
+                break self.construct_function(start, f, args, new_target, boundary, forwarding);
+            };
+            if let Err(e) = self.use_fuel() {
+                break Err(e);
+            }
             steps += 1;
             if steps > MAX_BOUND_CHAIN {
-                return Err(self.type_error("the value is not a constructor"));
+                break Err(self.type_error("the value is not a constructor"));
             }
             let mut all = bound_args.to_vec();
             all.append(&mut args);
@@ -218,27 +300,43 @@ impl Interp {
                 new_target = Some(target);
             }
             f = Value::Object(target);
-        }
+        };
+        self.temp_roots.truncate(mark);
+        r
+    }
+
+    /// The steps of [`Interp::construct_at`] for `f` once it is neither a proxy nor bound.
+    fn construct_function(
+        &mut self,
+        start: usize,
+        f: Value,
+        args: Vec<Value>,
+        new_target: Option<ObjId>,
+        boundary: bool,
+        forwarding: bool,
+    ) -> JsResult<()> {
         let Some(callee) = f.as_object() else { return Err(self.type_error("the value is not a constructor")) };
         let nt = new_target.unwrap_or(callee);
         match self.func_of(&f) {
             Some(Func::Closure { code, .. }) if code.arrow => Err(self.type_error("an arrow function is not a constructor")),
             Some(Func::Closure { code, .. }) if code.generator => Err(self.type_error("a generator function is not a constructor")),
+            Some(Func::Closure { code, .. }) if code.is_async => Err(self.type_error("an async function is not a constructor")),
             Some(Func::Closure { code, .. }) if code.method => Err(self.type_error("a method is not a constructor")),
             Some(Func::Closure { code, env }) if code.derived => {
                 self.stack.truncate(start);
-                self.enter_function(Entry { callee, code, env, this: Value::Undefined, args, new_target: Some(nt) }, None, false)
+                self.enter_function(Entry { callee, code, env, this: Value::Undefined, args, new_target: Some(nt) }, None, boundary)
             }
             Some(Func::Closure { code, env }) => {
                 let fallback = self.intrinsics.object_proto;
                 let proto = self.prototype_from(nt, fallback)?;
                 let obj = self.heap.alloc_object(Object::new(Class::Ordinary, Some(proto)));
                 self.stack.truncate(start);
-                self.enter_function(Entry { callee, code, env, this: Value::Object(obj), args, new_target: Some(nt) }, Some(obj), false)
+                self.enter_function(Entry { callee, code, env, this: Value::Object(obj), args, new_target: Some(nt) }, Some(obj), boundary)
             }
-            Some(Func::Native { f: native, constructor: true, .. }) => {
-                let subclass = nt != callee;
-                if subclass && !self.subclassable(callee)? {
+            Some(Func::Native { f: native, constructor: true, name, .. }) => {
+                // `Proxy` does not read `new.target` (section 26.2.1.1).
+                let subclass = nt != callee && name != "Proxy";
+                if !boundary && subclass && !forwarding && !self.subclassable(callee)? && self.unwrapped_proxy_target(nt)? != callee {
                     return Err(self.type_error("this built-in cannot be subclassed"));
                 }
                 let intrinsic = match self.get_own_property(callee, &key("prototype"))? {
@@ -251,21 +349,56 @@ impl Interp {
                     let fallback = self.intrinsics.object_proto;
                     let proto = self.prototype_from(nt, fallback)?;
                     Value::Object(self.heap.alloc_object(Object::new(Class::Ordinary, Some(proto))))
+                } else if let Some((name, class)) =
+                    intrinsic.filter(|_| subclass).and_then(|p| crate::builtins::collections::constructor_class(self, p))
+                {
+                    let proto = self.prototype_from(nt, intrinsic.unwrap_or(self.intrinsics.object_proto))?;
+                    let held = self.held_bytes;
+                    let r = self.rooted(&[Value::Object(proto)], |i| crate::builtins::collections::construct(i, &args, true, name, class, proto));
+                    self.held_bytes = held;
+                    r?
+                } else if subclass && crate::builtins::binary::defers_prototype(self, intrinsic, &args) {
+                    let held = self.held_bytes;
+                    let r = crate::builtins::binary::construct_with_target(self, intrinsic, &args, nt);
+                    self.held_bytes = held;
+                    r?
                 } else {
+                    if subclass && name == "Promise" && !args.first().is_some_and(|v| self.is_callable(v)) {
+                        return Err(self.type_error("the Promise executor is not a function"));
+                    }
+                    // `Number`, `String` and `Date` convert arguments before reading `prototype`
+                    // (sections 20.1.1.1, 21.1.1.1 and 20.4.2). `Function` and `GeneratorFunction`
+                    // convert and parse source first (sections 19.2.1.1.1 and 25.2.1.1).
+                    let converts_first = {
+                        let i = &self.intrinsics;
+                        intrinsic.is_some_and(|p| {
+                            [i.number_proto, i.string_proto, i.date_proto, i.function_proto].contains(&p)
+                                || self.symbols.objects.is_some_and(|o| p == o.generator_function_proto)
+                        })
+                    };
+                    let fallback = intrinsic.unwrap_or(self.intrinsics.object_proto);
+                    let mark = self.temp_roots.len();
+                    let early = if subclass && !converts_first { Some(self.prototype_from(nt, fallback)?) } else { None };
+                    self.temp_roots.extend(early.map(Value::Object));
                     let held = self.held_bytes;
                     let r = native(self, Value::Undefined, &args, true);
                     self.held_bytes = held;
-                    let v = r?;
-                    if subclass && let Value::Object(o) = v {
-                        let proto = self.rooted(std::slice::from_ref(&v), |i| {
-                            let fallback = intrinsic.unwrap_or(i.intrinsics.object_proto);
-                            i.prototype_from(nt, fallback)
-                        })?;
+                    let r = r.and_then(|v| {
+                        let Value::Object(o) = v else { return Ok(v) };
+                        if !subclass || self.is_proxy(o) || args.iter().any(|a| crate::interp::same_value(a, &v)) {
+                            return Ok(v);
+                        }
+                        let proto = match early {
+                            Some(p) => p,
+                            None => self.rooted(std::slice::from_ref(&v), |i| i.prototype_from(nt, fallback))?,
+                        };
                         if self.object(o)?.proto == intrinsic && !self.chain_reaches(proto, o)? {
                             self.object_mut(o)?.proto = Some(proto);
                         }
-                    }
-                    v
+                        Ok(v)
+                    });
+                    self.temp_roots.truncate(mark);
+                    r?
                 };
                 self.stack.truncate(start);
                 self.push(v)
@@ -274,13 +407,18 @@ impl Interp {
             // object it gives inherits from the class's prototype. The class's other functions are
             // not constructors. A constructor called with `new` cannot wait for its result.
             Some(Func::Data { f: host, name, read: read @ crate::host::ArgRead::Hosted }) if self.is_host_constructor(callee) => {
-                if nt != callee {
+                if nt != callee && !forwarding {
                     return Err(self.type_error("this built-in cannot be subclassed"));
                 }
                 let was = std::mem::replace(&mut self.constructing, true);
                 let v = self.call_data(&host, &name, &Value::Undefined, &args, &read);
                 self.constructing = was;
                 let v = v?;
+                // `new` gives an object ([[Construct]]): a constructor that gives another value
+                // is a TypeError.
+                if !matches!(v, Value::Object(_)) {
+                    return Err(self.type_error(&format!("the constructor {name} did not give an object")));
+                }
                 if let Value::Object(o) = &v
                     && matches!(self.object(*o)?.class, Class::Ordinary)
                     && let Some(Prop::Data { value: Value::Object(proto), .. }) = self.find_property(callee, &key("prototype"))?
@@ -467,18 +605,10 @@ impl Interp {
     }
 
     /// The key as text for a message.
-    fn pk_name(&mut self, k: &PropKey) -> JsResult<String> {
+    pub(crate) fn pk_name(&mut self, k: &PropKey) -> JsResult<String> {
         match k {
             PropKey::Str(name) => Ok(String::from_utf16_lossy(name)),
             PropKey::Sym(s) => self.sym_name(s),
-        }
-    }
-
-    /// The property `k` of `start` or an object it inherits from.
-    fn find_pk(&mut self, start: ObjId, k: &PropKey) -> JsResult<Option<Prop>> {
-        match k {
-            PropKey::Str(name) => self.find_property(start, name),
-            PropKey::Sym(s) => self.find_sym(start, s),
         }
     }
 
@@ -522,7 +652,29 @@ impl Interp {
     /// 6.2.3.2).
     fn super_put(&mut self, proto: ObjId, k: PropKey, v: Value, receiver: &Value) -> JsResult<()> {
         let throw = self.strict_writes();
-        let why = match self.find_pk(proto, &k)? {
+        let inherited = match &k {
+            PropKey::Str(name) => match self.lookup(proto, name)? {
+                crate::interp::Lookup::Proxy(p) => {
+                    if !self.set_with_receiver(p, name.clone(), v, receiver)? {
+                        return self.super_reject(throw, &k, "the proxy did not set it");
+                    }
+                    return Ok(());
+                }
+                crate::interp::Lookup::Found(prop) => Some(prop),
+                crate::interp::Lookup::Missing => None,
+            },
+            PropKey::Sym(s) => match self.sym_holder(proto, s)? {
+                Some((p, None)) => {
+                    if !self.set_sym_with_receiver(p, s.clone(), v, receiver)? {
+                        return self.super_reject(throw, &k, "the proxy did not set it");
+                    }
+                    return Ok(());
+                }
+                Some((_, prop)) => prop,
+                None => None,
+            },
+        };
+        let why = match inherited {
             Some(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), receiver, &[v]).map(drop),
             Some(Prop::Accessor { set: None, .. }) => Some("it has only a getter"),
             Some(Prop::Data { flags, .. }) if flags & WRITABLE == 0 => Some("it is read-only"),

@@ -59,6 +59,9 @@ struct Open {
 struct Setting {
     cmyk: bool,
     units: LengthUnits,
+    /// Hairline Slivers' widths: the stroke unit (Preferences › Units › Stroke), or points when
+    /// that unit's field rounds the narrowest width to 0.
+    sliver_units: LengthUnits,
 }
 
 impl Setting {
@@ -67,8 +70,23 @@ impl Setting {
             cmyk: app.session.active().is_some_and(|s| s.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk),
             // PLAN: assumed `canvas::rulers::general_lengths(&VectorcraftApp) -> LengthUnits` (cv.B5)
             units: crate::canvas::rulers::general_lengths(app),
+            sliver_units: crate::canvas::rulers::lengths(app, sliver_unit(app.session.stroke_unit())),
         }
     }
+
+    /// The length units of `command`'s distance rows.
+    fn units_for(self, command: &str) -> LengthUnits {
+        match command {
+            "object.path.cleanUp" | "select.object.hairlineSlivers" => self.sliver_units,
+            _ => self.units,
+        }
+    }
+}
+
+/// The unit Hairline Slivers' widths show in for the stroke unit `stroke`: `stroke`, or points
+/// when `stroke` rounds the narrowest width to 0.
+fn sliver_unit(stroke: vectorcraft_doc::Unit) -> vectorcraft_doc::Unit {
+    if stroke.number(*vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE.start()) == "0" { vectorcraft_doc::Unit::Points } else { stroke }
 }
 
 /// Opens the parameter dialog of `command`, headed `label`, on `params` (a menu item's own values, `__params` for the
@@ -283,7 +301,7 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
                 param = param.bounds(Some(*range.start()), Some(*range.end()));
             }
             if lengths(command).contains(&key) {
-                param = param.length(setting.units);
+                param = param.length(setting.units_for(command));
                 if let Some(range) = length_range(command, key) {
                     param = param.bounds(Some(*range.start()), Some(*range.end()));
                 }
@@ -331,8 +349,7 @@ fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
 /// too (#5360), as public tutorials of the dialog show, and Type Tools › Release Type on a Path
 /// works the same way (#5532), and so do Image Tools › Remove Background and Color Mask and
 /// Cutting Tools › Weed Box and Lines, Banner Hems and Grommets and Nest Shapes, and Path
-/// Precision Tools › Common Tangents and the bounding shapes (Add Bounding Rectangle… and Add
-/// Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
+/// Precision Tools' bounding shapes (Add Bounding Rectangle… and Add Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
 fn previews(command: &str, opening: &Map<String, Value>) -> bool {
     match command {
         "object.repeat.options" => opening.contains_key("gridType"),
@@ -343,7 +360,6 @@ fn previews(command: &str, opening: &Map<String, Value>) -> bool {
         | crate::addons::cutting::WEED
         | crate::addons::cutting::BANNER
         | crate::addons::cutting::NEST
-        | crate::addons::pathtools::COMMON_TANGENTS
         | crate::addons::pathtools::BOUNDING_RECTANGLE
         | crate::addons::pathtools::BOUNDING_CIRCLE => true,
         _ => false,
@@ -399,6 +415,8 @@ fn lengths(command: &str) -> &'static [&'static str] {
         crate::addons::cutting::BRIDGES => &["width"],
         "object.textWrap.options" => &["offset"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset"],
+        "object.path.cleanUp" => &["sliverWidth"],
+        "select.object.hairlineSlivers" => &["width"],
         _ => &[],
     }
 }
@@ -413,6 +431,7 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
         (crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE, "offset") => {
             Some(0.0..=vectorcraft_engine::MAX_COORD)
         }
+        ("object.path.cleanUp", "sliverWidth") | ("select.object.hairlineSlivers", "width") => Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE),
         _ => None,
     }
 }
@@ -444,8 +463,8 @@ fn order(command: &str) -> &'static [&'static str] {
         }
         crate::addons::cutting::BRIDGES => &["width", "count", "direction", "keepOriginal"],
         crate::addons::packaging::SET_ROLE_SWATCH => &["role", "swatch"],
-        crate::addons::pathtools::COMMON_TANGENTS => &["tangents", "centerline"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset", "each"],
+        "object.path.cleanUp" => &["strayPoints", "unpaintedObjects", "emptyTextPaths", "hairlineSlivers", "sliverWidth"],
         _ => &[],
     }
 }
@@ -462,7 +481,6 @@ fn choices(command: &str, key: &str) -> Option<form::Choices> {
         ("text.areaOptions", "firstBaseline") => Some(FIRST_BASELINE),
         ("text.areaOptions", "verticalAlign") => Some(VERTICAL_ALIGN),
         (crate::addons::cutting::WEED, "direction") => Some(crate::addons::cutting::WEED_DIRECTIONS),
-        (crate::addons::pathtools::COMMON_TANGENTS, "tangents") => Some(crate::addons::pathtools::TANGENT_KINDS),
         (crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK, "background") => Some(crate::addons::image::BACKGROUNDS),
         (crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK, "match") => Some(crate::addons::image::MATCHES),
         ("object.rasterize", "antiAlias") => Some(RASTERIZE_ANTI_ALIAS),
@@ -1156,5 +1174,18 @@ mod tests {
         set(&mut app, "angle", json!(-180));
         answer_ok(&mut app);
         assert_eq!(fold_angle(&mut app, a), Some(-180.0));
+    }
+
+    /// Hairline Slivers' widths show in the stroke unit, or in points when that unit rounds the
+    /// narrowest width (0.001 pt) to 0.
+    #[test]
+    fn sliver_widths_show_in_the_stroke_unit_unless_it_rounds_them_to_zero() {
+        use vectorcraft_doc::Unit;
+        assert_eq!(sliver_unit(Unit::Points), Unit::Points);
+        assert_eq!(sliver_unit(Unit::Millimeters), Unit::Millimeters);
+        assert_eq!(sliver_unit(Unit::Inches), Unit::Points);
+        assert!(lengths("object.path.cleanUp").contains(&"sliverWidth"));
+        assert!(lengths("select.object.hairlineSlivers").contains(&"width"));
+        assert_eq!(length_range("object.path.cleanUp", "sliverWidth"), Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE));
     }
 }

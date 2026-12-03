@@ -116,6 +116,10 @@ pub struct PointSnap {
     /// The kind of edit the point serves: whether Snap to Pixel rounds it
     /// ([`ToolContext::snaps_to_pixel`]).
     op: PixelOp,
+    /// For a scale with Smart Guides and Use Preview Bounds on: the selection's geometric bounds,
+    /// whose edges line up with the other art's geometric bounds while the handle drags the visual
+    /// box ([`Self::snap_scale`]).
+    edges: Option<OrientedBox>,
 }
 
 impl PointSnap {
@@ -134,6 +138,17 @@ impl PointSnap {
         Self::for_op(cx, PixelOp::Scaling, targets)
     }
 
+    /// [`Self::scaling`] for the selection's bounding box: with Smart Guides and Use Preview
+    /// Bounds on, the selection's geometric bounds are the edges that line up.
+    pub fn scaling_selection(cx: &ToolContext) -> Self {
+        let mut snap = Self::scaling(cx, || Targets::for_scale(cx));
+        if snap.targets.is_some() && cx.smart_guides && cx.preview_bounds {
+            let geometric = vectorcraft_effects::preview::Measure { preview: false, ..cx.bounds_measure() };
+            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(cx.doc, &cx.selection.objects, geometric);
+        }
+        snap
+    }
+
     fn for_op(cx: &ToolContext, op: PixelOp, targets: impl FnOnce() -> Targets) -> Self {
         let targets = if cx.snaps_to_pixel(op) || cx.snap_to_grid {
             None
@@ -147,7 +162,7 @@ impl PointSnap {
         } else {
             None
         };
-        Self { targets, op }
+        Self { targets, op, edges: None }
     }
 
     /// Snapping for a point placed anywhere, as a drawing tool's ([`DrawSnap`]) is: the art in the
@@ -182,7 +197,10 @@ impl PointSnap {
     /// Snap to Pixel on for scaling, the corner or side the handle moves lines up with whole
     /// pixels, and with Snap to Grid on it lines up with the nearest gridline, however far that
     /// is; neither shows guides. Otherwise the handle snaps to the targets [`Self::scaling`]
-    /// gathered.
+    /// gathered. With Smart Guides and Use Preview Bounds on, the edges of the selection's
+    /// geometric bounds line up with the targets, which are the other art's geometric bounds, while
+    /// the handle stays on the visual box (#6436). The margins between the two boxes keep their
+    /// size unless Scale Strokes & Effects is on.
     pub fn snap_scale(
         &self,
         cx: &ToolContext,
@@ -205,8 +223,10 @@ impl PointSnap {
             // one step always finds one.
             return (Targets::grid_lines(moved, step).snap_scale(bx, handle, a, proportional, from_center, step).0, vec![]);
         }
+        // The geometric box lines up when it turns with the box the handle drags.
+        let edges = self.edges.filter(|g| (g.angle - bx.angle).abs() <= 1e-9).map(|g| (g.rect, !cx.scale_strokes));
         match &self.targets {
-            Some((t, tol)) => t.snap_scale(bx, handle, a, proportional, from_center, cx.tol(*tol)),
+            Some((t, tol)) => t.snap_scale_edges(bx, edges, handle, a, proportional, from_center, cx.tol(*tol)),
             None => (a, vec![]),
         }
     }
@@ -448,7 +468,7 @@ impl DrawSnap {
     /// Guides snapping tolerance (the Knife's straight cut). The targets serve this press only.
     pub fn press_on_paths(&mut self, cx: &ToolContext, p: Point) -> Point {
         let targets = Targets::for_drawing(cx.doc, &[], visible(cx), None).styled(cx).anchors_and_paths();
-        self.targets = Some((None, PointSnap { targets: Some((targets, cx.snapping_tolerance)), op: PixelOp::Drawing }));
+        self.targets = Some((None, PointSnap { targets: Some((targets, cx.snapping_tolerance)), op: PixelOp::Drawing, edges: None }));
         self.snap(cx, p, None)
     }
 
@@ -467,7 +487,7 @@ impl DrawSnap {
     /// again on every move, as [`PointSnap::snap_from`] reads pixels and the grid), nothing in
     /// reach, or an anchor, center or crossing in reach of `p` or at `corner`.
     pub fn circle_radius(&mut self, cx: &ToolContext, center: Point, p: Point, corner: Point, r: f64) -> Option<f64> {
-        let Some((_, PointSnap { targets: Some((t, tol)), op })) = &self.targets else { return None };
+        let Some((_, PointSnap { targets: Some((t, tol)), op, .. })) = &self.targets else { return None };
         if !cx.smart_guides || !cx.snap_tangent || cx.snaps_to_pixel(*op) || cx.snap_to_grid {
             return None;
         }
@@ -517,7 +537,7 @@ impl DrawSnap {
     /// gathered ([`Targets::snap_hit`]), whether or not its guides show. False with Smart Guides
     /// off, with no targets, and while pixels or the grid snap instead.
     pub(crate) fn lands_on_target(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> bool {
-        let Some((_, PointSnap { targets: Some((t, tol)), op })) = &self.targets else { return false };
+        let Some((_, PointSnap { targets: Some((t, tol)), op, .. })) = &self.targets else { return false };
         cx.smart_guides && !cx.snaps_to_pixel(*op) && !cx.snap_to_grid && t.snap_hit(p, from, cx.tol(*tol)).2
     }
 

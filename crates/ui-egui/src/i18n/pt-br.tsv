@@ -4139,6 +4139,7 @@ font-technology	Variable	Variáveis
 	Fail	Reprovado
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Contraste mínimo da WCAG 2.2: texto normal AA 4.5:1 (1.4.3) e AAA 7:1 (1.4.6), texto grande AA 3:1 e AAA 4.5:1, gráficos e controles AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	O fundo é lido no centro da seleção.
+	The closest color that passes {level}: click to apply it.	A cor mais próxima que atende a {level}: clique para aplicá-la.
 	Highlight Rows	Destacar linhas
 	Highlight Variable	Destacar variável
 	Sort Variables	Ordenar variáveis
@@ -6143,7 +6144,7 @@ variable-list-end	{0}, {1}	{0} e {1}
 	Do not show this warning again	Não mostrar este aviso novamente
 	Stop the script and undo what it did? Then quit again.	Parar o script e desfazer o que ele fez? Depois, saia novamente.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Este script adicionou muitíssimos objetos. Continuar, ou pará-lo e desfazer o que ele fez?
-@msg	Choose a .js or .jsx script	Escolha um script .js ou .jsx
+@msg	Choose a .js, .mjs or .jsx script	Escolha um script .js, .mjs ou .jsx
 @msg	Ran {name}	{name} executado
 @msg	The script was stopped and its changes were undone	O script foi parado e suas alterações foram desfeitas
 @msg	a script is running: stop it or wait for it to finish	um script está em execução: pare-o ou aguarde até que termine
@@ -6153,6 +6154,7 @@ variable-list-end	{0}, {1}	{0} e {1}
 @msg	a drag or an undo group is open; finish it before running a script	há um arraste ou um grupo de desfazer aberto; conclua-o antes de executar um script
 @msg	the script left a document that cannot be kept	o script deixou um documento que não pode ser mantido
 @msg	the script is no longer in the Scripts folder	o script não está mais na pasta Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	O script pede para desativar o aviso mostrado antes de executar um script escolhido em Arquivo › Scripts › Outro Script… Os scripts escolhidos depois seriam executados sem ele. Desativar o aviso?
 	Some scripts were not listed	Alguns scripts não foram listados
 	The Scripts folder cannot be read	Não é possível ler a pasta Scripts
 	Loading scripts…	Carregando scripts…
@@ -7415,6 +7417,7 @@ axis	Y Axis	Eixo Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Instalar “{name}”, que pede estas permissões?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Nome no manifesto: {name}
 	Version: {version}	Versão: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Instalar “{name}” no lugar do plug-in com o mesmo ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Este arquivo não é o plug-in instalado antes com este ID. Ele recebe as configurações e o cache guardados para esse ID.
@@ -7528,6 +7531,11 @@ axis	Y Axis	Eixo Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	“{name}” não recebeu `{p}`, de que sua saída precisa: nada foi alterado
 @msg	a heavy filter runs in the background, so it can't declare `commands`	um filtro pesado é executado em segundo plano, então não pode declarar `commands`
 @msg	at most {MAX_COMMANDS} `commands`	no máximo {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` dá no máximo {MAX_LANGUAGES} idiomas
+@msg	{at} gives two options the same label	{at} dá o mesmo rótulo a duas opções
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} não é um código de idioma como `de` ou `pt-BR`, ou repete um dado antes
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} deve ter 1-{max} caracteres imprimíveis, sem caracteres de direção ou separadores de linha
+@msg	{at} names or translates something the manifest doesn't declare	{at} nomeia ou traduz algo que o manifesto não declara
 @msg	command {name} is declared twice	o comando {name} está declarado duas vezes
 @msg	command {name}: `label` must be 1-64 printable characters	comando {name}: `label` deve ter 1-64 caracteres imprimíveis
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	comando {name}: use um id de 1-{MAX_COMMAND_ID} caracteres de a-z 0-9 _ que comece com uma letra
@@ -9200,7 +9208,7 @@ swatch	Yellow Green	Verde-amarelado
 @msg	`args` is larger than 1 MiB	`args` tem mais de 1 MiB
 @msg	`path` is empty	`path` está vazio
 @msg	`installed` takes a `path`, not a `source`	`installed` aceita um `path`, não um `source`
-@msg	`path` must name a .js or .jsx file	`path` deve indicar um arquivo .js ou .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` deve indicar um arquivo .js, .mjs ou .jsx
 @msg	give exactly one of `path` and `source`	informe exatamente um de `path` e `source`
 @msg	`answers` must be a list of answers	`answers` deve ser uma lista de respostas
 @msg	`artboard` must be the index of an artboard of the document	`artboard` deve ser o índice de uma prancheta do documento

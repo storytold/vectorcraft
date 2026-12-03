@@ -1599,6 +1599,7 @@ font-technology	Variable	Değişken
 	Fail	Kaldı
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2 en düşük kontrast: normal metin AA 4.5:1 (1.4.3) ve AAA 7:1 (1.4.6), büyük metin AA 3:1 ve AAA 4.5:1, grafikler ve denetimler AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Arka plan seçimin ortasında okunur.
+	The closest color that passes {level}: click to apply it.	{level} düzeyini karşılayan en yakın renk: uygulamak için tıklayın.
 	Graphics Processor	Grafik İşlemcisi
 	Graphics: {adapter}	Grafik: {adapter}
 	Gravity	Yerçekimi
@@ -4677,7 +4678,7 @@ axis	Both	Her İkisi
 	Do not show this warning again	Bu uyarıyı bir daha gösterme
 	Stop the script and undo what it did? Then quit again.	Betik durdurulsun ve yaptıkları geri alınsın mı? Ardından yeniden çıkın.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Bu betik çok sayıda nesne ekledi. Devam edilsin mi, yoksa durdurulup yaptıkları geri mi alınsın?
-@msg	Choose a .js or .jsx script	Bir .js veya .jsx betiği seçin
+@msg	Choose a .js, .mjs or .jsx script	Bir .js, .mjs veya .jsx betiği seçin
 @msg	Ran {name}	{name} çalıştırıldı
 @msg	The script was stopped and its changes were undone	Betik durduruldu ve değişiklikleri geri alındı
 @msg	a script is running: stop it or wait for it to finish	bir betik çalışıyor: durdurun veya bitmesini bekleyin
@@ -4695,6 +4696,7 @@ axis	Both	Her İkisi
 @msg	a drag or an undo group is open; finish it before running a script	bir sürükleme veya geri alma grubu açık; betiği çalıştırmadan önce tamamlayın
 @msg	the script left a document that cannot be kept	betik, saklanamayan bir belge bıraktı
 @msg	the script is no longer in the Scripts folder	betik artık Scripts klasöründe değil
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Komut dosyası, Dosya › Komut dosyaları › Diğer Komut Dosyası… ile seçilen bir komut dosyası çalışmadan önce gösterilen uyarıyı kapatmak istiyor. Daha sonra seçilen komut dosyaları bu durumda uyarı olmadan çalışır. Uyarı kapatılsın mı?
 	Some scripts were not listed	Bazı komut dosyaları listelenmedi
 	The Scripts folder cannot be read	Scripts klasörü okunamıyor
 	Loading scripts…	Betikler yükleniyor…
@@ -4832,7 +4834,7 @@ liquify-list-end	{0}, {1}	{0} ve {1}
 @msg	`args` is larger than 1 MiB	`args` 1 MiB'tan büyük
 @msg	`path` is empty	`path` boş
 @msg	`installed` takes a `path`, not a `source`	`installed` bir `path` alır, `source` almaz
-@msg	`path` must name a .js or .jsx file	`path` bir .js veya .jsx dosyasını adlandırmalıdır
+@msg	`path` must name a .js, .mjs or .jsx file	`path` bir .js, .mjs veya .jsx dosyasını adlandırmalıdır
 @msg	give exactly one of `path` and `source`	`path` ve `source` değerlerinden tam olarak birini verin
 @msg	Running a script	Betik çalıştırılıyor
 @msg	Copied the script report	Komut dosyası raporu kopyalandı
@@ -7588,6 +7590,7 @@ axis	Y Axis	Y ekseni
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Bu izinleri isteyen “{name}” yüklensin mi?
 	ID: {id}	Kimlik: {id}
+	Manifest name: {name}	Manifestteki ad: {name}
 	Version: {version}	Sürüm: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Aynı kimliğe sahip eklentinin yerine “{name}” yüklensin mi?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Bu dosya, daha önce bu kimlikle yüklenen eklenti değil. O kimlik için saklanan ayarları ve önbelleği alır.
@@ -7701,6 +7704,11 @@ axis	Y Axis	Y ekseni
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	“{name}” öğesine çıktısının ihtiyaç duyduğu `{p}` izni verilmedi: hiçbir şey değiştirilmedi
 @msg	a heavy filter runs in the background, so it can't declare `commands`	ağır bir filtre arka planda çalışır, bu yüzden `commands` bildiremez
 @msg	at most {MAX_COMMANDS} `commands`	en fazla {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` en fazla {MAX_LANGUAGES} dil verir
+@msg	{at} gives two options the same label	{at} iki seçeneğe aynı etiketi veriyor
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at}, `de` veya `pt-BR` gibi bir dil kodu değil ya da daha önce verilmiş bir kodu yineliyor
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at}, yön veya satır ayırıcı karakterleri olmadan 1-{max} yazdırılabilir karakter olmalıdır
+@msg	{at} names or translates something the manifest doesn't declare	{at}, manifestin bildirmediği bir şeyi adlandırıyor veya çeviriyor
 @msg	command {name} is declared twice	{name} komutu iki kez bildirilmiş
 @msg	command {name}: `label` must be 1-64 printable characters	{name} komutu: `label` 1-64 yazdırılabilir karakter olmalıdır
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	{name} komutu: a-z 0-9 _ karakterlerinden oluşan ve harfle başlayan 1-{MAX_COMMAND_ID} karakterlik bir kimlik kullanın

@@ -54,7 +54,7 @@
 @msg	it decompresses to more than {_1} MB	hasil dekompresinya lebih dari {_1} MB
 @msg	its editing data is for a different page	data penyuntingannya untuk halaman lain
 @msg	`fontHeightReference` must be "emBox", "capHeight", "xHeight" or "icfBox"	`fontHeightReference` harus "emBox", "capHeight", "xHeight" atau "icfBox"
-@msg	Choose a .js or .jsx script	Pilih skrip .js atau .jsx
+@msg	Choose a .js, .mjs or .jsx script	Pilih skrip .js, .mjs, atau .jsx
 @msg	Ran {name}	{name} dijalankan
 @msg	The script was stopped and its changes were undone	Skrip dihentikan dan perubahannya dibatalkan
 @msg	a script is running: stop it or wait for it to finish	skrip sedang berjalan: hentikan atau tunggu hingga selesai
@@ -64,6 +64,7 @@
 @msg	a drag or an undo group is open; finish it before running a script	seretan atau grup urungkan sedang terbuka; selesaikan sebelum menjalankan skrip
 @msg	the script left a document that cannot be kept	skrip meninggalkan dokumen yang tidak dapat dipertahankan
 @msg	the script is no longer in the Scripts folder	skrip tidak lagi berada di folder Skrip
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Skrip meminta untuk mematikan peringatan yang ditampilkan sebelum skrip yang dipilih dengan Berkas › Skrip › Skrip lain… dijalankan. Skrip yang dipilih kemudian akan berjalan tanpa peringatan itu. Matikan peringatan?
 @msg	the script's run is no longer available	proses skrip tidak lagi tersedia
 @msg	a failed command changed undo steps that could not be put back, so the script was stopped	perintah yang gagal mengubah langkah urungkan yang tidak dapat dikembalikan, sehingga skrip dihentikan
 @msg	a recovery copy could not be written, so the script was not run	salinan pemulihan tidak dapat ditulis, sehingga skrip tidak dijalankan
@@ -151,7 +152,7 @@
 @msg	`args` is larger than 1 MiB	`args` lebih besar dari 1 MiB
 @msg	`path` is empty	`path` kosong
 @msg	`installed` takes a `path`, not a `source`	`installed` menerima `path`, bukan `source`
-@msg	`path` must name a .js or .jsx file	`path` harus menyebut file .js atau .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` harus menyebut file .js, .mjs, atau .jsx
 @msg	give exactly one of `path` and `source`	berikan tepat satu dari `path` dan `source`
 @msg	[{j}] `{_1}`: {why}	[{j}] `{_1}`: {why}
 @msg	`answers[{i}]` {e}	`answers[{i}]` {e}
@@ -678,6 +679,11 @@
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	“{name}” tidak diberi `{p}`, yang diperlukan keluarannya: tidak ada yang diubah
 @msg	a heavy filter runs in the background, so it can't declare `commands`	filter berat berjalan di latar belakang, sehingga tidak dapat mendeklarasikan `commands`
 @msg	at most {MAX_COMMANDS} `commands`	paling banyak {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` memberikan paling banyak {MAX_LANGUAGES} bahasa
+@msg	{at} gives two options the same label	{at} memberikan label yang sama untuk dua opsi
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} bukan kode bahasa seperti `de` atau `pt-BR`, atau mengulang kode yang diberikan sebelumnya
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} harus berisi 1-{max} karakter yang dapat dicetak, tanpa karakter arah atau pemisah baris
+@msg	{at} names or translates something the manifest doesn't declare	{at} menamai atau menerjemahkan sesuatu yang tidak dideklarasikan manifes
 @msg	command {name} is declared twice	perintah {name} dideklarasikan dua kali
 @msg	command {name}: `label` must be 1-64 printable characters	perintah {name}: `label` harus berupa 1-64 karakter yang dapat dicetak
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	perintah {name}: gunakan id sepanjang 1-{MAX_COMMAND_ID} karakter dari a-z 0-9 _ yang diawali huruf
@@ -2736,6 +2742,7 @@ digits	Malayalam	Malayalam
 	Fail	Gagal
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Kontras minimum WCAG 2.2: teks normal AA 4.5:1 (1.4.3) dan AAA 7:1 (1.4.6), teks besar AA 3:1 dan AAA 4.5:1, grafis dan kontrol AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Latar dibaca di tengah seleksi.
+	The closest color that passes {level}: click to apply it.	Warna terdekat yang lolos {level}: klik untuk menerapkannya.
 	Local Libraries	Pustaka lokal
 	Add Content	Tambahkan konten
 	Click to apply to the selected type	Klik untuk menerapkan ke teks terpilih
@@ -7526,6 +7533,7 @@ axis	Y Axis	Sumbu Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Instal “{name}”, yang meminta izin berikut?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Nama di manifes: {name}
 	Version: {version}	Versi: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Instal “{name}” sebagai pengganti plug-in dengan ID yang sama?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	File ini bukan plug-in yang sebelumnya diinstal dengan ID ini. File ini mendapatkan pengaturan dan cache yang disimpan untuk ID tersebut.

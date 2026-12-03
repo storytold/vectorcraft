@@ -1678,6 +1678,7 @@ font-technology	Variable	Variables
 	Fail	Échec
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Contraste minimal WCAG 2.2 : texte normal AA 4.5:1 (1.4.3) et AAA 7:1 (1.4.6), grand texte AA 3:1 et AAA 4.5:1, graphiques et commandes AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	L’arrière-plan est lu au centre de la sélection.
+	The closest color that passes {level}: click to apply it.	La couleur la plus proche qui satisfait {level}. Cliquez pour l’appliquer.
 	Graphics Processor	Processeur graphique
 	Graphics: {adapter}	Carte graphique : {adapter}
 	Gravity	Gravité
@@ -4916,7 +4917,7 @@ axis	Both	Les deux
 	Do not show this warning again	Ne plus afficher cet avertissement
 	Stop the script and undo what it did? Then quit again.	Arrêter le script et annuler ce qu’il a fait ? Quittez ensuite à nouveau.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Ce script a ajouté un très grand nombre d’objets. Continuer, ou l’arrêter et annuler ce qu’il a fait ?
-@msg	Choose a .js or .jsx script	Choisissez un script .js ou .jsx
+@msg	Choose a .js, .mjs or .jsx script	Choisissez un script .js, .mjs ou .jsx
 @msg	Ran {name}	{name} exécuté
 @msg	The script was stopped and its changes were undone	Le script a été arrêté et ses modifications ont été annulées
 @msg	a script is running: stop it or wait for it to finish	un script est en cours d’exécution : arrêtez-le ou attendez qu’il se termine
@@ -4926,6 +4927,7 @@ axis	Both	Les deux
 @msg	a drag or an undo group is open; finish it before running a script	un glissement ou un groupe d’annulation est ouvert ; terminez-le avant d’exécuter un script
 @msg	the script left a document that cannot be kept	le script a laissé un document qui ne peut pas être conservé
 @msg	the script is no longer in the Scripts folder	le script ne se trouve plus dans le dossier Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Le script demande à désactiver l’avertissement affiché avant l’exécution d’un script choisi avec Fichier › Scripts › Autre script… Les scripts choisis ensuite s’exécuteraient alors sans lui. Désactiver l’avertissement ?
 	Some scripts were not listed	Certains scripts ne sont pas répertoriés
 	The Scripts folder cannot be read	Impossible de lire le dossier Scripts
 	Loading scripts…	Chargement des scripts…
@@ -5062,7 +5064,7 @@ liquify-list-end	{0}, {1}	{0} et {1}
 @msg	`args` is larger than 1 MiB	`args` dépasse 1 Mio
 @msg	`path` is empty	`path` est vide
 @msg	`installed` takes a `path`, not a `source`	`installed` prend un `path`, pas un `source`
-@msg	`path` must name a .js or .jsx file	`path` doit désigner un fichier .js ou .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` doit désigner un fichier .js, .mjs ou .jsx
 @msg	give exactly one of `path` and `source`	indiquez exactement un paramètre parmi `path` et `source`
 @msg	`answers` is only for a run with nobody to ask: in the app, the person answers each dialog	`answers` est réservé à une exécution sans personne à qui demander : dans l’application, la personne répond à chaque boîte de dialogue
 @msg	Running a script	Exécution d’un script
@@ -7512,6 +7514,7 @@ axis	Y Axis	Axe Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Installer « {name} », qui demande ces autorisations ?
 	ID: {id}	ID : {id}
+	Manifest name: {name}	Le manifeste le nomme {name}
 	Version: {version}	Version : {version}
 	Install “{name}” in place of the plug-in with the same ID?	Installer « {name} » à la place du module externe qui a le même ID ?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Ce fichier n’est pas le module externe installé auparavant avec cet ID. Il reçoit les réglages et le cache conservés pour cet ID.
@@ -7625,6 +7628,11 @@ axis	Y Axis	Axe Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	« {name} » n’a pas reçu `{p}`, dont sa sortie a besoin : rien n’a été modifié
 @msg	a heavy filter runs in the background, so it can't declare `commands`	un filtre lourd s’exécute en arrière-plan, il ne peut donc pas déclarer `commands`
 @msg	at most {MAX_COMMANDS} `commands`	au plus {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` donne au plus {MAX_LANGUAGES} langues
+@msg	{at} gives two options the same label	{at} donne le même libellé à deux options
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} n’est pas un code de langue comme `de` ou `pt-BR`, ou répète un code donné avant
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} doit compter 1-{max} caractères imprimables, sans caractères de direction ni séparateurs de ligne
+@msg	{at} names or translates something the manifest doesn't declare	{at} nomme ou traduit quelque chose que le manifeste ne déclare pas
 @msg	command {name} is declared twice	la commande {name} est déclarée deux fois
 @msg	command {name}: `label` must be 1-64 printable characters	commande {name} : `label` doit compter 1-64 caractères imprimables
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	commande {name} : utilisez un id de 1-{MAX_COMMAND_ID} caractères parmi a-z 0-9 _ commençant par une lettre

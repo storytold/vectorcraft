@@ -2121,6 +2121,7 @@ digits	Malayalam	Malajalam
 	Fail	Ne prolazi
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Minimalni kontrast po WCAG 2.2: normalni tekst AA 4.5:1 (1.4.3) i AAA 7:1 (1.4.6), veliki tekst AA 3:1 i AAA 4.5:1, grafike i kontrole AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Pozadina se očitava u sredini odabira.
+	The closest color that passes {level}: click to apply it.	Najbliža boja koja zadovoljava {level}: kliknite da je primijenite.
 	Local Libraries	Lokalne biblioteke
 	Add Content	Dodaj sadržaj
 	Click to apply to the selected type	Kliknite da primijenite na odabrani tekst
@@ -6744,6 +6745,7 @@ axis	Y Axis	Y osa
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Instalirati „{name}”, koji traži ove dozvole?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Naziv u manifestu: {name}
 	Version: {version}	Verzija: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Instalirati „{name}” umjesto dodatka s istim ID-om?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Ova datoteka nije dodatak ranije instaliran s ovim ID-om. Dobija postavke i predmemoriju sačuvane za taj ID.

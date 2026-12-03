@@ -24,7 +24,7 @@ mod halftone_radii;
 pub mod hit;
 mod id_index;
 pub mod image_quad;
-pub use id_index::{path_lookups, tree_walks};
+pub use id_index::{path_copies, path_lookups, tree_walks};
 pub mod inks;
 mod inline;
 pub mod intertwine;
@@ -116,6 +116,7 @@ pub use live_paint::{GapOptions, GapSize};
 pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
 pub use node::Scaling;
+pub use node::changed_nodes;
 pub use node::{Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask};
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS};
 pub use orient::OrientedBox;
@@ -141,7 +142,7 @@ pub use text::{
     TextObject, TextRun, TextStyleDef, TextWrap, VerticalAlign, WrapShape,
 };
 pub use text::{CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet};
-pub use trace::TraceView;
+pub use trace::{TraceMade, TraceView};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
 pub use vectorcraft_geom as geom;

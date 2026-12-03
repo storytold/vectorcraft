@@ -1701,6 +1701,7 @@ file-filter	Templates	Шаблоны
 	Fail	Не соответствует
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Минимальный контраст по WCAG 2.2: обычный текст AA 4.5:1 (1.4.3) и AAA 7:1 (1.4.6), крупный текст AA 3:1 и AAA 4.5:1, графика и элементы управления AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Фон определяется в центре выделения.
+	The closest color that passes {level}: click to apply it.	Ближайший цвет, соответствующий {level}: щёлкните, чтобы применить его.
 	Graphics Processor	Графический процессор
 	Graphics: {adapter}	Графика: {adapter}
 	Gravity	Гравитация
@@ -2766,7 +2767,7 @@ file-filter	Templates	Шаблоны
 	Other Layers	Другие слои
 	Other Libraries	Другие библиотеки
 	Other Library…	Другая библиотека…
-	Other Script…	Другая письменность…
+	Other Script…	Другой скрипт…
 	Out of Gamut Warning	Предупреждение о выходе из цветового охвата
 	Out of Web Color Warning	Предупреждение о цвете, не поддерживаемом web
 	Out Tangent Handles	Маркеры исходящей касательной
@@ -4972,7 +4973,7 @@ axis	Both	Оба
 	Do not show this warning again	Больше не показывать это предупреждение
 	Stop the script and undo what it did? Then quit again.	Остановить скрипт и отменить его изменения? Затем выйдите ещё раз.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Этот скрипт добавил очень много объектов. Продолжить или остановить его и отменить его изменения?
-@msg	Choose a .js or .jsx script	Выберите скрипт .js или .jsx
+@msg	Choose a .js, .mjs or .jsx script	Выберите скрипт .js, .mjs или .jsx
 @msg	Ran {name}	Выполнено: {name}
 @msg	The script was stopped and its changes were undone	Скрипт остановлен, его изменения отменены
 @msg	a script is running: stop it or wait for it to finish	выполняется скрипт: остановите его или дождитесь завершения
@@ -4982,6 +4983,7 @@ axis	Both	Оба
 @msg	a drag or an undo group is open; finish it before running a script	открыто перетаскивание или группа отмены; завершите их перед запуском скрипта
 @msg	the script left a document that cannot be kept	скрипт оставил документ, который нельзя сохранить
 @msg	the script is no longer in the Scripts folder	скрипт больше не находится в папке Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Скрипт просит отключить предупреждение, которое показывается перед запуском скрипта, выбранного командой Файл › Сценарии › Другой скрипт… Выбранные позже скрипты будут запускаться без него. Отключить предупреждение?
 	Some scripts were not listed	Некоторые сценарии не показаны
 	The Scripts folder cannot be read	Не удалось прочитать папку Scripts
 	Loading scripts…	Загрузка сценариев…
@@ -5131,7 +5133,7 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	`args` is larger than 1 MiB	`args` больше 1 МиБ
 @msg	`path` is empty	параметр `path` пуст
 @msg	`installed` takes a `path`, not a `source`	`installed` принимает `path`, а не `source`
-@msg	`path` must name a .js or .jsx file	`path` должен указывать на файл .js или .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` должен указывать на файл .js, .mjs или .jsx
 @msg	give exactly one of `path` and `source`	укажите ровно одно из: `path` и `source`
 @msg	Running a script	Выполняется скрипт
 @msg	Copied the script report	Отчёт о сценарии скопирован
@@ -7138,6 +7140,7 @@ axis	Y Axis	Ось Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Установить «{name}», которому нужны эти разрешения?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Имя в манифесте: {name}
 	Version: {version}	Версия: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Установить «{name}» вместо модуля с тем же ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Этот файл не является модулем, установленным ранее с этим ID. Он получит настройки и кэш, сохранённые для этого ID.
@@ -7251,6 +7254,11 @@ axis	Y Axis	Ось Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	«{name}» не получил разрешение `{p}`, нужное для его результата: ничего не изменено
 @msg	a heavy filter runs in the background, so it can't declare `commands`	тяжёлый фильтр выполняется в фоне, поэтому не может объявлять `commands`
 @msg	at most {MAX_COMMANDS} `commands`	не более {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` задаёт не более {MAX_LANGUAGES} языков
+@msg	{at} gives two options the same label	{at} даёт двум вариантам одинаковую подпись
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} не является кодом языка вроде `de` или `pt-BR` или повторяет код, заданный ранее
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} должен содержать 1-{max} печатных символов без символов направления текста и разделителей строк
+@msg	{at} names or translates something the manifest doesn't declare	{at} называет или переводит то, что манифест не объявляет
 @msg	command {name} is declared twice	команда {name} объявлена дважды
 @msg	command {name}: `label` must be 1-64 printable characters	команда {name}: `label` должен содержать 1-64 печатаемых символа
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	команда {name}: используйте id из 1-{MAX_COMMAND_ID} символов a-z 0-9 _, начинающийся с буквы

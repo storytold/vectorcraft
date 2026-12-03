@@ -2,8 +2,8 @@
 //! Draw, Modify, Type, Navigate, Color). Window → Toolbars → Advanced shows every tool group; the
 //! double arrow at the top (or Window → Toolbars → Double Column, `window.toolbarColumns`) lays the
 //! tools out in one or two columns.
-//! Bottom: fill/stroke proxy, colour/gradient/none, drawing modes, screen mode; the rail's own Edit
-//! Toolbar button opens the All Tools drawer (`edit_toolbar`).
+//! Bottom: fill/stroke proxy, colour/gradient/none, drawing modes, screen mode, Search and Edit
+//! Toolbar. Edit opens the native All Tools drawer (`edit_toolbar`).
 //!
 //! The dock draws the rail ([`rail_view`]) for the Tools panel, for each toolbar made with New
 //! Toolbar and for each group torn off either of them (a `strip:` panel).
@@ -263,12 +263,13 @@ fn strip_tools(app: &VectorcraftApp, parent: &Owner, first: &str) -> Vec<&'stati
     groups_of(app, parent).into_iter().find(|g| g.first().is_some_and(|f| *f == first)).unwrap_or_default()
 }
 
-/// The dock grid of the rail panel `owner`: a cell for each of its slots and its Edit Toolbar button. Its rail draws at
-/// the chrome's density, so the dock resolves the grid's steps in its own.
+/// The dock grid of the rail panel `owner`: a cell for each tool slot and a custom toolbar's Edit Toolbar button.
+/// The Tools panel keeps its actions in the host footer. The rail draws at the chrome's density.
 pub(crate) fn dock_grid(app: &VectorcraftApp, owner: &Owner) -> DockGrid {
     let cells = match owner {
         Owner::Strip(parent, first) => strip_tools(app, parent, first).len(),
-        _ => groups_of(app, owner).len() + 1,
+        Owner::Tools => groups_of(app, owner).len(),
+        Owner::Toolbar(_) => groups_of(app, owner).len() + 1,
     };
     DockGrid::rail(cells).density(rail_density(app, owner))
 }
@@ -293,11 +294,17 @@ pub(crate) fn is_floating(app: &VectorcraftApp, toolbar: Option<&str>, key: &str
     strips(app, toolbar).iter().any(|g| g.first() == Some(&key))
 }
 
-/// Float the group `first` of `owner` as a strip at `at` (none: the canvas's corner).
+/// Float the group `first` of `owner` as a strip at `at`. Without `at` the strip opens at the canvas's corner, or,
+/// before a view has been laid out, beside `owner`'s docked rail, else beside the Tools panel's.
 fn place_strip(app: &mut VectorcraftApp, owner: &Owner, first: &str, at: Option<Pos2>) -> Result<(), String> {
-    let at = at.unwrap_or_else(|| app.canvas_view().map_or(Pos2::ZERO, |v| v.rect.min));
+    let id = strip_id(owner, first);
+    let at = at
+        .or_else(|| app.canvas_view().map(|v| v.rect.min))
+        .or_else(|| crate::panel_docking::float_origin_beside(app, &id, &owner.panel()))
+        .or_else(|| crate::panel_docking::float_origin_beside(app, &id, TOOLS))
+        .unwrap_or(Pos2::ZERO);
     // A width of 0 leaves the window's width to the panel's grid.
-    crate::panel_docking::place_floating(app, &strip_id(owner, first), at, 0.0)
+    crate::panel_docking::place_floating(app, &id, at, 0.0)
 }
 
 /// Float the toolbar group (of the current layout) holding `tool` as a strip of tool buttons, put
@@ -439,12 +446,14 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     let located = locate::wanted(&app.ui, &home);
     let holds = |tool: &str| model.slots.iter().any(|slot| slot.tools.iter().any(|t| t.id == tool));
     let reveal = matches!(at, GroupAt::Show(_)).then(|| locate::take_reveal(&mut app.ui, &home, holds)).flatten();
-    // The current tool in production's pressed fill, with no accent edge.
+    // The current tool in production's pressed fill, with no accent edge. A rail too short for its tools shows its
+    // scroll bar with the pointer away too, so the hidden tools can be found.
     let mut rail = ToolRail::new(tl!("Tools"), &model.slots, &current, &model.last_used)
         .opens(opens)
         .tips(&cards)
         .active_look(ActiveLook::Pressed)
-        .density(rail_density(app, &owner));
+        .density(rail_density(app, &owner))
+        .bar_at_rest();
     if let Some(tool) = &located {
         rail = rail.mark(tool);
     }
@@ -454,8 +463,15 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     if app.session.prefs.tool_group_labels {
         rail = rail.captions();
     }
+    // The Tools panel's controls under the tools scroll with them, so a short window shows more tools.
+    if tools_panel {
+        rail = rail.footer_scrolls();
+    }
     if own_bar {
-        rail = rail.tear_off().edit_toolbar(tl!("Edit Toolbar"));
+        rail = rail.tear_off();
+        if !tools_panel {
+            rail = rail.edit_toolbar(tl!("Edit Toolbar"));
+        }
     }
     if editing(app, &owner) {
         rail = rail.editing();
@@ -465,9 +481,11 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         _ => None,
     };
     let measured = matches!(at, GroupAt::Measure(_));
+    let mut tools_edit = None;
     let footer = |ui: &mut Ui, footer: RailFooter| {
         if tools_panel {
             bottom_controls(app, ui, footer);
+            tools_edit = search_and_edit_buttons(app, ui, footer);
         } else if let Some(id) = bar {
             crate::custom_toolbars::add_menu(app, ui, id, footer, measured);
         }
@@ -476,7 +494,11 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         GroupAt::Measure(width) => return rail.measure_rail(ui, width, footer).y,
         GroupAt::Show(rect) => rect,
     };
-    let out = rail.show_rail(ui, footer);
+    let mut out = rail.show_rail(ui, footer);
+    if tools_panel {
+        // The native footer opener follows the same drawer, focus and customization path.
+        out.edit_toolbar = tools_edit;
+    }
     if let Some(tool) = out.select.as_deref().filter(|tool| *tool != app.session.tool_id()) {
         // Not an error to report: a tool the command refuses stays unselected.
         app.run("tool.select", json!({ "tool": tool })).ok();
@@ -645,7 +667,9 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         let entries: Vec<Entry<&'static str>> = choices.iter().map(|&(value, name)| Entry::new(value, tl!(name))).collect();
         let current = opts[key].as_str().and_then(|v| choices.iter().find(|(value, _)| *value == v)).map(|(value, _)| *value);
         let picked = Field::new(tl!(label))
-            .show(ui, |ui, _| Select::new(tl!(label), Bind::given(current.map_or(Mixed::Mixed, Mixed::Same)), &entries).show(ui).value().copied())
+            .show(ui, |ui, _| {
+                Select::new(tl!(label), Bind::given(current.map_or(Mixed::Mixed, Mixed::Same)), &entries).show(ui).events.committed().copied()
+            })
             .inner
             .flatten();
         if let Some(value) = picked {
@@ -691,7 +715,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let label = |v: f64| crate::i18n::fmt(tl!("{n} ppi"), &[("n", &format!("{}", (v * 100.0).round() / 100.0))]);
     let choices: Vec<Entry<f64>> = PPI_CHOICES.iter().map(|&v| Entry::new(v, label(v)).enabled(v <= max + 1e-6)).collect();
     Field::new(tl!("PPI")).show(ui, |ui, _| {
-        if let Some(v) = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).show(ui).value().copied() {
+        if let Some(v) = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).show(ui).events.committed().copied() {
             edits.push(("ppi", json!(v)));
         }
         // An image's own resolution above the limit (a linked image's, or one past 2400 ppi) still
@@ -764,11 +788,11 @@ fn quad_bounds(quad: &[Point; 4]) -> vectorcraft_geom::Rect {
 /// The Fill/Stroke proxy, Color/Gradient/None, the drawing modes and screen mode under the rail's
 /// tools: in two columns the three drawing modes show, in one only the current one, which cycles
 /// them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
-/// section hides any of them. A rule above them parts them from the tools, which scroll above it in a short rail.
+/// section hides any of them. The rail draws the rule that parts them from the tools, and they scroll with the tools
+/// in a short rail.
 fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     let two = footer.columns > 1;
     let show = app.ui.toolbar_show;
-    Divider::horizontal().show(ui);
     if show.fill_stroke {
         crate::panels::proxy(app, ui);
     }
@@ -815,7 +839,7 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
             None => button,
         };
         // Small in two columns, where the three sit side by side in the rail's width.
-        let button = if two { button.size(ControlSize::Sm) } else { button };
+        let button = if two { button.size(ControlSize::Sm).glyphs(craft::ui::style::GlyphRole::Tool) } else { button };
         button.show(ui).clicked()
     };
     let mut run = None;
@@ -875,5 +899,33 @@ fn puppet_warp_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 pub(crate) mod card;
+/// Search and Edit Toolbar share a row in a wide rail. A one-column rail shows Edit Toolbar alone, so the default
+/// rail still fits a 1000 pt window; Search Commands stays in the title bar, the Help menu and on its shortcut.
+fn search_and_edit_buttons(app: &VectorcraftApp, ui: &mut Ui, footer: RailFooter) -> Option<egui::Response> {
+    let enabled = !crate::panel_docking::modal_window_up(app);
+    let wide = footer.columns > 1;
+    let mut edit = None;
+    let buttons = |ui: &mut Ui, _: &mut BodyCx<'_>| {
+        if wide {
+            IconButton::command(IconId::new("search"), "help.commandPalette")
+                .label(tl!("Search commands"))
+                .tooltip(tl!("Search commands, tools, panels and effects"))
+                .selected(app.ui.palette_open)
+                .enabled(enabled)
+                .show(ui);
+        }
+        edit = Some(
+            IconButton::new(IconId::new("more"))
+                .label(tl!("Edit Toolbar"))
+                .selected(editing(app, &Owner::Tools))
+                .enabled(crate::menus::enabled(app, "window.editToolbar"))
+                .show(ui)
+                .response,
+        );
+    };
+    Row::new().gap(Gap::Tight).id_salt("tools-footer-actions").show(ui, buttons);
+    edit
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

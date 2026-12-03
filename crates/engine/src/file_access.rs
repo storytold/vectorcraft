@@ -100,16 +100,9 @@ impl AutomationRoots {
     /// May the file or folder at `path` be read (or written)? It must lie inside one of the roots
     /// of that kind. `Err` says why not.
     pub fn check(&self, path: &str, access: Access) -> Result<(), String> {
-        let roots = match access {
-            Access::Read => &self.read,
-            Access::Write => &self.write,
-        };
-        // The messages are spelled out whole, as the translation catalogs match them.
+        let roots = self.of(access);
         if roots.is_empty() {
-            return match access {
-                Access::Read => Err(format!("automation filesystem access is not granted: read authority is absent: {path}")),
-                Access::Write => Err(format!("automation filesystem access is not granted: write authority is absent: {path}")),
-            };
+            return Err(refused(roots, path, access));
         }
         // Resolving a path on another computer connects to it: unless a root is on a network
         // share, such a path is refused by its name before anything is looked up.
@@ -120,12 +113,22 @@ impl AutomationRoots {
                 return Ok(());
             }
         }
-        let shown: Vec<String> = roots.iter().map(|r| r.shown.display().to_string()).collect();
-        match (shown.as_slice(), access) {
-            ([root], Access::Read) => Err(format!("automation path rejected: outside the read root {root}: {path}")),
-            ([root], Access::Write) => Err(format!("automation path rejected: outside the write root {root}: {path}")),
-            (_, Access::Read) => Err(format!("automation path rejected: outside the read roots {roots}: {path}", roots = shown.join(", "))),
-            (_, Access::Write) => Err(format!("automation path rejected: outside the write roots {roots}: {path}", roots = shown.join(", "))),
+        Err(refused(roots, path, access))
+    }
+
+    /// [`AutomationRoots::check`] for `real`, a path whose links have been followed already: it is
+    /// compared with the roots as it is, and not looked up again.
+    #[cfg(unix)]
+    pub(crate) fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
+        let roots = self.of(access);
+        if roots.iter().any(|r| inside(real, &r.resolved)) { Ok(()) } else { Err(refused(roots, &real.display().to_string(), access)) }
+    }
+
+    /// The roots of the kind `access`.
+    fn of(&self, access: Access) -> &[Root] {
+        match access {
+            Access::Read => &self.read,
+            Access::Write => &self.write,
         }
     }
 
@@ -154,6 +157,24 @@ impl AutomationRoots {
             if roots.is_empty() { "none".to_string() } else { roots.iter().map(|r| r.shown.display().to_string()).collect::<Vec<_>>().join(", ") }
         };
         format!("read {}; write {}", list(&self.read), list(&self.write))
+    }
+}
+
+/// Why `path` is refused `access` under `roots`, the roots of that kind.
+fn refused(roots: &[Root], path: &str, access: Access) -> String {
+    // The messages are spelled out whole, as the translation catalogs match them.
+    if roots.is_empty() {
+        return match access {
+            Access::Read => format!("automation filesystem access is not granted: read authority is absent: {path}"),
+            Access::Write => format!("automation filesystem access is not granted: write authority is absent: {path}"),
+        };
+    }
+    let shown: Vec<String> = roots.iter().map(|r| r.shown.display().to_string()).collect();
+    match (shown.as_slice(), access) {
+        ([root], Access::Read) => format!("automation path rejected: outside the read root {root}: {path}"),
+        ([root], Access::Write) => format!("automation path rejected: outside the write root {root}: {path}"),
+        (_, Access::Read) => format!("automation path rejected: outside the read roots {roots}: {path}", roots = shown.join(", ")),
+        (_, Access::Write) => format!("automation path rejected: outside the write roots {roots}: {path}", roots = shown.join(", ")),
     }
 }
 
@@ -312,6 +333,9 @@ pub(crate) struct ScriptGate {
     /// The paths of the open documents' files, as the documents held them when the person last
     /// opened or saved them. A document a script's command opened has none here.
     pub(crate) documents: Vec<String>,
+    /// The real paths of the files the script's `File` objects hold open for writing, which a
+    /// command does not write: the run's end would write the objects' bytes over them.
+    pub(crate) held: Vec<PathBuf>,
     /// The files the documents link to as the person left them when the run began: readable, not
     /// writable.
     pub(crate) linked: LinkedFiles,
@@ -368,15 +392,34 @@ impl ScriptGate {
             also.check(path, access)?;
         }
         let real = if ScriptScope::refused_by_name(Path::new(path)) { None } else { resolve(path).ok() };
-        let allowed = real.is_some_and(|real| {
-            let scoped = match access {
-                Access::Read => self.read.allows(&real) || self.write.allows(&real),
-                Access::Write => self.write.allows(&real),
-            };
-            let linked = matches!(access, Access::Read) && self.linked.has(&real) && !self.read.keeps_out(&real);
-            scoped || self.documents.iter().any(|d| resolve(d).is_ok_and(|d| d == real)) || linked
-        });
-        if allowed { Ok(()) } else { Err(format!("Script file access denied: {path}")) }
+        if real.is_some_and(|real| self.allows_real(&real, access)) { Ok(()) } else { Err(format!("Script file access denied: {path}")) }
+    }
+
+    /// [`ScriptGate::check`] for `real`, a path whose links have been followed already: it is
+    /// compared as it is, and not looked up again.
+    #[cfg(unix)]
+    pub(crate) fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
+        if let Some(also) = &self.also {
+            also.check_real(real, access)?;
+        }
+        if !ScriptScope::refused_by_name(real) && self.allows_real(real, access) {
+            Ok(())
+        } else {
+            Err(format!("Script file access denied: {}", real.display()))
+        }
+    }
+
+    /// May the place at the real path `real` be read (or written) through this gate alone?
+    fn allows_real(&self, real: &Path, access: Access) -> bool {
+        let scoped = match access {
+            Access::Read => self.read.allows(real) || self.write.allows(real),
+            Access::Write => self.write.allows(real),
+        };
+        // A read-only file is not written over, also where a rename could replace it.
+        let read_only = matches!(access, Access::Write) && std::fs::metadata(real).is_ok_and(|m| m.is_file() && m.permissions().readonly());
+        let held = matches!(access, Access::Write) && self.held.iter().any(|h| h == real);
+        let linked = matches!(access, Access::Read) && self.linked.has(real) && !self.read.keeps_out(real);
+        !read_only && !held && (scoped || self.documents.iter().any(|d| resolve(d).is_ok_and(|d| d == real)) || linked)
     }
 }
 
@@ -456,8 +499,7 @@ pub fn is_path_key(key: &str) -> bool {
 /// May `path` be written here? Always, without roots in force and outside a script's command
 /// ([`with_script_gate`]).
 pub fn check_write(path: &str) -> Result<(), String> {
-    current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
-    check_gate(path, Access::Write)?;
+    check_write_unrecorded(path)?;
     WRITES.with(|w| {
         if let Some(paths) = w.borrow_mut().as_mut()
             && !paths.iter().any(|(p, _)| p == path)
@@ -466,6 +508,27 @@ pub fn check_write(path: &str) -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+/// [`check_write`] without adding `path` to the files a script run reports as written, for a
+/// check made before anything is written.
+pub(crate) fn check_write_unrecorded(path: &str) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
+    check_gate(path, Access::Write)
+}
+
+/// [`check_write_unrecorded`] for `real`, the path of a file in a folder whose links have been
+/// followed already (the folder a checked write has opened): it is compared as it is, so the folder
+/// is not looked up again by its path.
+#[cfg(unix)]
+pub(crate) fn check_write_real(real: &Path) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check_real(real, Access::Write))?;
+    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.check_real(real, Access::Write))
+}
+
+/// Whether a write here is checked: roots are in force, or a script's command runs.
+pub(crate) fn writes_checked() -> bool {
+    current().is_some() || in_script_command()
 }
 
 /// A file's modification time and length; `None` when there is no file at `path`.
@@ -715,6 +778,15 @@ impl ScriptScope {
 
     /// The real path of the file at `path` and its first `max` bytes, at most.
     pub(crate) fn read(&self, path: &Path, max: usize) -> Result<(PathBuf, Vec<u8>), ScriptRead> {
+        match self.read_unless(path, max, |_| false)? {
+            (real, Some(bytes)) => Ok((real, bytes)),
+            (_, None) => Err(ScriptRead::Failed("the file was not read".to_string())),
+        }
+    }
+
+    /// [`ScriptScope::read`], except that a file whose real path `known` accepts is not opened:
+    /// → its real path and no bytes.
+    pub(crate) fn read_unless(&self, path: &Path, max: usize, known: impl Fn(&Path) -> bool) -> Result<(PathBuf, Option<Vec<u8>>), ScriptRead> {
         use std::io::Read;
         if self.is_empty() || Self::refused_by_name(path) || check_read(&path.to_string_lossy()).is_err() {
             return Err(ScriptRead::Refused);
@@ -729,6 +801,9 @@ impl ScriptScope {
         };
         if !self.allows(&real) {
             return Err(ScriptRead::Refused);
+        }
+        if known(&real) {
+            return Ok((real, None));
         }
         let file = std::fs::File::open(&real).map_err(|e| ScriptRead::Failed(e.to_string()))?;
         let meta = file.metadata().map_err(|e| ScriptRead::Failed(e.to_string()))?;
@@ -747,7 +822,7 @@ impl ScriptScope {
         if std::fs::canonicalize(path).ok().as_ref() != Some(&real) {
             return Err(ScriptRead::Refused);
         }
-        Ok((real, bytes))
+        Ok((real, Some(bytes)))
     }
 
     /// The first granted folder, as people read it (`None` for a script given as text).
@@ -966,6 +1041,21 @@ mod tests {
         p.to_string_lossy().into_owned()
     }
 
+    /// A file the caller already has is not opened: its size is not checked and no byte is read.
+    #[test]
+    fn a_known_script_file_is_not_read_again() {
+        let (base, _) = folders("known");
+        std::fs::write(base.join("in/big.js"), "x".repeat(64)).unwrap();
+        let scope = ScriptScope::of_folder(&base.join("in"));
+        let path = base.join("in/big.js");
+        assert_eq!(scope.read(&path, 16).map(|(_, b)| b.len()), Err(ScriptRead::TooLarge));
+        let real = std::fs::canonicalize(&path).unwrap();
+        assert_eq!(scope.read_unless(&path, 16, |r| r == real), Ok((real.clone(), None)));
+        assert_eq!(scope.read_unless(&path, 64, |_| false).map(|(_, b)| b.map(|b| b.len())), Ok(Some(64)));
+        assert_eq!(scope.read_unless(&base.join("outside/secret.svg"), 64, |_| true), Err(ScriptRead::Refused));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// The roots both grant: the deeper of two nested roots, nothing for roots apart, and a kind
     /// only one grants is not granted.
     #[test]
@@ -999,6 +1089,7 @@ mod tests {
             read: ScriptScope::of_folder(&base.join(dir)),
             write: ScriptScope::default(),
             documents: vec![],
+            held: vec![],
             linked: LinkedFiles::default(),
             also: None,
         };
@@ -1028,6 +1119,7 @@ mod tests {
             read: ScriptScope::of_folder(dir),
             write: ScriptScope::default(),
             documents: vec![],
+            held: vec![],
             linked: LinkedFiles::default(),
             also: None,
         };
@@ -1056,8 +1148,14 @@ mod tests {
         let later = base.join("outside/later.svg");
         let linked = ScriptGate::real_files([s(secret.clone()), s(later.clone()), s(base.join("outside"))]);
         assert_eq!(linked.files.len(), 1, "a missing file and a folder are left out: {linked:?}");
-        let gate =
-            ScriptGate { read: ScriptScope::of_folder(&base.join("in")), write: ScriptScope::default(), documents: vec![], linked, also: None };
+        let gate = ScriptGate {
+            read: ScriptScope::of_folder(&base.join("in")),
+            write: ScriptScope::default(),
+            documents: vec![],
+            held: vec![],
+            linked,
+            also: None,
+        };
         std::fs::write(&later, "<svg/>").unwrap();
         let (read, write) =
             (|p: &Path| gate.check(&s(p.to_path_buf()), Access::Read).is_ok(), |p: &Path| gate.check(&s(p.to_path_buf()), Access::Write).is_ok());
@@ -1088,6 +1186,7 @@ mod tests {
             read,
             write: ScriptScope::default(),
             documents: vec![],
+            held: vec![],
             linked: ScriptGate::real_files([s(kept.clone()), s(open.clone())]),
             also: None,
         };
@@ -1123,6 +1222,7 @@ mod tests {
             read: ScriptScope::default(),
             write: ScriptScope::default(),
             documents: vec![],
+            held: vec![],
             linked: ScriptGate::real_files([doc.clone()]),
             also: None,
         };
@@ -1144,13 +1244,79 @@ mod tests {
         std::fs::write(&other, "<svg/>").unwrap();
         std::os::unix::fs::symlink(&secret, &link).unwrap();
         let linked = ScriptGate::real_files([s(link.clone())]);
-        let gate = ScriptGate { read: ScriptScope::default(), write: ScriptScope::default(), documents: vec![], linked, also: None };
+        let gate = ScriptGate { read: ScriptScope::default(), write: ScriptScope::default(), documents: vec![], held: vec![], linked, also: None };
         assert!(gate.check(&s(link.clone()), Access::Read).is_ok() && gate.check(&s(secret.clone()), Access::Read).is_ok());
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&other, &link).unwrap();
         assert!(gate.check(&s(link.clone()), Access::Read).is_err(), "the link leads to another file now");
         assert!(gate.check(&s(other), Access::Read).is_err());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_script_gate_does_not_write_over_a_read_only_file() {
+        let (base, _) = folders("gate-read-only");
+        let out = base.join("out/kept.svg");
+        let _cleanup = ReadOnlyFixture { file: out.clone(), folder: base.clone() };
+        std::fs::write(&out, "<svg/>").unwrap();
+        let gate = ScriptGate {
+            read: ScriptScope::default(),
+            write: ScriptScope::of_folder(&base.join("out")),
+            documents: vec![],
+            held: vec![],
+            linked: LinkedFiles::default(),
+            also: None,
+        };
+        let (kept, fresh) = (s(out.clone()), s(base.join("out/new.svg")));
+        let check = |p: &str| with_script_gate(gate.clone(), || (check_write(p).is_ok(), check_read(p).is_ok()));
+        // The open document's file is the only grant: no folder scope covers it.
+        let documents = ScriptGate { write: ScriptScope::default(), documents: vec![kept.clone()], ..gate.clone() };
+        let document_write = || with_script_gate(documents.clone(), || check_write(&kept).is_ok());
+        assert_eq!(check(&kept), (true, true));
+        assert!(document_write(), "an open document's file is written");
+        let mut perms = std::fs::metadata(&out).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&out, perms).unwrap();
+        assert_eq!(check(&kept), (false, true), "a read-only file is read but not written");
+        assert!(check(&fresh).0, "a new file next to it is written");
+        assert!(!document_write(), "also when it is an open document's file");
+    }
+
+    /// Makes `file` writable again and removes `folder` when the test ends, a failed assertion
+    /// included: Windows does not delete a read-only file.
+    struct ReadOnlyFixture {
+        file: PathBuf,
+        folder: PathBuf,
+    }
+
+    impl Drop for ReadOnlyFixture {
+        fn drop(&mut self) {
+            if let Ok(meta) = std::fs::metadata(&self.file) {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.file, perms);
+            }
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    #[test]
+    fn a_read_only_fixture_is_removed_when_its_test_fails() {
+        let (base, _) = folders("read-only-fixture");
+        let file = base.join("out/locked.svg");
+        std::fs::write(&file, "<svg/>").unwrap();
+        let failed = std::panic::catch_unwind(|| {
+            let _cleanup = ReadOnlyFixture { file: file.clone(), folder: base.clone() };
+            let mut perms = std::fs::metadata(&file).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&file, perms).unwrap();
+            assert!(std::fs::metadata(&file).unwrap().permissions().readonly(), "the fixture is read-only");
+            panic!("a failed assertion");
+        });
+        let payload = failed.err().unwrap_or_else(|| panic!("the closure did not panic"));
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"a failed assertion"), "the test's own panic, not a setup failure");
+        assert!(!base.exists(), "{} is left", base.display());
     }
 
     #[test]
@@ -1315,6 +1481,7 @@ mod tests {
     }
 
     #[cfg(windows)]
+    // test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
     #[test]
     fn windows_ignores_case_and_refuses_devices() {
         let (base, roots) = folders("case");
@@ -1396,6 +1563,7 @@ mod tests {
     }
 
     #[cfg(windows)]
+    // test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
     #[test]
     fn windows_refuses_a_stream_inside_a_write_root() {
         let (base, roots) = folders("streams");

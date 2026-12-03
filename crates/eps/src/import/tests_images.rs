@@ -14,7 +14,7 @@ use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{ImageBlob, Node, NodeKind};
 
 use super::import;
-use super::tests::{all, eps, read};
+use super::tests::{all, eps, fastest_png, read};
 use super::tests_generators::pixel;
 
 /// Each pixel of the first image, row by row.
@@ -223,6 +223,24 @@ fn masked_cmyk_images_keep_their_inks_and_carry_the_mask_as_an_opacity_mask() {
     assert!(first_image(&r).extras().mask.is_none());
 }
 
+/// Images come in as PNGs written with fast compression, which keeps a file with large images
+/// quick to open: an RGB image, and the opacity mask of a masked CMYK image.
+#[test]
+fn images_and_their_masks_are_stored_with_fast_compression() {
+    let r = read("30 20 scale 3 2 8 [3 0 0 -2 0 2] <ff0000102030> <00ff00405060> <0000ff708090> true 3 colorimage");
+    let b = blob(&r, &first_image(&r));
+    assert_eq!(b.mime, "image/png");
+    assert!(fastest_png(&b.bytes), "the RGB image");
+    let r = read(
+        "/DeviceCMYK setcolorspace 30 20 scale << /ImageType 4 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [0 1 0 1 0 1 0 1] \
+         /ImageMatrix [2 0 0 -1 0 1] /DataSource <0a141e28 00667f08> /MaskColor [10 20 30 40] >> image",
+    );
+    let n = first_image(&r);
+    let mask = blob(&r, &n.extras().mask.as_ref().expect("an opacity mask").art);
+    assert_eq!(mask.mime, "image/png");
+    assert!(fastest_png(&mask.bytes), "the opacity mask");
+}
+
 /// A CMYK JPEG gives its samples as stored, for the Decode array to read: Adobe's inverted
 /// samples with `[1 0 1 0 1 0 1 0]`, the ink amounts themselves with `[0 1 0 1 0 1 0 1]`.
 #[test]
@@ -241,6 +259,7 @@ fn cmyk_jpegs_keep_their_ink_amounts() {
              /ImageMatrix [2 0 0 -2 0 2] /DataSource currentfile /ASCIIHexDecode filter /DCTDecode filter >> image\n{data}>"
         ));
         let got = inks(&r).data;
+        assert_eq!(got.len(), want.len(), "{decode}: {got:?}");
         assert!(got.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 3), "{decode}: {got:?}");
     }
 }
