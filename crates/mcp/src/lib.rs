@@ -6,7 +6,10 @@
 //!
 //! - [`agents::LiveBackend`] (plain `vectorcraft-cli mcp`) sends each call to the open window
 //!   while the ArtCraft Launcher's switch lets agents use VectorCraft, through the connection file
-//!   the window publishes ([`agents::Window`]), and otherwise to a [`Headless`] session.
+//!   the window publishes ([`agents::Window`]). While agents may not use it, calls go to a
+//!   [`Headless`] session; while they may but VectorCraft is closed, the closed-app choice of
+//!   Preferences › AI Integrations (or `--when-closed`) starts the app, uses a headless session in
+//!   the agent folders, or answers with an error.
 //! - [`Remote`] talks to a running desktop app through its loopback JSON-lines control channel
 //!   (`vectorcraft --control 7979`, `vectorcraft-cli mcp --connect`, deprecated): one
 //!   `{"id","method","params"}` line in, one `{"id","ok","result"|"error"}` line out.

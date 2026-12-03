@@ -517,15 +517,27 @@ impl PreferencesDraft for Live<'_> {
             edited.iter().filter(|(k, _)| !k.starts_with("__") && *k != AGENTS_KEY).map(|(k, v)| (k.clone(), v.clone())).collect();
         let touch_ws = values.get("touchWorkspace").and_then(Value::as_bool);
         let document_units = self.w.reset_units.as_deref().is_none_or(|u| values.get("unitsGeneral").and_then(Value::as_str) != Some(u));
-        // A refused folder, typed or picked, comes back here as the engine's message.
-        if !values.is_empty() {
-            self.app.run("prefs.set", json!({ "values": values, "documentUnits": document_units }))?;
-        }
-        // The agent settings are saved where `vectorcraft-cli mcp` reads them, not with the preferences.
-        if let Some(agents) = edited.get(AGENTS_KEY) {
+        // The agent settings are saved where `vectorcraft-cli mcp` reads them, not with the preferences: only the
+        // fields changed in the window, so one `prefs.agents` changed while it is open keeps its new value. First,
+        // so a refused agent setting leaves the preferences unapplied too.
+        if let Some(agents) = edited.get(AGENTS_KEY).and_then(Value::as_object) {
+            let read = self.w.source.get::<Map<String, Value>>(AGENTS_KEY).unwrap_or_default();
             let given: Map<String, Value> =
-                agents.as_object().into_iter().flatten().filter(|(k, _)| *k != "allowAgentControl").map(|(k, v)| (k.clone(), v.clone())).collect();
-            self.app.run("prefs.agents", Value::Object(given))?;
+                agents.iter().filter(|(k, v)| *k != "allowAgentControl" && read.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            if !given.is_empty() {
+                self.app.run("prefs.agents", Value::Object(given))?;
+            }
+        }
+        // A refused folder, typed or picked, comes back here as the engine's message.
+        if !values.is_empty()
+            && let Err(e) = self.app.run("prefs.set", json!({ "values": values, "documentUnits": document_units }))
+        {
+            // The agent settings were saved: the window shows them as applied, and Apply doesn't send them again.
+            if let Some(agents) = super::agent_settings(self.app) {
+                self.w.source.set(AGENTS_KEY, &agents);
+                self.w.opened.set(AGENTS_KEY, &agents);
+            }
+            return Err(e);
         }
         let row = |key: &str| edited.get(key).and_then(Value::as_bool);
         // When OK enters the Touch workspace, the task bar is set before the switch, so it goes to the workspace being

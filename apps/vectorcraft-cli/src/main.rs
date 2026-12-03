@@ -390,7 +390,11 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
     } else {
         match prefs_dir::prefs_dir() {
             Some(dir) => Box::new(LiveBackend::new(live_config(dir, when_closed))),
-            // No settings folder (no home folder): no window can be found either.
+            // No settings folder (no home folder): no window can be found either, so `--when-closed error`
+            // refuses rather than answering from a session the agent didn't ask for.
+            None if when_closed == Some(WhenAppClosed::Error) => {
+                return Err("VectorCraft's settings folder can't be found (no home folder), so its window can't be either: open VectorCraft, or run `mcp` without `--when-closed error`".into());
+            }
             None => Box::new(with_stores(Headless::with_document())),
         }
     };
