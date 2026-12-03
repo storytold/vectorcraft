@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use super::labels::holds_plugin_commands;
 use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state_with, why_off};
 use crate::i18n::LangExt as _;
+use crate::icons::ToolIcons;
 use crate::{UiState, VectorcraftApp};
 
 /// The application's name in the application menu and in the layout's own rows.
@@ -282,11 +283,12 @@ fn role(title: &str) -> MenuRole {
 }
 
 /// The hash of what the catalog's rows depend on, which moves its generation: `plays` are the
-/// actions' function keys, a row each, and `type_keys` the chords the Type tool's commands take.
-fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_keys: &[(&str, Vec<Binding>)]) -> u64 {
+/// actions' function keys, a row each, `type_keys` the chords the Type tool's commands take and `tools` the set the
+/// tool rows' icons come from.
+fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_keys: &[(&str, Vec<Binding>)], tools: ToolIcons) -> u64 {
     let mut h = DefaultHasher::new();
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), vectorcraft_text::FontDb::global().generation()).hash(&mut h);
-    (listed, plays, type_keys).hash(&mut h);
+    (listed, plays, type_keys, tools).hash(&mut h);
     h.finish()
 }
 
@@ -349,7 +351,8 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
         plays: crate::panels::actions::function_keys(&app.ui.actions),
         refs,
         overrides: app.shortcut_overrides.clone(),
-        generation: generation(&listed, &[], &[]),
+        tools: ToolIcons::of(&app.session.prefs),
+        generation: generation(&listed, &[], &[], ToolIcons::of(&app.session.prefs)),
     };
     let rows = match app.menus.rows.take().filter(|rows| rows.accepted && rows.inputs == inputs) {
         Some(rows) => rows,
@@ -373,13 +376,15 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
 }
 
 /// What the catalog's rows are made from: the editor's entries, the platform, the actions' function keys, the menu
-/// references with their labels, the user's shortcuts, and the language, plug-ins, scripts, fonts and listed names.
+/// references with their labels, the user's shortcuts, the tool icon set, and the language, plug-ins, scripts, fonts
+/// and listed names.
 struct CatalogInputs {
     snapshot: std::sync::Arc<crate::shortcut_editor::Snapshot>,
     platform: craft::keymap::Platform,
     plays: Vec<(String, craft::keymap::Chord)>,
     refs: Vec<(CommandRef, String, bool)>,
     overrides: std::sync::Arc<craft::keymap::Overrides>,
+    tools: ToolIcons,
     generation: u64,
 }
 
@@ -387,7 +392,7 @@ impl PartialEq for CatalogInputs {
     fn eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.snapshot, &other.snapshot)
             && std::sync::Arc::ptr_eq(&self.overrides, &other.overrides)
-            && (self.platform, self.generation) == (other.platform, other.generation)
+            && (self.platform, self.tools, self.generation) == (other.platform, other.tools, other.generation)
             && self.plays == other.plays
             && self.refs == other.refs
     }
@@ -422,9 +427,11 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
         CommandDef::new(play, name.clone(), Scope::app()).with_default(Binding::new(*chord))
     });
     let mut defs: Vec<CommandDef> = plays
-        .chain(crate::keymap::catalog_defs(inputs.platform, &inputs.snapshot).into_iter().map(|d| match crate::panels::command_icon(&d.command.id) {
-            Some(icon) => d.with_icon(icon),
-            None => d,
+        .chain(crate::keymap::catalog_defs(inputs.platform, &inputs.snapshot).into_iter().map(|d| {
+            match crate::panels::command_icon(&d.command.id, inputs.tools) {
+                Some(icon) => d.with_icon(icon),
+                None => d,
+            }
         }))
         .collect();
     let mut known: HashSet<String> = defs.iter().map(|d| d.command.key()).collect();
@@ -443,7 +450,7 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
 fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft::keymap::Chord)], defs: Vec<CommandDef>) -> Option<AppCatalog> {
     let type_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
     let (defs, linked_keys) = without_linked(defs);
-    match AppCatalog::new(defs, generation(listed, plays, &type_keys)) {
+    match AppCatalog::new(defs, generation(listed, plays, &type_keys, ToolIcons::of(&app.session.prefs))) {
         Ok(catalog) => {
             // While a text field has the keys no shortcut runs, as in production; the text-editing chords still edit it,
             // and the Type tool's commands run while it types.
@@ -715,6 +722,30 @@ mod tests {
         let ctx = crate::testing::ui_context();
         refresh(&mut app, &ctx);
         (app, ctx)
+    }
+
+    /// User Interface › Tool Icons switches the icon each tool's row gives the tool rail, its flyouts and the command
+    /// palette: the next refresh makes the rows again with the other set's icons, under a new catalog generation, which
+    /// the palette builds its entries again for.
+    #[test]
+    fn the_tool_icons_preference_switches_the_tool_rows_icons() {
+        let (mut app, ctx) = app_with_document();
+        let icon = |app: &VectorcraftApp, tool: &str| -> Option<String> {
+            let catalog = app.menus.catalog.as_ref().expect("the menus' catalog");
+            catalog.defs().iter().find(|d| d.command.id == format!("tool:{tool}")).and_then(|d| d.icon.as_deref().map(str::to_owned))
+        };
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("tornado"), "Classic is the default");
+        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"));
+        assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"), "a tool whose icon did not change keeps it");
+        let classic = app.menus.catalog_generation();
+        app.run("prefs.set", json!({"key": "uiToolIcons", "value": "current"})).unwrap();
+        refresh(&mut app, &ctx);
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
+        assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"));
+        assert_ne!(app.menus.catalog_generation(), classic, "the catalog's generation moves with the set");
+        app.run("prefs.set", json!({"key": "uiToolIcons", "value": "classic"})).unwrap();
+        refresh(&mut app, &ctx);
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("tornado"));
     }
 
     /// Edits and selection changes give the rows new states and leave the catalog's rows as they were made.

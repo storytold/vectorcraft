@@ -21,6 +21,8 @@ mod shading;
 pub use shading::{ClassicShading, ClassicSurface, LightGradient, RgbGradient, ShadeGradient};
 mod lights;
 pub use lights::{Light, Lights, MAX_LIGHTS};
+mod material;
+pub use material::{Highlight, Material};
 mod caps;
 mod mesh;
 pub use mesh::{
@@ -106,6 +108,9 @@ pub struct Revolve {
     /// Ambient Light, 0 to 2.
     pub ambient: f64,
     pub shade: bool,
+    /// The surface's Roughness and Metallic. [`Material::DEFAULT`] shades as before they existed;
+    /// any other material adds its specular light ([`Highlight`]).
+    pub material: Material,
     /// Interpolate profile normals using vector gradients. Enabled by default.
     pub smooth_shading: bool,
     /// Close circular endpoint rings of open profiles (sectors on a partial sweep), and the two
@@ -149,6 +154,7 @@ impl Default for Revolve {
             lights: None,
             ambient: 0.25,
             shade: true,
+            material: Material::DEFAULT,
             smooth_shading: true,
             cap_ends: true,
             fill_rule: FillRule::NonZero,
@@ -377,6 +383,9 @@ pub struct Face {
     pub illumination: [f64; 3],
     pub light_gradient: Option<LightGradient>,
     pub rgb_gradient: Option<RgbGradient>,
+    /// The light a material other than [`Material::DEFAULT`] reflects over the paint; `None` for
+    /// the default material and when the face is not shaded.
+    pub highlight: Option<Highlight>,
     /// Curved vector boundary; points remain a bounded visibility approximation.
     pub outline: Option<PathData>,
     /// A single endpoint disk or sector, with its axis centre first in points.
@@ -695,6 +704,29 @@ fn project_face(vertices: &[V3], normals: Option<&[V3]>, o: Revolve, origin: Poi
     if area.abs() < 1e-10 {
         return Ok(None);
     }
+    if material::shades(&o) {
+        let seen = |n: &V3| if n.dot(normal) < 0.0 { V3(-n.0, -n.1, -n.2) } else { *n };
+        let corners: Vec<material::Lit> = normals
+            .map(|normals| normals.iter().zip(vertices).map(|(n, v)| material::lit(&o, seen(n), material::to_eye(eye, *v), light)).collect())
+            .unwrap_or_default();
+        let shading = Shading::of(&points, &corners, material::lit(&o, normal, material::to_eye(eye, centre), light));
+        return Ok(Some(Face {
+            points,
+            depth: vertices.iter().map(|v| v.2).sum::<f64>() / vertices.len() as f64,
+            normal: [normal.0, normal.1, normal.2],
+            brightness: shading.brightness,
+            gradient: shading.gradient,
+            illumination: shading.illumination,
+            light_gradient: shading.light_gradient,
+            rgb_gradient: shading.rgb_gradient,
+            highlight: Some(shading.highlight),
+            outline: None,
+            cap: false,
+            visibility_pieces: None,
+            surface: None,
+            plane,
+        }));
+    }
     let (brightness, gradient) = if let Some(normals) = normals {
         let values: Vec<_> = normals
             .iter()
@@ -741,12 +773,70 @@ fn project_face(vertices: &[V3], normals: Option<&[V3]>, o: Revolve, origin: Poi
         illumination,
         light_gradient,
         rgb_gradient,
+        highlight: None,
         outline: None,
         cap: false,
         visibility_pieces: None,
         surface: None,
         plane,
     }))
+}
+
+/// A face's lighting under a material other than [`Material::DEFAULT`].
+pub(crate) struct Shading {
+    pub(crate) brightness: f64,
+    pub(crate) gradient: Option<ShadeGradient>,
+    pub(crate) illumination: [f64; 3],
+    /// The tone ramp with the face's mean hue for mapped graphics. Proportional, unclipped RGB
+    /// channels share this ramp exactly; independent channel placements retain only their mean hue.
+    pub(crate) light_gradient: Option<LightGradient>,
+    pub(crate) rgb_gradient: Option<RgbGradient>,
+    pub(crate) highlight: Highlight,
+}
+
+impl Shading {
+    /// The lighting of a face drawn at `points` whose corners are lit as `corners` (none for a
+    /// flatly shaded face) and whose own normal is lit as `flat`. A face with corner values takes
+    /// their mean; three corners also give the smooth ramps.
+    pub(crate) fn of(points: &[Point], corners: &[material::Lit], flat: material::Lit) -> Self {
+        let mean = |pick: fn(&material::Lit) -> [f64; 3]| -> [f64; 3] {
+            if corners.is_empty() {
+                return pick(&flat);
+            }
+            let mut sum = [0.0; 3];
+            for c in corners {
+                for (s, v) in sum.iter_mut().zip(pick(c)) {
+                    *s += v;
+                }
+            }
+            sum.map(|s| s / corners.len() as f64)
+        };
+        let illumination = mean(|l| l.paint).map(|v| v.clamp(0.0, 1.0));
+        let average = |rgb: [f64; 3]| (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+        let paints: Vec<[f64; 3]> = corners.iter().map(|c| c.paint).collect();
+        let overs: Vec<[f64; 3]> = corners.iter().map(|c| c.over).collect();
+        let tones: Vec<f64> = paints.iter().map(|p| average(p.map(|v| v.clamp(0.0, 1.0)))).collect();
+        let brightness = average(illumination);
+        let gradient = ShadeGradient::triangle(points, &tones);
+        let rgb_gradient = RgbGradient::triangle(points, &paints);
+        let light_gradient = rgb_gradient.map(|rgb| LightGradient {
+            diffuse: gradient.unwrap_or(ShadeGradient {
+                start: rgb.channels[0].start,
+                end: rgb.channels[0].start,
+                brightness: [tones.iter().sum::<f64>() / tones.len() as f64; 2],
+            }),
+            ambient: 0.0,
+            color: if brightness == 0.0 || illumination == [illumination[0]; 3] { [1.0; 3] } else { illumination.map(|v| v / brightness) },
+        });
+        Self {
+            brightness,
+            gradient,
+            illumination,
+            light_gradient,
+            rgb_gradient,
+            highlight: Highlight { flat: mean(|l| l.over), ramp: RgbGradient::triangle(points, &overs) },
+        }
+    }
 }
 
 /// Evaluate a profile in document space. All subpaths share one axis from `bounds`.
