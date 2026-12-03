@@ -855,6 +855,10 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
             "cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}"
         )));
     }
+    // Deleting the objects above an image in an ordinary group named as a tracing would make it one.
+    if with_doc(h, doc, |_, st| super::removal_makes_tracing(&st.doc, &ids)) {
+        return Err(HostError::Error(super::NOT_A_TRACING.into()));
+    }
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "keepEmpty": true})))?;
     }

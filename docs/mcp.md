@@ -3246,7 +3246,9 @@ through `$`:
   delete the clipping path of a clip group or clipping layer also release that clipping mask in the same undo step,
   so the object above the clipping path does not become the new clipping path; a deletion that leaves the clipping
   path keeps the mask. When the released group is named `Image Trace` and an image would be left at its bottom, they
-  throw `Only Image Trace can make a tracing` and delete nothing. The `removeAll()` of a layer's or group's
+  throw `Only Image Trace can make a tracing` and delete nothing. `textFrames.removeAll()` and the `removeAll()` of a
+  group's `pageItems`, `groupItems` or `compoundPathItems` throw the same error and delete nothing when they would
+  leave an image at the bottom of an ordinary group named `Image Trace`. The `removeAll()` of a layer's or group's
   `pageItems`, and of any `groupItems` or `compoundPathItems`, does not release a mask: it throws as described
   above. Setting `width` or `height` scales the object along
   the page's axes, so a rotated object then reads back the size that was set. `index` and `getByName` throw

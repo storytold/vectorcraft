@@ -3049,6 +3049,19 @@ fn makes_tracing(d: &Document, parent: NodeId, id: NodeId, at: Option<usize>) ->
     }
 }
 
+/// Whether deleting every object in `removed` together would leave one of their parents, an
+/// ordinary group named as a tracing, with an image first in it, which would make it a tracing.
+pub(super) fn removal_makes_tracing(d: &Document, removed: &[NodeId]) -> bool {
+    let going: std::collections::HashSet<NodeId> = removed.iter().copied().collect();
+    let mut parents: Vec<NodeId> = removed.iter().filter_map(|i| d.parent_of(*i)).collect();
+    parents.sort_unstable_by_key(|p| p.0);
+    parents.dedup();
+    parents
+        .into_iter()
+        .filter(|p| named_as_tracing(d, *p))
+        .any(|p| d.children(Some(p)).and_then(|c| c.iter().find(|n| !going.contains(&n.id))).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))))
+}
+
 /// Moves the object `id` to `to` with `node.move`, its index worked out once it has left its place.
 fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Result<(), HostError> {
     let index = with_doc(h, doc, |_, st| {

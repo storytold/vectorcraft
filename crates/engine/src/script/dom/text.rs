@@ -1542,7 +1542,8 @@ fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
         // Type that clips a group or layer releases its mask, so the object above it is not made
         // the clipping path.
         let released = super::masks_cleared_by(&st.doc, &ids);
-        let tracing = super::release_makes_tracing(&st.doc, &released, &ids);
+        // So would deleting the type above an image in an ordinary group named as a tracing.
+        let tracing = super::release_makes_tracing(&st.doc, &released, &ids) || super::removal_makes_tracing(&st.doc, &ids);
         Ok::<_, HostError>((ids, refused, on_locked, released, tracing))
     })?;
     if !refused.is_empty() {
