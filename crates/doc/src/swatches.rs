@@ -127,8 +127,15 @@ impl Document {
     pub fn map_solid_paints(&mut self, f: &mut LinkFn) -> usize {
         let mut n = self.map_art_paints(&mut relink(f));
         for gs in &mut self.graphic_styles {
-            for it in &mut gs.appearance.items {
-                n += usize::from(item_paint_mut(it).map_links(f));
+            for item in &mut gs.appearance.items {
+                match item {
+                    AppearanceItem::Fill(fill) => n += usize::from(fill.paint.map_links(f)),
+                    AppearanceItem::Stroke(stroke) => {
+                        for paint in stroke.paints_mut() {
+                            n += usize::from(paint.map_links(f));
+                        }
+                    }
+                }
             }
         }
         for w in self.swatches_iter_mut() {
@@ -154,7 +161,9 @@ impl Document {
         let mut n = self.map_art_paints(f);
         for gs in &mut self.graphic_styles {
             for it in &mut gs.appearance.items {
-                n += usize::from(replace_paint(item_paint_mut(it), f));
+                for paint in item_paints_mut(it) {
+                    n += usize::from(replace_paint(paint, f));
+                }
             }
         }
         for w in self.swatches_iter_mut() {
@@ -226,7 +235,12 @@ impl Document {
             .chain(self.graph_designs.iter().map(|g| &g.art))
             .chain(self.patterns.iter().flat_map(|p| &p.art))
             .for_each(|n| tree(n));
-        self.graphic_styles.iter().flat_map(|gs| &gs.appearance.items).for_each(|it| f(item_paint(it)));
+        for item in self.graphic_styles.iter().flat_map(|style| &style.appearance.items) {
+            match item {
+                AppearanceItem::Fill(fill) => f(&fill.paint),
+                AppearanceItem::Stroke(stroke) => stroke.paints().for_each(&mut *f),
+            }
+        }
     }
 }
 
@@ -377,17 +391,17 @@ fn try_node_colors<B>(n: &Node, f: &mut dyn FnMut(&Color, Option<&str>) -> Contr
     })
 }
 
-fn item_paint(it: &AppearanceItem) -> &Paint {
+fn item_paints(it: &AppearanceItem) -> Box<dyn Iterator<Item = &Paint> + '_> {
     match it {
-        AppearanceItem::Fill(l) => &l.paint,
-        AppearanceItem::Stroke(l) => &l.paint,
+        AppearanceItem::Fill(l) => Box::new(std::iter::once(&l.paint)),
+        AppearanceItem::Stroke(l) => Box::new(l.paints()),
     }
 }
 
-fn item_paint_mut(it: &mut AppearanceItem) -> &mut Paint {
+fn item_paints_mut(it: &mut AppearanceItem) -> Box<dyn Iterator<Item = &mut Paint> + '_> {
     match it {
-        AppearanceItem::Fill(l) => &mut l.paint,
-        AppearanceItem::Stroke(l) => &mut l.paint,
+        AppearanceItem::Fill(l) => Box::new(std::iter::once(&mut l.paint)),
+        AppearanceItem::Stroke(l) => Box::new(l.paints_mut()),
     }
 }
 
@@ -398,7 +412,12 @@ pub fn node_paints(n: &Node) -> impl Iterator<Item = &Paint> {
         NodeKind::Text(t) => t.runs.as_slice(),
         _ => &[],
     };
-    n.appearance.items.iter().map(item_paint).chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke])).chain(n.extras().colorize.as_deref())
+    n.appearance
+        .items
+        .iter()
+        .flat_map(item_paints)
+        .chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]))
+        .chain(n.extras().colorize.as_deref())
 }
 
 /// The paints a dynamic symbol instance keeps for objects of its art
@@ -449,7 +468,12 @@ pub fn node_paints_mut(n: &mut Node) -> impl Iterator<Item = &mut Paint> {
         _ => &mut [],
     };
     let colorize = n.extras.0.as_deref_mut().and_then(|e| e.colorize.as_deref_mut());
-    n.appearance.items.iter_mut().map(item_paint_mut).chain(runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke])).chain(colorize)
+    n.appearance
+        .items
+        .iter_mut()
+        .flat_map(item_paints_mut)
+        .chain(runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]))
+        .chain(colorize)
 }
 
 /// `n` with `f` applied to its subtree's paints, or `None` when nothing changed (then nothing was

@@ -8,7 +8,7 @@ mod layers;
 mod profile;
 mod stroke_style;
 
-pub use layers::{Effect, FillLayer, StrokeGradientMode, StrokeLayer, stroke_paint_bounds};
+pub use layers::{Effect, FillLayer, MAX_SUB_LINES, StrokeGradientMode, StrokeLayer, SubLine, stroke_paint_bounds};
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
@@ -177,7 +177,13 @@ impl Appearance {
             && self.contents_index.is_none()
             && count(true) <= 1
             && count(false) <= 1
-            && self.items.iter().all(|i| i.visible() && i.effects().is_empty() && i.opacity() == 1.0 && i.blend() == BlendMode::Normal)
+            && self.items.iter().all(|i| {
+                i.visible()
+                    && i.effects().is_empty()
+                    && i.opacity() == 1.0
+                    && i.blend() == BlendMode::Normal
+                    && !matches!(i, AppearanceItem::Stroke(st) if !st.sub_lines.is_empty())
+            })
     }
     /// Fill item `index`, or the topmost fill for `None`. `None` when that item is not a fill.
     pub fn fill_at(&self, index: Option<usize>) -> Option<&FillLayer> {
@@ -273,7 +279,7 @@ impl Appearance {
     /// The visible strokes that paint something.
     pub fn painted_strokes(&self) -> impl Iterator<Item = &StrokeLayer> {
         self.items.iter().filter_map(|i| match i {
-            AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => Some(s),
+            AppearanceItem::Stroke(s) if s.visible && (!s.paint.is_none() || s.paints_anything()) => Some(s),
             _ => None,
         })
     }
@@ -285,7 +291,7 @@ impl Appearance {
     /// Does any stroke draw: one that is shown, has paint, a weight above 0 and an opacity above
     /// 0, wherever it sits in the stack?
     pub fn has_drawn_stroke(&self) -> bool {
-        self.painted_strokes().any(|s| s.width > 0.0 && s.opacity > 0.0)
+        self.painted_strokes().any(|s| s.paints_anything() && s.opacity > 0.0)
     }
     /// Largest distance the painted area can extend beyond any geometry (see
     /// [`StrokeLayer::reach`]); paths measure their own with [`Self::stroked_bounds`].
@@ -299,6 +305,15 @@ impl Appearance {
                 st.width *= s;
                 if let Some(d) = &mut st.dash {
                     d.scale(s);
+                }
+                for line in st.sub_lines.iter_mut().take(MAX_SUB_LINES) {
+                    line.offset *= s;
+                    if let Some(width) = &mut line.width {
+                        *width *= s;
+                    }
+                    if let Some(dash) = &mut line.dash {
+                        dash.scale(s);
+                    }
                 }
             }
         }
@@ -335,19 +350,45 @@ impl Appearance {
 
     /// Gradient paints of the fills and strokes.
     fn gradients_mut(&mut self) -> impl Iterator<Item = &mut vectorcraft_color::GradientPaint> {
-        self.items.iter_mut().filter_map(|i| match i {
-            AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. })
-            | AppearanceItem::Stroke(StrokeLayer { paint: Paint::Gradient(g), .. }) => Some(&mut **g),
-            _ => None,
-        })
+        let mut gradients = Vec::new();
+        for item in &mut self.items {
+            match item {
+                AppearanceItem::Fill(fill) => {
+                    if let Paint::Gradient(g) = &mut fill.paint {
+                        gradients.push(&mut **g);
+                    }
+                }
+                AppearanceItem::Stroke(stroke) => {
+                    for paint in stroke.paints_mut() {
+                        if let Paint::Gradient(g) = paint {
+                            gradients.push(&mut **g);
+                        }
+                    }
+                }
+            }
+        }
+        gradients.into_iter()
     }
     /// Gradient paints of the fills and strokes.
     pub(crate) fn gradients(&self) -> impl Iterator<Item = &vectorcraft_color::GradientPaint> {
-        self.items.iter().filter_map(|i| match i {
-            AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. })
-            | AppearanceItem::Stroke(StrokeLayer { paint: Paint::Gradient(g), .. }) => Some(&**g),
-            _ => None,
-        })
+        let mut gradients = Vec::new();
+        for item in &self.items {
+            match item {
+                AppearanceItem::Fill(fill) => {
+                    if let Paint::Gradient(g) = &fill.paint {
+                        gradients.push(&**g);
+                    }
+                }
+                AppearanceItem::Stroke(stroke) => {
+                    for paint in stroke.paints() {
+                        if let Paint::Gradient(g) = paint {
+                            gradients.push(&**g);
+                        }
+                    }
+                }
+            }
+        }
+        gradients.into_iter()
     }
     /// Is `self` equal to `other`, placed gradients within rounding (1e-6 pt) of each other, as
     /// moving them between boxes leaves them?
@@ -377,11 +418,7 @@ impl Appearance {
     /// Does a fill or stroke carry a gradient whose placement `placed` is (some: placed in document
     /// space; none: fitted to the bounds on each render)?
     fn has_gradient(&self, placed: bool) -> bool {
-        self.items.iter().any(|i| match i {
-            AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. })
-            | AppearanceItem::Stroke(StrokeLayer { paint: Paint::Gradient(g), .. }) => g.is_placed() == placed,
-            _ => false,
-        })
+        self.gradients().any(|gradient| gradient.is_placed() == placed)
     }
     /// Does a fill or stroke carry a gradient that is fitted to the bounds on each render?
     pub fn has_unplaced_gradient(&self) -> bool {
@@ -403,9 +440,16 @@ impl Appearance {
             match i {
                 AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => g.pin(bounds),
                 AppearanceItem::Stroke(s) => {
-                    let b = s.paint_bounds(bounds);
+                    let (base_bounds, base_width) = (s.paint_bounds(bounds), s.width);
                     if let Paint::Gradient(g) = &mut s.paint {
-                        g.pin(b);
+                        g.pin(base_bounds);
+                    }
+                    for line in s.sub_lines.iter_mut().take(MAX_SUB_LINES) {
+                        if let Some(Paint::Gradient(g)) = &mut line.paint {
+                            let lane_bounds =
+                                stroke_paint_bounds(bounds.inflate(line.offset.abs(), line.offset.abs()), line.width.unwrap_or(base_width));
+                            g.pin(lane_bounds);
+                        }
                     }
                 }
                 _ => {}
@@ -420,9 +464,17 @@ impl Appearance {
             match i {
                 AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => g.rebase(from, to),
                 AppearanceItem::Stroke(s) => {
-                    let (f, t) = (s.paint_bounds(from), s.paint_bounds(to));
+                    let (from_base, to_base, base_width) = (s.paint_bounds(from), s.paint_bounds(to), s.width);
                     if let Paint::Gradient(g) = &mut s.paint {
-                        g.rebase(f, t);
+                        g.rebase(from_base, to_base);
+                    }
+                    for line in s.sub_lines.iter_mut().take(MAX_SUB_LINES) {
+                        if let Some(Paint::Gradient(g)) = &mut line.paint {
+                            let width = line.width.unwrap_or(base_width);
+                            let from_lane = stroke_paint_bounds(from.inflate(line.offset.abs(), line.offset.abs()), width);
+                            let to_lane = stroke_paint_bounds(to.inflate(line.offset.abs(), line.offset.abs()), width);
+                            g.rebase(from_lane, to_lane);
+                        }
                     }
                 }
                 _ => {}
@@ -440,22 +492,31 @@ impl Appearance {
     /// (taken at the middle of each gradient's vector). Unplaced ones are fixed to their fit first;
     /// other gradients stay as they are.
     pub fn warp_linear_gradients(&mut self, bounds: vectorcraft_geom::Rect, near: &dyn Fn(vectorcraft_geom::Point) -> vectorcraft_geom::Affine) {
-        for i in &mut self.items {
-            let (g, b) = match i {
-                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => (g, bounds),
-                AppearanceItem::Stroke(s) => {
-                    let b = s.paint_bounds(bounds);
-                    let Paint::Gradient(g) = &mut s.paint else { continue };
-                    (g, b)
-                }
-                _ => continue,
-            };
+        let warp = |paint: &mut Paint, paint_bounds: vectorcraft_geom::Rect| {
+            let Paint::Gradient(g) = paint else { return };
             if g.gradient.kind != vectorcraft_color::GradientKind::Linear {
-                continue;
+                return;
             }
-            g.pin(b);
+            g.pin(paint_bounds);
             if let Some(geom) = g.geom {
                 g.transform(near(geom.start.midpoint(geom.end)));
+            }
+        };
+        for item in &mut self.items {
+            match item {
+                AppearanceItem::Fill(fill) => warp(&mut fill.paint, bounds),
+                AppearanceItem::Stroke(stroke) => {
+                    let base_bounds = stroke.paint_bounds(bounds);
+                    warp(&mut stroke.paint, base_bounds);
+                    let base_width = stroke.width;
+                    for line in stroke.sub_lines.iter_mut().take(MAX_SUB_LINES) {
+                        if let Some(paint) = &mut line.paint {
+                            let lane_bounds =
+                                stroke_paint_bounds(bounds.inflate(line.offset.abs(), line.offset.abs()), line.width.unwrap_or(base_width));
+                            warp(paint, lane_bounds);
+                        }
+                    }
+                }
             }
         }
     }

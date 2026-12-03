@@ -5213,6 +5213,8 @@ liquify-list-end	{0}, {1}	{0} e {1}
 @msg	Offset Path: the offset leaves nothing of the selected paths (an inset larger than the shapes)	Sposta tracciato: lo spostamento non lascia nulla dei tracciati selezionati (uno spostamento verso l’interno maggiore delle forme)
 @msg	Opened {url}	Aperto {url}
 @msg	Outline Stroke: no stroked paths selected	Contorna traccia: nessun tracciato con traccia selezionato
+@msg	no parallel line styles in the selection	nessuno stile di linee parallele nella selezione
+@msg	{C}: no parallel line styles in the selection	{C}: nessuno stile di linee parallele nella selezione
 @msg	PDF settings are not an object	Le impostazioni PDF non sono un oggetto
 @msg	PDF security settings are not an object	Le impostazioni di sicurezza PDF non sono un oggetto
 @msg	PDF writer error: {0}	Errore del generatore PDF: {0}
@@ -6284,6 +6286,22 @@ variable-list-end	{0}, {1}	{0} e {1}
 	Top Right	In alto a destra
 	Bottom Right	In basso a destra
 effect	Soft	Morbido
+	Apply Parallel Line Style	Applica stile linee parallele
+	Add parallel line	Aggiungi linea parallela
+	Parallel Lines	Linee parallele
+	Paint:	Colore:
+	Inherit the stroke's cap	Eredita l'estremità del tratto
+	Expand Parallel Lines	Espandi linee parallele
+	Dash	Tratteggio
+	Dash 4 / 2	Tratteggio 4 / 2
+	Double	Doppia
+	Inherit	Eredita
+	Inherit paint	Eredita colore
+	Lane:	Corsia:
+	Mixed parallel lanes	Corsie parallele miste
+	Parallel style:	Stile parallelo:
+	Road	Strada
+	Triple	Tripla
 effect	Regular	Normale
 	Edge	Bordo
 	System Title Bar	Barra del titolo di sistema

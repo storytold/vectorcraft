@@ -5284,6 +5284,8 @@ variable-list-end	{0}, {1}	{0}、{1}
 @msg	Offset Path: select paths	パスのオフセット: パスを選択してください
 @msg	Offset Path: the offset leaves nothing of the selected paths (an inset larger than the shapes)	パスのオフセット: オフセットすると選択したパスが何も残りません (内側へのオフセットがシェイプより大きい)
 @msg	Outline Stroke: no stroked paths selected	パスのアウトライン: 線のあるパスが選択されていません
+@msg	no parallel line styles in the selection	選択範囲に平行線スタイルがありません
+@msg	{C}: no parallel line styles in the selection	{C}: 選択範囲に平行線スタイルがありません
 @msg	Split Into Grid: select paths large enough for the grid	グリッドに分割: グリッドが収まる大きさのパスを選択してください
 @msg	empty cutter	型抜きに使うパスが空です
 @msg	paths contain invalid coordinates	パスに無効な座標が含まれています
@@ -10778,3 +10780,18 @@ breakText	Glyphs	字形
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	元のファイルを編集するアプリ:
 file-filter	Applications	アプリケーション
+	Apply Parallel Line Style	平行線スタイルを適用
+	Add parallel line	平行線を追加
+	Parallel Lines	平行線
+	Paint:	ペイント:
+	Inherit the stroke's cap	線の線端を継承
+	Expand Parallel Lines	平行線を拡張
+	Dash 4 / 2	破線 4 / 2
+	Double	二重線
+	Inherit	継承
+	Inherit paint	塗りを継承
+	Lane:	レーン:
+	Mixed parallel lanes	平行線レーンが混在
+	Parallel style:	平行線スタイル:
+	Road	道路
+	Triple	三重線

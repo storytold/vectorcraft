@@ -5185,6 +5185,8 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	Offset Path: the offset leaves nothing of the selected paths (an inset larger than the shapes)	Desplazar trazado: el desplazamiento no deja nada de los trazados seleccionados (un desplazamiento hacia dentro mayor que las formas)
 @msg	Opened {url}	Se abrió {url}
 @msg	Outline Stroke: no stroked paths selected	Contornear trazo: no hay trazados con trazo seleccionados
+@msg	no parallel line styles in the selection	no hay estilos de líneas paralelas en la selección
+@msg	{C}: no parallel line styles in the selection	{C}: no hay estilos de líneas paralelas en la selección
 @msg	PDF settings are not an object	los ajustes de PDF no son un objeto
 @msg	PDF security settings are not an object	los ajustes de seguridad de PDF no son un objeto
 @msg	PDF writer error: {0}	error del escritor de PDF: {0}
@@ -10979,3 +10981,18 @@ breakText	Glyphs	Glifos
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Editar original con:
 file-filter	Applications	Aplicaciones
+	Apply Parallel Line Style	Aplicar estilo de líneas paralelas
+	Add parallel line	Agregar línea paralela
+	Parallel Lines	Líneas paralelas
+	Paint:	Pintura:
+	Inherit the stroke's cap	Heredar el extremo del trazo
+	Expand Parallel Lines	Expandir líneas paralelas
+	Dash 4 / 2	Guion 4 / 2
+	Double	Doble
+	Inherit	Heredar
+	Inherit paint	Heredar pintura
+	Lane:	Carril:
+	Mixed parallel lanes	Carriles paralelos mixtos
+	Parallel style:	Estilo paralelo:
+	Road	Carretera
+	Triple	Triple

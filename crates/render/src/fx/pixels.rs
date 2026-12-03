@@ -676,7 +676,11 @@ impl Renderer {
     ) {
         let bounds = g.bounding_box();
         for (j, item) in n.appearance.items.iter().enumerate() {
-            if !item.visible() || item.paint().is_none() {
+            let paints = match item {
+                AppearanceItem::Fill(fill) => fill.visible && !fill.paint.is_none(),
+                AppearanceItem::Stroke(stroke) => stroke.paints_anything(),
+            };
+            if !paints {
                 continue;
             }
             // The item's own geometry effects on `g`, from the cache when there is one.
@@ -692,7 +696,11 @@ impl Renderer {
             };
             let ig = &*ig;
             // The item with its gradient moved along with its own effects.
-            let carried = (!carry.is_empty() && matches!(item.paint(), vectorcraft_color::Paint::Gradient(_))).then(|| {
+            let has_gradient = match item {
+                AppearanceItem::Fill(fill) => matches!(fill.paint, vectorcraft_color::Paint::Gradient(_)),
+                AppearanceItem::Stroke(stroke) => stroke.paints().any(|paint| matches!(paint, vectorcraft_color::Paint::Gradient(_))),
+            };
+            let carried = (!carry.is_empty() && has_gradient).then(|| {
                 let mut ap = vectorcraft_doc::Appearance { items: vec![item.clone()], ..Default::default() };
                 carry.apply(&mut ap);
                 ap.items.pop()
@@ -716,8 +724,12 @@ impl Renderer {
                 AppearanceItem::Fill(_) => ig.clone(),
                 AppearanceItem::Stroke(st) => {
                     let st = &*f.stroke(st);
-                    let w = effects::stroke::aligned_width(st, effects::stroke::is_closed(ig));
-                    crate::stroke::outline(&effects::stroke::stroke_pieces(ig, st).line, st, w, f.px * 0.25)
+                    if st.sub_lines.is_empty() {
+                        let w = effects::stroke::aligned_width(st, effects::stroke::is_closed(ig));
+                        crate::stroke::outline(&effects::stroke::stroke_pieces(ig, st).line, st, w, f.px * 0.25)
+                    } else {
+                        effects::stroke::outline_region(&vectorcraft_geom::PathData::from_bezpath(ig), rule, st).to_bezpath()
+                    }
                 }
             };
             let outset = n.appearance.outset();
@@ -760,7 +772,7 @@ impl Renderer {
                 }
             }
             AppearanceItem::Stroke(st) => {
-                if st.width <= 0.0 {
+                if !st.paints_anything() {
                     return;
                 }
                 // Brushed strokes keep their brush art under effects (e.g. a glowing scatter brush).

@@ -1138,11 +1138,15 @@ impl Node {
             || self.extras().mask.as_ref().is_some_and(|m| !m.disabled)
             || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && colorize(self))
             || effects(&self.appearance.effects)
-            || self
-                .appearance
-                .items
-                .iter()
-                .any(|i| i.visible() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint()) || effects(i.effects())))
+            || self.appearance.items.iter().any(|item| match item {
+                crate::AppearanceItem::Fill(fill) => {
+                    fill.visible && (fill.opacity < 1.0 || fill.blend != BlendMode::Normal || see_through(&fill.paint) || effects(&fill.effects))
+                }
+                crate::AppearanceItem::Stroke(stroke) => {
+                    stroke.paints_anything()
+                        && (stroke.opacity < 1.0 || stroke.blend != BlendMode::Normal || stroke.paints().any(see_through) || effects(&stroke.effects))
+                }
+            })
             // Characters' own fills and strokes, which draw with the object.
             || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
     }

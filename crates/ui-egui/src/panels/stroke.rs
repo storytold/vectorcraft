@@ -27,7 +27,9 @@ use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
 use egui::{Rect, Ui, pos2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, ArrowAlign, Arrowhead, Dash, Document, LineCap, LineJoin, Node, StrokeAlign, StrokeLayer, Unit, WidthProfile};
+use vectorcraft_doc::{
+    Appearance, ArrowAlign, Arrowhead, Dash, Document, LineCap, LineJoin, MAX_SUB_LINES, Node, StrokeAlign, StrokeLayer, SubLine, Unit, WidthProfile,
+};
 use vectorcraft_engine::inspect::StrokeMixed;
 
 use super::{Live, character, current_stroke, live_run, stroke_mixed};
@@ -57,6 +59,8 @@ pub(crate) struct StrokePanel {
     pub brushed: Option<(BrushedKey, Option<bool>)>,
     /// The Stroke popover of the weight's link label is open.
     pub link_open: bool,
+    /// Lanes most recently switched off, restored when parallel lines are enabled again.
+    pub parallel_last: Vec<SubLine>,
 }
 
 /// The stroke a weight edit goes to.
@@ -168,6 +172,41 @@ fn set(app: &mut VectorcraftApp, p: Value) {
     } else {
         app.run("stroke.set", p).ok();
     }
+}
+
+fn set_sub_lines(app: &mut VectorcraftApp, lines: &[SubLine]) {
+    // SubLine is an in-memory serde model; serialization to a command value is infallible for it.
+    if let Ok(value) = serde_json::to_value(lines) {
+        app.run("stroke.set", json!({"subLines": value})).ok();
+    }
+}
+
+/// The built-in parallel presets' lanes, as `stroke.parallelPreset` applies them (mirrored here to
+/// show which preset the current lanes are; `preset_of`'s test keeps them in step).
+fn preset_lanes(preset: &str) -> Vec<SubLine> {
+    match preset {
+        "double" => vec![SubLine { offset: 4.0, width: Some(3.0), paint: Some(Paint::solid(Color::rgb8(245, 245, 238))), ..Default::default() }],
+        "triple" => vec![
+            SubLine { offset: -4.0, width: Some(2.0), paint: Some(Paint::solid(Color::rgb8(224, 97, 64))), ..Default::default() },
+            SubLine { offset: 4.0, width: Some(2.0), paint: Some(Paint::solid(Color::rgb8(236, 198, 91))), ..Default::default() },
+        ],
+        "road" => vec![
+            SubLine { offset: -5.0, width: Some(1.5), paint: Some(Paint::solid(Color::rgb8(245, 239, 218))), ..Default::default() },
+            SubLine { offset: 5.0, width: Some(1.5), paint: Some(Paint::solid(Color::rgb8(245, 239, 218))), ..Default::default() },
+        ],
+        _ => vec![],
+    }
+}
+
+/// Which built-in preset's lanes these are (`None`: custom, no preset applies).
+fn parallel_preset_of(lines: &[SubLine]) -> Option<&'static str> {
+    for (name, preset) in [("double", "double"), ("triple", "triple"), ("road", "road")] {
+        let p = preset_lanes(preset);
+        if p.len() == lines.len() && p.iter().zip(lines).all(|(a, b)| a.offset == b.offset && a.width == b.width && a.paint == b.paint) {
+            return Some(name);
+        }
+    }
+    None
 }
 
 /// The weight the Stroke panel, Control bar and Properties panel show: blank where the selected
@@ -407,6 +446,7 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.ui.stroke_panel.hide_options {
         return;
     }
+    parallel_rows(app, ui, st.as_ref(), &mixed);
     let style = style_of(st.as_ref());
     let editor = StrokeEditor::new(tl!("Stroke"), Bind::given(style.clone()))
         .sections(StrokeSections::PANEL | StrokeSections::DASH_ALIGN)
@@ -417,6 +457,9 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let (Some(new), Some(field)) = (output.events.landed(), output.field) {
         apply_style(app, &style, new.clone(), field);
     }
+    if st.as_ref().is_some_and(|stroke| stroke.dash.is_some()) && ui.small_button(tl!("Dots")).clicked() {
+        set(app, json!({"dash": [0.0, 6.0], "cap": "round", "alignDashes": false}));
+    }
     Divider::horizontal().show(ui);
     arrow_rows(app, ui, st.as_ref());
     Divider::horizontal().show(ui);
@@ -426,6 +469,177 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
             flip_buttons(app, ui, st.as_ref());
         });
     });
+}
+
+/// Controls for the additional lanes of a shape stroke.
+fn parallel_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, mixed: &StrokeMixed) {
+    if character::text_editing(app).is_some() {
+        return;
+    }
+    let lines = st.map(|stroke| stroke.sub_lines.clone()).unwrap_or_default();
+    let on = !lines.is_empty();
+    ui.horizontal(|ui| {
+        let mut enabled = on;
+        if ui.add_enabled(st.is_some(), egui::Checkbox::new(&mut enabled, tl!("Parallel Lines"))).changed() {
+            if on {
+                app.ui.stroke_panel.parallel_last = lines.clone();
+                set(app, json!({"subLines": null}));
+            } else if app.ui.stroke_panel.parallel_last.is_empty() {
+                app.run("stroke.parallelPreset", json!({"preset": "double"})).ok();
+            } else {
+                let last = app.ui.stroke_panel.parallel_last.clone();
+                set_sub_lines(app, &last);
+            }
+        }
+        if on {
+            let current = parallel_preset_of(&lines);
+            let label = match current {
+                Some("double") => tl!("Double"),
+                Some("triple") => tl!("Triple"),
+                Some("road") => tl!("Road"),
+                _ => tl!("Custom"),
+            };
+            egui::ComboBox::from_id_salt("parallel-preset").selected_text(label).show_ui(ui, |ui| {
+                for (preset, label) in [("double", tl!("Double")), ("triple", tl!("Triple")), ("road", tl!("Road"))] {
+                    if ui.selectable_label(current == Some(preset), label).clicked() {
+                        app.run("stroke.parallelPreset", json!({"preset": preset})).ok();
+                        ui.close();
+                    }
+                }
+            });
+        }
+    });
+    if !on && !mixed.sub_lines {
+        return;
+    }
+    if mixed.sub_lines {
+        ui.label(tl!("Mixed parallel lanes"));
+        return;
+    }
+    for (i, line) in lines.iter().enumerate() {
+        ui.push_id(("parallel-lane", i), |ui| {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{} {}", tl!("Line"), i + 1));
+                    let mut next = lines.clone();
+                    let mut changed = false;
+                    let offset = NumberField::new(tl!("Offset:"), Bind::given(Some(line.offset)))
+                        .unit("pt")
+                        .range(-10_000.0..=10_000.0)
+                        .show(ui)
+                        .value()
+                        .copied()
+                        .flatten();
+                    let width = NumberField::new(tl!("Width:"), Bind::given(Some(line.width.unwrap_or(st.map_or(1.0, |stroke| stroke.width)))))
+                        .unit("pt")
+                        .range(0.0..=1000.0)
+                        .show(ui)
+                        .value()
+                        .copied()
+                        .flatten();
+                    let color = line.paint.as_ref().or_else(|| st.map(|stroke| &stroke.paint)).and_then(Paint::color).unwrap_or(Color::BLACK);
+                    let [r, g, b, _] = color.to_rgba8(1.0);
+                    let mut rgb = [r, g, b];
+                    let paint_changed = ui.color_edit_button_srgb(&mut rgb).changed();
+                    let inherit = ui.small_button(tl!("Inherit paint")).clicked();
+                    ui.label(tl!("Cap:"));
+                    for (cap, label) in
+                        [(None, tl!("Inherit")), (Some(LineCap::Round), tl!("Round Cap")), (Some(LineCap::Square), tl!("Projecting Cap"))]
+                    {
+                        if ui.selectable_label(line.cap == cap, label).clicked()
+                            && let Some(target) = next.get_mut(i)
+                        {
+                            target.cap = cap;
+                            changed = true;
+                        }
+                    }
+                    let mut dashed = line.dash.is_some();
+                    if ui.checkbox(&mut dashed, tl!("Dashed")).changed()
+                        && let Some(target) = next.get_mut(i)
+                    {
+                        target.dash = if dashed { Some(Dash { pattern: vec![12.0, 6.0], offset: 0.0, align_corners: true }) } else { None };
+                        changed = true;
+                    }
+                    ui.menu_button(tl!("Dash"), |ui| {
+                        for (label, dash) in [
+                            (tl!("Inherit"), None),
+                            (tl!("Solid"), Some(Dash::default())),
+                            (tl!("Dash 4 / 2"), Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: false })),
+                            (tl!("Dots"), Some(Dash { pattern: vec![0.0, 4.0], offset: 0.0, align_corners: false })),
+                        ] {
+                            if ui.button(label).clicked() {
+                                if let Some(target) = next.get_mut(i) {
+                                    if label == tl!("Dots") {
+                                        target.cap = Some(LineCap::Round);
+                                    }
+                                    target.dash = dash;
+                                    changed = true;
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+                    if let Some(dash) = &line.dash {
+                        let mut aligned = dash.align_corners;
+                        if ui.checkbox(&mut aligned, tl!("Fit dashes to corners and ends")).changed()
+                            && let Some(target) = next.get_mut(i).and_then(|lane| lane.dash.as_mut())
+                        {
+                            target.align_corners = aligned;
+                            changed = true;
+                        }
+                        let mut fields: Vec<Option<f64>> = (0..6).map(|index| dash.pattern.get(index).copied()).collect();
+                        let mut edited = false;
+                        for index in 0..6 {
+                            let label = if index % 2 == 0 { tl!("dash") } else { tl!("gap") };
+                            if let Some(value) =
+                                NumberField::new(format!("{label} {}", index / 2 + 1), Bind::given(fields.get(index).copied().flatten()))
+                                    .id_salt(("lane-dash", index))
+                                    .unit("pt")
+                                    .range(0.0..=10_000.0)
+                                    .show(ui)
+                                    .value()
+                                    .copied()
+                                && let Some(field) = fields.get_mut(index)
+                            {
+                                *field = value;
+                                edited = true;
+                            }
+                        }
+                        if edited && let Some(target) = next.get_mut(i).and_then(|lane| lane.dash.as_mut()) {
+                            target.pattern = fields.into_iter().flatten().collect();
+                            changed = true;
+                        }
+                    }
+                    if let Some(target) = next.get_mut(i) {
+                        if let Some(value) = offset {
+                            target.offset = value;
+                            changed = true;
+                        }
+                        if let Some(value) = width {
+                            target.width = Some(value);
+                            changed = true;
+                        }
+                        if paint_changed || inherit {
+                            target.paint = if inherit { None } else { Some(Paint::solid(Color::rgb8(rgb[0], rgb[1], rgb[2]))) };
+                            changed = true;
+                        }
+                    }
+                    if ui.small_button(tl!("Remove")).clicked() {
+                        next = next.into_iter().enumerate().filter_map(|(index, lane)| (index != i).then_some(lane)).collect();
+                        changed = true;
+                    }
+                    if changed {
+                        set_sub_lines(app, &next);
+                    }
+                });
+            });
+        });
+    }
+    if lines.len() < MAX_SUB_LINES && ui.small_button(tl!("Add parallel line")).clicked() {
+        let mut next = lines;
+        next.push(SubLine { offset: (next.len() as f64 + 1.0) * 3.0, ..Default::default() });
+        set_sub_lines(app, &next);
+    }
 }
 
 /// The arrowhead rows: the start and end heads with Swap, the two scales with their link, and the alignment.
@@ -874,6 +1088,22 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
 mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
+
+    #[test]
+    fn panel_draws_lanes_and_matches_the_engine_presets() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        app.session.execute("shape.line", &json!({"x1": 10, "y1": 50, "x2": 90, "y2": 50})).unwrap();
+        let mut panel = Panel::new(app, show);
+        for preset in ["double", "triple", "road"] {
+            panel.app().session.execute("stroke.parallelPreset", &json!({"preset": preset})).unwrap();
+            panel.frame();
+            assert_eq!(parallel_preset_of(&current_stroke(&panel.app()).unwrap().sub_lines), Some(preset), "{preset}");
+        }
+        panel.app().session.execute("stroke.set", &json!({"subLines": [{"offset": 1.0, "width": 1.0}]})).unwrap();
+        panel.frame();
+        assert_eq!(parallel_preset_of(&current_stroke(&panel.app()).unwrap().sub_lines), None);
+    }
 
     #[test]
     fn editing_an_extended_dash_keeps_other_stroke_options_and_is_undoable() {

@@ -165,7 +165,7 @@ pub fn geometry(n: &Node) -> Option<(PathData, FillRule, bool)> {
 /// the same.
 pub(crate) fn paint_lists(ap: &Appearance) -> (Vec<Value>, Vec<Value>) {
     let fills = ap.items.iter().filter_map(|i| if let AppearanceItem::Fill(f) = i { Some(paint_json(&f.paint)) } else { None }).collect();
-    let stroke = |s: &StrokeLayer| json!({"paint": paint_json(&s.paint), "width": s.width, "join": join_name(s.join), "cap": cap_name(s.cap), "miterLimit": s.miter_limit});
+    let stroke = |s: &StrokeLayer| json!({"paint": paint_json(&s.paint), "width": s.width, "join": join_name(s.join), "cap": cap_name(s.cap), "miterLimit": s.miter_limit, "subLines": &s.sub_lines});
     let strokes = ap.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(stroke(s)) } else { None }).collect();
     (fills, strokes)
 }

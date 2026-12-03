@@ -533,7 +533,10 @@ impl Renderer {
     /// (document space; `tb` their bounds). Fills composite with their own opacity and blend mode;
     /// strokes take every stroke option, as on paths.
     fn draw_text_items(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, items: &[AppearanceItem], all: &BezPath, tb: Rect) {
-        for item in items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
+        for item in items.iter().filter(|item| match item {
+            AppearanceItem::Fill(fill) => fill.visible && !fill.paint.is_none(),
+            AppearanceItem::Stroke(stroke) => stroke.paints_anything(),
+        }) {
             match item {
                 AppearanceItem::Fill(fl) => {
                     let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_color::BlendMode::Normal;
@@ -550,12 +553,11 @@ impl Renderer {
                         ctx.pop_layer();
                     }
                 }
-                AppearanceItem::Stroke(st) if st.width > 0.0 => {
+                AppearanceItem::Stroke(st) => {
                     if st.brush.is_none() || !self.draw_brush(ctx, f, n, all, st) {
                         self.draw_stroke(ctx, f, Affine::IDENTITY, all, FillRule::NonZero, st, None, tb);
                     }
                 }
-                AppearanceItem::Stroke(_) => {}
             }
         }
     }

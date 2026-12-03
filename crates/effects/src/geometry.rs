@@ -39,7 +39,7 @@ impl<'a> GeomContext<'a> {
             NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
             _ => FillRule::NonZero,
         };
-        let stroke = n.appearance.stroke().filter(|s| !s.paint.is_none() && s.width > 0.0);
+        let stroke = n.appearance.stroke().filter(|s| s.has_positive_width());
         Self { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), item: None, doc: None, stage: None }
     }
 
@@ -382,13 +382,15 @@ pub(crate) fn apply_geometry_carrying_within(
 ) -> PathData {
     // `budget` raised to what `path` costs, measured once, and only for a path that has geometry
     // effects.
+    // A parallel line style's lanes can paint where the stroke itself does not.
+    let strokes = |s: &StrokeLayer| s.has_positive_width() && s.paints().any(|p| !p.is_none());
     let has_stroke = match (ctx.item, ctx.appearance) {
         (Some(idx), Some(app)) => match app.items.get(idx) {
-            Some(AppearanceItem::Stroke(s)) => !s.paint.is_none() && s.width > 0.0,
+            Some(AppearanceItem::Stroke(s)) => strokes(s),
             Some(AppearanceItem::Fill(_)) => false,
-            None => ctx.stroke.is_some_and(|s| !s.paint.is_none() && s.width > 0.0),
+            None => ctx.stroke.is_some_and(strokes),
         },
-        _ => ctx.stroke.is_some_and(|s| !s.paint.is_none() && s.width > 0.0),
+        _ => ctx.stroke.is_some_and(strokes),
     };
     let style_safe = ctx.rule == FillRule::NonZero && !has_stroke;
     let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
@@ -499,7 +501,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
                 Some(w) => std::borrow::Cow::Owned(StrokeLayer { width: w, ..base.clone() }),
                 None => std::borrow::Cow::Borrowed(base),
             };
-            if st.width.is_nan() || st.width <= 0.0 {
+            if !st.has_positive_width() {
                 return path.clone();
             }
             stroke::outline_region(path, ctx.rule, &st)

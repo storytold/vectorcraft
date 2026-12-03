@@ -5142,6 +5142,8 @@ liquify-list-end	{0}, {1}	{0} et {1}
 @msg	Offset Path: the offset leaves nothing of the selected paths (an inset larger than the shapes)	Décalage : le décalage ne laisse rien des tracés sélectionnés (un décalage vers l’intérieur plus grand que les formes)
 @msg	Opened {url}	{url} ouvert
 @msg	Outline Stroke: no stroked paths selected	Vectoriser le contour : aucun tracé avec contour sélectionné
+@msg	no parallel line styles in the selection	aucun style de lignes parallèles dans la sélection
+@msg	{C}: no parallel line styles in the selection	{C} : aucun style de lignes parallèles dans la sélection
 @msg	PDF settings are not an object	Les paramètres PDF ne sont pas un objet
 @msg	PDF security settings are not an object	Les paramètres de sécurité PDF ne sont pas un objet
 @msg	PDF writer error: {0}	Erreur du générateur PDF : {0}
@@ -11038,3 +11040,18 @@ breakText	Glyphs	Glyphes
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Modifier l’original avec :
 file-filter	Applications	Applications
+	Apply Parallel Line Style	Appliquer un style de lignes parallèles
+	Add parallel line	Ajouter une ligne parallèle
+	Parallel Lines	Lignes parallèles
+	Paint:	Couleur :
+	Inherit the stroke's cap	Hériter de l'extrémité du contour
+	Expand Parallel Lines	Décomposer les lignes parallèles
+	Dash 4 / 2	Tiret 4 / 2
+	Double	Double
+	Inherit	Hériter
+	Inherit paint	Hériter de la couleur
+	Lane:	Voie :
+	Mixed parallel lanes	Voies parallèles mixtes
+	Parallel style:	Style parallèle :
+	Road	Route
+	Triple	Triple

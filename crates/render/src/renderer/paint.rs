@@ -36,7 +36,7 @@ impl Renderer {
         let solid = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Solid { .. } | vectorcraft_color::Paint::None);
         let needs_bounds = n.appearance.items.iter().any(|i| match i {
             AppearanceItem::Fill(fl) => !solid(&fl.paint),
-            AppearanceItem::Stroke(st) => !solid(&st.paint),
+            AppearanceItem::Stroke(st) => st.paints().any(|paint| !solid(paint)),
         });
         let bounds = if needs_bounds { bp.bounding_box() } else { Rect::ZERO };
         for item in &n.appearance.items {
@@ -61,7 +61,7 @@ impl Renderer {
                     }
                 }
                 AppearanceItem::Stroke(st) => {
-                    if !st.visible || st.paint.is_none() || st.width <= 0.0 {
+                    if !st.paints_anything() {
                         continue;
                     }
                     if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st) {
@@ -101,6 +101,32 @@ impl Renderer {
     /// of, when it is one.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_stroke(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        xf: Affine,
+        bp: &BezPath,
+        rule: FillRule,
+        st: &StrokeLayer,
+        chars: Option<(&Arc<TextGeom>, usize)>,
+        bounds: Rect,
+    ) {
+        if st.width.is_finite() && st.width > 0.0 && !st.paint.is_none() {
+            self.draw_stroke_single(ctx, f, xf, bp, rule, st, chars, bounds);
+        }
+        for line in st.sub_lines.iter().take(vectorcraft_doc::MAX_SUB_LINES).filter(|line| line.is_valid()) {
+            let sub = st.sub_line_stroke(line);
+            if !sub.paints_anything() {
+                continue;
+            }
+            let Some(path) = vectorcraft_geom::parallel::parallel_path(bp, line.offset, (f.px * 0.25).max(0.02), st.miter_limit) else { continue };
+            self.draw_stroke_single(ctx, f, xf, &path, rule, &sub, None, bounds.inflate(line.offset.abs(), line.offset.abs()));
+        }
+    }
+
+    /// Draw one lane. Temporary lanes have no document-owned stroke, so the caches do not retain them.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_stroke_single(
         &mut self,
         ctx: &mut RenderContext,
         f: &Frame,

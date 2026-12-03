@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn parallel_lanes_round_trip_and_legacy_strokes_default_empty() {
+    let old: StrokeLayer = serde_json::from_str(r#"{"paint":{"type":"none"},"width":2.0}"#).unwrap();
+    assert!(old.sub_lines.is_empty());
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+    stroke.sub_lines.push(SubLine {
+        offset: -3.0,
+        width: Some(1.5),
+        paint: Some(Paint::solid(Color::WHITE)),
+        dash: Some(Dash::default()),
+        cap: Some(LineCap::Round),
+    });
+    let encoded = serde_json::to_string(&stroke).unwrap();
+    let decoded: StrokeLayer = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, stroke);
+}
+
+#[test]
 fn hidden_attributes_show_again() {
     let mut a = Appearance::default_art();
     assert!(!a.has_hidden() && !a.show_all());

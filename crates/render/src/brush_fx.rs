@@ -43,7 +43,8 @@ fn shows_definitions(brush: &Brush, st: &StrokeLayer) -> bool {
         }
         BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => vec![],
     };
-    matches!(st.paint, vectorcraft_color::Paint::Pattern { .. }) || crate::fx::Reads::of_all(art.into_iter()).shows_definitions()
+    st.paints().any(|paint| matches!(paint, vectorcraft_color::Paint::Pattern { .. }))
+        || crate::fx::Reads::of_all(art.into_iter()).shows_definitions()
 }
 
 /// The names and art of `doc`'s patterns and symbols, in order.
@@ -209,8 +210,21 @@ impl Renderer {
                 {
                     self.brushes.made += 1;
                 }
-                let pieces: Arc<Vec<Arc<Node>>> =
-                    Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
+                let mut pieces = Vec::new();
+                let mut base = st.clone();
+                base.sub_lines.clear();
+                if base.paints_anything() {
+                    pieces.extend(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, &base));
+                }
+                for line in st.sub_lines.iter().take(vectorcraft_doc::MAX_SUB_LINES).filter(|line| line.is_valid()) {
+                    let sub = st.sub_line_stroke(line);
+                    if sub.paints_anything()
+                        && let Some(offset) = vectorcraft_geom::parallel::parallel_path(bp, line.offset, 0.05, st.miter_limit)
+                    {
+                        pieces.extend(vectorcraft_brush::stroke_pieces(f.doc, &brush, &offset, &sub));
+                    }
+                }
+                let pieces: Arc<Vec<Arc<Node>>> = Arc::new(pieces.into_iter().map(Arc::new).collect());
                 let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
                 let definitions = shows_definitions(&brush, st);
                 let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };

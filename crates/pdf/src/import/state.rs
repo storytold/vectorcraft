@@ -1,7 +1,8 @@
 use super::cid::{CidText, FontInfo};
 use super::{
-    Affine, Arc, BezPath, BlendMode, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap, LineFacts,
-    LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine, TypeStroke,
+    Affine, AppearanceItem, Arc, BezPath, BlendMode, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob,
+    LineCap, LineFacts, LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs,
+    TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
 
@@ -366,7 +367,12 @@ pub(super) fn paints(nodes: &[Arc<Node>]) -> Vec<Paint> {
     let mut out = vec![];
     for n in nodes {
         n.walk(&mut |c| {
-            out.extend(c.appearance.items.iter().map(|i| i.paint().clone()));
+            for item in &c.appearance.items {
+                match item {
+                    AppearanceItem::Fill(fill) => out.push(fill.paint.clone()),
+                    AppearanceItem::Stroke(stroke) => out.extend(stroke.paints().cloned()),
+                }
+            }
             out.extend(c.extras().colorize.as_deref().cloned());
         });
     }

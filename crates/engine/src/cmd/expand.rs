@@ -572,7 +572,11 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
             gradient_art(d, &fl, &path, bounds, f, g, to)
         });
         let Some(art) = art else {
-            if item.visible() && !item.paint().is_none() {
+            let paints = match item {
+                AppearanceItem::Fill(fill) => fill.visible && !fill.paint.is_none(),
+                AppearanceItem::Stroke(stroke) => stroke.paints_anything(),
+            };
+            if paints {
                 rest.push(item.clone());
             }
             continue;
@@ -1061,7 +1065,11 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: impl Fn(&Document, &
         let art = tiles.and_then(|(f, fl, t)| tile_art(d, &fl, f, &t));
         full |= art.as_ref().is_some_and(|a| a.count_with_masks() > room);
         let Some(art) = art.filter(|a| a.count_with_masks() <= room) else {
-            if item.visible() && !item.paint().is_none() {
+            let paints = match item {
+                AppearanceItem::Fill(fill) => fill.visible && !fill.paint.is_none(),
+                AppearanceItem::Stroke(stroke) => stroke.paints_anything(),
+            };
+            if paints {
                 rest.push(item.clone());
             }
             continue;

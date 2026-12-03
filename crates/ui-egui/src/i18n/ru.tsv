@@ -5210,6 +5210,8 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	Offset Path: the offset leaves nothing of the selected paths (an inset larger than the shapes)	Смещение контура: после смещения от выделенных контуров ничего не остаётся (смещение внутрь больше самих фигур)
 @msg	Opened {url}	Открыто {url}
 @msg	Outline Stroke: no stroked paths selected	Обводка контура: не выделены контуры с обводкой
+@msg	no parallel line styles in the selection	в выделении нет стилей параллельных линий
+@msg	{C}: no parallel line styles in the selection	{C}: в выделении нет стилей параллельных линий
 @msg	PDF settings are not an object	параметры PDF не являются объектом
 @msg	PDF security settings are not an object	параметры безопасности PDF не являются объектом
 @msg	PDF writer error: {0}	ошибка записи PDF: {0}
@@ -11130,3 +11132,18 @@ shape	Open	Открытый
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Редактировать оригинал в:
 file-filter	Applications	Приложения
+	Apply Parallel Line Style	Применить стиль параллельных линий
+	Add parallel line	Добавить параллельную линию
+	Parallel Lines	Параллельные линии
+	Paint:	Цвет:
+	Inherit the stroke's cap	Наследовать окончание обводки
+	Expand Parallel Lines	Разобрать параллельные линии
+	Dash 4 / 2	Штрих 4 / 2
+	Double	Двойной
+	Inherit	Наследовать
+	Inherit paint	Наследовать цвет
+	Lane:	Линия:
+	Mixed parallel lanes	Смешанные параллельные линии
+	Parallel style:	Стиль параллельных линий:
+	Road	Дорога
+	Triple	Тройной

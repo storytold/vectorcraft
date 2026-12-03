@@ -1152,7 +1152,7 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
 /// Whether `n` is a path with a visible stroke (outlining turns it into a fill).
 pub(super) fn stroked(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
-        && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0))
+        && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.paints_anything()))
 }
 
 /// Drop the overprints of `n` itself.

@@ -636,10 +636,17 @@ fn own_paints(
     painted_runs: Option<&(&vectorcraft_doc::TextObject, BTreeSet<usize>)>,
     label: &PaintNames<'_>,
 ) -> Vec<String> {
+    // A stroke's parallel lanes paint their own paints too.
+    let item_paints = |i: &vectorcraft_doc::AppearanceItem| -> Vec<Paint> {
+        match i {
+            vectorcraft_doc::AppearanceItem::Fill(fill) => vec![fill.paint.clone()],
+            vectorcraft_doc::AppearanceItem::Stroke(stroke) => stroke.paints().cloned().collect(),
+        }
+    };
     if matches!(n.kind, NodeKind::Path { guide: true, .. })
         || members.contains(&std::ptr::from_ref(n))
         || painted_runs.is_some_and(|(_, r)| r.is_empty())
-        || n.appearance.items.iter().all(|i| label(i.paint()).is_empty())
+        || n.appearance.items.iter().all(|i| item_paints(i).iter().all(|p| label(p).is_empty()))
     {
         return vec![];
     }
@@ -649,10 +656,10 @@ fn own_paints(
         .then(|| vectorcraft_render::effects::image_paint(Some(d), n).into_iter().flat_map(|(_, _, item)| label(item.paint())).collect());
     let mut out: Vec<String> = vec![];
     for item in &n.appearance.items {
-        if !item.visible() || item.opacity() <= 0.0 || matches!(item, vectorcraft_doc::AppearanceItem::Stroke(s) if s.width <= 0.0) {
+        if !item.visible() || item.opacity() <= 0.0 || matches!(item, vectorcraft_doc::AppearanceItem::Stroke(s) if !s.has_positive_width()) {
             continue;
         }
-        for name in label(item.paint()) {
+        for name in item_paints(item).iter().flat_map(label) {
             if shaped.as_ref().is_none_or(|s| s.contains(&name)) && !out.contains(&name) {
                 out.push(name);
             }
@@ -1137,6 +1144,12 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
                     && st.width > 0.0
                 {
                     st.width = st.width.round().max(1.0);
+                    for line in st.sub_lines.iter_mut().take(vectorcraft_doc::MAX_SUB_LINES) {
+                        line.offset = line.offset.round();
+                        if let Some(width) = &mut line.width {
+                            *width = width.round().max(1.0);
+                        }
+                    }
                     odd |= st.width as i64 % 2 == 1 && st.align == vectorcraft_doc::StrokeAlign::Center;
                 }
             }

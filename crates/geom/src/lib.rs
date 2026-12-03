@@ -13,6 +13,7 @@ pub mod bez;
 pub mod corners;
 pub mod curvature;
 pub mod hit;
+pub mod parallel;
 pub mod path;
 pub mod projective;
 pub mod recognize;

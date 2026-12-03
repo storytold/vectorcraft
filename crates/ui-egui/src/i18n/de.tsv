@@ -5075,6 +5075,8 @@ liquify-list-end	{0}, {1}	{0} und {1}
 @msg	Offset Path: the offset leaves nothing of the selected paths (an inset larger than the shapes)	Pfad verschieben: Der Versatz lässt von den ausgewählten Pfaden nichts übrig (ein Versatz nach innen, der größer ist als die Formen)
 @msg	Opened {url}	{url} geöffnet
 @msg	Outline Stroke: no stroked paths selected	Konturlinie: keine Pfade mit Kontur ausgewählt
+@msg	no parallel line styles in the selection	kein Stil für parallele Linien in der Auswahl
+@msg	{C}: no parallel line styles in the selection	{C}: kein Stil für parallele Linien in der Auswahl
 @msg	PDF settings are not an object	die PDF-Einstellungen sind kein Objekt
 @msg	PDF security settings are not an object	die PDF-Sicherheitseinstellungen sind kein Objekt
 @msg	PDF writer error: {0}	Fehler beim Schreiben der PDF-Datei: {0}
@@ -10682,3 +10684,18 @@ breakText	Glyphs	Glyphen
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Original bearbeiten mit:
 file-filter	Applications	Anwendungen
+	Apply Parallel Line Style	Stil für parallele Linien anwenden
+	Add parallel line	Parallele Linie hinzufügen
+	Parallel Lines	Parallele Linien
+	Paint:	Farbe:
+	Inherit the stroke's cap	Linienende des Strichs übernehmen
+	Expand Parallel Lines	Parallele Linien erweitern
+	Dash 4 / 2	Strich 4 / 2
+	Double	Doppelt
+	Inherit	Übernehmen
+	Inherit paint	Farbe übernehmen
+	Lane:	Spur:
+	Mixed parallel lanes	Gemischte parallele Spuren
+	Parallel style:	Paralleler Stil:
+	Road	Straße
+	Triple	Dreifach

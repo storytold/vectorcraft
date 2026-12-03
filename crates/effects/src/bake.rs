@@ -995,33 +995,63 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -
     for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| paints(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
         clear_item_effects(&mut it);
-        pieces.push(match &it {
-            AppearanceItem::Stroke(st) if outline_strokes && st.brush.is_none() => {
-                let outline = crate::stroke::outline_region(&ig, rule, st);
-                match st.path_gradient() {
-                    // A gradient along or across the stroke: its gradient meshes clipped to the outline.
-                    Some(g) => {
-                        let mut clip = Node::path(n.id, outline, Appearance::default());
-                        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
-                            *clipping = true;
-                        }
-                        let meshes = crate::stroke::gradient_meshes(&ig.to_bezpath(), rule, st, &g.gradient);
-                        let meshes = meshes.into_iter().map(|m| Node::new(n.id, NodeKind::Mesh(m)));
-                        let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
-                        let mut group = Node::new(n.id, NodeKind::Group { children, clip: true });
-                        (group.opacity, group.blend) = (st.opacity, st.blend);
-                        group.appearance.effects = st.effects.clone();
-                        Arc::new(group)
+        if let AppearanceItem::Stroke(st) = &it
+            && outline_strokes
+            && st.brush.is_none()
+        {
+            // The outline `outline` of stroke `st` along `path` as a piece of the expanded art.
+            let stroke_piece = |outline: PathData, path: &PathData, st: &StrokeLayer| match st.path_gradient() {
+                // A gradient along or across the stroke: its gradient meshes clipped to the outline.
+                Some(g) => {
+                    let mut clip = Node::path(n.id, outline, Appearance::default());
+                    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+                        *clipping = true;
                     }
-                    None => {
-                        let effects = st.effects.clone();
-                        let fill = FillLayer { opacity: st.opacity, blend: st.blend, effects, ..FillLayer::new(st.paint.stroke_as_fill()) };
-                        piece(outline, FillRule::NonZero, AppearanceItem::Fill(fill))
-                    }
+                    let meshes = crate::stroke::gradient_meshes(&path.to_bezpath(), rule, st, &g.gradient);
+                    let meshes = meshes.into_iter().map(|m| Node::new(n.id, NodeKind::Mesh(m)));
+                    let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
+                    let mut group = Node::new(n.id, NodeKind::Group { children, clip: true });
+                    (group.opacity, group.blend) = (st.opacity, st.blend);
+                    group.appearance.effects = st.effects.clone();
+                    Arc::new(group)
+                }
+                None => {
+                    let effects = st.effects.clone();
+                    let fill = FillLayer { opacity: st.opacity, blend: st.blend, effects, ..FillLayer::new(st.paint.stroke_as_fill()) };
+                    piece(outline, FillRule::NonZero, AppearanceItem::Fill(fill))
+                }
+            };
+            if st.sub_lines.is_empty() {
+                pieces.push(stroke_piece(crate::stroke::outline_region(&ig, rule, st), &ig, st));
+                continue;
+            }
+            // A parallel line style: the stroke itself, then each lane along its own offset path.
+            let bp = ig.to_bezpath();
+            let mut base = st.clone();
+            base.sub_lines.clear();
+            if base.paints_anything() {
+                let outline = crate::stroke::outline_region(&ig, rule, &base);
+                if !outline.is_empty() {
+                    pieces.push(stroke_piece(outline, &ig, &base));
                 }
             }
-            _ => piece(ig, rule, it),
-        });
+            for line in st.sub_lines.iter().take(vectorcraft_doc::MAX_SUB_LINES).filter(|line| line.is_valid()) {
+                let sub = st.sub_line_stroke(line);
+                if !sub.paints_anything() {
+                    continue;
+                }
+                let Some(offset) = vectorcraft_geom::parallel::parallel_path(&bp, line.offset, crate::stroke::OUTLINE_TOL, st.miter_limit) else {
+                    continue;
+                };
+                let sub_path = PathData::from_bezpath(&offset);
+                let outline = crate::stroke::outline_region(&sub_path, rule, &sub);
+                if !outline.is_empty() {
+                    pieces.push(stroke_piece(outline, &sub_path, &sub));
+                }
+            }
+            continue;
+        }
+        pieces.push(piece(ig, rule, it));
     }
     m.appearance.items.clear();
     m.appearance.contents_index = None;

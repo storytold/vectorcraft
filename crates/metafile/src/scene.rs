@@ -357,7 +357,7 @@ impl<'a> Scene<'a> {
                     }
                     self.fill(bp, rule, &f.paint, f.opacity, bounds);
                 }
-                AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && st.width.is_finite() => self.stroke(bp, rule, st, bounds),
+                AppearanceItem::Stroke(st) if st.paints_anything() => self.stroke(bp, rule, st, bounds),
                 _ => {}
             }
         }
@@ -483,6 +483,20 @@ impl<'a> Scene<'a> {
     }
 
     fn stroke(&mut self, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect) {
+        if !st.sub_lines.is_empty() {
+            let mut base = st.clone();
+            base.sub_lines.clear();
+            self.stroke(bp, rule, &base, bounds);
+            for line in st.sub_lines.iter().take(vectorcraft_doc::MAX_SUB_LINES).filter(|line| line.is_valid()) {
+                let Some(offset) = vectorcraft_geom::parallel::parallel_path(bp, line.offset, stroke::OUTLINE_TOL, st.miter_limit) else { continue };
+                let sub = st.sub_line_stroke(line);
+                self.stroke(&offset, rule, &sub, bounds.inflate(line.offset.abs(), line.offset.abs()));
+            }
+            return;
+        }
+        if !st.width.is_finite() || st.width <= 0.0 || st.paint.is_none() {
+            return;
+        }
         if st.brush.is_some()
             && self.nest < MAX_NEST
             && let Some(art) = self.brush_art(bp, st)

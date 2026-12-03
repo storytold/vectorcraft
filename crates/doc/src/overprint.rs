@@ -270,7 +270,13 @@ pub fn darken_overprints(a: &mut Arc<Node>, discard_white: &DiscardWhite, images
     for it in &mut n.appearance.items {
         match it {
             crate::AppearanceItem::Fill(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) => l.blend = BlendMode::Darken,
-            crate::AppearanceItem::Stroke(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) => l.blend = BlendMode::Darken,
+            crate::AppearanceItem::Stroke(l)
+                if l.overprint
+                    && l.blend == BlendMode::Normal
+                    && !l.paints().filter(|paint| !paint.is_none()).all(|paint| discard_white.discards(paint)) =>
+            {
+                l.blend = BlendMode::Darken;
+            }
             _ => {}
         }
     }

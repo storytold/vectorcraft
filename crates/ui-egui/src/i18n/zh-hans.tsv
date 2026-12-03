@@ -10918,3 +10918,18 @@ breakText	Glyphs	字形
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	编辑原稿所用应用：
 file-filter	Applications	应用程序
+	Apply Parallel Line Style	应用平行线样式
+	Add parallel line	添加平行线
+	Parallel Lines	平行线
+	Paint:	颜色：
+	Inherit the stroke's cap	继承线段的端点
+	Expand Parallel Lines	展开平行线
+	Dash 4 / 2	虚线 4 / 2
+	Double	双线
+	Inherit	继承
+	Inherit paint	继承填色
+	Lane:	线道：
+	Mixed parallel lanes	平行线道混合
+	Parallel style:	平行线样式：
+	Road	道路
+	Triple	三线

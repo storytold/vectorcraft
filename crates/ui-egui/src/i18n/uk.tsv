@@ -5197,6 +5197,8 @@ liquify-list-end	{0}, {1}	{0} і {1}
 @msg	Offset Path: the offset leaves nothing of the selected paths (an inset larger than the shapes)	Зміщення контуру: після зміщення від виділених контурів нічого не лишається (зміщення всередину більше за самі фігури)
 @msg	Opened {url}	Відкрито {url}
 @msg	Outline Stroke: no stroked paths selected	Обведення контуру: не виділено контури з обведенням
+@msg	no parallel line styles in the selection	у виділенні немає стилів паралельних ліній
+@msg	{C}: no parallel line styles in the selection	{C}: у виділенні немає стилів паралельних ліній
 @msg	PDF settings are not an object	Параметри PDF не є об’єктом
 @msg	PDF security settings are not an object	Параметри безпеки PDF не є об’єктом
 @msg	PDF writer error: {0}	Помилка запису PDF: {0}
@@ -10692,3 +10694,18 @@ breakText	Glyphs	Гліфи
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Редагувати оригінал у:
 file-filter	Applications	Програми
+	Apply Parallel Line Style	Застосувати стиль паралельних ліній
+	Add parallel line	Додати паралельну лінію
+	Parallel Lines	Параллельные линии
+	Paint:	Колір:
+	Inherit the stroke's cap	Успадкувати закінчення обведення
+	Expand Parallel Lines	Розібрати паралельні лінії
+	Dash 4 / 2	Штрих 4 / 2
+	Double	Подвійний
+	Inherit	Успадкувати
+	Inherit paint	Успадкувати колір
+	Lane:	Лінія:
+	Mixed parallel lanes	Змішані паралельні лінії
+	Parallel style:	Стиль паралельних ліній:
+	Road	Дорога
+	Triple	Потрійний

@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, LineCap, LineJoin, Node, NodeKind, SavedProfile, Scaling, StrokeAlign, StrokeLayer,
-    Unit, WidthProfile,
+    ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, LineCap, LineJoin, MAX_SUB_LINES, Node, NodeKind, SavedProfile, Scaling, StrokeAlign,
+    StrokeLayer, SubLine, Unit, WidthProfile,
 };
 use vectorcraft_geom::PathData;
 use vectorcraft_tools::builder::is_live_paint;
@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             ["Window", "Stroke"],
             None,
-            "{weight?: pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?, align?: center|inside|outside, dash?: [d,g,…]|null (a 0 dash with a round or projecting cap draws dots or squares; a new pattern keeps the current offset and alignment), dashOffset? (exact dashes only), alignDashes?: bool (true: dashes fitted to corners and path ends, every run between them holding whole periods with a dash centred on each corner and end; false, the default for a new pattern: exact lengths), startArrow?, endArrow?: Arrow|NotchedArrow|ArrowOpen|LineArrow|Barbed|Concave|DoubleArrow|HalfArrowLeft|HalfArrowRight|Chevron|Feather|Swallowtail|Triangle|TriangleOpen|TriangleReverse|TriangleBar|Kite|Leaf|Drop|Circle|CircleOpen|HalfCircle|Oval|Target|Square|SquareOpen|Tag|TagOpen|Diamond|DiamondOpen|Hexagon|HexagonOpen|Star|Cross|Plus|Bar|DoubleBar|DotOnBar|Slash|DoubleSlash|Bracket|Fork|null|{custom: name} (a custom arrowhead of the arrowheads file, stroke.arrowheads.list)|{Custom: {name, path, stop?}} (a custom head with its art, as document.inspect reports one; stop: where the stroke ends under the head, in head units back from the tip, 0..64 (otherwise, or without one, halfway along the head); refused when the path fills no area, parts thinner than a millionth of a head unit counting as none, or has more than 4096 anchors, more than 4096 subpaths or a point more than 64 head units from the tip) (HalfArrowLeft/Right: one barb, left or right of the direction the head points), arrowAlign?: \"extend\" (tip past the end point, default)|\"tip\" (tip on the end point; the stroke is shortened), profile?: \"uniform\"|\"lens\"|\"taperStart\"|\"taperEnd\"|\"pinch\"|\"teardrop\"|\"wave\"|a saved profile's name (stroke.widthProfile.list), widthPoints?, gradientMode? (as document.inspect reports them in strokeOptions, so those read back unchanged; ignored here: a custom profile is set with the Width tool, gradientMode with paint.editGradient), item?: stroke item index|null (omitted: the Appearance panel's active item if it is a stroke, else the top stroke, created when missing), ids?|id?, defaultsOnly?: bool, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} Without a stroke item, type takes weight, cap, join, miterLimit, align (around its glyph outlines; the type stays live) and the dash options as its characters' stroke (every run; text.setRangeStyle `strokeOptions` styles a range), and images and symbol instances (also in groups) are left alone; a Live Paint group takes them on its edges only. With nothing selected (and no ids) they set up the next object drawn (appearance.newArt; weight always does). On a path directly in a graph series, the graph also stores a weight it changes on the topmost visible stroke (docs/mcp.md); on a graph label's stroke row, the graph stores the label's topmost visible fill and stroke rows for every label of its kind, and on its characters the stroke options they take; on a graph's axis line, tick mark or radar ring, the graph stores the paint, weight, opacity and blend mode of its topmost visible fill and stroke rows that the edit changes, and the weight it writes to the topmost visible stroke, for every line of its kind, and not its caps, joins, dashes, alignment or arrowheads. While the Live Paint Bucket is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given (refused with ids, id or item), only the stroke for new art changes (the bucket paints edges with its color and weight) → {objects: how many objects took the stroke options}",
+            "{weight?: pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?, align?: center|inside|outside, dash?: [d,g,…]|null (a 0 dash with a round or projecting cap draws dots or squares; a new pattern keeps the current offset and alignment), dashOffset? (exact dashes only), alignDashes?: bool (true: dashes fitted to corners and path ends, every run between them holding whole periods with a dash centred on each corner and end; false, the default for a new pattern: exact lengths), startArrow?, endArrow?: Arrow|NotchedArrow|ArrowOpen|LineArrow|Barbed|Concave|DoubleArrow|HalfArrowLeft|HalfArrowRight|Chevron|Feather|Swallowtail|Triangle|TriangleOpen|TriangleReverse|TriangleBar|Kite|Leaf|Drop|Circle|CircleOpen|HalfCircle|Oval|Target|Square|SquareOpen|Tag|TagOpen|Diamond|DiamondOpen|Hexagon|HexagonOpen|Star|Cross|Plus|Bar|DoubleBar|DotOnBar|Slash|DoubleSlash|Bracket|Fork|null|{custom: name} (a custom arrowhead of the arrowheads file, stroke.arrowheads.list)|{Custom: {name, path, stop?}} (a custom head with its art, as document.inspect reports one; stop: where the stroke ends under the head, in head units back from the tip, 0..64 (otherwise, or without one, halfway along the head); refused when the path fills no area, parts thinner than a millionth of a head unit counting as none, or has more than 4096 anchors, more than 4096 subpaths or a point more than 64 head units from the tip) (HalfArrowLeft/Right: one barb, left or right of the direction the head points), arrowAlign?: \"extend\" (tip past the end point, default)|\"tip\" (tip on the end point; the stroke is shortened), profile?: \"uniform\"|\"lens\"|\"taperStart\"|\"taperEnd\"|\"pinch\"|\"teardrop\"|\"wave\"|a saved profile's name (stroke.widthProfile.list), widthPoints?, gradientMode? (as document.inspect reports them in strokeOptions, so those read back unchanged; ignored here: a custom profile is set with the Width tool, gradientMode with paint.editGradient), subLines?: list|null, item?: stroke item index|null (omitted: the Appearance panel's active item if it is a stroke, else the top stroke, created when missing), ids?|id?, defaultsOnly?: bool, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} Without a stroke item, type takes weight, cap, join, miterLimit, align (around its glyph outlines; the type stays live) and the dash options as its characters' stroke (every run; text.setRangeStyle `strokeOptions` styles a range), and images and symbol instances (also in groups) are left alone; a Live Paint group takes them on its edges only. With nothing selected (and no ids) they set up the next object drawn (appearance.newArt; weight always does). On a path directly in a graph series, the graph also stores a weight it changes on the topmost visible stroke (docs/mcp.md); on a graph label's stroke row, the graph stores the label's topmost visible fill and stroke rows for every label of its kind, and on its characters the stroke options they take; on a graph's axis line, tick mark or radar ring, the graph stores the paint, weight, opacity and blend mode of its topmost visible fill and stroke rows that the edit changes, and the weight it writes to the topmost visible stroke, for every line of its kind, and not its caps, joins, dashes, alignment or arrowheads. While the Live Paint Bucket is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given (refused with ids, id or item), only the stroke for new art changes (the bucket paints edges with its color and weight); `subLines` is a list of up to 8 additional `{offset, width?, paint?, dash?, cap?}` lanes (positive offsets are left of the path direction) → {objects: how many objects took the stroke options}",
             has_doc,
             stroke_set
         ),
@@ -44,6 +44,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?|id?, defaultsOnly?: bool (as stroke.set)} lower each selected stroke's weight by one step, as stroke.weightUp raises it, down to a quarter unit (a thinner weight is kept) → {objects}",
             has_doc,
             |s, p| stroke_step(s, p, false)
+        ),
+        cmd!(
+            "stroke.parallelPreset",
+            "Apply Parallel Line Style",
+            ["Window", "Stroke"],
+            None,
+            "{preset: double|triple|road|none, item?: stroke item index|null, ids?} apply an original built-in parallel line style or remove its sub-lines; with selected art it is also the next object drawn's style",
+            has_doc,
+            parallel_preset
         ),
         cmd!(
             "stroke.setAdvanced",
@@ -107,6 +116,7 @@ pub(crate) struct StrokeChange {
     align_dashes: Option<bool>,
     /// Align Stroke: centred, inside or outside the shape (or the glyphs, on type).
     align: Option<StrokeAlign>,
+    sub_lines: Option<Vec<SubLine>>,
 }
 
 /// The value param `key` names in `table` (see [`crate::inspect::CAPS`]); `None` when absent.
@@ -121,6 +131,9 @@ fn named<T: Copy>(table: &[(T, &str)], p: &Value, key: &str, cmd: &str) -> Resul
 
 impl StrokeChange {
     pub(crate) fn parse(p: &Value, cmd: &str) -> Result<Self> {
+        if cmd != "stroke.set" && p.get("subLines").is_some() {
+            return Err(bad(cmd, "parallel line styles apply to shape strokes, not character strokes"));
+        }
         let num = |k: &str| p.get(k).and_then(Value::as_f64);
         let dash = match p.get("dash") {
             None => None,
@@ -133,6 +146,19 @@ impl StrokeChange {
             }
             Some(v) => return Err(bad(cmd, format!("dash must be a list of lengths or null, got {v}"))),
         };
+        let sub_lines = match p.get("subLines") {
+            None => None,
+            Some(Value::Null) => Some(vec![]),
+            Some(Value::Array(_)) => {
+                let value = p.get("subLines").cloned().ok_or_else(|| bad(cmd, "subLines is missing"))?;
+                let lines: Vec<SubLine> = serde_json::from_value(value).map_err(|_| bad(cmd, "subLines contains an invalid lane"))?;
+                if lines.len() > MAX_SUB_LINES || lines.iter().any(|line| !line.is_valid()) {
+                    return Err(bad(cmd, format!("subLines must contain at most {MAX_SUB_LINES} valid lanes")));
+                }
+                Some(lines)
+            }
+            Some(_) => return Err(bad(cmd, "subLines must be a list or null")),
+        };
         Ok(Self {
             weight: num("weight").map(|w| w.clamp(0.0, 1000.0)),
             cap: named(&CAPS, p, "cap", cmd)?,
@@ -142,6 +168,7 @@ impl StrokeChange {
             dash_offset: num("dashOffset"),
             align_dashes: p.get("alignDashes").and_then(Value::as_bool),
             align: named(&ALIGNS, p, "align", cmd)?,
+            sub_lines,
         })
     }
 
@@ -154,6 +181,7 @@ impl StrokeChange {
             && self.dash_offset.is_none()
             && self.align_dashes.is_none()
             && self.align.is_none()
+            && self.sub_lines.is_none()
     }
 
     pub(crate) fn apply(&self, st: &mut StrokeLayer) {
@@ -183,6 +211,9 @@ impl StrokeChange {
             if let Some(a) = self.align_dashes {
                 d.align_corners = a;
             }
+        }
+        if let Some(lines) = &self.sub_lines {
+            st.sub_lines = lines.clone();
         }
     }
 
@@ -234,6 +265,70 @@ fn own_stroke_or_leaves(s: &Session, p: &Value) -> Result<Vec<vectorcraft_doc::N
         }
     }
     Ok(out)
+}
+
+fn parallel_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "stroke.parallelPreset";
+    let preset = str_param(p, "preset").ok_or_else(|| bad(C, "preset is required"))?;
+    let (width, paint, lines) = match preset {
+        "none" => (None, None, vec![]),
+        "double" => (
+            Some(3.0),
+            Some(Paint::solid(Color::rgb8(32, 38, 48))),
+            vec![SubLine { offset: 4.0, width: Some(3.0), paint: Some(Paint::solid(Color::rgb8(245, 245, 238))), ..Default::default() }],
+        ),
+        "triple" => (
+            Some(2.0),
+            Some(Paint::solid(Color::rgb8(31, 42, 68))),
+            vec![
+                SubLine { offset: -4.0, width: Some(2.0), paint: Some(Paint::solid(Color::rgb8(224, 97, 64))), ..Default::default() },
+                SubLine { offset: 4.0, width: Some(2.0), paint: Some(Paint::solid(Color::rgb8(236, 198, 91))), ..Default::default() },
+            ],
+        ),
+        "road" => (
+            Some(8.0),
+            Some(Paint::solid(Color::rgb8(48, 54, 61))),
+            vec![
+                SubLine { offset: -5.0, width: Some(1.5), paint: Some(Paint::solid(Color::rgb8(245, 239, 218))), ..Default::default() },
+                SubLine { offset: 5.0, width: Some(1.5), paint: Some(Paint::solid(Color::rgb8(245, 239, 218))), ..Default::default() },
+            ],
+        ),
+        _ => return Err(bad(C, "preset must be double|triple|road|none")),
+    };
+    let item = item_target(s, p, C)?.of_kind(s, false);
+    let ids = item.targets(s, p)?;
+    let apply = |st: &mut StrokeLayer| {
+        if let Some(width) = width {
+            st.width = width;
+        }
+        if let Some(paint) = &paint {
+            st.paint = paint.clone();
+        }
+        st.sub_lines = lines.clone();
+    };
+    edit_items(s, &ids, item, None, C, "Stroke", false, |n, index| {
+        if matches!(&n.kind, NodeKind::Text(_)) {
+            return Err(bad(C, "parallel line styles apply to shape strokes, not character strokes"));
+        }
+        if index.is_none() && n.appearance.stroke().is_none() {
+            n.appearance.set_stroke(Paint::solid(Color::BLACK));
+        }
+        if let Some(st) = n.appearance.stroke_at_mut(index) {
+            apply(st);
+        }
+        Ok(())
+    })?;
+    // Commit the next-art defaults only after the selected-art edit succeeds.
+    if let Some(width) = width {
+        s.paint.stroke_width = width;
+    }
+    if let Some(paint) = &paint {
+        s.paint.stroke = paint.clone();
+    }
+    if let Some(st) = s.new_art_stroke_mut() {
+        apply(st);
+    }
+    ok()
 }
 
 fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -317,8 +412,14 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(id) => Some(s.resolve_profile(id).ok_or_else(|| bad(C, format!("unknown profile {id} (see stroke.widthProfile.list)")))?),
     };
-    let set = |st: &mut StrokeLayer| {
+    // `align` stays out of the template: inside/outside only makes sense for a closed path, so
+    // the next object drawn keeps the align its shape allows.
+    let set = |st: &mut StrokeLayer, with_align: bool| {
+        let old_align = st.align;
         change.apply(st);
+        if !with_align {
+            st.align = old_align;
+        }
         if let Some(a) = &sa {
             st.start_arrow = a.clone();
         }
@@ -340,6 +441,9 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
         if index.is_none()
             && let NodeKind::Text(t) = &mut n.kind
         {
+            if change.sub_lines.is_some() {
+                return Err(bad(C, "parallel line styles apply to shape strokes, not character strokes"));
+            }
             // Character strokes are drawn in text space, scaled by the type's transform.
             let k = Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
             t.runs.iter_mut().for_each(|r| change.apply_char_scaled(&mut r.style, k));
@@ -353,7 +457,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
             n.appearance.set_stroke(if visible { Paint::solid(Color::BLACK) } else { Paint::None });
         }
         if let Some(st) = n.appearance.stroke_at_mut(index) {
-            set(st);
+            set(st, true);
         }
         super::object::snap_if_aligned(n);
         Ok(())
@@ -365,8 +469,12 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     {
         s.paint.stroke_width = w;
     }
-    if new_art && let Some(st) = s.new_art_stroke_mut() {
-        set(st);
+    if (new_art || !ids.is_empty()) && !only_design_art {
+        // The panel's stroke options are what the next object drawn takes, also when the edit
+        // went to selected art (the proxies keep carrying paint and weight).
+        if let Some(st) = s.new_art_stroke_mut() {
+            set(st, false);
+        }
     }
     Ok(json!({"objects": ids.iter().collect::<std::collections::BTreeSet<_>>().len()}))
 }
@@ -592,6 +700,7 @@ impl DocState {
             miter_limit: differs(|a, b| a.miter_limit == b.miter_limit),
             align: differs(|a, b| a.align == b.align),
             dash: differs(|a, b| a.dash == b.dash),
+            sub_lines: differs(|a, b| a.sub_lines == b.sub_lines),
             can_align,
         }
     }

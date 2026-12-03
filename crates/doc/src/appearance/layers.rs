@@ -56,6 +56,27 @@ impl FillLayer {
     }
 }
 
+/// One lane of an enhanced parallel line style. `offset` is signed relative to the path's
+/// direction (positive to its left); absent attributes inherit the parent stroke.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SubLine {
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub offset: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint: Option<Paint>,
+    /// An absent value inherits the parent dash; an empty pattern means solid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<Dash>,
+    /// An absent value inherits the parent cap; a lane of dots needs a round or projecting cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<LineCap>,
+}
+
+/// Maximum number of additional lanes attached to one parent stroke.
+pub const MAX_SUB_LINES: usize = 8;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StrokeLayer {
     pub paint: Paint,
@@ -130,6 +151,9 @@ pub struct StrokeLayer {
     /// pressure, it stays with this path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wheel: Option<PressureProfile>,
+    /// Additional lanes for a composite parallel line style; empty preserves legacy single strokes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_lines: Vec<SubLine>,
 }
 
 /// How a gradient on a stroke is laid out (the Gradient panel's Stroke buttons). Saved by variant
@@ -177,6 +201,16 @@ fn is_hundreds(v: &(f64, f64)) -> bool {
     *v == (100.0, 100.0)
 }
 
+impl SubLine {
+    /// Whether the lane is safe to use in rendering and bounds calculations.
+    pub fn is_valid(&self) -> bool {
+        self.offset.is_finite()
+            && self.offset.abs() <= 10_000.0
+            && self.width.is_none_or(|w| w.is_finite() && (0.0..=1000.0).contains(&w))
+            && self.dash.as_ref().is_none_or(|d| d.pattern.len() <= 6 && d.pattern.iter().all(|v| v.is_finite() && *v >= 0.0) && d.offset.is_finite())
+    }
+}
+
 impl StrokeLayer {
     pub fn new(paint: Paint, width: f64) -> Self {
         Self {
@@ -205,7 +239,47 @@ impl StrokeLayer {
             bearing: None,
             rotation: None,
             wheel: None,
+            sub_lines: vec![],
         }
+    }
+    /// Whether the parent stroke or any valid lane has a positive, finite weight.
+    pub fn has_positive_width(&self) -> bool {
+        (self.width.is_finite() && self.width > 0.0)
+            || self.sub_lines.iter().take(MAX_SUB_LINES).filter(|line| line.is_valid()).any(|line| {
+                let width = line.width.unwrap_or(self.width);
+                width.is_finite() && width > 0.0
+            })
+    }
+    /// Whether the parent stroke or any valid lane paints visible art.
+    pub fn paints_anything(&self) -> bool {
+        self.visible
+            && ((self.width.is_finite() && self.width > 0.0 && !self.paint.is_none())
+                || self.sub_lines.iter().take(MAX_SUB_LINES).filter(|line| line.is_valid()).any(|line| {
+                    let sub = self.sub_line_stroke(line);
+                    sub.width.is_finite() && sub.width > 0.0 && !sub.paint.is_none()
+                }))
+    }
+    /// Make an independent single-stroke lane from this style's shared stroke attributes.
+    pub fn sub_line_stroke(&self, line: &SubLine) -> Self {
+        let mut stroke = self.clone();
+        stroke.sub_lines.clear();
+        stroke.width = line.width.unwrap_or(self.width);
+        stroke.paint = line.paint.clone().unwrap_or_else(|| self.paint.clone());
+        if let Some(dash) = &line.dash {
+            stroke.dash = Some(dash.clone());
+        }
+        if let Some(cap) = line.cap {
+            stroke.cap = cap;
+        }
+        stroke
+    }
+    /// Parent paint and any explicit per-lane paint overrides.
+    pub fn paints(&self) -> impl Iterator<Item = &Paint> {
+        std::iter::once(&self.paint).chain(self.sub_lines.iter().take(MAX_SUB_LINES).filter_map(|line| line.paint.as_ref()))
+    }
+    /// Mutable parent paint and explicit per-lane overrides.
+    pub fn paints_mut(&mut self) -> impl Iterator<Item = &mut Paint> {
+        std::iter::once(&mut self.paint).chain(self.sub_lines.iter_mut().take(MAX_SUB_LINES).filter_map(|line| line.paint.as_mut()))
     }
     /// The least weight an arrowhead is drawn at, in points ([`Self::arrow_weight`]).
     pub const LEAST_ARROW_WEIGHT: f64 = 0.25;
@@ -256,7 +330,11 @@ impl StrokeLayer {
         let side = self.side_reach(true).max(self.side_reach(false));
         let miter = if self.join == LineJoin::Miter { self.miter_limit.max(1.0) } else { 1.0 };
         let cap = if self.cap == LineCap::Square { std::f64::consts::SQRT_2 } else { 1.0 };
-        (side * miter.max(cap)).max(self.arrow_reach())
+        let own = (side * miter.max(cap)).max(self.arrow_reach());
+        self.sub_lines.iter().take(MAX_SUB_LINES).filter(|line| line.is_valid()).fold(own, |reach, line| {
+            let sub = self.sub_line_stroke(line);
+            reach.max(line.offset.abs() + sub.reach())
+        })
     }
     /// The box an unplaced gradient on this stroke fits to (see [`stroke_paint_bounds`]).
     pub fn paint_bounds(&self, geometric: vectorcraft_geom::Rect) -> vectorcraft_geom::Rect {
