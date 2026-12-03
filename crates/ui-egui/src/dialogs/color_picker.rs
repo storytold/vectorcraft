@@ -45,9 +45,9 @@ pub(crate) enum Target {
     /// The stroke proxy of the document it opened in (`None` with no document open).
     Stroke { document: Option<u64>, reverts: u64 },
     /// The active stop of the gradient in the fill or stroke proxy.
-    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<NodeId>, stops: Vec<GradientStop>, index: usize },
+    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, stops: Vec<GradientStop>, index: usize },
     /// The active point of the freeform gradient in the fill or stroke proxy.
-    FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<NodeId>, index: usize },
+    FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, index: usize },
     /// The background colour of this artboard.
     Artboard { document: u64, reverts: u64, index: usize },
     /// A colour row `key` of the open dialog `parent`.
@@ -348,6 +348,16 @@ fn finish(
     }
 }
 
+/// Scope a gradient command to the proxy's owning node and appearance row when present.
+fn set_owner(params: &mut Value, owner: Option<(NodeId, Option<usize>)>) {
+    if let Some((id, item)) = owner {
+        params["ids"] = json!([id.0]);
+        if let Some(item) = item {
+            params["item"] = json!(item);
+        }
+    }
+}
+
 /// The command that applies colour `c` to the picker's target, and its params.
 fn paint_command(target: &Target, c: Color) -> (&'static str, Value) {
     match target {
@@ -360,16 +370,12 @@ fn paint_command(target: &Target, c: Color) -> (&'static str, Value) {
                 s.set_color(c, None);
             }
             let mut params = json!({ "stroke": stroke, "stops": stops_json(&updated), "keepModel": true });
-            if let Some(id) = owner {
-                params["ids"] = json!([id.0]);
-            }
+            set_owner(&mut params, *owner);
             ("paint.editGradient", params)
         }
         Target::FreeformPoint { stroke, owner, index, .. } => {
             let mut params = json!({ "index": index, "color": color_json(&c), "stroke": stroke, "keepModel": true });
-            if let Some(id) = owner {
-                params["ids"] = json!([id.0]);
-            }
+            set_owner(&mut params, *owner);
             ("paint.freeform.setPoint", params)
         }
     }

@@ -553,7 +553,7 @@ fn gradient_picker_leaves_other_selected_gradients_unchanged() {
     .unwrap();
 
     app.run("select.all", json!({})).unwrap();
-    assert_eq!(app.session.proxy_source_id(false), Some(id_a), "A is the first selected object (proxy owner)");
+    assert_eq!(app.session.proxy_source_id(false), Some((id_a, None)), "A is the first selected object (proxy owner)");
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
 
     app.run("ui.colorPicker", json!({})).unwrap();
@@ -570,4 +570,41 @@ fn gradient_picker_leaves_other_selected_gradients_unchanged() {
     };
     assert_eq!(stop_hexes(id_a), vec!["#ffffff", "#ff0000"]);
     assert_eq!(stop_hexes(id_b), vec!["#0000ff", "#00ff00"]);
+}
+
+#[test]
+fn gradient_picker_edits_active_appearance_fill_row() {
+    let (mut app, ctx) = app();
+    let id = app.session.doc().unwrap().selection.objects[0];
+    // Lower fill (item 0): [#112233, #445566]; upper fill (item 2 after Stroke at 1): [#0000ff, #00ff00].
+    app.run(
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]}}),
+    )
+    .unwrap();
+    app.run("appearance.addFill", json!({})).unwrap();
+    app.run(
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#00ff00"}]}}),
+    )
+    .unwrap();
+
+    // Select the lower fill row (item 0) and stop 1.
+    app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    set_hex(&mut app, &ctx, "#ff0000");
+    ok(&mut app, &ctx);
+
+    let row_hexes = |item: usize| -> Vec<String> {
+        let doc = &app.session.doc().unwrap().doc;
+        let Paint::Gradient(g) = doc.node(id).unwrap().appearance.paint_at(Some(item), true).unwrap() else {
+            panic!("expected gradient at item {item}");
+        };
+        g.gradient.stops.iter().map(|s| s.color.to_hex()).collect()
+    };
+    assert_eq!(row_hexes(0), vec!["#112233", "#ff0000"], "lower active fill row updated");
+    assert_eq!(row_hexes(2), vec!["#0000ff", "#00ff00"], "topmost fill row stayed untouched");
 }

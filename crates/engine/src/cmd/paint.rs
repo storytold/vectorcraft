@@ -256,14 +256,14 @@ impl Session {
         None
     }
 
-    /// The document node whose paint the proxy for `stroke` shows (`None` for the defaults, tool
-    /// paint, or a symbol instance part).
-    pub fn proxy_source_id(&self, stroke: bool) -> Option<NodeId> {
+    /// The document node and optional appearance item whose paint the proxy for `stroke` shows
+    /// (`None` for the defaults, tool paint, or a symbol instance part).
+    pub fn proxy_source_id(&self, stroke: bool) -> Option<(NodeId, Option<usize>)> {
         let st = self.active()?;
         if st.selection.symbol_part.is_some() {
             return None;
         }
-        self.proxy_source(stroke).map(|(n, _)| n.id)
+        self.proxy_source(stroke).map(|(n, item)| (n.id, item))
     }
 
     /// The opacity (0..1) of the fill that `paint.setFill {opacity}` sets (or of the stroke that
