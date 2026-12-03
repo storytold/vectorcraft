@@ -46,3 +46,76 @@ jobs:
           cargo test --locked -p craft-pdf --features content,raster --lib vectorcraft_legacy_spool_qa | tee "$RUNNER_TEMP/vector-spool.log"
           grep -F 'transparent_rgb_sheet_is_opaque_and_the_vector_sheet_is_retained ... ok' "$RUNNER_TEMP/vector-spool.log"
           grep -F 'live_process_colour_overprint_and_plain_vectors_are_preserved ... ok' "$RUNNER_TEMP/vector-spool.log"
+
+  windows:
+    needs: eligibility
+    runs-on: windows-2025
+    timeout-minutes: 145
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/pdfcraft
+          ref: df3f32dfb4c4ca711b7b4fa41cd67a5fd46af50d
+          path: fixture
+          persist-credentials: false
+      - name: Select a separate build directory on the runner
+        shell: pwsh
+        run: |
+          $drive = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 -and $_.Root -match '^[A-Za-z]:\\$' } | Sort-Object -Descending Free | Select-Object -First 1
+          "CARGO_TARGET_DIR=$(Join-Path $drive.Root "vector-v3-$env:GITHUB_RUN_ID")" >> $env:GITHUB_ENV
+      - name: Build the native VectorCraft app print path against the exact shared revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          previous=77ade517ecb2a6ad86feb2f9983a098ad5738fc6
+          sed -i "s/$previous/$SHARED_REV/g" Cargo.toml apps/vectorcraft-web/Cargo.toml
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/vector-v3-graph.json"
+          python - <<'PY'
+          import json, os, pathlib
+          graph = pathlib.Path(os.environ["RUNNER_TEMP"]) / "vector-v3-graph.json"
+          packages = json.loads(graph.read_text(encoding="utf-8"))["packages"]
+          for crate in ("craft", "craft-print", "craft-pdf", "hayro"):
+              sources = [p["source"] for p in packages if p["name"] == crate]
+              print(crate, sources)
+              assert len(sources) == 1 and sources[0].endswith("#" + os.environ["SHARED_REV"])
+          PY
+          cat >> apps/vectorcraft/src/printing.rs <<'RUST'
+
+          #[cfg(all(windows, test))]
+          mod legacy_queue_capture {
+              include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.github/qa/vectorcraft-legacy-queue.rs"));
+          }
+          RUST
+          cargo test --locked -p vectorcraft --bin vectorcraft printing:: -- --nocapture
+      - name: Capture actual output on the signed inbox v3 and v4 file-port queues
+        shell: pwsh
+        run: ./.github/qa/prepare-legacy-queue-capture.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: vectorcraft-legacy-queue-captures
+          path: captured-postscript/
+          if-no-files-found: warn
+          retention-days: 7
+
+  inspect:
+    needs: windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: vectorcraft-legacy-queue-captures
+          path: prints
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          packages: ghostscript qpdf python3-pil
+      - name: Render captured Windows jobs and check their artwork
+        shell: bash
+        run: /usr/bin/python3 .github/qa/inspect-vectorcraft-legacy-queue.py prints
