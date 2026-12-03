@@ -10423,7 +10423,10 @@ A null is read as a key left out. When a step fails on a file or data set, that 
 place in the `commands` sent, from 1, counting the Open steps the batch skips: with `commands` of an Open, an Unlock
 All and an Align, a failed Align gives `` action step 3 (`object.align`) failed: `` and the reason. The batch's own
 opening of a source file, choosing of a data set and destination save, export or close give their errors without a
-step number. This numbering is VectorCraft's own rule. Before any file is opened, `action.batch` refuses a step
+step number. This numbering is VectorCraft's own rule. When a file or data set fails in a batch run from the Batch
+dialog, the status bar gives the counts and a message lists each failed path or data set name with its `error`: the
+first 10, each error cut to 300 characters, then how many more failed, and a line when Stop on Errors ended the
+batch. Before any file is opened, `action.batch` refuses a step
 without a command, with a command the engine does not have, with params its command refuses, or with
 `command.batch`, `action.batch` (batches cannot nest) or `prefs.import`, and names it the same way, from 1: with
 `commands` of an Unlock All and a `prefs.import`, the error is
