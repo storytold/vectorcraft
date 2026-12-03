@@ -1123,6 +1123,25 @@ fn a_color_alt_dropped_on_registration_becomes_a_new_swatch() {
     assert_eq!(d.swatch(REGISTRATION).map(|w| w.paint.clone()), registration, "Registration is unchanged");
 }
 
+/// Of two Recent Colors chips that draw the same color, the one clicked paints the art, in its own model.
+#[test]
+fn a_recent_color_chip_paints_its_own_color_when_another_chip_draws_the_same() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "color": {"c": 10, "m": 60, "y": 20, "k": 5}, "keepModel": true})).unwrap();
+    let cmyk = app.session.recent_colors[0];
+    let hex = cmyk.to_hex();
+    app.run("paint.setFill", json!({"ids": [id], "color": hex})).unwrap();
+    assert_eq!(app.session.recent_colors[..2], [Color::from_hex(&hex).unwrap(), cmyk], "two chips of one drawn color");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click_role_nth(&hex, Role::LIST_BOX_OPTION, 1);
+    assert_eq!(fill_of(&panel.app(), vectorcraft_doc::NodeId(id)), Some(Paint::solid(cmyk)), "the second chip's CMYK color");
+}
+
 /// A rectangle filled with a CMYK color and then an RGB one, so Recent Colors holds the RGB color
 /// first and the CMYK one second; → its id and the CMYK color.
 fn art_with_two_recent_colors(app: &mut VectorcraftApp) -> (vectorcraft_doc::NodeId, Color) {

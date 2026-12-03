@@ -373,7 +373,12 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
     let subpaths: Vec<Value> =
         subs.iter().map(|sp| json!({"anchors": sp.anchors.iter().map(anchor_json).collect::<Vec<_>>(), "closed": sp.closed})).collect();
     super::atomically(h, |h| {
+        // The anchors and segments the new points no longer have leave the selection before the
+        // points are written. The undo step of the edit keeps the selection from before that, so
+        // undoing it selects them again.
+        let mut kept = None;
         if let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid) {
+            kept = Some(st.selection.clone());
             let selection = &mut st.selection;
             if let Some(anchors) = selection.anchors.get_mut(&item.id) {
                 anchors.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.anchors.len()));
@@ -392,15 +397,31 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
             {
                 selection.remove(item.id);
             }
+            if kept.as_ref().is_some_and(|before| *before == st.selection) {
+                kept = None;
+            }
         }
-        edit_item(h, item, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))
+        // The document as the edit's step keeps it, read after the switch to it, which can measure
+        // its type again.
+        let doc = super::edit_item_with(h, item, |h| {
+            let doc = h.session.borrow().active().map(|st| st.doc.clone());
+            super::command(h, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))?;
+            Ok(doc)
+        })?;
+        if let Some((doc, selection)) = doc.zip(kept)
+            && let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid)
+            && let Some(step) = st.history.undo.last_mut().filter(|step| Arc::ptr_eq(&step.doc, &doc))
+        {
+            step.selection = Arc::new(selection);
+        }
+        Ok(())
     })?;
     Ok(())
 }
 
 /// The object whose paint the path `n` with id `id` shows: its compound path or compound shape
 /// when it is a member of one, since the paint commands paint that owner in its place.
-pub(super) fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) -> &'a crate::doc::Node {
+fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) -> &'a crate::doc::Node {
     d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }) || p.is_compound_shape()).unwrap_or(n)
 }
 
@@ -1001,7 +1022,7 @@ fn path_set_guides(h: &super::Host, a: &[Data]) -> Answer {
     if clipping {
         return Err(HostError::Error(format!("Cannot make PathItem {} a guide: it is a clipping path", item.id.0)));
     }
-    see_all_points(h);
+    see_all_points(h)?;
     let kept = h.dom.editing.replace(Some(item));
     let r = on_doc(h, item.doc.uid, true, |h| {
         command(h, "select.set", &json!({"ids": [item.id.0]}))?;
@@ -1375,6 +1396,20 @@ pub(super) fn resized_stroke_weight(h: &super::Host, item: Item, percent: f64, c
     Ok(((new_width - width).abs() > 1e-9).then_some(new_width))
 }
 
+/// The largest stroke weight in the path `item`'s own appearance, in points.
+pub(super) fn largest_stroke_weight(h: &super::Host, item: Item) -> std::result::Result<f64, HostError> {
+    read_path(h, item, |_, n, _| {
+        n.appearance
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                vectorcraft_doc::AppearanceItem::Stroke(stroke) => Some(stroke.width),
+                vectorcraft_doc::AppearanceItem::Fill(_) => None,
+            })
+            .fold(0.0, f64::max)
+    })
+}
+
 /// Whether `item` is a path, so [`resized_stroke_weight`] applies to it.
 pub(super) fn is_path(h: &super::Host, item: Item) -> bool {
     with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })))
@@ -1515,38 +1550,67 @@ fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
 /// change that a later command reverses still makes the points stale. Paths under the object that
 /// the object model is changing ([`super::State`]), or that object itself, take the change as the
 /// object model's own, and their points stay valid. A document that is the one the run last looked
-/// at is skipped, as are its paths.
-pub(super) fn see_all_points(h: &super::Host) {
-    let keys: Vec<(u64, u64)> = {
+/// at is skipped, as are its paths. The look is charged by the objects it looks at.
+pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostError> {
+    let (keys, looked_at): (Vec<(u64, u64)>, u64) = {
         let s = h.session.borrow();
         let mut docs = h.dom.point_docs.borrow_mut();
         let seen = h.dom.point_nodes.borrow();
         let mut keys = Vec::new();
+        let mut looked_at = 0u64;
         docs.retain(|uid, before| {
             let after = s.documents().iter().find(|d| d.uid == *uid).map(|st| &st.doc);
             if after.is_some_and(|after| Arc::ptr_eq(before, after)) {
                 return true;
             }
+            // A document none of whose paths the run still holds points of is not looked at; reading
+            // points again keeps it as it is then.
+            if seen.get(uid).is_none_or(std::collections::HashMap::is_empty) {
+                return false;
+            }
             // Editing a path in an Objects on Path group can move the other paths in the group, so
             // the outermost such group is looked at in place of the path.
+            // Each node is paired with the node of the same id under the same parent now, so that no
+            // node is searched for through the whole document.
             let mut todo: Vec<_> = match h.dom.editing.get().filter(|item| item.doc.uid == *uid) {
                 Some(item) => {
                     let group = before
                         .ancestry(item.id)
                         .and_then(|a| a.into_iter().find(|g| before.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)));
-                    node_arc(before, group.unwrap_or(item.id)).into_iter().collect()
+                    let id = group.unwrap_or(item.id);
+                    node_arc(before, id).map(|n| (n, after.and_then(|d| node_arc(d, id)))).into_iter().collect()
                 }
-                None => before.layers.iter().collect(),
+                None => paired(&before.layers, after.map(|d| &d.layers), &mut looked_at),
             };
-            while let Some(node) = todo.pop() {
-                if after.and_then(|d| node_arc(d, node.id)).is_some_and(|n| Arc::ptr_eq(node, n)) {
+            // A group that moved to another parent keeps its node, so a node with children that is
+            // not found under its old parent is looked for among all the nodes now, listed once.
+            let mut all: Option<std::collections::HashMap<NodeId, &Arc<crate::doc::Node>>> = None;
+            while let Some((node, mut now)) = todo.pop() {
+                looked_at += 1;
+                if now.is_none()
+                    && node.children().is_some()
+                    && let Some(d) = after
+                {
+                    let all = all.get_or_insert_with(|| {
+                        let mut m = std::collections::HashMap::new();
+                        let mut stack: Vec<&Arc<crate::doc::Node>> = d.layers.iter().collect();
+                        while let Some(n) = stack.pop() {
+                            m.insert(n.id, n);
+                            stack.extend(n.children().into_iter().flatten());
+                        }
+                        looked_at += m.len() as u64;
+                        m
+                    });
+                    now = all.get(&node.id).copied();
+                }
+                if now.is_some_and(|n| Arc::ptr_eq(node, n)) {
                     continue;
                 }
                 if seen.get(uid).is_some_and(|paths| paths.contains_key(&node.id.0)) {
                     keys.push((*uid, node.id.0));
                 }
                 if let Some(children) = node.children() {
-                    todo.extend(children);
+                    todo.extend(paired(children, now.and_then(|n| n.children()), &mut looked_at));
                 }
             }
             if let Some(after) = after {
@@ -1556,8 +1620,11 @@ pub(super) fn see_all_points(h: &super::Host) {
                 false
             }
         });
-        keys
+        (keys, looked_at)
     };
+    if looked_at > 0 {
+        h.charge_call(looked_at)?;
+    }
     let editing = h.dom.editing.get();
     for (uid, id) in keys {
         let own = || match editing {
@@ -1570,6 +1637,20 @@ pub(super) fn see_all_points(h: &super::Host) {
         };
         see_points(h, (uid, id), own);
     }
+    Ok(())
+}
+
+/// Pairs each node of `before` with the node of the same id in `after`, adding to `looked_at` the
+/// nodes of `after` it looks at.
+fn paired<'a>(
+    before: &'a [Arc<crate::doc::Node>],
+    after: Option<&'a Vec<Arc<crate::doc::Node>>>,
+    looked_at: &mut u64,
+) -> Vec<(&'a Arc<crate::doc::Node>, Option<&'a Arc<crate::doc::Node>>)> {
+    let after = after.map_or(&[][..], Vec::as_slice);
+    *looked_at += after.len() as u64;
+    let now: std::collections::HashMap<NodeId, &Arc<crate::doc::Node>> = after.iter().map(|n| (n.id, n)).collect();
+    before.iter().map(|n| (n, now.get(&n.id).copied())).collect()
 }
 
 fn points_at(h: &super::Host, a: &[Data]) -> Answer {
@@ -2131,6 +2212,46 @@ mod tests {
             .unwrap();
         assert_eq!(out["log"], json!([2]));
         LOCATE_STEPS.with(|steps| assert!(steps.get() <= 512, "subpath visits: {}", steps.get()));
+    }
+
+    #[test]
+    fn undoing_a_point_write_selects_the_anchors_it_removed_again() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 3]]})).unwrap();
+        let source = "var p = app.activeDocument.pathItems[0]; p.setEntirePath([[0, 0], [10, 0], [10, 10]]); \
+                      vc.log(p.selectedPathPoints.length); app.undo();";
+        let out = s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+        assert_eq!(out["log"], json!([1]));
+        let id = NodeId(id.as_u64().unwrap());
+        let anchors: Vec<(usize, usize)> = s.active().unwrap().selection.anchors.get(&id).map(|a| a.iter().copied().collect()).unwrap_or_default();
+        assert_eq!(anchors, vec![(0, 1), (0, 3)], "the undo puts back the selection the write changed");
+    }
+
+    #[test]
+    fn undoing_a_point_write_in_a_background_document_selects_its_anchors_again() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let text = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Text"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 3]]})).unwrap();
+        let uid = s.active().unwrap().uid;
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let st = s.document_mut(uid).unwrap();
+        let NodeKind::Text(t) = &mut Arc::make_mut(&mut st.doc).node_mut(NodeId(text)).unwrap().kind else { panic!("not a text object") };
+        t.cached_bounds = None;
+        let before_activation = st.doc.clone();
+        let source = "var d; for (var i = 0; i < app.documents.length; i++) { if (app.documents[i].pathItems.length) d = app.documents[i]; } \
+                      d.pathItems[0].setEntirePath([[0, 0], [10, 0], [10, 10]]); app.activeDocument = d; app.undo();";
+        s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+        let id = NodeId(id.as_u64().unwrap());
+        let st = s.documents().iter().find(|d| d.uid == uid).unwrap();
+        assert!(!Arc::ptr_eq(&st.doc, &before_activation));
+        assert!(matches!(&st.doc.node(NodeId(text)).unwrap().kind, NodeKind::Text(t) if t.cached_bounds.is_some()));
+        assert_eq!(st.doc.node(id).and_then(|n| n.path_data()).map(|pd| pd.subpaths[0].anchors.len()), Some(4));
+        let anchors: Vec<(usize, usize)> = st.selection.anchors.get(&id).map(|a| a.iter().copied().collect()).unwrap_or_default();
+        assert_eq!(anchors, vec![(0, 1), (0, 3)], "the undo puts back the selection the write changed");
     }
 
     #[test]

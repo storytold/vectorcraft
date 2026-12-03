@@ -219,7 +219,7 @@ impl StackDialog for MissingLinksDialog {
         let shown = FormDialog::new(label(tl!("Linked File Not Found")), Bind::bound(&mut self.edit))
             .ok_label(label(tl!("Replace…")))
             .accept_stays_open(true)
-            .extra_buttons([FooterButton::new(label(tl!("Ignore")), DialogRole::Other)])
+            .extra_buttons([FooterButton::new(label(tl!("Ignore")), DialogRole::Other).stays_open(true)])
             .show(ui, |ui, _, edit| {
                 Text::new(label(name)).role(TypeRole::BodyStrong).show(ui);
                 Text::new(label(path)).shade(Shade::Muted).elide(Elide::Path).tooltip(path.to_string()).show(ui);

@@ -1247,6 +1247,42 @@ fn editing_one_point_on_each_of_many_paths_looks_at_each_path_a_few_times() {
     assert!(looks < 3000, "{looks} looks at paths for 300 one-point edits");
 }
 
+/// After a run reads a path's points, each command makes the run look through the document's
+/// changed layers for paths whose points it read, and that look is charged by the objects it
+/// looks at: a loop of commands on a large layer ends at the limit on data passed to commands.
+#[test]
+fn looking_for_changed_points_after_each_command_is_charged() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let mut last = NodeId(0);
+    for i in 0..2000 {
+        last = rect(&mut s, f64::from(i % 40) * 10.0, f64::from(i / 40) * 5.0, 4.0, 4.0);
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let source = format!(
+        "vc.log(app.activeDocument.pathItems[0].pathPoints[0].anchor.length);\
+         for (var i = 0; i < 100; i++) vc.run('object.move', {{ids: [{}], dx: 1, dy: 0}});",
+        last.0
+    );
+    let r = run(&mut s, &source).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(r["log"], json!([2]));
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let e = run(&mut s, &source).map(|r| r.to_string());
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let e = e.map(|r| panic!("100 commands, each followed by a look at 2,000 objects, ran: {r}")).unwrap_err();
+    assert!(e.to_string().ends_with("(limit)"), "{e}");
+    // Once the path whose points the run read is gone, later commands look for nothing.
+    let source = format!(
+        "var p = app.activeDocument.pathItems[1]; vc.log(p.pathPoints[0].anchor.length); p.remove();\
+         for (var i = 0; i < 100; i++) vc.run('object.move', {{ids: [{}], dx: 1, dy: 0}});",
+        last.0
+    );
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let r = run(&mut s, &source);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e}"))["log"], json!([2]));
+}
+
 #[test]
 fn point_edits_are_written_before_the_next_other_member_reads() {
     let (mut s, a, _) = doc();
@@ -1783,10 +1819,10 @@ fn filled_and_stroked_true_give_the_new_art_paint() {
     }
 }
 
-/// Turning or scaling the pattern of a path with no anchors is refused, since the path has no
-/// point to transform it about; with Transform Patterns off the call succeeds.
+/// The pattern of a path with no anchors turns and scales about the origin, as a path without
+/// points takes any transformation; each call is one undo step.
 #[test]
-fn transforming_the_pattern_of_an_empty_path_is_refused() {
+fn transforming_the_pattern_of_an_empty_path_turns_it() {
     for source in [
         "app.activeDocument.pathItems[0].rotate(90, true, true, true, true);",
         "app.activeDocument.pathItems[0].resize(50, 50, true, true, true, true);",
@@ -1797,27 +1833,10 @@ fn transforming_the_pattern_of_an_empty_path_is_refused() {
         log(&mut s, "var n = app.activeDocument.pathItems.add(); n.stroked = true; n.strokeWidth = 4;");
         assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].fillColor.typename);"), vec![json!("PatternColor")]);
         let (before, steps) = (art(&s), undo_steps(&s));
-        let e = failure(&mut s, source);
-        assert!(e.contains("the object has no bounds"), "{source}: {e}");
-        assert_eq!((art(&s), undo_steps(&s)), (before.clone(), steps), "{source}: nothing changes");
-        // With Transform Patterns off the call succeeds and changes nothing.
-        log(&mut s, "app.activeDocument.pathItems[0].resize(50, 50, true, false, true, false); app.activeDocument.pathItems[0].rotate(90);");
-        assert_eq!((art(&s), undo_steps(&s)), (before, steps), "{source}");
+        log(&mut s, source);
+        assert_ne!(art(&s), before, "{source}: the pattern transforms");
+        assert_eq!(undo_steps(&s), steps + 1, "{source}: one undo step");
     }
-}
-
-/// A member with no anchors of a compound path that shows a pattern is refused as a path with a
-/// pattern of its own is, since the pattern it shows is its compound's.
-#[test]
-fn transforming_the_compound_pattern_of_an_empty_member_is_refused() {
-    let (mut s, _) = doc_with_paints();
-    s.execute("paint.setFill", &json!({"swatch": "Dots"})).unwrap();
-    log(&mut s, "var d = app.activeDocument, n = d.pathItems.add(), c = d.compoundPathItems.add(); n.move(c, ElementPlacement.PLACEATBEGINNING);");
-    assert_eq!(log(&mut s, "vc.log(app.activeDocument.compoundPathItems[0].pathItems.length);"), vec![json!(1)]);
-    let (before, steps) = (art(&s), undo_steps(&s));
-    let e = failure(&mut s, "app.activeDocument.compoundPathItems[0].pathItems[0].rotate(90, true, true, true, true, Transformation.TOPLEFT);");
-    assert!(e.contains("the object has no bounds"), "{e}");
-    assert_eq!((art(&s), undo_steps(&s)), (before, steps));
 }
 
 /// Scaling a path with no anchors with its stroke weights scales its own stroke weight.

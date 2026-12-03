@@ -287,6 +287,45 @@ fn a_file_that_is_not_an_image_is_refused_before_placing() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// How many times the engine read the file at `path` on this thread since the last call.
+#[cfg(not(target_arch = "wasm32"))]
+fn reads_of(path: &Path) -> usize {
+    let path = path.to_string_lossy();
+    crate::cmd::fileio::FILES_READ.with(|r| r.take().iter().filter(|p| plain_path(p) == path).count())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn placing_or_relinking_from_a_script_reads_the_file_once() {
+    let base = folder("read-once");
+    let (a, b) = (base.join("main/a.png"), base.join("main/b.png"));
+    std::fs::write(&a, gray_png(10, 10)).unwrap();
+    std::fs::write(&b, gray_png(20, 10)).unwrap();
+    let mut s = session();
+    reads_of(&a);
+    log(&mut s, &base, &format!("app.activeDocument.placedItems.add().file = new File('{}');", js_path(&a)));
+    assert_eq!(reads_of(&a), 1, "placing reads the file once");
+    log(&mut s, &base, &format!("app.activeDocument.placedItems[0].relink(new File('{}'));", js_path(&b)));
+    assert_eq!(reads_of(&b), 1, "relinking reads the file once");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn relinking_to_a_file_that_is_not_an_image_keeps_the_link() {
+    let base = folder("relink-text");
+    let (a, notes) = (base.join("main/a.png"), base.join("main/notes.txt"));
+    std::fs::write(&a, gray_png(10, 10)).unwrap();
+    std::fs::write(&notes, "hello").unwrap();
+    let mut s = session();
+    let id = place(&mut s, &a, true);
+    let before = undo_steps(&s);
+    let e = failure(&mut s, &base, &format!("app.activeDocument.placedItems[0].relink(new File('{}'));", js_path(&notes)));
+    assert!(e.contains("The file is not an image") && !e.contains("notes.txt"), "{e}");
+    assert_eq!(images(&s), vec![(id, Some(a.to_string_lossy().into_owned()))]);
+    assert_eq!(undo_steps(&s), before);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn placed_items_add_is_bounded() {
     let base = folder("pending");
@@ -494,6 +533,41 @@ fn a_stale_placed_item_is_not_a_relative_object() {
         ),
     );
     assert_eq!(out, vec![json!(["live", "added", "Stale page item", "Stale page item", "Stale page item", "Stale page item"])]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn image_matrix_refuses_locked_hidden_and_locked_artboard_images() {
+    let base = folder("matrix-locks");
+    let g = base.join("main/g.png");
+    std::fs::write(&g, gray_png(10, 20)).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &g, true);
+    // A moved matrix and the matrix the image already has are refused alike.
+    let sets = [
+        "var p = app.activeDocument.placedItems[0], m = p.matrix; m.mValueTX = m.mValueTX + 5; p.matrix = m;",
+        "var p = app.activeDocument.placedItems[0]; p.matrix = p.matrix;",
+    ];
+    let refused = |s: &mut Session, message: &str| {
+        for set in sets {
+            let (was, before) = (s.active().unwrap().doc.clone(), undo_steps(s));
+            let e = failure(s, &base, set);
+            assert!(e.contains(message), "{set}: {e}");
+            assert_eq!(*s.active().unwrap().doc, *was, "{set}");
+            assert_eq!(undo_steps(s), before, "{set}");
+        }
+    };
+    for (field, set_to, message) in [("locked", true, "cannot transform locked objects"), ("visible", false, "cannot transform hidden objects")] {
+        s.execute("object.setProps", &json!({"ids": [id.0], field: set_to})).unwrap();
+        refused(&mut s, message);
+        s.execute("object.setProps", &json!({"ids": [id.0], field: !set_to})).unwrap();
+    }
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    refused(&mut s, "cannot transform objects on a locked artboard");
     let _ = std::fs::remove_dir_all(base);
 }
 
