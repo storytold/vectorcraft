@@ -135,6 +135,108 @@ fn raster_export_rejects_invalid_ppi() {
     }
 }
 
+/// The pixel size in a PNG's IHDR.
+fn png_size(path: &str) -> (u32, u32) {
+    let bytes = std::fs::read(path).unwrap();
+    let be = |i: usize| u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    (be(16), be(20))
+}
+
+/// #10577: `convert` and `run --export` take `--width`, `--height` and `--background` for raster
+/// outputs and leave them out of other formats.
+#[test]
+fn raster_export_takes_width_height_and_background() {
+    let source = tmp("size.vectorcraft");
+    ok(&[
+        "run",
+        "--cmd",
+        "file.new",
+        "--params",
+        r#"{"width":100,"height":50}"#,
+        "--cmd",
+        "document.setup",
+        "--params",
+        r#"{"backgroundContents":"white"}"#,
+        "--cmd",
+        "shape.rectangle",
+        "--params",
+        r#"{"x":40,"y":20,"width":20,"height":10}"#,
+        "--export",
+        &source,
+    ]);
+    let wide = tmp("wide.png");
+    ok(&["convert", &source, &wide, "--width", "400"]);
+    assert_eq!(png_size(&wide), (400, 200));
+    let high = tmp("high.png");
+    ok(&["convert", &source, &high, "--height", "100", "--ppi", "300"]);
+    assert_eq!(png_size(&high), (200, 100));
+    let both = tmp("both.png");
+    ok(&["convert", &source, &both, "--width", "300", "--height", "10"]);
+    assert_eq!(png_size(&both), (300, 150), "--width wins over --height");
+    let run = tmp("run.png");
+    ok(&["run", "--in", &source, "--export", &run, "--width", "64"]);
+    assert_eq!(png_size(&run), (64, 32));
+
+    let clear = tmp("clear.png");
+    ok(&["convert", &source, &clear, "--background", "transparent"]);
+    let img = vectorcraft_testkit::raster::Image::from_png(&std::fs::read(&clear).unwrap()).unwrap();
+    assert_eq!(img.pixel(0, 0)[3], 0, "--background transparent wins over the document's white background");
+    let orange = tmp("orange.png");
+    ok(&["run", "--in", &source, "--export", &orange, "--background", "#ff8800"]);
+    let img = vectorcraft_testkit::raster::Image::from_png(&std::fs::read(&orange).unwrap()).unwrap();
+    vectorcraft_testkit::raster::assert_pixel(&img, 0, 0, [255, 136, 0, 255], 1);
+
+    // Other formats leave the options out.
+    let svg = tmp("size.svg");
+    let plain = tmp("plain.svg");
+    let r: Value = serde_json::from_str(&ok(&["convert", &source, &svg, "--width", "400", "--height", "9", "--background", "#ff8800"])).unwrap();
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|s| ["width", "height", "background"].iter().any(|k| s.contains(k)))), "{r}");
+    ok(&["convert", &source, &plain]);
+    assert_eq!(std::fs::read(&svg).unwrap(), std::fs::read(&plain).unwrap());
+}
+
+#[test]
+fn raster_export_warns_when_width_is_clamped() {
+    let source = tmp("clamped-size.vectorcraft");
+    ok(&["run", "--cmd", "file.new", "--params", r#"{"width":16,"height":8}"#, "--export", &source]);
+    let output = tmp("clamped-width.png");
+    let r: Value = serde_json::from_str(&ok(&["convert", &source, &output, "--width", "1920"])).unwrap();
+    assert_eq!(png_size(&output).0, 1024);
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|s| s.contains("1920"))), "{r}");
+    for path in [source, output] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn raster_export_rejects_invalid_width_height_and_background() {
+    for (flag, value, message) in [
+        ("--width", "0", "positive finite number"),
+        ("--width", "abc", "positive finite number"),
+        ("--height", "-5", "positive finite number"),
+        ("--background", "chartreuse-ish", "background"),
+    ] {
+        let source = tmp("reject.vectorcraft");
+        ok(&["run", "--export", &source]);
+        let png = tmp("reject.png");
+        for args in [vec!["run", "--in", &source, "--export", &png, flag, value], vec!["convert", &source, &png, flag, value]] {
+            let out = Command::new(crate::bin()).args(&args).output().unwrap();
+            assert!(!out.status.success(), "{args:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains(message), "{args:?}: {out:?}");
+        }
+    }
+    // A bad or missing background is refused for formats that leave it out too, so it can't take
+    // the next flag as its value.
+    let source = tmp("reject.vectorcraft");
+    let svg = tmp("reject.svg");
+    for args in [vec!["convert", &source, &svg, "--background", "--outline-text"], vec!["convert", &source, &svg, "--background"]] {
+        let out = Command::new(crate::bin()).args(&args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--background needs"), "{args:?}: {out:?}");
+    }
+}
+
 #[test]
 fn help_lists_readable_formats() {
     let out = ok(&["--help"]);
