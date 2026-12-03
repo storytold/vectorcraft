@@ -132,13 +132,13 @@ fn wrap(r: Result<Value, String>) -> Reply {
     Reply::from_result(r)
 }
 
-/// The hosted dialog that `params` names (`dialog`, `"top"` for the top one) as `ui.inspect` lists it,
-/// `{id, parent, key, fields}`, or null when none is open.
+/// The hosted dialog that `params` names (`dialog`: an id as a decimal string or a number, or `"top"` for the top
+/// one) as `ui.inspect` lists it, `{id, parent, key, fields}`, or null when none is open.
 fn set_dialog(host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
+    let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Value::Null };
+    let id = id.value().to_string();
     let open = craft::automation::dialogs::inspect(host);
-    let list = open.as_array().map_or(&[][..], Vec::as_slice);
-    let set = if params["dialog"] == "top" { list.last() } else { list.iter().find(|d| d["id"] == params["dialog"]) };
-    set.cloned().unwrap_or(Value::Null)
+    open.as_array().and_then(|list| list.iter().find(|d| d["id"] == id.as_str())).cloned().unwrap_or(Value::Null)
 }
 
 /// The reply to a `ui.dialog.set` with an `action`, from `reply`, the reply to its confirm or cancel: on success

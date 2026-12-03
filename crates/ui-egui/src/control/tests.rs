@@ -660,6 +660,14 @@ fn dialog_set_with_an_action_answers_the_same_dialog() {
     assert_eq!(r["result"]["dialog"]["fields"]["text"], "c", "{r}");
     assert_eq!(r["result"].get("result"), Some(&Value::Null), "{r}");
     assert!(matches!(taken(&app, id), Some(DialogResult::Cancel)), "canceled in the same request");
+    // A dialog named by its id as a number replies with that dialog too, with an `action` and without one.
+    let id = open(&mut app);
+    let r = request(&mut app, json!({"dialog": id.value(), "field": "text", "value": "d"}));
+    assert_eq!(r["result"]["id"], id.value().to_string(), "{r}");
+    let r = request(&mut app, json!({"dialog": id.value(), "field": "text", "value": "e", "action": "cancel"}));
+    assert_eq!(r["result"]["dialog"]["id"], id.value().to_string(), "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["text"], "e", "{r}");
+    assert!(matches!(taken(&app, id), Some(DialogResult::Cancel)), "canceled in the same request");
     let r = request(&mut app, json!({"fields": [], "action": "confirm"}));
     assert_eq!(r["ok"], false, "no dialog open: {r}");
 }
