@@ -1414,10 +1414,14 @@ fn has_options(id: &str) -> bool {
 /// The values the inline editor lists: the effect's own values over its defaults, with earlier keys
 /// in their current form (Scribble's one `variation` as its Path Overlap and Spacing variations).
 fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
-    match vectorcraft_effects::merged_params(&e.id, &e.params) {
+    let mut values = match vectorcraft_effects::merged_params(&e.id, &e.params) {
         Value::Object(m) => m,
         _ => serde_json::Map::new(),
+    };
+    if e.id == vectorcraft_effects::addons::halftone::HALFTONE {
+        crate::dialogs::halftone::canonical_style(&mut values);
     }
+    values
 }
 
 /// The paint a fill/stroke row's swatch sets: of the selection's fill/stroke row `index`, or, with
