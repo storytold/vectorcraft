@@ -24,6 +24,19 @@ pub struct Interaction {
     /// A preview of the interaction gave `defaultsOnly: true`: every later preview and a cancel put
     /// `paint` back, whichever preview is the latest.
     pub(crate) used_defaults_only: bool,
+    /// A Flood Fill Artboards preview ran: a cancel puts `paint` back and does not take the
+    /// selection's appearance as the new-art paints.
+    pub(crate) preserve_paint_on_cancel: bool,
+    /// The preview inherited new-art paints from a selection absent at interaction start: the
+    /// new-art paints from before that, which the next preview starts from.
+    pub(crate) inherited_preview_paint: Option<vectorcraft_tools::PaintDefaults>,
+    /// A successful preview started from `inherited_preview_paint`: the new-art paints changed
+    /// during the interaction, so a cancel, or a commit after a failed preview, puts `paint` back.
+    pub(crate) inherited_preview_paint_used: bool,
+    /// The new-art paints before the successful previews that built on each other, with the
+    /// changes made outside the previews, and the paints the last of them left. A failed preview
+    /// puts back the first where a field still holds what the previews left.
+    pub(crate) last_preview_paint: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
     /// An accepted batch preview uses these final paints after changing the document color mode.
     pub(crate) preview_paint: Option<vectorcraft_tools::PaintDefaults>,
     /// Conversion of new-art paints waits until a color-mode preview is accepted.

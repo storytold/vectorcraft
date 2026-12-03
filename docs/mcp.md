@@ -18505,6 +18505,34 @@ there is no step. → `{symbols: [name…], ids: [instance id…], skipped: [{la
 {"name":"run_command","arguments":{"command":"addon.document.symbolsFromLayers","params":{"replace":true}}}
 ```
 
+`addon.document.floodFillArtboards {artboards?, all?, activeArtboard?, color?, keepModel?, layer?}` adds an editable rectangle exactly the size of
+each artboard, painted with `color` and no stroke, as one undo step. `artboards` lists artboard indices (the active
+artboard by default), and `all: true` takes every artboard instead; the two can't be given together.
+`activeArtboard?: n` is a 0-based index: the journal records that default here, for a replay.
+A given `activeArtboard` takes precedence over the view's active artboard and must name an existing artboard.
+It is ignored when `artboards` is given or `all` is true. Recorded actions omit `activeArtboard`; without explicit targets, they use the active artboard when played.
+`color` takes the
+colors the paint commands take (`#rrggbbaa` and `#rgba` are refused, as is a component too large to be finite). Explicit RGB colors convert to the document's color model as `paint.setFill` does, and `keepModel: true` keeps them in RGB. Without `color`, the rectangles take the current fill
+(in a Flood Fill preview, the fill the preview began with; in a batch step, the live fill after preceding steps), and a current fill of None is an error. The rectangles go on top of the top-level layer named `layer` (`Flood Fill` by
+default, trimmed and nonempty, at most 255 characters after trimming). If no top-level layer has that name, the command makes it at the bottom of the layers and returns `created: true`. A destination layer that holds a clipping mask is rejected before any edit. A layer that
+already exists keeps its lock and visibility. The rectangles are selected unless that layer is locked, hidden or a template,
+in which case the prior selection stays. The current layer stays as it was. Params must be an object or null (omitted options). Null option values and values
+of the wrong type are errors, except for an ignored `activeArtboard`. The command is refused in isolation mode or while a symbol, pattern or opacity mask is edited.
+The desktop app's Flood Fill Artboards… dialog picks the active artboard or all of them, the
+current fill or a color, and the layer, and previews on the canvas. With Active Artboard selected, the dialog previews
+and journals the artboard that was active when it opened. Recorded actions fill the artboard active at playback. The dialog disables OK for an empty or overlong
+trimmed layer name, a destination layer that holds a clipping mask, or Current Fill when there is no current fill.
+Color opens on the current fill's color; for an RGB current fill, while that color is left unchanged, the dialog sends
+the fill's own working RGB components, also those outside the sRGB gamut, with `keepModel: true`, so the fill stays RGB
+in a CMYK document. `ui.menuDialog {command: "addon.document.floodFillArtboards"}` opens the dialog, and is
+refused with the command's reason while the command is disabled (with no document open, or in the editing modes above).
+→ `{ids: [rectangle id…], layer, created}`
+
+```json
+{"name":"run_command","arguments":{"command":"addon.document.floodFillArtboards","params":{}}}
+{"name":"run_command","arguments":{"command":"addon.document.floodFillArtboards","params":{"all":true,"color":"#f4e9d8","layer":"Paper"}}}
+```
+
 ## Packaging Tools add-on
 
 Packaging Tools is a built-in add-on for the dielines of boxes and other folded packaging. Its commands are
