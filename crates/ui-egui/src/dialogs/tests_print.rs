@@ -650,6 +650,381 @@ fn windows_paper_sizes_are_read_in_hundredths_of_an_inch() {
     assert_eq!((got[3].0, got[3].1), ("256", "256"), "no name: the number");
 }
 
+#[test]
+fn a_queue_without_a_ppd_lists_the_paper_sizes_lpoptions_reports() {
+    let out = "ColorModel/Color Mode: Gray *RGB\n\
+        PageSize/Media Size: *Letter A4 Legal na_index-4x6_4x6in iso_a5_148x210mm B5 ISOB4 Custom.WIDTHxHEIGHT Unknown Letter\r\n\
+        media/Media: om_cr80_54x85.6mm tiny_1x1mm\n\
+        InputSlot/Source: *Auto Tray1\n";
+    let papers = crate::print::lpoptions_papers(out);
+    let got: Vec<(&str, i64, i64)> = papers.iter().map(|p| (p.key.as_str(), p.width.round() as i64, p.height.round() as i64)).collect();
+    // The custom size, the keyword of unknown size, the repeated Letter and a size below 72 pt are left out.
+    assert_eq!(
+        got,
+        [
+            ("Letter", 612, 792),
+            ("A4", 595, 842),
+            ("Legal", 612, 1008),
+            ("na_index-4x6_4x6in", 288, 432),
+            ("iso_a5_148x210mm", 420, 595),
+            // CUPS names the JIS B sizes B4 and B5, and the ISO ones ISOB4 and ISOB5.
+            ("B5", 516, 729),
+            ("ISOB4", 709, 1001),
+            ("om_cr80_54x85.6mm", 153, 243)
+        ]
+    );
+    assert!(crate::print::lpoptions_papers("PageSize: \nbroken\nInputSlot: *A4\n").is_empty());
+}
+
+#[test]
+fn a_queue_without_any_ppd_lists_the_media_its_ipp_attributes_report() {
+    let out = "\"get-printer-attributes.test\":\n\
+        \x20       media-default (keyword) = na_letter_8.5x11in\n\
+        \x20       media-supported (1setOf keyword) = na_letter_8.5x11in,iso_a4_210x297mm,custom_min_1x1in,oe_photo-l_3.5x5in,na_letter_8.5x11in\r\n\
+        \x20       media-ready (1setOf keyword) = iso_a5_148x210mm\n";
+    let papers = crate::print::ipp_papers(out);
+    let got: Vec<(&str, i64, i64)> = papers.iter().map(|p| (p.key.as_str(), p.width.round() as i64, p.height.round() as i64)).collect();
+    // Only media-supported counts; the custom range and the repeated Letter are left out.
+    assert_eq!(got, [("na_letter_8.5x11in", 612, 792), ("iso_a4_210x297mm", 595, 842), ("oe_photo-l_3.5x5in", 252, 360)]);
+    assert!(crate::print::ipp_papers("media-supported (1setOf keyword) = \n").is_empty());
+}
+
+#[test]
+fn the_ipp_lookup_asks_the_scheduler_cups_uses_for_the_queue() {
+    use crate::print::ipp_queue_uri;
+    assert_eq!(ipp_queue_uri(None, None, "Office+Color").as_deref(), Some("ipp://localhost/printers/Office%2BColor"));
+    assert_eq!(ipp_queue_uri(Some(" "), None, "Lab").as_deref(), Some("ipp://localhost/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("print.example.com:631/version=1.1"), None, "Lab").as_deref(), Some("ipp://print.example.com:631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("/run/cups/cups.sock"), None, "Lab"), None, "a domain socket has no URI");
+    assert_eq!(ipp_queue_uri(None, None, ""), None);
+}
+
+#[test]
+fn the_ipp_lookup_uses_ipp_port_for_a_server_without_a_port() {
+    use crate::print::{ipp_port, ipp_queue_uri};
+    assert_eq!(ipp_queue_uri(Some("print.example.com"), Some(8631), "Lab").as_deref(), Some("ipp://print.example.com:8631/printers/Lab"));
+    assert_eq!(
+        ipp_queue_uri(None, Some(8631), "Lab").as_deref(),
+        Some("ipp://localhost/printers/Lab"),
+        "with no server named, CUPS uses its domain socket, not IPP_PORT"
+    );
+    assert_eq!(
+        ipp_queue_uri(Some("print.example.com:631"), Some(8631), "Lab").as_deref(),
+        Some("ipp://print.example.com:631/printers/Lab"),
+        "a port in the server name wins"
+    );
+    assert_eq!(ipp_queue_uri(Some("[::1]"), Some(8631), "Lab").as_deref(), Some("ipp://[::1]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("[::1]:632"), Some(8631), "Lab").as_deref(), Some("ipp://[::1]:632/printers/Lab"));
+    assert_eq!(ipp_port(Some("8631")), Some(8631));
+    for invalid in [None, Some(""), Some("0"), Some("70000"), Some("ipp")] {
+        assert_eq!(ipp_port(invalid), None, "{invalid:?}");
+    }
+    assert_eq!(ipp_queue_uri(Some("print.example.com"), ipp_port(Some("x")), "Lab").as_deref(), Some("ipp://print.example.com/printers/Lab"));
+}
+
+/// What the paper-keyword service was asked to print on: each job's paper.
+type SentPapers = Rc<RefCell<Vec<Option<String>>>>;
+
+/// One printer, Card, whose driver lists US Letter and a CR80 card, and which keeps each job's paper keyword.
+struct KeywordPrint(SentPapers, bool);
+
+impl PrintService for KeywordPrint {
+    fn applies_paper(&self) -> bool {
+        self.1
+    }
+
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Card").is_default(true), Printer::new("Slow")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        self.0.borrow_mut().push(job.paper.map(str::to_string));
+        Ok("Sent".into())
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        if printer == "Slow" {
+            return Papers::Pending;
+        }
+        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height };
+        Papers::Ready(vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)])
+    }
+}
+
+#[test]
+fn windows_paper_sizes_that_share_a_name_are_all_listed() {
+    // A driver form whose name looks like a size suffix is a size of its own.
+    let out = "256\tCustom\t400\t600\r\n256\tCustom\t500\t1181\r\n256\tCustom\t400\t600\r\n256\tCustom 500x1181\t520\t720\r\n\
+        256\tCustom (4 x 6 in)\t300\t300\r\n";
+    let papers = crate::print::windows_papers(out);
+    let labels: Vec<&str> = papers.iter().map(|p| p.label.as_str()).collect();
+    // Both sizes named Custom are listed, with their sizes; the repeat of the first size is left out,
+    // and a shown name another form already has gets a number.
+    assert_eq!(labels, ["Custom (4 x 6 in) 2", "Custom (5 x 11.81 in)", "Custom 500x1181", "Custom (4 x 6 in)"]);
+    let mut keys: Vec<&str> = papers.iter().map(|p| p.key.as_str()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), 4, "{keys:?}");
+    assert!((papers[1].width - 360.0).abs() < 1e-9 && (papers[1].height - 850.32).abs() < 1e-9);
+}
+
+struct WindowsForms(&'static str);
+
+impl PrintService for WindowsForms {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Forward").is_default(true), Printer::new("Reverse")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(Jobs::default()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        let out = if printer == "Reverse" { self.0.lines().rev().collect::<Vec<_>>().join("\n") } else { self.0.to_string() };
+        Papers::Ready(crate::print::windows_papers(&out))
+    }
+}
+
+#[test]
+fn the_job_asks_the_queue_for_the_driver_paper_chosen() {
+    let sent = SentPapers::default();
+    let services = Services { print: Some(Box::new(KeywordPrint(sent.clone(), true))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    for (media, keyword) in [("printer:CR80", Some("CR80")), ("letter", Some("Letter")), ("custom", None)] {
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "media", json!(media));
+        pump(&mut app);
+        confirm(&mut app);
+        assert!(!is_open(&app));
+        assert_eq!(sent.borrow().last().cloned().flatten().as_deref(), keyword, "{media}");
+    }
+    assert_eq!(sent.borrow().len(), 3);
+    // Printing to Slow is refused while its paper sizes are still loading.
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("letter"));
+    set(&mut app, "printer", json!("Slow"));
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(is_open(&app));
+    assert_eq!(sent.borrow().len(), 3);
+    call(&mut app, "ui.dialog.cancel", json!({}));
+    // Without the dialog, the keyword is given as `paper`, and anything else is refused before printing.
+    app.run("file.print", json!({"printer": "Card", "paper": "iso_a4_210x297mm"})).unwrap();
+    assert_eq!(sent.borrow().last().cloned().flatten().as_deref(), Some("iso_a4_210x297mm"));
+    for bad in [json!("US Letter"), json!(""), json!("a=b"), json!("Letter,Tray1"), json!("Let'ter"), json!("Let\\ter"), json!(4), json!(null)] {
+        assert!(app.run("file.print", json!({"printer": "Card", "paper": bad})).is_err(), "{bad}");
+    }
+    assert!(app.run("file.print", json!({"toFile": true, "paper": "Letter"})).is_err());
+    assert_eq!(sent.borrow().len(), 4, "no refused job was sent");
+}
+
+#[test]
+fn a_job_without_a_paper_keyword_prints_while_the_paper_lookup_is_pending() {
+    let sent = SentPapers::default();
+    let services = Services { print: Some(Box::new(KeywordPrint(sent.clone(), false))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Slow"));
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(*sent.borrow(), [None]);
+}
+
+struct PendingKeywordPrint(Rc<Cell<bool>>, SentPapers);
+
+impl PrintService for PendingKeywordPrint {
+    fn printers(&mut self) -> Vec<Printer> {
+        PendingTwin(self.0.clone()).printers()
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        KeywordPrint(self.1.clone(), true).print(job)
+    }
+
+    fn applies_paper(&self) -> bool {
+        true
+    }
+
+    fn papers(&mut self, printer: &str, fresh: bool) -> Papers {
+        PendingTwin(self.0.clone()).papers(printer, fresh)
+    }
+}
+
+#[test]
+fn distinct_windows_sizes_matching_one_built_in_size_are_selectable() {
+    let out = "11\tA5\t582\t827\n11\tA5\t583\t827\n";
+    let papers = crate::print::windows_papers(out);
+    assert_eq!(papers.len(), 2);
+    assert!(papers[0].width < papers[1].width);
+    assert_eq!(papers[0].height, papers[1].height);
+    let services = Services { print: Some(Box::new(WindowsForms(out))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    for paper in &papers {
+        let media = format!("printer:{}", paper.key);
+        set(&mut app, "media", json!(media));
+        pump(&mut app);
+        let f = fields(&app);
+        assert_eq!(f["media"], media);
+        assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(paper.width), Some(paper.height)), "{f}");
+    }
+}
+
+#[test]
+fn a_held_print_keeps_the_paper_keyword_when_the_lookup_finishes() {
+    let ready = Rc::new(Cell::new(false));
+    let sent = SentPapers::default();
+    let services = Services { print: Some(Box::new(PendingKeywordPrint(ready.clone(), sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:CR80"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Twin"));
+    pump(&mut app);
+    let ctx = ctx(&app);
+    let (id, _) = top(&app).expect("the print dialog is open");
+    let _ = app.dialogs().expect("a window host").with(|host| host.confirm_by_id(&ctx, id));
+    ready.set(true);
+    pump(&mut app);
+    pump(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(*sent.borrow(), [Some("CR80".to_string())]);
+}
+
+#[test]
+fn an_explicit_paper_is_refused_when_the_print_path_cannot_apply_it() {
+    let (mut app, jobs) = app();
+    assert!(app.run("file.print", json!({"paper": "Letter"})).is_err());
+    assert!(jobs.borrow().is_empty());
+
+    let sent = SentPapers::default();
+    app.services.print = Some(Box::new(KeywordPrint(sent.clone(), true)));
+    assert!(app.run("file.print", json!({"paper": "Letter", "directPdf": true})).is_err());
+    assert!(sent.borrow().is_empty());
+}
+
+#[test]
+fn windows_forms_stay_selected_when_queue_enumeration_order_changes() {
+    for out in ["256\tCustom\t400\t600\n256\tCustom\t500\t700\n", "11\tA5\t582\t827\n11\tA5\t583\t827\n"] {
+        let papers = crate::print::windows_papers(out);
+        let reverse = crate::print::windows_papers(&out.lines().rev().collect::<Vec<_>>().join("\n"));
+        for paper in &papers {
+            let other = reverse.iter().find(|p| (p.width, p.height) == (paper.width, paper.height)).unwrap();
+            assert_eq!(paper.key, other.key);
+        }
+        let services = Services { print: Some(Box::new(WindowsForms(out))), ..Default::default() };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+        app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        for paper in &papers {
+            set(&mut app, "printer", json!("Forward"));
+            pump(&mut app);
+            let media = format!("printer:{}", paper.key);
+            set(&mut app, "media", json!(media));
+            pump(&mut app);
+            set(&mut app, "printer", json!("Reverse"));
+            pump(&mut app);
+            pump(&mut app);
+            let f = fields(&app);
+            assert_eq!(f["media"], media);
+            assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(paper.width), Some(paper.height)), "{f}");
+        }
+    }
+}
+
+/// Single lists one paper named Custom; Double lists Custom at that size and at another.
+struct SharedNameForms;
+
+impl PrintService for SharedNameForms {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Single").is_default(true), Printer::new("Double"), Printer::new("Sideways")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(Jobs::default()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        let out = if printer == "Double" {
+            "256\tCustom\t400\t600\n256\tCustom\t500\t700\n1\tLetter\t850\t1100\n1\tLetter\t1100\t850\n"
+        } else if printer == "Sideways" {
+            "1\tLetter\t1100\t850\n"
+        } else {
+            "256\tCustom\t400\t600\n1\tLetter\t850\t1100\n"
+        };
+        Papers::Ready(crate::print::windows_papers(out))
+    }
+}
+
+#[test]
+fn a_windows_paper_stays_chosen_when_another_printer_lists_its_name_at_more_sizes() {
+    let services = Services { print: Some(Box::new(SharedNameForms)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Custom"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:Custom\t400x600", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(288.0), Some(432.0)), "{f}");
+    set(&mut app, "printer", json!("Single"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:Custom", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(288.0), Some(432.0)), "{f}");
+    // Double's upright Letter is Single's only Letter, which the Size list offers as the built-in Letter.
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Letter\t850x1100"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Single"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "letter", "{f}");
+    // Sideways lists the same sideways Letter under a different key. It becomes custom at 792 x 612 points.
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Letter\t1100x850"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Sideways"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "custom", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(792.0), Some(612.0)), "{f}");
+}
+
+#[test]
+fn long_windows_paper_labels_keep_dimensions_and_collision_numbers() {
+    let name = "é".repeat(128);
+    let suffix = " (4 x 6 in)";
+    let prefix: String = name.chars().take(128 - suffix.chars().count()).collect();
+    let collision = format!("{prefix}{suffix}");
+    let out = format!("256\t{name}\t400\t600\n256\t{name}\t500\t700\n256\t{collision}\t300\t300\n");
+    let papers = crate::print::windows_papers(&out);
+    assert_eq!(papers.len(), 3);
+    assert!(papers.iter().all(|p| p.label.chars().count() <= 128));
+    assert!(papers[0].label.ends_with(" (4 x 6 in) 2"), "{:?}", papers[0]);
+    assert!(papers[1].label.ends_with(" (5 x 7 in)"), "{:?}", papers[1]);
+    assert_eq!(papers[2].label, collision);
+    for (i, paper) in papers.iter().enumerate() {
+        assert!(papers[i + 1..].iter().all(|p| p.label != paper.label));
+    }
+}
+
 /// A print queue that puts each page on the paper as it is, as `lp` does.
 struct UprightQueue(Jobs);
 
@@ -1013,6 +1388,232 @@ pub(super) fn field_names(out: &egui::FullOutput) -> Vec<String> {
         .collect()
 }
 
+/// A print service with a background printer discovery, which counts the lists made on the UI thread.
+struct SlowDiscovery {
+    /// How many times the dialog listed the printers on the UI thread.
+    listed_here: Rc<Cell<usize>>,
+    jobs: Jobs,
+    printers: Vec<Printer>,
+}
+
+impl PrintService for SlowDiscovery {
+    fn printers(&mut self) -> Vec<Printer> {
+        self.listed_here.set(self.listed_here.get() + 1);
+        MockPrint(Jobs::default()).printers()
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(self.jobs.clone()).print(job)
+    }
+
+    fn shared_printers(&self) -> Option<crate::print::SharedPrintersFn> {
+        let printers = self.printers.clone();
+        Some(std::sync::Arc::new(move || printers.clone()))
+    }
+}
+
+/// The message the Print dialog shows while the printer discovery runs.
+const PENDING_MESSAGE: &str = "Finding printers. PDF File and Done are available.";
+
+/// Checks the dialog's next frame: whether it shows the discovery message, and whether Print is enabled. Done always
+/// is.
+fn discovery_controls(app: &mut VectorcraftApp, pending: bool, enabled: bool) {
+    use egui::accesskit::Role;
+    let ctx = ctx(app);
+    let out = crate::testing::app_frame(app, &ctx, Default::default());
+    let nodes = out.platform_output.accesskit_update.expect("an accessibility tree").nodes;
+    let button = |name| nodes.iter().map(|(_, node)| node).find(|node| node.role() == Role::Button && node.label() == Some(name)).unwrap();
+    assert_eq!(!button("Print").is_disabled(), enabled, "Print availability follows discovery and destination");
+    assert!(!button("Done").is_disabled(), "Done stays available");
+    assert_eq!(nodes.iter().any(|(_, node)| node.label() == Some(PENDING_MESSAGE) || node.value() == Some(PENDING_MESSAGE)), pending);
+}
+
+/// An app with a drawing whose print service finds `printers` on a background job that waits until the test runs it,
+/// as a slow print server would; with the count of lists made on the UI thread, the jobs printed, and the jobs.
+fn discovery_app(printers: Vec<Printer>) -> (VectorcraftApp, Rc<Cell<usize>>, Jobs, std::sync::Arc<craft::host::ManualJobs>) {
+    let listed_here = Rc::new(Cell::new(0));
+    let printed = Jobs::default();
+    let service = SlowDiscovery { listed_here: listed_here.clone(), jobs: printed.clone(), printers };
+    let services = Services { print: Some(Box::new(service)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+    app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    (app, listed_here, printed, jobs)
+}
+
+/// The dialog opens and works while the printer discovery waits on a background job, and shows the system's printers
+/// once the job has run.
+#[test]
+fn printer_discovery_runs_off_the_ui_thread() {
+    use egui::accesskit::Role;
+    let (mut app, listed_here, printed, jobs) = discovery_app(MockPrint(Jobs::default()).printers());
+    let pending_message = PENDING_MESSAGE;
+    let controls = discovery_controls;
+    app.run("file.print", json!({})).unwrap();
+    app.run("file.new", json!({"width": 180, "height": 100})).unwrap();
+    let ctx = ctx(&app);
+    let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
+    let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+    assert!(
+        nodes.iter().any(|(_, node)| node.role() == Role::Button && node.label() == Some("Print") && node.is_disabled()),
+        "physical Print is disabled in the first frame"
+    );
+    assert!(
+        nodes.iter().any(|(_, node)| {
+            node.role() == Role::Status
+                && node.live() == Some(egui::accesskit::Live::Polite)
+                && node.label().is_some_and(|text| text.contains(pending_message))
+        }),
+        "printer discovery is announced before Print is pressed"
+    );
+    assert_eq!(listed_here.get(), 0, "the printers are not listed on the UI thread");
+    assert_eq!(jobs.waiting(), 1, "discovery starts even after switching drawings before the first pump");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    pump(&mut app);
+    controls(&mut app, true, false);
+    assert_eq!(jobs.waiting(), 1, "the discovery waits on a background job");
+    assert_ne!(fields(&app)["printer"], "Proofer", "the list has not arrived");
+    set(&mut app, "printer", json!("PDF File"));
+    pump(&mut app);
+    controls(&mut app, true, true);
+    let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
+    let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+    assert!(nodes.iter().any(|(_, node)| node.label() == Some("Print preview image")), "PDF preview stays available during discovery");
+    set(&mut app, "sheet", json!(0));
+    pump(&mut app);
+    assert_eq!(fields(&app)["sheet"], 0, "PDF preview accepts page selection during discovery");
+    set(&mut app, "printer", json!(""));
+    pump(&mut app);
+    set(&mut app, "section", json!("Graphics"));
+    pump(&mut app);
+    assert_eq!(jobs.waiting(), 1, "one discovery at a time");
+    confirm(&mut app);
+    assert!(is_open(&app), "physical printing waits for discovery");
+    assert!(printed.borrow().is_empty());
+    let (id, _) = top(&app).unwrap();
+    app.dialogs().unwrap().with(|host| {
+        host.get_mut::<craft::print::ui::HostedPrint>().unwrap().set_settings_valid(true);
+        let _ = host.confirm_by_id(&ctx, id);
+        assert_eq!(host.held_state(id), Some(craft::ui::dialog::HeldOk::Waiting));
+    });
+    assert_eq!(jobs.run_all(), 1);
+    // The frame's pump takes the list and announces it.
+    let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
+    assert_eq!(app.dialogs().unwrap().with(|host| host.held_state(id)), None, "the pump discards the held physical answer");
+    assert!(printed.borrow().is_empty(), "the captured placeholder must not submit to the default printer");
+    let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+    assert!(
+        nodes.iter().any(|(_, node)| {
+            node.role() == Role::Status
+                && node.live() == Some(egui::accesskit::Live::Polite)
+                && node.label().is_some_and(|text| text.contains("Printers are ready. Selected printer: Proofer."))
+        }),
+        "the applied printer list and selected queue are announced"
+    );
+    pump(&mut app);
+    assert!(is_open(&app), "the held Print answer waits for the dialog to apply the list");
+    assert!(printed.borrow().is_empty(), "the captured placeholder must not submit to the default printer");
+    assert_eq!(fields(&app)["printer"], "Proofer", "the system's default printer, once the list arrives");
+    assert_eq!(listed_here.get(), 0);
+    controls(&mut app, false, true);
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(printed.borrow().len(), 1);
+    assert_eq!(printed.borrow()[0].0.as_deref(), Some("Proofer"));
+
+    let picker = crate::tests_picks::scripted(&mut app);
+    let written: Written = Rc::default();
+    let w = written.clone();
+    app.services.write = Some(Box::new(move |path: &str, bytes: &[u8]| {
+        w.borrow_mut().push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    app.run("file.print", json!({})).unwrap();
+    call(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "printer", "value": "PDF File", "action": "confirm"}));
+    picker.answer_saved("/tmp/discovery-combined.pdf", None);
+    crate::tests_picks::poll(&mut app, &ctx);
+    assert_eq!(written.borrow().len(), 1, "PDF selection and confirmation work in one call before a frame");
+    assert_eq!(printed.borrow().len(), 1, "PDF confirmation does not submit a physical job");
+    assert_eq!(jobs.waiting(), 1, "PDF confirmation does not wait for discovery");
+    assert_eq!(jobs.run_all(), 1);
+    assert_eq!(listed_here.get(), 0);
+}
+
+/// While the printer discovery runs, Done keeps the settings and PDF File saves, and a held Print to a printer waits.
+#[test]
+fn done_and_pdf_file_work_while_printers_are_found() {
+    let (mut app, listed_here, printed, jobs) = discovery_app(MockPrint(Jobs::default()).printers());
+    let controls = discovery_controls;
+    let ctx = ctx(&app);
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    assert_eq!(jobs.waiting(), 1);
+    let (id, _) = top(&app).unwrap();
+    let _ = app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+    set(&mut app, "printer", json!("PDF File"));
+    super::print::pump(&mut app, &ctx);
+    pump(&mut app);
+    controls(&mut app, true, true);
+    assert_eq!(printed.borrow().len(), 0, "the held physical destination is checked even after selecting PDF File");
+    set(&mut app, "printer", json!(""));
+    set(&mut app, "copies", json!(2));
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert!(!is_open(&app), "Done can save settings while discovery is pending");
+    assert_eq!(app.session.active().unwrap().doc.print_setup.as_ref().unwrap()["copies"], 2);
+    assert_eq!(printed.borrow().len(), 0, "Done does not submit a print job");
+    assert_eq!(jobs.waiting(), 1, "Done did not wait for discovery");
+    assert_eq!(jobs.run_all(), 1);
+
+    let picker = crate::tests_picks::scripted(&mut app);
+    let written: Written = Rc::default();
+    let w = written.clone();
+    app.services.write = Some(Box::new(move |path: &str, bytes: &[u8]| {
+        w.borrow_mut().push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("PDF File"));
+    pump(&mut app);
+    controls(&mut app, true, true);
+    confirm(&mut app);
+    picker.answer_saved("/tmp/discovery.pdf", None);
+    crate::tests_picks::poll(&mut app, &ctx);
+    assert_eq!(written.borrow().len(), 1, "PDF File saves while discovery is pending");
+    assert_eq!(pages(&written.borrow()[0].1), 2, "PDF File keeps the copies saved by Done");
+    assert_eq!(printed.borrow().len(), 0);
+    assert_eq!(jobs.waiting(), 1, "PDF File does not wait for discovery");
+    assert_eq!(jobs.run_all(), 1);
+    assert_eq!(listed_here.get(), 0);
+}
+
+/// A discovery that finds no printers leaves Default Printer chosen, and Print goes to it once the list is applied.
+#[test]
+fn an_empty_discovery_keeps_the_default_printer() {
+    let (mut app, listed_here, printed, jobs) = discovery_app(vec![]);
+    let controls = discovery_controls;
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    controls(&mut app, true, false);
+    confirm(&mut app);
+    assert!(is_open(&app));
+    assert_eq!(fields(&app)["printer"], "");
+    assert_eq!(jobs.run_all(), 1);
+    pump(&mut app);
+    pump(&mut app);
+    controls(&mut app, false, true);
+    assert_eq!(fields(&app)["printer"], "", "an empty result keeps Default Printer selected");
+    let (id, _) = top(&app).unwrap();
+    assert_eq!(app.dialogs().unwrap().with(|host| host.held_state(id)), None, "a blocked Print leaves no stale refusal");
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(printed.borrow().len(), 1);
+    assert_eq!(printed.borrow()[0].0, None);
+    assert_eq!(listed_here.get(), 0);
+}
+
 /// Every number and length field of the dialog's sections has a name that tells it from the others in its row.
 #[test]
 fn every_number_and_length_field_is_named() {
@@ -1035,4 +1636,71 @@ fn every_number_and_length_field_is_named() {
             assert!(names.iter().any(|n| n == name), "{section}: {name} in {names:?}");
         }
     }
+}
+
+/// Leaving an ink's Frequency or Angle on text that is not a number cancels the typing, and the ink goes back to the
+/// value it had before it.
+#[test]
+fn a_canceled_ink_frequency_or_angle_restores_the_ink() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, _) = app();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1600.0, 1200.0));
+    panel.app().run("swatch.new", json!({"name": "Gold", "color": {"model": "cmyk", "c": 0, "m": 0.2, "y": 0.8, "k": 0.1}, "spot": true})).unwrap();
+    panel.app().run("file.print", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "section", json!("Output"));
+    set(&mut panel.app(), "output.mode", json!("separations"));
+    panel.frame();
+    let inks = |panel: &Panel| fields(&panel.app())["output"]["inks"].clone();
+    for (name, typed) in [("Frequency Gold", "60"), ("Angle Gold", "45")] {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(typed);
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+    }
+    let before = inks(&panel);
+    assert_eq!((before[0]["frequency"].as_f64(), before[0]["angle"].as_f64()), (Some(60.0), Some(45.0)));
+    for name in ["Frequency Gold", "Angle Gold"] {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+        assert_ne!(inks(&panel), before, "typing into {name} proposes a value");
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(inks(&panel), before, "leaving {name} on text that is not a number restores the ink");
+    }
+}
+
+#[test]
+fn print_past_max_pages_neither_prints_nor_saves() {
+    // Three artboards × 2 copies is 6 pages: a limit of 5 sends no job.
+    let (mut app, jobs) = app();
+    let r = app.run("file.print", json!({"settings": {"copies": 2}, "maxPages": 5})).unwrap();
+    assert_eq!(r, json!({"pages": 6, "format": "pdf"}));
+    assert!(jobs.borrow().is_empty(), "nothing is sent");
+    // Within the limit the job prints as before.
+    let r = app.run("file.print", json!({"settings": {"copies": 2}, "maxPages": 6})).unwrap();
+    assert_eq!((r["pages"].clone(), r["printed"].clone()), (json!(6), json!(true)));
+    assert_eq!(jobs.borrow().len(), 1);
+    // Saved to a path, a job past the limit writes nothing.
+    let written: Written = Rc::default();
+    let w = written.clone();
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        w.borrow_mut().push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    let r = app.run("file.print", json!({"path": "/tmp/job.pdf", "settings": {"copies": 2}, "maxPages": 5})).unwrap();
+    assert_eq!(r, json!({"pages": 6, "format": "pdf"}));
+    assert!(written.borrow().is_empty(), "nothing is written");
+    // A null limit is an error, not "no limit".
+    assert!(app.run("file.print", json!({"maxPages": null})).is_err());
+    assert_eq!(jobs.borrow().len(), 1, "nothing more is sent");
 }

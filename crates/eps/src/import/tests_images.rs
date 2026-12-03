@@ -14,7 +14,7 @@ use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{ImageBlob, Node, NodeKind};
 
 use super::import;
-use super::tests::{all, eps, read};
+use super::tests::{all, eps, fastest_png, read};
 use super::tests_generators::pixel;
 
 /// Each pixel of the first image, row by row.
@@ -148,6 +148,35 @@ fn filters_read_the_file_they_were_made_over() {
     );
 }
 
+/// LZW data (`LZWDecode`, `EarlyChange` 1, PDF 32000 §7.4.4.2) decodes: the specification's
+/// example, whose third code is the entry that code adds; data long enough that the table grows
+/// past 511, 1023 and 2047 entries (9-, 10-, 11- and 12-bit codes) and is cleared and grown again;
+/// and a code past the end of the table is an `ioerror`, the art after it left out.
+#[test]
+fn lzw_data_decodes_at_every_code_width() {
+    super::tests::check("<800B6050220C0C8501> /LZWDecode filter 20 string readstring pop (-----A---B) eq");
+    let mut x = 0x2545_F491_u32;
+    let data: Vec<u8> = (0..12_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 24) as u8
+        })
+        .collect();
+    let lzw = craft_stream_codecs::lzw::encode(&data, true);
+    super::tests::check(&format!(
+        "/f <{}> /LZWDecode filter def f {} string readstring exch <{}> eq and f read {{ pop false }} {{ true }} ifelse and",
+        hex(&lzw),
+        data.len(),
+        hex(&data)
+    ));
+    // A clear-table code, then code 300 while the table ends at 257.
+    let r = read("0 0 10 10 rectfill <804B00> /LZWDecode filter 4 string readstring 20 20 10 10 rectfill");
+    assert_eq!(super::tests::objects(&r.document).len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("ioerror") && w.contains("LZWDecode")), "{:?}", r.warnings);
+}
+
 /// CMYK samples keep their ink amounts in a CMYK TIFF: in the operand and dictionary forms, from
 /// hex and binary data, from one source or one a component, at 4, 8 and 16 bits, read through
 /// the Decode array. Gray and RGB images stay PNGs.
@@ -221,6 +250,24 @@ fn masked_cmyk_images_keep_their_inks_and_carry_the_mask_as_an_opacity_mask() {
     }
     let r = read(&keyed.replace("[10 20 30 40]", "[1 2 3 4]"));
     assert!(first_image(&r).extras().mask.is_none());
+}
+
+/// Images come in as PNGs written with fast compression, which keeps a file with large images
+/// quick to open: an RGB image, and the opacity mask of a masked CMYK image.
+#[test]
+fn images_and_their_masks_are_stored_with_fast_compression() {
+    let r = read("30 20 scale 3 2 8 [3 0 0 -2 0 2] <ff0000102030> <00ff00405060> <0000ff708090> true 3 colorimage");
+    let b = blob(&r, &first_image(&r));
+    assert_eq!(b.mime, "image/png");
+    assert!(fastest_png(&b.bytes), "the RGB image");
+    let r = read(
+        "/DeviceCMYK setcolorspace 30 20 scale << /ImageType 4 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [0 1 0 1 0 1 0 1] \
+         /ImageMatrix [2 0 0 -1 0 1] /DataSource <0a141e28 00667f08> /MaskColor [10 20 30 40] >> image",
+    );
+    let n = first_image(&r);
+    let mask = blob(&r, &n.extras().mask.as_ref().expect("an opacity mask").art);
+    assert_eq!(mask.mime, "image/png");
+    assert!(fastest_png(&mask.bytes), "the opacity mask");
 }
 
 /// A CMYK JPEG gives its samples as stored, for the Decode array to read: Adobe's inverted
@@ -638,7 +685,8 @@ fn an_image_of_more_data_than_the_reader_holds_keeps_only_the_rows_it_reads() {
 /// An image too large to read even at a lower resolution (its samples are more data than the
 /// reader holds) is left out, and its data is skipped: when a procedure reads it, the procedure
 /// is called until the data ends; when its first filter decompresses to more than the reader
-/// holds (and can't be read a row at a time), the compressed data is measured without keeping it.
+/// holds (and can't be read a row at a time), the compressed data (Flate, LZW or run-length) is
+/// measured without keeping it.
 #[test]
 fn the_data_of_an_image_too_large_to_hold_is_skipped() {
     let after = "0 0 1 setrgbcolor 10 10 80 80 rectfill";
@@ -648,6 +696,20 @@ fn the_data_of_an_image_too_large_to_hold_is_skipped() {
         b"10000 10000 8 [1 0 0 1 0 0] currentfile << /Predictor 15 /Colors 3 /Columns 10000 >> /FlateDecode filter false 3 colorimage\n".to_vec();
     flate.extend(&zeros);
     flate.extend(format!("\n{after}").as_bytes());
+    // The same through LZW, which counts the codes up to its end-of-data code.
+    let mut lzw =
+        b"10000 10000 8 [1 0 0 1 0 0] currentfile << /Predictor 15 /Colors 3 /Columns 10000 >> /LZWDecode filter false 3 colorimage\n".to_vec();
+    lzw.extend(craft_stream_codecs::lzw::encode(&vec![0u8; 300 << 20], true));
+    lzw.extend(format!("\n{after}").as_bytes());
+    // Run-length data isn't decoded a row at a time either: a literal run of three bytes, runs of
+    // 128 bytes, and the end-of-data byte (128) after which the art follows. The literal ends in
+    // 200 and every run repeats 200, so a count that lands on a wrong byte reads each 200 as a
+    // run's length and stays off by one.
+    let mut run_length = b"10000 10000 8 [1 0 0 1 0 0] currentfile /RunLengthDecode filter false 3 colorimage\n".to_vec();
+    run_length.extend([2, 200, 200, 200]);
+    run_length.extend([129u8, 200].repeat((300 << 20) / 128));
+    run_length.push(128);
+    run_length.extend(format!("\n{after}").as_bytes());
     for program in [
         format!(
             "/F currentfile 0 (%%EndData) /SubFileDecode filter def \
@@ -655,6 +717,8 @@ fn the_data_of_an_image_too_large_to_hold_is_skipped() {
         )
         .into_bytes(),
         flate,
+        lzw,
+        run_length,
     ] {
         let text = String::from_utf8_lossy(program.get(..120).unwrap_or(&program)).into_owned();
         let mut file = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n".to_vec();

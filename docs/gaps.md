@@ -27,7 +27,7 @@ History panel row context menus (2026-11-20, G12): Right-clicking any state offe
 
 OpenType panel feature-row context menus (part of G12): a secondary click on a feature row keeps the text selection and offers Turn Off when that feature is on for every character the panel acts on, or Turn On when it is off or mixed. Turn On and Turn Off use the same toggle as a click on the checkbox, so a mixed row turns the feature on for every character. Reset OpenType Features applies the same default as the panel menu and is enabled on the same condition. Each choice is one undo step. Evidence: `panels::opentype::tests::right_clicking_an_opentype_row_offers_turn_on_or_turn_off`, `panels::opentype::tests::clicking_turn_on_sets_that_feature_in_one_undo_step`, and `panels::opentype::tests::clicking_reset_opentype_features_clears_the_rows` in `crates/ui-egui/src/panels/opentype.rs`. Scores and estimates unchanged.
 
-**Tools toolbar search (#8758):** Search sits beside Edit Toolbar in the two-column Tools panel and above it in one column. It opens the existing command palette, which finds and activates tools, and is disabled while a modal window is open. Edit Toolbar keeps the existing native customization drawer and focus opener. Focused toolbar-frame cases in `crates/ui-egui/src/toolbar/tests.rs` cover layout, actual search/tool activation, dialog admission and retained document/history/customization behavior. Scores and estimates are unchanged.
+**Tools toolbar search (#8758):** Search sits beside Edit Toolbar in the two-column Tools panel. A one-column Tools panel shows Edit Toolbar alone, so the default rail fits a 1000 pt window; Search there is in the title bar, Help › Search Commands… and its shortcut. It opens the existing command palette, which finds and activates tools, and is disabled while a modal window is open. Edit Toolbar keeps the existing native customization drawer and focus opener. Focused toolbar-frame cases in `crates/ui-egui/src/toolbar/tests.rs` cover layout, actual search/tool activation, dialog admission and retained document/history/customization behavior. Scores and estimates are unchanged.
 
 - **Implemented and tested (2026-11-20, G12):** Variables panel row context menus: Right-click highlights the clicked variable without changing the canvas selection and offers Select Bound Object, Variable Options…, Unbind Variable, the four Make Dynamic actions, and Delete Variable. Shift+F10 opens the same menu for the focused row; Escape dismisses it. Row actions target that variable; dynamic actions use the canvas selection. Lock and selection checks disable unavailable actions. Headless pointer/accessibility tests cover opening the menu, highlighting, bound-object selection, deletion in one undo step and restoration, and disabled actions. Scores and estimates unchanged.
 
@@ -475,7 +475,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-11-03):** SVG Options › Units (`units`) explicitly overrides `width` and `height` with `px`
   (bare numbers; CSS pixels are 96 per inch), `pt`, `mm`, `cm` or `in`, with the `viewBox` in points (#4462).
   Responsive omits both dimensions; unknown units and explicit null are errors. Without an override, export
-  retains the document's physical units as below. Estimate unchanged.
+  retains the document's physical units as below; positive root `width`/`height` and `viewBox` dimensions that would round to 0 at the chosen decimals use enough digits to stay positive. Estimate unchanged.
 - **Done (#864):** SVG export writes physical unit suffixes on the root `<svg width="..." height="...">` for documents with physical units (`mm`, `cm`, `in`, `pc`; documents in feet and yards are written in `in`, in meters in `cm`, and in Q or Ha in `mm`, since SVG has no unit for them: `every_physical_document_unit_exports_its_printed_size`), so external vector tools (Inkscape, LightBurn) and browsers render drawings at their intended physical scale rather than scaling to 75% under point-based user-unit assumptions; unitless user coordinates in `viewBox` and path geometry remain in 1:1 internal points per SVG 1.1 coords §7.10. A round trip keeps `mm`, `cm`, `in` and `pc` documents in their unit (`export_physical_units_writes_unit_suffixes`, `svg_round_trip_preserves_document_units`); documents in feet, yards, meters, Q or Ha keep their printed size and open again in the SVG unit they were written in. General document unit preferences across restarts remain tracked under #864.
 - **Missing:** general document unit preference on restart (#864; SVG export physical units done). Shape Builder regions (#937, closed), PDF text placement
   (#722, above), the bezier drag preview (#834, #3065, #3729) and deleting an interior anchor of an open path (above)
@@ -860,14 +860,21 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G6 Automation and scripting
 
-- **Missing:** the rest of the document object model for scripts (layers, artboards, gradient stops and the other classes)
-  and the `#engine` script directive (#1183 is open). Scripts have `app`, the open
-  documents, new documents, each document's selection and its page items, its text frames with their text ranges and
+- **Missing:** the rest of the document object model for scripts (gradient stops and the other classes) and the
+  `#engine` script directive (#1183 is open). Scripts have `app`, the open documents, new documents, each document's
+  selection, its page items, layers, groups, compound paths and artboards, its text frames with their text ranges and
   character and paragraph attributes, their links to each other and the stories they form, its character and
-  paragraph styles, the installed fonts, and each document's variables, data sets and variable libraries, and
+  paragraph styles, the installed fonts, each document's variables, data sets and variable libraries, and its
+  linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem` and `RasterItem`).
   `Document.pathItems` makes paths and reads and changes their points, colors, stroke options and transforms.
   Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile` and `app.open`, read a
   document's `fullName`, `path` and `saved`, and close it with `Document.close`.
+  Scripts also have each document's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
+  and `RasterItem`), and trace them with `trace()`, which gives the Image Trace object as a `PluginItem` with its
+  `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for are still missing.
+  `Document.rasterize` and `Document.imageCapture` are there; `RasterizeOptions.convertSpotColors`,
+  `convertTextToOutlines` and `includeLayers` set to true, and `Document.windowCapture`, still throw an error that
+  says they are not available yet.
   File › Scripts › Other Script… and `script.run` run JavaScript files over the command registry, `#targetengine`
   runs a script in a named engine whose globals last between runs,
   File › Scripts lists the scripts of the Scripts folder, and

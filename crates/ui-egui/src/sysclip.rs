@@ -15,7 +15,7 @@ use std::sync::mpsc::channel;
 use craft::platform::clipboard::{Clipboard, Flavor, RGBA8, Written};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::clipboard::{
-    AI, BITMAP, EMF, EPS, Flavour, ImageRead, PASTE_ORDER, PDF, PNG, SVG, TEXT, looks_like_svg, names_a_picture,
+    AI, BITMAP, EMF, EPS, Flavour, ImageRead, PASTE_ORDER, PDF, PNG, SVG, TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
 };
 
 use crate::VectorcraftApp;
@@ -53,12 +53,61 @@ pub(crate) fn engine_flavour(f: Flavor) -> Option<Flavour> {
     Some(Flavour { mime, data: f.data })
 }
 
-/// A raw bitmap (width and height as little-endian `u32`s, then straight RGBA8 pixels) as a PNG flavour.
-fn rgba8_png(data: &[u8]) -> Option<Flavour> {
-    let (header, pixels) = data.split_first_chunk::<8>()?;
+/// [`engine_flavour`] for a paste whose bitmap is read off the UI thread: a raw bitmap ([`RGBA8`])
+/// stays raw, and [`read_bitmap`] reads its pixels as they are instead of encoding and decoding them.
+fn deferred_flavour(f: Flavor) -> Option<Flavour> {
+    if f.mime == RGBA8 {
+        return Some(Flavour { mime: RGBA8, data: f.data });
+    }
+    engine_flavour(f)
+}
+
+/// Do the pixels of a raw bitmap ([`RGBA8`]) fill the size its header gives, as [`rgba8_image`]
+/// requires? The pixels are not copied.
+fn rgba8_fits(data: &[u8]) -> bool {
+    let Some(([w0, w1, w2, w3, h0, h1, h2, h3], pixels)) = data.split_first_chunk::<8>() else { return false };
+    let (width, height) = (u32::from_le_bytes([*w0, *w1, *w2, *w3]), u32::from_le_bytes([*h0, *h1, *h2, *h3]));
+    rgba8_len(width, height).is_some_and(|n| n <= pixels.len())
+}
+
+/// The byte count of `width` × `height` RGBA8 pixels; `None` for an empty size or one that
+/// overflows.
+fn rgba8_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let n = u64::from(width).checked_mul(u64::from(height))?.checked_mul(4)?;
+    usize::try_from(n).ok()
+}
+
+/// The bitmap of `f`, a flavour that imports as an image ([`imports_as_image`]), read as
+/// `clipboard.importImage` reads it, and the type `clipboard.importImage` is given for it. A raw
+/// bitmap ([`RGBA8`]) is read from its pixels ([`read_pixels`]); other types are decoded from their
+/// bytes ([`read_image`]).
+pub(crate) fn read_bitmap(f: Flavour) -> (&'static str, Result<ImageRead, String>) {
+    if f.mime != RGBA8 {
+        return (f.mime, read_image(&f.data).map_err(|e| e.to_string()));
+    }
+    let read = rgba8_image(f.data).ok_or_else(|| "the copied bitmap is cut short".to_string());
+    (PNG, read.and_then(|img| read_pixels(img).map_err(|e| e.to_string())))
+}
+
+/// A raw bitmap (width and height as little-endian `u32`s, then straight RGBA8 pixels) as an
+/// image; `None` when the size is empty or the pixels don't fill it. Bytes past the pixels are
+/// dropped.
+fn rgba8_image(mut data: Vec<u8>) -> Option<image::RgbaImage> {
+    let (header, _) = data.split_first_chunk::<8>()?;
     let [w0, w1, w2, w3, h0, h1, h2, h3] = *header;
     let (width, height) = (u32::from_le_bytes([w0, w1, w2, w3]), u32::from_le_bytes([h0, h1, h2, h3]));
-    let img = image::RgbaImage::from_raw(width, height, pixels.to_vec())?;
+    let len = rgba8_len(width, height)?;
+    data.drain(..8);
+    data.truncate(len);
+    image::RgbaImage::from_raw(width, height, data)
+}
+
+/// A raw bitmap (width and height as little-endian `u32`s, then straight RGBA8 pixels) as a PNG flavour.
+fn rgba8_png(data: &[u8]) -> Option<Flavour> {
+    let img = rgba8_image(data.to_vec())?;
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
     Some(Flavour { mime: PNG, data: png })
@@ -94,6 +143,9 @@ pub(crate) struct Publishing {
     /// The status bar's message the latest Copy or Cut with notes left, with
     /// [`crate::state::UiState::status_sets`] then.
     notes_status: Option<(String, u64)>,
+    /// A message that no Copy or Cut's notes replace while the status bar shows it (a recording's
+    /// limit, which is named once), with [`crate::state::UiState::status_sets`] then.
+    kept: Option<(String, u64)>,
 }
 
 impl Publishing {
@@ -118,7 +170,19 @@ impl Publishing {
     /// Does `ui`'s status bar still show the message the latest Copy or Cut left, with nothing
     /// setting the status since?
     fn shows_status(&self, ui: &crate::state::UiState) -> bool {
-        ui.status == self.status.0 && ui.status_sets == self.status.1
+        let kept = self.kept.as_ref().is_some_and(|(s, sets)| ui.status == *s && ui.status_sets == *sets);
+        !kept && ui.status == self.status.0 && ui.status_sets == self.status.1
+    }
+
+    /// `ui`'s status bar message stays while it shows: no Copy or Cut's notes replace it.
+    pub(crate) fn keep_status(&mut self, ui: &crate::state::UiState) {
+        self.kept = Some((ui.status.clone(), ui.status_sets));
+    }
+
+    /// Does `ui`'s status bar show the notes of a Copy's or Cut's formats ([`show_copy_notes`]),
+    /// with nothing setting the status since?
+    pub(crate) fn shows_notes(&self, ui: &crate::state::UiState) -> bool {
+        self.notes_status.as_ref().is_some_and(|(status, sets)| *status == ui.status && *sets == ui.status_sets)
     }
 
     /// Is the latest Copy or Cut one whose formats could not be written to `cb`, with nothing
@@ -568,9 +632,12 @@ impl VectorcraftApp {
             .filter(|t| stands_in_for_a_picture(t))
             .and_then(|_| self.clipboard.read_later(&[BITMAP]).ok().flatten());
         Some(Box::new(move || {
-            let f = engine_flavour(first()?)?;
+            let f = deferred_flavour(first()?)?;
             match picture {
-                Some(picture) if is_picture_stand_in(&f) => picture().and_then(engine_flavour).or(Some(f)),
+                // A raw bitmap cut short gives way to the text, as a picture that can't be read does.
+                Some(picture) if is_picture_stand_in(&f) => {
+                    picture().and_then(deferred_flavour).filter(|p| p.mime != RGBA8 || rgba8_fits(&p.data)).or(Some(f))
+                }
                 _ => Some(f),
             }
         }))

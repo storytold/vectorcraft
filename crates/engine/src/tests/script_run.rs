@@ -182,6 +182,7 @@ fn failed_script_report_keeps_message_and_adds_origin() {
         ("throw new Error('invalid array length');", "thrown", "Error: invalid array length", "script"),
         ("throw new RangeError('invalid array length');", "thrown", "RangeError: invalid array length", "script"),
         ("throw 'invalid array length';", "thrown", "invalid array length", "script"),
+        // Names the app's own reference errors give a hint for: a script's own text keeps none.
         ("throw 'ReferenceError: BridgeTalk is not defined';", "thrown", "ReferenceError: BridgeTalk is not defined", "script"),
         ("throw new ReferenceError('BridgeTalk is not defined');", "thrown", "ReferenceError: BridgeTalk is not defined", "script"),
         ("throw 'ReferenceError: Window is not defined';", "thrown", "ReferenceError: Window is not defined", "script"),
@@ -432,6 +433,29 @@ fn a_js_script_has_proxy_and_reflect_and_a_jsx_script_does_not() {
     assert_eq!(first["log"], json!(["undefined undefined"]), "{first}");
     let second = s.execute("script.run", &write("kept.js", &kept)).unwrap();
     assert_eq!(second["log"], json!(["function object"]), "{second}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_js_script_runs_async_functions_and_a_jsx_script_does_not_read_them() {
+    let dir = fresh_folder("es2017");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let mut s = two_docs();
+    let path = |p: &str| json!({"path": p});
+    let src = "async function twice(p) { return 2 * await p; }\nvar half = async x => x / 2;\n\
+               twice(Promise.resolve(3)).then(function (v) { vc.log(v); });\n\
+               (async function () { try { await Promise.reject(new Error('no')); } catch (e) { vc.log(await half(8) + e.message); } })();\n\
+               vc.log('sync');\n";
+    let r = s.execute("script.run", &path(&write("async.js", src))).unwrap();
+    assert_eq!(r["log"], json!(["sync", 6, "4no"]), "{r}");
+    for (name, text) in [("async.jsx", "async function f() {}"), ("arrow.jsx", "var f = async x => x;")] {
+        let e = s.execute("script.run", &path(&write(name, text))).unwrap_err().to_string();
+        assert!(e.contains("SyntaxError"), "{name}: {e}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
