@@ -442,6 +442,11 @@ impl Panel {
         self.look_role(name, role).rect
     }
 
+    /// The pointer-only part of a named control of `role`, such as a side label's filled reset dot.
+    pub(crate) fn part_rect_role(&self, name: &str, role: Role, part: impl Into<PartRef>) -> Option<Rect> {
+        part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())
+    }
+
     /// The value text of the control named `name`.
     pub(crate) fn value(&self, name: &str) -> Option<String> {
         self.fixture.tree().value_of(self.look(name).node).map(str::to_owned)

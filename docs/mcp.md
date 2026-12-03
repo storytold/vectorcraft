@@ -7121,6 +7121,23 @@ shaded surface does not refuse the wireframe. See [three-d.md](three-d.md#3d-and
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"render":{"mode":"wireframe"}}}}}
 ```
 
+## 3D material
+
+Revolve, Extrude & Bevel, Inflate and Rotate take `material`, an object with `roughness` (0..1, default 1) and
+`metallic` (0..1, default 0), the Roughness and Metallic of **Window › 3D and Materials** › Materials › Properties,
+set with `effect.apply` or `effect.setParams` in one undo step. A key left out takes its default. The default
+material draws the surface as it was drawn before materials existed; in shaded rendering (`shade` true, not
+Wireframe) any other material shades it with glTF 2.0's metallic-roughness BRDF and screens the reflected light
+over each face. Export 3D Object writes the two values as glTF's `roughnessFactor` and `metallicFactor` and USD's
+`inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). A `material` that
+is not an object, a key other than `roughness` and `metallic`, a value that is not a number from 0 to 1, and
+`material` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic) are refused before the document
+changes. See [three-d.md](three-d.md#material-properties).
+
+```json
+{"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"material":{"roughness":0.3,"metallic":1}}}}}
+```
+
 ## 3D object type
 
 `effect.setParams {index: int, threeDType: "plane" | "extrude" | "revolve" | "inflate", params?, item?, ids?, aligned?}`
