@@ -391,7 +391,9 @@ thread_local! {
 
 /// Runs `f`, a command that changes the paint, stroke or points of the path `item` and adds,
 /// removes and reorders no object of its own. When it succeeds, the document made no new object,
-/// and every kept path still exists, the list of the document's paths ([`path_items`]) stays kept.
+/// and the path is not inside a Shaper group, the list of the document's paths ([`path_items`])
+/// stays kept. An edit inside a Shaper group regenerates the group's paths, which can drop a
+/// path without making a new id.
 fn keeping_paths<T>(h: &super::Host, item: Item, f: impl FnOnce() -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
     let doc_state = |h: &super::Host, run: &mut dyn FnMut(&DocState)| {
         let s = h.session.borrow();
@@ -400,7 +402,12 @@ fn keeping_paths<T>(h: &super::Host, item: Item, f: impl FnOnce() -> std::result
         }
     };
     let mut kept = None;
-    doc_state(h, &mut |st| kept = super::kept_list(&h.dom.paths, st).map(|ids| (ids, st.doc.peek_next_id())));
+    doc_state(h, &mut |st| {
+        let in_shaper = st.doc.ancestry(item.id).unwrap_or_default().iter().filter_map(|i| st.doc.node(*i)).any(|a| a.extras().shaper.is_some());
+        if !in_shaper {
+            kept = super::kept_list(&h.dom.paths, st).map(|ids| (ids, st.doc.peek_next_id()));
+        }
+    });
     let r = f()?;
     if let Some((ids, next)) = kept {
         doc_state(h, &mut |st| {

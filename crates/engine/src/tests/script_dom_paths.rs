@@ -818,6 +818,33 @@ fn an_edit_that_regenerates_shaper_art_lists_the_paths_again() {
 }
 
 #[test]
+fn an_edit_that_drops_a_shaper_path_lists_the_paths_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": []})).unwrap();
+    for x in [0.0, 50.0] {
+        rect(&mut s, x, 50.0, 100.0, 100.0);
+    }
+    s.execute("shaper.scribble", &json!({"points": [[65, 70], [85, 90], [65, 110], [85, 130]]})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let sources = vectorcraft_doc::shaper::SOURCES;
+    let before = log(&mut s, "vc.log(app.activeDocument.pathItems.length);");
+    // The paths are listed again after the first edit. The second edit takes the generated fill
+    // away, and a regeneration that makes no path makes no new id.
+    let out = log(
+        &mut s,
+        &format!(
+            "var ps = app.activeDocument.pathItems, n = ps.length, src = [];\
+             for (var i = 0; i < n; i++) if (ps[i].parent.name == '{sources}') src.push(ps[i]);\
+             for (var i = 0; i < src.length; i++) {{ src[i].fillColor = new NoColor(); var m = ps.length; }} vc.log(ps.length);"
+        ),
+    );
+    let fresh = log(&mut s, "vc.log(app.activeDocument.pathItems.length);");
+    assert_ne!(before, fresh, "the edit changes how many paths the document has");
+    assert_eq!(out, fresh, "the list after the edit matches a fresh run's");
+}
+
+#[test]
 fn a_closed_setting_on_an_empty_path_ends_once_a_command_gives_it_points() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
