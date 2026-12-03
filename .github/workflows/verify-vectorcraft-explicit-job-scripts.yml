@@ -1,0 +1,42 @@
+name: Verify approved VectorCraft job choices
+on:
+  push:
+    branches: [verify/vectorcraft-job-options-native-4859]
+permissions:
+  contents: read
+concurrency:
+  group: verify-vectorcraft-driver-options-scripts-4859
+  cancel-in-progress: true
+env:
+  SHARED_REV: 1d4231487ef21624ad7b7a5ddc92ff7a1fe79f65
+  WINPRINT_REV: 8ae097ef941b432b0e7671b1ec3a506800e65e57
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+  CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_OPT_LEVEL: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev
+            libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers libgl1-mesa-dev libasound2-dev libudev-dev
+      - name: Verify that approved script jobs retain independent driver choices
+        run: |
+          set -euo pipefail
+          previous=77ade517ecb2a6ad86feb2f9983a098ad5738fc6
+          sed -i "s/$previous/$SHARED_REV/g" Cargo.toml apps/vectorcraft-web/Cargo.toml
+          printf '[profile.dev.package."*"]\nopt-level = 0\n[profile.test.package."*"]\nopt-level = 0\n' > "$RUNNER_TEMP/vector-qa-profile.toml"
+          cargo --config "$RUNNER_TEMP/vector-qa-profile.toml" test -p vectorcraft-engine --lib prepared_jobs_keep_their_assigned_driver_options
+          cargo --config "$RUNNER_TEMP/vector-qa-profile.toml" test --locked -p vectorcraft-ui-egui --lib tests::script_print | tee "$RUNNER_TEMP/approved-print.log"
+          grep -F 'approved_script_jobs_keep_separate_color_and_duplex_choices ... ok' "$RUNNER_TEMP/approved-print.log"
+          cargo --config "$RUNNER_TEMP/vector-qa-profile.toml" test --locked -p vectorcraft-engine --test it script_host_vs_scriptcheck
