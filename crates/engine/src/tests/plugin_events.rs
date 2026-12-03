@@ -498,11 +498,11 @@ fn each_event_reaches_the_plugins_that_name_it_once() {
 #[test]
 fn a_save_reaches_the_plugin_when_its_document_closes_first() {
     let id = "test.events.closed";
-    let mut s = session();
+    let mut s = local_session();
     let doc = s.doc().unwrap().uid;
     let r = rect(&mut s, 10.0);
     run(&mut s, "select.none", json!({}));
-    install(&mut s, id, r#"["selection.changed","document.saved"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    subscribe(&mut s, id, r#"["selection.changed","document.saved"]"#, tpl::LOG_EVENT);
     s.plugin_event_frames = true;
     run(&mut s, "select.set", json!({"ids": [r.0]}));
     let dir = std::env::temp_dir().join(format!("vectorcraft-engine-plugin-events-closed-{}", std::process::id()));
@@ -522,10 +522,10 @@ fn a_save_reaches_the_plugin_when_its_document_closes_first() {
     run(&mut s, "file.close", json!({}));
     assert!(s.docs.iter().all(|d| d.uid != later), "the document closed");
     job.complete(&mut s, later);
+    s.begin_plugin_event_frame();
     s.deliver_plugin_events();
     assert_eq!(given(&mut s, id), [json!({"type": "document.saved", "document": later})]);
     std::fs::remove_dir_all(&dir).ok();
-    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 /// A plug-in installed after a save or a selection change, before the frame's delivery, is given
@@ -534,23 +534,24 @@ fn a_save_reaches_the_plugin_when_its_document_closes_first() {
 fn a_plugin_installed_before_the_delivery_gets_no_earlier_events() {
     let (early, late) = ("test.events.early", "test.events.late");
     let events = r#"["selection.changed","document.saved"]"#;
-    let mut s = session();
+    let mut s = local_session();
     let doc = s.doc().unwrap().uid;
     let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 40.0));
     run(&mut s, "select.none", json!({}));
-    install(&mut s, early, events, &[], "", tpl::LOG_EVENT, &[]);
+    subscribe(&mut s, early, events, tpl::LOG_EVENT);
     s.plugin_event_frames = true;
     let dir = std::env::temp_dir().join(format!("vectorcraft-engine-plugin-events-late-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     run(&mut s, "document.save", json!({"path": dir.join("late.vectorcraft").to_string_lossy()}));
     run(&mut s, "select.set", json!({"ids": [a.0]}));
-    install(&mut s, late, events, &[], "", tpl::LOG_EVENT, &[]);
+    subscribe(&mut s, late, events, tpl::LOG_EVENT);
     s.deliver_plugin_events();
     let notices = s.take_plugin_event_notices();
     let of = |id: &str| -> Vec<Value> { notices.iter().filter(|n| n.plugin == id).map(|n| serde_json::from_str(&n.text).unwrap()).collect() };
     assert_eq!(types(&of(early)), ["document.saved", "selection.changed"]);
     assert!(of(late).is_empty(), "{:?}", of(late));
     run(&mut s, "select.set", json!({"ids": [b.0]}));
+    s.begin_plugin_event_frame();
     s.deliver_plugin_events();
     let notices = s.take_plugin_event_notices();
     for id in [early, late] {
@@ -558,8 +559,6 @@ fn a_plugin_installed_before_the_delivery_gets_no_earlier_events() {
         assert_eq!(got, [json!({"type": "selection.changed", "document": doc, "count": 1, "ids": null, "truncated": false})], "{id}");
     }
     std::fs::remove_dir_all(&dir).ok();
-    run(&mut s, "plugin.remove", json!({"id": early}));
-    run(&mut s, "plugin.remove", json!({"id": late}));
 }
 
 /// With delivery once a frame, a selection change made after a plug-in was installed, in the same
@@ -684,9 +683,9 @@ fn a_plugin_installed_between_layer_changes_gets_only_the_later_reason() {
 #[test]
 fn waiting_events_are_held_while_an_interaction_is_open() {
     let id = "test.events.interaction";
-    let mut s = session();
+    let mut s = local_session();
     let doc = s.doc().unwrap().uid;
-    install(&mut s, id, r#"["document.saved"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    subscribe(&mut s, id, r#"["document.saved"]"#, tpl::LOG_EVENT);
     s.plugin_event_frames = true;
     let dir = std::env::temp_dir().join(format!("vectorcraft-engine-plugin-events-interaction-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -698,7 +697,6 @@ fn waiting_events_are_held_while_an_interaction_is_open() {
     s.deliver_plugin_events();
     assert_eq!(given(&mut s, id), [json!({"type": "document.saved", "document": doc})]);
     std::fs::remove_dir_all(&dir).ok();
-    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 /// A save in a batch whose later step fails is still given to the plug-in when the request ends;
