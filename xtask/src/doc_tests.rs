@@ -49,10 +49,9 @@ fn check_root(name: &str, root: &Path, path: &Path) -> Result<Option<String>, St
 /// What a library root is missing, or `None` when its doc tests deny unsafe code at least as
 /// strictly as the library does.
 fn problem(src: &str) -> Option<&'static str> {
-    let attrs: Vec<String> =
-        src.lines().map(|l| l.chars().filter(|c| !c.is_whitespace()).collect::<String>()).filter(|l| l.starts_with("#![")).collect();
-    let forbids = attrs.iter().any(|a| a == "#![forbid(unsafe_code)]");
-    let doc_test = |level: &str| attrs.iter().any(|a| a.starts_with("#![doc(test(") && a.contains(&format!("{level}(unsafe_code)")));
+    let attrs = inner_attributes(src);
+    let forbids = attrs.iter().any(|a| a.strip_prefix("forbid(").and_then(|rest| rest.strip_suffix(')')).is_some_and(names_unsafe_code));
+    let doc_test = |level: &str| attrs.iter().any(|a| a.starts_with("doc(test(") && calls(a, level).into_iter().any(names_unsafe_code));
     if doc_test("forbid") {
         None
     } else if forbids {
@@ -62,6 +61,171 @@ fn problem(src: &str) -> Option<&'static str> {
     } else {
         Some("its doc tests allow unsafe code: add #![doc(test(attr(deny(unsafe_code))))]")
     }
+}
+
+/// The body of every `#![...]` attribute in `src`, without whitespace, read across line breaks.
+/// Comments are skipped, and string and character literals are read as empty.
+fn inner_attributes(src: &str) -> Vec<String> {
+    let code: Vec<char> = code_only(src).chars().filter(|c| !c.is_whitespace()).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 2 < code.len() {
+        if code[i] != '#' || code[i + 1] != '!' || code[i + 2] != '[' {
+            i += 1;
+            continue;
+        }
+        let start = i + 3;
+        let mut depth = 1usize;
+        let mut j = start;
+        while j < code.len() && depth > 0 {
+            match code[j] {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth > 0 {
+            break;
+        }
+        out.push(code[start..j - 1].iter().collect());
+        i = j;
+    }
+    out
+}
+
+/// `src` with line and (nested) block comments replaced by a space, and the contents of string,
+/// raw string and character literals removed.
+fn code_only(src: &str) -> String {
+    let c: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < c.len() {
+        let next = c.get(i + 1).copied();
+        let ident_before = i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '_');
+        match c[i] {
+            '/' if next == Some('/') => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+                out.push(' ');
+            }
+            '/' if next == Some('*') => {
+                let mut depth = 0usize;
+                while i < c.len() {
+                    if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                        depth = depth.saturating_sub(1);
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+            }
+            'r' | 'b' if !ident_before && raw_string_hashes(&c, i).is_some() => {
+                let (open, hashes) = raw_string_hashes(&c, i).unwrap_or((i, 0));
+                let mut j = open + 1;
+                while j < c.len() && !(c[j] == '"' && (1..=hashes).all(|k| c.get(j + k) == Some(&'#'))) {
+                    j += 1;
+                }
+                out.push_str("\"\"");
+                i = j + 1 + hashes;
+            }
+            '"' => {
+                let mut j = i + 1;
+                while j < c.len() && c[j] != '"' {
+                    j += if c[j] == '\\' { 2 } else { 1 };
+                }
+                out.push_str("\"\"");
+                i = j + 1;
+            }
+            '\'' if next == Some('\\') => {
+                let mut j = i + 3;
+                while j < c.len() && c[j] != '\'' {
+                    j += 1;
+                }
+                out.push_str("''");
+                i = j + 1;
+            }
+            '\'' if c.get(i + 2) == Some(&'\'') => {
+                out.push_str("''");
+                i += 3;
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// For a raw string literal starting at `i` (`r"`, `r#"`, `br"`...), the index of its opening
+/// quote and its number of `#`s.
+fn raw_string_hashes(c: &[char], i: usize) -> Option<(usize, usize)> {
+    let mut j = i;
+    if c.get(j) == Some(&'b') {
+        j += 1;
+    }
+    if c.get(j) != Some(&'r') {
+        return None;
+    }
+    j += 1;
+    let hashes = c[j..].iter().take_while(|&&ch| ch == '#').count();
+    (c.get(j + hashes) == Some(&'"')).then_some((j + hashes, hashes))
+}
+
+/// The argument lists of every `name(...)` in `attr` that starts a list item.
+fn calls<'a>(attr: &'a str, name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let pat = format!("{name}(");
+    for (at, _) in attr.match_indices(&pat) {
+        if at > 0 && !matches!(attr.as_bytes()[at - 1], b'(' | b',') {
+            continue;
+        }
+        let start = at + pat.len();
+        let mut depth = 1usize;
+        for (k, ch) in attr[start..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.push(&attr[start..start + k]);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Whether a lint list such as `unsafe_code,unused_must_use` names `unsafe_code`.
+fn names_unsafe_code(list: &str) -> bool {
+    let mut depth = 0usize;
+    let mut item_start = 0;
+    for (k, ch) in list.char_indices().chain(std::iter::once((list.len(), ','))) {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if &list[item_start..k] == "unsafe_code" {
+                    return true;
+                }
+                item_start = k + 1;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -94,5 +258,29 @@ mod tests {
     #[test]
     fn spacing_and_other_attributes_in_the_list_are_accepted() {
         assert_eq!(problem("#![doc(test(attr(deny(warnings), forbid( unsafe_code ))))]\n#![forbid(unsafe_code)]\n"), None);
+    }
+
+    #[test]
+    fn block_comments_and_string_literals_do_not_count() {
+        assert!(problem("#![forbid(unsafe_code)]\n/*\n#![doc(test(attr(forbid(unsafe_code))))]\n*/\n").is_some());
+        assert!(problem("/* /* nested */ #![doc(test(attr(deny(unsafe_code))))] */\n").is_some());
+        assert!(problem("const S: &str = \"#![doc(test(attr(deny(unsafe_code))))]\";\n").is_some());
+        assert!(problem("const S: &str = r#\"#![doc(test(attr(deny(unsafe_code))))]\"#;\n").is_some());
+        assert_eq!(problem("const Q: char = '\\'';\nconst S: &str = \"/*\";\n#![doc(test(attr(deny(unsafe_code))))]\n"), None);
+    }
+
+    #[test]
+    fn an_attribute_may_span_several_lines() {
+        assert_eq!(problem("#![forbid(unsafe_code)]\n#![doc(test(attr(\n    forbid(unsafe_code)\n)))]\n"), None);
+        assert_eq!(problem("#![forbid(\n    unsafe_code\n)]\n#![doc(test(attr(forbid(unsafe_code))))]\n"), None);
+    }
+
+    #[test]
+    fn grouped_lint_lists_are_read_item_by_item() {
+        let grouped = "#![forbid(unsafe_code, unused_must_use)]\n";
+        assert!(problem(&format!("{grouped}#![doc(test(attr(deny(unsafe_code))))]\n")).is_some_and(|p| p.contains("forbid")));
+        assert_eq!(problem(&format!("{grouped}#![doc(test(attr(forbid(unused_must_use, unsafe_code))))]\n")), None);
+        assert!(problem("#![forbid(unsafe_code_extra)]\n#![doc(test(attr(deny(unsafe_code))))]\n").is_none());
+        assert!(problem("#![doc(test(attr(deny(not_unsafe_code))))]\n").is_some());
     }
 }
