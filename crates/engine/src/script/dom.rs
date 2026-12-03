@@ -110,6 +110,7 @@ pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 /// What [`after_command`] compares with, taken before each command a script runs
 /// ([`variables::before_command`]).
 pub(super) fn before_command(h: &Host, id: &str) -> Option<(u64, Vec<crate::doc::DataSet>)> {
+    tracing::before_command(h);
     variables::before_command(h, id)
 }
 
