@@ -3855,11 +3855,11 @@ digits	Hindi	ჰინდი
 digits	Devanagari	დევანაგარი
 digits	Bengali	ბენგალური
 digits	Gurmukhi	გურმუხი
-digits	Gujarati	გუჯარათი
+digits	Gujarati	გუჯარათული
 digits	Odia	ორია
 digits	Tamil	ტამილური
 digits	Telugu	ტელუგუ
-digits	Kannada	კანადა
+digits	Kannada	კანნადა
 digits	Malayalam	მალაიალამური
 	Reset Panel	პანელის ჩამოყრა
 	Roman Baseline	რომაული საბაზისო ხაზი
@@ -10782,12 +10782,12 @@ breakText	Glyphs	გლიფები
 	Convert Layers to Symbols	შრეების სიმბოლოებად გარდაქმნა
 @msg	{id} is no top-level layer	{id} არ არის ზედა დონის შრე
 	Marathi	მარათჰი
-	Gujarati	გუჯარათი
+	Gujarati	გუჯარათული
 	Bengali	ბენგალური
 	Punjabi	პენჯაბური
 	Tamil	ტამილური
 	Telugu	ტელუგუ
-	Kannada	კანადა
+	Kannada	კანნადა
 	Malayalam	მალაიალამური
 	Odia	ორია
 	Urdu	ურდუ
