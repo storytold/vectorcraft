@@ -3719,6 +3719,9 @@ through `$`:
   `object.move` or `edit.undo`); points stay valid through the object model's other changes to the path or to an
   object that holds it, such as `translate()`. An exception applies when editing another path in an Objects on
   Path group moves a path inside that group. Its existing `PathPoint` handles throw `Stale path point`.
+  After each command, the script checks each document that holds a path whose points it still holds: it goes down
+  through every layer and group the command changed and counts each object directly inside them, changed or not, toward
+  the script's operation budget.
   Read those points again from `pathPoints`. Reading a path's points first writes any waiting point changes of
   another path in the same Objects on Path group. Every point of a path selected as a whole is a selected anchor point,
   and the endpoints of selected segments are not. Independently selected anchors remain selected alongside segment
