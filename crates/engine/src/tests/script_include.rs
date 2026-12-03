@@ -461,6 +461,21 @@ fn script_eval_file_outside_scope_refused() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A refused absolute path whose URI form is read by no candidate either keeps the refusal of
+/// the path as written, not a missing file.
+#[cfg(not(windows))]
+#[test]
+fn script_eval_file_keeps_the_refusal_when_no_uri_form_is_read() {
+    let base = folder("evaluri");
+    write(&base.join("out%20side.jsx"), "1;");
+    let absolute = base.join("out%20side.jsx").to_string_lossy().into_owned();
+    let script = format!("try {{ $.evalFile('{absolute}'); }} catch (e) {{ vc.log(String(e)); }}");
+    let r = run(&base, &script).unwrap();
+    let e = r["log"][0].as_str().unwrap_or_default().to_string();
+    assert!(e.starts_with(&format!("Error: script file read refused: {absolute}")), "{e}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn script_directives_in_strings_and_block_comments_are_inert() {
     let mut s = Session::new();
