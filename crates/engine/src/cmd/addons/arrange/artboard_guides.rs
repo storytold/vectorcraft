@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{PathData, Point, Rect, shapes};
+use vectorcraft_geom::{Anchor, PathData, Point, Rect, shapes};
 
 use super::super::super::panelcmds::{artboard_at, listed_artboards};
 use super::super::super::{CommandSpec, bad, cmd, has_doc, switch_or};
@@ -70,9 +70,12 @@ fn guide_rectangles(d: &Document, layer: Option<NodeId>) -> HashSet<[u64; 4]> {
         n.walk(&mut |c| {
             #[cfg(test)]
             GUIDE_NODES_VISITED.with(|count| count.set(count.get() + 1));
+            // The anchors' bounds: `traces` only accepts segments that stay between their anchors.
             if let NodeKind::Path { path, guide: true, .. } = &c.kind
-                && let Some(r) = path.bounds()
+                && let [sp] = &path.subpaths[..]
+                && let Some(first) = sp.anchors.first()
             {
+                let r = sp.anchors.iter().fold(Rect::from_points(first.p, first.p), |r, a| r.union_pt(a.p));
                 let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
                 if traces(path, &corners) {
                     rects.insert(rect_key(r));
@@ -83,13 +86,35 @@ fn guide_rectangles(d: &Document, layer: Option<NodeId>) -> HashSet<[u64; 4]> {
     rects
 }
 
+/// Does the segment from `a` to `b` run straight along a horizontal or vertical line, from `a` to `b`
+/// without turning back? Its handles lie on that line, and the curve's position along it never reverses.
+fn straight(a: &Anchor, b: &Anchor) -> bool {
+    let along = |f: fn(Point) -> f64, g: fn(Point) -> f64| {
+        if [a.h_out, b.h_in].iter().any(|h| g(*h) != g(a.p)) || g(a.p) != g(b.p) {
+            return false;
+        }
+        let s = (f(b.p) - f(a.p)).signum();
+        let [p0, p1, p2, p3] = [a.p, a.h_out, b.h_in, b.p].map(|p| f(p) * s);
+        // The derivative along the line, as a quadratic Bernstein form: never negative on [0, 1].
+        let (u, v, w) = (p1 - p0, p2 - p1, p3 - p2);
+        let curve = u - 2.0 * v + w;
+        let vertex = if curve > 0.0 && (0.0..=1.0).contains(&((u - v) / curve)) { u - (u - v) * (u - v) / curve } else { 0.0 };
+        u >= 0.0 && w >= 0.0 && vertex >= 0.0
+    };
+    if a.p == b.p {
+        return a.h_out == a.p && b.h_in == a.p;
+    }
+    along(|p| p.x, |p| p.y) || along(|p| p.y, |p| p.x)
+}
+
 /// Is `path` one closed run of straight segments through `corners`, from any corner, either way round?
 fn traces(path: &PathData, corners: &[Point; 4]) -> bool {
     let [sp] = &path.subpaths[..] else { return false };
     if !sp.closed || sp.anchors.len() < 4 {
         return false;
     }
-    if sp.anchors.iter().any(|a| a.h_in != a.p || a.h_out != a.p) {
+    let n = sp.anchors.len();
+    if (0..n).any(|i| !straight(&sp.anchors[i], &sp.anchors[(i + 1) % n])) {
         return false;
     }
     let points: Vec<Point> = sp

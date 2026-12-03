@@ -199,6 +199,44 @@ fn collinear_midpoints_do_not_add_another_guide_or_history_step() {
 }
 
 #[test]
+fn handles_along_a_side_still_match_and_handles_off_it_do_not() {
+    let mut s = session();
+    let r = s.execute(COMMAND, &json!({})).unwrap();
+    let [id] = ids(&r)[..] else { panic!("one guide: {r}") };
+    let b = board(&s, 0);
+    let mid = Point::new(b.center().x, b.y0);
+    let points = [mid, Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1), Point::new(b.x0, b.y0)];
+    let corner = points[1];
+    let set = |s: &mut Session, h_in: Point, h_out: Point, corner_in: Point| {
+        let mut sp = SubPath::polyline(&points, true);
+        sp.anchors[0].h_in = h_in;
+        sp.anchors[0].h_out = h_out;
+        sp.anchors[1].h_in = corner_in;
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("guide path") };
+        *path = PathData::single(sp);
+    };
+    // The extra anchor's handles lie along the top side: the guide still matches.
+    // Then a handle past the corner on a segment that still runs one way (along x: 0, 9, 6, 8 eighths).
+    let eighth = (corner.x - mid.x) / 8.0;
+    for (h_out, corner_in) in
+        [(Point::new(mid.x + 20.0, b.y0), corner), (Point::new(mid.x + 9.0 * eighth, b.y0), Point::new(mid.x + 6.0 * eighth, b.y0))]
+    {
+        set(&mut s, Point::new(mid.x - 20.0, b.y0), h_out, corner_in);
+        let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+        let again = s.execute(COMMAND, &json!({})).unwrap();
+        assert_eq!(again, json!({"ids": [], "layer": r["layer"], "skipped": 1}), "{h_out:?} {corner_in:?}");
+        assert_eq!(steps(&s), n);
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+    // A handle off the side bends it: the path is not that guide, so one is added.
+    set(&mut s, Point::new(mid.x - 20.0, b.y0), Point::new(mid.x + 20.0, b.y0 + 10.0), corner);
+    let other = s.execute(COMMAND, &json!({})).unwrap();
+    assert_eq!(other["skipped"], json!(0));
+    assert_eq!(ids(&other).len(), 1);
+}
+
+#[test]
 fn every_artboard_shares_one_walk_of_existing_guides() {
     let mut s = session();
     s.execute(COMMAND, &json!({"all": true})).unwrap();
