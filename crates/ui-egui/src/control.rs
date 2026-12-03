@@ -1248,9 +1248,9 @@ impl HeldConfirm {
     }
 
     /// Sends the control channel's answer on as the request's reply: inside `{dialog, result}` for a set with an
-    /// `action`, and under a read root with what `hiding` hides, as [`handle`] hides a reply it sends at once. True
-    /// while the answer has not come.
-    pub(crate) fn forward(&self, hiding: &Hiding) -> bool {
+    /// `action`, and under a read root with what `hiding` returns hidden, as [`handle`] hides a reply it sends at once.
+    /// `hiding` is called only for an answer sent under a read root. True while the answer has not come.
+    pub(crate) fn forward<'a>(&self, hiding: impl FnOnce() -> &'a Hiding) -> bool {
         let answer = match self.answer.try_recv() {
             Ok(answer) => answer,
             Err(std::sync::mpsc::TryRecvError::Empty) => return true,
@@ -1261,7 +1261,7 @@ impl HeldConfirm {
             None => answer,
         };
         if vectorcraft_engine::file_access::current().is_some() {
-            hiding.hide(&mut reply, &self.params);
+            hiding().hide(&mut reply, &self.params);
         }
         let _ = self.reply.send(reply);
         false

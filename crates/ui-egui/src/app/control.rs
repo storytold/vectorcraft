@@ -151,10 +151,13 @@ impl VectorcraftApp {
         if self.held_confirms.is_empty() {
             return;
         }
-        let hiding = control::deferred_hiding(self);
+        // What a reply hides is read once, and only when an answer has come under a read root.
+        let hiding = std::cell::OnceCell::new();
         let roots = self.automation_roots.clone();
-        let held = &mut self.held_confirms;
-        file_access::confine(roots.as_ref(), || held.retain(|confirm| confirm.forward(&hiding)));
+        let mut held = std::mem::take(&mut self.held_confirms);
+        let app = &*self;
+        file_access::confine(roots.as_ref(), || held.retain(|confirm| confirm.forward(|| hiding.get_or_init(|| control::deferred_hiding(app)))));
+        self.held_confirms = held;
     }
 
     /// Answers the `ui.pointer` replies held on the tool's edit ([`control::PointerWait`]). The canvas
