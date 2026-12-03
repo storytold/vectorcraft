@@ -19,7 +19,7 @@
   "max_age_seconds": 86400,
   "candidate_policy": {
     "schema": "craft-nightly-candidate-policy/v3",
-    "epoch": "vectorcraft-nightly-20261124",
+    "epoch": "vectorcraft-nightly-20261203-aggregate-gate-checks",
     "repository": "storytold/vectorcraft",
     "branch": "main",
     "required_workflows": [
@@ -34,36 +34,6 @@
           },
           {
             "name": "gate / cache warm (ubuntu-24.04)",
-            "app_id": 15368,
-            "applicability": "required"
-          },
-          {
-            "name": "gate / test 1/6 (ubuntu-24.04)",
-            "app_id": 15368,
-            "applicability": "required"
-          },
-          {
-            "name": "gate / test 2/6 (ubuntu-24.04)",
-            "app_id": 15368,
-            "applicability": "required"
-          },
-          {
-            "name": "gate / test 3/6 (ubuntu-24.04)",
-            "app_id": 15368,
-            "applicability": "required"
-          },
-          {
-            "name": "gate / test 4/6 (ubuntu-24.04)",
-            "app_id": 15368,
-            "applicability": "required"
-          },
-          {
-            "name": "gate / test 5/6 (ubuntu-24.04)",
-            "app_id": 15368,
-            "applicability": "required"
-          },
-          {
-            "name": "gate / test 6/6 (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
           },
