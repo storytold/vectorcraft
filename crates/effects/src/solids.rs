@@ -43,6 +43,9 @@ pub(crate) mod shadow;
 pub(crate) mod wireframe;
 pub use wireframe::{RENDER, RENDER_MODES, renders_wireframe, three_d_wireframe_in};
 
+pub(crate) mod material;
+pub use material::MATERIAL;
+
 pub const EXTRUDE: &str = "threeD.extrude";
 pub const INFLATE: &str = "threeD.inflate";
 pub const ROTATE: &str = "threeD.rotate";
@@ -176,6 +179,7 @@ pub fn view_options(p: &Value) -> View {
         light_softness: num(p, "lightSoftness", 0.0) / 100.0,
         ambient: num(p, "ambient", 25.0) / 100.0,
         shade: flag(p, "shade", true),
+        material: material::read(p),
     }
 }
 
@@ -414,6 +418,7 @@ fn validate_solid_params(id: &str, p: &Value) -> Result<(), String> {
     shadow::validate(p)?;
     graphics::validate(id, p)?;
     wireframe::validate_render(id, p)?;
+    material::validate(id, p)?;
     if let Some(v) = p.get("bevel")
         && !v.as_str().is_some_and(|s| s == "none" || s == "custom" || BevelShape::parse(s).is_some())
     {
@@ -832,6 +837,25 @@ pub fn validate_three_d_params(id: &str, p: &Value) -> Result<(), String> {
 /// opaque under one mask of its transparency, placed once on all the facets when it has no
 /// placement of its own ([`crate::lighting::opaque_surface_paint`]).
 fn surface(n: &Node, facets: Vec<Facet>, paint: &Paint, opacity: f32, blend: BlendMode, colored: bool, faces: bool) -> Node {
+    surface_with_parts(n, facets, paint, (opacity, blend), colored, faces, vec![])
+}
+
+/// [`surface`] with each face followed by the parts of the graphics that `parts` holds for its
+/// facet (on Extrude & Bevel's side [`graphics::surface_parts`], on Inflate's front and back
+/// [`membrane_parts`]): a face with parts becomes a group of the face and its parts, so nearer
+/// faces drawn after it cover them too, and a material's highlight lies over both. A surface
+/// painted with a pattern takes no material highlight: a white coverage paint does not keep the
+/// transparency of the pattern's tiles. `parts` is left out unless it holds one list for each facet.
+fn surface_with_parts(
+    n: &Node,
+    facets: Vec<Facet>,
+    paint: &Paint,
+    (opacity, blend): (f32, BlendMode),
+    colored: bool,
+    faces: bool,
+    parts: Vec<Vec<Arc<Node>>>,
+) -> Node {
+    let mut parts = if parts.len() == facets.len() { parts } else { vec![] }.into_iter();
     if !faces && composites_facets(&facets, paint, colored) {
         let mut group = crate::lighting::solid_surface(n.id, &facets, paint);
         group.opacity = opacity;
@@ -847,10 +871,19 @@ fn surface(n: &Node, facets: Vec<Facet>, paint: &Paint, opacity: f32, blend: Ble
             // Adjacent facets, antialiased on their own, would leave hairline seams: a narrow
             // stroke of the same paint closes them ([`seam_width`]).
             let seam = seam_width(&face);
+            let path = face.path();
+            let extra = parts.next().unwrap_or_default();
+            let lit = |art: Node| {
+                let art = if extra.is_empty() { art } else { Node::group(n.id, std::iter::once(Arc::new(art)).chain(extra).collect()) };
+                if matches!(paint, Paint::Pattern { .. }) {
+                    return Arc::new(art);
+                }
+                Arc::new(crate::lighting::highlighted(n.id, art, &path, seam, face.highlight))
+            };
             if let Some(g) = face.rgb_gradient
                 && (paint.color().is_some() || matches!(paint, Paint::Gradient(_)))
             {
-                return Arc::new(crate::lighting::facet_art(n.id, &face.path(), paint, g, seam));
+                return lit(crate::lighting::facet_art(n.id, &path, paint, g, seam));
             }
             let items = crate::lighting::fills(paint, face.illumination, face.brightness, colored);
             let items = items
@@ -862,7 +895,7 @@ fn surface(n: &Node, facets: Vec<Facet>, paint: &Paint, opacity: f32, blend: Ble
                     vec![item, AppearanceItem::Stroke(edge)]
                 })
                 .collect();
-            Arc::new(Node::path(n.id, face.path(), Appearance { items, ..Default::default() }))
+            lit(Node::path(n.id, path.clone(), Appearance { items, ..Default::default() }))
         })
         .collect();
     let mut group = Node::group(n.id, children);
@@ -901,31 +934,6 @@ fn membrane_parts(
     Some(out)
 }
 
-/// `surface`, a plain group of one face for each facet ([`surface`]), with each face followed by
-/// the parts of the graphics that `parts` holds for its facet (on Extrude & Bevel's side
-/// [`graphics::surface_parts`], on Inflate's front and back [`membrane_parts`]): a face with parts
-/// becomes a group of the face and its parts, so nearer faces drawn after it cover them too.
-/// `surface` is returned as it is when no facet has a part or it is not such a group.
-fn with_surface_parts(id: NodeId, mut surface: Node, parts: Vec<Vec<Arc<Node>>>) -> Node {
-    if parts.iter().all(Vec::is_empty) {
-        return surface;
-    }
-    let NodeKind::Group { children, clip: false } = &mut surface.kind else { return surface };
-    if children.len() != parts.len() {
-        return surface;
-    }
-    for (child, extra) in children.iter_mut().zip(parts) {
-        if extra.is_empty() {
-            continue;
-        }
-        let mut list = Vec::with_capacity(extra.len() + 1);
-        list.push(child.clone());
-        list.extend(extra);
-        *child = Arc::new(Node::group(id, list));
-    }
-    surface
-}
-
 /// The bounds of every facet of `facets` together (`Rect::ZERO` when none has any).
 pub(crate) fn facets_bounds(facets: &[Facet]) -> Rect {
     facets.iter().filter_map(|f| f.path().bounds()).reduce(|a, c| a.union(c)).unwrap_or(Rect::ZERO)
@@ -939,9 +947,9 @@ pub(crate) fn seam_width(face: &Facet) -> f64 {
 }
 
 /// Is a surface of `facets` in `paint` one composite of all its facets when [`surface`] draws it
-/// whole: a solid color under colored lights with smooth shading?
+/// whole: a solid color under colored lights with smooth shading, and no material highlight?
 fn composites_facets(facets: &[Facet], paint: &Paint, colored: bool) -> bool {
-    colored && paint.color().is_some() && facets.iter().any(|face| face.rgb_gradient.is_some())
+    colored && paint.color().is_some() && facets.iter().any(|face| face.rgb_gradient.is_some()) && facets.iter().all(|f| f.highlight.is_none())
 }
 
 /// `item`'s paint, its opacity times `member` (the opacity of the objects it is in) and its blend.
@@ -2273,8 +2281,8 @@ fn placed_graphics(doc: Option<&Document>, id: NodeId, effect: (&str, &Value), b
         // Solids whose fills or strokes differ in opacity or blending mode get graphics of their
         // own, each drawn as its fill or stroke is. One member's solids share their graphics
         // whether or not their surfaces carry an opacity mask, and each graphic takes the mask of
-        // the surface it is drawn after ([`with_graphics`]). Solids of different members share
-        // them only when neither surface carries a mask. A solid joins only the group of the solid
+        // the surface it is drawn after ([`with_graphics`]). Solids of different members share them
+        // only when neither surface carries a mask. A solid joins only the group of the solid
         // before it, so a graphic is never drawn past a solid painted between.
         let joins = |g: &&Filled| {
             let member = g.member == f.member;
@@ -2300,6 +2308,14 @@ fn placed_graphics(doc: Option<&Document>, id: NodeId, effect: (&str, &Value), b
         }
     }
     out
+}
+
+/// The ends of `facets` that the viewer sees, as the graphics on them are drawn: a surface painted
+/// with `paint`, a pattern, takes no material highlight ([`surface_with_parts`]), so neither do
+/// its caps' graphics.
+fn graphic_caps(facets: &[Facet], paint: &Paint) -> Vec<Facet> {
+    let pattern = matches!(paint, Paint::Pattern { .. });
+    seen_ends(facets).cloned().map(|cap| if pattern { Facet { highlight: None, ..cap } } else { cap }).collect()
 }
 
 /// One solid's surface as [`surfaces_for`] builds it: its faces' depths, its art, its member's
@@ -2368,7 +2384,7 @@ fn surfaces_with(
     let b = union_bounds(shapes)?;
     let p = crate::merged_params(&fx.id, &fx.params);
     let classic = fx.id == CLASSIC_EXTRUDE || fx.id == CLASSIC_ROTATE;
-    let colored = !classic && view_options(&p).has_colored_lights();
+    let colored = !classic && (view_options(&p).has_colored_lights() || view_options(&p).shades_material());
     let masks = has_masks(shapes);
     // The paint copies of every solid together: past the allowance the source path is drawn.
     let mut paint_bytes = 0usize;
@@ -2392,7 +2408,7 @@ fn surfaces_with(
                     return None;
                 }
                 if graphics_on {
-                    let caps: Vec<Facet> = seen_ends(&f).cloned().collect();
+                    let caps = graphic_caps(&f, &paint);
                     if !caps.is_empty() {
                         filled.push(Filled { at: out.len(), member, caps, opacity, blend, masked: masks_surface(&paint, colored) });
                     }
@@ -2512,8 +2528,8 @@ fn surfaces_with(
             .iter()
             .enumerate()
             .filter_map(|(at, (item, member, _, f, shape))| {
-                let caps: Vec<Facet> = seen_ends(f).cloned().collect();
                 let (paint, opacity, blend) = paint_of(item, *member);
+                let caps = graphic_caps(f, &paint);
                 let masked = masks_surface(&paint, colored);
                 (!caps.is_empty()).then_some(Filled { at, member: *shape, caps, opacity, blend, masked })
             })
@@ -2591,7 +2607,7 @@ fn surfaces_with(
                 classic_arts.next().unwrap_or_else(|| Node::group(n.id, vec![]))
             } else {
                 let faces = drawn || (split && shared.get(shape).copied().unwrap_or(false));
-                with_surface_parts(n.id, surface(n, f, &paint, opacity, blend, colored, faces), parts)
+                surface_with_parts(n, f, &paint, (opacity, blend), colored, faces, parts)
             };
             (depths, art, scopes, ends)
         })
@@ -3176,12 +3192,15 @@ pub struct SolidMesh {
     /// The graphics mapped onto the mesh when it is the part of a solid's planar face that carries
     /// some ([`split_graphics`]); `None` otherwise.
     pub graphics: Option<MeshGraphics>,
+    /// The surface's Roughness and Metallic ([`MATERIAL`]); [`vectorcraft_three_d::Material::DEFAULT`]
+    /// for the 3D (Classic) effects.
+    pub material: vectorcraft_three_d::Material,
 }
 
 impl SolidMesh {
-    /// A mesh painted `color`, with no graphics.
+    /// A mesh painted `color`, with no graphics, in the default material.
     pub fn plain(mesh: Mesh, color: [f32; 4]) -> Self {
-        Self { mesh, color, graphics: None }
+        Self { mesh, color, graphics: None, material: vectorcraft_three_d::Material::DEFAULT }
     }
 }
 
@@ -3236,7 +3255,7 @@ fn split_graphics(id: &str, p: &Value, bounds: Rect, mesh: Mesh, (color, opacity
         if !taken.is_empty() {
             let graphics = list.iter().filter(|g| g.face == face).cloned().collect();
             let graphics = MeshGraphics { face, graphics, center: bounds.center(), art, opacity, object: 1.0 };
-            out.push(SolidMesh { mesh: taken, color, graphics: Some(graphics) });
+            out.push(SolidMesh { graphics: Some(graphics), ..SolidMesh::plain(taken, color) });
         }
     }
     if !rest.is_empty() {
@@ -3283,12 +3302,13 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize) 
     let b = union_bounds(shapes).ok_or_else(|| format!("{label} requires a shape with at least two anchors"))?;
     let p = crate::merged_params(&fx.id, &fx.params);
     let view = view_options(&p);
+    let material = material::of(&fx.id, &p);
     let mut out = vec![];
     // A solid's parts with and without graphics count together against the limit.
     let mut keep = |out: &mut Vec<SolidMesh>, mesh: Mesh, (paint, opacity): (&Paint, f32), bounds: Rect| {
         split_graphics(&fx.id, &p, bounds, mesh, (mesh_color(paint, opacity), opacity))
             .into_iter()
-            .try_for_each(|part| keep_mesh(out, total, part, limit))
+            .try_for_each(|part| keep_mesh(out, total, SolidMesh { material, ..part }, limit))
     };
     if is_plane(&fx.id) {
         for s in shapes {
@@ -3446,3 +3466,6 @@ mod tests_shadow;
 
 #[cfg(test)]
 mod tests_revolve_order;
+
+#[cfg(test)]
+mod tests_material;
