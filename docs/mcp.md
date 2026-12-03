@@ -3365,7 +3365,8 @@ through `$`:
   `concatenateTranslationMatrix(matrix, deltaX?, deltaY?)`, `concatenateScaleMatrix(matrix, scaleX?, scaleY?)`,
   `concatenateRotationMatrix(matrix, angle?)`, `invertMatrix(matrix)`, `isEqualMatrix(matrix, secondMatrix)` and
   `isSingularMatrix(matrix)` work on `Matrix` records (https://ai-scripting.docsforadobe.dev/jsobjref/Matrix/): plain
-  objects with `mValueA`, `mValueB`, `mValueC`, `mValueD`, `mValueTX`, `mValueTY` and `typename` `"Matrix"`. Each
+  objects with the finite numbers `mValueA`, `mValueB`, `mValueC`, `mValueD`, `mValueTX` and `mValueTY`. A record
+  passed in needs only those six fields; each record a function gives also has `typename` `"Matrix"`. Each
   function other than `isEqualMatrix` and `isSingularMatrix` gives a new record; those two give `true` or `false`.
   No function changes the records passed to it. A record maps `(x, y)` to
   `(a·x + c·y + tx, b·x + d·y + ty)`, as a PDF `cm` matrix does (ISO 32000-1, 8.3.4), with Y up. VectorCraft's own
@@ -3374,7 +3375,9 @@ through `$`:
   `scaleY` is `scaleX`; quarter turns are exact; each value `concatenateMatrix` gives is its exact sum of products
   rounded once; a matrix whose determinant is 0 is singular, and `invertMatrix` of one
   throws; `isEqualMatrix` compares the six values exactly. A value that is not a finite number throws a `TypeError`,
-  and a result too large for a number throws a `RangeError`.
+  and a result too large for a number throws a `RangeError`. `invertMatrix` decides overflow from each value's exact
+  quotient: when its magnitude is below the halfway point between `Number.MAX_VALUE` and 2^1024 the value is a finite
+  number, and at that point or past it the call throws a `RangeError`.
 - `app.copy()`, `app.cut()` and `app.paste()` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) run
   `edit.copy`, `edit.cut` and `edit.paste` on the active document inside the run's transaction. With nothing selected
   `copy` and `cut` do nothing, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
