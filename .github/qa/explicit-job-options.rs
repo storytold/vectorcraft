@@ -27,7 +27,7 @@ pub(crate) fn run() {
         session.execute("paint.setFill", &json!({ "color": color, "opacity": 60 })).unwrap();
         session.execute("paint.setStroke", &json!({ "none": true })).unwrap();
     }
-    let report = session.execute("file.print", &json!({ "path": path, "compositeGrayscale": grayscale })).unwrap();
+    let report = session.execute("file.print", &json!({ "path": path, "settings": { "color": { "grayscale": grayscale } } })).unwrap();
     assert_eq!(report["pages"], 2);
     let grayscale_composed = report["compositeGrayscale"] == true;
     assert_eq!(grayscale_composed, grayscale);
