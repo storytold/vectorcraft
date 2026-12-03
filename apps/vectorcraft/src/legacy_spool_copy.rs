@@ -81,6 +81,10 @@ fn rgb_spool_copy_allowed(doc: &Document) -> bool {
         let content = match object.as_ref() {
             Object::Dict(dict) if dict.get(b"Type").and_then(Object::as_name) == Some(b"Page") => dict.get(b"Contents").cloned(),
             Object::Stream(stream) if paints_content(&stream.dict) => Some(Object::Ref(id)),
+            Object::Stream(stream) if stream.dict.get(b"Subtype").and_then(Object::as_name) == Some(b"Image") => {
+                saw_rgb |= rgb_image(&stream.dict);
+                None
+            }
             _ => None,
         };
         let Some(content) = content else { continue };
@@ -90,12 +94,14 @@ fn rgb_spool_copy_allowed(doc: &Document) -> bool {
                 if matches!(op.op.as_slice(), b"k" | b"K") || !op.operands.iter().all(|operand| safe_colour(operand, 0)) {
                     return false;
                 }
-                if let Some((dict, _)) = op.inline
-                    && !safe_colour_dict(&dict, 0)
-                {
-                    return false;
+                if let Some((dict, _)) = op.inline {
+                    if !safe_colour_dict(&dict, 0) {
+                        return false;
+                    }
+                    saw_rgb |= rgb_image(&dict);
                 }
-                saw_rgb |= matches!(op.op.as_slice(), b"rg" | b"RG");
+                saw_rgb |=
+                    matches!(op.op.as_slice(), b"rg" | b"RG") || (matches!(op.op.as_slice(), b"cs" | b"CS") && op.last_name() == Some(b"DeviceRGB"));
             }
         }
     }
@@ -106,14 +112,19 @@ fn paints_content(dict: &Dict) -> bool {
     dict.get(b"Subtype").and_then(Object::as_name) == Some(b"Form") || dict.get(b"PatternType").and_then(Object::as_int) == Some(1)
 }
 
+fn rgb_image(dict: &Dict) -> bool {
+    matches!(dict.get(b"ColorSpace").or_else(|| dict.get(b"CS")).and_then(Object::as_name), Some(b"DeviceRGB" | b"RGB"))
+}
+
 fn safe_colour(value: &Object, depth: usize) -> bool {
     if depth >= 32 {
         return false;
     }
     match value {
-        Object::Name(name) => {
-            !matches!(name.as_slice(), b"DeviceCMYK" | b"CMYK" | b"DeviceN" | b"Separation" | b"ICCBased" | b"CalRGB" | b"CalGray" | b"Lab")
-        }
+        Object::Name(name) => !matches!(
+            name.as_slice(),
+            b"DeviceCMYK" | b"CMYK" | b"DeviceN" | b"Separation" | b"ICCBased" | b"CalRGB" | b"CalGray" | b"Lab" | b"Type3"
+        ),
         Object::Array(items) => items.iter().all(|item| safe_colour(item, depth + 1)),
         Object::Dict(dict) => safe_colour_dict(dict, depth),
         Object::Stream(stream) => safe_colour_dict(&stream.dict, depth),
@@ -137,7 +148,7 @@ pub(super) mod tests {
     use super::*;
     use craft_pdf::cos::{SaveOptions, Stream, write_full};
 
-    pub(super) fn pdf(first: &[u8], overprint: bool) -> Vec<u8> {
+    fn pdf(first: &[u8], overprint: bool, alpha_image: bool) -> Vec<u8> {
         let mut doc = Document::new_empty();
         let root = doc.root().unwrap();
         let tree = doc.get(root).as_dict().unwrap().reference(b"Pages").unwrap();
@@ -150,7 +161,26 @@ pub(super) mod tests {
         states.set("Alpha", Object::Dict(gs));
         let mut resources = Dict::new();
         resources.set("ExtGState", Object::Dict(states));
-        let pages = [first, b"0 1 0 rg 10 10 50 50 re f"].map(|paint| {
+        if alpha_image {
+            let image = |colour: &str| {
+                let mut image = Dict::new();
+                image.set("Type", Object::name("XObject"));
+                image.set("Subtype", Object::name("Image"));
+                image.set("Width", Object::Int(1));
+                image.set("Height", Object::Int(1));
+                image.set("BitsPerComponent", Object::Int(8));
+                image.set("ColorSpace", Object::name(colour));
+                image
+            };
+            let mask = doc.add(Object::Stream(Stream::flate(image("DeviceGray"), &[128])));
+            let mut rgb = image("DeviceRGB");
+            rgb.set("SMask", Object::Ref(mask));
+            let rgb = doc.add(Object::Stream(Stream::flate(rgb, &[255, 0, 0])));
+            let mut xobjects = Dict::new();
+            xobjects.set("Image", Object::Ref(rgb));
+            resources.set("XObject", Object::Dict(xobjects));
+        }
+        let pages = [first, b"0.5 g 10 10 50 50 re f"].map(|paint| {
             let content = doc.add(Object::Stream(Stream::flate(Dict::new(), paint)));
             let mut page = Dict::new();
             page.set("Type", Object::name("Page"));
@@ -170,7 +200,7 @@ pub(super) mod tests {
 
     #[test]
     fn transparent_rgb_sheet_is_opaque_and_the_vector_sheet_is_retained() {
-        let source = pdf(b"/Alpha gs 1 0 0 rg 10 10 50 50 re f", false);
+        let source = pdf(b"/Alpha gs 1 0 0 rg 10 10 50 50 re f", false, false);
         let copy = flatten(&source, false).unwrap();
         assert_ne!(copy.pdf, source);
         assert!(!copy.every_sheet);
@@ -192,8 +222,17 @@ pub(super) mod tests {
 
     #[test]
     fn live_process_colour_overprint_and_plain_vectors_are_preserved() {
-        assert!(flatten(&pdf(b"/Alpha gs 0 1 0 0 k 10 10 50 50 re f", false), false).is_none());
-        assert!(flatten(&pdf(b"/Alpha gs 1 0 0 rg 10 10 50 50 re f", true), false).is_none());
-        assert!(flatten(&pdf(b"1 0 0 rg 10 10 50 50 re f", false), false).is_none());
+        assert!(flatten(&pdf(b"/Alpha gs 0 1 0 0 k 10 10 50 50 re f", false, false), false).is_none());
+        assert!(flatten(&pdf(b"/Alpha gs 1 0 0 rg 10 10 50 50 re f", true, false), false).is_none());
+        assert!(flatten(&pdf(b"1 0 0 rg 10 10 50 50 re f", false, false), false).is_none());
+        assert!(flatten(&pdf(b"/Alpha gs 0.6 g 10 10 50 50 re f", false, false), false).is_none());
+    }
+
+    #[test]
+    fn a_soft_masked_rgb_image_does_not_need_vector_colour_operators() {
+        let source = pdf(b"q 50 0 0 50 10 10 cm /Image Do Q", false, true);
+        let copy = flatten(&source, false).unwrap();
+        assert_ne!(copy.pdf, source);
+        assert!(!copy.every_sheet);
     }
 }
