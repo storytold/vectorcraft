@@ -1060,7 +1060,8 @@ fn open_loaded(
     st.import_losses = losses;
     st.links_from = read_from;
     let opened = &s.documents()[index];
-    let (title, file_info_title) = (opened.title(), opened.doc.info_title().to_string());
+    let (title, file_info_title, uid) = (opened.title(), opened.doc.info_title().to_string(), opened.uid);
+    s.note_plugin_event(vectorcraft_plugins::Event::DocumentOpened, uid);
     Ok(super::merge(
         json!({ "index": index, "title": title, "fileInfoTitle": file_info_title, "format": format.id, "warnings": warnings, "restored": restored }),
         links.to_json(),
@@ -1157,6 +1158,20 @@ pub(crate) fn size_note(bytes: &[u8]) -> Option<String> {
     let Some(drawn) = vectorcraft_render::reduced_size(bytes) else { return Some(note) };
     let (w, h) = vectorcraft_doc::header_size(bytes)?;
     (drawn != (w, h)).then(|| format!("an image of {w} × {h} pixels is shown at reduced size"))
+}
+
+/// Whether `bytes` start as a file in a format [`raster_image`] reads, whether or not the rest of
+/// it can be decoded.
+pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
+    super::pcraftread::is_pcraft(bytes)
+        || psdread::is_psd(bytes)
+        || jxlread::is_jxl(bytes)
+        || super::jp2read::is_jpeg2000(bytes)
+        || super::heifread::is_heif(bytes)
+        || super::pxrread::is_pxr(bytes)
+        || craft_image_codecs::detect(bytes).is_some()
+        || super::tgaread::is_targa(bytes)
+        || super::pcxread::is_pcx(bytes)
 }
 
 /// Decode an image's header (and, for formats stored as PNG, its pixels). CMYK TIFFs are kept as
@@ -1335,6 +1350,18 @@ pub(super) fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, 
         None => png,
     };
     stored(png, "image/png", size, ppi)
+}
+
+/// Decoded pixels `img` stored as a PNG, without a resolution or an ICC profile. An image whose
+/// pixels as RGBA need more than [`MAX_RASTER_ALLOC`] is refused as too large to draw.
+pub(crate) fn pixels_png(img: &image::DynamicImage) -> Result<RasterImage> {
+    let (w, h) = (img.width(), img.height());
+    if u64::from(w) * u64::from(h) * 4 > MAX_RASTER_ALLOC {
+        return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
+    }
+    let mut png = Vec::new();
+    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).map_err(err)?;
+    stored(png, "image/png", (w, h), None)
 }
 
 /// Effect › Distort › Glass › Load Texture…: encoded image `bytes`, in any format [`raster_image`]

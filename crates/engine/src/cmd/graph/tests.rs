@@ -6891,6 +6891,11 @@ fn new_design_rename_delete_and_select_unused() {
     assert_eq!(spec(&s, id).series_markers, [Some("Dot".to_string()), Some("Dot".to_string())]);
     assert!(s.execute("graph.design", &json!({"rename": "Dot", "to": "New Design 2"})).is_err(), "taken");
     assert!(s.execute("graph.design", &json!({"rename": "Nope", "to": "X"})).is_err());
+    // Renaming a design to its own name succeeds and records no undo step.
+    let (steps, designs) = (s.doc().unwrap().history.undo.len(), s.execute("graph.design", &json!({})).unwrap()["designs"].clone());
+    assert_eq!(s.execute("graph.design", &json!({"rename": "Dot", "to": "Dot"})).unwrap()["name"], "Dot");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["designs"], designs);
     // Delete several at once.
     s.execute("graph.design", &json!({"delete": ["Dot", "New Design 2"]})).unwrap();
     assert_eq!(s.execute("graph.design", &json!({})).unwrap()["designs"], json!([]));
@@ -10283,6 +10288,60 @@ fn a_color_mode_change_keeps_the_default_legend_fill_of_other_graphs() {
         assert_eq!(after.legend.as_ref().map(|st| st.fill.clone()), Some(black), "{kind}: {after:?}");
         assert!(!after.legend_fill_set && !after.legend_fill_is_own(), "{kind}: still the default: {after:?}");
     }
+}
+
+/// Past the limit on wedge measurements, a legend label of a pie with Legends in Wedges takes the contrast most of the
+/// wedges of its series show: dark when 2 of its 3 wedges are dark, light when 1 of its 3 is.
+#[test]
+fn past_the_wedge_limit_a_legend_label_takes_the_contrast_most_of_its_wedges_show() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "pie", ",a,b\nP1,1,2\nP2,1,2\nP3,1,2");
+    s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+    // The first two wedges of series a are dark and the third light; only the first wedge of series b is dark.
+    let wedge_ids = |s: &Session, index: u32| -> Vec<NodeId> {
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        let mut ids = vec![];
+        series(&n, index).walk(&mut |m| {
+            if matches!(m.kind, NodeKind::Path { .. }) {
+                ids.push(m.id);
+            }
+        });
+        ids
+    };
+    let (a, b) = (wedge_ids(&s, 0), wedge_ids(&s, 1));
+    assert_eq!((a.len(), b.len()), (3, 3), "one wedge of each series in each of the 3 pies");
+    s.edit("shade", |d, _| {
+        for (ids, darks) in [(&a, 2), (&b, 1)] {
+            for (i, w) in ids.iter().enumerate() {
+                let color = if i < darks { vectorcraft_color::Color::BLACK } else { vectorcraft_color::Color::WHITE };
+                d.node_mut(*w).unwrap().appearance.set_fill(Paint::solid(color));
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let g = spec(&s, id);
+    let label = |text: &str| -> Vec<NodeId> {
+        group(&n, "Legend")
+            .children()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(&c.kind, NodeKind::Text(t) if t.plain_text() == text))
+            .map(|c| c.id)
+            .collect()
+    };
+    let (label_a, label_b) = (label("a"), label("b"));
+    assert!(!label_a.is_empty() && !label_b.is_empty(), "the legend labels a and b");
+    let measured = super::legend_on_dark(&n, &g);
+    super::WEDGE_BUDGET.with(|b| b.set(0));
+    let past = super::legend_on_dark(&n, &g);
+    super::WEDGE_BUDGET.with(|b| b.set(1 << 20));
+    let on_dark = |map: &std::collections::HashMap<NodeId, bool>, ids: &[NodeId]| -> Vec<bool> { ids.iter().map(|i| map[i]).collect() };
+    assert!(on_dark(&measured, &label_a).contains(&false), "measured: a label of a sits on its light wedge: {measured:?}");
+    assert!(on_dark(&past, &label_a).iter().all(|d| *d), "past the limit: 2 of 3 dark gives dark: {past:?}");
+    assert!(on_dark(&past, &label_b).iter().all(|d| !*d), "past the limit: 1 of 3 dark gives light: {past:?}");
 }
 
 #[test]

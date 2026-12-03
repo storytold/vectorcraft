@@ -648,7 +648,7 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         };
-        let Ok(png) = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()) else {
+        let Some(png) = crate::import::png(&img) else {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         };
@@ -678,7 +678,7 @@ impl<'a> Reader<'a> {
         }
         let written = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, gray)
             .ok()
-            .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok());
+            .and_then(|img| crate::import::png(&img));
         let Some(png) = written else {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
@@ -778,7 +778,7 @@ impl<'a> Reader<'a> {
             };
             craft_image_codecs::Image::from_raw(ow, oh, layout, craft_image_codecs::SampleType::U8, pixels)
                 .ok()
-                .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok())
+                .and_then(|img| crate::import::png(&img))
                 .map(|png| ImageBlob::new("image/png", png))
         };
         // One that can't be encoded is left to the page's art, as one past the hard limits.
@@ -870,7 +870,7 @@ impl<'a> Reader<'a> {
         let raw =
             craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, alpha.to_vec())
                 .ok()?;
-        let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
+        let png = crate::import::png(&raw)?;
         let blob = ImageBlob::new("image/png", png);
         let key = blob.content_key();
         self.doc.images.entry(key.clone()).or_insert(blob);
@@ -1224,7 +1224,7 @@ pub(super) fn preview_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     }
     let raw =
         craft_image_codecs::Image::from_raw(width, height, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, rgba).ok()?;
-    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
+    let png = crate::import::png(&raw)?;
     Some((png, width, height))
 }
 

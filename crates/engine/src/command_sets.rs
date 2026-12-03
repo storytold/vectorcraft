@@ -37,7 +37,7 @@ pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.p
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the view's center the app passes to Edit Symbol); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 37] = [
+const REPLAY_ONLY: [(&str, &str); 38] = [
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
     ("file.new", "created"),
@@ -67,6 +67,7 @@ const REPLAY_ONLY: [(&str, &str); 37] = [
     ("artboard.distribute", "activeArtboard"),
     ("artboard.distributeSpacing", "selectedArtboards"),
     ("artboard.distributeSpacing", "activeArtboard"),
+    ("addon.document.floodFillArtboards", "activeArtboard"),
     ("edit.copy", "selectedArtboards"),
     ("edit.copy", "art"),
     ("edit.cut", "selectedArtboards"),

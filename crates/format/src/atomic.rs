@@ -89,13 +89,15 @@ fn create_new(path: &Path) -> io::Result<File> {
 /// and none of them looks its path up again. A folder replaced (or swapped for a link) before it is
 /// opened fails `allowed`. A folder replaced after it is opened does not receive the file. A link at
 /// the final name is followed once before the folder is opened, as [`write_atomic_with`] follows it;
-/// a link put there later is replaced, never followed. Elsewhere this is `allowed(path)` followed by
+/// a link put there later is replaced, never followed. A folder that moved after it was opened is
+/// checked with `allowed` again at its new path right before the file is put in place, and a folder
+/// whose new path the system does not report fails. Elsewhere this is `allowed(path)` followed by
 /// [`write_atomic_with`].
 #[cfg(unix)]
 pub fn write_atomic_checked(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
-    allowed: impl FnOnce(&Path) -> io::Result<()>,
+    allowed: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     use rustix::fs::{AtFlags, Mode, OFlags};
     // A path written as a folder (`draft.svg/`, `draft.svg/.`) is not a file path: `file_name`
@@ -126,6 +128,24 @@ pub fn write_atomic_checked(
     };
     // The folder may have moved since it was opened: messages name it where it is now.
     let now = |file: &std::ffi::OsStr| folder_now(&dir, &real).join(file);
+    // Right before the file is put in place: a folder that moved since it was opened is checked
+    // again where it is now, so a move out of the allowed folders does not receive the file.
+    let still_allowed = || -> io::Result<()> {
+        let here = folder_now(&dir, &real);
+        let open = rustix::fs::fstat(&dir)?;
+        // The path itself, not a link that leads to the folder from elsewhere.
+        let same = |p: &Path| {
+            std::fs::canonicalize(p).is_ok_and(|c| c == p) && rustix::fs::stat(p).is_ok_and(|s| (s.st_dev, s.st_ino) == (open.st_dev, open.st_ino))
+        };
+        if here == real && same(&real) {
+            return Ok(());
+        }
+        if here == real || !same(&here) {
+            return Err(io::Error::other(format!("{}: the folder moved while the file was written", target.display())));
+        }
+        allowed(&here.join(stored_name(&dir, &here, &name)))
+            .map_err(|_| io::Error::other(format!("{}: the folder moved while the file was written", target.display())))
+    };
     let synced = || {
         // Opened for reading here: the folder handle above may allow name lookups only.
         let flushed =
@@ -133,13 +153,21 @@ pub fn write_atomic_checked(
         flushed.map_err(|e| io::Error::new(io::Error::from(e).kind(), WrittenError { path: now(&name), error: e.into() }))
     };
     let open_target = |write: bool| -> io::Result<File> {
+        // A missing target is created by `create_target`, after the last check. An existing one is
+        // opened with `O_CREAT` as before, so Linux's `fs.protected_regular` still applies to it.
+        if write && matches!(rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW), Err(e) if e == rustix::io::Errno::NOENT) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         let flags = if write { OFlags::WRONLY | OFlags::CREATE } else { OFlags::RDONLY };
         Ok(File::from(rustix::fs::openat(&dir, &name, flags | OFlags::NOFOLLOW | OFlags::CLOEXEC, mode)?))
     };
+    let create_target = || -> io::Result<File> { Ok(File::from(rustix::fs::openat(&dir, &name, new_file, mode)?)) };
     match rustix::fs::openat(&dir, &tmp_name, new_file, mode).map(File::from) {
         Ok(mut f) => {
             let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
-            if let Err(e) = filled {
+            // Checked before the temporary file takes the old file's wider permissions, and again
+            // right before the rename.
+            if let Err(e) = filled.and_then(|()| still_allowed()) {
                 drop(f);
                 remove_tmp();
                 return Err(e);
@@ -151,6 +179,10 @@ pub fn write_atomic_checked(
                 let _ = keep_permissions_at(&dir, &name, &old, &f);
             }
             drop(f);
+            if let Err(e) = still_allowed() {
+                remove_tmp();
+                return Err(e);
+            }
             #[cfg(test)]
             let refuse = RENAME_REFUSED.with(std::cell::Cell::get);
             #[cfg(not(test))]
@@ -189,7 +221,9 @@ pub fn write_atomic_checked(
                 },
                 remove_tmp: &remove_tmp,
                 open_target: &open_target,
+                create_target: &create_target,
                 synced: &synced,
+                still_allowed: &still_allowed,
             };
             write_over_in(&over, refused.into())
         }
@@ -207,7 +241,7 @@ pub fn write_atomic_checked(
                 // Best effort: the temporary file is all there is to clean up.
                 let _ = std::fs::remove_file(&elsewhere);
             };
-            if let Err(e) = filled {
+            if let Err(e) = filled.and_then(|()| still_allowed()) {
                 remove();
                 return Err(e);
             }
@@ -222,22 +256,28 @@ pub fn write_atomic_checked(
                 open_tmp: &|| File::open(&elsewhere),
                 remove_tmp: &remove,
                 open_target: &open_target,
+                create_target: &create_target,
                 synced: &synced,
+                still_allowed: &still_allowed,
             };
             write_over_in(&over, refused.into())
         }
     }
 }
 
-/// See the Unix version.
+/// See the Unix version. Here `allowed(path)` runs before the file is written and again after it is
+/// filled, right before it is put in place; a refusal then removes the temporary file and leaves
+/// `path` unchanged.
 #[cfg(not(unix))]
 pub fn write_atomic_checked(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
-    allowed: impl FnOnce(&Path) -> io::Result<()>,
+    allowed: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     allowed(path)?;
-    write_atomic_with(path, fill)
+    let replacing = path.exists();
+    let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
+    write_atomic_staged(path, fill, create, || allowed(path), |tmp, target| std::fs::rename(tmp, target))
 }
 
 /// The path folder `dir` has now, which `parent` named when it was opened: `parent` with its links
@@ -369,6 +409,18 @@ fn write_atomic_stepping(
     create: impl FnOnce(&Path) -> io::Result<File>,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_atomic_staged(path, fill, create, || Ok(()), rename)
+}
+
+/// [`write_atomic_stepping`], with `check` run after the temporary file is filled and right before
+/// it is put in place. An error from `check` removes the temporary file and leaves `path` unchanged.
+fn write_atomic_staged(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    create: impl FnOnce(&Path) -> io::Result<File>,
+    check: impl Fn() -> io::Result<()>,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let target = resolve_link(path)?;
     let beside = temp_path(&target)?;
     // `refused`: why the folder takes no temporary file (it is in the system's folder then).
@@ -384,7 +436,7 @@ fn write_atomic_stepping(
     };
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
-    if let Err(e) = filled {
+    if let Err(e) = filled.and_then(|()| check()) {
         // Best effort: the temporary file is all there is to clean up.
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -399,7 +451,7 @@ fn write_atomic_stepping(
             e
         }
     };
-    write_over(&tmp, &target, refused)
+    write_over(&tmp, &target, refused, &check)
 }
 
 /// The content of `tmp`, which is whole and flushed, copied into `target` itself, and `tmp`
@@ -407,8 +459,8 @@ fn write_atomic_stepping(
 /// writing it is untouched: `tmp` is removed and `refused` returned. When what it holds can't be
 /// copied aside first ([`keep_old`]) it is untouched too: `tmp` stays and the error names it. When
 /// the copy into `target` fails it is damaged: `tmp` and the copy of the old content stay and the
-/// error says where they are.
-fn write_over(tmp: &Path, target: &Path, refused: io::Error) -> io::Result<()> {
+/// error says where they are. `check` runs again right before `target` is overwritten.
+fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     let old = tmp.with_extension("old");
     let over = Over {
         tmp: &|| tmp.to_path_buf(),
@@ -421,8 +473,20 @@ fn write_over(tmp: &Path, target: &Path, refused: io::Error) -> io::Result<()> {
         remove_tmp: &|| {
             let _ = std::fs::remove_file(tmp);
         },
-        open_target: &|write| if write { OpenOptions::new().write(true).create(true).truncate(false).open(target) } else { File::open(target) },
+        // A missing target is created by `create_target`, after the last check. An existing one is
+        // opened with `O_CREAT` as before, so Linux's `fs.protected_regular` still applies to it.
+        open_target: &|write| {
+            if !write {
+                return File::open(target);
+            }
+            if matches!(std::fs::symlink_metadata(target), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            OpenOptions::new().write(true).create(true).truncate(false).open(target)
+        },
+        create_target: &|| create_new(target),
         synced: &|| sync_written_parent(target),
+        still_allowed: check,
     };
     write_over_in(&over, refused)
 }
@@ -441,38 +505,84 @@ struct Over<'a> {
     open_tmp: &'a dyn Fn() -> io::Result<File>,
     /// Best effort.
     remove_tmp: &'a dyn Fn(),
-    /// The target for writing (created when missing, not truncated) when `true`, for reading when
-    /// `false`.
+    /// Opens the target without truncating it for writing when `true`, or for reading when `false`.
+    /// It never creates a missing target: `create_target` does that, after the final check.
     open_target: &'a dyn Fn(bool) -> io::Result<File>,
+    /// Creates a missing target after the final check and fails if its name is taken.
+    create_target: &'a dyn Fn() -> io::Result<File>,
     /// The target's folder flushed, after the target is written.
     synced: &'a dyn Fn() -> io::Result<()>,
+    /// Asked right before the target is overwritten: an error leaves it as it was.
+    still_allowed: &'a dyn Fn() -> io::Result<()>,
 }
 
 /// [`write_over`] through `over`.
 fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
-    let opened = (over.open_tmp)().and_then(|from| Ok((from, (over.open_target)(true)?)));
-    let Ok((mut from, mut to)) = opened else {
+    // A missing target is created only after the final check.
+    if let Err(e) = (over.still_allowed)() {
+        (over.remove_tmp)();
+        return Err(e);
+    }
+    let opened = (over.open_tmp)().and_then(|from| {
+        let to = match (over.open_target)(true) {
+            Ok(to) => Some(to),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok((from, to))
+    });
+    let Ok((mut from, to)) = opened else {
         // Best effort: the temporary file is all there is to clean up.
         (over.remove_tmp)();
         return Err(refused);
     };
     // Nothing to keep of a file that is new or empty. The copy is read from the file `to` writes
     // into: one put at its name meanwhile is not copied in its place.
-    let kept = to.metadata().map_or(true, |m| m.len() > 0);
+    let kept = to.as_ref().is_some_and(|to| to.metadata().map_or(true, |m| m.len() > 0));
     if kept
         && let Err(e) = (over.open_target)(false).and_then(|mut target| {
-            if !same_file(&target, &to) {
+            if !to.as_ref().is_some_and(|to| same_file(&target, to)) {
                 return Err(io::Error::other("the file was replaced while it was opened"));
             }
             keep_old(&mut target, over)
         })
     {
+        #[cfg(unix)]
+        if let Err(e) = (over.still_allowed)() {
+            drop((from, to));
+            (over.remove_tmp)();
+            return Err(e);
+        }
         let why = format!(
             "{refused}, and the file can't be copied aside before it is overwritten ({e}); the new content is kept in {}",
             (over.tmp)().display()
         );
         return Err(io::Error::new(refused.kind(), RecoveryError(why)));
     }
+    if let Err(e) = (over.still_allowed)() {
+        // Nothing was overwritten: neither copy is needed.
+        drop((from, to));
+        (over.remove_tmp)();
+        if kept {
+            (over.remove_old)();
+        }
+        return Err(e);
+    }
+    let mut to = match to {
+        Some(to) => to,
+        None => match (over.create_target)() {
+            Ok(to) => to,
+            // A file put at the name meanwhile is left alone, and reported as there.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                (over.remove_tmp)();
+                return Err(e);
+            }
+            Err(_) => {
+                (over.remove_tmp)();
+                return Err(refused);
+            }
+        },
+    };
     let copied = to.set_len(0).and_then(|()| io::copy(&mut from, &mut to)).and_then(|_| sync_file(&to));
     drop((from, to));
     match (copied, kept) {
@@ -826,8 +936,18 @@ mod tests {
         (d, root, outside)
     }
 
+    /// Whether this system says where an open folder is now: macOS always, Linux and Android through
+    /// `/proc/self/fd`, which a chroot may lack. Decided without `folder_now`.
     #[cfg(unix)]
-    fn under(root: &Path) -> impl FnOnce(&Path) -> io::Result<()> + '_ {
+    fn reports_open_folder_paths() -> bool {
+        if cfg!(target_vendor = "apple") {
+            return true;
+        }
+        cfg!(any(target_os = "linux", target_os = "android")) && Path::new("/proc/self/fd").is_dir()
+    }
+
+    #[cfg(unix)]
+    fn under(root: &Path) -> impl Fn(&Path) -> io::Result<()> + '_ {
         move |p: &Path| if p.starts_with(root) { Ok(()) } else { Err(io::Error::other(format!("{} is outside", p.display()))) }
     }
 
@@ -851,19 +971,48 @@ mod tests {
     #[test]
     fn a_checked_write_stays_in_the_folder_it_opened() {
         let (d, root, outside) = checked_folders("checked-after");
-        let check = under(&root);
         let r = write_atomic_checked(
             &root.join("inside/doc.txt"),
-            |f| f.write_all(b"new"),
-            |p| {
-                check(p)?;
+            |f| {
                 std::fs::rename(root.join("inside"), root.join("moved"))?;
-                std::os::unix::fs::symlink(&outside, root.join("inside"))
+                std::os::unix::fs::symlink(&outside, root.join("inside"))?;
+                f.write_all(b"new")
             },
+            under(&root),
         );
+        if !reports_open_folder_paths() {
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains("the folder moved")), "{r:?}");
+            assert!(!outside.join("doc.txt").exists() && !root.join("moved/doc.txt").exists());
+            assert!(std::fs::read_dir(root.join("moved")).unwrap().next().is_none());
+            let _ = std::fs::remove_dir_all(d);
+            return;
+        }
         r.unwrap();
         assert!(!outside.join("doc.txt").exists(), "the write followed the replaced folder");
         assert_eq!(std::fs::read(root.join("moved/doc.txt")).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A folder moved out of the allowed root while the file is written receives nothing: the move is
+    /// caught before the file is put in place, and the temporary file is removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_refuses_a_folder_moved_outside_while_it_fills() {
+        let (d, root, outside) = checked_folders("checked-moved-out");
+        let r = write_atomic_checked(
+            &root.join("inside/doc.txt"),
+            |f| {
+                f.write_all(b"new")?;
+                std::fs::rename(root.join("inside"), outside.join("inside"))
+            },
+            under(&root),
+        );
+        assert!(r.as_ref().is_err_and(|e| !read_only_location(e)), "{r:?}");
+        let message = r.unwrap_err().to_string();
+        assert!(message.contains(&root.join("inside/doc.txt").display().to_string()), "{message}");
+        assert!(message.contains("the folder moved"), "{message}");
+        assert!(!message.contains(&outside.display().to_string()), "{message}");
+        assert!(std::fs::read_dir(outside.join("inside")).unwrap().next().is_none(), "nothing is left outside");
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -922,31 +1071,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
-    /// A checked write whose folder moved after it was opened, refused the rename, and failed to
-    /// copy into the file: the temporary file and the copy of the old content stay in that folder,
-    /// and the error names them where they are now. (FreeBSD does not say where an open folder is
-    /// now: there the error names them where the folder was opened.)
+    /// A failed fallback names the recovery files in the folder's current location when available.
+    /// A move is refused when the system cannot resolve the open folder's current path.
     #[cfg(unix)]
     #[test]
     fn a_checked_write_names_the_kept_file_where_its_folder_moved() {
         let (d, root, _) = checked_folders("checked-moved");
         std::fs::write(root.join("inside/doc.txt"), b"original").unwrap();
-        let check = under(&root);
         let r = write_atomic_checked(
             &root.join("inside/doc.txt"),
-            |f| f.write_all(b"new"),
-            |p| {
-                check(p)?;
+            |f| {
                 std::fs::rename(root.join("inside"), root.join("moved"))?;
                 RENAME_REFUSED.with(|c| c.set(true));
                 // The temporary file's flush and the copy of the old content work, the next doesn't.
                 FLUSHES_LEFT.with(|c| c.set(Some(2)));
-                Ok(())
+                f.write_all(b"new")
             },
+            under(&root),
         );
         RENAME_REFUSED.with(|c| c.set(false));
         FLUSHES_LEFT.with(|c| c.set(None));
         let message = r.unwrap_err().to_string();
+        if !reports_open_folder_paths() {
+            assert!(message.contains("the folder moved"), "{message}");
+            assert_eq!(std::fs::read(root.join("moved/doc.txt")).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(root.join("moved")).unwrap().count(), 1);
+            let _ = std::fs::remove_dir_all(d);
+            return;
+        }
         let kept = |ext: &str| -> PathBuf {
             let found: Vec<_> = std::fs::read_dir(root.join("moved"))
                 .unwrap()
@@ -958,13 +1110,217 @@ mod tests {
         };
         let (tmp, old) = (kept("tmp"), kept("old"));
         assert_eq!((std::fs::read(&tmp).unwrap(), std::fs::read(&old).unwrap()), (b"new".to_vec(), b"original".to_vec()));
-        let named_in =
-            if cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple")) { root.join("moved") } else { root.join("inside") };
         for file in [&tmp, &old] {
-            let named = named_in.join(file.file_name().unwrap());
+            let named = root.join("moved").join(file.file_name().unwrap());
             assert!(message.contains(&named.display().to_string()), "{} in {message}", named.display());
         }
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A refused rename onto a missing file that is no longer allowed at the final check does not
+    /// create the file.
+    #[test]
+    fn a_refused_rename_does_not_create_a_missing_file_once_no_longer_allowed() {
+        let d = dir("no-rename-missing-disallowed");
+        let (path, tmp) = (d.join("doc.txt"), d.join("doc.tmp"));
+        std::fs::write(&tmp, b"new").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let check = || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 1 { Ok(()) } else { Err(io::Error::other("moved outside")) }
+        };
+        let e = write_over(&tmp, &path, denied::<()>().unwrap_err(), &check).unwrap_err();
+        assert_eq!(checks.get(), 2);
+        assert!(e.to_string().contains("moved outside"), "{e}");
+        assert!(!path.exists(), "the refused write created {}", path.display());
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A refused rename whose folder is no longer allowed by the time the file would be overwritten
+    /// leaves the file as it was, and neither copy stays behind.
+    #[test]
+    fn a_refused_rename_does_not_overwrite_once_no_longer_allowed() {
+        let d = dir("no-rename-disallowed");
+        let (path, tmp, old) = (d.join("doc.txt"), d.join("doc.tmp"), d.join("doc.old"));
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let over = Over {
+            tmp: &|| tmp.clone(),
+            create_old: &|| create_private(&old),
+            old: &|| old.clone(),
+            remove_old: &|| {
+                let _ = std::fs::remove_file(&old);
+            },
+            open_tmp: &|| File::open(&tmp),
+            remove_tmp: &|| {
+                let _ = std::fs::remove_file(&tmp);
+            },
+            open_target: &|write| if write { OpenOptions::new().write(true).open(&path) } else { File::open(&path) },
+            create_target: &|| create_new(&path),
+            synced: &|| Ok(()),
+            still_allowed: &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(())
+                } else {
+                    assert_eq!(std::fs::read(&old).unwrap(), b"original");
+                    Err(io::Error::other("moved outside"))
+                }
+            },
+        };
+        let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+        assert_eq!(checks.get(), 2);
+        assert!(e.to_string().contains("moved outside"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert!(!tmp.exists() && !old.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A backup failure after a folder moves outside removes the new content and reports the refusal.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_rename_rechecks_authorization_after_a_backup_error() {
+        let (d, root, outside) = checked_folders("no-rename-backup-moved");
+        let inside = root.join("inside");
+        let moved = outside.join("inside");
+        let path = inside.join("doc.txt");
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::write(inside.join("doc.tmp"), b"new").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let over = Over {
+            tmp: &|| moved.join("doc.tmp"),
+            create_old: &|| {
+                std::fs::rename(&inside, &moved)?;
+                Err(io::Error::other("backup failed"))
+            },
+            old: &|| moved.join("doc.old"),
+            remove_old: &|| {},
+            open_tmp: &|| File::open(inside.join("doc.tmp")),
+            remove_tmp: &|| {
+                let _ = std::fs::remove_file(moved.join("doc.tmp"));
+            },
+            open_target: &|write| if write { OpenOptions::new().write(true).open(&path) } else { File::open(&path) },
+            create_target: &|| create_new(&path),
+            synced: &|| Ok(()),
+            still_allowed: &|| {
+                checks.set(checks.get() + 1);
+                if inside.exists() { Ok(()) } else { Err(io::Error::other("moved outside")) }
+            },
+        };
+        let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+        assert_eq!(checks.get(), 2);
+        assert!(e.to_string().contains("moved outside"), "{e}");
+        assert!(!e.to_string().contains(&outside.display().to_string()), "{e}");
+        assert!(!e.get_ref().is_some_and(|e| e.is::<RecoveryError>()));
+        assert_eq!(std::fs::read(moved.join("doc.txt")).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A refused fallback leaves a missing target absent when the final check fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_rename_leaves_a_missing_target_absent_once_no_longer_allowed() {
+        let d = dir("no-rename-disallowed-new");
+        let (path, tmp, old) = (d.join("doc.txt"), d.join("doc.tmp"), d.join("doc.old"));
+        std::fs::write(&tmp, b"new").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let created = std::cell::Cell::new(false);
+        let over = Over {
+            tmp: &|| tmp.clone(),
+            create_old: &|| create_private(&old),
+            old: &|| old.clone(),
+            remove_old: &|| {
+                let _ = std::fs::remove_file(&old);
+            },
+            open_tmp: &|| File::open(&tmp),
+            remove_tmp: &|| {
+                let _ = std::fs::remove_file(&tmp);
+            },
+            open_target: &|write| {
+                if write { OpenOptions::new().write(true).open(&path) } else { File::open(&path) }
+            },
+            create_target: &|| {
+                created.set(true);
+                create_new(&path)
+            },
+            synced: &|| Ok(()),
+            still_allowed: &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    assert!(!path.exists());
+                    Ok(())
+                } else {
+                    assert!(!created.get() && !path.exists());
+                    Err(io::Error::other("moved outside"))
+                }
+            },
+        };
+        let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+        assert_eq!(checks.get(), 2);
+        assert!(e.to_string().contains("moved outside"), "{e}");
+        assert!(!created.get());
+        assert!(!path.exists());
+        assert!(!tmp.exists() && !old.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A checked fallback creates a missing target after authorization succeeds.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_creates_a_missing_target_when_the_rename_is_refused() {
+        let (d, root, _) = checked_folders("checked-new-no-rename");
+        let path = root.join("inside/doc.txt");
+        RENAME_REFUSED.with(|c| c.set(true));
+        let r = write_atomic_checked(&path, |f| f.write_all(b"new"), under(&root));
+        RENAME_REFUSED.with(|c| c.set(false));
+        r.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(root.join("inside")).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A file created by another writer at the final check is preserved whether that check succeeds or fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_rename_preserves_a_target_created_at_the_final_check() {
+        for allowed in [false, true] {
+            let d = dir("no-rename-new-target-taken");
+            let (path, tmp) = (d.join("doc.txt"), d.join("doc.tmp"));
+            std::fs::write(&tmp, b"new").unwrap();
+            let checks = std::cell::Cell::new(0);
+            let over = Over {
+                tmp: &|| tmp.clone(),
+                create_old: &|| Err(io::Error::other("no backup expected")),
+                old: &|| d.join("doc.old"),
+                remove_old: &|| {},
+                open_tmp: &|| File::open(&tmp),
+                remove_tmp: &|| {
+                    let _ = std::fs::remove_file(&tmp);
+                },
+                open_target: &|write| if write { OpenOptions::new().write(true).open(&path) } else { File::open(&path) },
+                create_target: &|| create_new(&path),
+                synced: &|| Ok(()),
+                still_allowed: &|| {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 1 {
+                        return Ok(());
+                    }
+                    std::fs::write(&path, b"someone else's")?;
+                    if allowed { Ok(()) } else { Err(io::Error::other("moved outside")) }
+                },
+            };
+            let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+            assert_eq!(checks.get(), 2);
+            if !allowed {
+                assert!(e.to_string().contains("moved outside"), "{e}");
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+            assert!(!tmp.exists() && !d.join("doc.old").exists());
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// A refused rename copies the old content through the file handle it then overwrites: when a
@@ -991,7 +1347,9 @@ mod tests {
                 let _ = std::fs::remove_file(&tmp);
             },
             open_target: &|write| if write { OpenOptions::new().write(true).open(&path) } else { File::open(&other) },
+            create_target: &|| create_new(&path),
             synced: &|| Ok(()),
+            still_allowed: &|| Ok(()),
         };
         let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
         assert!(e.to_string().contains("the file was replaced while it was opened"), "{e}");
@@ -1088,6 +1446,156 @@ mod tests {
         // The folder flush needs it opened for reading: the file is written, and the error says so.
         assert!(r.as_ref().map_or_else(|e| e.get_ref().is_some_and(|e| e.is::<WrittenError>()), |()| true), "{r:?}");
         assert_eq!(std::fs::read(folder.join("doc.txt")).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A checked write whose fill fails puts nothing in place: the error is returned, the file
+    /// keeps its old content, and the temporary file is removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_keeps_the_original_when_its_fill_fails() {
+        let (d, root, _) = checked_folders("checked-fill-fails");
+        let folder = root.join("inside");
+        std::fs::write(folder.join("doc.txt"), b"original").unwrap();
+        let r = write_atomic_checked(
+            &folder.join("doc.txt"),
+            |f| {
+                f.write_all(b"half a fi")?;
+                Err(io::Error::other("disk full"))
+            },
+            under(&root),
+        );
+        assert_eq!(r.map_err(|e| e.to_string()), Err("disk full".to_string()));
+        assert_eq!(std::fs::read(folder.join("doc.txt")).unwrap(), b"original");
+        assert!(leftovers(&folder, "doc.txt").is_empty(), "{:?}", leftovers(&folder, "doc.txt"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A checked write canceled while it fills puts nothing in place: the error is the
+    /// cancellation, the file keeps its old content, and the temporary file is removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_canceled_while_it_fills_keeps_the_original() {
+        use vectorcraft_doc::cancel::{CancelToken, Cancelled, scope};
+        let (d, root, _) = checked_folders("checked-cancel");
+        let folder = root.join("inside");
+        std::fs::write(folder.join("doc.txt"), b"original").unwrap();
+        let token = CancelToken::new();
+        let r = scope(&token, None, || {
+            write_atomic_checked(
+                &folder.join("doc.txt"),
+                |f| {
+                    f.write_all(b"new")?;
+                    token.cancel();
+                    Ok(())
+                },
+                under(&root),
+            )
+        });
+        assert!(r.as_ref().is_err_and(|e| e.get_ref().is_some_and(|e| e.is::<Cancelled>())), "{r:?}");
+        assert_eq!(std::fs::read(folder.join("doc.txt")).unwrap(), b"original");
+        assert!(leftovers(&folder, "doc.txt").is_empty(), "{:?}", leftovers(&folder, "doc.txt"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Makes `folder` refuse new files (mode 0o555). `false`, with the folder writable again, when
+    /// a new file can still be created there (root ignores the mode).
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    fn refuse_new_files(folder: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = folder.join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return false;
+        }
+        true
+    }
+
+    /// Files in the system's temporary folder whose names start with the temporary names a write
+    /// to a file named `name` uses.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    fn system_temp_files(name: &str) -> Vec<String> {
+        let prefix = format!(".{name}.{}-", std::process::id());
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
+            .filter(|n| n.starts_with(&prefix))
+            .collect()
+    }
+
+    /// A checked write over a file whose folder refuses the rename and then any new file: the copy
+    /// of the file as it was goes to the system's temporary folder, the new content is copied into
+    /// the file, and that copy is removed afterwards. (Skipped for root.)
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn a_checked_write_keeps_the_old_copy_outside_a_folder_that_takes_no_new_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let name = "checked-old-elsewhere.txt";
+        let (d, root, _) = checked_folders("checked-old-elsewhere");
+        let folder = root.join("inside");
+        std::fs::write(folder.join(name), b"original, and longer").unwrap();
+        let refused = std::cell::Cell::new(true);
+        let r = write_atomic_checked(
+            &folder.join(name),
+            |f| {
+                f.write_all(b"new")?;
+                RENAME_REFUSED.with(|c| c.set(true));
+                refused.set(refuse_new_files(&folder));
+                Ok(())
+            },
+            under(&root),
+        );
+        RENAME_REFUSED.with(|c| c.set(false));
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !refused.get() {
+            let _ = std::fs::remove_dir_all(d);
+            eprintln!("skipped: the folder takes new files whatever its mode (running as root)");
+            return;
+        }
+        r.unwrap();
+        assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"new");
+        assert!(!leftovers(&folder, name).iter().any(|n| n.ends_with(".old")), "{:?}", leftovers(&folder, name));
+        assert!(system_temp_files(name).is_empty(), "{:?}", system_temp_files(name));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A folder that refuses the temporary file of a checked write but lets the file itself be
+    /// written: the content is written in the system's temporary folder and copied in, and nothing
+    /// is left behind. A failed fill there leaves the file as it was. (Skipped for root.)
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn a_checked_write_saves_through_the_system_folder_when_its_folder_takes_no_temporary_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let name = "checked-no-temp.txt";
+        let (d, root, _) = checked_folders("checked-no-temp");
+        let folder = root.join("inside");
+        std::fs::write(folder.join(name), b"original, and longer").unwrap();
+        if !refuse_new_files(&folder) {
+            let _ = std::fs::remove_dir_all(d);
+            eprintln!("skipped: the folder takes new files whatever its mode (running as root)");
+            return;
+        }
+        let saved = write_atomic_checked(&folder.join(name), |f| f.write_all(b"new"), under(&root));
+        let saved_content = std::fs::read(folder.join(name)).unwrap();
+        let saved_temp = system_temp_files(name);
+        let failed = write_atomic_checked(
+            &folder.join(name),
+            |f| {
+                f.write_all(b"half a fi")?;
+                Err(io::Error::other("disk full"))
+            },
+            under(&root),
+        );
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        saved.unwrap();
+        assert_eq!(saved_content, b"new");
+        assert!(saved_temp.is_empty(), "{saved_temp:?}");
+        assert_eq!(failed.map_err(|e| e.to_string()), Err("disk full".to_string()));
+        assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"new");
+        assert!(leftovers(&folder, name).is_empty(), "{:?}", leftovers(&folder, name));
+        assert!(system_temp_files(name).is_empty(), "{:?}", system_temp_files(name));
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -1428,6 +1936,64 @@ mod tests {
         let r = write_atomic_stepping(&path, |f| f.write_all(b"lost"), |_| Err(io::Error::from(io::ErrorKind::NotFound)), |_, _| Ok(()));
         assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A check that refuses after the file is filled keeps the old file, removes the temporary file
+    /// and tries no rename, whether the folder takes the temporary file or not.
+    #[test]
+    fn a_check_refused_after_the_fill_keeps_the_file() {
+        let d = dir("staged-check");
+        let path = d.join("staged-check.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        let renamed = std::cell::Cell::new(false);
+        let rename = |_: &Path, _: &Path| {
+            renamed.set(true);
+            Ok(())
+        };
+        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), create_new, || Err(io::Error::other("moved away")), rename);
+        assert_eq!(r.unwrap_err().to_string(), "moved away");
+        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), |_| denied(), || Err(io::Error::other("moved away")), rename);
+        assert_eq!(r.unwrap_err().to_string(), "moved away");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert!(!renamed.get() && leftovers(&d, "staged-check.vectorcraft").is_empty());
+        // A folder that refuses the rename: the check runs again before the file is written over.
+        let calls = std::cell::Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            if calls.get() > 1 { Err(io::Error::other("moved away")) } else { Ok(()) }
+        };
+        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), create_new, check, |_, _| denied());
+        assert!(r.is_err_and(|e| e.to_string().contains("moved away")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert!(leftovers(&d, "staged-check.vectorcraft").is_empty());
+        let staged = format!(".staged-check.vectorcraft.{}-", std::process::id());
+        let in_system = std::fs::read_dir(std::env::temp_dir()).unwrap().filter_map(Result::ok);
+        assert!(!in_system.into_iter().any(|e| e.file_name().to_string_lossy().starts_with(&staged)), "the system's folder keeps no staging file");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Off Unix the check runs again after the file is filled: a refusal at that point keeps the
+    /// old file and leaves no temporary file.
+    #[cfg(not(unix))]
+    #[test]
+    fn a_checked_write_checks_again_before_the_file_is_put_in_place() {
+        let d = dir("checked-twice");
+        let path = d.join("doc.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let r = write_atomic_checked(
+            &path,
+            |f| f.write_all(b"new"),
+            |_| {
+                calls.set(calls.get() + 1);
+                if calls.get() > 1 { Err(io::Error::other("no longer allowed")) } else { Ok(()) }
+            },
+        );
+        assert_eq!(r.unwrap_err().to_string(), "no longer allowed");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert!(leftovers(&d, "doc.vectorcraft").is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 
