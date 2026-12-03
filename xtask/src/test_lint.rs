@@ -2790,15 +2790,18 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
 /// inside a nested `for`, `while` or `loop` body. A labeled `continue` inside a nested loop with the
 /// same label targets that nested loop. Only a `continue` that starts an expression counts, not one
 /// inside the tokens of a macro that does not run them (`stringify!(continue)`) or a raw identifier
-/// (`r#continue`). A `continue` at the start of the body counts. A `break` in
+/// (`r#continue`). A `continue` inside a nested `for` over a literal source that yields nothing
+/// (`for _ in 0..0`) never runs and does not count. A `continue` at the start of the body counts. A `break` in
 /// the body already rules out a census hit, so only `continue` is read here.
 fn skips_rest_of_iteration(b: &[u8], open: usize, start: usize, label: Option<&[u8]>) -> bool {
     let label_at = |at: usize| {
         let name = &b[at..];
         &name[..name.iter().take_while(|&&c| is_ident(c) || !c.is_ascii()).count()]
     };
-    // The labels of the nested loops whose bodies hold `at` (`None` for a loop without a label).
-    let nested_loops = |at: usize| -> Vec<Option<&[u8]>> {
+    // The labels of the nested loops whose bodies hold `at` (`None` for a loop without a label), each
+    // with whether the loop is a `for` over a literal source that yields nothing (`0..0`), so that
+    // its body never runs.
+    let nested_loops = |at: usize| -> Vec<(Option<&[u8]>, bool)> {
         (open + 1..at)
             .filter(|&k| b[k] == b'{' && matching(b, k).is_some_and(|close| at < close))
             .filter_map(|k| {
@@ -2826,7 +2829,8 @@ fn skips_rest_of_iteration(b: &[u8], open: usize, start: usize, label: Option<&[
                     }
                     None => (None, head),
                 };
-                [b"for".as_slice(), b"while", b"loop"].iter().any(|kw| words(head, kw, 0, head.len()).first() == Some(&0)).then_some(inner)
+                let kw = [b"for".as_slice(), b"while", b"loop"].into_iter().find(|kw| words(head, kw, 0, head.len()).first() == Some(&0))?;
+                Some((inner, kw == b"for" && literal_source_yields(head) == Some(false)))
             })
             .collect()
     };
@@ -2851,9 +2855,11 @@ fn skips_rest_of_iteration(b: &[u8], open: usize, start: usize, label: Option<&[
         let quote = skip_ws(b, at + b"continue".len());
         if b.get(quote) == Some(&b'\'') {
             let name = label_at(quote + 1);
-            return label == Some(name) && !nested.contains(&Some(name));
+            // A `continue` inside a nested loop whose body never runs never executes.
+            label == Some(name) && !nested.iter().any(|&(inner, never_runs)| never_runs || inner == Some(name))
+        } else {
+            nested.is_empty()
         }
-        nested.is_empty()
     })
 }
 
@@ -10584,6 +10590,22 @@ mod tests {
             census("let mut input = c; let _saved = Some(|| { input = fallback(); },); app.run(input); assert!(menu(c).is_some());"),
             [],
             "a stored closure with a trailing comma never runs"
+        );
+    }
+
+    #[test]
+    fn census_ignores_a_continue_in_a_nested_loop_that_never_runs() {
+        let loop_of = |body: &str| format!("#[test]\nfn t() {{\n    let mut app = app();\n    for c in COMMANDS {{\n        {body}\n    }}\n}}\n");
+        let census = |body: &str| hits(&loop_of(body)).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        assert_eq!(
+            census("'outer: for _ in &[1] { for _ in 0..0 { continue 'outer; } app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a labeled continue in a nested loop that never runs does not skip the call"
+        );
+        assert_eq!(
+            census("'outer: for _ in &[1] { for _ in 0..1 { continue 'outer; } app.run(c); } assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a labeled continue in a nested loop that runs skips the call"
         );
     }
 
