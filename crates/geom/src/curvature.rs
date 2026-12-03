@@ -316,6 +316,33 @@ mod tests {
         assert!(curvature_circle(s, 0.25, false).is_ok());
     }
 
+    /// A segment that bends by a billionth of a point over 300 points is straight: the limit grows
+    /// with the segment's speed, so a fast segment needs a larger bend to count as curved. A bend
+    /// a million times larger is curved.
+    #[test]
+    fn a_fast_segment_that_barely_bends_is_straight() {
+        let nearly = |dy: f64| CubicBez::new(Point::new(0.0, 0.0), Point::new(100.0, dy), Point::new(200.0, 0.0), Point::new(300.0, 0.0));
+        assert_eq!(curvature_circle_with(nearly(1e-9), 0.5, false, false), Err(NoCircle::Straight));
+        assert_eq!(osculating(nearly(1e-9), 0.5), Err(NoCircle::Straight));
+        assert!(curvature_circle_with(nearly(1e-3), 0.5, false, false).is_ok());
+    }
+
+    /// The ends of a 60° cubic at radii 100 and 105 from where their normals cross are not the
+    /// cubic of a circular arc, even with handles of the right length for the mean radius; the
+    /// same cubic with both ends at radius 100 is one.
+    #[test]
+    fn ends_at_different_radii_are_not_a_circular_arc() {
+        let turn = 60f64.to_radians();
+        let arc = |r3: f64, mean: f64| {
+            let handle = 4.0 / 3.0 * (turn / 4.0).tan() * mean;
+            let (p0, p3) = (Point::new(100.0, 0.0), Point::new(r3 * turn.cos(), r3 * turn.sin()));
+            CubicBez::new(p0, p0 + Vec2::new(0.0, handle), p3 - Vec2::new(-turn.sin(), turn.cos()) * handle, p3)
+        };
+        assert_eq!(circular_arc(arc(105.0, 102.5)), None);
+        let (center, radius) = circular_arc(arc(100.0, 100.0)).unwrap();
+        assert!(center.distance(Point::ORIGIN) < 1e-9 && (radius - 100.0).abs() < 1e-9, "{center:?} {radius}");
+    }
+
     /// A cusp, a handle drawn back onto its anchor at that end, a segment with no length, points
     /// that are not finite and a `t` outside 0 to 1 have no curvature circle.
     #[test]

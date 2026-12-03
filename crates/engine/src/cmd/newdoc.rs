@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, Background, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit};
 use vectorcraft_geom::{Point, Rect};
 
-use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or};
+use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -395,7 +395,7 @@ impl DocSettings {
                 }
                 "rows" => {
                     self.rows = if replaying {
-                        v.as_f64().map(f64::round).filter(|n| (1.0..=f64::from(MAX_ARTBOARDS)).contains(n)).map(|n| n as u32)
+                        v.as_f64().map(f64::round).filter(|n| *n >= 1.0).map(|n| n.min(f64::from(MAX_ARTBOARDS)) as u32)
                     } else {
                         count(v)
                     }
@@ -605,10 +605,10 @@ fn de_artboards<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u
     Ok(f64::deserialize(d)?.round().clamp(1.0, MAX_ARTBOARDS as f64) as u32)
 }
 
-/// A saved or Recent preset's grid rows, kept to at most [`MAX_ARTBOARDS`]; 0 (columns in their
-/// place) stays 0.
+/// A saved or Recent preset's grid rows, rounded and kept to 0 (columns in their place) to
+/// [`MAX_ARTBOARDS`], the counts `file.new` takes.
 fn de_rows<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
-    Ok(u32::deserialize(d)?.min(MAX_ARTBOARDS))
+    Ok(f64::deserialize(d)?.round().clamp(0.0, MAX_ARTBOARDS as f64) as u32)
 }
 
 /// A count `file.new` takes (artboards, columns, rows): a whole number, written `4` or `4.0`, from 1
@@ -858,6 +858,42 @@ pub fn find(s: &Session, name: &str) -> Option<DocSettings> {
         .or_else(|| CATEGORIES.iter().flat_map(|c| builtin(c, s.default_units())).find(|p| p.name.eq_ignore_ascii_case(name)))
 }
 
+/// The preset the `preset` param of `cmd` names, looked up in the category `presetCategory` names
+/// when it is given ([`category`]) and with [`find`] otherwise; the starting settings without
+/// `preset`. A `preset` or `presetCategory` that is not a string, a `presetCategory` that names no
+/// category, and a `presetCategory` without a `preset` are errors, except in a replay, which reads
+/// a saved step as earlier versions did: such a value is left out, and an unknown category finds no
+/// preset.
+fn preset_param(s: &Session, p: &Value, cmd: &str) -> Result<DocSettings> {
+    if s.replaying() {
+        let Some(name) = str_param(p, "preset") else { return Ok(s.default_settings()) };
+        let found = match str_param(p, "presetCategory") {
+            Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
+            None => find(s, name),
+        };
+        return found.ok_or_else(|| bad(cmd, format!("no preset called `{name}` (see file.newPresets)")));
+    }
+    let name = text_param(p, "preset", cmd)?;
+    let wanted = text_param(p, "presetCategory", cmd)?
+        .map(|c| {
+            category_names()
+                .find(|n| n.eq_ignore_ascii_case(c))
+                .ok_or_else(|| bad(cmd, format!("unknown category `{c}` ({})", category_names().collect::<Vec<_>>().join(", "))))
+        })
+        .transpose()?;
+    let Some(name) = name else {
+        return match wanted {
+            Some(_) => Err(bad(cmd, "presetCategory needs a preset")),
+            None => Ok(s.default_settings()),
+        };
+    };
+    let found = match wanted {
+        Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
+        None => find(s, name),
+    };
+    found.ok_or_else(|| bad(cmd, format!("no preset called `{name}` (see file.newPresets)")))
+}
+
 impl Session {
     /// New Document's starting settings: Letter in Preferences ▸ Units ▸ General.
     fn default_settings(&self) -> DocSettings {
@@ -871,10 +907,7 @@ const RECENT: usize = 12;
 /// `file.new`: a new document from a preset and/or explicit settings.
 pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.new";
-    let base = match str_param(p, "preset") {
-        Some(name) => find(s, name).ok_or_else(|| bad(C, format!("no preset called `{name}` (see file.newPresets)")))?,
-        None => s.default_settings(),
-    };
+    let base = preset_param(s, p, C)?;
     // A preset keeps its name in Recent unless its size changed (turning it doesn't count).
     let sorted = |d: &DocSettings| (d.width.min(d.height), d.width.max(d.height), d.units);
     let size = str_param(p, "preset").map(|_| sorted(&base));
@@ -964,10 +997,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         .map(str::trim)
         .filter(|n| !n.is_empty() && n.chars().count() <= 64)
         .ok_or_else(|| bad(C, "give the preset a name (1–64 characters)"))?;
-    let base = match str_param(p, "preset") {
-        Some(from) => find(s, from).ok_or_else(|| bad(C, format!("no preset called `{from}` (see file.newPresets)")))?,
-        None => s.default_settings(),
-    };
+    let base = preset_param(s, p, C)?;
     let mut preset = base.with_params_inner(p, C, s.replaying())?;
     preset.name = name.to_string();
     let saved = &mut s.prefs.new_doc_presets;
