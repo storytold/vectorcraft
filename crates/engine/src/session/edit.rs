@@ -557,6 +557,7 @@ impl Session {
             revision: st.revision,
             preview: None,
             tool: false,
+            tool_joined: false,
             paint,
             used_defaults_only: false,
             preserve_paint_on_cancel: false,
