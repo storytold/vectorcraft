@@ -18,6 +18,7 @@
 //! keeps its operands on the operand stack until it is done, so everything it holds is reachable
 //! from the roots when a nested run collects.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,6 +123,9 @@ impl ErrorType {
 pub(crate) struct Intrinsics {
     pub(crate) object_proto: ObjId,
     pub(crate) function_proto: ObjId,
+    /// The built-in `Function`, which a script can replace as the global or as the prototype's
+    /// `constructor`.
+    pub(crate) function_ctor: ObjId,
     pub(crate) array_proto: ObjId,
     pub(crate) string_proto: ObjId,
     pub(crate) number_proto: ObjId,
@@ -149,6 +153,7 @@ impl Intrinsics {
         Self {
             object_proto: o,
             function_proto: o,
+            function_ctor: o,
             array_proto: o,
             string_proto: o,
             number_proto: o,
@@ -185,6 +190,7 @@ impl Intrinsics {
         let mut v = vec![
             self.object_proto,
             self.function_proto,
+            self.function_ctor,
             self.array_proto,
             self.string_proto,
             self.number_proto,
@@ -205,6 +211,9 @@ impl Intrinsics {
         v
     }
 }
+
+/// The names of [`Frame::annex_off`], looked up once for each block function a frame assigns.
+pub(crate) type AnnexOff = std::collections::HashSet<Key>;
 
 pub(crate) struct Frame {
     pub(crate) code: Rc<Code>,
@@ -235,6 +244,12 @@ pub(crate) struct Frame {
     pub(crate) boundary: bool,
     /// The generator object whose body this frame runs, once [`Op::GeneratorStart`] has made it.
     pub(crate) generator: Option<ObjId>,
+    /// The promise of the async function the frame runs: a return resolves it, an exception
+    /// that leaves the frame rejects it, and the call's value is the promise.
+    pub(crate) async_promise: Option<ObjId>,
+    /// The block functions of script or eval code ([`Code::annex_vars`]) whose variable was not
+    /// declared: [`Op::AnnexB`] leaves them alone.
+    pub(crate) annex_off: AnnexOff,
     /// The frame runs a module that another module of the same run waits under (ECMA-262 2015
     /// section 15.2.1.16.5): its completion value is dropped when it returns, and an exception
     /// that leaves it ends the run at the boundary frame without stopping in the frames between.
@@ -244,6 +259,8 @@ pub(crate) struct Frame {
 
 /// Where the exception being thrown was raised: the code and the instruction.
 pub(crate) type ThrowSite = (Rc<Code>, usize);
+
+pub(crate) mod async_function;
 
 /// What [`crate::Realm::observe_code`] calls with each source evaluated at run time.
 pub(crate) type CodeObserver = Rc<dyn Fn(&[u16])>;
@@ -329,6 +346,10 @@ pub(crate) struct Interp {
     /// ECMAScript 2015 gives them ([`crate::builtins::es2015_names`]): set once the realm first
     /// reads code with [`Options::es2015`], and kept after that.
     pub(crate) builtin_names: bool,
+    /// The [`Options::es2017`] a host set while a run was going, for the runs after it. It is
+    /// applied after [`Self::next_es2015`], and the setters keep the two consistent with the
+    /// order they were called in.
+    pub(crate) next_es2017: Option<bool>,
     /// The template objects tagged templates have made, by code and template index, each with
     /// its code (ECMA-262 2015 section 12.2.9.3 keeps one object for each site).
     pub(crate) template_objects: std::collections::HashMap<(usize, u32), (Rc<Code>, ObjId)>,
@@ -374,9 +395,9 @@ pub(crate) struct Interp {
     pub(crate) host_classes: Vec<crate::host_classes::Entry>,
     /// Whether [`Self::write_data`] makes objects of host classes from their [`crate::host_ref`].
     pub(crate) write_hosted: bool,
-    /// The object made for each family of classes and handle ([`crate::host_classes`]), so that two reads of
-    /// the same one give the same object. It is not a root: an entry whose object was collected is
-    /// dropped after each collection.
+    /// The objects made for each family of classes and handle ([`crate::host_classes`]), so that two reads of
+    /// the same one give the same object. It is not a root: an object that was collected is dropped
+    /// after each collection.
     pub(crate) host_objects: crate::host_classes::Made,
     /// `UnitValue`, once a host has added it ([`crate::Realm::add_unit_values`]). Until then the
     /// operators take no object as a measurement.
@@ -575,11 +596,11 @@ pub(crate) const KEY_ENTRY_BYTES: usize = 32;
 pub(crate) const SOURCE_ENTRY_BYTES: usize = std::mem::size_of::<u32>();
 
 /// The bytes of a `for-in` loop's record of one proxy that listed names, without its positions.
-const LISTED_ENTRY_BYTES: usize = std::mem::size_of::<Listed>();
+const LISTED_ENTRY_BYTES: usize = std::mem::size_of::<(ObjId, Listed)>() + KEY_ENTRY_BYTES;
 
 /// The bytes of a `for-in` loop's records of the proxies that listed its names.
-pub(crate) fn listed_bytes(listed: &[Listed]) -> usize {
-    listed.iter().map(|l| LISTED_ENTRY_BYTES.saturating_add(l.positions.len().saturating_mul(SOURCE_ENTRY_BYTES))).sum()
+pub(crate) fn listed_bytes(listed: &HashMap<ObjId, Listed>) -> usize {
+    listed.values().map(|l| LISTED_ENTRY_BYTES.saturating_add(l.positions.len().saturating_mul(SOURCE_ENTRY_BYTES))).sum()
 }
 
 /// The most units of a computed property name an error about a property of `null` or `undefined`
@@ -674,7 +695,7 @@ fn declaration_bytes(code: &Code) -> usize {
         let closure = code.functions.get(*fi as usize).map_or(0, |f| closure_bytes(f));
         total.saturating_add(binding_bytes(name.len()) + closure)
     });
-    code.vars.iter().fold(funs, |total, v| total.saturating_add(binding_bytes(v.len())))
+    code.vars.iter().chain(&code.annex_vars).fold(funs, |total, v| total.saturating_add(binding_bytes(v.len())))
 }
 
 /// At least the bytes that [`Interp::block_env`] adds to the heap for `code.scopes[i]`: the
@@ -753,7 +774,8 @@ fn is(k: &[u16], s: &str) -> bool {
 }
 
 impl Interp {
-    pub(crate) fn new(options: Options, limits: Limits) -> Self {
+    pub(crate) fn new(mut options: Options, limits: Limits) -> Self {
+        options.es2015 = options.modern();
         let mut heap = Heap::default();
         let global = heap.alloc_object(Object::new(Class::Ordinary, None));
         let global_env = heap.alloc_env(Env::Obj { object: global, with_this: false, outer: None });
@@ -773,6 +795,7 @@ impl Interp {
             next_es2015: None,
             es2015_installed: false,
             builtin_names: false,
+            next_es2017: None,
             template_objects: std::collections::HashMap::new(),
             intrinsics: Intrinsics::placeholder(),
             fuel: u64::MAX,
@@ -1073,7 +1096,9 @@ impl Interp {
         for f in &self.frames {
             roots.values.push(&f.this);
             roots.values.push(&f.completion);
-            roots.objects.extend(f.callee.iter().chain(f.construct.iter()).chain(f.new_target.iter()).chain(f.generator.iter()));
+            roots
+                .objects
+                .extend(f.callee.iter().chain(f.construct.iter()).chain(f.new_target.iter()).chain(f.generator.iter()).chain(f.async_promise.iter()));
             roots.envs.extend(f.this_env);
             roots.envs.push(f.env);
             roots.envs.push(f.var_env);
@@ -1118,7 +1143,11 @@ impl Interp {
             match self.step() {
                 Ok(Some(v)) => return Ok(v),
                 Ok(None) => {}
-                Err(Abrupt::Throw(v)) => self.unwind(v)?,
+                Err(Abrupt::Throw(v)) => {
+                    if let Some(v) = self.unwind_or_abort(v)? {
+                        return Ok(v);
+                    }
+                }
                 Err(other) => {
                     self.note_site();
                     self.abort_to_boundary();
@@ -1137,7 +1166,11 @@ impl Interp {
             match self.step() {
                 Ok(Some(v)) => return Ok(Some(v)),
                 Ok(None) => {}
-                Err(Abrupt::Throw(v)) => self.unwind(v)?,
+                Err(Abrupt::Throw(v)) => {
+                    if let Some(v) = self.unwind_or_abort(v)? {
+                        return Ok(Some(v));
+                    }
+                }
                 Err(other) => {
                     self.note_site();
                     self.abort_to_boundary();
@@ -1183,7 +1216,23 @@ impl Interp {
             }
             Op::GeneratorStart => self.op_generator_start(),
             Op::Yield(raw) => self.op_yield(raw),
+            Op::Await => {
+                let v = self.pop()?;
+                self.await_value(v)
+            }
             _ => self.exec(op).map(|()| None),
+        }
+    }
+
+    /// [`Self::unwind`], ending the frames down to the boundary frame when it fails with a limit
+    /// or an internal error, which leaves the frame it was in on top.
+    pub(crate) fn unwind_or_abort(&mut self, v: Value) -> JsResult<Option<Value>> {
+        match self.unwind(v) {
+            Err(e @ (Abrupt::Limit(_) | Abrupt::Internal(_))) => {
+                self.abort_to_boundary();
+                Err(e)
+            }
+            r => r,
         }
     }
 
@@ -1197,7 +1246,10 @@ impl Interp {
 
     /// Finds the handler for an exception: in the top frame, or in the frames below it up to the
     /// boundary frame. Returns the exception when no handler takes it before the boundary frame.
-    fn unwind(&mut self, v: Value) -> JsResult<()> {
+    /// An async function's frame without a handler rejects its promise with the exception and
+    /// returns the promise as a `return` would: `Some` with it when that frame was the boundary
+    /// frame.
+    fn unwind(&mut self, v: Value) -> JsResult<Option<Value>> {
         self.note_site();
         let passed = matches!((&v, std::mem::replace(&mut self.passing, Value::Undefined)), (Value::Object(a), Value::Object(b)) if *a == b);
         if !passed
@@ -1236,11 +1288,26 @@ impl Interp {
                 if let (false, Some(site)) = (caught, site) {
                     self.finally_sites.push((site, target_len));
                 }
-                return Ok(());
+                return Ok(None);
+            }
+            // The promise is settled while the frame is still on top, so a limit reached doing it
+            // ends the frames the way any other limit does.
+            let promise = frame.async_promise;
+            if let Some(p) = promise {
+                self.settle_async(p, Err(v.clone()))?;
             }
             let Some(frame) = self.pop_frame() else { return Err(Abrupt::Throw(v)) };
             self.stack.truncate(frame.base);
             self.end_generator(frame.generator);
+            if let Some(p) = promise {
+                self.drop_left_finally_marks();
+                self.drop_left_finally_sites(frame.base);
+                if frame.boundary {
+                    return Ok(Some(Value::Object(p)));
+                }
+                self.push(Value::Object(p))?;
+                return Ok(None);
+            }
             if frame.chained {
                 // The modules under it have not started, so no handler of theirs takes it.
                 self.abort_to_boundary();
@@ -1304,9 +1371,24 @@ impl Interp {
         };
         let Some(frame) = self.pop_frame() else { return internal("return without a frame") };
         self.stack.truncate(frame.base);
-        self.end_generator(frame.generator);
         // A `return` in a finally block leaves the block, and the value takes its exception's slot.
         self.drop_left_finally_sites(frame.base);
+        // An async function's return resolves its promise after the frame is off the frames, so
+        // a `then` getter the resolution reads runs without it, and the call gives the promise.
+        // Settling roots the promise and the value, and a rejection for returning the promise
+        // itself is reported at the return. When settling fails, the frame goes back on top, so
+        // the error is reported at the return and ends the frames down to its boundary.
+        let v = match frame.async_promise {
+            Some(p) => match self.resolve_async_return(p, v, Some((frame.code.clone(), frame.pc.saturating_sub(1)))) {
+                Ok(()) => Value::Object(p),
+                Err(e) => {
+                    self.frames.push(frame);
+                    return Err(e);
+                }
+            },
+            None => v,
+        };
+        self.end_generator(frame.generator);
         let v = match frame.construct {
             Some(o) if !matches!(v, Value::Object(_)) => Value::Object(o),
             _ => v,
@@ -1519,7 +1601,9 @@ impl Interp {
             Op::DelegateCall(t) => self.op_delegate_call(t),
             Op::DelegateResult(t) => self.op_delegate_result(t),
             Op::DelegateDone(t) => self.op_delegate_done(t),
-            Op::Return | Op::ReturnCompletion | Op::GeneratorStart | Op::Yield(_) => internal("a frame-ending instruction reached the dispatcher"),
+            Op::Return | Op::ReturnCompletion | Op::Await | Op::GeneratorStart | Op::Yield(_) => {
+                internal("a frame-ending instruction reached the dispatcher")
+            }
         }
     }
 
@@ -1619,7 +1703,7 @@ impl Interp {
                     cur = *outer;
                 }
                 Some(&Env::Obj { object, with_this, outer }) => {
-                    if self.scope_has(object, name)? {
+                    if self.scope_binding(object, name, with_this)? {
                         return Ok(Resolved::Obj { object, with_this });
                     }
                     cur = outer;
@@ -1628,6 +1712,23 @@ impl Interp {
             }
         }
         Ok(Resolved::Unresolved)
+    }
+
+    fn scope_binding(&mut self, object: ObjId, name: &Key, with_this: bool) -> JsResult<bool> {
+        if !self.scope_has(object, name)? {
+            return Ok(false);
+        }
+        if with_this
+            && self.options.es2015
+            && let Some(sym) = self.well_known(|w| &w.unscopables)
+        {
+            let blocked = self.get_value_sym(&Value::Object(object), &sym)?;
+            if let Value::Object(o) = blocked {
+                let value = self.rooted(&[Value::Object(o)], |i| i.get_from(o, name, &Value::Object(o)))?;
+                return Ok(!value.truthy());
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn binding_value(&self, env: EnvId, name: &[u16]) -> JsResult<Value> {
@@ -1673,7 +1774,7 @@ impl Interp {
                         cur = *outer;
                     }
                     Some(&Env::Obj { object, with_this, outer }) => {
-                        if self.scope_has(object, name)? {
+                        if self.scope_binding(object, name, with_this)? {
                             return self.get_resolved(Resolved::Obj { object, with_this }, name);
                         }
                         let this = Value::Object(object);
@@ -2389,7 +2490,7 @@ impl Interp {
     /// list is checked first. A proxy's names come from its `ownKeys` trap.
     pub(crate) fn own_keys(&mut self, id: ObjId) -> JsResult<HeldKeys> {
         if self.is_proxy(id) {
-            return self.proxy_own_keys(id);
+            return self.proxy_own_keys(id, false);
         }
         let o = self.object(id)?;
         // A typed array's indices come first, as a String object's do (section 9.4.5.6).
@@ -2422,14 +2523,15 @@ impl Interp {
     }
 
     pub(crate) fn ecma_own_keys(&mut self, id: ObjId) -> JsResult<HeldKeys> {
-        let mut keys = self.own_keys(id)?;
-        if !self.is_proxy(id) {
-            if matches!(self.object(id)?.class, Class::Array { .. }) {
-                let length = keys.pop().ok_or_else(|| Abrupt::Internal("array has no length key".into()))?;
-                keys.insert(0, length);
-            }
-            keys.sort_by_key(|k| array_index(k).map_or((1, 0), |n| (0, n)));
+        if self.is_proxy(id) {
+            return self.proxy_own_keys(id, true);
         }
+        let mut keys = self.own_keys(id)?;
+        if matches!(self.object(id)?.class, Class::Array { .. }) {
+            let length = keys.pop().ok_or_else(|| Abrupt::Internal("array has no length key".into()))?;
+            keys.insert(0, length);
+        }
+        keys.sort_by_key(|k| array_index(k).map_or((1, 0), |n| (0, n)));
         Ok(keys)
     }
 
@@ -2999,8 +3101,13 @@ impl Interp {
             Some(_) => self.heap.alloc_env(Env::Decl { bindings: PropMap::default(), outer: Some(env) }),
             None => env,
         };
+        let is_async = code.is_async;
         let generator = code.generator.then(|| self.symbols.objects.map(|o| (o.generator_function_proto, o.generator_proto))).flatten();
-        let proto = generator.map_or(self.intrinsics.function_proto, |(function_proto, _)| function_proto);
+        let proto = match (generator, self.promises.async_function_proto) {
+            (Some((function_proto, _)), _) => function_proto,
+            (None, Some(p)) if is_async => p,
+            _ => self.intrinsics.function_proto,
+        };
         let length = code.length;
         let strict = code.strict;
         let arrow = code.arrow;
@@ -3031,6 +3138,15 @@ impl Interp {
         // `prototype` and cannot be constructed (sections 14.2.16 and 14.3.8); a class
         // constructor gets its `prototype` from the class.
         if arrow || method || class_ctor {
+            return Ok(f);
+        }
+        // An async function has no `prototype` and cannot be constructed (ECMA-262 2017 section
+        // 25.5.4), and must not have own `caller` or `arguments` properties, restricted or not, in
+        // sloppy code too (section 16.2).
+        if is_async {
+            if let Some(name) = self_name {
+                self.env_insert(env, name, Binding::new(Value::Object(f), false, false))?;
+            }
             return Ok(f);
         }
         let p = self.new_object();
@@ -3219,9 +3335,13 @@ impl Interp {
         Ok(())
     }
 
-    /// Assigns a function declared in a block to the variable of the same name.
+    /// Assigns a function declared in a block to the variable of the same name, unless the
+    /// variable of script or eval code was not declared.
     fn op_annex_b(&mut self, n: u32) -> JsResult<()> {
         let name = self.name(n)?;
+        if self.frame()?.annex_off.contains(&name) {
+            return self.pop().map(drop);
+        }
         let v = self.peek(0)?;
         let var_env = self.frame()?.var_env;
         match self.heap.env(var_env) {
@@ -3332,29 +3452,28 @@ impl Interp {
     /// For a String object, the heap budget for all its index names is checked before any is
     /// built. Each index name and each property visited takes a unit of fuel.
     ///
-    /// The second list holds each proxy whose `ownKeys` trap returned a listed name, with the
-    /// positions of the names it returned.
-    fn enumerable_keys(&mut self, id: ObjId) -> JsResult<(Vec<Key>, Vec<Listed>)> {
+    /// The map records each proxy's listed positions and the proxy returned by its prototype lookup.
+    /// Listing roots remain until `op_for_in_start` installs the iterator.
+    fn enumerable_keys(&mut self, id: ObjId) -> JsResult<(Vec<Key>, HashMap<ObjId, Listed>)> {
         if self.options.e4x && self.is_xml(&Value::Object(id)) {
-            return Ok((self.xml_enumerate(id)?, Vec::new()));
+            return Ok((self.xml_enumerate(id)?, HashMap::new()));
         }
         let slot = self.temp_roots.len();
         self.temp_roots.push(Value::Undefined);
-        let r = self.enumerable_keys_from(id, slot);
-        self.temp_roots.truncate(slot);
-        r
+        self.enumerable_keys_from(id, slot)
     }
 
     /// [`Self::enumerable_keys`] after the XML case. A proxy on the chain gives its names with its
     /// `ownKeys` trap and the next object with its `getPrototypeOf` trap.
     /// `temp_roots[slot]` roots the current proxy through that lookup, then the returned prototype.
     /// Descriptors are checked when iteration reaches each name.
-    fn enumerable_keys_from(&mut self, id: ObjId, slot: usize) -> JsResult<(Vec<Key>, Vec<Listed>)> {
+    fn enumerable_keys_from(&mut self, id: ObjId, slot: usize) -> JsResult<(Vec<Key>, HashMap<ObjId, Listed>)> {
         // Each name met on the chain, with its position in `out` when it is listed.
         let mut seen: std::collections::HashMap<Key, Option<u32>> = std::collections::HashMap::new();
         let mut held = HeldBytes::new(self);
         let mut out: Vec<Key> = Vec::new();
-        let mut listed: Vec<Listed> = Vec::new();
+        let mut listed = HashMap::new();
+        let mut proxy_positions: std::collections::HashSet<(ObjId, u32)> = std::collections::HashSet::new();
         let next_pos = |out: &Vec<Key>| u32::try_from(out.len()).unwrap_or(u32::MAX);
         let mut cur = Some(id);
         while let Some(o) = cur {
@@ -3362,6 +3481,7 @@ impl Interp {
                 if let Some(root) = self.temp_roots.get_mut(slot) {
                     *root = Value::Object(o);
                 }
+                self.temp_roots.push(Value::Object(o));
                 let keys = self.own_keys(o)?;
                 let mut positions = Vec::new();
                 for k in keys {
@@ -3377,18 +3497,20 @@ impl Interp {
                         }
                     };
                     // A name an earlier object has but does not list is not listed again.
-                    if let Some(pos) = pos {
-                        held.add(self, SOURCE_ENTRY_BYTES)?;
+                    // A proxy met again on the chain records each position once.
+                    if let Some(pos) = pos.filter(|&pos| !proxy_positions.contains(&(o, pos))) {
+                        held.add(self, SOURCE_ENTRY_BYTES.saturating_add(KEY_ENTRY_BYTES))?;
+                        proxy_positions.insert((o, pos));
                         positions.push(pos);
                     }
                 }
-                if !positions.is_empty() {
-                    held.add(self, LISTED_ENTRY_BYTES)?;
-                    positions.sort_unstable();
-                    positions.dedup();
-                    listed.push(Listed { proxy: o, positions });
-                }
+                held.add(self, LISTED_ENTRY_BYTES)?;
                 cur = self.get_prototype_of(o)?;
+                let prototype = cur.filter(|&p| self.is_proxy(p));
+                // A proxy met again on the chain keeps the names its earlier visits listed.
+                let entry = listed.entry(o).or_insert_with(|| Listed { prototype, positions: Vec::new() });
+                entry.prototype = prototype;
+                entry.positions.append(&mut positions);
                 if let Some(root) = self.temp_roots.get_mut(slot) {
                     *root = cur.map_or(Value::Undefined, Value::Object);
                 }
@@ -3439,18 +3561,30 @@ impl Interp {
             }
             cur = obj.proto;
         }
+        // Sorted once after the walk, for the iterator's binary search.
+        for entry in listed.values_mut() {
+            entry.positions.sort_unstable();
+            entry.positions.dedup();
+            entry.positions.shrink_to_fit();
+        }
         Ok((out, listed))
     }
 
     fn op_for_in_start(&mut self) -> JsResult<()> {
+        let saved = self.temp_roots.len();
+        let r = self.op_for_in_start_rooted();
+        self.temp_roots.truncate(saved);
+        r
+    }
+
+    fn op_for_in_start_rooted(&mut self) -> JsResult<()> {
         let v = self.peek(0)?;
         let ((keys, listed), object) = if v.is_nullish() {
-            ((Vec::new(), Vec::new()), None)
+            ((Vec::new(), HashMap::new()), None)
         } else {
             let o = self.to_object(&v)?;
             // A wrapper made by ToObject is not on the stack; a collection while the names are
             // listed or their bytes reserved must not free it.
-            let saved = self.temp_roots.len();
             self.temp_roots.push(Value::Object(o));
             // Listing a namespace object's exports does not read them (ECMA-262 2015 section
             // 9.4.6.11, [[Enumerate]]), so an export still in its temporal dead zone is listed.
@@ -3460,7 +3594,6 @@ impl Interp {
                 self.heap.bytes = self.heap.bytes.saturating_add(bytes);
                 Ok((keys, listed))
             });
-            self.temp_roots.truncate(saved);
             (keys?, Some(o))
         };
         let iter = self.heap.alloc_object(Object::new(Class::ForIn(Box::new(ForIn { keys, listed, pos: 0, object })), None));
@@ -3493,8 +3626,9 @@ impl Interp {
     ///
     /// `pos` is the position of `k` in the names of the loop `iter`. A proxy is asked through its
     /// `getOwnPropertyDescriptor` trap only when its `ownKeys` trap returned `k` while the names
-    /// were listed, wherever it sits on the chain now; any other proxy cannot hide an inherited
-    /// name. A typed array without the element `k` names does not hide its prototypes' `k`.
+    /// were listed, or when the same prototype lookup returns a fresh proxy of that target.
+    /// Recorded proxies can move on the chain; any other proxy cannot hide an inherited name.
+    /// A typed array without the element `k` names does not hide its prototypes' `k`.
     fn for_in_still_has(&mut self, iter: ObjId, o: ObjId, k: &Key, pos: u32) -> JsResult<bool> {
         // One root slot holds the proxy the walk has reached, then the prototype it gave.
         let mark = self.temp_roots.len();
@@ -3506,13 +3640,18 @@ impl Interp {
 
     fn for_in_still_has_rooted(&mut self, iter: ObjId, mut cur: ObjId, k: &Key, pos: u32, slot: usize) -> JsResult<bool> {
         let mut steps = 0usize;
+        let mut candidate = None;
         loop {
             if self.is_proxy(cur) {
                 if let Some(root) = self.temp_roots.get_mut(slot) {
                     *root = Value::Object(cur);
                 }
                 self.use_fuel()?;
-                if self.for_in_listed_by(iter, cur, pos)?
+                let source = self.for_in_listing_proxy(iter, cur, candidate)?;
+                let Class::ForIn(state) = &self.object(iter)?.class else { return internal("not a for-in iterator") };
+                let listed = source.and_then(|p| state.listed.get(&p));
+                candidate = listed.and_then(|l| l.prototype);
+                if listed.is_some_and(|l| l.positions.binary_search(&pos).is_ok())
                     && let Some(prop) = self.get_own_property(cur, k)?
                 {
                     return Ok(prop.enumerable());
@@ -3524,6 +3663,7 @@ impl Interp {
                 cur = next;
                 continue;
             }
+            candidate = None;
             if let Some(prop) = self.ordinary_own_property(cur, k)? {
                 return Ok(prop.enumerable());
             }
@@ -3536,11 +3676,18 @@ impl Interp {
         }
     }
 
-    /// Whether the `ownKeys` trap of `proxy` returned the name at `pos` when the loop `iter`
-    /// listed its names.
-    fn for_in_listed_by(&self, iter: ObjId, proxy: ObjId, pos: u32) -> JsResult<bool> {
+    /// Finds a recorded proxy by identity or by the preceding proxy's recorded prototype lookup.
+    fn for_in_listing_proxy(&self, iter: ObjId, proxy: ObjId, candidate: Option<ObjId>) -> JsResult<Option<ObjId>> {
         let Class::ForIn(state) = &self.object(iter)?.class else { return internal("not a for-in iterator") };
-        Ok(state.listed.iter().any(|l| l.proxy == proxy && l.positions.binary_search(&pos).is_ok()))
+        if state.listed.contains_key(&proxy) {
+            return Ok(Some(proxy));
+        }
+        let target = |p: ObjId| match self.heap.object(p).map(|o| &o.class) {
+            Some(Class::Proxy(d)) => d.target,
+            _ => None,
+        };
+        let Some(own) = target(proxy) else { return Ok(None) };
+        Ok(candidate.filter(|&p| target(p) == Some(own)))
     }
 
     // ---- calls ----
@@ -3759,6 +3906,7 @@ impl Interp {
     /// the stack.
     pub(crate) fn enter_function(&mut self, entry: Entry, construct: Option<ObjId>, boundary: bool) -> JsResult<()> {
         let Entry { callee, code, env, this, args, new_target } = entry;
+        let code_is_async = code.is_async;
         self.check_frame_room()?;
         let params = code.params.iter().chain(&code.pattern_names).fold(0usize, |total, p| total.saturating_add(binding_bytes(p.len())));
         // An arrow function reads the `arguments` object of the function around it.
@@ -3820,6 +3968,8 @@ impl Interp {
                 completion: Value::Undefined,
                 boundary,
                 generator: None,
+                async_promise: None,
+                annex_off: AnnexOff::new(),
                 chained: false,
                 pending_module: false,
             });
@@ -3827,7 +3977,16 @@ impl Interp {
         };
         let r = enter();
         self.temp_roots.truncate(mark);
-        r
+        r?;
+        // An async function's call makes its promise first thing (section 25.5.5.2); the frame
+        // keeps what the function holds reachable while it is made.
+        if code_is_async && let Err(e) = self.start_async_call() {
+            if let Some(frame) = self.frames.pop() {
+                self.stack.truncate(frame.base);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Declaration binding instantiation for function code (section 10.5). Each parameter and
@@ -4222,10 +4381,11 @@ impl Interp {
         };
         self.stack.truncate(start);
         self.check_frame_room()?;
-        let env = self.instantiate_pending(&code, env, var_env, true)?;
+        let (env, annex_off) = self.instantiate_pending(&code, env, var_env, true)?;
         self.push_code_frame(code, env, var_env, this, false)?;
-        // The eval code reads `this` the way the code that called it does (section 18.2.1.1).
         let frame = self.frame_mut()?;
+        frame.annex_off = annex_off;
+        // The eval code reads `this` the way the code that called it does (section 18.2.1.1).
         frame.this_in_env = this_in_env;
         frame.new_target = new_target.and_then(|v| v.as_object());
         Ok(())
@@ -4234,7 +4394,7 @@ impl Interp {
     /// [`Self::instantiate_global`] with `code` and its environment `env` kept reachable, and the
     /// code counted against the heap, until its frame holds them: the scopes and functions it
     /// makes can collect.
-    fn instantiate_pending(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<EnvId> {
+    fn instantiate_pending(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, AnnexOff)> {
         let mark = self.temp_envs.len();
         self.temp_envs.push(env);
         self.temp_codes.push(code.clone());
@@ -4260,7 +4420,9 @@ impl Interp {
         r
     }
 
-    /// Declares `code`'s variables and functions and pushes its boundary frame, ready to run.
+    /// Declares `code`'s variables and functions and pushes its boundary frame, ready to run. The
+    /// frame limit and the heap, with a script's `let` and `const` names, are checked before
+    /// anything is declared.
     pub(crate) fn enter_global(&mut self, code: Rc<Code>, is_eval: bool) -> JsResult<()> {
         // A script's `let` and `const` names are counted with its declarations, so none of them
         // is declared unless all of them fit.
@@ -4276,8 +4438,10 @@ impl Interp {
         // The frame limit is checked before anything is declared, so a script that cannot start
         // leaves the global scope as it was.
         self.check_frame_room()?;
-        let env = self.instantiate_pending(&code, env, var_env, is_eval)?;
-        self.push_code_frame(code, env, var_env, Value::Object(global), true)
+        let (env, annex_off) = self.instantiate_pending(&code, env, var_env, is_eval)?;
+        self.push_code_frame(code, env, var_env, Value::Object(global), true)?;
+        self.frame_mut()?.annex_off = annex_off;
+        Ok(())
     }
 
     /// The environment global code runs in: the one that holds the scripts' `let` and `const`
@@ -4286,10 +4450,18 @@ impl Interp {
         self.global_lex
     }
 
-    /// Sets [`Options::es2015`] for the next runs. The first run with it on gives the built-in
-    /// functions their ECMAScript 2015 `name` and `length` ([`crate::builtins::es2015_names`]).
+    /// Sets [`Options::es2015`] for the next runs; turning it off turns [`Options::es2017`] off too.
+    /// The first run with it on gives the built-in functions their ECMAScript 2015 `name` and
+    /// `length` ([`crate::builtins::es2015_names`]).
     pub(crate) fn set_es2015(&mut self, es2015: bool) {
         self.options.es2015 = es2015;
+        self.options.es2017 &= es2015;
+    }
+
+    /// Sets [`Options::es2017`] for the next runs; turning it on turns [`Options::es2015`] on too.
+    pub(crate) fn set_es2017(&mut self, es2017: bool) {
+        self.options.es2017 = es2017;
+        self.options.es2015 |= es2017;
     }
 
     /// Declares a script's top-level `let` and `const` names in the global scope, uninitialized
@@ -4400,6 +4572,8 @@ impl Interp {
             completion: Value::Undefined,
             boundary,
             generator: None,
+            async_promise: None,
+            annex_off: AnnexOff::new(),
             chained: false,
             pending_module: false,
         });
@@ -4417,7 +4591,8 @@ impl Interp {
         let scope = self.global_lex;
         let env = self.heap.alloc_env(Env::Decl { bindings: PropMap::default(), outer: Some(scope) });
         self.temp_envs.push(env);
-        let lex = self.instantiate_global(code, env, env, true)?;
+        // Module code is strict, so no block function needs its variable left alone.
+        let (lex, _annex_off) = self.instantiate_global(code, env, env, true)?;
         self.temp_envs.push(lex);
         Ok((lex, env))
     }
@@ -4529,7 +4704,9 @@ impl Interp {
     /// global scope ([`Self::declare_global_lexical`]). Eval code outside strict mode code is
     /// checked against the `let` and `const` names around it ([`Self::check_eval_vars`]) with the
     /// option on or off, so it also meets the names that earlier runs of a kept realm declared.
-    fn instantiate_global(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<EnvId> {
+    /// Also gives the names of [`Code::annex_vars`] that [`Self::annex_var_declarable`] did not
+    /// declare.
+    fn instantiate_global(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, AnnexOff)> {
         // Strict eval code's own environment is in no frame yet, so it is a root while the
         // declarations reserve heap.
         let mark = self.temp_envs.len();
@@ -4540,7 +4717,7 @@ impl Interp {
     }
 
     /// [`Self::instantiate_global`] with `env` and `var_env` in [`Self::temp_envs`].
-    fn instantiate_global_rooted(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<EnvId> {
+    fn instantiate_global_rooted(&mut self, code: &Rc<Code>, env: EnvId, var_env: EnvId, is_eval: bool) -> JsResult<(EnvId, AnnexOff)> {
         let configurable = if is_eval { CONFIGURABLE } else { 0 };
         if is_eval && !code.strict {
             self.check_eval_vars(code, env, var_env)?;
@@ -4562,7 +4739,8 @@ impl Interp {
         // some of it (a script's names in the global scope were checked with the declarations
         // before they were added). Their environment stays reachable if the check collects.
         self.temp_envs.push(lex);
-        let r = self.reserve_heap(declaration_bytes(code)).and_then(|()| self.declare_global_functions_and_vars(code, lex, var_env, configurable));
+        let r =
+            self.reserve_heap(declaration_bytes(code)).and_then(|()| self.declare_global_functions_and_vars(code, (env, lex), var_env, configurable));
         self.temp_envs.pop();
         if r.is_err() && global_lets {
             // A script that stops before it runs, at a limit, leaves none of its `let` and `const`
@@ -4574,12 +4752,19 @@ impl Interp {
                 }
             }
         }
-        r.map(|()| lex)
+        r.map(|annex_off| (lex, annex_off))
     }
 
     /// Declares the functions and variables of global or eval code for
-    /// [`Self::instantiate_global_rooted`], each taking a unit of fuel.
-    fn declare_global_functions_and_vars(&mut self, code: &Rc<Code>, lex: EnvId, var_env: EnvId, configurable: u8) -> JsResult<()> {
+    /// [`Self::instantiate_global_rooted`], each taking a unit of fuel, and gives the names of
+    /// [`Code::annex_vars`] that [`Self::annex_var_declarable`] did not declare.
+    fn declare_global_functions_and_vars(
+        &mut self,
+        code: &Rc<Code>,
+        (env, lex): (EnvId, EnvId),
+        var_env: EnvId,
+        configurable: u8,
+    ) -> JsResult<AnnexOff> {
         // Functions close over the code's own environment with ES2015's scoping, and over its
         // variable environment otherwise (ECMA-262 5.1 section 13). When that is the global
         // object's, they close over the global scope inside it, which also holds the scripts'
@@ -4610,7 +4795,55 @@ impl Interp {
             self.declare(var_env, v, None, configurable)?;
             self.note_global_var(on_global, v)?;
         }
-        Ok(())
+        let mut annex_off = AnnexOff::new();
+        for v in &code.annex_vars {
+            self.use_fuel()?;
+            if !self.annex_var_declarable(v, env, var_env)? {
+                annex_off.insert(v.clone());
+                continue;
+            }
+            self.declare(var_env, v, None, configurable)?;
+            if on_global {
+                self.global_vars.insert(v.clone());
+            }
+        }
+        Ok(annex_off)
+    }
+
+    /// A block function's variable in script or eval code can be declared (Annex B.3.3.2 and
+    /// B.3.3.3, <https://tc39.es/ecma262/#sec-web-compat-globaldeclarationinstantiation>): no
+    /// `let`, `const` or block function from `env` out to `var_env` has the name, a `catch`
+    /// parameter does not count, no parameter has the name when the code is in a default
+    /// parameter's value (B.3.2.3), and on the global object the name is its own property or the
+    /// object is extensible. Each environment passed takes a unit of fuel.
+    fn annex_var_declarable(&mut self, name: &Key, env: EnvId, var_env: EnvId) -> JsResult<bool> {
+        let mut cur = Some(env).filter(|&e| e != var_env);
+        while let Some(e) = cur {
+            self.use_fuel()?;
+            cur = match self.heap.env(e) {
+                Some(Env::Decl { bindings, outer }) => {
+                    if bindings.get(name).is_some_and(|b| b.lexical) {
+                        return Ok(false);
+                    }
+                    *outer
+                }
+                Some(Env::Obj { outer, .. }) => *outer,
+                None => return internal("environment out of range"),
+            }
+            .filter(|&o| o != var_env);
+        }
+        if var_env != self.global_env {
+            // Eval code in a default parameter's value declares into the parameters' environment,
+            // where the parameters are lexical bindings.
+            self.use_fuel()?;
+            return match self.heap.env(var_env) {
+                Some(Env::Decl { bindings, .. }) => Ok(!bindings.get(name).is_some_and(|b| b.lexical)),
+                Some(Env::Obj { .. }) => Ok(true),
+                None => internal("environment out of range"),
+            };
+        }
+        let global = self.global;
+        Ok(self.get_own_property(global, name)?.is_some() || self.object(global)?.extensible)
     }
 
     /// Adds `name`, which global code just declared, to [`Self::global_vars`] when `on_global`

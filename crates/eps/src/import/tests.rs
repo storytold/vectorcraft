@@ -208,6 +208,19 @@ fn arrays_and_dictionaries_holding_themselves_are_freed() {
     }
 }
 
+/// Whether PNG `png` stores its pixels at the fastest level a zlib header names (RFC 1950 §2.2,
+/// FLEVEL 0).
+pub(super) fn fastest_png(png: &[u8]) -> bool {
+    let mut at = 8;
+    while let (Some(len), Some(kind)) = (png.get(at..at + 4), png.get(at + 4..at + 8)) {
+        if kind == b"IDAT" {
+            return png.get(at + 9).is_some_and(|flg| flg >> 6 == 0);
+        }
+        at += 12 + u32::from_be_bytes(len.try_into().unwrap()) as usize;
+    }
+    panic!("a PNG with image data: {png:?}");
+}
+
 /// The objects of the document's layer.
 pub(super) fn objects(d: &Document) -> Vec<Arc<Node>> {
     d.layers[0].children().unwrap().clone()
@@ -1048,6 +1061,20 @@ fn clipsave_and_cliprestore_bring_the_clip_back() {
     assert!(matches!(o[0].kind, NodeKind::Path { .. }), "{:?}", o[0].kind);
 }
 
+/// `clipsave` and `gsave` each keep up to 1,000 saved states. One more is a limit error: the
+/// square drawn before it stays, and the one after it is left out.
+#[test]
+fn clipsave_and_gsave_stop_at_a_thousand_saved_states() {
+    for (op, why) in [("clipsave", "too many saved clips"), ("gsave", "too many saved graphics states")] {
+        let r = read(&format!("0 0 10 10 rectfill 1000 {{ {op} }} repeat 20 20 10 10 rectfill"));
+        assert_eq!(objects(&r.document).len(), 2, "{op}: {:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w.contains(why)), "{op}: {:?}", r.warnings);
+        let r = read(&format!("0 0 10 10 rectfill 1001 {{ {op} }} repeat 20 20 10 10 rectfill"));
+        assert_eq!(objects(&r.document).len(), 1, "{op}: {:?}", r.warnings);
+        assert!(r.warnings.first().is_some_and(|w| w.contains(why)), "{op}: {:?}", r.warnings);
+    }
+}
+
 #[test]
 fn languagelevel_is_an_integer_and_runs() {
     // #234.
@@ -1084,6 +1111,25 @@ fn intervals_share_their_arrays_and_strings() {
         "/stk 10 array def /lev 3 array def 1 2 3 count dup lev exch 0 exch put stk exch 0 exch getinterval astore pop \
          clear stk 0 lev 0 get getinterval aload pop add add 6 eq",
     );
+}
+
+/// `cvs` writes the text of each kind of object (PLRM 3rd ed., `cvs`): a real keeps a decimal
+/// point, booleans, names and operators their names, other objects `--nostringval--`. `cvrs`
+/// writes a number in a radix from 2 to 36 with uppercase digits, a negative one as its 32-bit
+/// two's complement, and refuses any other radix.
+#[test]
+fn cvs_and_cvrs_write_the_text_of_each_kind() {
+    check("/s 16 string def 3.0 s cvs (3.0) eq");
+    check("/s 16 string def 2.5 s cvs (2.5) eq");
+    check("/s 16 string def true s cvs (true) eq");
+    check("/s 16 string def /abc s cvs (abc) eq");
+    check("/s 16 string def /add load s cvs (add) eq");
+    check("/s 16 string def [1] s cvs (--nostringval--) eq");
+    check("/s 16 string def 255 16 s cvrs (FF) eq");
+    check("/s 16 string def 10 2 s cvrs (1010) eq");
+    check("/s 16 string def 0 2 s cvrs (0) eq");
+    check("/s 16 string def -1 16 s cvrs (FFFFFFFF) eq");
+    check("/s 16 string def { 10 1 s cvrs } stopped { 10 37 s cvrs } stopped and");
 }
 
 #[test]
