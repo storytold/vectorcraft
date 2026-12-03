@@ -63,7 +63,7 @@ static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| sections(&Lists::default())
 const PLACED: &str = "tileOrigin.placed";
 
 /// The fields that aren't print settings.
-const NOT_SETTINGS: [&str; 1] = ["directPdf"];
+const NOT_SETTINGS: [&str; 3] = ["directPdf", "driverColor", "driverDuplex"];
 
 /// The Printer list's entries besides the system's printers; `PDF_FILE` is the destination that
 /// saves the job as a PDF.
