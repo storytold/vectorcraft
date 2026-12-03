@@ -789,10 +789,11 @@ fn art_index(h: &Host, a: &[Data], kind: Kind) -> Answer {
 /// `removeAll()`: deletes every object the collection lists (those inside another listed one go
 /// with it) in one command. A hidden or locked one, one in a hidden or locked layer or group, or
 /// one on a locked artboard stops it before anything is deleted, as the document's
-/// `pageItems.removeAll()` is stopped.
+/// `pageItems.removeAll()` is stopped, and so does an image the deletion would leave first in an
+/// ordinary group named as a tracing.
 fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
     let (doc, c) = art_scope(h, arg(a, 0), kind.class())?;
-    let (ids, refused, on_locked, masks) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, masks, tracing) = with_doc(h, doc, |_, st| {
         let all = art_list(h, st, kind, c)?;
         let d = &st.doc;
         let listed: std::collections::HashSet<NodeId> = all.iter().copied().collect();
@@ -817,7 +818,12 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
             .map(|i| i.0)
             .take(20)
             .collect();
-        Ok::<_, HostError>((ids, refused, on_locked, masks))
+        // An image left first in an ordinary group named as a tracing would make that group one.
+        let parents: std::collections::HashSet<NodeId> = ids.iter().filter_map(|i| d.parent_of(*i)).filter(|p| !going.contains(p)).collect();
+        let tracing = parents.into_iter().filter(|p| super::named_as_tracing(d, *p)).any(|p| {
+            d.children(Some(p)).and_then(|c| c.iter().find(|n| !going.contains(&n.id))).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)))
+        });
+        Ok::<_, HostError>((ids, refused, on_locked, masks, tracing))
     })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -832,6 +838,9 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
         return Err(HostError::Error(format!(
             "cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}"
         )));
+    }
+    if tracing {
+        return Err(HostError::Error(super::NOT_A_TRACING.into()));
     }
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "keepEmpty": true})))?;
