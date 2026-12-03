@@ -353,16 +353,17 @@ fn fresh_canvas(old: &web_sys::HtmlCanvasElement) -> Result<web_sys::HtmlCanvasE
 /// (if still here) lets go of its recovery copies so the reloaded page offers them at once, and
 /// the page says what to do.
 fn give_up(app: Option<VectorcraftApp>, kept: bool, bridge: Option<&crate::host::Bridge>) {
+    // Recovery is let go first, so a host that reloads on hearing `failed` finds the copies free.
+    if let Some(mut app) = app {
+        recovery::leave(&mut app.session);
+    }
     if let Some(bridge) = bridge {
         // The host hears what the page says: whether a reload gets the unsaved changes back.
         bridge.post_failed(if kept {
-            "The graphics were lost and couldn't be restarted. Unsaved changes are kept in this browser: reloading the page gets them back."
+            "The graphics were lost and couldn't be restarted. Any unsaved changes are kept in this browser: reloading the page gets them back."
         } else {
             "The graphics were lost and couldn't be restarted. Changes not saved yet may be lost."
         });
-    }
-    if let Some(mut app) = app {
-        recovery::leave(&mut app.session);
     }
     if let Some(canvas) = element(CANVAS_ID) {
         canvas.remove();

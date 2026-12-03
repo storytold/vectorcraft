@@ -160,10 +160,13 @@ mod bridge {
             }
             let (Some(name), FileData::Bytes(array)) = (name, data) else { return };
             // Copied before the inbox is locked: the lock is never held across a call into the page.
-            // Exactly the length the size check passed (at most MAX_OPEN_BYTES), whatever the view
-            // reports by the time it is copied.
+            // Never more than the size check passed (at most MAX_OPEN_BYTES): a view that grew since
+            // is copied only up to it. The view is built on the buffer itself, not by the host's
+            // object (`subarray` would use its constructor).
             let len = size as usize;
-            let Some(bytes) = super::copied(len, |into| array.subarray(0, len as u32).copy_to(into)) else {
+            let copy =
+                |into: &mut [u8]| js_sys::Uint8Array::new_with_byte_offset_and_length(&array.buffer(), array.byte_offset(), len as u32).copy_to(into);
+            let Some(bytes) = super::copied(len, copy) else {
                 let why = format!("{name}: VectorCraft hasn't the memory for its {size} bytes");
                 log::warn!("vectorcraft-web: {why}");
                 self.post_failed(&why);
