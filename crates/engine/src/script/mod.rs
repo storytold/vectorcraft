@@ -864,10 +864,9 @@ struct Host {
     /// view keeps that index while the run goes on, so the steps `app.doScript` plays act on it.
     active_artboards: Vec<(u64, usize)>,
     /// The artboards the Artboard tool had selected in the active document as the run starts (two or
-    /// more), by artboard id, with that document's uid. The run gives the tool fresh state, which
-    /// drops them, so the steps `app.doScript` plays read them here, at the indices those artboards
-    /// have when each step runs.
-    artboard_picks: Option<(u64, Vec<u32>)>,
+    /// more), with that document's uid. The run gives the tool fresh state, which drops them, so the
+    /// steps `app.doScript` plays read them here.
+    artboard_picks: Option<(u64, Vec<usize>)>,
     /// The documents open when the run began as the person last left them, each with its own file
     /// and the file it was read from ([`crate::DocState::as_person_left`],
     /// [`crate::cmd::links::LinkBase::of_files`]), until the run's first command takes the files
@@ -2297,10 +2296,7 @@ impl Session {
         }
         // The Artboard tool's selection, which the fresh tool state below drops.
         let picks = cmd::artboard_tool_picks(self);
-        let artboard_picks = self
-            .active()
-            .filter(|_| !picks.is_empty())
-            .map(|d| (d.uid, picks.iter().filter_map(|i| d.doc.artboards.get(*i).map(|ab| ab.id)).collect()));
+        let artboard_picks = self.active().filter(|_| !picks.is_empty()).map(|d| (d.uid, picks));
         self.reset_tool();
         let open: Vec<u64> = self.docs.iter().map(|d| d.uid).collect();
         self.script_high_water.retain(|uid, _| open.contains(uid));
@@ -2435,7 +2431,7 @@ impl Session {
             eval_strict: Cell::new(None),
             dollar: dollar::RunState::new(&request.locale),
             args: RefCell::new((Data::Undefined, 0)),
-            dom: dom::State::new(heap_bytes, self.documents()),
+            dom: dom::State::new(self.documents(), heap_bytes),
             actions: request.actions,
             active_artboards: self.docs.iter().map(|d| (d.uid, dom::active_artboard(d))).collect(),
             artboard_picks,
@@ -2757,8 +2753,8 @@ impl Session {
             "hostCalls": host.calls.get(),
         });
         host.more_written(&mut report);
-        if let Some(boards) = dom::layers::active_artboards(&host.dom.active_artboards.borrow(), &host.dom.boards_at_start.borrow(), self.documents())
-        {
+        let start: Vec<(u64, usize)> = host.dom.boards_at_start.iter().chain(host.dom.boards_chosen_in_new.borrow().iter()).copied().collect();
+        if let Some(boards) = dom::layers::active_artboards(&host.dom.active_artboards.borrow(), &start, self.documents()) {
             report["activeArtboards"] = boards;
         }
         // The run ran a Copy or Cut, and the clipboard still holds what one put there.

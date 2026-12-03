@@ -27,11 +27,6 @@ use vectorcraft_js::{Data, HostError, HostMember};
 
 use super::{Host, Link, command, current, refused_to_scripts};
 
-/// Each open document's uid with the artboard index a run plays on.
-type ActiveBoards = Vec<(u64, usize)>;
-/// A document's uid with the indices of the artboards the Artboard tool holds.
-type BoardPicks = Option<(u64, Vec<usize>)>;
-
 /// The most actions a run's request may carry.
 pub const MAX_ACTIONS: usize = 4096;
 /// The most steps one action may have, after a `command.batch` step gives its own steps.
@@ -258,31 +253,17 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         h.charge_call(16 + s.id.len() as u64 + s.bytes)?;
         // Saved steps run as they run in the Actions panel: keys their commands no longer read are
         // passed over.
-        // A document whose active artboard the run set with `setActiveArtboardIndex` plays on that
-        // artboard, and the Artboard tool's selection as the run started no longer holds for it. One
-        // where `artboards.add` or `artboards.insert` moved the active artboard to another index plays
-        // on that artboard at its new index. The Artboard tool's selection is the artboards it held,
-        // at the indices they have now.
-        let (active, picks): (ActiveBoards, BoardPicks) = {
-            let moved = h.dom.active_artboards.borrow();
-            let shifted = h.dom.boards_shifted.borrow();
-            let session = h.session.borrow();
-            let doc = |uid: u64| session.documents().iter().find(|d| d.uid == uid);
-            let active = h
-                .active_artboards
-                .iter()
-                .map(|&(uid, i)| match doc(uid) {
-                    Some(st) if moved.contains(&uid) || shifted.contains(&uid) => (uid, super::dom::active_artboard(st)),
-                    _ => (uid, i),
-                })
-                .collect();
-            let picks = h.artboard_picks.as_ref().filter(|(uid, _)| !moved.contains(uid)).map(|(uid, ids)| {
-                let at = doc(*uid).map(|st| ids.iter().filter_map(|id| st.doc.artboards.iter().position(|ab| ab.id == *id)).collect());
-                (*uid, at.unwrap_or_default())
-            });
-            (active, picks)
+        // A document whose active artboard the script chose uses that choice, not the one the run
+        // started with.
+        let chosen = h.session.borrow().active().and_then(|st| {
+            h.dom.chosen_artboards.borrow().iter().find(|(uid, reverts)| *uid == st.uid && *reverts == st.reverts)?;
+            Some((st.uid, super::dom::active_artboard(st)))
+        });
+        let active = match &chosen {
+            Some(chosen) => std::slice::from_ref(chosen),
+            None => h.active_artboards.as_slice(),
         };
-        let start = Start { active: &active, picks: picks.as_ref(), batch: s.artboard };
+        let start = Start { active, picks: h.artboard_picks.as_ref(), batch: s.artboard };
         let params = on_active_artboard(&h.session.borrow(), &start, &s.id, &s.params);
         let outer = h.session.borrow_mut().set_replaying(true);
         let r = command(h, &s.id, &params);

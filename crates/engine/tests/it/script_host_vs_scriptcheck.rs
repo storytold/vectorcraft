@@ -158,7 +158,7 @@ const INSIDE: &[(&str, &str)] = &[
          textFrames= toString typename visible visible= zOrder zOrderPosition",
     ),
     ("Layers.", "prototype"),
-    ("Layers.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Layers.prototype.", "add constructor getByName index length parent removeAll toString typename"),
     ("GroupItem.", "prototype"),
     (
         "GroupItem.prototype.",
@@ -166,22 +166,22 @@ const INSIDE: &[(&str, &str)] = &[
          rasterItems rasterItems= symbolItems symbolItems= textFrames textFrames=",
     ),
     ("GroupItems.", "prototype"),
-    ("GroupItems.prototype.", "add constructor createFromFile createFromFile= getByName index length parent removeAll typename"),
+    ("GroupItems.prototype.", "add constructor createFromFile createFromFile= getByName index length parent removeAll toString typename"),
     ("CompoundPathItem.", "prototype"),
     ("CompoundPathItem.prototype.", "constructor pathItems"),
     ("CompoundPathItems.", "prototype"),
-    ("CompoundPathItems.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("CompoundPathItems.prototype.", "add constructor getByName index length parent removeAll toString typename"),
     ("Artboard.", "prototype"),
     (
         "Artboard.prototype.",
         "artboardRect artboardRect= constructor name name= parent remove rulerOrigin rulerOrigin= rulerPAR rulerPAR= \
-         showCenter showCenter= showCrossHairs showCrossHairs= showSafeAreas showSafeAreas= typename",
+         showCenter showCenter= showCrossHairs showCrossHairs= showSafeAreas showSafeAreas= toString typename",
     ),
     ("Artboards.", "prototype"),
     (
         "Artboards.prototype.",
         "add constructor getActiveArtboardIndex getByName index insert length parent remove setActiveArtboardIndex \
-         typename",
+         toString typename",
     ),
     ("PageItems.", "prototype"),
     ("PageItems.prototype.", "constructor getByName index length parent removeAll toString typename"),
@@ -564,11 +564,10 @@ const INSIDE: &[(&str, &str)] = &[
 ];
 
 /// The classes the host adds with nothing but a prototype and its constructor: the page item types
-/// other than `CompoundPathItem`, `GroupItem`, `PathItem`, `PlacedItem` and `RasterItem`, the color
-/// classes, and the save and export option classes.
+/// that have no members of their own, the color classes, and the save and export option classes.
 const BARE_CLASSES: &str = "BlendItem CMYKColor EnvelopeItem GradientColor GraphItem GrayColor IntertwineItem LabColor \
-     MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor SymbolItem cmykColor EPSSaveOptions \
-     ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions";
+     MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor SymbolItem cmykColor \
+     EPSSaveOptions ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions";
 
 /// The name the checker does not read, which also stands for its members: `vc` is VectorCraft's
 /// own API, and what `vc.run` does depends on the command it runs.

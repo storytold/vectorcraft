@@ -396,41 +396,33 @@ pub(super) fn doc_path_items(h: &super::Host, a: &[Data]) -> Answer {
     Ok(host_ref("PathItems", &[float(h.run), float(doc.uid)]))
 }
 
-/// The document of a document's `PathItems`. The `PathItems` of a compound path are read through
-/// [`super::layers`], and they make no paths: each method that would make one throws.
 fn items_doc(h: &super::Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
-    if super::layers::is_scoped_paths(a) {
-        return Err(HostError::Error("a compound path's pathItems cannot make paths".into()));
+    if super::layers::is_scoped(a, "PathItems") {
+        return Err(HostError::Error("creating paths in a compound path is not available yet; move a path into it".into()));
     }
     doc_of(h, arg(a, 0), "PathItems")
 }
 
 /// `typename` of the paths of a document that is still open.
 fn items_typename(h: &super::Host, a: &[Data]) -> Answer {
-    if super::layers::is_scoped_paths(a) {
-        return super::layers::paths_typename(h, a);
+    if super::layers::is_scoped(a, "PathItems") {
+        return super::layers::scoped_typename(h, a);
     }
     items_doc(h, a)?;
     Ok(Data::String("PathItems".into()))
 }
 
-/// `toString()`: `[PathItems]`, a document's or a compound path's.
-fn items_to_string(h: &super::Host, a: &[Data]) -> Answer {
-    items_typename(h, a)?;
-    Ok(Data::String("[PathItems]".into()))
-}
-
 fn items_length(h: &super::Host, a: &[Data]) -> Answer {
-    if super::layers::is_scoped_paths(a) {
-        return super::layers::paths_length(h, a);
+    if super::layers::is_scoped(a, "PathItems") {
+        return super::layers::scoped_length(h, a);
     }
     let doc = items_doc(h, a)?;
     Ok(num(float(with_doc(h, doc, |_, st| path_items(h, st).map(|ids| ids.len()))? as u64)))
 }
 
 fn items_parent(h: &super::Host, a: &[Data]) -> Answer {
-    if super::layers::is_scoped_paths(a) {
-        return super::layers::paths_parent(h, a);
+    if super::layers::is_scoped(a, "PathItems") {
+        return super::layers::scoped_parent(h, a);
     }
     let doc = items_doc(h, a)?;
     Ok(host_ref("Document", &[float(h.run), float(doc.uid)]))
@@ -440,8 +432,8 @@ fn items_parent(h: &super::Host, a: &[Data]) -> Answer {
 /// number but not an array index, such as `-1` or `1.5`, reaches the indexer as a number and is
 /// looked up as that name, giving `undefined` when no path has it.
 fn items_at(h: &super::Host, a: &[Data]) -> Answer {
-    if super::layers::is_scoped_paths(a) {
-        return super::layers::paths_at(h, a);
+    if super::layers::is_scoped(a, "PathItems") {
+        return super::layers::scoped_at(h, a);
     }
     let doc = items_doc(h, a)?;
     match arg(a, 1) {
@@ -466,8 +458,8 @@ fn item_at(h: &super::Host, doc: Doc, i: usize) -> Answer {
 }
 
 fn items_by_name(h: &super::Host, a: &[Data]) -> Answer {
-    if super::layers::is_scoped_paths(a) {
-        return super::layers::paths_by_name(h, a);
+    if super::layers::is_scoped(a, "PathItems") {
+        return super::layers::scoped_by_name(h, a);
     }
     let doc = items_doc(h, a)?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
@@ -485,8 +477,8 @@ fn items_named(h: &super::Host, doc: Doc, name: &str) -> Answer {
 }
 
 fn items_index(h: &super::Host, a: &[Data]) -> Answer {
-    if super::layers::is_scoped_paths(a) {
-        return super::layers::paths_index(h, a);
+    if super::layers::is_scoped(a, "PathItems") {
+        return super::layers::scoped_index(h, a);
     }
     match arg(a, 1) {
         Data::String(_) => items_by_name(h, a),
@@ -505,8 +497,8 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
 /// path, one in a hidden or locked layer or group, or one on a locked artboard stops it before
 /// anything is deleted, as `PageItems.removeAll()` does.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
-    if super::layers::is_scoped_paths(a) {
-        return super::layers::paths_remove_all(h, a);
+    if super::layers::is_scoped(a, "PathItems") {
+        return super::layers::scoped_remove_all(h, a);
     }
     let doc = items_doc(h, a)?;
     let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
@@ -1845,9 +1837,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             None,
             named(vec![
                 ("typename", get(l, items_typename), typed("string")),
-                ("toString", method(l, items_to_string), returns("string", &[])),
+                ("toString", super::class_text("PathItems"), returns("string", &[])),
                 ("length", get(l, items_length), typed("number")),
-                ("parent", get(l, items_parent), typed("Document")),
+                ("parent", get(l, items_parent), typed("*")),
                 ("index", method(l, items_index), returns("PathItem", &[("itemKey", "*")])),
                 ("getByName", method(l, items_by_name), returns("PathItem", &[("name", "string")])),
                 ("removeAll", method(l, items_remove_all), returns("undefined", &[])),

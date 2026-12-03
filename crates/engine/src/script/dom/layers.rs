@@ -11,20 +11,21 @@
 //! one after others are added, moved or removed, and throws once it is gone.
 //!
 //! VectorCraft's own rules, which the help pages do not state:
-//! - `layers` lists layers top first, as the Layers panel shows them; `groupItems`,
-//!   `compoundPathItems` and a layer's or group's `pageItems` list art topmost first,
-//!   as the document's `pageItems` does. The document's `groupItems` and `compoundPathItems` hold every group or
-//!   compound path at any depth; a layer's or group's hold the ones directly in it.
+//! - `layers` lists layers top first, as the Layers panel shows them. A layer's or group's
+//!   `pageItems`, `groupItems` and `compoundPathItems`, and a compound path's `pathItems`, list the
+//!   objects directly in it, topmost first. The document's `groupItems` and `compoundPathItems`
+//!   hold every group or compound path at any depth, in the order of the document's `pageItems`.
 //! - `layers.add()` on the document makes a layer above every top-level layer; on a layer it makes
 //!   a sublayer on top of that layer's contents. The new layer becomes the current one.
 //! - `locked` true means the layer is locked.
 //! - `clipped = true` makes the group's topmost object, which must be a path, a compound path or
 //!   type, its clipping path, as the Layers panel's clipping mask button does; `false` releases it.
-//! - A layer's `color` is an object `{red, green, blue}` with values from 0 to 255.
-//! - `CompoundPathItems.add()` throws: a compound path holds at least one path.
+//! - A layer's `color` is an `RGBColor` object with values from 0 to 255.
+//! - `CompoundPathItems.add()` makes an empty compound path. The first path a script moves into it
+//!   gives it its paint, as Make Compound Path takes the paint of a path it joins.
 //! - `artboards.add` and `artboards.insert` stop at [`super::MAX_ARTBOARDS`] artboards in a
-//!   document, the limit `Documents.add` uses. Artboard names are unique: a name another artboard
-//!   has throws.
+//!   document, the limit `Documents.add` uses. Two artboards may have the same name.
+//! - A layer's or artboard's `name` takes a number or a boolean as `String()` writes it.
 //! - `Artboard.rulerOrigin` is `[x, y]` from the artboard's top-left corner with Y down; with global
 //!   rulers, setting it moves the document's zero point.
 //! - `setActiveArtboardIndex` changes the view's active artboard: no undo step, and the run's report
@@ -32,8 +33,6 @@
 //!   active artboard has another index at the end of the run, because artboards were inserted,
 //!   removed or reordered before it.
 
-use std::cell::OnceCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -42,9 +41,9 @@ use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, host_ref, host_ref_
 
 use super::{
     Answer, Described, Doc, Item, MAX_LISTED, MAX_TEXT_BYTES, NOT_FOUND, ON_LOCKED_ARTBOARD, Placement, STALE_DOCUMENT, STALE_ITEM, active_artboard,
-    arg, boolean, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_parts, item_of, item_ref, later,
-    method, named, node_of, num, number, on_doc, on_doc_layer, page_items, placement_of, position, probing, property, returns, text, typed, typename,
-    whole, with_doc,
+    arg, boolean, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, id_parts, item_of, item_ref,
+    later, method, named, named_text, node_of, num, number, on_doc, on_doc_layer, page_items, placement_of, probing, property, reported_opacity,
+    returns, text, typed, typename, whole, with_doc,
 };
 use crate::script::{Host, Link};
 use crate::{DocState, Document, NodeId, NodeKind};
@@ -67,7 +66,7 @@ enum Kind {
     Group,
     /// Compound paths (`CompoundPathItem`).
     Compound,
-    /// Paths (`PathItem`): the `pathItems` of a compound path.
+    /// Paths (`PathItem`).
     Path,
 }
 
@@ -109,7 +108,11 @@ pub(super) fn layer_of(h: &Host, d: &Data) -> Result<(Doc, NodeId)> {
     if handle.len() != 5 {
         return Err(type_error("Layer"));
     }
-    let (doc, id) = node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_LAYER.into()))?;
+    // A layer read before File › Revert is stale like the page items read with it.
+    let (doc, id) = node_of(h, &handle).ok_or_else(|| {
+        let reverted = matches!(handle.as_slice(), [run, uid, ..] if find_doc(h, *run, *uid).is_some());
+        HostError::Error(if reverted { STALE_ITEM } else { STALE_LAYER }.into())
+    })?;
     let ok = with_doc(h, doc, |_, st| st.doc.node(id).is_some_and(crate::doc::Node::is_layer));
     if !ok {
         return Err(HostError::Error(STALE_LAYER.into()));
@@ -122,15 +125,13 @@ fn this_layer(h: &Host, a: &[Data]) -> Result<(Doc, NodeId)> {
 }
 
 fn layer_ref(h: &Host, uid: u64, id: NodeId) -> Data {
-    host_ref("Layer", &held_handle(h, uid, id))
+    host_ref("Layer", &layer_handle(h, uid, id))
 }
 
-/// The handle of the node `id` of the document `uid`, with the document's
-/// [`crate::DocState::reverts`] as [`super::node_handle`] gives it, so the handle throws after File › Revert.
-fn held_handle(h: &Host, uid: u64, id: NodeId) -> [f64; 5] {
+/// The handle of layer `id` of the document with uid `uid`, as `item_ref` gives it.
+fn layer_handle(h: &Host, uid: u64, id: NodeId) -> [f64; 5] {
     let [high, low] = id_parts(id);
-    let reverts = h.session.borrow().documents().iter().find(|d| d.uid == uid).map_or(0, |d| d.reverts);
-    [float(h.run), float(uid), high, low, float(reverts)]
+    [float(h.run), float(uid), high, low, float(reverts_of(h, uid))]
 }
 
 /// Reads the layer `this` names with `f`.
@@ -168,15 +169,26 @@ fn layer_name(h: &Host, a: &[Data]) -> Answer {
     read_layer(h, a, |_, n| Ok(text(n.name.clone().unwrap_or_default())))
 }
 
+/// A name a script assigns: a string, or a number or boolean as `String()` writes it.
+fn name_text(d: &Data) -> Result<String> {
+    match d {
+        Data::String(s) => Ok(s.clone()),
+        Data::Number(n) => Ok(vectorcraft_js::number_to_string(*n)),
+        Data::Bool(b) => Ok(b.to_string()),
+        _ => Err(HostError::Type("name must be a string".into())),
+    }
+}
+
 fn layer_set_name(h: &Host, a: &[Data]) -> Answer {
-    let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("name must be a string".into())) };
+    let name = name_text(arg(a, 1))?;
     if name.trim().is_empty() {
         return Err(HostError::Range("a layer's name cannot be empty".into()));
     }
     if name.chars().count() > MAX_LAYER_NAME {
         return Err(HostError::Range(format!("a layer's name has at most {MAX_LAYER_NAME} characters")));
     }
-    set_layer(h, a, "layer.setProps", |n| n.name.as_deref() == Some(name.as_str()), json!({"name": name}))
+    let params = json!({"name": &name});
+    set_layer(h, a, "layer.setProps", |n| n.name.as_deref() == Some(name.as_str()), params)
 }
 
 fn layer_visible(h: &Host, a: &[Data]) -> Answer {
@@ -225,7 +237,7 @@ fn layer_set_dim(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn layer_opacity(h: &Host, a: &[Data]) -> Answer {
-    read_layer(h, a, |_, n| Ok(num((f64::from(n.opacity) * 100.0 * 1e4).round() / 1e4)))
+    read_layer(h, a, |_, n| Ok(num(reported_opacity(n.opacity))))
 }
 
 fn layer_set_opacity(h: &Host, a: &[Data]) -> Answer {
@@ -233,15 +245,13 @@ fn layer_set_opacity(h: &Host, a: &[Data]) -> Answer {
     if !(0.0..=100.0).contains(&v) {
         return Err(HostError::Range("opacity must be from 0 to 100".into()));
     }
-    // Only the exact number the getter reports counts as the same opacity, as for a page item.
-    set_layer(h, a, "object.setProps", |n| (f64::from(n.opacity) * 100.0 * 1e4).round() / 1e4 == v, json!({"opacity": v}))
+    set_layer(h, a, "object.setProps", |n| reported_opacity(n.opacity) == v, json!({"opacity": v}))
 }
 
 fn layer_color(h: &Host, a: &[Data]) -> Answer {
     read_layer(h, a, |_, n| {
         let [r, g, b] = layer_flags(n).3.rgb();
-        let item = |k: &str, v: u8| (k.to_string(), num(f64::from(v)));
-        Ok(Data::Object(vec![item("red", r), item("green", g), item("blue", b)]))
+        Ok(super::colors::color_object("RGBColor", &[("red", f64::from(r)), ("green", f64::from(g)), ("blue", f64::from(b))]))
     })
 }
 
@@ -274,24 +284,21 @@ fn layer_typename(h: &Host, a: &[Data]) -> Answer {
     Ok(text("Layer"))
 }
 
-/// `toString()`: `[Layer name]`, `[Layer ]` for a layer with no name.
 fn layer_to_string(h: &Host, a: &[Data]) -> Answer {
-    super::named_text("Layer", layer_name(h, a))
+    named_text("Layer", layer_name(h, a))
 }
 
 /// The layer's place among the layers beside it, from 1 at the bottom. Art beside a sublayer is
-/// not counted. The list of the layers beside it and each one's place in it are kept as
-/// [`layers_listed`] keeps the list, so a loop over the layers reads them once.
+/// not counted.
 fn layer_z_position(h: &Host, a: &[Data]) -> Answer {
     let (doc, id) = this_layer(h, a)?;
     let at = with_doc(h, doc, |_, st| {
-        let (list, places) = layers_kept(h, st, st.doc.parent_of(id))?;
-        let places = places.get_or_init(|| {
-            #[cfg(test)]
-            super::LAYER_SCANS.with(|c| c.set(c.get() + list.len() as u64));
-            list.iter().enumerate().map(|(i, l)| (*l, i)).collect()
-        });
-        Ok::<_, HostError>(places.get(&id).map(|i| list.len() - i))
+        let parent = st.doc.parent_of(id);
+        let count = parent.map_or(st.doc.layers.len(), |p| st.doc.children(Some(p)).map_or(0, Vec::len));
+        h.charge_call(count as u64)?;
+        let list = layer_list(&st.doc, parent);
+        h.charge_call(list.len() as u64)?;
+        Ok::<_, HostError>(list.iter().position(|l| *l == id).map(|i| list.len() - i))
     })?;
     at.map(|i| num(float(i as u64))).ok_or_else(|| HostError::Error(STALE_LAYER.into()))
 }
@@ -301,35 +308,59 @@ fn layer_has_selected(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Bool(with_doc(h, doc, |_, st| st.selection.objects.iter().any(|o| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id))))))
 }
 
+/// Collects visible, unlocked art through non-template sublayers, bottom first, and counts every
+/// child visited, including skipped children.
+fn collect_editable_art(n: &crate::doc::Node, out: &mut Vec<NodeId>) -> u64 {
+    let mut count = 0;
+    for child in n.children().into_iter().flatten() {
+        count += 1;
+        if child.is_ruler_guide() || !child.visible || child.locked || child.is_template() {
+            continue;
+        }
+        if child.is_layer() {
+            count += collect_editable_art(child, out);
+        } else {
+            out.push(child.id);
+        }
+    }
+    count
+}
+
 /// `hasSelectedArtwork = false` deselects the layer's art with `select.toggle`; `true` adds its
 /// visible, unlocked art with `select.add`. The rest of the selection, ruler guides included, stays,
 /// and no command runs when there is nothing to deselect or add.
 fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "hasSelectedArtwork")?;
     let (doc, id) = this_layer(h, a)?;
-    let (ids, total) = with_doc(h, doc, |_, st| {
+    let (ids, over) = with_doc(h, doc, |_, st| {
         let inside = |o: &NodeId| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id));
         let selected = &st.selection.objects;
+        h.charge_call(selected.len() as u64)?;
         if !on {
-            return (selected.iter().copied().filter(inside).collect::<Vec<_>>(), 0);
+            return Ok::<_, HostError>((selected.iter().copied().filter(inside).collect::<Vec<_>>(), false));
         }
         let locks = st.doc.locked_artboards();
-        let art = st.doc.node(id).map(|n| n.layer_art(true)).unwrap_or_default();
+        let mut art = Vec::new();
+        let count = st.doc.node(id).map_or(0, |n| collect_editable_art(n, &mut art));
+        // The walk is charged by every node it looks at, hidden and locked ones included, whether
+        // or not anything is added.
+        h.charge_call(count)?;
         let mut have: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
         let mut ids = Vec::new();
         for o in art {
-            if selected.len() + ids.len() > MAX_LISTED {
-                break;
+            if have.contains(&o) || !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o) {
+                continue;
             }
-            if !have.contains(&o) && crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o) {
-                have.insert(o);
-                ids.push(o);
+            // Only art that would be added counts toward the limit.
+            if selected.len() + ids.len() >= MAX_LISTED {
+                return Ok((ids, true));
             }
+            have.insert(o);
+            ids.push(o);
         }
-        let total = selected.len() + ids.len();
-        (ids, total)
-    });
-    if total > MAX_LISTED {
+        Ok((ids, false))
+    })?;
+    if over {
         return Err(HostError::Range(format!("a selection takes at most {MAX_LISTED} objects")));
     }
     if ids.is_empty() {
@@ -472,8 +503,8 @@ fn layers_scope(h: &Host, d: &Data) -> Result<(Doc, Option<NodeId>)> {
     let Some(handle) = handle_of(d, "Layers") else { return Err(type_error("Layers")) };
     match handle.as_slice() {
         [run, uid] => Ok((find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?, None)),
-        [_, _, _, _, _] => {
-            let (doc, id) = layer_of(h, &host_ref("Layer", &handle))?;
+        [run, uid, high, low, reverts] => {
+            let (doc, id) = layer_of(h, &host_ref("Layer", &[*run, *uid, *high, *low, *reverts]))?;
             Ok((doc, Some(id)))
         }
         _ => Err(type_error("Layers")),
@@ -492,31 +523,21 @@ fn layer_list(d: &Document, parent: Option<NodeId>) -> Vec<NodeId> {
 }
 
 /// A document's uid, the document as it was, the parent a `Layers` object lists (`None`: the top
-/// level), the layers it listed then and, once a layer's place was asked for, each layer's index in
-/// that list.
-pub(super) type LayerList = (u64, Arc<Document>, Option<NodeId>, Rc<Vec<NodeId>>, LayerPositions);
-
-/// Each layer's index in a kept list, built the first time it is asked for.
-pub(super) type LayerPositions = Rc<OnceCell<HashMap<NodeId, usize>>>;
+/// level) and the layers it listed then.
+pub(super) type LayerList = (u64, Arc<Document>, Option<NodeId>, Rc<Vec<NodeId>>);
 
 /// The layers of `parent` as [`layer_list`] gives them. The last [`ART_LISTS`] lists are kept while
 /// their documents are unchanged, so a loop over `layers[i]` lists the layers once. Each new list
 /// is charged by the objects it looks at.
 fn layers_listed(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<Rc<Vec<NodeId>>> {
-    layers_kept(h, st, parent).map(|(ids, _)| ids)
-}
-
-/// The list [`layers_listed`] gives, with the index of each layer in it, which is built the first
-/// time it is asked for.
-fn layers_kept(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<(Rc<Vec<NodeId>>, LayerPositions)> {
     {
         let mut lists = h.dom.layers.borrow_mut();
-        let at = lists.iter().position(|(uid, doc, p, ..)| *uid == st.uid && Arc::ptr_eq(doc, &st.doc) && *p == parent);
+        let at = lists.iter().position(|(uid, doc, p, _)| *uid == st.uid && Arc::ptr_eq(doc, &st.doc) && *p == parent);
         if let Some(at) = at {
             let list = lists.remove(at);
-            let kept = (list.3.clone(), list.4.clone());
+            let ids = list.3.clone();
             lists.push(list);
-            return Ok(kept);
+            return Ok(ids);
         }
     }
     let looked_at = match parent {
@@ -530,14 +551,13 @@ fn layers_kept(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<(Rc<Ve
     if lists.len() >= ART_LISTS {
         lists.remove(0);
     }
-    let places = Rc::new(OnceCell::new());
-    lists.push((st.uid, st.doc.clone(), parent, ids.clone(), places.clone()));
-    Ok((ids, places))
+    lists.push((st.uid, st.doc.clone(), parent, ids.clone()));
+    Ok(ids)
 }
 
 fn layers_of(h: &Host, a: &[Data]) -> Answer {
     let (doc, id) = this_layer(h, a)?;
-    Ok(host_ref("Layers", &held_handle(h, doc.uid, id)))
+    Ok(host_ref("Layers", &layer_handle(h, doc.uid, id)))
 }
 
 fn layers_length(h: &Host, a: &[Data]) -> Answer {
@@ -555,30 +575,20 @@ fn layers_typename(h: &Host, a: &[Data]) -> Answer {
     Ok(text("Layers"))
 }
 
-fn layers_at(h: &Host, a: &[Data]) -> Answer {
-    layers_scope(h, arg(a, 0))?;
-    collection_at(a, |a| layers_by_name(h, a), |a| layers_at_position(h, a))
-}
-
-fn collection_at(a: &[Data], by_name: impl Fn(&[Data]) -> Answer, at_position: impl Fn(&[Data]) -> Answer) -> Answer {
-    match arg(a, 1) {
-        Data::String(_) => match by_name(a) {
-            Err(HostError::Error(e)) if e == NOT_FOUND && probing(a) => Ok(Data::Undefined),
-            r => r,
-        },
-        Data::Number(n) => match position(*n) {
-            Some(_) => at_position(a),
-            None => match by_name(&[arg(a, 0).clone(), text(vectorcraft_js::number_to_string(*n))]) {
-                Err(HostError::Error(e)) if e == NOT_FOUND => Ok(Data::Undefined),
-                r => r,
-            },
-        },
-        _ => Ok(Data::Undefined),
+/// `collection["name"]` as `getByName` reads it, or `undefined` for `"name" in collection` when
+/// nothing has the name, as the document's `pageItems` does.
+fn read_by_name(h: &Host, a: &[Data], by_name: fn(&Host, &[Data]) -> Answer) -> Answer {
+    match by_name(h, a) {
+        Err(HostError::Error(e)) if e == NOT_FOUND && probing(a) => Ok(Data::Undefined),
+        r => r,
     }
 }
 
-fn layers_at_position(h: &Host, a: &[Data]) -> Answer {
+fn layers_at(h: &Host, a: &[Data]) -> Answer {
     let (doc, parent) = layers_scope(h, arg(a, 0))?;
+    if let Data::String(_) = arg(a, 1) {
+        return read_by_name(h, a, layers_by_name);
+    }
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
     with_doc(h, doc, |_, st| Ok(layers_listed(h, st, parent)?.get(i).map_or(Data::Undefined, |id| layer_ref(h, st.uid, *id))))
@@ -598,7 +608,7 @@ fn layers_by_name(h: &Host, a: &[Data]) -> Answer {
 fn layers_index(h: &Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => layers_by_name(h, a),
-        Data::Number(_) => match layers_at_position(h, a)? {
+        Data::Number(_) => match layers_at(h, a)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
         },
@@ -632,10 +642,6 @@ fn layers_remove_all(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Error("a document needs at least one layer".into()));
     }
     let ids = with_doc(h, doc, |_, st| layers_listed(h, st, parent))?;
-    let max = crate::cmd::layer::MAX_ROWS;
-    if ids.len() > max {
-        return Err(HostError::Range(format!("cannot delete more than {max} layers at once")));
-    }
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| command(h, "layer.delete", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
     }
@@ -650,10 +656,13 @@ fn art_scope(h: &Host, d: &Data, class: &str) -> Result<(Doc, Option<NodeId>)> {
     let Some(handle) = handle_of(d, class) else { return Err(type_error(class)) };
     match handle.as_slice() {
         [run, uid] => Ok((find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?, None)),
-        [_, _, _, _, _] => {
-            let (doc, id) = node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+        [run, uid, high, low, reverts] => {
+            let doc = find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+            let id = id_of(*high, *low).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+            // A collection read before File › Revert is stale like its container.
             let holds = with_doc(h, doc, |_, st| {
-                st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. }))
+                whole(*reverts) == Some(st.reverts)
+                    && st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. }))
             });
             if !holds {
                 return Err(HostError::Error(STALE_ITEM.into()));
@@ -671,10 +680,10 @@ pub(super) type ArtList = (u64, Arc<Document>, u8, Option<NodeId>, Rc<Vec<NodeId
 /// How many lists of art [`super::State`] keeps at once.
 pub(super) const ART_LISTS: usize = 4;
 
-/// The objects of `kind` in `container` (directly), or in the whole document at any depth,
-/// topmost first. The last [`ART_LISTS`] lists are kept while their documents are unchanged, so a
-/// loop over groups that reads each group's `pageItems` builds each list once. Each new list is
-/// charged by the objects it looks at.
+/// The objects of `kind` in `container` (directly), topmost first, or in the whole document at any
+/// depth, in the order of the document's `pageItems`. The last [`ART_LISTS`] lists are kept while
+/// their documents are unchanged, so a loop over groups that reads each group's `pageItems` builds
+/// each list once. Each new list is charged by the objects it looks at.
 fn art_list(h: &Host, st: &DocState, kind: Kind, container: Option<NodeId>) -> Result<Rc<Vec<NodeId>>> {
     {
         let mut lists = h.dom.art.borrow_mut();
@@ -686,6 +695,8 @@ fn art_list(h: &Host, st: &DocState, kind: Kind, container: Option<NodeId>) -> R
             return Ok(ids);
         }
     }
+    #[cfg(test)]
+    super::ART_SCANS.with(|c| c.set(c.get() + 1));
     let ids: Vec<NodeId> = match container {
         None => {
             let all = page_items(h, st)?;
@@ -708,15 +719,23 @@ fn art_list(h: &Host, st: &DocState, kind: Kind, container: Option<NodeId>) -> R
     Ok(ids)
 }
 
-/// The `PageItems` of a layer, group or compound path: a [`super`] `PageItems` object whose handle
-/// names the container.
-pub(super) fn is_scoped(a: &[Data]) -> bool {
-    host_ref_parts(arg(a, 0)).is_some_and(|(c, handle)| c == "PageItems" && handle.len() == 5)
+/// Whether a `PageItems` or `PathItems` object's handle names its container.
+pub(super) fn is_scoped(a: &[Data], class: &str) -> bool {
+    host_ref_parts(arg(a, 0)).is_some_and(|(c, handle)| c == class && handle.len() == 5)
+}
+
+fn scoped_kind(a: &[Data]) -> Kind {
+    if host_ref_parts(arg(a, 0)).is_some_and(|(c, _)| c == "PathItems") { Kind::Path } else { Kind::Any }
+}
+
+/// How many times File › Revert has reloaded the document with uid `uid`.
+fn reverts_of(h: &Host, uid: u64) -> u64 {
+    h.session.borrow().documents().iter().find(|d| d.uid == uid).map_or(0, |d| d.reverts)
 }
 
 fn collection(h: &Host, kind: Kind, container: Option<NodeId>, uid: u64) -> Data {
     match container {
-        Some(c) => host_ref(kind.class(), &held_handle(h, uid, c)),
+        Some(c) => host_ref(kind.class(), &[float(h.run), float(uid), id_parts(c)[0], id_parts(c)[1], float(reverts_of(h, uid))]),
         None => host_ref(kind.class(), &[float(h.run), float(uid)]),
     }
 }
@@ -733,12 +752,13 @@ fn art_parent(h: &Host, a: &[Data], kind: Kind) -> Answer {
 }
 
 fn art_at(h: &Host, a: &[Data], kind: Kind) -> Answer {
-    art_scope(h, arg(a, 0), kind.class())?;
-    collection_at(a, |a| art_by_name(h, a, kind), |a| art_at_position(h, a, kind))
-}
-
-fn art_at_position(h: &Host, a: &[Data], kind: Kind) -> Answer {
     let (doc, c) = art_scope(h, arg(a, 0), kind.class())?;
+    if let Data::String(_) = arg(a, 1) {
+        return match art_by_name(h, a, kind) {
+            Err(HostError::Error(e)) if e == NOT_FOUND && probing(a) => Ok(Data::Undefined),
+            r => r,
+        };
+    }
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
     with_doc(h, doc, |_, st| Ok(art_list(h, st, kind, c)?.get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id))))
@@ -749,9 +769,8 @@ fn art_by_name(h: &Host, a: &[Data], kind: Kind) -> Answer {
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     with_doc(h, doc, |_, st| {
         let ids = art_list(h, st, kind, c)?;
-        let at = ids.iter().position(|i| st.doc.node(*i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
-        h.charge_call(at.map_or(ids.len(), |i| i + 1) as u64)?;
-        let id = at.map(|i| &ids[i]);
+        h.charge_call(ids.len() as u64)?;
+        let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
         id.map(|id| item_ref(h, st, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
     })
 }
@@ -759,7 +778,7 @@ fn art_by_name(h: &Host, a: &[Data], kind: Kind) -> Answer {
 fn art_index(h: &Host, a: &[Data], kind: Kind) -> Answer {
     match arg(a, 1) {
         Data::String(_) => art_by_name(h, a, kind),
-        Data::Number(_) => match art_at_position(h, a, kind)? {
+        Data::Number(_) => match art_at(h, a, kind)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
         },
@@ -773,7 +792,7 @@ fn art_index(h: &Host, a: &[Data], kind: Kind) -> Answer {
 /// `pageItems.removeAll()` is stopped.
 fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
     let (doc, c) = art_scope(h, arg(a, 0), kind.class())?;
-    let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, masks) = with_doc(h, doc, |_, st| {
         let all = art_list(h, st, kind, c)?;
         let d = &st.doc;
         let listed: std::collections::HashSet<NodeId> = all.iter().copied().collect();
@@ -783,19 +802,22 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
         let refused: Vec<u64> = ids.iter().filter(|i| !whole(i)).map(|i| i.0).take(20).collect();
         let locks = d.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        Ok::<_, HostError>((ids, refused, on_locked))
-    })?;
-    // A container whose clipping mask is deleted is no longer clipped, so its next child does not become the mask.
-    let masked: Vec<NodeId> = with_doc(h, doc, |_, st| {
-        let d = &st.doc;
-        Ok::<_, HostError>(
-            ids.iter()
-                .filter_map(|id| {
-                    let p = d.parent_of(*id)?;
-                    d.node(p).filter(|n| n.clips() && n.children().and_then(|c| c.first()).is_some_and(|f| f.id == *id)).map(|_| p)
+        // A clipping path whose group or layer keeps other art would leave the next object clipping it.
+        let going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        let masks: Vec<u64> = ids
+            .iter()
+            .filter(|i| {
+                d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
+                    let kids = p.children().map_or(&[][..], Vec::as_slice);
+                    p.clips()
+                        && kids.first().is_some_and(|f| f.id == **i)
+                        && kids.iter().any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
                 })
-                .collect(),
-        )
+            })
+            .map(|i| i.0)
+            .take(20)
+            .collect();
+        Ok::<_, HostError>((ids, refused, on_locked, masks))
     })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -805,42 +827,41 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
-    // A compound path whose members are cleared stays, empty, as it does after `remove()` of its last
-    // path.
-    let in_compound = c.is_some_and(|c| with_doc(h, doc, |_, st| st.doc.node(c).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))));
+    if !masks.is_empty() {
+        let list = masks.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        return Err(HostError::Error(format!(
+            "cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}"
+        )));
+    }
     if !ids.is_empty() {
-        on_doc(h, doc.uid, true, |h| {
-            for p in &masked {
-                command(h, "layer.clippingMask.toggle", &json!({"id": p.0}))?;
-            }
-            let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
-            let params = if in_compound { json!({"ids": ids, "keepEmpty": true}) } else { json!({"ids": ids}) };
-            command(h, "edit.clear", &params)
-        })?;
+        on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "keepEmpty": true})))?;
     }
     Ok(Data::Undefined)
 }
 
-/// The scoped `PageItems` of a container, which `PageItems`' members hand over to when their
-/// handle names one ([`is_scoped`]).
+/// The scoped art of a container, read by `PageItems` and `PathItems` ([`is_scoped`]).
 pub(super) fn scoped_length(h: &Host, a: &[Data]) -> Answer {
-    art_length(h, a, Kind::Any)
+    art_length(h, a, scoped_kind(a))
 }
 
 pub(super) fn scoped_parent(h: &Host, a: &[Data]) -> Answer {
-    art_parent(h, a, Kind::Any)
+    art_parent(h, a, scoped_kind(a))
 }
 
 pub(super) fn scoped_at(h: &Host, a: &[Data]) -> Answer {
-    art_at(h, a, Kind::Any)
+    art_at(h, a, scoped_kind(a))
 }
 
 pub(super) fn scoped_by_name(h: &Host, a: &[Data]) -> Answer {
-    art_by_name(h, a, Kind::Any)
+    art_by_name(h, a, scoped_kind(a))
+}
+
+pub(super) fn scoped_index(h: &Host, a: &[Data]) -> Answer {
+    art_index(h, a, scoped_kind(a))
 }
 
 pub(super) fn scoped_remove_all(h: &Host, a: &[Data]) -> Answer {
-    art_remove_all(h, a, Kind::Any)
+    art_remove_all(h, a, scoped_kind(a))
 }
 
 fn groups_length(h: &Host, a: &[Data]) -> Answer {
@@ -885,42 +906,8 @@ fn art_typename(h: &Host, a: &[Data], kind: Kind) -> Answer {
     Ok(text(kind.class()))
 }
 
-/// The `PathItems` of a compound path: a `PathItems` object whose handle names the compound path.
-/// `PathItems`' members hand over to the functions below when their handle names one
-/// ([`is_scoped_paths`]).
-fn compound_path_items(h: &Host, a: &[Data]) -> Answer {
-    let item = this_item_of(h, a, "CompoundPathItem")?;
-    Ok(collection(h, Kind::Path, Some(item.id), item.doc.uid))
-}
-
-pub(super) fn is_scoped_paths(a: &[Data]) -> bool {
-    host_ref_parts(arg(a, 0)).is_some_and(|(c, handle)| c == "PathItems" && handle.len() == 5)
-}
-
-pub(super) fn paths_typename(h: &Host, a: &[Data]) -> Answer {
-    art_typename(h, a, Kind::Path)
-}
-pub(super) fn paths_length(h: &Host, a: &[Data]) -> Answer {
-    art_length(h, a, Kind::Path)
-}
-pub(super) fn paths_parent(h: &Host, a: &[Data]) -> Answer {
-    art_parent(h, a, Kind::Path)
-}
-pub(super) fn paths_at(h: &Host, a: &[Data]) -> Answer {
-    art_at(h, a, Kind::Path)
-}
-pub(super) fn paths_by_name(h: &Host, a: &[Data]) -> Answer {
-    art_by_name(h, a, Kind::Path)
-}
-pub(super) fn paths_index(h: &Host, a: &[Data]) -> Answer {
-    art_index(h, a, Kind::Path)
-}
-pub(super) fn paths_remove_all(h: &Host, a: &[Data]) -> Answer {
-    art_remove_all(h, a, Kind::Path)
-}
-
 pub(super) fn scoped_typename(h: &Host, a: &[Data]) -> Answer {
-    art_typename(h, a, Kind::Any)
+    art_typename(h, a, scoped_kind(a))
 }
 fn groups_typename(h: &Host, a: &[Data]) -> Answer {
     art_typename(h, a, Kind::Group)
@@ -929,26 +916,36 @@ fn compounds_typename(h: &Host, a: &[Data]) -> Answer {
     art_typename(h, a, Kind::Compound)
 }
 
-/// `groupItems.add()`: an empty group on top of the layer's or group's contents (the document's:
-/// the current layer's), with `object.newGroup`. → the group.
-fn groups_add(h: &Host, a: &[Data]) -> Answer {
-    let (doc, c) = art_scope(h, arg(a, 0), "GroupItems")?;
+/// `groupItems.add()` and `compoundPathItems.add()`: an empty group or compound path on top of the
+/// layer's or group's contents (the document's: the current layer's), with `object.newGroup`.
+/// → the new object.
+fn container_add(h: &Host, a: &[Data], kind: Kind) -> Answer {
+    let (doc, c) = art_scope(h, arg(a, 0), kind.class())?;
     if let Some(c) = c {
         let compound = with_doc(h, doc, |_, st| st.doc.node(c).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
         if compound {
             return Err(HostError::Error("a compound path holds only paths".into()));
         }
     }
-    let params = c.map_or_else(|| json!({}), |c| json!({"parent": c.0}));
+    let mut params = c.map_or_else(|| json!({}), |c| json!({"parent": c.0}));
+    if kind == Kind::Compound
+        && let Some(o) = params.as_object_mut()
+    {
+        o.insert("compound".into(), json!(true));
+    }
     let (_, r) = on_doc(h, doc.uid, true, |h| command_value(h, "object.newGroup", &params))?;
-    let id = result_id(&r, "id").ok_or_else(|| HostError::Error("the group was not made".into()))?;
+    let id = result_id(&r, "id").ok_or_else(|| HostError::Error("the object was not made".into()))?;
     let s = h.session.borrow();
     let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
     Ok(item_ref(h, st, NodeId(id)))
 }
 
-fn compounds_add(_: &Host, _: &[Data]) -> Answer {
-    Err(HostError::Error("CompoundPathItems.add cannot make an empty compound path: a compound path holds at least one path".into()))
+fn groups_add(h: &Host, a: &[Data]) -> Answer {
+    container_add(h, a, Kind::Group)
+}
+
+fn compounds_add(h: &Host, a: &[Data]) -> Answer {
+    container_add(h, a, Kind::Compound)
 }
 
 // ---- The art collections of a document, a layer, a group and a compound path ----
@@ -971,6 +968,10 @@ fn held(h: &Host, a: &[Data], kind: Kind) -> Answer {
 
 fn held_page_items(h: &Host, a: &[Data]) -> Answer {
     held(h, a, Kind::Any)
+}
+
+fn held_paths(h: &Host, a: &[Data]) -> Answer {
+    held(h, a, Kind::Path)
 }
 
 fn held_groups(h: &Host, a: &[Data]) -> Answer {
@@ -1004,31 +1005,17 @@ fn group_clipped(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `clipped = true`: the group's topmost object becomes its clipping path; `false` releases the
-/// clipping mask. The group keeps its id either way. The path that becomes or stops being the
-/// clipping path (the topmost object, or the bottom one while the group clips) must be shown and
-/// unlocked, as the group must.
+/// clipping mask. The group keeps its id either way.
 fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "clipped")?;
     let item = this_item_of(h, a, "GroupItem")?;
-    let (now, ok, mask) = with_doc(h, item.doc, |_, st| {
-        let n = st.doc.node(item.id);
-        let now = n.is_some_and(crate::doc::Node::clips);
-        let children = n.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
-        let mask = if now { children.first() } else { children.iter().rev().find(|c| !c.is_ruler_guide()) };
-        (now, editable(&st.doc, item.id), mask.map(|m| (m.id, editable(&st.doc, m.id))))
-    });
+    let (now, ok) = with_doc(h, item.doc, |_, st| (st.doc.node(item.id).is_some_and(crate::doc::Node::clips), editable(&st.doc, item.id)));
     if now == on {
         return Ok(Data::Undefined);
     }
     super::refuse_protected_edit(h, item)?;
     if !ok {
         return Err(HostError::Error(format!("Cannot change GroupItem {}: it is hidden or locked", item.id.0)));
-    }
-    if let Some((mask, mask_ok)) = mask {
-        super::refuse_protected_edit(h, Item { doc: item.doc, id: mask })?;
-        if !mask_ok {
-            return Err(HostError::Error(format!("Cannot change GroupItem {}: its clipping path {} is hidden or locked", item.id.0, mask.0)));
-        }
     }
     on_doc(h, item.doc.uid, true, |h| command(h, "layer.clippingMask.toggle", &json!({"id": item.id.0})))?;
     Ok(Data::Undefined)
@@ -1045,16 +1032,21 @@ pub(super) fn members(class: &str, l: &Link) -> Vec<Described> {
         "GroupItem" => {
             let mut m = named(vec![
                 ("clipped", property(l, group_clipped, group_set_clipped), typed("boolean")),
-                ("pageItems", get(l, held_page_items), collection_of("PageItems")),
-                ("groupItems", get(l, held_groups), collection_of("GroupItems")),
-                ("compoundPathItems", get(l, held_compounds), collection_of("CompoundPathItems")),
+                ("pageItems", get(l, held_page_items), listed("PageItems")),
+                ("groupItems", get(l, held_groups), listed("GroupItems")),
+                ("compoundPathItems", get(l, held_compounds), listed("CompoundPathItems")),
             ]);
             m.extend(["pathItems", "textFrames", "symbolItems", "placedItems", "rasterItems"].map(|m| later(l, "GroupItem", m)));
             m
         }
-        "CompoundPathItem" => named(vec![("pathItems", get(l, compound_path_items), collection_of("PathItems"))]),
+        "CompoundPathItem" => named(vec![("pathItems", get(l, held_paths), listed("PathItems"))]),
         _ => Vec::new(),
     }
+}
+
+/// What `reflect` tells of a member whose value is a collection of class `data_type`.
+fn listed(data_type: &str) -> MemberInfo {
+    MemberInfo { collection: true, ..typed(data_type) }
 }
 
 // ---- Document ----
@@ -1091,11 +1083,11 @@ fn doc_artboards(h: &Host, a: &[Data]) -> Answer {
 /// The members `layers.rs` adds to `Document`'s.
 pub(super) fn document_members(l: &Link) -> Vec<Described> {
     named(vec![
-        ("layers", get(l, doc_layers), collection_of("Layers")),
+        ("layers", get(l, doc_layers), listed("Layers")),
         ("activeLayer", property(l, doc_active_layer, doc_set_active_layer), typed("Layer")),
-        ("groupItems", get(l, held_groups), collection_of("GroupItems")),
-        ("compoundPathItems", get(l, held_compounds), collection_of("CompoundPathItems")),
-        ("artboards", get(l, doc_artboards), collection_of("Artboards")),
+        ("groupItems", get(l, held_groups), listed("GroupItems")),
+        ("compoundPathItems", get(l, held_compounds), listed("CompoundPathItems")),
+        ("artboards", get(l, doc_artboards), listed("Artboards")),
     ])
 }
 
@@ -1116,15 +1108,14 @@ fn board_of(h: &Host, d: &Data) -> Result<(Board, usize)> {
     let [run, uid, id, reverts] = handle.as_slice() else { return Err(type_error("Artboard")) };
     let doc = find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_ARTBOARD.into()))?;
     let id = whole(*id).and_then(|i| u32::try_from(i).ok()).ok_or_else(|| HostError::Error(STALE_ARTBOARD.into()))?;
-    // A board read before File › Revert is stale, even when the reloaded document has a board with its id.
-    let index = with_doc(h, doc, |_, st| (Some(st.reverts) == whole(*reverts)).then(|| board_index(st, id)).flatten())
+    // An artboard read before File › Revert is stale, as the page items read with it are.
+    let index = with_doc(h, doc, |_, st| board_index(st, id).filter(|_| whole(*reverts) == Some(st.reverts)))
         .ok_or_else(|| HostError::Error(STALE_ARTBOARD.into()))?;
     Ok((Board { doc }, index))
 }
 
 fn board_ref(h: &Host, uid: u64, id: u32) -> Data {
-    let reverts = h.session.borrow().documents().iter().find(|d| d.uid == uid).map_or(0, |d| d.reverts);
-    host_ref("Artboard", &[float(h.run), float(uid), f64::from(id), float(reverts)])
+    host_ref("Artboard", &[float(h.run), float(uid), f64::from(id), float(reverts_of(h, uid))])
 }
 
 fn this_board(h: &Host, a: &[Data]) -> Result<(Board, usize)> {
@@ -1202,27 +1193,22 @@ fn board_name(h: &Host, a: &[Data]) -> Answer {
     read_board(h, a, |_, ab, _| Ok(text(ab.name.clone())))
 }
 
-/// A new artboard name: not empty, at most [`MAX_TEXT_BYTES`] bytes, and no other artboard's
-/// (`except`: the artboard being renamed). → the name, trimmed as `artboard.rename` trims it.
-fn board_name_arg(st: &DocState, d: &Data, except: Option<usize>) -> Result<String> {
-    let Data::String(name) = d else { return Err(HostError::Type("name must be a string".into())) };
+/// A new artboard name: at most [`MAX_TEXT_BYTES`] bytes; a number or boolean as `String()` writes
+/// it. Another artboard may have the same name. → the name, trimmed as `artboard.setProps` trims
+/// it; an empty one gives the artboard its default name, `Artboard N` for the Nth artboard.
+fn board_name_arg(d: &Data, index: usize) -> Result<String> {
+    let name = name_text(d)?;
     if name.len() > MAX_TEXT_BYTES {
         return Err(HostError::Range("the name is too long".into()));
     }
     let name = name.trim();
-    if name.is_empty() {
-        return Err(HostError::Range("an artboard's name cannot be empty".into()));
-    }
-    if st.doc.artboards.iter().enumerate().any(|(i, ab)| Some(i) != except && ab.name == name) {
-        return Err(HostError::Error(format!("another artboard is named {name}")));
-    }
-    Ok(name.to_string())
+    Ok(if name.is_empty() { format!("Artboard {}", index + 1) } else { name.to_string() })
 }
 
 fn board_set_name(h: &Host, a: &[Data]) -> Answer {
-    let (b, i) = this_board(h, a)?;
-    let name = with_doc(h, b.doc, |_, st| board_name_arg(st, arg(a, 1), Some(i)))?;
-    set_board(h, a, |ab| ab.name == name, json!({"name": name}))
+    let (_, i) = this_board(h, a)?;
+    let name = board_name_arg(arg(a, 1), i)?;
+    set_board(h, a, |ab| ab.name == name, json!({"name": &name}))
 }
 
 fn board_parent(h: &Host, a: &[Data]) -> Answer {
@@ -1233,6 +1219,10 @@ fn board_parent(h: &Host, a: &[Data]) -> Answer {
 fn board_typename(h: &Host, a: &[Data]) -> Answer {
     this_board(h, a)?;
     Ok(text("Artboard"))
+}
+
+fn board_to_string(h: &Host, a: &[Data]) -> Answer {
+    named_text("Artboard", board_name(h, a))
 }
 
 /// `rulerOrigin`: where the rulers measure from with this artboard active, from its top-left corner
@@ -1321,6 +1311,24 @@ fn boards_typename(h: &Host, a: &[Data]) -> Answer {
     Ok(text("Artboards"))
 }
 
+/// `toString()` of a collection: `[Class]`, after the same checks of the collection as `typename`.
+fn layers_to_string(h: &Host, a: &[Data]) -> Answer {
+    layers_scope(h, arg(a, 0))?;
+    Ok(text("[Layers]"))
+}
+fn groups_to_string(h: &Host, a: &[Data]) -> Answer {
+    art_scope(h, arg(a, 0), Kind::Group.class())?;
+    Ok(text("[GroupItems]"))
+}
+fn compounds_to_string(h: &Host, a: &[Data]) -> Answer {
+    art_scope(h, arg(a, 0), Kind::Compound.class())?;
+    Ok(text("[CompoundPathItems]"))
+}
+fn boards_to_string(h: &Host, a: &[Data]) -> Answer {
+    boards_doc(h, a)?;
+    Ok(text("[Artboards]"))
+}
+
 /// An artboard index argument: a whole number below `len` (`len + 1` with `insert`).
 fn board_index_arg(d: &Data, len: usize, what: &str) -> Result<usize> {
     let n = number(d, what)?;
@@ -1331,12 +1339,10 @@ fn board_index_arg(d: &Data, len: usize, what: &str) -> Result<usize> {
 }
 
 fn boards_at(h: &Host, a: &[Data]) -> Answer {
-    boards_doc(h, a)?;
-    collection_at(a, |a| boards_by_name(h, a), |a| boards_at_position(h, a))
-}
-
-fn boards_at_position(h: &Host, a: &[Data]) -> Answer {
     let doc = boards_doc(h, a)?;
+    if let Data::String(_) = arg(a, 1) {
+        return read_by_name(h, a, boards_by_name);
+    }
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
     Ok(with_doc(h, doc, |_, st| st.doc.artboards.get(i).map_or(Data::Undefined, |ab| board_ref(h, st.uid, ab.id))))
@@ -1355,7 +1361,7 @@ fn boards_by_name(h: &Host, a: &[Data]) -> Answer {
 fn boards_index(h: &Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => boards_by_name(h, a),
-        Data::Number(_) => match boards_at_position(h, a)? {
+        Data::Number(_) => match boards_at(h, a)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
         },
@@ -1370,7 +1376,7 @@ fn add_board(h: &Host, a: &[Data], at: Option<&Data>) -> Answer {
     let (r, len, name) = with_doc(h, doc, |_, st| {
         let boards = &st.doc.artboards;
         h.charge_call(boards.len() as u64)?;
-        // The first "Artboard N" from one past the count that no artboard has, so names stay unique.
+        // The first "Artboard N" from one past the count that no artboard has.
         let name = (boards.len() + 1..).map(|n| format!("Artboard {n}")).find(|n| !boards.iter().any(|ab| ab.name == *n)).unwrap_or_default();
         Ok::<_, HostError>((rect_arg(h, st, arg(a, 1), "artboardRect")?, boards.len(), name))
     })?;
@@ -1379,21 +1385,8 @@ fn add_board(h: &Host, a: &[Data], at: Option<&Data>) -> Answer {
     if len >= max {
         return Err(HostError::Range(format!("a document has at most {max} artboards")));
     }
-    // A document the run opened is compared from the index it had before its first new artboard.
-    let active = with_doc(h, doc, |_, st| Ok::<_, HostError>(active_artboard(st)))?;
-    {
-        let mut start = h.dom.boards_at_start.borrow_mut();
-        if !start.iter().any(|(uid, _)| *uid == doc.uid) {
-            start.push((doc.uid, active));
-        }
-    }
     let id = super::atomically(h, |h| {
         on_doc(h, doc.uid, true, |h| {
-            {
-                let mut s = h.session.borrow_mut();
-                let st = s.document_mut(doc.uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
-                st.active_artboard = st.doc.artboards.get(active_artboard(st)).map(|ab| ab.id);
-            }
             let (_, made) = command_value(h, "artboard.new", &json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height(), "name": name}))?;
             let index = result_id(&made, "index")
                 .and_then(|i| usize::try_from(i).ok())
@@ -1408,14 +1401,6 @@ fn add_board(h: &Host, a: &[Data], at: Option<&Data>) -> Answer {
             st.doc.artboards.get(to.unwrap_or(index)).map(|ab| ab.id).ok_or_else(|| HostError::Error("the artboard was not made".into()))
         })
     })?;
-    // The active artboard keeps its id; an artboard inserted before it gives it the next index, which
-    // the steps `app.doScript` plays then act on.
-    if with_doc(h, doc, |_, st| active_artboard(st)) != active {
-        let mut shifted = h.dom.boards_shifted.borrow_mut();
-        if !shifted.contains(&doc.uid) {
-            shifted.push(doc.uid);
-        }
-    }
     Ok(board_ref(h, doc.uid, id))
 }
 
@@ -1424,8 +1409,7 @@ fn boards_add(h: &Host, a: &[Data]) -> Answer {
     add_board(h, a, None)
 }
 
-/// `artboards.insert(artboardRect, index)`: a new artboard at `index`. It returns nothing, as the
-/// Artboards page describes (<https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/>).
+/// `artboards.insert(artboardRect, index)`: a new artboard at `index`. → nothing.
 fn boards_insert(h: &Host, a: &[Data]) -> Answer {
     if matches!(arg(a, 2), Data::Undefined) {
         return Err(HostError::Type("insert needs an index".into()));
@@ -1448,16 +1432,36 @@ fn boards_active(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `setActiveArtboardIndex(index)`: the artboard becomes the view's active one. Nothing in the
-/// document changes, and no command runs.
+/// document changes, and no command runs. The artboard is kept by its id even when it is already
+/// active only as the fallback (no artboard chosen yet), so an artboard inserted before it later
+/// in the run moves it to the next index instead of taking its place.
 fn boards_set_active(h: &Host, a: &[Data]) -> Answer {
     let doc = boards_doc(h, a)?;
     let (len, now) = with_doc(h, doc, |_, st| (st.doc.artboards.len(), active_artboard(st)));
     let i = board_index_arg(arg(a, 1), len, "index")?;
-    if i != now {
+    {
         let mut s = h.session.borrow_mut();
         let st = s.document_mut(doc.uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
         st.active_artboard = st.doc.artboards.get(i).map(|ab| ab.id);
-        drop(s);
+    }
+    {
+        let mut chosen = h.dom.chosen_artboards.borrow_mut();
+        let reverts = reverts_of(h, doc.uid);
+        if let Some((_, generation)) = chosen.iter_mut().find(|(uid, _)| *uid == doc.uid) {
+            *generation = reverts;
+        } else {
+            chosen.push((doc.uid, reverts));
+        }
+    }
+    // A document made during the run has no index from the start of the run, so the first choice
+    // records one; an artboard inserted before it later still puts it in the report.
+    if !h.dom.boards_at_start.iter().any(|(uid, _)| *uid == doc.uid) {
+        let mut made = h.dom.boards_chosen_in_new.borrow_mut();
+        if !made.iter().any(|(uid, _)| *uid == doc.uid) {
+            made.push((doc.uid, i));
+        }
+    }
+    if i != now {
         let mut moved = h.dom.active_artboards.borrow_mut();
         if !moved.contains(&doc.uid) {
             moved.push(doc.uid);
@@ -1492,29 +1496,28 @@ pub(crate) fn active_artboards(moved: &[u64], start: &[(u64, usize)], docs: &[Do
 /// The classes of layers, art collections and artboards.
 pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     let class = super::class;
-    let placement = [("relativeObject", "*"), ("insertionLocation", "ElementPlacement")];
     let mut layer = named(vec![
         ("typename", get(l, layer_typename), typed("string")),
         ("name", property(l, layer_name, layer_set_name), typed("string")),
-        ("toString", method(l, layer_to_string), returns("string", &[])),
         ("visible", property(l, layer_visible, layer_set_visible), typed("boolean")),
         ("locked", property(l, layer_locked, layer_set_locked), typed("boolean")),
         ("printable", property(l, layer_printable, layer_set_printable), typed("boolean")),
         ("preview", property(l, layer_preview, layer_set_preview), typed("boolean")),
         ("dimPlacedImages", property(l, layer_dim, layer_set_dim), typed("boolean")),
-        ("opacity", property(l, layer_opacity, layer_set_opacity), MemberInfo { min: Some(0.0), max: Some(100.0), ..typed("number") }),
+        ("opacity", property(l, layer_opacity, layer_set_opacity), typed("number")),
         ("color", property(l, layer_color, layer_set_color), typed("RGBColor")),
         ("parent", get(l, layer_parent), typed("*")),
-        ("layers", get(l, layers_of), collection_of("Layers")),
-        ("pageItems", get(l, held_page_items), collection_of("PageItems")),
-        ("groupItems", get(l, held_groups), collection_of("GroupItems")),
-        ("compoundPathItems", get(l, held_compounds), collection_of("CompoundPathItems")),
+        ("layers", get(l, layers_of), listed("Layers")),
+        ("pageItems", get(l, held_page_items), listed("PageItems")),
+        ("groupItems", get(l, held_groups), listed("GroupItems")),
+        ("compoundPathItems", get(l, held_compounds), listed("CompoundPathItems")),
         ("zOrderPosition", get(l, layer_z_position), typed("number")),
         ("hasSelectedArtwork", property(l, layer_has_selected, layer_set_has_selected), typed("boolean")),
         ("isIsolated", get(l, layer_is_isolated), typed("boolean")),
-        ("move", method(l, layer_move), returns("Layer", &placement)),
+        ("move", method(l, layer_move), typed("Layer")),
         ("remove", method(l, layer_remove), returns("undefined", &[])),
-        ("zOrder", method(l, layer_z_order), returns("undefined", &[("zOrderCmd", "ZOrderMethod")])),
+        ("zOrder", method(l, layer_z_order), typed("undefined")),
+        ("toString", method(l, layer_to_string), returns("string", &[])),
     ]);
     layer.extend(
         ["pathItems", "textFrames", "symbolItems", "placedItems", "rasterItems", "blendingMode", "artworkKnockout", "sliced"]
@@ -1533,6 +1536,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("getByName", method(l, layers_by_name), returns("Layer", &[("name", "string")])),
                 ("add", method(l, layers_add), returns("Layer", &[])),
                 ("removeAll", method(l, layers_remove_all), returns("undefined", &[])),
+                ("toString", method(l, layers_to_string), returns("string", &[])),
             ]),
             Some(super::function(l, layers_at)),
         ),
@@ -1548,6 +1552,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                     ("getByName", method(l, groups_by_name), returns("GroupItem", &[("name", "string")])),
                     ("add", method(l, groups_add), returns("GroupItem", &[])),
                     ("removeAll", method(l, groups_remove_all), returns("undefined", &[])),
+                    ("toString", method(l, groups_to_string), returns("string", &[])),
                 ]);
                 m.push(later(l, "GroupItems", "createFromFile"));
                 m
@@ -1565,6 +1570,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("getByName", method(l, compounds_by_name), returns("CompoundPathItem", &[("name", "string")])),
                 ("add", method(l, compounds_add), returns("CompoundPathItem", &[])),
                 ("removeAll", method(l, compounds_remove_all), returns("undefined", &[])),
+                ("toString", method(l, compounds_to_string), returns("string", &[])),
             ]),
             Some(super::function(l, compounds_at)),
         ),
@@ -1582,6 +1588,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("showCrossHairs", property(l, board_cross_hairs, board_set_cross_hairs), typed("boolean")),
                 ("showSafeAreas", property(l, board_safe_areas, board_set_safe_areas), typed("boolean")),
                 ("remove", method(l, board_remove), returns("undefined", &[])),
+                ("toString", method(l, board_to_string), returns("string", &[])),
             ]),
             None,
         ),
@@ -1599,13 +1606,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("remove", method(l, boards_remove), returns("undefined", &[("index", "number")])),
                 ("getActiveArtboardIndex", method(l, boards_active), returns("number", &[])),
                 ("setActiveArtboardIndex", method(l, boards_set_active), returns("undefined", &[("index", "number")])),
+                ("toString", method(l, boards_to_string), returns("string", &[])),
             ]),
             Some(super::function(l, boards_at)),
         ),
     ]
-}
-
-/// What `reflect` tells of a property that gives a collection of `class`.
-fn collection_of(class: &str) -> MemberInfo {
-    MemberInfo { collection: true, ..typed(class) }
 }
