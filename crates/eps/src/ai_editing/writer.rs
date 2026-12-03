@@ -50,7 +50,7 @@ pub(super) use paints::{
 };
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, hex_decode};
 #[cfg(test)]
-pub(super) use symbols::{MISSING_SYMBOL, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
+pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
 #[cfg(test)]
 pub(super) use texts::{FONT_RESOLVES, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
 #[cfg(test)]
@@ -269,6 +269,7 @@ pub(super) struct Writer<'a> {
     /// Whether each symbol's art paints with a pattern, nested symbols included
     /// ([`Self::symbol_paints_pattern`]).
     patterned_symbols: HashMap<String, bool>,
+    symbol_omissions: HashMap<*const Node, symbols::OmissionFacts>,
     /// Pattern tiles were written in the art being written ([`Self::define_symbol`] starts it over
     /// for each symbol's art).
     wrote_pattern: bool,
@@ -289,6 +290,7 @@ pub(super) struct Writer<'a> {
     symbol_scales: HashMap<String, f64>,
     /// The entries a symbol's dictionary adds to its art's dictionary, and the art's id.
     root_entries: Option<(vectorcraft_doc::NodeId, String)>,
+    /// The override dictionary entries prepared by [`Self::live_instance`], and the instance's id.
     instance_entries: Option<(vectorcraft_doc::NodeId, String)>,
     /// The objects that may be written with an art style, as they were before baking, by id
     /// ([`styles::styled_objects`]).
@@ -402,6 +404,7 @@ impl<'a> Writer<'a> {
             defining_symbols: vec![],
             pattern_symbols: HashMap::new(),
             patterned_symbols: HashMap::new(),
+            symbol_omissions: HashMap::new(),
             wrote_pattern: false,
             pattern_written: HashSet::new(),
             wrote_fixed: false,

@@ -6,7 +6,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
@@ -16,7 +16,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use super::super::super::colorcmds::{edit_if_changed, keeping_series_paint};
 #[cfg(test)]
 use super::super::super::graph::is_design_art;
-use super::super::super::graph::{is_series_group, paint_targets};
+use super::super::super::graph::{is_series_group, paint_targets, series_drawn_designs};
 use super::super::super::menucmds::whole_or;
 use super::super::super::paint::swatch_solid;
 use super::super::super::{bad, checked_ids_or_selection, number_or, text_param};
@@ -210,6 +210,39 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let series_groups = cached_series_groups(before, &targets);
         let mut seen = std::collections::HashSet::new();
+        let compound_groups: HashSet<NodeId> = targets
+            .iter()
+            .filter_map(|id| {
+                let n = before.node(*id)?;
+                if !(matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape()) || n.extras().graph_design_art {
+                    return None;
+                }
+                before.parent_of(*id).filter(|p| series_groups.contains(p))
+            })
+            .collect();
+        let mut drawn_designs = HashMap::new();
+        // The series groups whose compounds are marks: the series draws no compound design, so the graph made none of
+        // them from one. Only a design the series draws can have made a compound. Each series is checked once.
+        let compound_marks: HashSet<NodeId> = compound_groups
+            .iter()
+            .copied()
+            .filter(|group| {
+                let Some(index) = before.node(*group).and_then(|g| g.extras().series_index).and_then(|i| usize::try_from(i).ok()) else {
+                    return false;
+                };
+                let graph = before.parent_of(*group).and_then(|p| before.node(p));
+                graph.is_some_and(|graph| {
+                    let Some(spec) = graph.extras().graph.as_deref() else { return false };
+                    let drawn = drawn_designs.entry(graph.id).or_insert_with(|| series_drawn_designs(spec));
+                    let (marker, column) = drawn(index);
+                    ![column, marker].into_iter().flatten().any(|name| {
+                        before.graph_designs.iter().any(|design| {
+                            design.name == name && (matches!(design.art.kind, NodeKind::Compound { .. }) || design.art.is_compound_shape())
+                        })
+                    })
+                })
+            })
+            .collect();
         // A compound directly in a series group is one of the series' marks unless the graph drew it from a design;
         // the rest of the series' art below its top level is design art.
         let series_compound = |id: NodeId| {
@@ -217,19 +250,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             if !(matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape()) || n.extras().graph_design_art {
                 return false;
             }
-            let Some(group) = before.parent_of(id).filter(|p| series_groups.contains(p)).and_then(|p| before.node(p)) else { return false };
-            let Some(index) = group.extras().series_index.and_then(|i| usize::try_from(i).ok()) else { return false };
-            let graph = before.parent_of(group.id).and_then(|p| before.node(p)).and_then(|p| p.extras().graph.as_deref());
-            graph.is_some_and(|spec| {
-                let column = spec.series_columns.get(index).and_then(Option::as_ref).map(|c| c.design.as_str());
-                let marker = spec.series_markers.get(index).and_then(Option::as_deref);
-                ![column, marker].into_iter().flatten().any(|name| {
-                    before
-                        .graph_designs
-                        .iter()
-                        .any(|design| design.name == name && (matches!(design.art.kind, NodeKind::Compound { .. }) || design.art.is_compound_shape()))
-                })
-            })
+            before.parent_of(id).is_some_and(|p| compound_marks.contains(&p))
         };
         targets.retain(|id| seen.insert(*id) && !locks.holds_id(*id) && (series_compound(*id) || !cached_is_design_art(before, *id, &series_groups)));
         let count = keeping_series_paint(d, &roots, |d| {

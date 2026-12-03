@@ -29,6 +29,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let start = s.docs.clone();
     let active = s.active;
     let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
+    // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
+    let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
     s.batch_stash = Some(vec![]);
     let mut grouped = Vec::with_capacity(cmds.len());
@@ -43,6 +45,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             results
         }
         Err(e) => {
+            s.swatch_renames = swatch_renames;
             roll_back(s, start, &stash);
             if let Some(mut trail) = style_trail {
                 trail.resources_scanned = s.script_style_trail.resources_scanned;
