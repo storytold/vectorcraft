@@ -496,7 +496,8 @@ pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) ->
     let (reporting, asked) = (progress.clone(), progress.clone());
     let work = move |write: Writer| {
         progress::scope(&reporting, || {
-            let mut write = |path: &str, bytes: &[u8]| write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")));
+            let mut write =
+                |path: &str, bytes: &[u8]| write(path, bytes, crate::SaveKind::Export).map_err(|e| EngineError::Other(format!("{path}: {e}")));
             export.write(&mut write).map_err(|e| e.to_string())
         })
     };
@@ -550,7 +551,7 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
         let returned: Vec<(&str, &str)> = returned.iter().map(|(name, data)| (name.rsplit('/').next().unwrap_or(name), *data)).collect();
         for (name, data) in &returned {
             let bytes = vectorcraft_format::base64_decode(data).ok_or("the export returned unreadable data")?;
-            download(name, &bytes)?;
+            download(name, &bytes, crate::SaveKind::Export)?;
         }
         let what = match returned.as_slice() {
             [(name, _)] => (*name).to_string(),

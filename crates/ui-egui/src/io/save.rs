@@ -21,6 +21,7 @@ use super::{
     EngineError, Format, Progress, SAVE_FORMATS, SaveMode, SavePlan, SavedView, Services, TEMPLATE_FORMATS, Value, VectorcraftApp, Writer,
     background, dialogs, fileio, json, progress, svg_options,
 };
+use crate::SaveKind;
 use crate::file_asks::{self, Owner};
 
 /// What runs once a save is written, failed or cancelled.
@@ -357,8 +358,14 @@ pub(crate) fn write_reporting(app: &mut VectorcraftApp, path: &str, bytes: &[u8]
 
 /// Web: download `bytes` under `path`'s file name; desktop: write them to `path`.
 pub(crate) fn write_to(services: &mut Services, path: &str, bytes: &[u8]) -> Result<(), String> {
+    write_to_kind(services, path, bytes, SaveKind::Export)
+}
+
+/// [`write_to`] for a write whose kind is known: a document save is a document whatever its file
+/// is named, so a host page can tell it from an export.
+pub(crate) fn write_to_kind(services: &mut Services, path: &str, bytes: &[u8], kind: SaveKind) -> Result<(), String> {
     if let Some(dl) = services.download.as_mut() {
-        return dl(&fileio::file_name(path), bytes);
+        return dl(&fileio::file_name(path), bytes, kind);
     }
     services.write.as_mut().ok_or("no file writer")?(path, bytes)
 }
@@ -646,7 +653,7 @@ fn with_picked_type(path: &str, suggested: &str, picked: Option<&str>, f: &Forma
 pub(super) fn write_encoded(write: Writer, doc: &vectorcraft_doc::Document, path: &str, enc: &fileio::Encoded) -> Result<Vec<String>, String> {
     let named = enc.named(doc, path);
     for (p, bytes) in &named {
-        write(p, bytes)?;
+        write(p, bytes, SaveKind::Export)?;
     }
     Ok(named.into_iter().take(enc.files.len()).map(|(p, _)| p).collect())
 }
@@ -1007,6 +1014,11 @@ fn writer_error(e: String) -> EngineError {
 /// A file it writes beside the one at its path that is there already, and that the document's last
 /// save did not write, is asked about before anything is written; `again` (a command and its params)
 /// runs the save again once the question's OK allows it ([`ask_to_replace_files`]).
+/// The kind of a save in `format`: the native document format is a document, any other an export.
+fn save_kind(format: &Format) -> SaveKind {
+    if format.id == "vectorcraft" { SaveKind::Document } else { SaveKind::Export }
+}
+
 fn write_plan(
     app: &mut VectorcraftApp,
     plan: SavePlan,
@@ -1019,6 +1031,7 @@ fn write_plan(
         background::wait_all(app);
     }
     let refused = plan.path.clone().unwrap_or_else(|| plan.name.clone());
+    let kind = save_kind(plan.format);
     // Refused before writing (#4933): told as a failed write is, in the reason's own words.
     let job = fileio::save_job(&mut app.session, plan).map_err(|e| {
         let reason = match &e {
@@ -1070,7 +1083,7 @@ fn write_plan(
             (Some(stream), _, _) => job.write_streamed(&mut |p, fill| observed(p, stream(p, fill))),
             (_, Some(write), _) => job.write_unless(check, |p, b| observed(p, write(p, b))),
             (_, _, Some(stream)) => job.write_streamed(&mut |p, fill| stream(p, fill).map_err(writer_error)),
-            _ => job.write_unless(check, |p, b| write(p, b).map_err(writer_error)),
+            _ => job.write_unless(check, |p, b| write(p, b, kind).map_err(writer_error)),
         };
         match r {
             // Nothing written: the file is as it was.

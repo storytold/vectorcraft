@@ -180,7 +180,7 @@ fn new_from_template_opens_browser_bytes_and_desktop_paths_as_untitled_copies() 
     for browser in [false, true] {
         let mut app = app();
         if browser {
-            app.services.download = Some(Box::new(|_, _| Ok(())));
+            app.services.download = Some(Box::new(|_, _, _k: crate::SaveKind| Ok(())));
         }
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
         rect(&mut app);

@@ -1550,7 +1550,7 @@ mod tests {
 
         for code in ["en", "de", "fr", "el"] {
             for width in [800.0, 640.0, 540.0, 799.0, 801.0] {
-                let services = crate::Services { download: Some(Box::new(|_: &str, _: &[u8]| Ok(()))), ..Default::default() };
+                let services = crate::Services { download: Some(Box::new(|_: &str, _: &[u8], _k: crate::SaveKind| Ok(()))), ..Default::default() };
                 let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
                 app.session.prefs.interface_language = code.into();
                 let lang = crate::i18n::Lang::from_code(code).unwrap();

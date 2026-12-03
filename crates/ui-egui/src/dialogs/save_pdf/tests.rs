@@ -398,7 +398,7 @@ fn the_save_summary_button_writes_the_summary() {
     // The web downloads it under the suggested name.
     let downloads: Log = Log::default();
     let dl = downloads.clone();
-    app.services.download = Some(Box::new(move |n: &str, b: &[u8]| {
+    app.services.download = Some(Box::new(move |n: &str, b: &[u8], _k: crate::SaveKind| {
         dl.borrow_mut().push((n.to_string(), b.to_vec()));
         Ok(())
     }));

@@ -632,7 +632,7 @@ mod tests {
         assert!(show_in_browser(&mut app, Mode::Export, false).unwrap_err().contains("opens another app"));
         app.ui.answering_control = false;
         assert!(crate::menus::enabled(&app, BROWSER));
-        app.services.download = Some(Box::new(|_: &str, _: &[u8]| Ok(())));
+        app.services.download = Some(Box::new(|_: &str, _: &[u8], _k: crate::SaveKind| Ok(())));
         assert!(!crate::menus::enabled(&app, BROWSER), "the command palette and menus show it disabled on the web");
         assert!(show_in_browser(&mut app, Mode::Export, false).is_err());
         assert!(written.borrow().is_empty() && open_urls(&mut app).is_empty());

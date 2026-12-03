@@ -1744,7 +1744,7 @@ fn write_text_file(
             None => Err("no file writer".into()),
         },
         None => match app.services.download.as_mut() {
-            Some(dl) => dl(&format.file_name(), &bytes).map(|()| Value::Null),
+            Some(dl) => dl(&format.file_name(), &bytes, crate::SaveKind::Export).map(|()| Value::Null),
             None if format == TextFormat::Sheet => Ok(json!({"pdf": vectorcraft_svg::base64_encode(&bytes)})),
             None => Ok(json!({"text": String::from_utf8_lossy(&bytes)})),
         },

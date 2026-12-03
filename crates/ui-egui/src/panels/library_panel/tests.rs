@@ -331,7 +331,7 @@ fn saving_to_a_file_and_opening_a_palette_file() {
 
 fn browser_library<K: LibraryKind>(filename: &str, bytes: &[u8], entry: &str) -> Option<String> {
     let mut app = app();
-    app.services.download = Some(Box::new(|_, _| Ok(())));
+    app.services.download = Some(Box::new(|_, _, _k: crate::SaveKind| Ok(())));
     let picker = scripted(&mut app);
     let undo = undo_len(&app);
     crate::tests::picks::asks(&mut app, &format!("{}.other", K::OPEN));
@@ -394,7 +394,7 @@ fn the_save_dialog_writes_swatch_exchange_files() {
     let downloads = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
     let dl = downloads.clone();
     let services = crate::Services {
-        download: Some(Box::new(move |name: &str, _: &[u8]| {
+        download: Some(Box::new(move |name: &str, _: &[u8], _k: crate::SaveKind| {
             dl.borrow_mut().push(name.to_string());
             Ok(())
         })),
@@ -622,7 +622,7 @@ fn locate_library_loads_browser_contents_into_the_missing_panel() {
 
     let mut app = restarted(&app);
     tidy(&mut app);
-    app.services.download = Some(Box::new(|_, _| Ok(())));
+    app.services.download = Some(Box::new(|_, _, _k: crate::SaveKind| Ok(())));
     let picker = scripted(&mut app);
     assert_eq!(app.run("ui.libraryPanel.locate", json!({"panel": missing})), Ok(json!({"pending": "fileDialog"})));
     picker.answer_contents(&[("Replacement.gpl", palette)]);

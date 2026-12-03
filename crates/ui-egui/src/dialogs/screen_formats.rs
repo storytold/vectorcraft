@@ -560,7 +560,7 @@ mod tests {
 
     fn export_panel() -> Panel {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        app.services.download = Some(Box::new(|_, _| Ok(())));
+        app.services.download = Some(Box::new(|_, _, _k: crate::SaveKind| Ok(())));
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         let mut panel = Panel::new(app, crate::tests::picks::dialogs);
         panel.room(egui::vec2(1100.0, 1000.0));
@@ -707,7 +707,7 @@ mod tests {
     #[test]
     fn the_browser_preset_picker_routes_by_content_without_opening_drawings() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.services.download = Some(Box::new(|_, _| Ok(())));
+        app.services.download = Some(Box::new(|_, _, _k: crate::SaveKind| Ok(())));
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         app.run("document.exportPresets.save", json!({"name": "Fleet", "settings": {"formats": [{"format": "png"}]}})).unwrap();
         let export = app.run("document.exportPresets.export", json!({"names": ["Fleet"]})).unwrap();

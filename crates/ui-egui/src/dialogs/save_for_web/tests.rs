@@ -22,7 +22,7 @@ pub(super) fn app(dir: &std::path::Path, web: bool) -> (VectorcraftApp, Log) {
     let l = log.clone();
     let mut services = Services::default();
     if web {
-        services.download = Some(Box::new(move |name: &str, b: &[u8]| {
+        services.download = Some(Box::new(move |name: &str, b: &[u8], _k: crate::SaveKind| {
             l.borrow_mut().push(format!("download {name} {}", b.len()));
             Ok(())
         }));

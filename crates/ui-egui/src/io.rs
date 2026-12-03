@@ -42,7 +42,7 @@ pub use save::{
 };
 pub(crate) use save::{
     clear_notes_left, export_path, is_web, notes_of, report_saved, show_with_notes, target_path, write_named, write_named_over, write_reporting,
-    write_to,
+    write_to, write_to_kind,
 };
 #[cfg(test)]
 pub(crate) use save::{report_write_error, saved_status};
@@ -286,8 +286,9 @@ mod tests {
     fn a_download_that_cannot_start_leaves_the_document_unsaved_and_open() {
         let started = Rc::new(RefCell::new(false));
         let ok = started.clone();
-        let download: crate::DownloadFn =
-            Box::new(move |_: &str, _: &[u8]| if *ok.borrow() { Ok(()) } else { Err("the browser refused the download".into()) });
+        let download: crate::DownloadFn = Box::new(
+            move |_: &str, _: &[u8], _k: crate::SaveKind| if *ok.borrow() { Ok(()) } else { Err("the browser refused the download".into()) },
+        );
         let mut app = windowed(Services { download: Some(download), ..Default::default() });
         app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
@@ -382,6 +383,27 @@ mod tests {
             export(&mut app, Some("ai"), Some("Art.ai".into()), &json!({})).unwrap();
             assert_eq!(active(&app), Some(artboard), "the Export As dialog");
         }
+    }
+
+    /// The kind of a write travels with its bytes: a copy named like a document is a document,
+    /// and an export is an export, whatever its name is.
+    #[test]
+    fn the_save_kind_is_carried_by_the_write_not_read_from_the_name() {
+        let written = Rc::new(RefCell::new(Vec::new()));
+        let seen = written.clone();
+        let download: crate::DownloadFn = Box::new(move |name: &str, _: &[u8], kind: crate::SaveKind| {
+            seen.borrow_mut().push((name.to_string(), kind));
+            Ok(())
+        });
+        let mut app = VectorcraftApp::new(Session::new(), Services { download: Some(download), ..Default::default() });
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        save(&mut app, SaveMode::Copy, &json!({"path": "Poster copy.vectorcraft"}), false).unwrap();
+        crate::io::export(&mut app, Some("png"), Some("Poster.png".into()), &json!({})).unwrap();
+        assert_eq!(
+            *written.borrow(),
+            [("Poster copy.vectorcraft".to_string(), crate::SaveKind::Document), ("Poster.png".to_string(), crate::SaveKind::Export),]
+        );
     }
 
     fn bytes_of(app: &mut VectorcraftApp, cmd: &str, p: Value) -> Vec<u8> {

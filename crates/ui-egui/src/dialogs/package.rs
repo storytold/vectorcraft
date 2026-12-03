@@ -171,8 +171,9 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
     let in_background = later.clone();
     let work = move |write: Writer| {
         // A writer error that already names the file (an automation root's refusal) is kept as it is.
-        let mut write =
-            |path: &str, bytes: &[u8]| write(path, bytes).map_err(|e| EngineError::Other(if e.contains(path) { e } else { format!("{path}: {e}") }));
+        let mut write = |path: &str, bytes: &[u8]| {
+            write(path, bytes, crate::SaveKind::Export).map_err(|e| EngineError::Other(if e.contains(path) { e } else { format!("{path}: {e}") }))
+        };
         package.write(&mut write).map_err(|e| e.to_string())
     };
     let start =

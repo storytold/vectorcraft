@@ -151,7 +151,7 @@ mod tests {
             "Exporting a.png".into(),
             None,
             Some(p.clone()),
-            |w| w("/a.png", b"x").map(|()| json!({})),
+            |w| w("/a.png", b"x", crate::SaveKind::Export).map(|()| json!({})),
             |_, r| r,
         );
         assert_eq!(r.unwrap()["background"], true);
@@ -180,7 +180,7 @@ mod tests {
             "Exporting b.png".into(),
             None,
             Some(p.clone()),
-            |w| w("/b.png", b"x").map(|()| json!({})),
+            |w| w("/b.png", b"x", crate::SaveKind::Export).map(|()| json!({})),
             |_, r| r,
         )
         .unwrap();
