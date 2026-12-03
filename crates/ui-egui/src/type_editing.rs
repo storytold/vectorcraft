@@ -398,6 +398,21 @@ fn move_key(step: NavMove, mods: MoveMods) -> Option<(ToolKey, Mods)> {
     Some((key, Mods { shift: mods.extend, cmd: wide, ..Mods::default() }))
 }
 
+/// The Alt+arrow chords that step the type being edited (kerning or tracking, leading, baseline shift; with the command
+/// modifier five steps), each with the tool key and modifiers the engine's key handler reads for it.
+fn step_chords() -> Vec<(Chord, ToolKey, Mods)> {
+    use craft::keymap::Key;
+    let arrows = [(Key::Left, ToolKey::Left), (Key::Right, ToolKey::Right), (Key::Up, ToolKey::Up), (Key::Down, ToolKey::Down)];
+    let mut out = Vec::with_capacity(16);
+    for (key, tool_key) in arrows {
+        for (shift, cmd) in [(false, false), (true, false), (false, true), (true, true)] {
+            let chord = Chord::new(craft::keymap::Mods { cmd, shift, ..craft::keymap::Mods::ALT }, key);
+            out.push((chord, tool_key, Mods { alt: true, shift, cmd, ..Mods::default() }));
+        }
+    }
+    out
+}
+
 impl Component for TypeEditor<'_> {
     const ROLE: Role = Role::MULTILINE_TEXT_INPUT;
     const INPUT: craft::ui::contract::Input = craft::ui::contract::Input::Editor;
@@ -447,6 +462,17 @@ impl Component for TypeEditor<'_> {
         while let Some(chord) = cx.take_first_claimed(&chords) {
             fired.extend(digit_chords.iter().find(|(c, _)| *c == chord).map(|(_, command)| *command));
         }
+        // The editor's key table reads Option+Left and Option+Right as word moves on macOS and gives Alt+Up and
+        // Alt+Down no move, so the Alt+arrow chords that step the type are claimed and go to the tool with Alt held.
+        let step_chords = step_chords();
+        for (chord, ..) in &step_chords {
+            cx.claim(*chord);
+        }
+        let claimed: Vec<_> = step_chords.iter().map(|(chord, ..)| *chord).collect();
+        let mut steps_fired = Vec::new();
+        while let Some(chord) = cx.take_first_claimed(&claimed) {
+            steps_fired.extend(step_chords.iter().find(|(c, ..)| *c == chord).map(|(_, key, mods)| (*key, *mods)));
+        }
         // A new edit takes the keys ([`show`]); a click away loses them.
         if !cx.appeared() && !cx.is_focused() {
             keep_marked_text(self.app);
@@ -470,6 +496,11 @@ impl Component for TypeEditor<'_> {
         for command in fired {
             if self.app.session.tool_wants_text() {
                 self.run(command, view);
+            }
+        }
+        for (key, mods) in steps_fired {
+            if self.app.session.tool_wants_text() {
+                text_key(self.app, key, mods);
             }
         }
     }
