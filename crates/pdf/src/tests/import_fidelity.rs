@@ -712,6 +712,85 @@ fn a_mesh_shading_of_thousands_of_patches_becomes_gradient_meshes() {
     assert_eq!(all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Mesh(_))).count(), 5000);
 }
 
+/// The gradient meshes a page drawing shading `sh` (`/Sh0 sh`) comes in as, with the import's
+/// warnings.
+fn meshes_of(sh: &str) -> (Vec<vectorcraft_doc::live::GradientMesh>, Vec<String>) {
+    let s = first_extra(1);
+    let r = open_with(&one_page("/Sh0 sh", &format!("/Shading << /Sh0 {s} 0 R >>"), &[sh]), |_| {});
+    let meshes = all(&r.document).into_iter().filter_map(|n| if let NodeKind::Mesh(m) = n.kind { Some(m) } else { None }).collect();
+    (meshes, r.warnings)
+}
+
+/// A tensor-product patch mesh shading's dictionary for [`tensor_patch`] data.
+const TENSOR_MESH: &str = "/ShadingType 7 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 1 0 1 0 1] /Filter /ASCIIHexDecode";
+
+/// One tensor patch over the same boundary as [`coons_patch`], with its four inner points far
+/// outside it at (250, 250).
+fn tensor_patch() -> Vec<u8> {
+    let mut data = coons_patch();
+    let colors = data.split_off(1 + 24);
+    data.extend([250; 8]);
+    data.extend(colors);
+    data
+}
+
+/// A triangle mesh shading's dictionary (types 4 and 5 share their vertex layout).
+const TRIANGLE_MESH: &str = "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 1 0 1 0 1] /Filter /ASCIIHexDecode";
+
+/// One triangle: red at (10, 10), green at (90, 10), blue at (50, 90), each vertex with flag 0.
+fn triangle() -> Vec<u8> {
+    [[0, 10, 10, 255, 0, 0], [0, 90, 10, 0, 255, 0], [0, 50, 90, 0, 0, 255]].concat()
+}
+
+/// A tensor-product patch mesh (type 7) comes in as the gradient mesh of its boundary, the same
+/// mesh a Coons patch over that boundary gives: its inner points do not move it.
+#[test]
+fn a_tensor_patch_mesh_becomes_the_gradient_mesh_of_its_boundary() {
+    let (tensor, warnings) = meshes_of(&stream(TENSOR_MESH, &hex(&tensor_patch())));
+    let [m] = tensor.as_slice() else { panic!("one mesh: {tensor:?} {warnings:?}") };
+    assert_eq!((m.rows, m.cols), (1, 1));
+    let at = |r, c| &m.points[m.idx(r, c)];
+    assert!((at(0, 0).p - kurbo::Point::new(10.0, 90.0)).hypot() < 0.01, "{:?}", at(0, 0).p);
+    assert!((at(1, 1).p - kurbo::Point::new(90.0, 10.0)).hypot() < 0.01, "{:?}", at(1, 1).p);
+    assert_eq!(at(0, 0).color.to_rgb(), [1.0, 0.0, 0.0]);
+    assert_eq!(at(1, 0).color.to_rgb(), [0.0, 1.0, 0.0]);
+    assert_eq!(at(1, 1).color.to_rgb(), [0.0, 0.0, 1.0]);
+    assert_eq!(at(0, 1).color.to_rgb(), [1.0, 1.0, 1.0]);
+    let (coons, _) = meshes_of(&stream(COONS_MESH, &hex(&coons_patch())));
+    assert_eq!(Some(m), coons.first(), "the mesh of a Coons patch over the same boundary");
+}
+
+/// A triangle mesh (types 4 and 5) comes in as one gradient mesh per triangle, a patch whose last
+/// two corners are the triangle's third vertex, each corner in its vertex's color.
+#[test]
+fn a_triangle_mesh_becomes_a_gradient_mesh() {
+    let (meshes, warnings) = meshes_of(&stream(TRIANGLE_MESH, &hex(&triangle())));
+    let [m] = meshes.as_slice() else { panic!("one mesh: {meshes:?} {warnings:?}") };
+    assert_eq!((m.rows, m.cols), (1, 1));
+    let at = |r, c| &m.points[m.idx(r, c)];
+    // PDF y 10 is page y 90.
+    let want = [((0, 0), (10.0, 90.0), [1.0, 0.0, 0.0]), ((1, 0), (90.0, 90.0), [0.0, 1.0, 0.0]), ((1, 1), (50.0, 10.0), [0.0, 0.0, 1.0])];
+    for ((r, c), (x, y), color) in want {
+        assert!((at(r, c).p - kurbo::Point::new(x, y)).hypot() < 0.01, "({r}, {c}): {:?}", at(r, c).p);
+        assert_eq!(at(r, c).color.to_rgb(), color, "({r}, {c})");
+    }
+    assert_eq!(at(0, 1).p, at(1, 1).p, "the third vertex closes the patch");
+}
+
+/// A tensor patch or triangle mesh of more patches than the importer reads is not a gradient mesh:
+/// it comes in as a flat gray, with a warning.
+#[test]
+fn a_tensor_or_triangle_mesh_over_the_patch_limit_is_a_flat_gray() {
+    let over = 16_385;
+    let tensor: Vec<u8> = std::iter::repeat_n(tensor_patch(), over).flatten().collect();
+    let triangles: Vec<u8> = std::iter::repeat_n(triangle(), over).flatten().collect();
+    for (name, sh) in [("tensor", stream(TENSOR_MESH, &hex(&tensor))), ("triangle", stream(TRIANGLE_MESH, &hex(&triangles)))] {
+        let (meshes, warnings) = meshes_of(&sh);
+        assert!(meshes.is_empty(), "{name}: {} meshes", meshes.len());
+        assert!(warnings.iter().any(|w| w.contains("flat grey")), "{name}: {warnings:?}");
+    }
+}
+
 /// A stroke painted with a mesh shading (how Illustrator writes a freeform gradient on a stroke)
 /// is the mesh clipped to the area the stroke paints, dashes included, not a flat grey.
 #[test]
