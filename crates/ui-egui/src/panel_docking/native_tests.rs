@@ -630,6 +630,11 @@ fn a_panel_floated_in_any_built_in_workspace_opens_a_shown_window() {
             let mut h = Harness::new();
             h.app.run("window.workspace", json!({"name": workspace.name})).unwrap();
             h.frames(3);
+            // Some workspaces open an icon flyout. Put it away before floating another panel.
+            if let Some(open) = h.app.ui.open_panel.clone() {
+                h.app.run("window.panel", json!({"panel": open})).unwrap();
+                assert!(h.app.ui.open_panel.is_none(), "{}: the workspace flyout is dismissed", workspace.name);
+            }
             h.app.run("window.panel.float", json!({"panel": panel, "x": 200, "y": 200})).unwrap();
             h.frames(6);
             let viewport = h.viewport(panel);

@@ -1190,13 +1190,13 @@ fn plugin_menus_show_the_plugins_names_in_the_ui_language() {
     let (filter, effect, importer) = ("test.ui.translated.filter", "test.ui.translated.effect", "test.ui.translated.importer");
     let translations = r#""translations":{"de":{"name":"Aufräumen","commands":{"grow":{"label":"Wachsen"}}},"pt":{"name":"Arrumar"}}"#;
     let filter_manifest = format!(
-        r#"{{"id":"{filter}","name":"Tidy","kind":"filter","commands":[{{"id":"grow","label":"Grow","params":{{"by":{{"type":"bool"}}}}}}],{translations}}}"#
+        r#"{{"id":"{filter}","name":"Tidy artwork","kind":"filter","commands":[{{"id":"grow","label":"Grow artwork","params":{{"by":{{"type":"bool"}}}}}}],{translations}}}"#
     );
     let effect_manifest = format!(
-        r#"{{"id":"{effect}","name":"Wobble","kind":"effect","params":{{"on":{{"type":"bool"}}}},"translations":{{"de":{{"name":"Wackeln"}}}}}}"#
+        r#"{{"id":"{effect}","name":"Wobble artwork","kind":"effect","params":{{"on":{{"type":"bool"}}}},"translations":{{"de":{{"name":"Wackeln"}}}}}}"#
     );
     let importer_manifest =
-        format!(r#"{{"id":"{importer}","name":"Plotter","kind":"importer","extensions":["tpx"],"translations":{{"de":{{"name":"Zeichner"}}}}}}"#);
+        format!(r#"{{"id":"{importer}","name":"Plot artwork","kind":"importer","extensions":["tpx"],"translations":{{"de":{{"name":"Zeichner"}}}}}}"#);
     for manifest in [filter_manifest, effect_manifest, importer_manifest] {
         let module = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
         app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap();
@@ -1213,14 +1213,14 @@ fn plugin_menus_show_the_plugins_names_in_the_ui_language() {
         assert!(de.contains(&label.to_string()), "{label} in German: {de:?}");
     }
     // Other tests' plug-ins may be installed meanwhile: only this test's names are checked.
-    for label in ["Tidy ›", "Tidy", "Grow…", "Wobble…", "Plotter…"] {
+    for label in ["Tidy artwork ›", "Tidy artwork", "Grow artwork…", "Wobble artwork…", "Plot artwork…"] {
         assert!(!de.contains(&label.to_string()), "{label} in German: {de:?}");
     }
     let pt_br = shown("pt-br");
-    assert!(pt_br.contains(&"Arrumar ›".to_string()) && pt_br.contains(&"Grow…".to_string()), "pt, then the manifest: {pt_br:?}");
+    assert!(pt_br.contains(&"Arrumar ›".to_string()) && pt_br.contains(&"Grow artwork…".to_string()), "pt, then the manifest: {pt_br:?}");
     for lang in ["en", "fr"] {
         let other = shown(lang);
-        for label in ["Tidy ›", "Grow…", "Wobble…", "Plotter…"] {
+        for label in ["Tidy artwork ›", "Grow artwork…", "Wobble artwork…", "Plot artwork…"] {
             assert!(other.contains(&label.to_string()), "{label} in {lang}: {other:?}");
         }
     }
@@ -1240,7 +1240,7 @@ fn plugin_menus_show_the_plugins_names_in_the_ui_language() {
     assert_eq!(command, Some(("Wachsen".to_string(), "Object › Plug-ins › Aufräumen".to_string())));
     assert_eq!(own.map(|r| r.0), Some("Aufräumen".to_string()));
     let (_, command, _) = rows("en");
-    assert_eq!(command, Some(("Grow".to_string(), "Object › Plug-ins › Tidy".to_string())));
+    assert_eq!(command, Some(("Grow artwork".to_string(), "Object › Plug-ins › Tidy artwork".to_string())));
     // Last Effect names the effect as Effect › Plug-ins does.
     app.last_effect = Some((vectorcraft_plugins::effect::effect_id(effect), json!({})));
     let last = |lang: &str| {
@@ -1251,7 +1251,7 @@ fn plugin_menus_show_the_plugins_names_in_the_ui_language() {
     };
     let (de, de_dynamic) = last("de");
     assert!(de.contains("Wackeln…") && de_dynamic == "Last Effect: Wackeln…", "{de} / {de_dynamic}");
-    assert_eq!(last("en"), ("Last Effect: Wobble…".to_string(), "Last Effect: Wobble…".to_string()));
+    assert_eq!(last("en"), ("Last Effect: Wobble artwork…".to_string(), "Last Effect: Wobble artwork…".to_string()));
     app.last_effect = None;
     for id in [filter, effect, importer] {
         app.run("plugin.remove", json!({"id": id})).unwrap();
