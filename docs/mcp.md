@@ -16810,8 +16810,10 @@ from 1 to 1000. Keys with no width or no height are measured by their other side
 keys without bounds make 1 step. `starts` gives, per object, the anchor of its first subpath the blend starts
 from (as the Blend tool's clicks on anchor points do; an open path's last anchor runs it the other way). Steps
 between two live rectangles with the same corner kinds and the same rotation and reflection, and with no scale
-or shear left in their transforms, are live rectangles whose width, height, position and corner radii lie between
-the keys', so their rounded corners stay circular arcs. Other path and live-shape pairs use anchor matching. A start anchor given in
+or shear left in their transforms, are live rectangles whose width, height and drawn corner radii lie between
+the keys', so their rounded corners stay circular arcs. The drawn radius is a key's radius fitted to its sides (a
+20 by 10 key that stores a radius of 50 blends with a radius of 5). On a straight spine the steps' positions also
+lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching. A start anchor given in
 `starts` for either key also sends live rectangles through anchor matching; an all-null `starts` does not. With the
 Blend tool, `press_key` Escape drops the object clicked first and stops the next click adding to the blend
 just made; the document and the selection stay as they are. A blend
