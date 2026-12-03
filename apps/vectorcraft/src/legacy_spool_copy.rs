@@ -10,11 +10,11 @@ use craft_pdf::{
 };
 
 /// Keep the submission's original vector PDF when no transparent RGB sheet can be rendered.
-pub(super) fn flatten(bytes: &[u8], grayscale: bool) -> Option<Flattened> {
+pub(super) fn flatten(bytes: &[u8], grayscale: bool, grayscale_composed: bool) -> Option<Flattened> {
     craft_pdf::check_input_size(bytes.len()).ok()?;
     let bytes = Arc::new(bytes.to_vec());
     let doc = Document::open(bytes.clone()).ok()?;
-    if !rgb_spool_copy_allowed(&doc) {
+    if !colour_spool_copy_allowed(&doc, grayscale && grayscale_composed) {
         return None;
     }
 
@@ -67,9 +67,9 @@ pub(super) fn flatten(bytes: &[u8], grayscale: bool) -> Option<Flattened> {
 }
 
 /// RGB tiles cannot preserve profiled output, process or spot plates, or driver-side overprint.
-/// A plate made of DeviceGray paint also stays on the vector route. Check the composed job so
-/// art arriving from a script or through a shared print resource follows the same policy.
-fn rgb_spool_copy_allowed(doc: &Document) -> bool {
+/// A plate made of DeviceGray paint stays on the vector route. The engine can identify its
+/// grayscale composite explicitly. Inspect the PDF to protect colour choices on either route.
+fn colour_spool_copy_allowed(doc: &Document, grayscale_composed: bool) -> bool {
     const MAX_OBJECTS: usize = 1 << 16;
     let mut budget = DecodeBudget::page();
     let mut saw_rgb = false;
@@ -105,7 +105,7 @@ fn rgb_spool_copy_allowed(doc: &Document) -> bool {
             }
         }
     }
-    saw_rgb
+    saw_rgb || grayscale_composed
 }
 
 fn paints_content(dict: &Dict) -> bool {
@@ -201,7 +201,7 @@ pub(super) mod tests {
     #[test]
     fn transparent_rgb_sheet_is_opaque_and_the_vector_sheet_is_retained() {
         let source = pdf(b"/Alpha gs 1 0 0 rg 10 10 50 50 re f", false, false);
-        let copy = flatten(&source, false).unwrap();
+        let copy = flatten(&source, false, false).unwrap();
         assert_ne!(copy.pdf, source);
         assert!(!copy.every_sheet);
         let doc = Document::open(Arc::new(copy.pdf)).unwrap();
@@ -222,16 +222,18 @@ pub(super) mod tests {
 
     #[test]
     fn live_process_colour_overprint_and_plain_vectors_are_preserved() {
-        assert!(flatten(&pdf(b"/Alpha gs 0 1 0 0 k 10 10 50 50 re f", false, false), false).is_none());
-        assert!(flatten(&pdf(b"/Alpha gs 1 0 0 rg 10 10 50 50 re f", true, false), false).is_none());
-        assert!(flatten(&pdf(b"1 0 0 rg 10 10 50 50 re f", false, false), false).is_none());
-        assert!(flatten(&pdf(b"/Alpha gs 0.6 g 10 10 50 50 re f", false, false), false).is_none());
+        assert!(flatten(&pdf(b"/Alpha gs 0 1 0 0 k 10 10 50 50 re f", false, false), false, false).is_none());
+        assert!(flatten(&pdf(b"/Alpha gs 1 0 0 rg 10 10 50 50 re f", true, false), false, false).is_none());
+        assert!(flatten(&pdf(b"1 0 0 rg 10 10 50 50 re f", false, false), false, false).is_none());
+        let gray = pdf(b"/Alpha gs 0.6 g 10 10 50 50 re f", false, false);
+        assert!(flatten(&gray, true, false).is_none());
+        assert!(flatten(&gray, true, true).is_some());
     }
 
     #[test]
     fn a_soft_masked_rgb_image_does_not_need_vector_colour_operators() {
         let source = pdf(b"q 50 0 0 50 10 10 cm /Image Do Q", false, true);
-        let copy = flatten(&source, false).unwrap();
+        let copy = flatten(&source, false, false).unwrap();
         assert_ne!(copy.pdf, source);
         assert!(!copy.every_sheet);
     }

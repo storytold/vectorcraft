@@ -1,6 +1,8 @@
 //! Desktop printer transport. VectorCraft composes every page and copy before submission;
 //! craft-print owns discovery and spooling.
 use std::process::Command;
+#[cfg(windows)]
+use vectorcraft_ui_egui::print::DriverJob;
 use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer};
 
 mod direct_pdf;
@@ -9,6 +11,27 @@ mod direct_pdf;
 pub struct SystemPrint {
     /// The paper-size lookup in flight, dropped when its worker answers or disconnects.
     papers: PaperLookup,
+    #[cfg(windows)]
+    parent: Option<isize>,
+}
+
+impl SystemPrint {
+    pub fn new(window: &super::host_services::Parent) -> Self {
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            let parent = window.as_ref().and_then(|window| match window.window_handle().ok()?.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                _ => None,
+            });
+            Self { parent, ..Self::default() }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = window;
+            Self::default()
+        }
+    }
 }
 
 impl PrintService for SystemPrint {
@@ -28,6 +51,9 @@ impl PrintService for SystemPrint {
     fn applies_paper(&self) -> bool {
         !cfg!(windows)
     }
+    fn applies_job_options(&self) -> bool {
+        true
+    }
     fn turns_landscape(&self) -> bool {
         // macOS's `lp` doesn't turn a landscape page to the paper: it cuts it off on upright
         // paper. craft-print turns each sheet to its own orientation on Windows.
@@ -38,6 +64,15 @@ impl PrintService for SystemPrint {
     }
     fn setup(&mut self, printer: Option<&str>) -> Result<(), String> {
         system::setup(printer)
+    }
+    fn has_driver_properties(&self) -> bool {
+        craft::print::HAS_DRIVER_SETTINGS_DIALOG
+    }
+    #[cfg(windows)]
+    fn driver_properties(&mut self, job: &mut DriverJob) -> Result<bool, String> {
+        use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON};
+        let _waiting = BEACON.activity(Activity::Dialog);
+        craft::print::driver_settings_dialog(job, self.parent).map_err(|error| error.to_string())
     }
     fn scripts_may_print(&self) -> bool {
         true
@@ -348,17 +383,17 @@ mod system {
         }
     }
     pub fn print(job: &PrintJob) -> Result<String, String> {
+        let settings = settings(job)?;
         if job.direct_pdf {
             return super::direct_pdf::print(job);
         }
-        let settings = settings(job);
         #[cfg(windows)]
         {
             let prepared = settings
                 .printer
                 .as_deref()
                 .filter(|printer| craft::print::xps_driver(printer) == Some(false))
-                .and_then(|_| super::legacy_spool_copy::flatten(job.pdf, settings.grayscale));
+                .and_then(|_| super::legacy_spool_copy::flatten(job.pdf, settings.grayscale, job.grayscale_composed));
             let pdf = prepared.map_or_else(|| job.pdf.to_vec(), |flat| flat.pdf);
             submit_driver(pdf, settings)
         }
@@ -385,9 +420,37 @@ mod system {
     /// The spooler's settings for `job`. Copies, layout, marks and colour management are already in the PDF. Preserve
     /// its physical sheet size and the queue's duplex default without printing copies twice. The driver's paper
     /// keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
-    pub(crate) fn settings(job: &PrintJob) -> craft::print::Job {
+    pub(crate) fn settings(job: &PrintJob) -> Result<craft::print::Job, String> {
+        use vectorcraft_engine::script::printing::{JobOptions, OutputColor, Sides};
+
+        if job.direct_pdf && job.options != JobOptions::default() {
+            return Err("Per-job colour and duplex require the printer driver".into());
+        }
         let options = job.paper.map(|paper| ("media".to_string(), paper.to_string())).into_iter().collect();
-        craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), options, ..Default::default() }
+        let mut settings = craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), options, ..Default::default() };
+        if let Some(properties) = job.driver_settings {
+            if job.direct_pdf || job.printer != Some(properties.printer()) {
+                return Err("The job's printer properties do not match its print destination".into());
+            }
+            let choices = properties.choices();
+            settings.grayscale = choices.grayscale.unwrap_or(false);
+            settings.duplex = choices.duplex;
+            settings.driver_settings = Some(properties.clone());
+        }
+        if let Some(color) = job.options.color {
+            settings.set_output_color(Some(match color {
+                OutputColor::Color => craft::print::OutputColor::Color,
+                OutputColor::Monochrome => craft::print::OutputColor::Monochrome,
+            }));
+        }
+        if let Some(duplex) = job.options.duplex {
+            settings.duplex = Some(match duplex {
+                Sides::OneSided => craft::print::Duplex::Off,
+                Sides::LongEdge => craft::print::Duplex::LongEdge,
+                Sides::ShortEdge => craft::print::Duplex::ShortEdge,
+            });
+        }
+        Ok(settings)
     }
     #[cfg(windows)]
     pub(crate) fn setup_command(printer: Option<&str>, default_printer: Option<&str>) -> Command {
@@ -463,6 +526,45 @@ mod tests {
         assert_eq!(cmd.get_program(), "explorer");
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(args, ["ms-settings:printers"]);
+    }
+    #[test]
+    fn exact_queue_uses_opaque_properties_without_repeating_composed_copies() {
+        let mut bytes = vec![0x4b; 228];
+        bytes[68..70].copy_from_slice(&220u16.to_le_bytes());
+        bytes[70..72].copy_from_slice(&8u16.to_le_bytes());
+        bytes[72..76].copy_from_slice(&(0x800u32 | 0x1000).to_le_bytes());
+        bytes[92..94].copy_from_slice(&1i16.to_le_bytes());
+        bytes[94..96].copy_from_slice(&3i16.to_le_bytes());
+        let properties = craft::print::DriverSettings::new("Proofer", craft::print::rgb::DevMode::from_bytes(bytes).unwrap());
+        let mut job = vectorcraft_ui_egui::print::PrintJob {
+            printer: Some("Proofer"),
+            title: "Proof",
+            pdf: b"%PDF",
+            paper: None,
+            direct_pdf: false,
+            driver_settings: Some(&properties),
+            options: Default::default(),
+            grayscale_composed: false,
+        };
+        let request = super::system::settings(&job).unwrap();
+        assert_eq!(request.printer.as_deref(), Some("Proofer"));
+        assert_eq!(request.copies, 1);
+        assert!(request.grayscale);
+        assert_eq!(request.duplex, Some(craft::print::Duplex::ShortEdge));
+        assert!(request.driver_settings == Some(properties.clone()));
+        use vectorcraft_engine::script::printing::{OutputColor, Sides};
+        job.options.color = Some(OutputColor::Color);
+        job.options.duplex = Some(Sides::OneSided);
+        let explicitly_color = super::system::settings(&job).unwrap();
+        assert_eq!(explicitly_color.output_color(), Some(craft::print::OutputColor::Color));
+        assert_eq!(explicitly_color.duplex, Some(craft::print::Duplex::Off));
+        assert_eq!(explicitly_color.driver_settings, Some(properties.clone()));
+        job.options = Default::default();
+        job.printer = Some("Office");
+        assert!(super::system::settings(&job).is_err());
+        job.printer = Some("Proofer");
+        job.direct_pdf = true;
+        assert!(super::system::settings(&job).is_err());
     }
 }
 
@@ -705,19 +807,28 @@ mod job_settings_tests {
     use vectorcraft_ui_egui::print::PrintJob;
 
     fn job(paper: Option<&str>) -> PrintJob<'_> {
-        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", paper, direct_pdf: false }
+        PrintJob {
+            printer: Some("Card"),
+            title: "Badge",
+            pdf: b"%PDF",
+            paper,
+            direct_pdf: false,
+            driver_settings: None,
+            options: Default::default(),
+            grayscale_composed: false,
+        }
     }
 
     #[test]
     fn the_chosen_paper_goes_to_cups_as_media() {
-        let args = craft::print::lp_args(&settings(&job(Some("CR80"))));
+        let args = craft::print::lp_args(&settings(&job(Some("CR80"))).unwrap());
         assert!(args.windows(2).any(|w| w == ["-o", "media=CR80"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-d", "Card"]), "{args:?}");
     }
 
     #[test]
     fn without_a_paper_the_queue_keeps_its_own() {
-        let args = craft::print::lp_args(&settings(&job(None)));
+        let args = craft::print::lp_args(&settings(&job(None)).unwrap());
         assert!(!args.iter().any(|a| a.starts_with("media=")), "{args:?}");
     }
 }

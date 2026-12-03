@@ -49,6 +49,8 @@ use super::form;
 use crate::print::{Paper, Papers};
 use crate::{VectorcraftApp, graphics};
 
+mod properties;
+
 pub(crate) const SECTIONS: [&str; 7] = ["General", "Marks and Bleed", "Output", "Graphics", "Color Management", "Advanced", "Summary"];
 
 /// The default print settings as JSON: what a field an agent left out reads as.
@@ -61,7 +63,7 @@ static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| sections(&Lists::default())
 const PLACED: &str = "tileOrigin.placed";
 
 /// The fields that aren't print settings.
-const NOT_SETTINGS: [&str; 1] = ["directPdf"];
+const NOT_SETTINGS: [&str; 3] = ["directPdf", "driverColor", "driverDuplex"];
 
 /// The Printer list's entries besides the system's printers; `PDF_FILE` is the destination that
 /// saves the job as a PDF.
@@ -112,6 +114,7 @@ struct Open {
     preview: Option<(Stamp, Arc<Result<Value, String>>)>,
     /// The printer row's driver controls, as the dialog was last given them.
     driver: DriverControls,
+    properties: properties::Draft,
     /// The printer the Media list was made for, and the paper sizes its driver offers (while its lookup runs, the sizes
     /// of the printer before it).
     papers: (String, Vec<Paper>),
@@ -138,6 +141,7 @@ struct Drained {
     /// The preset editor's name.
     name: String,
     setup: Option<String>,
+    direct_pdf: bool,
     moves: EditEvents<egui::Pos2>,
     events: Vec<NamedPresetEvent<String>>,
     ok: Option<PrintAnswer>,
@@ -321,13 +325,38 @@ fn start(
     } else {
         vec![]
     };
+    if mode == PrintMode::Print && app.services.print.as_ref().is_some_and(|s| s.applies_job_options()) {
+        let choices = |entries: &[(&str, &str)]| {
+            ParamKind::choice(entries.iter().map(|(key, label)| (key.to_string(), label.to_string().into())).collect(), None)
+        };
+        header.push(Param::new(
+            "driverColor",
+            tl!("Color:"),
+            choices(&[("", tl!("Printer default")), ("color", tl!("Color")), ("monochrome", tl!("Grayscale"))]),
+        ));
+        header.push(Param::new(
+            "driverDuplex",
+            tl!("Sides:"),
+            choices(&[
+                ("", tl!("Printer default")),
+                ("oneSided", tl!("One-sided")),
+                ("longEdge", tl!("Two-sided, long edge")),
+                ("shortEdge", tl!("Two-sided, short edge")),
+            ]),
+        ));
+    }
     header.push(Param::custom("__discovery", "", |ui, fields, _| {
         let text = if fields.bool("__discovery") == Some(true) { tl!("Finding printers. PDF File and Done are available.") } else { "" };
         Text::new(text).show(ui)
     }));
     let taken: Vec<String> = taken_names(app);
     let named = editing.clone();
-    let driver = driver(has_setup(app), &state.settings.destination);
+    let available = driver_support(app);
+    let driver = driver(available, &state.settings.destination, mode, false);
+    if available == DriverControls::Properties && mode == PrintMode::Print {
+        header
+            .push(Param::custom("__properties", "", |ui, fields, _| Text::new(fields.text("__properties").unwrap_or_default().to_owned()).show(ui)));
+    }
     let printer = printer_of(&state.settings.destination);
     let (papers, papers_pending) = papers_of(app, mode, &printer, true);
     if papers_pending {
@@ -363,6 +392,7 @@ fn start(
         art: None,
         preview: None,
         driver,
+        properties: properties::Draft::default(),
         papers: (printer, papers),
         papers_pending,
         media,
@@ -475,16 +505,21 @@ fn discover(app: &mut VectorcraftApp) -> mpsc::Receiver<Vec<Printer>> {
     rx
 }
 
-/// Whether the print service can open a printer's settings (`print.printerSetup`).
-fn has_setup(app: &VectorcraftApp) -> bool {
-    app.services.print.as_ref().is_some_and(|s| s.has_setup())
+/// Choose the action the host offers for a queue.
+fn driver_support(app: &VectorcraftApp) -> DriverControls {
+    match app.services.print.as_ref() {
+        Some(service) if service.has_driver_properties() => DriverControls::Properties,
+        Some(service) if service.has_setup() => DriverControls::Page,
+        _ => DriverControls::None,
+    }
 }
 
-/// The printer row's Setup…: shown when the print service can open printer settings (`setup`) and `destination`
-/// is a printer.
-fn driver(setup: bool, destination: &Destination) -> DriverControls {
-    let printer = matches!(destination, Destination::Printer(name) if name != PDF_FILE);
-    if setup && printer { DriverControls::Page } else { DriverControls::None }
+fn driver(available: DriverControls, destination: &Destination, mode: PrintMode, direct_pdf: bool) -> DriverControls {
+    let Destination::Printer(name) = destination else { return DriverControls::None };
+    if name == PDF_FILE || (available == DriverControls::Properties && (name.is_empty() || mode != PrintMode::Print || direct_pdf)) {
+        return DriverControls::None;
+    }
+    available
 }
 
 /// The names a new preset may not take: [Default] and the saved presets.
@@ -547,10 +582,11 @@ fn discovery_valid(p: &mut HostedPrint, mode: PrintMode, pending: bool) {
 /// One pass of the pump over the open dialog; false once it has closed.
 fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs, open: &mut Open) -> bool {
     // Setup… looks the printers up again on some systems, so the row shows it once the discovery has ended.
-    let setup = has_setup(app) && open.discovery.is_none();
+    let available = if open.discovery.is_none() { driver_support(app) } else { DriverControls::None };
     let Some(mut d) = on(dialogs, |p| {
         // The printer row shows Setup… for the printer chosen, and none for PDF File.
-        let driver = driver(setup, &p.state().settings.destination);
+        let direct_pdf = p.fields().bool("directPdf").unwrap_or(false);
+        let driver = driver(available, &p.state().settings.destination, open.mode, direct_pdf);
         p.set_driver(driver);
         Drained {
             driver,
@@ -562,6 +598,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             } else {
                 None
             },
+            direct_pdf,
             moves: p.take_moves(),
             events: p.take_preset_events(),
             ok: p.take_ok(),
@@ -714,10 +751,25 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             });
         }
     }
-    if let Some(printer) = d.setup
-        && let Err(e) = app.run("print.printerSetup", json!({ "printer": printer }))
-    {
-        app.status(e);
+    if let Some(printer) = d.setup {
+        if d.driver == DriverControls::Properties {
+            let result = open.properties.open(&printer, |job| app.services.print.as_mut().ok_or("Printing is unavailable")?.driver_properties(job));
+            if let Err(error) = &result {
+                app.status(error);
+                announce(ctx, error.clone(), Politeness::Polite);
+            }
+            // Even if an Enter press was pending in this frame, only an explicit subsequent
+            // Print action may send a job after the driver dialog closes.
+            if d.ok.take().is_some() {
+                on(dialogs, |p| p.answer_ok(Err(tl!("Choose Print to send the job").into())));
+            }
+        } else if let Err(error) = app.run("print.printerSetup", json!({ "printer": printer })) {
+            app.status(error);
+        }
+    }
+    if available == DriverControls::Properties {
+        let properties = if d.direct_pdf { String::new() } else { open.properties.summary(&d.printer) };
+        on(dialogs, |p| p.set_field("__properties", properties.into()));
     }
     let doc = app.session.active().map_or((0, 0), |s| (s.uid, s.revision));
     let stamp = (d.settings.to_string(), doc);
@@ -845,14 +897,20 @@ fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &st
     if matches!(answer.finish, PrintFinish::Print) && applies_paper && (open.papers_pending || open.papers.0 != printer) {
         return Err("The printer's paper sizes are still loading; try Print again in a moment.".into());
     }
+    let properties = if answer.finish == PrintFinish::Print && !to_file && !direct_pdf { open.properties.for_job(printer)?.cloned() } else { None };
     // Laid out first, so a bad range or overlap is refused before anything is kept.
     app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string())?;
     app.run("print.setup", json!({ "settings": settings }))?;
     match answer.finish {
         PrintFinish::Print => {
             let paper = if applies_paper { driver_paper_key(&answer.fields, &open.papers.1) } else { None };
-            let job = json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf, "paper": paper });
-            crate::print::run(app, &job).map(|_| ())
+            let choice = |name| answer.fields.text(name).filter(|value| !value.is_empty());
+            let driver_options = (!to_file && !direct_pdf).then(|| json!({ "color": choice("driverColor"), "duplex": choice("driverDuplex") }));
+            let job = json!({
+                "settings": settings, "printer": printer, "toFile": to_file,
+                "directPdf": direct_pdf, "paper": paper, "driverOptions": driver_options
+            });
+            crate::print::run_with_driver_settings(app, &job, properties).map(|_| ())
         }
         // Done only keeps the settings.
         _ => Ok(()),

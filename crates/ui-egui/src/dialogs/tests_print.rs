@@ -1599,3 +1599,89 @@ fn print_past_max_pages_neither_prints_nor_saves() {
     assert!(app.run("file.print", json!({"maxPages": null})).is_err());
     assert_eq!(jobs.borrow().len(), 1, "nothing more is sent");
 }
+
+#[test]
+fn properties_are_kept_for_the_exact_job_and_a_refusal_sends_nothing() {
+    use crate::print::{DriverJob, DriverSettings};
+    use craft::print::rgb::DevMode;
+
+    fn fixture_properties(printer: &str, marker: u8) -> DriverSettings {
+        let mut bytes = vec![marker; 228];
+        bytes[68..70].copy_from_slice(&220u16.to_le_bytes());
+        bytes[70..72].copy_from_slice(&8u16.to_le_bytes());
+        bytes[72..76].copy_from_slice(&(0x800u32 | 0x1000).to_le_bytes());
+        bytes[92..94].copy_from_slice(&1i16.to_le_bytes());
+        bytes[94..96].copy_from_slice(&3i16.to_le_bytes());
+        DriverSettings::new(printer, DevMode::from_bytes(bytes).unwrap())
+    }
+
+    struct PropertiesPrint {
+        jobs: Jobs,
+        opened: Rc<RefCell<Vec<String>>>,
+        settings: Rc<RefCell<Vec<DriverSettings>>>,
+    }
+
+    impl PrintService for PropertiesPrint {
+        fn printers(&mut self) -> Vec<Printer> {
+            MockPrint(self.jobs.clone()).printers()
+        }
+
+        fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+            self.settings.borrow_mut().extend(job.driver_settings.cloned());
+            MockPrint(self.jobs.clone()).print(job)
+        }
+
+        fn has_driver_properties(&self) -> bool {
+            true
+        }
+
+        fn driver_properties(&mut self, job: &mut DriverJob) -> Result<bool, String> {
+            let printer = job.printer.as_deref().unwrap();
+            self.opened.borrow_mut().push(printer.to_owned());
+            match printer {
+                "Proofer" if job.driver_settings.is_none() => {
+                    job.driver_settings = Some(fixture_properties(printer, 0x4b));
+                    Ok(true)
+                }
+                "Proofer" => {
+                    assert!(job.driver_settings == Some(fixture_properties(printer, 0x4b)));
+                    job.driver_settings = Some(fixture_properties(printer, 0x6a));
+                    Ok(false)
+                }
+                "Office" => {
+                    assert!(job.driver_settings.is_none());
+                    Err("The driver's properties are unavailable".into())
+                }
+                _ => panic!("a different printer was requested"),
+            }
+        }
+    }
+
+    let jobs = Jobs::default();
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let settings = Rc::new(RefCell::new(Vec::new()));
+    let service = PropertiesPrint { jobs: jobs.clone(), opened: opened.clone(), settings: settings.clone() };
+    let services = Services { print: Some(Box::new(service)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    press(&mut app, "Properties…");
+    press(&mut app, "Properties…");
+    assert!(jobs.borrow().is_empty(), "opening or canceling Properties must never submit a job");
+    set(&mut app, "printer", json!("Office"));
+    pump(&mut app);
+    press(&mut app, "Properties…");
+    confirm(&mut app);
+    assert!(jobs.borrow().is_empty(), "an unsupported choice must never print with defaults");
+    assert!(is_open(&app), "the user can correct the queue or try its properties again");
+    assert!(settings.borrow().is_empty());
+    assert!(!fields(&app).to_string().contains("devMode"));
+
+    set(&mut app, "printer", json!("Proofer"));
+    confirm(&mut app);
+    assert_eq!(*opened.borrow(), ["Proofer", "Proofer", "Office"]);
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(jobs.borrow()[0].0.as_deref(), Some("Proofer"));
+    assert!(settings.borrow().as_slice() == [fixture_properties("Proofer", 0x4b)]);
+}
