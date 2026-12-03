@@ -666,6 +666,21 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         if let Some(name) = early {
             self.share_early(name);
         }
+        // `$.global['local']` or `this['local']` used as a value (`var alias = $.global['local']`,
+        // `f(this['local'])`): another name may hold the global variable's object.
+        if !changes
+            && !t.is(".")
+            && !t.is("[")
+            && let Some((_, name)) = self.global_bracket.as_ref().filter(|(at, _)| h0.is_some_and(|s| s.start == *at))
+        {
+            match name.clone() {
+                Some(name) => {
+                    self.forget_writer(&name);
+                    self.share_early_as(&name, true);
+                }
+                None => self.forget_writers(),
+            }
+        }
         // A document write method of a global variable replaced through a bracket form:
         // `$.global['local'].saveAs = …`, `this['local']['saveAs'] = …` or `$.global.local['saveAs'] = …`.
         if changes {

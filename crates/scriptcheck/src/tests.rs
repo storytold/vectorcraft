@@ -1306,6 +1306,54 @@ fn a_method_replaced_through_a_bracketed_global_member_ends_the_own_save_as() {
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5][..]));
 }
 
+/// A bracketed read of the global variable used as a value (`var alias = $.global['local']`) shares
+/// its object, so a later literal's `saveAs` is not the script's own.
+#[test]
+fn a_bracketed_global_member_used_as_a_value_ends_the_own_save_as() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "function install() {\n",
+        "    var alias = $.global['local'];\n",
+        "    alias.saveAs = function (f) {\n",
+        "        app.activeDocument.saveAs(f);\n",
+        "    };\n",
+        "}\n",
+        "var local = {saveAs: function () {}};\n",
+        "install();\n",
+        "local.saveAs(f);\n",
+        "var safe = {saveAs: function () {}};\n",
+        "var other = holder['safe'];\n",
+        "safe.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 10][..]));
+}
+
+/// `$.global.local.saveAs = …` in a function whose parameter is named `local` replaces the global
+/// variable's method; the parameter alone leaves the outer literal's `saveAs` the script's own.
+#[test]
+fn a_dot_global_method_assignment_under_a_parameter_shadow_ends_the_own_save_as() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var local = {saveAs: function () {}};\n",
+        "function install(local) {\n",
+        "    $.global.local.saveAs = function (f) {\n",
+        "        app.activeDocument.saveAs(f);\n",
+        "    };\n",
+        "}\n",
+        "install(null);\n",
+        "local.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 9][..]));
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "function install(local) { local.n = 1; }\n",
+        "var local = {saveAs: function () {}};\n",
+        "install({});\n",
+        "local.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), None);
+}
+
 /// Only a `var` statement directly in a function body or the global code that gives its first name
 /// the literal as its whole value makes the literal's `saveAs` the script's own, from the end of the
 /// statement. A literal given in a branch, one the value goes on from, one given by an assignment
