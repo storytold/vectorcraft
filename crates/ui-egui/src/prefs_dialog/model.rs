@@ -33,6 +33,28 @@ pub(super) const WARNING_DIALOGS: &[&str] = &["showExternalScriptWarning"];
 /// The row key of the Reset All Warning Dialogs button.
 const RESET_WARNINGS_KEY: &str = "resetWarningDialogs";
 
+/// The draft key of the agent settings of Preferences › AI Integrations (`prefs.agents`).
+pub(super) const AGENTS_KEY: &str = "integrations";
+
+/// Preferences › AI Integrations: with the suite's `AI-MCP` flag, the framework's Agents page over the agent settings
+/// in the draft (the ArtCraft Launcher's switch decides; the page has none of its own); without it, a line that says
+/// so, as VectorCraft had no agent settings before the switch. Returns whether the draft changed.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
+    use craft::ui::contract::Show as _;
+    use craft::ui::display::{Shade, Text};
+    let Some((status, mcp_flag)) = crate::agents::page_state(live.app) else { return false };
+    if !mcp_flag {
+        Text::new(tl!(
+            "Agents use VectorCraft without a window. The ArtCraft Launcher's Settings › AI agents switch lets them into the open window once the suite's AI-MCP flag is on."
+        ))
+        .shade(Shade::Muted)
+        .show(ui);
+        return false;
+    }
+    craft::automation::ui::agents::AgentsPage::new(AGENTS_KEY, &mut live.w.draft, &status).mcp_flag(true).show(ui).changed
+}
+
 /// Turns the warning preferences `keys` back on in the draft, as Reset All Warning Dialogs does; OK or Apply writes
 /// them.
 pub(super) fn reset_warning_dialogs(w: &mut PrefsWindow, keys: &[&str]) {
@@ -358,7 +380,15 @@ impl Live<'_> {
 
 impl PreferencesModel for Live<'_> {
     fn pages(&self) -> Vec<PageSpec<'_>> {
-        PREF_CATEGORIES.iter().map(|&cat| self.page(cat)).collect()
+        let mut pages: Vec<PageSpec<'_>> = PREF_CATEGORIES.iter().map(|&cat| self.page(cat)).collect();
+        // The agent settings, drawn whole by the framework's Agents page, on the desktop.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.app.agents.is_some() {
+            use crate::agents::PAGE_TITLE;
+            let keywords = "agents AI MCP ArtCraft Launcher control port folders";
+            pages.push(PageSpec::custom(PAGE_TITLE, tl!(PAGE_TITLE)).keywords(keywords).resettable(false));
+        }
+        pages
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
@@ -429,7 +459,12 @@ impl PreferencesModel for Live<'_> {
         }
     }
 
-    fn custom_page(&mut self, _ui: &mut egui::Ui, _page: &str) -> bool {
+    fn custom_page(&mut self, ui: &mut egui::Ui, page: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if page == crate::agents::PAGE_TITLE {
+            return agents_page(self, ui);
+        }
+        let _ = (ui, page);
         false
     }
 
@@ -478,12 +513,19 @@ impl PreferencesDraft for Live<'_> {
                         || current.get(k).and_then(Value::as_f64) == self.w.source.get::<Value>(k).as_ref().and_then(Value::as_f64))
             })
             .collect();
-        let values: Map<String, Value> = edited.iter().filter(|(k, _)| !k.starts_with("__")).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let values: Map<String, Value> =
+            edited.iter().filter(|(k, _)| !k.starts_with("__") && *k != AGENTS_KEY).map(|(k, v)| (k.clone(), v.clone())).collect();
         let touch_ws = values.get("touchWorkspace").and_then(Value::as_bool);
         let document_units = self.w.reset_units.as_deref().is_none_or(|u| values.get("unitsGeneral").and_then(Value::as_str) != Some(u));
         // A refused folder, typed or picked, comes back here as the engine's message.
         if !values.is_empty() {
             self.app.run("prefs.set", json!({ "values": values, "documentUnits": document_units }))?;
+        }
+        // The agent settings are saved where `vectorcraft-cli mcp` reads them, not with the preferences.
+        if let Some(agents) = edited.get(AGENTS_KEY) {
+            let given: Map<String, Value> =
+                agents.as_object().into_iter().flatten().filter(|(k, _)| *k != "allowAgentControl").map(|(k, v)| (k.clone(), v.clone())).collect();
+            self.app.run("prefs.agents", Value::Object(given))?;
         }
         let row = |key: &str| edited.get(key).and_then(Value::as_bool);
         // When OK enters the Touch workspace, the task bar is set before the switch, so it goes to the workspace being
@@ -524,6 +566,9 @@ impl PreferencesDraft for Live<'_> {
         self.w.draft.set("__smartGuides", &self.app.ui.view.smart_guides);
         self.w.draft.set("__snapToGrid", &self.app.ui.view.snap_to_grid);
         self.w.draft.set("__taskBar", &self.app.ui.task_bar);
+        if let Some(agents) = super::agent_settings(self.app) {
+            self.w.draft.set(AGENTS_KEY, &agents);
+        }
         self.w.opened = self.w.draft.clone();
         self.w.source = self.w.draft.clone();
         self.w.touched.clear();
