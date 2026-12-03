@@ -6891,6 +6891,11 @@ fn new_design_rename_delete_and_select_unused() {
     assert_eq!(spec(&s, id).series_markers, [Some("Dot".to_string()), Some("Dot".to_string())]);
     assert!(s.execute("graph.design", &json!({"rename": "Dot", "to": "New Design 2"})).is_err(), "taken");
     assert!(s.execute("graph.design", &json!({"rename": "Nope", "to": "X"})).is_err());
+    // Renaming a design to its own name succeeds and records no undo step.
+    let (steps, designs) = (s.doc().unwrap().history.undo.len(), s.execute("graph.design", &json!({})).unwrap()["designs"].clone());
+    assert_eq!(s.execute("graph.design", &json!({"rename": "Dot", "to": "Dot"})).unwrap()["name"], "Dot");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["designs"], designs);
     // Delete several at once.
     s.execute("graph.design", &json!({"delete": ["Dot", "New Design 2"]})).unwrap();
     assert_eq!(s.execute("graph.design", &json!({})).unwrap()["designs"], json!([]));
