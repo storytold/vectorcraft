@@ -194,6 +194,8 @@ fn a_scripts_print_job_is_sent_only_when_the_person_clicks_print() {
 #[test]
 fn approved_script_jobs_keep_separate_color_and_duplex_choices() {
     let (mut app, sent, _) = print_app(true);
+    app.run("shape.rectangle", json!({ "x": 20, "y": 20, "width": 40, "height": 30 })).unwrap();
+    app.run("paint.setFill", json!({ "color": "#2044d0" })).unwrap();
     run(
         &mut app,
         "var o = new PrintOptions(); o.printerName = 'Lab';
@@ -201,7 +203,7 @@ fn approved_script_jobs_keep_separate_color_and_duplex_choices() {
          o.driverColor = 'color'; o.driverDuplex = 'oneSided'; app.activeDocument.print(o);
          app.activeDocument.print();",
     );
-    assert!(asking(&app));
+    assert!(asking(&app), "{} {:?}", app.ui.status, app.ui.status_notes);
     assert!(sent.borrow().is_empty());
     click_after_delay(&mut app, 10.0, "Print");
     let sent = sent.borrow();
