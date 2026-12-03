@@ -360,7 +360,7 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "PrintOptions.prototype.",
         "PPDName PPDName= colorManagementOptions colorManagementOptions= colorSeparationOptions colorSeparationOptions= \
-         constructor coordinateOptions coordinateOptions= flattenerOptions flattenerOptions= flattenerPreset \
+         constructor coordinateOptions coordinateOptions= driverColor driverColor= driverDuplex driverDuplex= flattenerOptions flattenerOptions= flattenerPreset \
          flattenerPreset= fontOptions fontOptions= jobOptions jobOptions= pageMarksOptions pageMarksOptions= paperOptions \
          paperOptions= postScriptOptions postScriptOptions= printPreset printPreset= printerName printerName= typename",
     ),
