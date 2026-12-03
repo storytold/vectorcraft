@@ -109,6 +109,36 @@ pub fn pathfinder(op: PathfinderOp, shapes: &[Shape]) -> Vec<Shape> {
     pathfinder_with(op, shapes, DEFAULT_PRECISION)
 }
 
+/// [`pathfinder_with`], or [`TooManyPieces`](crate::TooManyPieces) when Divide's open paths and the
+/// shapes they cut have more than [`SHAPE_BUILDER_MAX_SEGMENTS`](crate::SHAPE_BUILDER_MAX_SEGMENTS)
+/// segments, or the sweep cuts them into more than
+/// [`SHAPE_BUILDER_MAX_MAP_EDGES`](crate::SHAPE_BUILDER_MAX_MAP_EDGES) pieces, or they exceed the
+/// sweep's work budget. [`pathfinder_with`] then divides only the filled areas and leaves the open
+/// paths out.
+pub fn try_pathfinder_with(op: PathfinderOp, shapes: &[Shape], precision: f64) -> Result<Vec<Shape>, crate::TooManyPieces> {
+    if op == PathfinderOp::Divide && crate::has_open_path(shapes) {
+        let precision = if precision.is_finite() && precision > 0.0 { precision } else { DEFAULT_PRECISION };
+        let (faces, capped) = divide_with_open_paths(shapes, precision, false);
+        return if capped { Err(crate::TooManyPieces) } else { Ok(faces) };
+    }
+    Ok(pathfinder_with(op, shapes, precision))
+}
+
+/// Divide with open paths as cutting edges, through the Shape Builder's bounded planar map (and,
+/// with `fallback`, its filled-area fallback), and whether that map was skipped for its size.
+fn divide_with_open_paths(shapes: &[Shape], precision: f64, fallback: bool) -> (Vec<Shape>, bool) {
+    let (arrangement, capped) = crate::planar::builder_capped(shapes, false, 0.0, precision, fallback);
+    let faces = arrangement
+        .regions
+        .into_iter()
+        .filter_map(|r| {
+            let key = shapes.get(r.top()?)?.key;
+            Some(Shape::new(r.path, FillRule::NonZero, key))
+        })
+        .collect();
+    (faces, capped)
+}
+
 /// [`pathfinder`] at Pathfinder Options › Precision: results are refit to within `precision`
 /// (document units) and pieces thinner than it are dropped. A smaller value follows the inputs more
 /// closely. A value that isn't positive and finite is [`DEFAULT_PRECISION`].
@@ -130,14 +160,7 @@ pub fn pathfinder_with(op: PathfinderOp, shapes: &[Shape], precision: f64) -> Ve
     // Open paths are cutting edges for Divide; the filled-only operations keep their
     // implicit closure. Reuse Shape Builder's bounded planar map and its fallback.
     if op == PathfinderOp::Divide && crate::has_open_path(shapes) {
-        return crate::planar::builder(shapes, false, 0.0, precision)
-            .regions
-            .into_iter()
-            .filter_map(|r| {
-                let key = shapes.get(r.top()?)?.key;
-                Some(Shape::new(r.path, FillRule::NonZero, key))
-            })
-            .collect();
+        return divide_with_open_paths(shapes, precision, true).0;
     }
     let Some(arr) = arrangement(shapes, precision) else { return Vec::new() };
     let p = &arr.tidy;
@@ -559,6 +582,16 @@ pub fn regions(shapes: &[Shape]) -> Vec<Region> {
 /// [`regions`] refit to `precision`.
 pub fn regions_with(shapes: &[Shape], precision: f64) -> Vec<Region> {
     arrangement(shapes, precision).map(|a| regions_of(&a)).unwrap_or_default()
+}
+
+/// [`regions_with`], or `None` when the sweep cuts the shapes into more than `max_edges` pieces
+/// (the faces are then not built).
+pub(crate) fn regions_capped(shapes: &[Shape], precision: f64, max_edges: usize) -> Option<Vec<Region>> {
+    let Some(a) = arrangement(shapes, precision) else { return Some(Vec::new()) };
+    if a.top.segment_indices().nth(max_edges).is_some() {
+        return None;
+    }
+    Some(regions_of(&a))
 }
 
 /// [`regions`] when there are at most `limit` of them; `None` when there are more, found as soon
@@ -1635,6 +1668,8 @@ mod tests {
         assert_eq!(faces.len(), 1, "a segment past the cap falls back to filled areas");
         assert_eq!(faces[0].key, 7);
         assert!((crate::area(&faces[0].path, faces[0].rule) - 10000.0).abs() < 1e-6);
+        // The checked Divide reports that it left the lines out.
+        assert_eq!(try_pathfinder_with(PathfinderOp::Divide, &inputs, DEFAULT_PRECISION), Err(crate::TooManyPieces));
     }
 
     fn old_trim(shapes: &[Shape], precision: f64) -> Vec<Shape> {

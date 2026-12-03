@@ -6,13 +6,15 @@
 //! their own modules. A realm with [`crate::Options::es2015`] also has `Symbol` (in `symbol`),
 //! the iterators of arrays, strings and `arguments` objects (in `iterator`), the generator
 //! objects' prototypes with `GeneratorFunction` (in `generator`), `Map`, `Set`, `WeakMap` and
-//! `WeakSet` (in `collections`) and `ArrayBuffer`, `DataView` and the typed arrays (in `binary`).
+//! `WeakSet` (in `collections`), `ArrayBuffer`, `DataView` and the typed arrays (in `binary`), and
+//! `Proxy` and `Reflect` (in `reflect`).
 //!
 //! Every loop in a built-in takes a unit of fuel for each step, and every string, array, object
 //! or property it makes is checked against the heap limit before it is made, so no built-in can
 //! run past [`crate::Limits`].
 
 mod array;
+mod async_function;
 pub(crate) mod binary;
 pub(crate) mod collections;
 pub(crate) mod extensions;
@@ -21,8 +23,9 @@ mod global;
 pub(crate) mod iterator;
 mod json;
 mod math;
-mod object;
+pub(crate) mod object;
 pub(crate) mod promise;
+mod reflect;
 mod symbol;
 
 use std::rc::Rc;
@@ -197,6 +200,13 @@ pub(crate) fn install(interp: &mut Interp) {
     }
 }
 
+/// Adds `Proxy` and `Reflect` to a realm that does not have them yet, for a run with
+/// [`crate::Options::es2015`] in a realm made without it. A `Proxy` or `Reflect` global that an
+/// earlier run defined stays as it is.
+pub(crate) fn install_es2015(interp: &mut Interp) -> JsResult<()> {
+    if interp.es2015_installed { Ok(()) } else { reflect::install(interp, true) }
+}
+
 fn try_install(interp: &mut Interp) -> JsResult<()> {
     let object_proto = alloc(interp, Class::Ordinary, None);
     interp.intrinsics.object_proto = object_proto;
@@ -231,6 +241,7 @@ fn try_install(interp: &mut Interp) -> JsResult<()> {
     data(interp, global, "eval", Value::Object(eval), HIDDEN)?;
 
     let object = native(interp, "Object", object_ctor, 1, NativeKind::Plain, true)?;
+    interp.intrinsics.object_ctor = object;
     constructor(interp, "Object", object, object_proto)?;
     method(interp, object_proto, "toString", object_to_string, 0)?;
     method(interp, object_proto, "toLocaleString", object_to_locale_string, 0)?;
@@ -240,6 +251,7 @@ fn try_install(interp: &mut Interp) -> JsResult<()> {
     method(interp, object_proto, "propertyIsEnumerable", property_is_enumerable, 1)?;
 
     let function = native(interp, "Function", function_ctor, 1, NativeKind::Plain, true)?;
+    interp.intrinsics.function_ctor = function;
     constructor(interp, "Function", function, function_proto)?;
     let call = native(interp, "call", unreachable_native, 1, NativeKind::Call, false)?;
     data(interp, function_proto, "call", Value::Object(call), HIDDEN)?;
@@ -275,6 +287,7 @@ fn try_install(interp: &mut Interp) -> JsResult<()> {
         promise::install(interp)?;
         collections::install(interp)?;
         binary::install(interp)?;
+        reflect::install(interp, false)?;
     }
     Ok(())
 }
@@ -536,6 +549,18 @@ fn object_to_string(interp: &mut Interp, this: Value, _: &[Value], _: bool) -> J
     let class = match &this {
         Value::Undefined => "Undefined",
         Value::Null => "Null",
+        // A proxy reads as an array when its target is one, and a revoked proxy is a
+        // `TypeError` (ECMA-262 2020 section 19.1.3.6).
+        Value::Object(o) if interp.is_proxy(*o) => {
+            let array = interp.is_array(&this)?;
+            // `Symbol.toStringTag` is read through the proxy to its target.
+            let o = *o;
+            if let Some(tag) = interp.rooted(std::slice::from_ref(&this), |i| i.string_tag_of(o))? {
+                let roots = [Value::String(tag.clone())];
+                return interp.rooted(&roots, |i| i.wrap_str("[object ", Some(&tag), "]"));
+            }
+            if array { "Array" } else { interp.heap.object(o).map_or("Object", |o| o.class.name()) }
+        }
         _ => {
             let o = interp.to_object(&this)?;
             // The tag's getter can run script that collects, and the object of a primitive is
@@ -607,17 +632,33 @@ fn has_own_property(interp: &mut Interp, this: Value, args: &[Value], _: bool) -
     Ok(Value::Bool(interp.own_pk(o, &k)?.is_some() || interp.is_host_member_pk(o, &k)?))
 }
 
+/// `Object.prototype.isPrototypeOf` (section 15.2.4.6). The chain is read with
+/// [[GetPrototypeOf]], so a proxy on it answers with its trap; the object being read and `this`
+/// stay rooted.
 fn is_prototype_of(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let Value::Object(mut v) = arg(args, 0) else { return Ok(Value::Bool(false)) };
     let o = interp.to_object(&this)?;
-    while let Some(p) = interp.heap.object(v).and_then(|v| v.proto) {
+    let slot = interp.temp_roots.len();
+    interp.temp_roots.extend([Value::Object(o), Value::Object(v)]);
+    let r = loop {
+        let p = match interp.get_prototype_of(v) {
+            Ok(Some(p)) => p,
+            Ok(None) => break Ok(Value::Bool(false)),
+            Err(e) => break Err(e),
+        };
         if p == o {
-            return Ok(Value::Bool(true));
+            break Ok(Value::Bool(true));
         }
         v = p;
-        interp.use_fuel()?;
-    }
-    Ok(Value::Bool(false))
+        if let Some(root) = interp.temp_roots.get_mut(slot + 1) {
+            *root = Value::Object(v);
+        }
+        if let Err(e) = interp.use_fuel() {
+            break Err(e);
+        }
+    };
+    interp.temp_roots.truncate(slot);
+    r
 }
 
 fn property_is_enumerable(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
@@ -631,13 +672,21 @@ fn property_is_enumerable(interp: &mut Interp, this: Value, args: &[Value], _: b
 /// `Function(p1, …, body)` and `new Function(…)` (section 15.3.2.1): the source is read as
 /// `(function anonymous(p1,…\n) {\nbody\n})` and must be exactly that one function.
 fn function_ctor(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
-    create_dynamic_function(interp, args, false)
+    create_dynamic_function(interp, args, false, false)
 }
 
-/// CreateDynamicFunction (ECMA-262 11th edition, section 19.2.1.1.1) for `Function` and, with
-/// `generator`, for `GeneratorFunction`, whose source is read as `(function* anonymous(…`.
-pub(crate) fn create_dynamic_function(interp: &mut Interp, args: &[Value], generator: bool) -> JsResult<Value> {
-    let head: &str = if generator { "(function* anonymous(" } else { "(function anonymous(" };
+/// CreateDynamicFunction (ECMA-262 11th edition, section 19.2.1.1.1) for `Function`, with
+/// `generator` for `GeneratorFunction`, whose source is read as `(function* anonymous(…`, and with
+/// `is_async` for `AsyncFunction` (ECMA-262 2017 section 25.5.1.1), whose source is read as
+/// `(async function anonymous(…`. An async function's source is read with
+/// [`crate::Options::es2017`] whatever the realm reads scripts with, since only an async function
+/// leads a script to `AsyncFunction`.
+pub(crate) fn create_dynamic_function(interp: &mut Interp, args: &[Value], generator: bool, is_async: bool) -> JsResult<Value> {
+    let head: &str = match (generator, is_async) {
+        (true, _) => "(function* anonymous(",
+        (false, true) => "(async function anonymous(",
+        (false, false) => "(function anonymous(",
+    };
     const MID: &str = "\n) {\n";
     const TAIL: &str = "\n})";
     let mut parts = Vec::with_capacity(args.len());
@@ -667,14 +716,15 @@ pub(crate) fn create_dynamic_function(interp: &mut Interp, args: &[Value], gener
     interp.observe_code(&units);
     interp.source_units = interp.source_units.saturating_add(units.len());
     let remaining = interp.options.max_source_units.saturating_sub(interp.source_units.saturating_sub(units.len()));
-    let options = crate::Options { strict: false, max_source_units: remaining, ..interp.options.clone() };
+    let es2017 = interp.options.es2017 || is_async;
+    let options = crate::Options { strict: false, max_source_units: remaining, es2017, ..interp.options.clone() };
     let program = match crate::parse_utf16(&units, &options) {
         Ok(p) => p,
         Err(e) => return Err(interp.throw(ErrorType::Syntax, &e.message)),
     };
     let source = Rc::new(Source { lines: program.lines.clone(), text: units.into(), tag: interp.source_tag, strict_writes: interp.writes_mode() });
     let code = match compile_constructed_function(&program, &source) {
-        Ok(Some(code)) if code.generator == generator => code,
+        Ok(Some(code)) if code.generator == generator && code.is_async == is_async => code,
         Ok(_) => return Err(interp.throw(ErrorType::Syntax, "the parameters or body do not form one function")),
         Err(CompileFail::Syntax(e)) => return Err(interp.throw(ErrorType::Syntax, &e.message)),
         Err(CompileFail::Internal(m)) => return Err(Abrupt::Internal(m)),
@@ -703,6 +753,7 @@ fn function_to_string(interp: &mut Interp, this: Value, _: &[Value], _: bool) ->
         Some(Func::Native { name, .. } | Func::Pausable { name, .. }) => format!("function {name}() {{ [native code] }}"),
         Some(Func::Host { name, .. } | Func::Data { name, .. } | Func::Eval { name, .. }) => format!("function {name}() {{ [native code] }}"),
         Some(Func::Bound { .. }) => "function () { [native code] }".to_string(),
+        None if interp.is_callable(&this) => "function () { [native code] }".to_string(),
         None => return Err(interp.type_error("Function.prototype.toString was called on a value that is not a function")),
     };
     Ok(Value::str(&text))
@@ -716,13 +767,30 @@ fn function_bind(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> J
     let bound_args: Rc<[Value]> = args.get(1..).unwrap_or_default().into();
     // With ECMAScript 2015 the bound function inherits from the target's prototype, read before
     // `length` and `name` (ECMA-262 2020 section 9.4.1.3 step 2), so a bound generator function
-    // inherits from %GeneratorFunction.prototype%.
-    let target_proto = interp.heap.object(target).and_then(|o| o.proto);
+    // inherits from %GeneratorFunction.prototype%. A proxy's prototype comes from its
+    // `getPrototypeOf` trap, and it stays reachable while `length` and `name` are read.
+    let target_proto = if interp.options.es2015 { interp.get_prototype_of(target)? } else { interp.heap.object(target).and_then(|o| o.proto) };
+    let mark = interp.temp_roots.len();
+    interp.temp_roots.extend(target_proto.map(Value::Object));
+    let r = bind_from(interp, &this, target, target_proto, bound_this, bound_args);
+    interp.temp_roots.truncate(mark);
+    r
+}
+
+/// The steps of `Function.prototype.bind` after the target's prototype is read.
+fn bind_from(
+    interp: &mut Interp,
+    this: &Value,
+    target: ObjId,
+    target_proto: Option<ObjId>,
+    bound_this: Value,
+    bound_args: Rc<[Value]>,
+) -> JsResult<Value> {
     // A host function's `length` is an ordinary property a script can set, so it is converted
     // to an integer first, as later editions specify. With ECMAScript 2015 only an own `length` is
     // read (ECMA-262 2020 section 19.2.3.2 step 4), so an inherited getter does not run.
     let has_length = !interp.options.es2015 || interp.get_own_property(target, &key("length"))?.is_some();
-    let length_value = if has_length { interp.get_from(target, &key("length"), &this)? } else { Value::Undefined };
+    let length_value = if has_length { interp.get_from(target, &key("length"), this)? } else { Value::Undefined };
     let target_length = match length_value {
         Value::Number(n) if n.is_nan() => 0.0,
         Value::Number(n) => n.trunc(),

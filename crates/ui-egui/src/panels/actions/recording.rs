@@ -172,6 +172,8 @@ pub(crate) fn after_journaled_edit(app: &mut VectorcraftApp) -> bool {
         Ok(()) => false,
         Err(e) => {
             app.status(e);
+            // The limit is named once: the notes of the edit's Copy or Cut do not replace it.
+            app.clipboard_publishing.keep_status(&app.ui);
             true
         }
     }

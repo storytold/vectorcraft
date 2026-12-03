@@ -550,6 +550,21 @@ fn save_as_and_export_file_write_a_file() {
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3, 4][..])]);
 }
 
+/// A document's `imageCapture` writes the file it is given, with or without bounds and options, and
+/// called by its name in brackets; `rasterize` stays inside the document.
+#[test]
+fn image_capture_writes_a_file() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "app.activeDocument.imageCapture(f);\n",
+        "var d = app.activeDocument; d.imageCapture(f, [0, 0, 10, 10], new ImageCaptureOptions());\n",
+        "d['imageCapture'](f);\n",
+        "d.rasterize(d.pageItems[0]);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[2, 3, 4][..]));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[2, 3, 4][..])]);
+}
+
 /// A document's `exportVariables` writes the file it is given; `importVariables` only reads one.
 #[test]
 fn export_variables_writes_a_file() {
@@ -636,6 +651,91 @@ fn save_as_and_export_file_in_brackets_write_a_file() {
     ));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4][..]));
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3, 4][..])]);
+}
+
+/// `app.open` reads the file it is given, called by name or with its name as a string literal in
+/// brackets, also through a variable that holds the application; a document has no `open` method, and
+/// a property or a variable named `app` is not the application.
+#[test]
+fn app_open_reads_a_file() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var d = app.open(f);\n",
+        "app['open'](f);\n",
+        "app.activeDocument['open'](f);\n",
+        "x.app.open(f);\n",
+        "x.app['open'](f);\n",
+        "var a = app; a.open(f);\n",
+        "a['open'](f);\n",
+        "var b = x.app; b.open(f); b['open'](f);\n",
+    ));
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[2, 3, 7, 8][..]));
+    assert!(r.outside.is_empty());
+    let r = report("var app = {};\napp.open(f);\napp['open'](f);\n");
+    assert!(feature(&r, "file.read").is_none());
+    // A short echo limit cuts the member chains the report lists, not what the check finds.
+    let short = Limits { echo: 4, ..Limits::default() };
+    let src =
+        "app.open(f);\napp['open'](f);\nvar a = app; a.open(f);\nvar d = app['open'](f); d.print(o);\napp.documents.addDocumentNoUI('P').print(o);\n";
+    let r = check("t.jsx", src.as_bytes(), None, &short);
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[1, 2, 3, 4][..]));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 5][..]));
+    assert!(!r.members.is_empty());
+    assert!(r.members.iter().all(|m| m.name.chars().count() <= short.echo));
+}
+
+/// A document's `print` writes the file its options' `jobOptions.file` names, called with a dot or
+/// with its name in brackets, on a document (also one `add`, `addDocument`, `addDocumentNoUI`, `getByName`,
+/// `index` or `app.open`, with or without brackets, returns) or a variable that holds one; reading the method without
+/// calling it, and a `print` method of another object, do not.
+#[test]
+fn print_writes_a_file() {
+    let r = report(concat!(
+        "var o = new PrintOptions(); o.jobOptions.file = new File(p);\n",
+        "app.activeDocument.print(o);\n",
+        "app.activeDocument['print'](o);\n",
+        "var n = app.activeDocument['print'];\n",
+        "var d = app.documents[0]; d.print(o);\n",
+        "logger.print('hello'); logger['print']('hello');\n",
+        "app.activeDocument.name.concat(logger.print('x'));\n",
+        "app.print(o); app.activeDocument.layers[0]['print'](o); app.documents['print'](o); app.preferences.activeDocument.print(o);\n",
+        "var e = app.open(new File(p)); e.print(o);\n",
+        "activeDocument.print(o);\n",
+        "documents.addDocument('Print').print(o);\n",
+        "app.documents.addDocument('Print', s, false).print(o);\n",
+        "documents.addDocumentNoUI('Print').print(o);\n",
+        "app.documents.addDocumentNoUI('Print').print(o);\n",
+        "var g = app['open'](new File(p)); g.print(o);\n",
+        "var h = app['activeDocument'](new File(p)); h.print(o);\n",
+        "app.documents.index(0).print(o);\n",
+        "documents.index('Print')['print'](o);\n",
+        "var i = app.documents.index(1); i.print(o);\n",
+        "app.documents['index'](0).print(o);\n",
+        "var j = documents['getByName']('Print'); j['print'](o);\n",
+        "app.documents['length'](0).print(o);\n",
+    ));
+    let lines = &[2, 3, 5, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21][..];
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)]);
+}
+
+/// A string literal in brackets that names `activeDocument` or `documents` reads that property, so the
+/// `print` of the document it gives writes a file; any other name in the brackets, a name that is not
+/// a property's, and a computed name do not give a document.
+#[test]
+fn print_on_a_document_named_in_brackets_writes_a_file() {
+    let r = report(concat!(
+        "var o = new PrintOptions(); o.jobOptions.file = new File(p);\n",
+        "app['activeDocument'].print(o);\n",
+        "app[\"documents\"][0].print(o);\n",
+        "var d = app['documents'][1]; d.print(o);\n",
+        "app['documents']['add']().print(o);\n",
+        "app['preferences'].print(o); app['activeDocuments'].print(o); app['documents[]'].print(o);\n",
+        "app['documents'].print(o); app[k].print(o); x.app['activeDocument'].print(o);\n",
+    ));
+    let lines = &[2, 3, 4, 5][..];
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)]);
 }
 
 /// `saveAs` and `exportFile` called on an object literal of the script's own that defines them write
@@ -783,7 +883,8 @@ fn try_clauses_and_else_after_a_nested_do_loop_are_in_the_loop() {
 
 /// A literal after a label's line break may not run, a `this` assignment in a function whose own
 /// variable hides the global one changes the global, and a property `d` of another object is not
-/// the variable `d`.
+/// the variable `d`. A member assignment of a property `g` (`holder.this.g = …`) may be the global
+/// object's, so `g.saveAs` writes a file.
 #[test]
 fn labels_hidden_globals_and_other_objects_keep_writes_known() {
     let r = report(concat!(
@@ -808,7 +909,7 @@ fn labels_hidden_globals_and_other_objects_keep_writes_known() {
         "function other() { var g; holder.this.g = app.activeDocument; holder.this['g'] = 1; }\n",
         "other(); g.saveAs(f);\n",
     ));
-    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 8, 17][..]));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 8, 17, 20][..]));
 }
 
 /// Only a `var` statement directly in a function body or the global code that gives its first name
@@ -838,6 +939,61 @@ fn only_a_whole_var_value_makes_save_as_the_scripts_own() {
         "y.saveAs(f);\n",
     ));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 7, 9, 11, 13, 14, 17][..]));
+}
+
+/// A literal's `saveAs` stays the script's own only while no code the check does not follow may give
+/// the variable another value: a declaration after a label, which `if` may skip, a function body that
+/// assigns the variable (its own method's, or a declaration's that runs before its text), a member
+/// assignment of a property of that name, which may be the global object's, a function body that
+/// assigns a `saveAs` or `exportFile` property of any object, code given as text, a `with` statement
+/// and an included file each leave the write reported. A function that declares its own variable of the
+/// name, or assigns another property of it, leaves it the script's own. A nested function that assigns
+/// a variable its enclosing body declared leaves the write reported too.
+#[test]
+fn a_save_as_other_code_may_replace_writes_a_file() {
+    let cases: [(&str, &[usize]); 16] = [
+        ("var f = new File(p);\nvar d = app.activeDocument;\nif (flag) label:\nvar d = {saveAs: function () {}};\nd.saveAs(f);\n", &[5]),
+        (
+            "var f = new File(p);\nvar d = {\n    saveAs: function () {},\n    useDocument: function () {\n        d = null;\n        d = app.activeDocument;\n    }\n};\nd.useDocument();\nd.saveAs(f);\n",
+            &[10],
+        ),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\nswap();\nd.saveAs(f);\nfunction swap() { d = app.activeDocument; }\n", &[4]),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\nthis.d = app.activeDocument;\nd.saveAs(f);\n", &[4]),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\neval(s);\nd.saveAs(f);\n", &[4]),
+        ("#include \"other.jsx\"\nvar f = new File(p);\nvar d = {saveAs: function () {}};\nd.saveAs(f);\n", &[4]),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\n#include \"other.jsx\"\nd.saveAs(f);\n", &[4]),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\nwith ({d: app.activeDocument}) {\n    d.saveAs(f);\n}\n", &[4]),
+        (
+            "var f = new File(p);\nfunction replace() { d.saveAs = app.activeDocument.saveAs; }\nvar d = {saveAs: function () {}};\nreplace();\nd.saveAs(f);\n",
+            &[5],
+        ),
+        (
+            "var f = new File(p);\nfunction replace(o) { o['exportFile'] = w; }\nvar d = {exportFile: function () {}};\nreplace(d);\nd.exportFile(f);\n",
+            &[5],
+        ),
+        ("var f = new File(p);\nfunction note() { d.n = 1; }\nvar d = {saveAs: function () {}};\nnote();\nd.saveAs(f);\n", &[]),
+        ("var f = new File(p);\nvar d = {saveAs: function () {}};\nfunction g() { var d = app.activeDocument; d = 1; }\nd.saveAs(f);\n", &[]),
+        (
+            "var f = new File(p);\nfunction run() {\n    var d = {saveAs: function () {}};\n    swap();\n    d.saveAs(f);\n    function swap() { d = app.activeDocument; }\n}\nrun();\n",
+            &[5],
+        ),
+        (
+            "var f = new File(p);\nfunction run() {\n    var d = {saveAs: function () {}};\n    swap();\n    d.saveAs(f);\n    function swap() { d += 1; }\n}\n",
+            &[5],
+        ),
+        (
+            "var f = new File(p);\nfunction run() {\n    var d = {saveAs: function () {}};\n    swap();\n    d.saveAs(f);\n    function swap() { d++; }\n}\n",
+            &[5],
+        ),
+        (
+            "var f = new File(p);\nfunction run() {\n    var d = {saveAs: function () {}};\n    swap();\n    d.saveAs(f);\n    function swap() { for (d in o) {} }\n}\n",
+            &[5],
+        ),
+    ];
+    for (src, lines) in cases {
+        let r = report(src);
+        assert_eq!(feature(&r, "file.write").map_or(&[][..], |f| f.lines.as_slice()), lines, "{src}");
+    }
 }
 
 #[test]
@@ -2612,6 +2768,8 @@ fn a_file_two_branches_include_is_followed_from_the_shallower_one() {
     ]);
     let limits = Limits { include_depth: 3, ..Limits::default() };
     let r = check("main.jsx", b"#include 'a.jsxinc'\n#include 'b.jsxinc'\n", Some(&mut m), &limits);
+    // One row per #include line: main's two, a's, b's, c's and shared's.
+    assert_eq!(r.includes.len(), 6, "{:?}", includes(&r));
     assert!(r.includes.iter().all(|i| i.status == IncludeStatus::Checked), "{:?}", includes(&r));
     assert_eq!(r.outside.iter().map(|o| o.id).collect::<Vec<_>>(), ["network"]);
 }
