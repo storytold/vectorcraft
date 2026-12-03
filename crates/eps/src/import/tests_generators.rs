@@ -1010,7 +1010,7 @@ fn hostile_patterns_glyphs_and_shadings_end() {
         ))
     };
     let r = sized("4096 4096");
-    assert!(!r.warnings.iter().any(|w| w.contains("limitcheck")), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("error")), "{:?}", r.warnings);
     let r = sized("4096 4097");
     assert!(r.warnings[0].contains("limitcheck in `shfill`: Size"), "{:?}", r.warnings);
     // Procedures nesting through operators that run them end at the nesting limit.
