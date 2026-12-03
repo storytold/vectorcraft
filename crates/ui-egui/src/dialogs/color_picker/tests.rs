@@ -533,3 +533,41 @@ fn freeform_gradient_picker_edits_selected_point() {
     assert_eq!(pts.points[sel].color.to_hex(), "#abcdef");
     assert_eq!(undo_len(&app), before + 1);
 }
+
+#[test]
+fn gradient_picker_leaves_other_selected_gradients_unchanged() {
+    let (mut app, ctx) = app();
+    let id_a = app.session.doc().unwrap().selection.objects[0];
+    app.run(
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}}),
+    )
+    .unwrap();
+
+    app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
+    let id_b = app.session.doc().unwrap().selection.objects[0];
+    app.run(
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#00ff00"}]}}),
+    )
+    .unwrap();
+
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(app.session.proxy_source_id(false), Some(id_a), "A is the first selected object (proxy owner)");
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    set_hex(&mut app, &ctx, "#ff0000");
+    ok(&mut app, &ctx);
+
+    let stop_hexes = |id: NodeId| -> Vec<String> {
+        let doc = &app.session.doc().unwrap().doc;
+        let Paint::Gradient(g) = doc.node(id).unwrap().appearance.paint_at(None, true).unwrap() else {
+            panic!("expected gradient");
+        };
+        g.gradient.stops.iter().map(|s| s.color.to_hex()).collect()
+    };
+    assert_eq!(stop_hexes(id_a), vec!["#ffffff", "#ff0000"]);
+    assert_eq!(stop_hexes(id_b), vec!["#0000ff", "#00ff00"]);
+}

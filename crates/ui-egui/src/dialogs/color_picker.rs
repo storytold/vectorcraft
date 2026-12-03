@@ -26,7 +26,7 @@ use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, GradientKind, GradientStop, Paint};
-use vectorcraft_doc::ColorMode;
+use vectorcraft_doc::{ColorMode, NodeId};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
 use vectorcraft_tools::params::stops_json;
@@ -45,9 +45,9 @@ pub(crate) enum Target {
     /// The stroke proxy of the document it opened in (`None` with no document open).
     Stroke { document: Option<u64>, reverts: u64 },
     /// The active stop of the gradient in the fill or stroke proxy.
-    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, stops: Vec<GradientStop>, index: usize },
+    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<NodeId>, stops: Vec<GradientStop>, index: usize },
     /// The active point of the freeform gradient in the fill or stroke proxy.
-    FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, index: usize },
+    FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<NodeId>, index: usize },
     /// The background colour of this artboard.
     Artboard { document: u64, reverts: u64, index: usize },
     /// A colour row `key` of the open dialog `parent`.
@@ -115,14 +115,16 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool) -> (Target, Color) {
             let f = crate::panels::gradient::shown_points(&g);
             if !f.points.is_empty() {
                 let index = app.session.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
-                return (Target::FreeformPoint { document, reverts, stroke, index }, f.points[index].color);
+                let owner = app.session.proxy_source_id(stroke);
+                return (Target::FreeformPoint { document, reverts, stroke, owner, index }, f.points[index].color);
             }
             (fallback, app.session.last_solid)
         }
         Paint::Gradient(g) if !g.gradient.stops.is_empty() => {
             let index = app.session.selected_stop().unwrap_or(0).min(g.gradient.stops.len() - 1);
+            let owner = app.session.proxy_source_id(stroke);
             let color = g.gradient.stops[index].color;
-            (Target::GradientStop { document, reverts, stroke, stops: g.gradient.stops.clone(), index }, color)
+            (Target::GradientStop { document, reverts, stroke, owner, stops: g.gradient.stops.clone(), index }, color)
         }
         Paint::Gradient(_) | Paint::None | Paint::Pattern { .. } => (fallback, app.session.last_solid),
     }
@@ -352,15 +354,23 @@ fn paint_command(target: &Target, c: Color) -> (&'static str, Value) {
         Target::Artboard { index, .. } => ("artboard.setProps", json!({ "index": index, "color": color_json(&c) })),
         Target::Stroke { .. } => ("paint.setStroke", json!({ "color": color_json(&c) })),
         Target::Fill { .. } | Target::Answer { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
-        Target::GradientStop { stroke, stops, index, .. } => {
+        Target::GradientStop { stroke, owner, stops, index, .. } => {
             let mut updated = stops.clone();
             if let Some(s) = updated.get_mut(*index) {
                 s.set_color(c, None);
             }
-            ("paint.editGradient", json!({ "stroke": stroke, "stops": stops_json(&updated), "keepModel": true }))
+            let mut params = json!({ "stroke": stroke, "stops": stops_json(&updated), "keepModel": true });
+            if let Some(id) = owner {
+                params["ids"] = json!([id.0]);
+            }
+            ("paint.editGradient", params)
         }
-        Target::FreeformPoint { stroke, index, .. } => {
-            ("paint.freeform.setPoint", json!({ "index": index, "color": color_json(&c), "stroke": stroke, "keepModel": true }))
+        Target::FreeformPoint { stroke, owner, index, .. } => {
+            let mut params = json!({ "index": index, "color": color_json(&c), "stroke": stroke, "keepModel": true });
+            if let Some(id) = owner {
+                params["ids"] = json!([id.0]);
+            }
+            ("paint.freeform.setPoint", params)
         }
     }
 }
