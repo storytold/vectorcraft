@@ -1783,6 +1783,29 @@ fn filled_and_stroked_true_give_the_new_art_paint() {
     }
 }
 
+/// Turning or scaling the pattern of a path with no anchors is refused, since the path has no
+/// point to transform it about; with Transform Patterns off the call succeeds.
+#[test]
+fn transforming_the_pattern_of_an_empty_path_is_refused() {
+    for source in [
+        "app.activeDocument.pathItems[0].rotate(90, true, true, true, true);",
+        "app.activeDocument.pathItems[0].resize(50, 50, true, true, true, true);",
+        "app.activeDocument.pathItems[0].resize(50, 50, false, true, false, true);",
+    ] {
+        let (mut s, _) = doc_with_paints();
+        s.execute("paint.setFill", &json!({"swatch": "Dots"})).unwrap();
+        log(&mut s, "var n = app.activeDocument.pathItems.add(); n.stroked = true; n.strokeWidth = 4;");
+        assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].fillColor.typename);"), vec![json!("PatternColor")]);
+        let (before, steps) = (art(&s), undo_steps(&s));
+        let e = failure(&mut s, source);
+        assert!(e.contains("the object has no bounds"), "{source}: {e}");
+        assert_eq!((art(&s), undo_steps(&s)), (before.clone(), steps), "{source}: nothing changes");
+        // With Transform Patterns off the call succeeds and changes nothing.
+        log(&mut s, "app.activeDocument.pathItems[0].resize(50, 50, true, false, true, false); app.activeDocument.pathItems[0].rotate(90);");
+        assert_eq!((art(&s), undo_steps(&s)), (before, steps), "{source}");
+    }
+}
+
 #[test]
 fn filled_true_throws_for_a_new_art_pattern_it_cannot_give() {
     let placed = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::scale(2.0) };

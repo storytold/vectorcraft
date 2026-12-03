@@ -3200,7 +3200,8 @@ through `$`:
   matrix whose determinant is 0 and a transformation that would take the object past the canvas also throw an error.
   In each of these cases the document does not change. A call that changes nothing runs no command. `rotate`,
   `resize` and `transform` on a path with no points leave its geometry as it is and set only the stroke weight the
-  call asks for. As on a path with points, `changeLineWidths` at the transformation's own scale, other than 100, with
+  call asks for. When the path uses a pattern and the call transforms patterns, it throws an error that the object has
+  no bounds, since no point on the path can serve to turn or scale the pattern about. As on a path with points, `changeLineWidths` at the transformation's own scale, other than 100, with
   `changePositions` false throws an error that says it is not available yet; `resize` with another percent still
   sets the stroke weight.
   `pageItems` lists the art topmost first, as the example on

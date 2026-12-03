@@ -233,8 +233,9 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
         _ if m == IDENTITY => Point::ORIGIN,
         (Some(name), Some(r)) => anchor(h, item, r, name)?,
         // A path with no anchors has no bounds to turn or scale about, and turning or scaling it
-        // changes nothing; only a stroke weight the call sets is applied.
-        (Some(_), None) if paths::is_path(h, item) => {
+        // changes nothing; only a stroke weight the call sets is applied. A pattern it uses has no
+        // point to turn or scale about either, so a call that asks to transform it is refused.
+        (Some(_), None) if paths::is_path(h, item) && !(opts.patterns && uses_pattern) => {
             if let Some(w) = weight {
                 paths::set_stroke_weight(h, item, w)?;
             }
