@@ -115,7 +115,7 @@ use craft::host::Host;
 use craft::ui::runtime::overlay::{self, OpenFilter};
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
-use vectorcraft_engine::{Session, UndoScope, ViewInfo};
+use vectorcraft_engine::{Session, ViewInfo};
 
 pub use settings::{AppSettings, from_app, parse_legacy};
 pub use state::{UiState, View};
@@ -164,6 +164,9 @@ pub struct VectorcraftApp {
     pub last_effect: Option<(String, serde_json::Value)>,
     /// Last successful destructive Pathfinder operation, repeated on the current selection.
     pub last_pathfinder: Option<String>,
+    /// The printers listed when `script.startup.run` queued its runs: each queued run lists them
+    /// as it starts, without asking the print service again.
+    pub(crate) queued_script_printers: Option<vectorcraft_engine::script::printing::Printers>,
     /// The parameters each object filter plug-in last ran with (Object › Plug-ins › Apply Last Filter).
     pub last_filters: dialogs::plugin::LastFilters,
     /// The Character panel field that takes the keyboard focus when the panel next draws it
@@ -277,7 +280,7 @@ pub struct VectorcraftApp {
     pub(crate) document_setup_source: Option<(u64, u64)>,
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
-    pub(crate) edit_scopes: HashMap<GestureId, UndoScope>,
+    pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
     /// The open dialogs of the Effect menu.
@@ -400,5 +403,11 @@ impl VectorcraftApp {
             (Some(_), None) => self.host.jobs_shared().clone(),
             (None, None) => craft::host::default_jobs(),
         }
+    }
+
+    /// The host whose file service picks and saves: the one the window's context installed (the
+    /// web shell installs its browser file service there only), else the app's own host.
+    pub(crate) fn files_host(&self) -> Arc<Host> {
+        self.ui_ctx.as_ref().and_then(Host::try_of_ctx).unwrap_or_else(|| self.host.clone())
     }
 }

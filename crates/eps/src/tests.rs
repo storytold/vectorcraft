@@ -426,6 +426,61 @@ fn strokes_keep_their_caps_joins_and_dashes() {
     assert!(page.contains("0 0 0 rg\n20 20 m\n80 20 l\n80 80 l\n20 80 l\n20 20 l\nh\nS\n"), "{page}");
 }
 
+/// The page for a square stroked 4 pt with `paint`, aligned `align`.
+fn aligned_stroke_page(align: vectorcraft_doc::StrokeAlign, paint: impl FnOnce(&mut Document) -> Paint) -> String {
+    let d = doc_with(|d| {
+        let paint = paint(d);
+        let mut n = path(d, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Paint::None, paint, 4.0);
+        for i in &mut n.appearance.items {
+            if let AppearanceItem::Stroke(s) = i {
+                s.align = align;
+            }
+        }
+        vec![n]
+    });
+    page_of(&d, &opts(&d))
+}
+
+/// Where the first line of `page` that `matches` is.
+fn line_at(page: &str, matches: impl Fn(&str) -> bool) -> Option<usize> {
+    page.lines().position(matches)
+}
+
+/// A stroke inside or outside a closed path is drawn at twice its width, clipped first: inside to
+/// the path, outside to everything but the path (even-odd), so only its own half shows.
+#[test]
+fn inside_and_outside_strokes_are_clipped_to_their_side_and_drawn_twice_as_wide() {
+    use vectorcraft_doc::StrokeAlign;
+    let black = |_: &mut Document| Paint::solid(Color::BLACK);
+    for (align, clip) in [(StrokeAlign::Inside, "W"), (StrokeAlign::Outside, "W*")] {
+        let page = aligned_stroke_page(align, black);
+        let clip_at = line_at(&page, |l| l == clip);
+        let width_at = line_at(&page, |l| l.starts_with("8 w "));
+        let stroke_at = line_at(&page, |l| l == "S");
+        assert!(clip_at.is_some() && clip_at < width_at && width_at < stroke_at, "{align:?}: {page}");
+        let other = if clip == "W" { "W*" } else { "W" };
+        assert_eq!(line_at(&page, |l| l == other), None, "{align:?}: {page}");
+    }
+    // Centered: the width as set, with no clip.
+    let page = aligned_stroke_page(StrokeAlign::Center, black);
+    assert!(line_at(&page, |l| l.starts_with("4 w ")).is_some(), "{page}");
+    assert_eq!(line_at(&page, |l| l == "W" || l == "W*"), None, "{page}");
+}
+
+/// A stroke painted with a pattern is written as the area it covers, filled with the pattern's
+/// tiles, not as a stroke.
+#[test]
+fn a_pattern_stroke_is_written_as_its_filled_outline() {
+    let pattern = |d: &mut Document| {
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }
+    };
+    let page = aligned_stroke_page(vectorcraft_doc::StrokeAlign::Center, pattern);
+    assert!(page.contains("0 0 1 rg"), "the tile is painted: {page}");
+    assert_eq!(line_at(&page, |l| l == "S" || l.contains("strokepath") || l.contains(" w ")), None, "{page}");
+}
+
 #[test]
 fn transparency_is_written_opaque_with_a_warning() {
     let d = doc_with(|d| {

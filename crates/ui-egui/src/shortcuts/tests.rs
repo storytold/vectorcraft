@@ -998,6 +998,82 @@ fn alt_chords_outside_text_editing_type_nothing() {
     }
 }
 
+/// A digit's press or release with Alt held, from the keypad (`keypad`) or the top row.
+fn alt_digit(digit: usize, keypad: bool, pressed: bool) -> egui::Event {
+    const DIGITS: [Key; 10] = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+    const KEYPAD: [Key; 10] =
+        [Key::Numpad0, Key::Numpad1, Key::Numpad2, Key::Numpad3, Key::Numpad4, Key::Numpad5, Key::Numpad6, Key::Numpad7, Key::Numpad8, Key::Numpad9];
+    let physical_key = Some(if keypad { KEYPAD[digit] } else { DIGITS[digit] });
+    egui::Event::Key { key: DIGITS[digit], physical_key, pressed, repeat: false, modifiers: Modifiers::ALT }
+}
+
+/// Alt held, `digits` typed on the keypad or the top row, Alt released: one frame each.
+fn alt_digits(digits: &[usize], keypad: bool) -> Vec<Vec<egui::Event>> {
+    let mut frames = vec![vec![egui::Event::ModifiersChanged(Modifiers::ALT)]];
+    frames.extend(digits.iter().map(|&d| vec![alt_digit(d, keypad, true), alt_digit(d, keypad, false)]));
+    frames.push(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    frames
+}
+
+/// On Windows and Linux only the keypad digits type an Alt code: while type is edited, Alt with keypad 0131 types `ƒ`
+/// (Windows-1252), and Alt with the same top-row digits, none of which the Type tool claims, types no code.
+#[test]
+fn only_keypad_digits_type_an_alt_code() {
+    for os in [craft::host::target::Os::Windows, craft::host::target::Os::Linux] {
+        for (keypad, expected) in [(false, "Hi"), (true, "Hi\u{0192}")] {
+            let (mut app, id) = editing_hi();
+            let ctx = crate::testing::ui_context();
+            craft::ui::testing::windows::set_os(&ctx, os);
+            idle(&mut app, &ctx, 2);
+            for events in alt_digits(&[0, 1, 3, 1], keypad) {
+                key_frame(&mut app, &ctx, events);
+            }
+            idle(&mut app, &ctx, 1);
+            assert_eq!(text_and_layers(&mut app, id).0, expected, "{os:?}, keypad {keypad}");
+        }
+    }
+}
+
+/// On Windows and Linux a shortcut of Alt and a top-row digit runs its command; Alt with the keypad digit types an
+/// Alt code instead.
+#[test]
+fn alt_and_a_top_row_digit_runs_its_shortcut() {
+    for os in [craft::host::target::Os::Windows, craft::host::target::Os::Linux] {
+        for (keypad, runs) in [(false, true), (true, false)] {
+            let mut app = app_with_shortcut("paint.default", "Alt+5");
+            app.session.execute("paint.setFill", &json!({"color": "#336699"})).unwrap();
+            let ctx = crate::testing::ui_context();
+            craft::ui::testing::windows::set_os(&ctx, os);
+            idle(&mut app, &ctx, 2);
+            for events in alt_digits(&[5], keypad) {
+                key_frame(&mut app, &ctx, events);
+            }
+            idle(&mut app, &ctx, 1);
+            let fill = crate::panels::current_paints(&app).0.color().map(|c| c.to_hex());
+            assert_eq!(fill.as_deref() != Some("#336699"), runs, "{os:?}, keypad {keypad}: fill {fill:?}, {}", app.ui.status);
+        }
+    }
+}
+
+/// While type is edited on Windows and Linux, Alt with keypad 0233 types `é` even though the Type tool claims Alt+2 for
+/// `™`: the keypad 2 is a digit of the code and types no `™`. Alt with the top-row 2 still types `™`.
+#[test]
+fn a_keypad_code_with_a_claimed_digit_types_its_character() {
+    for os in [craft::host::target::Os::Windows, craft::host::target::Os::Linux] {
+        for (digits, keypad, expected) in [(&[0, 2, 3, 3][..], true, "Hi\u{00E9}"), (&[2][..], false, "Hi\u{2122}")] {
+            let (mut app, id) = editing_hi();
+            let ctx = crate::testing::ui_context();
+            craft::ui::testing::windows::set_os(&ctx, os);
+            idle(&mut app, &ctx, 2);
+            for events in alt_digits(digits, keypad) {
+                key_frame(&mut app, &ctx, events);
+            }
+            idle(&mut app, &ctx, 1);
+            assert_eq!(text_and_layers(&mut app, id).0, expected, "{os:?}, keypad {keypad}, digits {digits:?}");
+        }
+    }
+}
+
 /// Alt+P chooses the Quick Pen and is no Alt tap; a lone Alt tap then switches its action, and Alt
 /// let go after a click does not.
 #[test]
@@ -1354,7 +1430,7 @@ fn brackets_size_the_blob_brush_and_the_eraser() {
         key_frame(&mut app, &ctx, vec![text("]")]);
         key_frame(&mut app, &ctx, vec![text("]")]);
         assert_eq!(size(&mut app), before + 2.0, "{tool}");
-        // Option-8 types `[` on a Turkish Mac keyboard, so the step runs on a macOS shell: elsewhere Alt+digit starts an Alt code.
+        // Option-8 types `[` on a Turkish Mac keyboard, so the step runs on a macOS shell.
         let mac = crate::testing::ui_context();
         craft::ui::testing::windows::set_os(&mac, craft::host::target::Os::Mac);
         key_frame(&mut app, &mac, vec![]);

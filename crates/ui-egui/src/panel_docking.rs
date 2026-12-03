@@ -301,6 +301,28 @@ pub(crate) fn column_of<'a>(layout: &'a Layout<String>, panel: &str) -> Option<(
     Some((edge, column))
 }
 
+/// Where the dock last drew the docked column holding `panel`; none until the dock has drawn it, and while `panel`
+/// floats or is closed.
+pub(crate) fn column_rect(app: &VectorcraftApp, panel: &str) -> Option<egui::Rect> {
+    let (Some(_), column) = column_of(layout_of(&app.ui), panel)? else { return None };
+    app.dock_rt.columns.iter().find(|(first, _)| column.panels().any(|p| p == first)).map(|(_, rect)| *rect)
+}
+
+/// The top left a new floating window of `panel` takes beside the docked column holding `beside`: level with the
+/// column's top, the cascade inset away from it on the side toward the middle of the float space. None until the dock
+/// has drawn that column.
+pub(crate) fn float_origin_beside(app: &VectorcraftApp, panel: &str, beside: &str) -> Option<egui::Pos2> {
+    let column = column_rect(app, beside)?;
+    let space = command_space(app);
+    let x = if column.center().x <= space.area.center().x {
+        column.right() + space.inset
+    } else {
+        let width = space.size_of(&DragUnit::Panel(panel.to_owned()), None).x;
+        column.left() - space.inset - width
+    };
+    Some(egui::pos2(x, column.top()))
+}
+
 /// Is the dock's outer column of panels (Properties · Layers · Libraries) collapsed to icons?
 pub(crate) fn dock_collapsed(ui: &UiState) -> bool {
     dock_columns(layout_of(ui)).first().is_some_and(|c| c.iconic)

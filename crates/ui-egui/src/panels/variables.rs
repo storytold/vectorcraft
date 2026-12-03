@@ -710,7 +710,7 @@ fn ask_open(app: &mut VectorcraftApp, filters: &[(&str, &[&str])], command: &'st
 /// command and give the bytes to the file service for a save or download.
 fn ask_save(app: &mut VectorcraftApp, name: &str, filters: &[(&str, &[&str])], command: &'static str, field: &str) -> Value {
     let request = filters.iter().fold(PickRequest::save("variables").file_name(name), |r, (name, exts)| r.filter(*name, exts));
-    if !app.host.files().browser_saves() {
+    if !app.files_host().files().browser_saves() {
         return file_asks::ask(app, request, Owner::Document, move |app, picked| match picked.first_path() {
             Some(path) => app.run(command, json!({"path": path.to_string_lossy()})),
             None => Ok(Value::Null),
@@ -810,7 +810,8 @@ mod tests {
             let mut app = app_with_data();
             let revision = app.session.active().unwrap().revision;
             let files = Arc::new(craft::host::ScriptedFiles::held().in_browser());
-            crate::tests::picks::install_files(&mut app, files.clone());
+            // The web shell installs its browser file service in the window's context only.
+            crate::tests::picks::install_window_files(&mut app, files.clone());
             run(&mut app, command, &json!({})).unwrap().unwrap();
             files.answer(craft::host::Picked::Saved { path: path.into(), file_type: None });
             crate::file_asks::poll(&mut app);

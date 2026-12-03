@@ -444,3 +444,20 @@ fn a_group_used_as_the_clipping_path_adds_none_of_its_own_fills() {
     let b = read.heads[0].path.bounds().unwrap();
     assert!((b.width() - 4.0).abs() < 1e-3 && (b.height() - 4.0).abs() < 1e-3, "the square alone: {b:?}");
 }
+
+/// An arrowheads file over the size limit is refused from its size: no heads are listed, and the
+/// error says why.
+#[test]
+fn an_arrowheads_file_over_the_size_limit_lists_no_heads() {
+    let dir = folder("too-big");
+    let file = dir.join(arrowheads::FILE_NAME);
+    // Sparse: no data blocks are written.
+    std::fs::File::create(&file).unwrap().set_len(arrowheads::MAX_FILE_BYTES + 1).unwrap();
+    let (mut s, _) = session_with_line();
+    s.attach_arrowheads_file(file.to_string_lossy().to_string());
+    let list = s.execute("stroke.arrowheads.list", &json!({})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(list["arrowheads"], json!([]));
+    let error = list["error"].as_str().unwrap_or_default();
+    assert!(error.contains(&format!("larger than {} MB", arrowheads::MAX_FILE_BYTES >> 20)), "{list}");
+}
