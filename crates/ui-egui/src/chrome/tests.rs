@@ -3163,6 +3163,37 @@ fn the_control_bar_corners_link_opens_the_pop_up_for_the_picked_corners() {
     assert_eq!((0..4).map(|k| lc.kind(k)).collect::<Vec<_>>(), [CornerKind::Chamfer, CornerKind::Chamfer, CornerKind::Chamfer, CornerKind::Round]);
 }
 
+/// An unfinished Opacity expression in the Control bar belongs to the object it was typed for: after another object
+/// with the same opacity is selected, the field shows that object's value, and further typing starts a new value
+/// instead of finishing the old expression.
+#[test]
+fn the_control_bar_opacity_drops_an_unfinished_value_when_the_selection_changes() {
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let rect = |app: &mut crate::VectorcraftApp, x: f64| {
+        app.run("shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone()
+    };
+    let (a, b) = (rect(&mut app, 20.0), rect(&mut app, 200.0));
+    app.run("transparency.set", json!({"ids": [a, b], "opacity": 50})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let opacity = |bar: &crate::tests::panel_harness::Panel, id: &serde_json::Value| {
+        bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().opacity
+    };
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    bar.click_role("Opacity:", Role::SPIN_BUTTON);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.type_text("20+");
+    bar.app().run("select.set", json!({"ids": [b]})).unwrap();
+    bar.frame();
+    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("50%"), "the field shows the other object's value");
+    bar.type_text("1");
+    bar.key(Key::Enter, Modifiers::NONE);
+    assert_eq!((opacity(&bar, &a), opacity(&bar, &b)), (0.5, 0.01), "the typing gives the other object 1%, not 20+1");
+}
+
 /// With the Artboard tool in use, the Control bar shows the Align buttons after the artboard
 /// controls while it has room, and the Distribute buttons for two or more selected artboards with
 /// Align to Artboard and three or more with Align to Selection. A

@@ -54,6 +54,9 @@ pub use vectorcraft_tools as tools;
 pub use vectorcraft_doc::MAX_COORD;
 const _: () = assert!(vectorcraft_doc::MAX_DEPTH == 32, "TOO_DEEP (and its catalog rows) names the cap");
 
+/// The maximum number of newest swatch renames a session keeps until they are taken.
+pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
+
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
@@ -66,6 +69,10 @@ pub struct Session {
     pub fill_active: bool,
     /// Internal clipboard: the copied objects and the document resources they use.
     pub clipboard: Clipboard,
+    /// How many times Copy or Cut has put art, guides or artboards on [`Self::clipboard`].
+    pub(crate) copies: u64,
+    /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
+    pub(crate) clipboard_copied: bool,
     /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
     pub journal: Journal,
     /// About the most memory the undo steps of all the open documents may keep together
@@ -305,6 +312,9 @@ pub struct Session {
     /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the
     /// command finally left.
     pub(crate) batch_paint_docs: Vec<u64>,
+    /// Committed swatch renames as (document uid, old name, new name), in execution order until taken by the frontend.
+    /// The uid is [`DocState::uid`]; the record is never saved in documents or history.
+    pub(crate) swatch_renames: Vec<(u64, String, String)>,
     /// The composite fonts (lowercase names) that the open documents defined when the font
     /// database was last brought in step with them ([`cmd::compositefonts::sync`]).
     pub(crate) composite_names: Vec<String>,
@@ -318,6 +328,10 @@ pub struct Session {
     /// While [`Session::place_read`] runs `file.place`: the file read for it, which the command
     /// places instead of reading the file; `None` otherwise.
     pub(crate) place_hand_off: Option<cmd::place::PlaceRead>,
+    /// While a script places or relinks a file as an image: `Some(true)`, and `file.place` or
+    /// `links.relink` refuses a file that holds no image before the document changes, setting it to
+    /// `Some(false)`; `None` otherwise.
+    pub(crate) image_only: std::cell::Cell<Option<bool>>,
     /// While [`Session::place_queue_read`] runs `file.place.queue`: the files read for it, which
     /// the command loads the place cursor with instead of reading them; `None` otherwise.
     pub(crate) queue_hand_off: Option<cmd::place::QueueRead>,
@@ -541,7 +555,7 @@ use history::history_budget_for;
 pub use history::{History, HistoryEntry, NamedStep, default_history_budget};
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
-pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs};
+pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 #[cfg(test)]

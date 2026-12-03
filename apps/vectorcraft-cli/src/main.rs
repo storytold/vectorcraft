@@ -3,9 +3,9 @@
 //! ```text
 //! vectorcraft-cli --safe-mode SUBCOMMAND ...
 //! vectorcraft-cli mcp [--connect 127.0.0.1:7979 | --headless] [--automation-read-root DIR]... [--automation-write-root DIR]...
-//! vectorcraft-cli run [--in FILE] [--cmd id [--params '{json}'] | --commands FILE|-]... [--export out.svg]... [--scale 2] [--ppi 300]
+//! vectorcraft-cli run [--in FILE] [--cmd id [--params '{json}'] | --commands FILE|-]... [--export out.svg]... [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent]
 //! vectorcraft-cli commands
-//! vectorcraft-cli convert IN OUT [--scale 2] [--ppi 300] [--artboard 0 | --range 1-3,5] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
+//! vectorcraft-cli convert IN OUT [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent] [--artboard 0 | --range 1-3,5] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
 //! vectorcraft-cli info FILE
 //! vectorcraft-cli thumbnail [--size 256] IN OUT
 //! vectorcraft-cli bench FILE [--size 2880x1800] [--iters 5]
@@ -98,12 +98,16 @@ USAGE:
       heavy budget does not install there. With VECTORCRAFT_NO_PREFS set there is no store either,
       and a grant accepted under this flag lasts for that session only.
 
-  vectorcraft-cli run [--in FILE] [--cmd ID [--params JSON] | --commands FILE|-]... [--export FILE]... [--scale N] [--ppi N] [--allow-plugin-grants]
+  vectorcraft-cli run [--in FILE] [--cmd ID [--params JSON] | --commands FILE|-]... [--export FILE]... [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--allow-plugin-grants]
       Headless batch: open FILE (any readable format) or start a new document, run commands in
       order, export each FILE in the format its extension picks (see Writable formats; a .ait FILE
       is a template, written as file.saveAsTemplate writes it). Raster exports use the document's
       raster effects resolution unless --scale (pixels per point) or --ppi (pixels per inch, wins
-      over --scale) is given; other formats leave them out. Prints one JSON result per step.
+      over --scale) is given. --width or --height sets the size of each raster file in pixels, the
+      other side in proportion (--width wins over --height, and both win over --ppi and --scale),
+      within 0.01 to 64 pixels per point.
+      --background is transparent, none, white, black or a color such as #ff8800. Other formats
+      leave these options out. Prints one JSON result per step.
       --commands reads steps from FILE, or from standard input for -, where it stands among the
       --cmd and --export steps: a JSON array of {\"command\": ID, \"params\": {...}} (or \"id\" for
       \"command\"), or one such object per line (JSON Lines), at most 64 MiB and 100000 steps.
@@ -114,10 +118,13 @@ USAGE:
   vectorcraft-cli commands
       Print the command catalogue as JSON.
 
-  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
+  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
       Open IN (any readable format) and export OUT in the format its extension picks (see Writable
-      formats). Raster resolution: --ppi, else 72 times --scale, else the document's raster effects
-      resolution; other formats leave them out. --artboard is 0-based, --range 1-based (\"1-3,5\"); a PDF gets every artboard
+      formats). Raster size: --width, else --height (pixels, the other side in proportion, within
+      0.01 to 64 pixels per point), else --ppi, else 72 times --scale, else the document's raster
+      effects resolution. --background
+      is transparent, none, white, black or a color such as #ff8800. Other formats leave these
+      options out. --artboard is 0-based, --range 1-based (\"1-3,5\"); a PDF gets every artboard
       unless one of them is given, EPS the bounds of the art, the other formats the first artboard.
       A .ait OUT is a template of every artboard, written as file.saveAsTemplate writes it (not with
       --artboard or --range).
@@ -367,6 +374,9 @@ fn convert(args: &[String]) -> Result<(), String> {
         "--scale",
         "-s",
         "--ppi",
+        "--width",
+        "--height",
+        "--background",
         "--artboard",
         "-a",
         "--range",
@@ -381,9 +391,9 @@ fn convert(args: &[String]) -> Result<(), String> {
         return help();
     }
     let mut files = vec![];
-    let (mut scale, mut artboard, mut range, mut outline_text, mut replace_lossy, mut editing_data, mut preserve_editing) =
-        (None::<f64>, None::<u64>, None::<String>, false, false, false, false);
-    let mut ppi = None::<f64>;
+    let (mut artboard, mut range, mut outline_text, mut replace_lossy, mut editing_data, mut preserve_editing) =
+        (None::<u64>, None::<String>, false, false, false, false);
+    let mut size = RasterSize::default();
     let mut decimals = None::<u64>;
     // The encoding of a legacy `.ai`'s names that aren't UTF-8, passed on as `document.open`'s
     // `legacyNameEncoding`; the engine checks it.
@@ -394,15 +404,11 @@ fn convert(args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--scale" | "-s" => scale = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--scale needs a number")?),
-            "--ppi" => {
-                ppi = Some(
-                    it.next()
-                        .and_then(|v| v.parse().ok())
-                        .filter(|n: &f64| n.is_finite() && *n > 0.0)
-                        .ok_or("--ppi needs a positive finite number")?,
-                );
-            }
+            "--scale" | "-s" => size.scale = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--scale needs a number")?),
+            "--ppi" => size.ppi = Some(positive("--ppi", it.next())?),
+            "--width" => size.width = Some(positive("--width", it.next())?),
+            "--height" => size.height = Some(positive("--height", it.next())?),
+            "--background" => size.background = Some(background_flag(it.next())?),
             "--artboard" | "-a" => artboard = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--artboard needs an index")?),
             "--range" | "-r" => range = Some(it.next().cloned().ok_or("--range needs artboards such as 1-3,5")?),
             "--outline-text" => outline_text = true,
@@ -442,7 +448,7 @@ fn convert(args: &[String]) -> Result<(), String> {
         ("file.saveAsTemplate", json!({"path": output, "format": "ait", "outlineText": outline_text, "acknowledgeLoss": replace_lossy}))
     } else {
         let params = json!({"path": output, "artboard": artboard, "range": range, "acknowledgeLoss": replace_lossy});
-        let mut params = with_pixel_scale(params, &output, scale, ppi);
+        let mut params = with_pixel_scale(params, &output, &size);
         // An option the format doesn't read comes back in the warnings, so each goes out only
         // when it was asked for: `outlineText` with --outline-text, and `hiddenLayers` to the
         // formats that have it (SVG, PSD), where a conversion keeps hidden layers and objects,
@@ -498,16 +504,57 @@ fn is_template(path: &str) -> bool {
     vectorcraft_engine::cmd::fileio::format_for_name(path).is_some_and(|f| f.id == "ait")
 }
 
-/// The export `params` for `path`, with explicit raster resolution options only for raster formats.
+/// The raster size and background options of `convert` and `run`: `--scale`, `--ppi`, `--width`,
+/// `--height` and `--background`. The engine checks the background and applies the precedence
+/// (width, then height, then ppi, then scale).
+#[derive(Default)]
+struct RasterSize {
+    scale: Option<f64>,
+    ppi: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+    background: Option<String>,
+}
+
+/// A pixel size or resolution flag's value: a positive finite number.
+fn positive(flag: &str, raw: Option<&String>) -> Result<f64, String> {
+    raw.and_then(|v| v.parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .ok_or_else(|| format!("{flag} needs a positive finite number{}", raw.map(|r| format!(", not {r}")).unwrap_or_default()))
+}
+
+/// A `--background` value, checked when the flag is read so that a bad or missing value is refused
+/// for every output format: transparent, none, white, black or a color the engine reads.
+fn background_flag(raw: Option<&String>) -> Result<String, String> {
+    let ok = raw.filter(|v| {
+        ["transparent", "none", "white", "black"].iter().any(|k| v.eq_ignore_ascii_case(k))
+            || vectorcraft_engine::cmd::color_value(&json!(v)).is_some()
+    });
+    ok.cloned().ok_or_else(|| {
+        let got = raw.map(|r| format!(", not {r}")).unwrap_or_default();
+        format!("--background needs transparent, none, white, black or a color such as #ff8800{got}")
+    })
+}
+
+/// The export `params` for `path`, with explicit raster size options only for raster formats.
 /// DXF has a `scale` of its own (drawing units per unit), which would resize the drawing and leave
 /// its units unset.
-fn with_pixel_scale(mut params: Value, path: &str, scale: Option<f64>, ppi: Option<f64>) -> Value {
+fn with_pixel_scale(mut params: Value, path: &str, size: &RasterSize) -> Value {
     if vectorcraft_engine::cmd::fileio::writable_format(None, Some(path)).is_ok_and(|f| f.raster) {
-        if let Some(scale) = scale {
+        if let Some(scale) = size.scale {
             params["scale"] = json!(scale);
         }
-        if let Some(ppi) = ppi {
+        if let Some(ppi) = size.ppi {
             params["ppi"] = json!(ppi);
+        }
+        if let Some(width) = size.width {
+            params["width"] = json!(width);
+        }
+        if let Some(height) = size.height {
+            params["height"] = json!(height);
+        }
+        if let Some(background) = &size.background {
+            params["background"] = json!(background);
         }
     }
     params
@@ -698,7 +745,23 @@ fn command_step(v: Value) -> Result<Step, String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let valued = ["--in", "-i", "--cmd", "-c", "--params", "-p", "--commands", "--export", "-o", "--scale", "-s", "--ppi"];
+    let valued = [
+        "--in",
+        "-i",
+        "--cmd",
+        "-c",
+        "--params",
+        "-p",
+        "--commands",
+        "--export",
+        "-o",
+        "--scale",
+        "-s",
+        "--ppi",
+        "--width",
+        "--height",
+        "--background",
+    ];
     if help_requested(args, &valued) {
         return help();
     }
@@ -707,8 +770,7 @@ fn run(args: &[String]) -> Result<(), String> {
     // The step of the `--cmd` just given, which a `--params` sets.
     let mut params_for: Option<usize> = None;
     let mut stdin_read = false;
-    let mut scale = None::<f64>;
-    let mut ppi = None::<f64>;
+    let mut size = RasterSize::default();
     let mut allow_grants = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -747,17 +809,22 @@ fn run(args: &[String]) -> Result<(), String> {
             "--allow-plugin-grants" => allow_grants = true,
             "--scale" | "-s" => {
                 let raw = val("a number")?;
-                scale = Some(raw.parse::<f64>().map_err(|_| format!("--scale {raw}: not a number"))?);
+                size.scale = Some(raw.parse::<f64>().map_err(|_| format!("--scale {raw}: not a number"))?);
             }
-            "--ppi" => {
+            "--ppi" | "--width" | "--height" => {
                 let raw = val("a number")?;
-                ppi = Some(
-                    raw.parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite() && *n > 0.0)
-                        .ok_or_else(|| format!("--ppi {raw}: needs a positive finite number"))?,
-                );
+                let n = raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .ok_or_else(|| format!("{a} {raw}: needs a positive finite number"))?;
+                match a.as_str() {
+                    "--ppi" => size.ppi = Some(n),
+                    "--width" => size.width = Some(n),
+                    _ => size.height = Some(n),
+                }
             }
+            "--background" => size.background = Some(background_flag(Some(&val("a background")?))?),
             other => return Err(format!("unknown run option `{other}`")),
         }
     }
@@ -801,7 +868,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 let r = if is_template(&path) {
                     h.call("engine.execute", json!({"command": "file.saveAsTemplate", "params": {"path": path, "format": "ait"}}))
                 } else {
-                    h.call("app.export", with_pixel_scale(json!({"path": path}), &path, scale, ppi))
+                    h.call("app.export", with_pixel_scale(json!({"path": path}), &path, &size))
                 };
                 let r = r.map_err(|e| format!("step {n}: export {path}: {e}"))?;
                 emit(json!({"step": "export", "result": r}))?;

@@ -552,8 +552,12 @@ fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
         }
     });
     Field::new(effects.clone()).show(ui, |ui, _| {
-        let current = s.raster_effects_ppi.clamp(1.0, 2400.0).round() as u32;
-        if let Some(v) = Select::new(effects.clone(), Bind::given(current), &ppi).show(ui).events.committed().copied() {
+        // A resolution none of the entries is (a saved preset's 144 ppi) shows as its own value, under the entry value 0.
+        let current = RASTER_PPI.iter().find(|(v, _)| *v == s.raster_effects_ppi).map_or(0, |(v, _)| *v as u32);
+        let shown = (s.raster_effects_ppi * 100.0).round() / 100.0;
+        let unlisted = text(&crate::i18n::fmt(tl!("{n} ppi"), &[("n", &shown.to_string())]));
+        let select = Select::new(effects.clone(), Bind::given(current), &ppi).unlisted_label(unlisted);
+        if let Some(v) = select.show(ui).events.committed().copied() {
             s.raster_effects_ppi = f64::from(v);
         }
     });
@@ -600,19 +604,24 @@ fn more_settings_rows(ui: &mut egui::Ui, s: &mut DocSettings, lengths: LengthUni
         let shown = f64::from(shown_columns(s));
         let field = NumberField::new(columns.clone(), Bind::given(Some(shown))).range(1.0..=n).step(1.0).commit_decimals(0).enabled(several && grid);
         if let Some(v) = field.show(ui).edit.events.committed().copied().flatten().filter(|v| v.is_finite()) {
-            // A column count replaces a preset's rows.
-            s.columns = v.round().clamp(1.0, n) as u32;
-            s.rows = 0;
+            set_columns(s, v.round().clamp(1.0, n) as u32);
         }
     });
 }
 
 /// The columns More Settings shows: for a grid by column made with `file.new`'s `rows`, the columns
 /// those rows give the current number of artboards, as `file.new` lays them out; otherwise the
-/// stored count. At most one for each artboard.
+/// stored count, where a stored 0 shows the columns `file.new` lays out for the layout. At most
+/// one for each artboard.
 fn shown_columns(s: &DocSettings) -> u32 {
     let n = s.artboards.max(1);
-    if s.layout == ArtboardLayout::GridByColumn && s.rows > 0 { u32::try_from(s.grid_columns()).unwrap_or(n) } else { s.columns.max(1).min(n) }
+    if s.layout == ArtboardLayout::GridByColumn && s.rows > 0 {
+        u32::try_from(s.grid_columns()).unwrap_or(n)
+    } else if s.columns == 0 {
+        u32::try_from(s.grid_columns()).unwrap_or(n).clamp(1, n)
+    } else {
+        s.columns.min(n)
+    }
 }
 
 /// Chooses a layout in More Settings. Another layout replaces a preset's rows and keeps the column
@@ -626,6 +635,15 @@ fn choose_layout(s: &mut DocSettings, l: ArtboardLayout) {
         s.rows = 0;
     }
     s.layout = l;
+}
+
+/// A column count entered in More Settings replaces the rows of a preset made with `file.new`'s
+/// `rows`; the same count as shown changes nothing.
+fn set_columns(s: &mut DocSettings, columns: u32) {
+    if columns != shown_columns(s) {
+        s.columns = columns;
+        s.rows = 0;
+    }
 }
 
 /// Manage Profiles' pop-up: a row per New Document profile with Edit, which opens the profile as a
@@ -1047,6 +1065,41 @@ mod tests {
         actual_create(&mut panel, &expected);
     }
 
+    /// A saved preset's Raster Effects resolution that the menu does not list shows as its own value, Create keeps it,
+    /// and a pick from the menu still replaces it.
+    #[test]
+    fn a_saved_presets_unlisted_raster_effects_resolution_shows_and_reaches_the_document() {
+        for (ppi, pick) in [(144.0, false), (144.5, false), (72.4, false), (144.0, true)] {
+            let mut app = app();
+            app.session.prefs.new_doc_presets =
+                vec![DocSettings { name: "Resolution fixture".into(), raster_effects_ppi: ppi, ..DocSettings::default() }];
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1100.0));
+            open(&mut panel.app());
+            set(&panel.app(), "preset", json!("Resolution fixture")).unwrap();
+            panel.frame();
+            panel.frame();
+            panel.click("Advanced Options");
+            let shown = format!("{ppi} ppi");
+            assert_eq!(panel.value_role("Raster Effects", Role::COMBO_BOX).as_deref(), Some(shown.as_str()), "the closed menu reads {ppi} ppi");
+            assert!(panel.painted(&shown).iter().any(|r| r.width() > 0.0), "the closed menu draws {shown}");
+            assert_eq!(fields(&panel.app())["rasterEffectsPpi"], json!(ppi));
+            let mut want = ppi;
+            if pick {
+                panel.click_role("Raster Effects", Role::COMBO_BOX);
+                panel.key(Key::End, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
+                panel.frame();
+                want = 300.0;
+                assert_eq!(panel.value_role("Raster Effects", Role::COMBO_BOX).as_deref(), Some("High (300 ppi)"));
+            }
+            assert_eq!(fields(&panel.app())["rasterEffectsPpi"], json!(want));
+            let expected = fields(&panel.app());
+            actual_create(&mut panel, &expected);
+            assert_eq!(panel.app().session.active().unwrap().doc.raster_effects_ppi, want, "the document takes {want} ppi");
+        }
+    }
+
     #[test]
     fn create_commits_the_focused_width_without_a_prior_tab() {
         for tab_first in [false, true] {
@@ -1331,6 +1384,33 @@ mod tests {
         let ctx = ctx(&app);
         crate::dialogs::host::pump(&mut app, &ctx);
         assert!(app.session.documents().is_empty(), "no document was made");
+    }
+
+    /// A new column count replaces a preset's rows; the count already shown changes nothing.
+    #[test]
+    fn a_new_column_count_replaces_a_presets_rows() {
+        let rows = DocSettings { artboards: 9, layout: ArtboardLayout::GridByColumn, columns: 2, rows: 4, ..DocSettings::default() };
+        let mut s = rows.clone();
+        set_columns(&mut s, 3);
+        assert_eq!(s, rows, "3 is what the rows show");
+        set_columns(&mut s, 2);
+        assert_eq!((s.layout, s.columns, s.rows), (ArtboardLayout::GridByColumn, 2, 0));
+        assert_eq!(s.grid_columns(), 2);
+    }
+
+    /// A stored column count of 0 shows the one row of all the artboards that `file.new` lays out, so
+    /// entering 1 is stored and the same count as the row changes nothing.
+    #[test]
+    fn a_column_count_without_rows_is_stored() {
+        let mut s = DocSettings { artboards: 4, layout: ArtboardLayout::GridByRow, columns: 0, rows: 0, ..DocSettings::default() };
+        assert_eq!(shown_columns(&s), u32::try_from(s.grid_columns()).unwrap_or(0));
+        set_columns(&mut s, 4);
+        assert_eq!((s.columns, s.rows), (0, 0), "4 is what the row shows");
+        set_columns(&mut s, 1);
+        assert_eq!((s.columns, s.rows), (1, 0));
+        assert_eq!(s.grid_columns(), 1);
+        let column = DocSettings { artboards: 4, layout: ArtboardLayout::Column, columns: 0, rows: 0, ..DocSettings::default() };
+        assert_eq!(shown_columns(&column), 1, "the Column layout is one column");
     }
 
     /// The preset keeps the artboard layout, spacing and columns More Settings set (#4893); an empty
