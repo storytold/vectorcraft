@@ -767,6 +767,29 @@ pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMo
     Some(picked.unwrap_or((n.opacity, n.blend)))
 }
 
+/// The objects a selection field edits, as a field's edit target: the document, the selected objects (or the
+/// object targeted in the Layers panel) and the selected symbol part. A field with an unfinished value drops it when
+/// these change.
+pub(crate) type SelectionTarget = (Option<u64>, Vec<NodeId>, Option<(NodeId, Vec<u32>)>);
+
+/// The [`SelectionTarget`] of the active document.
+pub(crate) fn selection_target(app: &VectorcraftApp) -> SelectionTarget {
+    let Some(st) = app.session.active() else { return (None, vec![], None) };
+    let part = st.selection.symbol_part.as_ref().map(|p| (p.instance, p.path.clone()));
+    (Some(st.uid), st.selection.subjects().to_vec(), part)
+}
+
+/// What the Transparency panel's and the Control bar's Opacity fields edit, as their edit target: the
+/// [`SelectionTarget`], the masked object while its mask is edited, the Appearance panel's active item and the picked
+/// gradient mesh points (see [`current_transparency`]).
+pub(crate) type TransparencyTarget = (SelectionTarget, Option<NodeId>, Option<usize>, Option<Vec<(NodeId, Vec<usize>)>>);
+
+/// The [`TransparencyTarget`] of the active document.
+pub(crate) fn transparency_target(app: &VectorcraftApp) -> TransparencyTarget {
+    let masked = app.session.active().and_then(|st| st.doc.mask_edit.as_ref()).map(|m| m.object);
+    (selection_target(app), masked, app.session.appearance_item(), app.session.mesh_points_picked())
+}
+
 /// Is the active proxy "?" (the selected objects' paints differ)?
 pub(crate) fn active_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
     let (f, s) = mixed_paints(app, ctx);

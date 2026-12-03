@@ -245,6 +245,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let (mut shown_blend, blend_before) = (blend.map_or(Mixed::Mixed, Mixed::Same), blend.map_or(Mixed::Mixed, Mixed::Same));
     let entries = blend_entries();
+    let target = super::transparency_target(app);
     let mut opacity = None;
     Row::new().show(ui, |ui, _| {
         Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend).policy(EditPolicy::OnCommit), &entries).enabled(has).show(ui);
@@ -257,6 +258,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     .range(0.0..=100.0)
                     .popup_slider(0.0..=100.0)
                     .enabled(has)
+                    .edit_target(&target)
                     .show(ui)
                     .edit
             })
@@ -633,6 +635,55 @@ mod tests {
         panel.frame();
         assert_eq!(panel.value("Opacity").as_deref(), Some("100%"), "a percent field reads its number and its unit");
         assert!(panel.shows("No Selection") && !panel.enabled("Opacity"));
+    }
+
+    /// An unfinished Opacity expression belongs to the object or Appearance row it was typed for: after the selection
+    /// or the active row changes, the field shows the new target's value, even where it is the same, and further
+    /// typing starts a new value instead of finishing the old expression.
+    #[test]
+    fn unfinished_opacity_does_not_reach_a_new_target() {
+        use egui::{Key, Modifiers};
+        let mut app = new_app();
+        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        let b = run_cmd(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        run_cmd(&mut app, "transparency.set", json!({"ids": [a, b], "opacity": 50}));
+        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
+        let node = |panel: &Panel, id: &Value| panel.app().session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().clone();
+        let shown = |panel: &Panel| panel.value_role("Opacity", Role::SPIN_BUTTON);
+        let unfinished = |panel: &mut Panel| {
+            panel.click_role("Opacity", Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("20+");
+        };
+        let mut panel = Panel::new(app, show);
+        unfinished(&mut panel);
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b]}));
+        panel.frame();
+        assert_eq!(shown(&panel).as_deref(), Some("50%"), "the field shows the other object's value");
+        panel.type_text("1");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((node(&panel, &a).opacity, node(&panel, &b).opacity), (0.5, 0.01), "the typing gives the other object 1%, not 20+1");
+
+        // The object and its first row both show 100%.
+        run_cmd(&mut panel.app(), "transparency.set", json!({"opacity": 100}));
+        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": 0}));
+        unfinished(&mut panel);
+        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": null}));
+        panel.frame();
+        assert_eq!(shown(&panel).as_deref(), Some("100%"), "the field shows the object's value");
+        panel.type_text("1");
+        panel.key(Key::Enter, Modifiers::NONE);
+        let n = node(&panel, &b);
+        assert_eq!((n.opacity, n.appearance.items[0].opacity()), (0.01, 1.0), "the object takes 1% and the row keeps 100%");
+
+        // Two parts of a dynamic symbol instance, both at 100%.
+        run_cmd(&mut panel.app(), "transparency.set", json!({"ids": [a, b], "opacity": 100}));
+        let instance = run_cmd(&mut panel.app(), "symbol.new", json!({"name": "Pair", "ids": [a, b], "type": "dynamic"}))["id"].clone();
+        run_cmd(&mut panel.app(), "symbol.instance.selectPart", json!({"id": instance, "path": [0]}));
+        unfinished(&mut panel);
+        run_cmd(&mut panel.app(), "symbol.instance.selectPart", json!({"id": instance, "path": [1]}));
+        panel.frame();
+        assert_eq!(shown(&panel).as_deref(), Some("100%"), "the field shows the other part's value");
     }
 
     /// Each knockout state and the state a click on the box moves it to.
