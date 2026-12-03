@@ -68,7 +68,7 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
     let memoized = MEMOIZED.contains(&id) && !tests::shown_directly();
     #[cfg(not(test))]
     let memoized = MEMOIZED.contains(&id);
-    let inputs = memoized.then(|| BodyInputs::of(app, ui.ctx()));
+    let inputs = memoized.then(|| BodyInputs::of(app, ui.ctx(), id));
     let mut props = BodyProps { app, id, inputs };
     if !memoized {
         body(&mut props, ui);
@@ -117,10 +117,11 @@ struct BodyInputs {
     color_options: craft::color_ui::ui::ColorPanelState,
     /// Options shared with the Stroke popover, including the last disabled dash pattern.
     stroke_options: (bool, bool, Option<(Vec<f64>, bool)>),
-    /// The browser state shared with a paint chip's Swatches popover.
-    swatches: panels::swatches::BodyInputs,
-    /// Whether the Swatches footer's library button is pressed.
-    swatch_libraries_open: bool,
+    /// The browser state shared with a paint chip's Swatches popover. `None` for every panel but Swatches: no other
+    /// body reads it.
+    swatches: Option<panels::swatches::BodyInputs>,
+    /// Whether the Swatches footer's library button is pressed. `None` for every panel but Swatches.
+    swatch_libraries_open: Option<bool>,
     /// Whether a font preview shows in the document.
     font_preview: bool,
     /// While a gesture previews its edit (a scrubbed field, a drag on the canvas) or a tool computes its edit, the
@@ -135,7 +136,9 @@ struct BodyInputs {
 }
 
 impl BodyInputs {
-    fn of(app: &VectorcraftApp, ctx: &egui::Context) -> Self {
+    /// The inputs of panel `id`'s body.
+    fn of(app: &VectorcraftApp, ctx: &egui::Context, id: &str) -> Self {
+        let swatches = id == "swatches";
         let live = app.session.active().is_some_and(|d| d.interaction.is_some()) || app.session.tool_waiting();
         BodyInputs {
             live: live.then(|| ctx.cumulative_pass_nr()),
@@ -149,8 +152,8 @@ impl BodyInputs {
             layers_options: app.ui.layers_panel.clone(),
             color_options: app.ui.color_panel,
             stroke_options: (app.ui.stroke_panel.hide_options, app.ui.stroke_panel.scale_linked, app.ui.stroke_panel.dash_last.clone()),
-            swatches: panels::swatches::BodyInputs::of(app),
-            swatch_libraries_open: panels::library_panel::any_open::<panels::swatches::SwatchLibraries>(&app.ui),
+            swatches: swatches.then(|| panels::swatches::BodyInputs::of(app)),
+            swatch_libraries_open: swatches.then(|| panels::library_panel::any_open::<panels::swatches::SwatchLibraries>(&app.ui)),
             font_preview: app.font_preview_owner.is_some(),
             fonts: vectorcraft_text::layout_inputs(),
             plugins: vectorcraft_plugins::registry::revision(),
@@ -256,10 +259,10 @@ mod tests {
         assert_eq!(runs_in(&mut panel, 10), 0, "the Layers panel has settled");
         let texts = panel.texts();
         assert!(texts.iter().any(|(text, _)| text.contains("Rectangle")), "the object row shows: {texts:?}");
-        let before = super::BodyInputs::of(&panel.app(), panel.ctx());
+        let before = super::BodyInputs::of(&panel.app(), panel.ctx(), "layers");
         let options = panel.app().ui.layers_panel.clone();
         panel.app().ui.layers_panel = crate::panels::layers::PanelOptions { layers_only: true, ..options };
-        let after = super::BodyInputs::of(&panel.app(), panel.ctx());
+        let after = super::BodyInputs::of(&panel.app(), panel.ctx(), "layers");
         assert_eq!((after.document, after.commands, after.journal), (before.document, before.commands, before.journal));
         assert!(runs_in(&mut panel, 2) > 0, "the options run the body again without a command");
         assert!(!panel.texts().iter().any(|(text, _)| text.contains("Rectangle")), "Show Layers Only hides the object row");
@@ -291,6 +294,17 @@ mod tests {
         assert!(runs_in(&mut panel, 2) > 0, "the shared filter runs the body again");
         assert!(panel.shows_value_with(|v| v == "No matching swatch"), "the find field shows the new filter");
         assert_eq!(runs_in(&mut panel, 10), 0, "the updated body replays again");
+    }
+
+    /// Only the Swatches body reads the swatch browser, so a filter changed in a popover replays the Color panel.
+    #[test]
+    fn swatches_filter_does_not_run_the_color_panel() {
+        let mut panel = panel("color");
+        assert_eq!(runs_in(&mut panel, 10), 0, "the Color panel has settled");
+        let inputs = super::BodyInputs::of(&panel.app(), panel.ctx(), "color");
+        assert!(inputs.swatches.is_none() && inputs.swatch_libraries_open.is_none(), "the Color body's inputs hold no swatch state");
+        panel.app().ui.swatches_panel.state.browser.filter = "No matching swatch".into();
+        assert_eq!(runs_in(&mut panel, 10), 0, "the swatch filter replays the Color panel");
     }
 
     /// The Stroke popover changes linked arrowhead scales without a command.
