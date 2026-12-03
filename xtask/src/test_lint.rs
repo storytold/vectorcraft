@@ -1082,6 +1082,14 @@ fn words(b: &[u8], word: &[u8], from: usize, to: usize) -> Vec<usize> {
     out
 }
 
+/// Whether the `=` at `i` assigns (`=`, `+=`, `let x = …`), rather than being part of `==`, `!=`,
+/// `<=`, `>=`, `=>` or `..=`.
+fn is_assignment(b: &[u8], i: usize) -> bool {
+    b.get(i) == Some(&b'=')
+        && !i.checked_sub(1).and_then(|j| b.get(j)).is_some_and(|c| matches!(c, b'=' | b'!' | b'<' | b'>' | b'.'))
+        && !b.get(i + 1).is_some_and(|c| matches!(c, b'=' | b'>'))
+}
+
 /// The index of the bracket closing the one at `open`.
 fn matching(m: &[u8], open: usize) -> Option<usize> {
     let (o, c) = match m.get(open)? {
@@ -2818,7 +2826,31 @@ fn skips_rest_of_iteration(b: &[u8], open: usize, start: usize, label: Option<&[
                         _ => {}
                     }
                 }
-                let lead = k - b[head_start..k].trim_ascii_start().len();
+                let mut lead = k - b[head_start..k].trim_ascii_start().len();
+                let loop_kw =
+                    |head: &[u8]| [b"for".as_slice(), b"while", b"loop"].into_iter().find(|kw| words(head, kw, 0, head.len()).first() == Some(&0));
+                // A loop used as an expression comes after an initializer or an operand (`let _ = for …`,
+                // `x = 'inner: loop …`, `return while …`).
+                if !b[lead..k].starts_with(b"'") && loop_kw(&b[lead..k]).is_none() {
+                    let mut depth = 0i32;
+                    let eq = (lead..k).find(|&i| {
+                        match b[i] {
+                            b'(' | b'[' => depth += 1,
+                            b')' | b']' => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0 && is_assignment(b, i)
+                    });
+                    if let Some(eq) = eq {
+                        lead = skip_ws(b, eq + 1);
+                    }
+                    // Grouping parentheses (`let _ = (for … { … });`) also open before the keyword.
+                    for w in [b"(".as_slice(), b"return", b"break", b"("] {
+                        while lead < k && b[lead..].starts_with(w) && (w == b"(" || words(b, w, lead, k).first() == Some(&lead)) {
+                            lead = skip_ws(b, lead + w.len());
+                        }
+                    }
+                }
                 let head = b[lead..k].trim_ascii_end();
                 // A loop label (`'inner: for …`) comes before the keyword.
                 let (inner, head) = match head.strip_prefix(b"'") {
@@ -2829,7 +2861,7 @@ fn skips_rest_of_iteration(b: &[u8], open: usize, start: usize, label: Option<&[
                     }
                     None => (None, head),
                 };
-                let kw = [b"for".as_slice(), b"while", b"loop"].into_iter().find(|kw| words(head, kw, 0, head.len()).first() == Some(&0))?;
+                let kw = loop_kw(head)?;
                 Some((inner, kw == b"for" && literal_source_yields(head) == Some(false)))
             })
             .collect()
@@ -2847,8 +2879,15 @@ fn skips_rest_of_iteration(b: &[u8], open: usize, start: usize, label: Option<&[
         })
     };
     words(b, b"continue", open + 1, start).into_iter().any(|at| {
-        // The start of the loop body also starts an expression.
-        if !b[open + 1..at].trim_ascii_end().last().is_none_or(|&c| matches!(c, b'{' | b'}' | b';' | b'>')) || in_macro(at) {
+        // The start of the loop body also starts an expression, and so do an assignment, an opening
+        // parenthesis, a comma, and a `return` or `break` operand (`let _: () = continue;`).
+        let before = b[open + 1..at].trim_ascii_end();
+        let starts_expr = before.last().is_none_or(|&c| matches!(c, b'{' | b'}' | b';' | b'>' | b'(' | b','))
+            || before.len().checked_sub(1).is_some_and(|i| is_assignment(before, i))
+            || [b"return".as_slice(), b"break"]
+                .iter()
+                .any(|w| before.ends_with(w) && !before.len().checked_sub(w.len() + 1).is_some_and(|i| is_ident(before[i])));
+        if !starts_expr || in_macro(at) {
             return false;
         }
         let nested = nested_loops(at);
@@ -10606,6 +10645,47 @@ mod tests {
             census("'outer: for _ in &[1] { for _ in 0..1 { continue 'outer; } app.run(c); } assert!(menu(c).is_some());"),
             [(2, "census")],
             "a labeled continue in a nested loop that runs skips the call"
+        );
+        assert_eq!(
+            census("'outer: for _ in &[1] { let _ = for _ in 0..0 { continue 'outer; }; app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a labeled continue in an initializer loop that never runs does not skip the call"
+        );
+        assert_eq!(
+            census("'outer: for _ in &[1] { let _ = for _ in 0..1 { continue 'outer; }; app.run(c); } assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a labeled continue in an initializer loop that runs skips the call"
+        );
+    }
+
+    #[test]
+    fn census_counts_a_continue_used_as_an_expression() {
+        let loop_of = |body: &str| format!("#[test]\nfn t() {{\n    let mut app = app();\n    for c in COMMANDS {{\n        {body}\n    }}\n}}\n");
+        let census = |body: &str| hits(&loop_of(body)).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        assert_eq!(
+            census("for _ in &[1] { let _: () = continue; app.run(c); } assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a continue as an initializer skips the call"
+        );
+        assert_eq!(
+            census("for _ in &[1] { let _ = (continue); app.run(c); } assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a continue in parentheses skips the call"
+        );
+        assert_eq!(
+            census("for _ in &[1] { let _k = stringify!(continue); let _v = r#continue == 1; app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a continue token in a macro or a raw identifier still does not skip the call"
+        );
+        assert_eq!(
+            census("for _ in &[1] { let _ = (for _ in 0..1 { let _: () = continue; }); app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a continue in a grouped nested loop targets that loop"
+        );
+        assert_eq!(
+            census("for _ in &[1] { macro_rules! m { (continue) => {}; } app.run(c); } assert!(menu(c).is_some());"),
+            [],
+            "a continue token in a named macro definition's matcher does not skip the call"
         );
     }
 
