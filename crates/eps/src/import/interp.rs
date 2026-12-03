@@ -17,6 +17,39 @@ use super::obj::{Dict, DictRef, Key, Obj, Op, PsError, Res, Shared, ps_err};
 
 /// Most operations one file may run, whatever its length.
 const MAX_OPS: u64 = 50_000_000;
+
+#[cfg(test)]
+thread_local! {
+    /// The most operations one file may run on this thread, whatever its length ([`MAX_OPS`] unless
+    /// a test lowered it).
+    static OPS_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_OPS) };
+}
+
+/// The most operations one file may run, whatever its length: [`MAX_OPS`].
+#[cfg(not(test))]
+const fn max_ops() -> u64 {
+    MAX_OPS
+}
+
+/// The most operations one file may run, whatever its length: [`OPS_LIMIT`] of this thread.
+#[cfg(test)]
+pub(crate) fn max_ops() -> u64 {
+    OPS_LIMIT.get()
+}
+
+/// Runs `f` with [`max_ops`] set to `limit` on this thread, and restores it afterwards.
+#[cfg(test)]
+pub(crate) fn with_ops_limit<R>(limit: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OPS_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(OPS_LIMIT.replace(limit));
+    f()
+}
+
 /// More operations a file may run for each byte of its program: a large file that draws a lot
 /// runs proportionally more, and stays bounded by its length.
 const OPS_PER_BYTE: u64 = 64;
@@ -228,7 +261,7 @@ impl<'a> Interp<'a> {
             resources,
             depth: 0,
             ops: 0,
-            max_ops: MAX_OPS.saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
+            max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
             allocated: 0,
             seed: 1,
             saves: vec![],
