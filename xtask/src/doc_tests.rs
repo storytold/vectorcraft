@@ -232,27 +232,32 @@ fn names_unsafe_code(list: &str) -> bool {
 mod tests {
     use super::problem;
 
+    const NEEDS_DENY: Option<&str> = Some("its doc tests allow unsafe code: add #![doc(test(attr(deny(unsafe_code))))]");
+    const NEEDS_FORBID: Option<&str> = Some("forbids unsafe code but its doc tests do not: add #![doc(test(attr(forbid(unsafe_code))))]");
+
     #[test]
     fn a_forbidding_library_needs_forbid_in_its_doc_tests() {
         assert_eq!(problem("#![forbid(unsafe_code)]\n#![doc(test(attr(forbid(unsafe_code))))]\n"), None);
-        assert!(problem("#![forbid(unsafe_code)]\n").is_some_and(|p| p.contains("forbid(unsafe_code))))")));
-        assert!(problem("#![forbid(unsafe_code)]\n#![doc(test(attr(deny(unsafe_code))))]\n").is_some_and(|p| p.contains("forbid")));
+        assert_eq!(problem("#![forbid(unsafe_code)]\n"), NEEDS_FORBID);
+        assert_eq!(problem("#![forbid(unsafe_code)]\n#![doc(test(attr(deny(unsafe_code))))]\n"), NEEDS_FORBID);
     }
 
     #[test]
     fn a_library_on_the_workspace_deny_needs_deny_or_forbid() {
         assert_eq!(problem("//! Docs.\n#![doc(test(attr(deny(unsafe_code))))]\n"), None);
         assert_eq!(problem("#![doc(test(attr(forbid(unsafe_code))))]\n"), None);
-        assert!(problem("//! Docs.\npub fn f() {}\n").is_some_and(|p| p.contains("deny(unsafe_code))))")));
+        assert_eq!(problem("//! Docs.\npub fn f() {}\n"), NEEDS_DENY);
     }
 
     #[test]
     fn comments_other_lints_and_allow_do_not_count() {
-        assert!(problem("// #![doc(test(attr(deny(unsafe_code))))]\n").is_some());
-        assert!(problem("//! `#![doc(test(attr(deny(unsafe_code))))]`\n").is_some());
-        assert!(problem("#![doc(test(attr(allow(unsafe_code))))]\n").is_some());
-        assert!(problem("#![doc(test(attr(deny(warnings))))]\n").is_some());
-        assert!(problem("#![deny(unsafe_code)]\n").is_some());
+        assert_eq!(problem("// #![doc(test(attr(deny(unsafe_code))))]\n"), NEEDS_DENY);
+        assert_eq!(problem("//! `#![doc(test(attr(deny(unsafe_code))))]`\n"), NEEDS_DENY);
+        assert_eq!(problem("#![doc(test(attr(allow(unsafe_code))))]\n"), NEEDS_DENY);
+        assert_eq!(problem("#![doc(test(attr(deny(warnings))))]\n"), NEEDS_DENY);
+        assert_eq!(problem("#![deny(unsafe_code)]\n"), NEEDS_DENY);
+        assert_eq!(problem("// #![forbid(unsafe_code)]\n#![doc(test(attr(deny(unsafe_code))))]\n"), None);
+        assert_eq!(problem("#![forbid(unsafe_code)]\n// #![doc(test(attr(forbid(unsafe_code))))]\n"), NEEDS_FORBID);
     }
 
     #[test]
@@ -262,10 +267,10 @@ mod tests {
 
     #[test]
     fn block_comments_and_string_literals_do_not_count() {
-        assert!(problem("#![forbid(unsafe_code)]\n/*\n#![doc(test(attr(forbid(unsafe_code))))]\n*/\n").is_some());
-        assert!(problem("/* /* nested */ #![doc(test(attr(deny(unsafe_code))))] */\n").is_some());
-        assert!(problem("const S: &str = \"#![doc(test(attr(deny(unsafe_code))))]\";\n").is_some());
-        assert!(problem("const S: &str = r#\"#![doc(test(attr(deny(unsafe_code))))]\"#;\n").is_some());
+        assert_eq!(problem("#![forbid(unsafe_code)]\n/*\n#![doc(test(attr(forbid(unsafe_code))))]\n*/\n"), NEEDS_FORBID);
+        assert_eq!(problem("/* /* nested */ #![doc(test(attr(deny(unsafe_code))))] */\n"), NEEDS_DENY);
+        assert_eq!(problem("const S: &str = \"#![doc(test(attr(deny(unsafe_code))))]\";\n"), NEEDS_DENY);
+        assert_eq!(problem("const S: &str = r#\"#![doc(test(attr(deny(unsafe_code))))]\"#;\n"), NEEDS_DENY);
         assert_eq!(problem("const Q: char = '\\'';\nconst S: &str = \"/*\";\n#![doc(test(attr(deny(unsafe_code))))]\n"), None);
     }
 
@@ -278,9 +283,9 @@ mod tests {
     #[test]
     fn grouped_lint_lists_are_read_item_by_item() {
         let grouped = "#![forbid(unsafe_code, unused_must_use)]\n";
-        assert!(problem(&format!("{grouped}#![doc(test(attr(deny(unsafe_code))))]\n")).is_some_and(|p| p.contains("forbid")));
+        assert_eq!(problem(&format!("{grouped}#![doc(test(attr(deny(unsafe_code))))]\n")), NEEDS_FORBID);
         assert_eq!(problem(&format!("{grouped}#![doc(test(attr(forbid(unused_must_use, unsafe_code))))]\n")), None);
-        assert!(problem("#![forbid(unsafe_code_extra)]\n#![doc(test(attr(deny(unsafe_code))))]\n").is_none());
-        assert!(problem("#![doc(test(attr(deny(not_unsafe_code))))]\n").is_some());
+        assert_eq!(problem("#![forbid(unsafe_code_extra)]\n#![doc(test(attr(deny(unsafe_code))))]\n"), None);
+        assert_eq!(problem("#![doc(test(attr(deny(not_unsafe_code))))]\n"), NEEDS_DENY);
     }
 }
