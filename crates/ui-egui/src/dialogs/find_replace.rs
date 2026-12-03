@@ -341,6 +341,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             FindRequest::ReplaceAll { .. } => replace_all(app, &form),
             _ => return None,
         };
+        // A click presses a button as `ui.dialog.confirm` does: `action` goes back to find.
+        app.ui.find_action = None;
         Some(ran.unwrap_or_else(|e| said(&e)))
     });
     report(app, &form, message);
@@ -378,6 +380,11 @@ fn take_action(params: &mut Value) -> Result<Option<String>, String> {
     }
     let mut only_action = false;
     if let Some(list) = o.get_mut("fields").and_then(Value::as_array_mut) {
+        // The framework's limit counts `action` with the other items.
+        let most = craft::automation::dialogs::MAX_DIALOG_FIELDS;
+        if list.len() > most {
+            return Err(format!("`fields` holds {} items; at most {most}", list.len()));
+        }
         let is_action = |item: &Value| item.get("field").and_then(Value::as_str) == Some("action");
         if let Some(last) = list.iter().rev().find(|item| is_action(item)) {
             given = Some(last.get("value").cloned().unwrap_or(Value::Null));
@@ -417,10 +424,11 @@ pub(crate) fn show_action(app: &VectorcraftApp, dialogs: &mut Value) {
 }
 
 /// `ui.dialog.set` and `ui.dialog.confirm` (`method`) on the open Find and Replace dialog, when
-/// `params.dialog` names it: a set takes the `action` field, and `ui.dialog.confirm`, or a set with
+/// `params.dialog` names it: a set takes the `action` field and answers with the dialog as
+/// `ui.inspect` lists it, `action` included, and `ui.dialog.confirm`, or a set with
 /// `action: "confirm"`, presses the button it names (`find` when none is set) and leaves `action` at
-/// `find` again. Every other request is the host's, as is a set that gives no `action` field and
-/// does not confirm: `None`.
+/// `find` again. Every other request is the host's, as is a set with `action: "cancel"` that gives
+/// no `action` field: `None`.
 pub(crate) fn dialog_method(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, params: &Value) -> Option<Result<Value, String>> {
     if !matches!(method, "ui.dialog.set" | "ui.dialog.confirm") {
         return None;
@@ -452,14 +460,13 @@ pub(crate) fn dialog_method(app: &mut VectorcraftApp, ctx: &egui::Context, metho
         Some(Some("cancel")) => false,
         Some(_) => return Some(Err("`action` must be confirm or cancel".into())),
     };
-    if given.is_none() && !confirm {
-        return None;
-    }
     if let Err(e) = craft::automation::protocol::Params(&params).only(None, keys) {
         return Some(Err(e));
     }
-    // The other fields are set first, all or none, as the host sets and checks them.
-    let sets = ["field", "value", "fields"].iter().any(|k| params.get(k).is_some());
+    // The other fields are set first, all or none, as the host sets and checks them. A set that
+    // gives no `action` and does not confirm goes to the host's setter whole, which refuses one
+    // with nothing to set.
+    let sets = ["field", "value", "fields"].iter().any(|k| params.get(k).is_some()) || (given.is_none() && !confirm);
     if sets && let Some(Err(e)) = dialogs.with(|host| craft::automation::dialogs::dialog_method(host, ctx, "ui.dialog.set", &params)) {
         return Some(Err(e));
     }

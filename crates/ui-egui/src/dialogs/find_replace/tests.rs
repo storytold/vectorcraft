@@ -198,6 +198,37 @@ fn an_action_that_names_no_button_is_refused() {
     assert!(is_open(&p));
 }
 
+/// A set of other fields answers with `action` listed. A click on a button, like a confirm, puts
+/// `action` back to find, and so does opening the dialog again. A `fields` list of more than 256
+/// items is refused, `action` counted with the rest.
+#[test]
+fn action_is_listed_and_goes_back_to_find() {
+    let (app, _) = app_with(&["cat"]);
+    let mut p = Panel::new(app, draw);
+    choose(&p);
+    p.frame();
+    set_action(&p, "replace");
+    let shown = control(&p, "ui.dialog.set", json!({"dialog": "top", "field": "find", "value": "cat"})).unwrap();
+    assert_eq!((shown["fields"]["find"].clone(), shown["fields"]["action"].clone()), (json!("cat"), json!("replace")));
+    assert!(control(&p, "ui.dialog.set", json!({"dialog": "top"})).is_err(), "a set with nothing to set");
+
+    let mut fields = vec![json!({"field": "find", "value": "cat"}); 256];
+    fields.push(json!({"field": "action", "value": "replaceAll"}));
+    let r = control(&p, "ui.dialog.set", json!({"dialog": "top", "fields": fields}));
+    assert_eq!(r, Err("`fields` holds 257 items; at most 256".to_string()));
+    assert_eq!(listed_action(&p), json!("replace"));
+
+    p.click("Find Next");
+    assert_eq!(listed_action(&p), json!("find"), "a click");
+
+    set_action(&p, "replace");
+    control(&p, "ui.dialog.cancel", json!({"dialog": "top"})).unwrap();
+    assert!(!is_open(&p));
+    choose(&p);
+    p.frame();
+    assert_eq!(listed_action(&p), json!("find"), "opening again");
+}
+
 #[test]
 fn a_cached_match_cannot_replace_text_restored_by_revert() {
     let (mut app, ids) = app_with(&["Needle Needle"]);
