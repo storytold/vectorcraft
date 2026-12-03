@@ -195,6 +195,23 @@ fn async_function_prototype_has_its_to_string_tag() {
 }
 
 #[test]
+fn a_class_extends_async_function_and_its_instances_inherit_from_the_class() {
+    // CreateDynamicFunction takes the prototype from `new.target` (ECMA-262 2017 section
+    // 19.2.1.1.1).
+    let src = "var AF = Object.getPrototypeOf(async function () {}).constructor;\n\
+               class X extends AF { tag() { return 'x'; } }\n\
+               var f = new X('a', 'return a + 1');\n\
+               log.push(Object.getPrototypeOf(f) === X.prototype, f instanceof AF, f.tag(), Object.prototype.toString.call(f));\n\
+               f(1).then(function (v) { log.push(v); });";
+    assert_eq!(log(src), "true true x [object AsyncFunction] 2");
+    // The source is parsed before `new.target.prototype` is read.
+    let order = "var AF = Object.getPrototypeOf(async function () {}).constructor;\n\
+                 var NT = new Proxy(function () {}, { get: function (t, k) { if (k === 'prototype') log.push('read'); return t[k]; } });\n\
+                 try { Reflect.construct(AF, ['(('], NT); } catch (e) { log.push(e instanceof SyntaxError); }";
+    assert_eq!(log(order), "true");
+}
+
+#[test]
 fn an_await_stays_within_the_heap_limit() {
     // The activation, its two reactions, the derived promise and the suspended frame's bytes all
     // fit in the heap limit, or the run stops at the `await`. The frame waits with 40 operands on

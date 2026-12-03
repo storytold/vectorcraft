@@ -597,23 +597,29 @@ fn the_art_of_a_linked_opacity_mask_keeps_it_aligned() {
     let m = path(&mut s, "M12 23 L39 23 L39 28 L12 28 Z", 2.0);
     s.execute("object.setPixelAligned", &json!({"ids": [m]})).unwrap();
     s.execute("transparency.makeOpacityMask", &json!({"ids": [o, m]})).unwrap();
-    let mask_points = |s: &Session| {
-        let n = s.doc().unwrap().doc.node(NodeId(o)).unwrap().clone();
+    let mask_points = |s: &Session, id: u64| {
+        let n = s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone();
         let mask = n.extras().mask.clone().expect("an opacity mask");
         assert!(mask.art.extras().pixel_aligned);
         mask.art.path_data().unwrap().anchors().map(|(_, _, a)| (a.p.x, a.p.y)).collect::<Vec<_>>()
     };
     s.execute("select.set", &json!({"ids": [o]})).unwrap();
     s.execute("object.move", &json!({"dx": 0.3, "dy": 0.4})).unwrap();
-    assert_eq!(mask_points(&s), [(12.0, 23.0), (39.0, 23.0), (39.0, 28.0), (12.0, 28.0)]);
-    // The masked path inside a pixel-aligned compound path.
+    assert_eq!(mask_points(&s, o), [(12.0, 23.0), (39.0, 23.0), (39.0, 28.0), (12.0, 28.0)]);
+    // A pixel-aligned compound path made with the masked path at the back takes its mask.
+    // The masked path in front keeps its own mask inside it.
     let other = path(&mut s, "M110 21 L141 21 L141 30 L110 30 Z", 2.0);
+    let om = path(&mut s, "M112 23 L139 23 L139 28 L112 28 Z", 2.0);
+    s.execute("object.setPixelAligned", &json!({"ids": [om]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [other, om]})).unwrap();
     s.execute("select.set", &json!({"ids": [o, other]})).unwrap();
     let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
     s.execute("object.setPixelAligned", &json!({"ids": [c]})).unwrap();
     s.execute("select.set", &json!({"ids": [c]})).unwrap();
     s.execute("object.move", &json!({"dx": 0.3, "dy": 0.4})).unwrap();
-    assert!(whole(&mask_points(&s)), "{:?}", mask_points(&s));
+    assert!(s.doc().unwrap().doc.node(NodeId(o)).unwrap().extras().mask.is_none());
+    assert!(whole(&mask_points(&s, c)), "{:?}", mask_points(&s, c));
+    assert!(whole(&mask_points(&s, other)), "{:?}", mask_points(&s, other));
 }
 
 /// The start point of path object `id`'s placed gradient fill.
