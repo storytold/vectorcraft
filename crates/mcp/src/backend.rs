@@ -86,6 +86,12 @@ impl Remote {
 
 impl Backend for Remote {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if method == crate::agents::FOLDERS_METHOD {
+            return Err(format!(
+                "the app at {} was started with --control, so agent folders don't apply: its own --automation-read-root and --automation-write-root, if given, confine it",
+                self.addr
+            ));
+        }
         let addr = self.addr.clone();
         let client = self.open_client(method)?;
         // The app can't stop what it runs, but a cancelled call stops waiting for it.
