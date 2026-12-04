@@ -128,8 +128,8 @@ fn render_page_preview(
     let region = doc.artboards.first()?.rect;
     let px = PREVIEW_PX * pixels_per_point as f64;
     let scale = px / region.width().max(region.height()).max(1.0);
-    let img = renderer.render_region(doc, region, scale, true);
-    Some(Arc::new(crate::canvas::color_image(&img)))
+    let img = renderer.render_region_words(doc, region, scale, true);
+    Some(Arc::new(crate::canvas::color_image_owned(img)))
 }
 
 /// Everything the dialog asks and shows: the form's value, and what an OK needs to open or place the file.

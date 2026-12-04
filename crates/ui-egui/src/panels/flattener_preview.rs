@@ -364,14 +364,15 @@ fn render(
         overprint_preview: overprints == Overprints::Simulate,
         ..Default::default()
     };
-    let mut img = r.render(&shot.doc, w, hh, view, &opts);
+    let mut img = r.render_words(&shot.doc, w, hh, view, &opts);
     if h != Highlight::None {
         let mask = shot
             .report
             .highlight_art(&shot.doc, h)
             .map(|art| r.render(&art, w, hh, view, &RenderOptions { skip_templates: true, ..Default::default() }));
         let red = [color.r(), color.g(), color.b()].map(f32::from);
-        for (i, p) in img.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let pixels: &mut [u8] = bytemuck::cast_slice_mut(&mut img.pixels);
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             // A light grey of the art, so the highlight stands out.
             let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
             let grey = 96.0 + luma * 0.62;
@@ -381,7 +382,7 @@ fn render(
             }
         }
     }
-    crate::canvas::color_image(&img)
+    crate::canvas::color_image_owned(img)
 }
 
 const REFRESH: &str = "ui.flattenerPreview.refresh";

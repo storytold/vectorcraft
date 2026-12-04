@@ -4,6 +4,18 @@ use super::{
 };
 use crate::doc_state::{kept_from, objects_only};
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`Session::preview`] ran on this thread.
+    static PREVIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`Session::preview`] has run on this thread.
+#[cfg(test)]
+pub(crate) fn previews_run() -> usize {
+    PREVIEWS.get()
+}
+
 impl Session {
     /// Takes committed swatch renames as (document uid, old name, new name) in execution order and leaves the record empty.
     /// The uid identifies the originating document through [`crate::DocState::uid`].
@@ -583,6 +595,8 @@ impl Session {
 
     /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
     pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
+        #[cfg(test)]
+        PREVIEWS.set(PREVIEWS.get() + 1);
         self.put_back_interaction();
         if self.script_running() {
             return Err(EngineError::Busy);

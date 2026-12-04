@@ -348,8 +348,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("pdfImportEmbeddedFonts", "Uses a PDF's embedded glyphs for imported text when its font is missing; off, it uses the fallback font."),
     (
+        "smoothBitmaps",
+        "Smooths images unless Pixel Preview draws its own pixel raster and uses the setting below. \
+         When off, image pixels have hard edges.",
+    ),
+    (
         "antiAliasedBitmaps",
-        "In Pixel Preview, images are drawn smoothed; off, their pixels show with hard edges. Outside Pixel Preview, images are always smoothed.",
+        "Smooths images while Pixel Preview draws its own pixel raster; otherwise the setting above applies. \
+         When off, image pixels have hard edges.",
     ),
     (
         "updateLinks",
