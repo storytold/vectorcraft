@@ -159,6 +159,23 @@ fn gujarati_web_selection_requires_a_bundled_interface_font() {
     assert!(codes(true, false).contains(&"hi".to_string()));
 }
 
+/// The web build embeds no Gujarati face, but serves Noto Sans Gujarati on demand: the web's
+/// served faces are the `startup` and `demand` lines of `crates/text/web-fonts.txt`, so the web
+/// offers Gujarati. Checked where the craft-fonts checkout has the face.
+#[test]
+fn web_offers_gujarati_with_the_served_gujarati_face() {
+    if !vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Gujr")) {
+        eprintln!("skipped: built without craft-fonts, or one without a Gujarati face");
+        return;
+    }
+    let served = || vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts);
+    let web_embedded: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| !f.has_script("Gujr")).copied().collect();
+    let font = has_gujarati_face_in(&web_embedded, served());
+    assert!(font, "a served Gujarati face counts on the web");
+    assert!(offered_codes(true, font).contains(&"gu"));
+    assert!(!has_gujarati_face_in(&web_embedded, std::iter::empty()), "without it, nothing draws Gujarati on the web");
+}
+
 /// A numbered built-in name shows its name before the number translated and the number as it
 /// is; a name with a row of its own uses that row, and any other name comes back unchanged.
 #[test]
