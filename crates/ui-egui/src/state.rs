@@ -724,6 +724,12 @@ pub struct UiState {
     #[serde(skip)]
     pub touch_drawing_tool: Option<String>,
     pub status: String,
+    /// The edit state in which the last start of a waiting palette event's run failed
+    /// ([`crate::script_palettes::start_next`]). The event then waits for the person's next input,
+    /// or for that state to change, before it starts again, and asks for no frame meanwhile. Not
+    /// saved.
+    #[serde(skip)]
+    pub palette_start_failed: Option<u64>,
     /// How many times [`crate::VectorcraftApp::status`] has set `status`, so that work finishing
     /// later can tell whether the line it started with is still the latest one. Not saved.
     #[serde(skip)]
@@ -1535,6 +1541,7 @@ impl Default for UiState {
             group_tool: vectorcraft_tools::TOOL_GROUPS.iter().map(|g| g[0].id.to_string()).collect(),
             touch_drawing_tool: None,
             status: String::new(),
+            palette_start_failed: None,
             status_sets: 0,
             replace_font_warning: None,
             last_find: None,

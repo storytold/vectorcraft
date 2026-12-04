@@ -277,6 +277,15 @@ fn a_palette_click_waits_for_the_answer_to_the_last_runs_print_jobs() {
     cancel(&mut app, PRINT_KIND);
     script_runs::poll(&mut app);
     assert_eq!(app.session.script_palette_events_waiting(), 0, "the click's run starts once the jobs are answered");
+    for _ in 0..10_000 {
+        if !app.session.script_running() {
+            break;
+        }
+        script_runs::poll(&mut app);
+    }
+    assert!(!app.session.script_running(), "the click's run ends");
+    let report = app.session.script_report().expect("the click's run reports");
+    assert_eq!(report["log"], serde_json::json!(["clicked"]), "the click's handler ran: {report}");
 }
 
 /// Cancel, from anyone, drops the jobs and keeps the run's changes.
