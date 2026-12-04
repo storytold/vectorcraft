@@ -915,6 +915,9 @@ impl ReadFile {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
         self.links = crate::cmd::links::resolve(&mut self.loaded.doc, base, update_links, low_res_proxy_eps);
+        if matches!(self.loaded.format.id, "dxf" | "dwg") {
+            self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
+        }
         for note in Session::refresh_text_bounds(&mut self.loaded.doc) {
             if !self.loaded.warnings.contains(&note) {
                 self.loaded.warnings.push(note);

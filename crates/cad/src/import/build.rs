@@ -9,11 +9,14 @@ use std::sync::Arc;
 
 use kurbo::BezPath;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Dash, Document, LAYER_COLORS, LayerColor, LineCap, Node, NodeKind, Symbol, TextObject};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Dash, Document, ImageBlob, ImageObject, LAYER_COLORS, LayerColor, LineCap, LinkInfo, Node, NodeKind,
+    Symbol, TextObject,
+};
 use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect};
 
 use super::ImportOptions;
-use super::entity::{Alpha, Col, Converter, Geom, InsertItem, Item, Lw, Props, Span, TextItem};
+use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw, Props, Span, TextItem};
 use super::reader::{Drawing, LayoutDef};
 use crate::{CAP_HEIGHT, MAX_NEST};
 
@@ -46,6 +49,14 @@ const TOO_MANY_POINTS: &str = "the drawing has more than 4,000,000 path points: 
 const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to place: the rest are left out";
 const TOO_MANY_DASHES: &str = "the drawing has more dashed lines than can be kept: the rest are drawn solid";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names: the rest are left out";
+const NO_IMAGE_FILE: &str = "images that name no image file are left out";
+const FAR_CLIPS: &str = "images whose clip boundaries reach out of range are left out";
+const IMAGE_SIZE: &str = "images with no size in pixels, or more than 1,048,576 pixels a side, are left out";
+/// The most pixels an image may have a side.
+const MAX_IMAGE_SIDE: f64 = 1_048_576.0;
+/// The key of the image data of the images showing the file at a path: the placeholder, until
+/// the file is read.
+const IMAGE_KEY: &str = "dxf-image-";
 
 /// What a block's art takes from the insert that places it: its colour, lineweight, linetype
 /// and opacity where the art says "by block", and its layer for art on layer 0.
@@ -314,6 +325,13 @@ impl<'d, 'a> Build<'d, 'a> {
                 let attribs: Vec<Option<Rect>> = ins.attribs.iter().map(|a| self.item_bounds(a, depth)).collect();
                 cells.map(Some).chain(attribs).fold(None, vectorcraft_geom::union_opt)
             }
+            Geom::Image(im) => {
+                let (w, h) = self.image_size(im)?;
+                let place = im.placement(h);
+                let whole = place.transform_rect_bbox(Rect::new(0.0, 0.0, w, h));
+                let clip = im.clip.as_ref().and_then(|c| c.iter().map(|p| place * *p).map(|p| Rect::from_points(p, p)).reduce(|a, b| a.union(b)));
+                Some(clip.map_or(whole, |c| c.intersect(whole)))
+            }
         }
         .filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()))
     }
@@ -482,6 +500,7 @@ impl<'d, 'a> Build<'d, 'a> {
             Geom::Path { bp, fill, width } => self.path(bp, *fill, *width, &it.props, map, inh)?,
             Geom::Text(t) => self.text(t, &it.props, map, inh)?,
             Geom::Insert(ins) => return self.insert(ins, &it.props, map, inh, depth),
+            Geom::Image(im) => self.image(im, map)?,
         };
         node.opacity = self.opacity(&it.props, inh);
         self.nodes += 1;
@@ -588,6 +607,79 @@ impl<'d, 'a> Build<'d, 'a> {
             fill_span(&mut obj, span, s);
         }
         Some(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj))))
+    }
+
+    /// The size in pixels of image `im`: its own, else its file's as its IMAGEDEF gives it.
+    fn image_size(&self, im: &ImageItem) -> Option<(f64, f64)> {
+        let def = im.def.and_then(|h| self.d.images.get(&h)).map_or([0.0; 2], |f| f.size);
+        let size = if im.size.iter().all(|v| *v >= 1.0) { im.size } else { def };
+        let [w, h] = size.map(f64::round);
+        [w, h].iter().all(|v| (1.0..=MAX_IMAGE_SIDE).contains(v)).then_some((w, h))
+    }
+
+    /// A raster image, linked to the file its IMAGEDEF names (the path as the drawing stores it,
+    /// found from the drawing's folder when the document opens): until the file is read it shows
+    /// a placeholder over its pixels. A clip boundary makes it a clip group.
+    fn image(&mut self, im: &ImageItem, map: Affine) -> Option<Node> {
+        let Some(path) = im.def.and_then(|h| self.d.images.get(&h)).map(|f| f.path.trim().to_string()).filter(|p| !p.is_empty()) else {
+            self.warn(NO_IMAGE_FILE);
+            return None;
+        };
+        let Some((w, h)) = self.image_size(im) else {
+            self.warn(IMAGE_SIZE);
+            return None;
+        };
+        let xf = map * im.placement(h);
+        if !(xf.as_coeffs().iter().all(|v| v.is_finite()) && xf.determinant() != 0.0) {
+            return None;
+        }
+        // The clip boundary in document space, unless it shows the whole image.
+        let clip: Option<Vec<Point>> = im.clip.as_ref().filter(|c| !covers(c, w, h)).map(|c| c.iter().map(|p| xf * *p).collect());
+        let on_canvas = |p: &Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= MAX_EXTENT && p.y.abs() <= MAX_EXTENT;
+        if clip.as_ref().is_some_and(|c| !c.iter().all(on_canvas)) {
+            self.warn(FAR_CLIPS);
+            return None;
+        }
+        // Each image keeps its own copy of the path.
+        if !self.charge_text(path.len()) {
+            return None;
+        }
+        let key = format!("{IMAGE_KEY}{}", vectorcraft_doc::links::hash_bytes(path.as_bytes()));
+        if !self.doc.images.contains_key(&key) {
+            let bytes = Arc::new(vectorcraft_doc::links::missing_placeholder()?);
+            let blob = ImageBlob {
+                mime: vectorcraft_doc::links::PROXY_MIME.into(),
+                bytes: bytes.clone(),
+                proxy: Some(bytes),
+                file_font: Default::default(),
+            };
+            self.doc.images.insert(key.clone(), blob);
+        }
+        let (w_px, h_px) = (w as u32, h as u32);
+        let image = ImageObject { key, width: w_px, height: h_px, xf, link: Some(LinkInfo::new(path)), placement: Default::default(), pixels: None };
+        let image = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        let Some(clip) = clip else { return Some(image) };
+        // The clip path and the image are objects of their own (`item` counts the group).
+        if self.nodes.saturating_add(2) >= MAX_NODES {
+            self.warn(TOO_MANY);
+            return None;
+        }
+        // Its points, and the close.
+        let n = clip.len().saturating_add(1);
+        if self.elements.saturating_add(n) > MAX_ELEMENTS {
+            self.warn(TOO_MANY_POINTS);
+            return None;
+        }
+        self.nodes += 2;
+        self.elements += n;
+        let mut bp = BezPath::new();
+        for (i, p) in clip.iter().enumerate() {
+            if i == 0 { bp.move_to(*p) } else { bp.line_to(*p) }
+        }
+        bp.close_path();
+        let path = PathData::from_bezpath(&bp);
+        let clip = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
+        Some(Node::new(self.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true }))
     }
 
     /// An insert: a symbol instance per copy (anonymous blocks: a group of their art), grouped
@@ -702,6 +794,19 @@ fn fill_span(obj: &mut TextObject, span: Span, s: f64) {
             Span::Aligned(_) => r.style.size *= k,
         }
     }
+}
+
+/// Does clip boundary `clip` (pixel space) show the whole `w` × `h` image: is it a rectangle
+/// square to the image that holds it?
+fn covers(clip: &[Point], w: f64, h: f64) -> bool {
+    let Some(b) = clip.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) else { return false };
+    let corner = |p: &Point| (p.x == b.x0 || p.x == b.x1) && (p.y == b.y0 || p.y == b.y1);
+    // Each point a corner, and each edge along one side: the four corners in order around.
+    let side = |i: usize| {
+        let (p, q) = (clip[i], clip[(i + 1) % clip.len()]);
+        (p.x == q.x) != (p.y == q.y)
+    };
+    clip.len() == 4 && clip.iter().all(corner) && (0..4).all(side) && b.x0 <= 0.0 && b.y0 <= 0.0 && b.x1 >= w && b.y1 >= h
 }
 
 fn rgb_color([r, g, b]: [u8; 3]) -> Color {
