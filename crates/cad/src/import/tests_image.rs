@@ -132,6 +132,33 @@ fn a_clip_boundary_clips_the_image_and_the_whole_image_s_boundary_does_not() {
 }
 
 #[test]
+fn a_clip_boundary_with_a_repeated_corner_still_clips_the_image() {
+    let boundary = image(
+        "1F",
+        Some(("30", "10")),
+        &[
+            (280, "1"),
+            (71, "2"),
+            (91, "4"),
+            (14, "-0.5"),
+            (24, "-0.5"),
+            (14, "29.5"),
+            (24, "-0.5"),
+            (14, "-0.5"),
+            (24, "-0.5"),
+            (14, "-0.5"),
+            (24, "9.5"),
+        ],
+    );
+    let doc = import(&drawing(&boundary, &def("1F", "scan.png")), &points()).unwrap().document;
+    let all = nodes(&doc);
+    let group = all.iter().find(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).expect("a clip group");
+    let children = group.children().unwrap();
+    assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }));
+    assert!(matches!(children[1].kind, NodeKind::Image(_)));
+}
+
+#[test]
 fn image_display_flags_control_clipping_only_when_present() {
     for (display, clipping, clipped) in [(None, "1", true), (Some("9"), "1", false), (Some("13"), "1", true), (Some("13"), "0", false)] {
         let mut boundary = vec![(280, clipping), (71, "1"), (91, "2"), (14, "4.5"), (24, "1.5"), (14, "14.5"), (24, "6.5")];

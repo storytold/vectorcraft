@@ -801,12 +801,12 @@ fn fill_span(obj: &mut TextObject, span: Span, s: f64) {
 /// Does clip boundary `clip` (pixel space) show the whole `w` × `h` image: is it a rectangle
 /// square to the image that holds it?
 fn covers(clip: &[Point], w: f64, h: f64) -> bool {
-    if clip.len() != 4 {
+    if clip.len() != 4 || clip.iter().enumerate().any(|(i, p)| clip[..i].contains(p)) {
         return false;
     }
     let Some(b) = clip.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) else { return false };
     let corner = |p: &Point| (p.x == b.x0 || p.x == b.x1) && (p.y == b.y0 || p.y == b.y1);
-    // Each point a corner, and each edge along one side: the four corners in order around.
+    // Each point a distinct corner, and each edge along one side: the four corners in order around.
     let side = |i: usize| {
         let (p, q) = (clip[i], clip[(i + 1) % clip.len()]);
         (p.x == q.x) != (p.y == q.y)
