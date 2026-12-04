@@ -545,17 +545,23 @@ fn remap_composite_families(src: &Document, nodes: &mut [Node], used: &Used, bru
 
 /// Discover the incoming resource frontier and its composite-font users before planning
 /// names or changing either document. Resource order and the no-composite fast path stay shared.
-fn collect_resources(src: &Document, nodes: &mut [Node]) -> (Used, Vec<Brush>, BTreeSet<String>) {
+fn collect_resources(src: &Document, nodes: &mut [Node]) -> (Used, Vec<Brush>, BTreeSet<String>, BTreeSet<String>) {
     let mut used = Used::default();
     let composites = !src.composite_fonts.is_empty();
     let mut families = BTreeSet::new();
-    let mut note_family = |name: &mut String| {
-        families.insert(name.to_lowercase());
+    let mut dimension_families = BTreeSet::new();
+    let mut note_families = |node: &mut Node| {
+        if let Some(dimension) = &node.extras().dimension {
+            dimension_families.insert(dimension.options.font_family.to_lowercase());
+        }
+        node_families(node, &mut |name| {
+            families.insert(name.to_lowercase());
+        });
     };
     for n in nodes.iter_mut() {
         refs(n, &mut |r| used.note(r));
         if composites {
-            each_mut(n, &mut |node| node_families(node, &mut note_family));
+            each_mut(n, &mut note_families);
         }
     }
     let src_brushes = vectorcraft_brush::library(src);
@@ -586,20 +592,20 @@ fn collect_resources(src: &Document, nodes: &mut [Node]) -> (Used, Vec<Brush>, B
         for mut a in art {
             refs(&mut a, &mut |r| used.note(r));
             if composites {
-                each_mut(&mut a, &mut |node| node_families(node, &mut note_family));
+                each_mut(&mut a, &mut note_families);
             }
         }
     }
-    (used, src_brushes, families)
+    (used, src_brushes, families, dimension_families)
 }
 
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
 /// `nodes` at the names they got.
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
-    let (used, mut src_brushes, families) = collect_resources(src, nodes);
+    let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes);
     let fonts = src.composite_fonts.iter().filter(|font| families.contains(&font.name.to_lowercase())).cloned().collect::<Vec<_>>();
     // All representability/validation errors precede incoming or destination mutation.
-    let plan = if fonts.is_empty() { None } else { Some(plan_import(fonts, families, dst, cmd)?) };
+    let plan = if fonts.is_empty() { None } else { Some(plan_import(fonts, families, dimension_families, dst, cmd)?) };
     let staged;
     let mut aliased = false;
     let src = if let Some(plan) = &plan {

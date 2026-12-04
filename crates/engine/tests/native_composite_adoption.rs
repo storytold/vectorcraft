@@ -141,6 +141,52 @@ fn native_composite_meanings_survive_editable_and_embedded_placement() {
 }
 
 #[test]
+fn native_dimension_label_font_follows_a_renamed_composite_font() {
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-composite-dimension");
+    let path = dir.join("dimension.vectorcraft");
+    // The second name is 255 bytes, so an alias that only counted characters would pass the 256
+    // bytes a dimension's family keeps.
+    for name in ["NativeAdoptionDimension".to_string(), "\u{3042}".repeat(85)] {
+        assert_dimension_alias(&path, &name);
+    }
+}
+
+fn assert_dimension_alias(path: &Path, name: &str) {
+    let incoming = CompositeFont::new(name, "Source Sans 3", "Regular");
+    let mut source = destination(std::slice::from_ref(&incoming));
+    let options = json!({"fontFamily": incoming.name, "fontStyle": "Regular"});
+    source.execute("dimension.create", &json!({"a": [4, 20], "b": [60, 20], "options": options})).unwrap();
+    let source_doc = document(&source).clone();
+    source.execute("type.compositeFonts.set", &json!({"fonts": []})).unwrap();
+    write_native(path, &source_doc);
+    for linked in [false, true] {
+        let mut existing = incoming.clone();
+        existing.parts.roman.size = 125.0;
+        let mut session = destination(&[existing]);
+        let id = place(&mut session, path, linked);
+        let root = document(&session).node(id).unwrap();
+        let (mut stored, mut drawn) = (Vec::new(), Vec::new());
+        root.walk(&mut |node| {
+            if let Some(dimension) = &node.extras().dimension {
+                stored.push(dimension.options.font_family.clone());
+            }
+            if let NodeKind::Text(text) = &node.kind {
+                drawn.extend(text.runs.iter().map(|run| run.style.font_family.clone()));
+            }
+        });
+        assert_eq!(stored.len(), 1, "REGRESSION: the placed art keeps its one editable dimension");
+        assert!(stored[0].len() <= 256, "REGRESSION: the alias fits a dimension's family ({} bytes)", stored[0].len());
+        assert!(!drawn.is_empty(), "CONTROL: the dimension draws a label");
+        assert!(!CompositeFont::same_name(&drawn[0], &incoming.name), "CONTROL: the conflicting name is aliased");
+        assert!(
+            drawn.iter().all(|family| family == &stored[0]),
+            "REGRESSION: a redrawn dimension label must keep the aliased composite font ({stored:?} vs {drawn:?})"
+        );
+    }
+}
+
+#[test]
 fn native_composite_alias_is_reused_without_changing_destination_art() {
     let _context = FontContext::hold();
     let dir = TempDir::new("native-composite-repeat");
