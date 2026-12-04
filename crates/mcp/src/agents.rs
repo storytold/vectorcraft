@@ -340,6 +340,10 @@ impl Backend for LiveBackend {
         matches!(self.live.resolve(), Ok(Route::Window(_)))
     }
 
+    fn ui(&self) -> Result<bool, String> {
+        Ok(matches!(self.live.resolve()?, Route::Window(_)))
+    }
+
     fn describe(&self) -> String {
         "the open VectorCraft window while AI agents may use it (ArtCraft Launcher › Settings › AI agents), otherwise a session without a window"
             .into()

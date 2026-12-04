@@ -45,6 +45,11 @@ documents don't move under the agent. While agents may not use VectorCraft, plai
 only the folders given on its command line, as before. If no agent folder is set and the default folder cannot
 be created, a headless agent session has no file access. Its `agent_folders` response lists no folders.
 
+A UI-only tool returns the window-required message when the session is headless. This includes when the
+closed-app policy selects headless mode, such as `--when-closed headless` with a stale connection file
+whose port has no listener. For plain `mcp`, the tool returns any error reported by window lookup,
+launch, or authentication.
+
 Preferences › AI Integrations shows the switch's state, the port agents connect on, Control Port (0: any free
 port), the two folders and the closed-app choice. Without the `AI-MCP` flag it only says that agents use
 VectorCraft without a window. The same settings are the UI command `prefs.agents {controlPort?, readRoot?,
