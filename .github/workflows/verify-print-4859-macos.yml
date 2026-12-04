@@ -1,0 +1,71 @@
+name: Verify VectorCraft print RC macOS
+on:
+  push:
+    branches: [verify/vectorcraft-print-4859-macos]
+permissions:
+  contents: read
+env:
+  RC_VERSION: 0.26.0-print-rc.2
+  CRAFT_PRINT_REV: befd854465a8a25dfeba0a914c752bb624d69f45
+jobs:
+  macos:
+    name: macOS universal (ad-hoc, not notarized)
+    runs-on: macos-15
+    timeout-minutes: 210
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the shared print revision
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked > "$RUNNER_TEMP/graph.json"
+          python3 -c 'import json,os; p=[p for p in json.load(open(os.environ["RUNNER_TEMP"]+"/graph.json"))["packages"] if p["name"]=="craft-print"]; assert len(p)==1 and (p[0]["source"] or "").endswith("#"+os.environ["CRAFT_PRINT_REV"]), p; print(p[0]["source"])'
+          shasum -a 256 Cargo.lock
+      - uses: storytold/craft-common-actions/actions/export-app-build-env@94c8262155ee5424556db4e4983fe80ef9e779ba
+        with:
+          app-name: vectorcraft
+          version: ${{ env.RC_VERSION }}
+          date: "2026-12-03"
+      - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@94c8262155ee5424556db4e4983fe80ef9e779ba
+        with:
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@94c8262155ee5424556db4e4983fe80ef9e779ba
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@94c8262155ee5424556db4e4983fe80ef9e779ba
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: release-macos-universal
+          save-if: false
+      - name: Apply RC version
+        run: cargo xtask version set "$RC_VERSION"
+      - name: Test shared print library
+        run: cargo test --locked -p craft-print --lib
+      - name: Build universal package with ad-hoc signature
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+          MACOS_SIGN_IDENTITY: "-"
+        run: packaging/macos/package.sh --arch universal
+      - name: Verify and hash artifacts
+        run: |
+          set -euo pipefail
+          test -s "dist/release/vectorcraft-$RC_VERSION-macos-universal.dmg"
+          test -s "dist/release/vectorcraft-cli-$RC_VERSION-macos-universal.zip"
+          (cd dist/release && shasum -a 256 -- *) > dist/SHA256SUMS
+          mv dist/SHA256SUMS dist/release/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: vectorcraft-0.26.0-print-rc.2-macos-universal-adhoc
+          path: dist/release/*
+          if-no-files-found: error
