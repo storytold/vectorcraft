@@ -74,6 +74,8 @@ Use `run_command` with these engine commands (the `command_run` alias takes the 
 
 `links.marked` refreshes file status and returns `{on, images: [{id, bounds: [x0, y0,
 x1, y1]}]}` for visible missing linked images and placed documents in the active document.
+A caller whose read folders differ from those the document was opened with gets the files it
+can read checked, and the markers on the canvas stay as they are.
 When the toggle is off, `images` is empty; `links.list {show: "missing"}` still lists missing
 links independently. Neither command changes selection or undo history. `view.showMissingLinks`
 never reads linked files, so it returns at once even for a large or slow file; `links.marked` is
