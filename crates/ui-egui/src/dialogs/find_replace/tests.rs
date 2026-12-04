@@ -663,7 +663,7 @@ fn params_texts_match_what_ui_inspect_lists() {
         let ctx = app.ui_ctx.clone().unwrap();
         let ui = crate::control::inspect(&app, &ctx);
         let entry = ui["dialogs"].as_array().and_then(|d| d.last()).cloned().expect("a dialog");
-        assert!(entry["key"].is_null(), "{command}: {entry}");
+        assert_eq!(entry.get("key"), Some(&Value::Null), "{command}: {entry}");
         assert!(doc(command).contains("with key null"), "{command} opens a dialog with key null, which its params text does not say");
         let missing: Vec<&str> = expected.iter().copied().filter(|f| entry["fields"].get(*f).is_none()).collect();
         assert!(missing.is_empty(), "{command}: ui.inspect does not list {missing:?}");
