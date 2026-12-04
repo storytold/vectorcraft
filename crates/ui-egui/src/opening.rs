@@ -35,10 +35,32 @@ pub struct Pending {
     pub(crate) started: f64,
 }
 
+/// What converting a DWG drawing hands back: its bytes, and its layouts and units or why it can't
+/// be read.
+pub(crate) type Conversion = (Vec<u8>, Result<vectorcraft_cad::DxfInfo, String>);
+
+/// A DWG drawing being converted to DXF off the UI thread before its import options open
+/// ([`convert_drawing`]).
+pub struct Converting {
+    /// What the status bar shows ("Converting Plan.dwg").
+    pub label: String,
+    /// Where it is, when it was read from a file.
+    pub path: Option<String>,
+    /// Its name (or path).
+    name: String,
+    /// The `file.place` params when it is being placed, else `None` (it opens).
+    place: Option<Value>,
+    pub(crate) done: Receiver<Conversion>,
+    /// The automation roots in force where the open or place started.
+    scope: ScopeHandle,
+}
+
 /// The files being read.
 #[derive(Default)]
 pub struct Opening {
     pub pending: Vec<Pending>,
+    /// DWG drawings being converted before their import options open.
+    pub converting: Vec<Converting>,
     /// Open documents asked for again while the active one couldn't change: their tabs come to
     /// the front once it can ([`may_switch`]), each in the file access scope it was asked in.
     pub activate: Vec<(String, ScopeHandle)>,
@@ -50,6 +72,7 @@ pub struct Opening {
 pub fn long_operation_busy(app: &VectorcraftApp) -> bool {
     app.background.jobs.iter().any(|j| !j.label.is_empty() && !j.cancelled())
         || !app.opening.pending.is_empty()
+        || !app.opening.converting.is_empty()
         || !app.plugin_runs.running.is_empty()
         || !app.placing.pending.is_empty()
         || !app.trace_runs.running.is_empty()
@@ -136,6 +159,30 @@ pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFi
     track(app, path, done, scope, CancelToken::new())
 }
 
+/// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
+/// layouts and units on a job of its own. Its DXF Import Options open once that is done
+/// ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the `file.place` params
+/// `place`, or else to open it.
+pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u8>, path: Option<String>, place: Option<Value>) {
+    let (tx, done) = channel();
+    // The automation roots in force here are in force there.
+    let scope = ScopeHandle::capture();
+    let run = scope.clone();
+    app.jobs().spawn(
+        "vectorcraft-dwg",
+        Box::new(move || {
+            let info = run
+                .run(|| vectorcraft_engine::guard::catch_panic(|| vectorcraft_cad::info(&bytes)))
+                .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
+            // The app may have quit meanwhile: nothing to hand it to.
+            let _ = tx.send((bytes, info));
+        }),
+    );
+    let label = format!("Converting {}", fileio::file_name(name));
+    app.status(format!("{label}…"));
+    app.opening.converting.push(Converting { label, path, name: name.to_string(), place, done, scope });
+}
+
 /// Lists the file being read for `path` and tells the status bar → `{background: true, status}`.
 fn track(app: &mut VectorcraftApp, path: &str, done: Receiver<Result<ReadFile, String>>, scope: ScopeHandle, token: CancelToken) -> Value {
     let label = format!("Opening {}", fileio::file_name(path));
@@ -177,6 +224,27 @@ pub fn poll(app: &mut VectorcraftApp) {
         let (path, scope) = app.opening.activate.remove(0);
         // Closed meanwhile, it opens again; a failure is reported to the user there.
         let _ = scope.run(|| crate::io::open_reporting(app, &path));
+    }
+    // A DWG drawing that has been converted asks for its import options.
+    let mut i = 0;
+    while let Some(c) = app.opening.converting.get(i) {
+        let r = match c.done.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => {
+                i += 1;
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => (Vec::new(), Err("the drawing stopped being converted (please report this bug)".to_string())),
+        };
+        let c = app.opening.converting.remove(i);
+        // The status bar no longer says it is converting.
+        if app.ui.status == format!("{}…", c.label) {
+            app.ui.status.clear();
+        }
+        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, c.path, c.place.as_ref()));
+        if !may_switch(app) {
+            return;
+        }
     }
     let mut i = 0;
     while let Some(p) = app.opening.pending.get(i) {

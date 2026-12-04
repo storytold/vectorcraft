@@ -622,6 +622,8 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         }
     }
     let [input, output] = <[&str; 2]>::try_from(files).map_err(|_| "thumbnail needs IN and OUT")?;
+    // A DWG worker ends by then too, so the exit below leaves no conversion running.
+    vectorcraft_engine::dwg::use_own_worker_for(THUMBNAIL_TIME);
     // The process ends when the time is up, wherever the work is: OUT is written whole or not at all.
     std::thread::spawn(|| {
         std::thread::sleep(THUMBNAIL_TIME);

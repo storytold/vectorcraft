@@ -8,7 +8,43 @@
 use std::hash::BuildHasher;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-pub use craft_dwg::{WORKER_ARG, allow_in_process, serve_if_asked, use_own_worker};
+pub use craft_dwg::{WORKER_ARG, allow_in_process, use_own_worker};
+
+/// The worker argument after [`WORKER_ARG`] that gives the most seconds the worker runs
+/// ([`use_own_worker_for`]).
+const WORKER_SECONDS_ARG: &str = "--dwg-worker-seconds";
+
+/// Serve one conversion and return the exit code if this process was started as a worker. A
+/// worker started by [`use_own_worker_for`] exits with code 1 once its time is up, wherever the
+/// conversion is.
+pub fn serve_if_asked() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != WORKER_ARG {
+        return None;
+    }
+    if args.next().is_some_and(|a| a == WORKER_SECONDS_ARG)
+        && let Some(seconds) = args.next().and_then(|s| s.to_str()?.parse::<u64>().ok())
+    {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            std::process::exit(1);
+        });
+    }
+    craft_dwg::serve_if_asked()
+}
+
+/// [`use_own_worker`], each worker exiting once `limit` (in whole seconds, at least 1) is up, so a
+/// program that ends after `limit` leaves no conversion running. If this program's path can't be
+/// found, the worker setting does not change. Web builds have no worker.
+pub fn use_own_worker_for(limit: std::time::Duration) {
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    if let Ok(program) = std::env::current_exe() {
+        let seconds = limit.as_secs().max(1).to_string();
+        craft_dwg::worker::use_worker(program, vec![WORKER_ARG.into(), WORKER_SECONDS_ARG.into(), seconds.into()]);
+    }
+    #[cfg(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64")))]
+    let _ = limit;
+}
 
 /// The largest DXF rendition kept for the next read of the same drawing (128 MiB).
 const MAX_KEPT: usize = 128 << 20;

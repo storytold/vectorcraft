@@ -302,6 +302,15 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     if offered {
         return Ok(Value::Null);
     }
+    // A DWG drawing the user places is converted off the UI thread before its import options open.
+    if builtin
+        && ask
+        && matches!(read, Read::ForUser { .. })
+        && crate::placing::available(app)
+        && crate::dialogs::dxf_import::convert_place_in_background(app, &p)
+    {
+        return Ok(Value::Null);
+    }
     // A DXF drawing asks for its import options.
     if builtin && ask && crate::dialogs::dxf_import::offer_place(app, &p) {
         return Ok(json!({ "dialog": crate::dialogs::dxf_import::KIND }));

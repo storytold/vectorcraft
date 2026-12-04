@@ -410,8 +410,32 @@ fn info_reads_a_dwg_and_a_damaged_one_is_an_error_not_a_crash() {
         let out = Command::new(crate::bin()).args(["info", &path]).output().unwrap();
         // A process ended by a signal has no exit code.
         assert!(out.status.code().is_some(), "damaged file {i}: {:?}", out.status);
+        // The file cut to a third and the one cut to its header can't be read; the reader may
+        // recover the others.
+        if i == 0 || i == 2 {
+            assert!(!out.status.success(), "damaged file {i} is refused: {}", String::from_utf8_lossy(&out.stdout));
+        }
         if !out.status.success() {
             assert!(String::from_utf8_lossy(&out.stderr).contains("DWG"), "damaged file {i}: {}", String::from_utf8_lossy(&out.stderr));
         }
     }
+}
+
+/// A DWG worker started with a time limit (as `thumbnail` starts one) exits with code 1 once the
+/// time is up, even while it still waits for its drawing, so `thumbnail`'s exit leaves no
+/// conversion running.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn a_dwg_worker_with_a_time_limit_exits_when_the_time_is_up() {
+    let mut worker = Command::new(crate::bin())
+        .args(["--dwg-worker", "--dwg-worker-seconds", "1"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // Its input stays open, so the worker never gets the whole request.
+    let input = worker.stdin.take();
+    let status = worker.wait().unwrap();
+    drop(input);
+    assert_eq!(status.code(), Some(1), "{status:?}");
 }
