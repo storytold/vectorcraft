@@ -334,14 +334,14 @@ mod tests {
     }
 
     fn question_open(app: &VectorcraftApp) -> bool {
-        app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<UnsavedChangesDialog>()))
+        app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<HostedUnsavedChangesDialog>()))
     }
 
     /// Answers the open question on the host as its button would, then runs the pump.
     fn answer(app: &mut VectorcraftApp, ctx: &egui::Context, answer: CloseAnswer) {
         app.dialogs().unwrap().with(|h| {
-            h.get_mut::<UnsavedChangesDialog>().unwrap().set_answer(answer);
-            assert!(h.confirm::<UnsavedChangesDialog>(ctx), "a question is open");
+            h.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(answer);
+            assert!(h.confirm::<HostedUnsavedChangesDialog>(ctx), "a question is open");
         });
         pump(app, ctx);
     }
