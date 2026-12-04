@@ -22,7 +22,7 @@ use vectorcraft_engine::cmd::swatchlib::DOCUMENT_SWATCHES;
 
 use super::{MODES, PALETTES, ignore_color, palette_label};
 use crate::VectorcraftApp;
-use crate::panels::swatches;
+use crate::panels::{SelectionTarget, selection_target, swatches};
 
 /// Where the rows are shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,13 +40,21 @@ pub(crate) struct RowsData {
     pub(crate) libraries: Vec<Entry<String>>,
     /// The active document's colour group names.
     pub(crate) groups: Vec<String>,
+    /// The selection whose settings the rows show, for a host that follows the selection (the panel). A slider's
+    /// unfinished value is dropped when it changes.
+    pub(crate) target: Option<SelectionTarget>,
 }
 
 impl RowsData {
     /// The lists for the active document.
     pub(crate) fn of(app: &VectorcraftApp) -> Self {
         // PLAN: assumed `swatches::library_entries(app: &VectorcraftApp) -> Vec<Entry<String>>` (color-w10).
-        RowsData { libraries: swatches::library_entries(app), groups: swatch_groups(app) }
+        RowsData { libraries: swatches::library_entries(app), groups: swatch_groups(app), target: None }
+    }
+
+    /// The lists for the active document, for rows that show the selection's settings.
+    pub(crate) fn of_selection(app: &VectorcraftApp) -> Self {
+        RowsData { target: Some(selection_target(app)), ..Self::of(app) }
     }
 }
 
@@ -151,13 +159,18 @@ fn slider(key: &'static str, label: &'static str, range: RangeInclusive<f64>, un
     Slider { key, label, range, unit, default: 0.0 }
 }
 
-fn slider_row(ui: &mut Ui, params: &mut Value, spec: Slider, enabled: bool, out: &mut RowsOutput) {
+fn slider_row(ui: &mut Ui, params: &mut Value, data: &RowsData, spec: Slider, enabled: bool, out: &mut RowsOutput) {
     let Slider { key, label, range, unit, default } = spec;
     let value = params[key].as_f64().unwrap_or(default);
     let events = Field::new(label)
         .enabled(enabled)
         .show(ui, |ui, _| {
             let mut field = SliderField::new(label, Bind::given(value), range.clone()).layout(SliderFieldLayout::Inline).step(1.0).enabled(enabled);
+            // Workaround until the craft-libs pin includes craft-libs#5024: keying the field on the selection drops a
+            // value typed for one object when another is selected. The pin bump replaces this with `edit_target`.
+            if let Some(target) = &data.target {
+                field = field.id_salt((key, target));
+            }
             if let Some(unit) = unit {
                 field = field.unit(unit);
             }
@@ -234,14 +247,14 @@ pub(crate) fn main_rows(ui: &mut Ui, params: &mut Value, data: &RowsData, host: 
         _ if matches!(palette.as_str(), "fullTone" | "automatic") => slider("colorDetail", tl!("Colors"), 0.0..=100.0, Some("%")),
         _ => slider("colors", tl!("Colors"), 2.0..=256.0, None),
     };
-    slider_row(ui, params, count, true, &mut out);
+    slider_row(ui, params, data, count, true, &mut out);
     out
 }
 
 /// The Advanced settings: fidelity, method, Create, snapping, shapes, grouping, gradients and Ignore Color, with an
-/// eyedropper for Ignore Color when the host passes a `sampler`. `_data` and `_host` are the arguments of
+/// eyedropper for Ignore Color when the host passes a `sampler`. `data` and `_host` are the arguments of
 /// [`main_rows`], so a host passes the same set to both.
-pub(crate) fn advanced_rows(ui: &mut Ui, params: &mut Value, _data: &RowsData, _host: RowsHost, sampler: Option<Sampler>) -> RowsOutput {
+pub(crate) fn advanced_rows(ui: &mut Ui, params: &mut Value, data: &RowsData, _host: RowsHost, sampler: Option<Sampler>) -> RowsOutput {
     let mut out = RowsOutput::default();
     let mode = text(params, "mode", "blackAndWhite");
     for spec in [
@@ -249,7 +262,7 @@ pub(crate) fn advanced_rows(ui: &mut Ui, params: &mut Value, _data: &RowsData, _
         slider("corners", tl!("Corners"), 0.0..=100.0, Some("%")),
         slider("noise", tl!("Noise"), 1.0..=100.0, Some("px")),
     ] {
-        slider_row(ui, params, spec, true, &mut out);
+        slider_row(ui, params, data, spec, true, &mut out);
     }
     // Flat Logo always paints biggest shapes first with a hair of overlap, so there is no choice.
     if mode != "logo" {
@@ -282,7 +295,7 @@ pub(crate) fn advanced_rows(ui: &mut Ui, params: &mut Value, _data: &RowsData, _
             params[key] = json!(!create(params, key));
             out.picked();
         }
-        slider_row(ui, params, Slider { default: 10.0, ..slider("strokeWidth", tl!("Stroke"), 1.0..=100.0, Some("px")) }, strokes, &mut out);
+        slider_row(ui, params, data, Slider { default: 10.0, ..slider("strokeWidth", tl!("Stroke"), 1.0..=100.0, Some("px")) }, strokes, &mut out);
     }
     // (Black and White has one colour and Flat Logo flat ones: no gradients to find.)
     let gradients = mode == "grayscale" || mode == "color";
