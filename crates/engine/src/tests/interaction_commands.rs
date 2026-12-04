@@ -846,3 +846,35 @@ fn a_command_during_a_quick_pen_press_runs_inside_it() {
         assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{at}: no step of its own during the press");
     }
 }
+
+#[test]
+fn a_rebased_drag_advances_its_baseline_revision() {
+    for real_time in [true, false] {
+        let (mut s, _, other) = two_squares(real_time);
+        s.select_tool("selection", view()).unwrap();
+        pointer(&mut s, PointerKind::Down, 120.0, 120.0);
+        pointer(&mut s, PointerKind::Drag, 140.0, 130.0);
+        let revision = s.doc().unwrap().interaction.as_ref().unwrap().revision;
+        pointer(&mut s, PointerKind::Drag, 150.0, 140.0);
+        assert_eq!(s.doc().unwrap().interaction.as_ref().unwrap().revision, revision, "previews keep the baseline revision");
+        s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 3})).unwrap();
+        let rebased = s.doc().unwrap().interaction.as_ref().unwrap().revision;
+        assert!(rebased > revision, "an outside document edit advances the baseline revision");
+        pointer(&mut s, PointerKind::Drag, 160.0, 150.0);
+        assert_eq!(s.doc().unwrap().interaction.as_ref().unwrap().revision, rebased, "later previews keep the rebased revision");
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(other).unwrap().appearance.stroke().unwrap().width, 3.0);
+    }
+}
+
+#[test]
+fn a_grid_change_during_an_interaction_advances_its_baseline_revision() {
+    let (mut s, _) = session(true);
+    s.begin_interaction("Grid").unwrap();
+    let revision = s.doc().unwrap().interaction.as_ref().unwrap().revision;
+    crate::cmd::distortcmds::silent(&mut s, |grid| grid.visible = !grid.visible).unwrap();
+    let st = s.doc().unwrap();
+    let it = st.interaction.as_ref().unwrap();
+    assert!(it.revision > revision, "a direct baseline change advances its revision");
+    assert_eq!(crate::cmd::distortcmds::grid_of(&it.doc).visible, crate::cmd::distortcmds::grid_of(&st.doc).visible);
+}
