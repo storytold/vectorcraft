@@ -394,6 +394,19 @@ fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) 
     d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }) || p.is_compound_shape()).unwrap_or(n)
 }
 
+/// A script's new path goes on the active layer while it is shown and unlocked, or the topmost
+/// shown, unlocked layer otherwise. While an opacity mask, pattern or symbol is being edited,
+/// the path goes on the layer recorded by that edit mode. `create::on_layer` validates the layer.
+fn new_path_layer(st: &crate::DocState) -> Option<NodeId> {
+    let d = &st.doc;
+    if let Some(layer) =
+        d.mask_edit.map(|e| e.layer).or_else(|| d.pattern_edit.as_ref().map(|e| e.layer)).or_else(|| d.symbol_edit.as_ref().map(|e| e.layer))
+    {
+        return Some(layer);
+    }
+    st.current_layer().filter(|l| d.is_editable(*l)).or_else(|| d.default_layer())
+}
+
 /// Runs a path creation command with its layer placement recorded.
 fn drawing_normally(h: &super::Host, parent: Option<NodeId>, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
     let mut params = params.clone();
@@ -559,23 +572,92 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
 
 /// `pathItems.removeAll()`: deletes every path of the document in one command. A hidden or locked
 /// path, one in a hidden or locked layer or group, or one on a locked artboard stops it before
-/// anything is deleted, as `PageItems.removeAll()` does.
+/// anything is deleted, as `PageItems.removeAll()` does. So does the clipping path of a group or
+/// layer that keeps other objects, or a compound path or group that clips one and would be left
+/// with no visible path or visible type that lays out glyphs to clip by.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     if super::layers::is_scoped(a, "PathItems") {
         return super::layers::scoped_remove_all(h, a);
     }
     let doc = items_doc(h, a)?;
-    let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, masks) = with_doc(h, doc, |_, st| {
         let ids = path_items(h, st)?;
+        let d = &st.doc;
         if h.session.borrow().menu.guides_locked
-            && let Some(id) = ids.iter().find(|id| st.doc.node(**id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: true, .. })))
+            && let Some(id) = ids.iter().find(|id| d.node(**id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: true, .. })))
         {
             return Err(HostError::Error(format!("Cannot edit PathItem {}: guides are locked", id.0)));
         }
-        let refused: Vec<u64> = ids.iter().filter(|i| !editable(&st.doc, **i)).map(|i| i.0).take(20).collect();
-        let locks = st.doc.locked_artboards();
+        let refused: Vec<u64> = ids.iter().filter(|i| !editable(d, **i)).map(|i| i.0).take(20).collect();
+        let locks = d.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        Ok::<_, HostError>((ids, refused, on_locked))
+        let mut next: Vec<_> = d.layers.iter().collect();
+        let mut nodes = Vec::new();
+        while let Some(n) = next.pop() {
+            nodes.push(n);
+            next.extend(n.children().into_iter().flatten());
+        }
+        let mut going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        let mut affected: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        for n in nodes.iter().rev() {
+            if n.children().into_iter().flatten().any(|k| affected.contains(&k.id)) {
+                affected.insert(n.id);
+            }
+        }
+        // Type is laid out only inside a mask that loses a path; no other outline decides a refusal.
+        let mut in_mask = std::collections::HashSet::new();
+        for n in &nodes {
+            if n.clips()
+                && let Some(mask) = n.children().and_then(|k| k.first())
+                && affected.contains(&mask.id)
+            {
+                let mut stack = vec![mask];
+                while let Some(m) = stack.pop() {
+                    if in_mask.insert(m.id) {
+                        stack.extend(m.children().into_iter().flatten());
+                    }
+                }
+            }
+        }
+        let mut geometry = std::collections::HashSet::new();
+        let mut masks = Vec::new();
+        for n in nodes.into_iter().rev() {
+            let kids = n.children().map_or(&[][..], Vec::as_slice);
+            // Clear removes compound paths emptied of direct members, but keeps empty groups.
+            if matches!(n.kind, NodeKind::Compound { .. })
+                && !kids.is_empty()
+                && kids.iter().all(|k| matches!(k.kind, NodeKind::Path { .. }) && going.contains(&k.id))
+            {
+                going.insert(n.id);
+            }
+            // A clip outline takes in visible paths and the glyphs of visible type, as
+            // `push_clip_shapes` does; type that lays out no glyphs (blank, or overset) gives no
+            // outline. A list marker is a glyph too, so whitespace-only type is laid out as well.
+            let shape = n.visible
+                && match &n.kind {
+                    NodeKind::Path { .. } => true,
+                    NodeKind::Text(t) => {
+                        in_mask.contains(&n.id) && !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).to_bezpath().elements().is_empty()
+                    }
+                    _ => false,
+                };
+            // A clipping group's outline is its first member's alone.
+            let inner =
+                if n.clips() { kids.first().is_some_and(|k| geometry.contains(&k.id)) } else { kids.iter().any(|k| geometry.contains(&k.id)) };
+            if n.visible && ((shape && !going.contains(&n.id)) || inner) {
+                geometry.insert(n.id);
+            }
+            if n.clips()
+                && let Some(mask) = kids.first()
+                && affected.contains(&mask.id)
+                && !geometry.contains(&mask.id)
+                && kids.iter().skip(1).any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
+                && masks.len() < 20
+            {
+                masks.push(mask.id.0);
+            }
+        }
+        Ok::<_, HostError>((ids, refused, on_locked, masks))
     })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -584,6 +666,12 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     if !on_locked.is_empty() {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
+    }
+    if !masks.is_empty() {
+        let list = masks.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        return Err(HostError::Error(format!(
+            "cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}"
+        )));
     }
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
@@ -604,7 +692,7 @@ fn made_id(r: &(Data, Value)) -> std::result::Result<NodeId, HostError> {
 fn make(h: &super::Host, doc: Doc, id: &str, params: &Value, reversed: bool) -> Answer {
     let made = keeping_paint(h, || {
         on_doc(h, doc.uid, true, |h| {
-            let parent = with_doc(h, doc, |_, st| st.current_layer().or_else(|| st.doc.default_layer()));
+            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
             let id = made_id(&drawing_normally(h, parent, id, params)?)?;
             if reversed {
                 command(h, "path.reverse", &json!({"ids": [id.0]}))?;
@@ -770,7 +858,7 @@ fn items_add(h: &super::Host, a: &[Data]) -> Answer {
                 let ap = h.session.borrow().new_art();
                 ap.fill_paint().is_none() && ap.stroke_paint().is_none()
             };
-            let parent = with_doc(h, doc, |_, st| st.current_layer().or_else(|| st.doc.default_layer()));
+            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
             let id = made_id(&drawing_normally(h, parent, "path.create", &json!({"d": ""}))?)?;
             if unpainted {
                 command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0], "objectOnly": true}))?;
@@ -1410,7 +1498,8 @@ fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
 /// [`see_points`] for each path whose points the run has read, after each command, so that a
 /// change that a later command reverses still makes the points stale. Paths under the object that
 /// the object model is changing ([`super::State`]), or that object itself, take the change as the
-/// object model's own, and their points stay valid. A document that is the one the run last looked
+/// object model's own, and their points stay valid; the other Global Edit members, which take the
+/// object model's edit too, are looked at as well. A document that is the one the run last looked
 /// at is skipped, as are its paths. The look is charged by the objects it looks at.
 pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostError> {
     let (keys, looked_at): (Vec<(u64, u64)>, u64) = {
@@ -1420,7 +1509,8 @@ pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostErr
         let mut keys = Vec::new();
         let mut looked_at = 0u64;
         docs.retain(|uid, before| {
-            let after = s.documents().iter().find(|d| d.uid == *uid).map(|st| &st.doc);
+            let state = s.documents().iter().find(|d| d.uid == *uid);
+            let after = state.map(|st| &st.doc);
             if after.is_some_and(|after| Arc::ptr_eq(before, after)) {
                 return true;
             }
@@ -1430,16 +1520,28 @@ pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostErr
                 return false;
             }
             // Editing a path in an Objects on Path group can move the other paths in the group, so
-            // the outermost such group is looked at in place of the path.
+            // the outermost such group is looked at in place of the path. While Global Edit is on,
+            // an edit of the selected member (also one made by moving a group that holds it) is
+            // given to the other members, so each of them, or the outermost Objects on Path group
+            // holding it, is looked at too. Subtrees the command left as they were are skipped.
             // Each node is paired with the node of the same id under the same parent now, so that no
             // node is searched for through the whole document.
             let mut todo: Vec<_> = match h.dom.editing.get().filter(|item| item.doc.uid == *uid) {
                 Some(item) => {
-                    let group = before
-                        .ancestry(item.id)
-                        .and_then(|a| a.into_iter().find(|g| before.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)));
-                    let id = group.unwrap_or(item.id);
-                    node_arc(before, id).map(|n| (n, after.and_then(|d| node_arc(d, id)))).into_iter().collect()
+                    let root = |id: NodeId| {
+                        before
+                            .ancestry(id)
+                            .and_then(|a| a.into_iter().find(|g| before.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)))
+                            .unwrap_or(id)
+                    };
+                    let members = state.and_then(|st| st.global_edit.as_ref()).map(|ge| ge.members.iter().map(|(id, _)| *id)).into_iter().flatten();
+                    let mut roots = std::collections::HashSet::new();
+                    std::iter::once(item.id)
+                        .chain(members)
+                        .map(root)
+                        .filter(|id| roots.insert(*id))
+                        .filter_map(|id| node_arc(before, id).map(|n| (n, after.and_then(|d| node_arc(d, id)))))
+                        .collect()
                 }
                 None => paired(&before.layers, after.map(|d| &d.layers), &mut looked_at),
             };
@@ -1481,6 +1583,8 @@ pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostErr
                 false
             }
         });
+        keys.sort_unstable();
+        keys.dedup();
         (keys, looked_at)
     };
     if looked_at > 0 {
