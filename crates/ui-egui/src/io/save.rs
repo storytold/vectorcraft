@@ -960,6 +960,7 @@ pub(crate) fn notes_of(r: &Value) -> Vec<String> {
 /// hover ([`crate::state::UiState::status_notes`]). Without notes nothing is kept.
 pub(crate) fn show_with_notes(app: &mut VectorcraftApp, status: String, notes: Vec<String>) {
     app.status(status);
+    app.ui.script_print_failure_notes.clear();
     app.ui.status_notes = (!notes.is_empty()).then(|| (app.ui.status.clone(), notes));
 }
 

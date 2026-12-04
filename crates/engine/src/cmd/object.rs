@@ -33,7 +33,7 @@ mod transform;
 
 pub(crate) use align::choice;
 pub(crate) use arrange::group_nodes;
-pub(crate) use bounds::{bounds_rewrite, object_bounds_transform};
+pub(crate) use bounds::{bounds_rewrite, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};
 pub use commands::specs;
 pub(super) use compound::{as_clipping_path, copy_transparency, make_clipping_path, release_clip};
 pub(crate) use pixelgrid::{

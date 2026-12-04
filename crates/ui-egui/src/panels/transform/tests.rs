@@ -1133,6 +1133,35 @@ fn polygon_app(sides: u32) -> VectorcraftApp {
     app
 }
 
+/// The selected live star's point count and ratio.
+fn star_points(app: &VectorcraftApp) -> (u32, f64) {
+    let l = first_selected(app).unwrap().live_shape().cloned();
+    match l {
+        Some(l @ LiveShape::Star { points, .. }) => (points, l.star_ratio().unwrap()),
+        k => panic!("{k:?}"),
+    }
+}
+
+/// Star Properties' Points field sets a live star's point count past the slider's 20, and its Ratio field sets the
+/// inner radius against the outer one, each in one undo step.
+#[test]
+fn star_points_and_ratio_fields_edit_a_live_star() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    app.run("shape.star", json!({"cx": 150, "cy": 150, "radius1": 50, "radius2": 25, "points": 5})).unwrap();
+    let mut p = Panel::new(app, show);
+    assert_eq!(p.value_role("Points", Role::SLIDER).as_deref(), Some("5"));
+    let depth = undo_depth(&p.app());
+    p.type_into("Points", "12");
+    assert_eq!(star_points(&p.app()).0, 12);
+    assert_eq!(undo_depth(&p.app()), depth + 1);
+    p.type_into("Ratio", "0.3");
+    let (points, ratio) = star_points(&p.app());
+    assert_eq!(points, 12);
+    assert!((ratio - 0.3).abs() < 1e-9, "{ratio}");
+    assert_eq!(undo_depth(&p.app()), depth + 2);
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
