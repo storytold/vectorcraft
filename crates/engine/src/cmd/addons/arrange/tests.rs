@@ -526,6 +526,67 @@ fn match_size_and_rotation_measure_pixel_aligned_art_in_its_final_frame() {
 }
 
 #[test]
+fn match_rotation_refuses_when_pixel_snapping_would_move_the_reference_point() {
+    for wrap in ["path", "group", "compound"] {
+        let mut s = session();
+        let target = rect(&mut s, 0.0, 0.0, 10.0, 11.0);
+        if wrap != "compound" {
+            s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+        }
+        let target = match wrap {
+            "group" => NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()),
+            "compound" => NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap()),
+            _ => target,
+        };
+        select(&mut s, &[target]);
+        if wrap == "compound" {
+            s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+        }
+        let source = rect(&mut s, 100.0, 0.0, 10.0, 10.0);
+        select(&mut s, &[source]);
+        s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+        select(&mut s, &[target, source]);
+        s.execute("select.key", &json!({"id": source.0})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let n = steps(&s);
+        // Turned a quarter about its center (5, 5.5), the 10 x 11 path's edges land on half points,
+        // and snapping them back to the grid would move that center.
+        let e = s.execute("addon.arrange.match", &json!({"rotate": true})).unwrap_err().to_string();
+        assert!(e.contains("reference point"), "{wrap}: {e}");
+        assert_eq!(steps(&s), n, "{wrap}: no undo step");
+        assert!(*s.doc().unwrap().doc == *before, "{wrap}");
+    }
+}
+
+#[test]
+fn match_rotation_keeps_a_mixed_group_in_one_piece_or_refuses() {
+    let mut s = session();
+    let aligned = rect(&mut s, 0.0, 0.0, 10.0, 11.0);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    let loose = rect(&mut s, 20.0, 0.0, 10.0, 11.0);
+    select(&mut s, &[aligned, loose]);
+    let target = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let source = rect(&mut s, 100.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[source]);
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    let gap = |s: &Session| {
+        let (a, b) = (s.transform_box(&[aligned]).unwrap().center(), s.transform_box(&[loose]).unwrap().center());
+        b - a
+    };
+    let before = s.doc().unwrap().doc.clone();
+    match s.execute("addon.arrange.match", &json!({"rotate": true})) {
+        // Turned a quarter, the members' centers keep their distance and only change direction.
+        Ok(_) => assert!((gap(&s).hypot() - 20.0).abs() < 1e-6, "the members moved apart: {:?}", gap(&s)),
+        Err(e) => {
+            assert!(e.to_string().contains("reference point"), "{e}");
+            assert!(*s.doc().unwrap().doc == *before);
+        }
+    }
+}
+
+#[test]
 fn match_rotation_refuses_a_target_without_bounds_when_its_angle_differs() {
     for angle in [0, 30] {
         let mut s = session();
@@ -809,6 +870,234 @@ fn match_stacking_refuses_intertwine_nesting_beside_an_empty_group() {
     assert!(error.contains("can't be intertwined"), "{error}");
     assert_eq!(steps(&s), n);
     assert!(*s.doc().unwrap().doc == *before);
+}
+
+#[test]
+fn match_refuses_restacking_into_a_locked_container() {
+    for lock_ancestor in [false, true] {
+        let mut s = session();
+        let source = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        select(&mut s, &[source]);
+        let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        select(&mut s, &[group]);
+        let ancestor = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let target = rect(&mut s, 100.0, 0.0, 40.0, 40.0);
+        select(&mut s, &[source, target]);
+        s.execute("select.key", &json!({"id": source.0})).unwrap();
+        let locked = if lock_ancestor { ancestor } else { group };
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(locked).unwrap().locked = true;
+        let before = s.doc().unwrap().doc.clone();
+        let n = steps(&s);
+        let e = s.execute("addon.arrange.match", &json!({"size": "both", "stacking": true})).unwrap_err();
+        assert!(e.to_string().contains("the layer or group is locked"), "{e}");
+        assert_eq!(steps(&s), n);
+        assert_eq!(s.doc().unwrap().doc.layers, before.layers);
+    }
+}
+
+#[test]
+fn match_refuses_restacking_among_a_blends_inputs() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    s.execute("object.blend.make", &json!({})).unwrap();
+    let target = rect(&mut s, 200.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, target]);
+    s.execute("select.key", &json!({"id": a.0})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let n = steps(&s);
+    let e = s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap_err();
+    assert!(e.to_string().contains("can't go beside the source object"), "{e}");
+    assert_eq!(steps(&s), n);
+    assert_eq!(s.doc().unwrap().doc.layers, before.layers);
+}
+
+#[test]
+fn match_refuses_taking_a_target_out_of_a_locked_container() {
+    let mut s = session();
+    let target = rect(&mut s, 100.0, 0.0, 40.0, 40.0);
+    select(&mut s, &[target]);
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let source = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[source, target]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group).unwrap().locked = true;
+    let before = s.doc().unwrap().doc.clone();
+    let n = steps(&s);
+    let e = s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap_err();
+    assert!(e.to_string().contains("the layer or group is locked"), "{e}");
+    assert_eq!(steps(&s), n);
+    assert_eq!(s.doc().unwrap().doc.layers, before.layers);
+}
+
+#[test]
+fn match_refuses_taking_a_target_out_of_a_blend_but_restacks_the_whole_blend() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    let blend = NodeId(s.execute("object.blend.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let between = rect(&mut s, 200.0, 0.0, 20.0, 20.0);
+    let source = rect(&mut s, 250.0, 0.0, 20.0, 20.0);
+    assert_eq!(layer_order(&s), [blend, between, source]);
+    select(&mut s, &[a, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let n = steps(&s);
+    let e = s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap_err();
+    assert!(e.to_string().contains("a blend's input objects"), "{e}");
+    assert_eq!(steps(&s), n);
+    assert_eq!(s.doc().unwrap().doc.layers, before.layers);
+    select(&mut s, &[blend, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap();
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(layer_order(&s), [between, source, blend]);
+}
+
+#[test]
+fn match_refuses_restacking_live_paint_art_but_moves_beside_a_whole_group() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, 50.0, 0.0, 100.0, 100.0);
+    select(&mut s, &[a, b]);
+    let g = NodeId(s.execute("livePaint.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let between = rect(&mut s, 200.0, 0.0, 20.0, 20.0);
+    let target = rect(&mut s, 250.0, 0.0, 20.0, 20.0);
+    assert_eq!(layer_order(&s), [g, between, target]);
+    let member = s.doc().unwrap().doc.children(Some(g)).unwrap()[0].id;
+    select(&mut s, &[member, target]);
+    s.execute("select.key", &json!({"id": member.0})).unwrap();
+    let n = steps(&s);
+    let e = s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap_err();
+    assert!(e.to_string().contains("Live Paint art"), "{e}");
+    assert_eq!(steps(&s), n);
+    select(&mut s, &[g, target]);
+    s.execute("select.key", &json!({"id": g.0})).unwrap();
+    let before = s.doc().unwrap().doc.node(g).unwrap().clone();
+    s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap();
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(layer_order(&s), [g, target, between]);
+    assert_eq!(s.doc().unwrap().doc.node(g).unwrap(), &before);
+}
+
+#[test]
+fn match_turns_art_with_a_moving_effect_about_its_measured_point() {
+    let mut s = session();
+    s.prefs.use_preview_bounds = true;
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 40.0);
+    select(&mut s, &[a]);
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    let b = rect(&mut s, 100.0, 100.0, 40.0, 20.0);
+    s.execute("effect.apply", &json!({"ids": [b.0], "effect": "distort.transform", "params": {"moveH": 30}})).unwrap();
+    let center = |s: &Session| {
+        let bx = s.transform_box(&[b]).unwrap();
+        bx.to_doc() * vectorcraft_geom::reference_point(bx.rect, 4)
+    };
+    let before = center(&s);
+    select(&mut s, &[a, b]);
+    s.execute("select.key", &json!({"id": a.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"rotate": true})).unwrap();
+    let after = center(&s);
+    assert!((after - before).hypot() < 1e-6, "{before:?} -> {after:?}");
+}
+
+#[test]
+fn match_checks_a_pixel_aligned_symbols_measured_point_after_snapping() {
+    for size in ["none", "both"] {
+        for dx in [0.0, 0.25] {
+            let mut s = session();
+            s.prefs.use_preview_bounds = true;
+            let source = rect(&mut s, 0.0, 0.0, 40.0, 20.0);
+            let art = rect(&mut s, 100.0, 100.0, 40.0, 20.0);
+            select(&mut s, &[art]);
+            let target = NodeId(s.execute("symbol.new", &json!({"name": "Aligned", "alignToPixelGrid": true})).unwrap()["id"].as_u64().unwrap());
+            s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+            s.execute("object.move", &json!({"dx": dx})).unwrap();
+            s.execute("effect.apply", &json!({"ids": [target.0], "effect": "distort.transform", "params": {"moveH": 30}})).unwrap();
+            let center = |s: &Session| {
+                let b = s.transform_box(&[target]).unwrap();
+                b.to_doc() * vectorcraft_geom::reference_point(b.rect, 4)
+            };
+            let at = center(&s);
+            select(&mut s, &[source, target]);
+            s.execute("select.key", &json!({"id": source.0})).unwrap();
+            let before = s.doc().unwrap().doc.clone();
+            let n = steps(&s);
+            let result = s.execute("addon.arrange.match", &json!({"rotate": true, "size": size}));
+            if dx == 0.0 {
+                result.unwrap();
+                assert!((center(&s) - at).hypot() < 1e-6, "{size}");
+                let b = s.transform_box(&[target]).unwrap();
+                assert!(b.angle.abs() < 1e-6, "{size}: {b:?}");
+                if size == "both" {
+                    let wanted = s.transform_box(&[source]).unwrap();
+                    assert!((b.rect.width() - wanted.rect.width()).abs() < 1e-6, "{size}: {b:?}");
+                    assert!((b.rect.height() - wanted.rect.height()).abs() < 1e-6, "{size}: {b:?}");
+                }
+                assert_eq!(steps(&s), n + 1);
+                s.execute("edit.undo", &json!({})).unwrap();
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("can't keep its size and reference point as it turns"), "{size}: {error}");
+            }
+            assert_eq!(steps(&s), n, "{size}, dx={dx}");
+            assert!(*s.doc().unwrap().doc == *before, "{size}, dx={dx}");
+        }
+    }
+}
+
+#[test]
+fn match_refuses_when_snapping_moves_a_pixel_aligned_symbol_instance_without_preview_bounds() {
+    let mut s = session();
+    s.prefs.use_preview_bounds = false;
+    let source = rect(&mut s, 0.0, 0.0, 40.0, 20.0);
+    let art = rect(&mut s, 100.0, 100.0, 40.0, 20.0);
+    select(&mut s, &[art]);
+    let target = NodeId(s.execute("symbol.new", &json!({"name": "Aligned", "alignToPixelGrid": true})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("object.move", &json!({"dx": 0.25})).unwrap();
+    select(&mut s, &[source, target]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let n = steps(&s);
+    // Turned back to its natural angle, the instance snaps to whole points, which moves its center.
+    let error = s.execute("addon.arrange.match", &json!({"rotate": true})).unwrap_err().to_string();
+    assert!(error.contains("can't keep its size and reference point as it turns"), "{error}");
+    assert_eq!(steps(&s), n);
+    assert!(*s.doc().unwrap().doc == *before);
+}
+
+#[test]
+fn match_turns_art_with_a_moving_fill_effect_about_its_measured_point() {
+    for grouped in [false, true] {
+        let mut s = session();
+        s.prefs.use_preview_bounds = true;
+        let a = rect(&mut s, 0.0, 0.0, 20.0, 40.0);
+        select(&mut s, &[a]);
+        s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+        let b = rect(&mut s, 100.0, 100.0, 40.0, 20.0);
+        s.execute("effect.apply", &json!({"ids": [b.0], "item": 0, "effect": "distort.transform", "params": {"moveH": 30}})).unwrap();
+        let b = if grouped {
+            select(&mut s, &[b]);
+            NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap())
+        } else {
+            b
+        };
+        let center = |s: &Session| {
+            let bx = s.transform_box(&[b]).unwrap();
+            bx.to_doc() * vectorcraft_geom::reference_point(bx.rect, 4)
+        };
+        let before = center(&s);
+        select(&mut s, &[a, b]);
+        s.execute("select.key", &json!({"id": a.0})).unwrap();
+        s.execute("addon.arrange.match", &json!({"rotate": true})).unwrap();
+        let after = center(&s);
+        assert!((after - before).hypot() < 1e-6, "grouped={grouped}: {before:?} -> {after:?}");
+        let d = &s.doc().unwrap().doc;
+        assert!((d.bbox_angle(&[b]) - d.bbox_angle(&[a])).abs() < 1e-6);
+    }
 }
 
 #[test]

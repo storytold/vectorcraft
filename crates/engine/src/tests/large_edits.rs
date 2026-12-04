@@ -443,6 +443,55 @@ fn alt_drag_of_30000_objects_takes_few_tree_walks() {
     undo_gives_back(&mut s, &before);
 }
 
+/// A Pencil stroke of 100 moves over 20,000 squares previews the path at every move. Each preview
+/// starts again from the document as it was at the press, whose lookup cache does not hold the new
+/// path; the first preview finds the path by walking the tree, and the later ones find it at the
+/// place that walk found. The release leaves one new path, selected, as one undo step; Group puts it
+/// in a group, and Undo puts it back and then removes it. A stroke canceled part way leaves no path.
+#[test]
+fn pencil_previews_find_the_new_path_without_walking_the_tree() {
+    let mut s = session(20_000, square);
+    s.execute("select.none", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let first = before.peek_next_id();
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("pencil", v).unwrap();
+    let at = |kind, i: usize| PointerEvent::new(kind, 10.0 + 3.0 * i as f64, 50.0 + 20.0 * (i as f64 / 10.0).sin());
+    s.pointer(&at(PointerKind::Down, 0), v).unwrap();
+    s.pointer(&at(PointerKind::Drag, 1), v).unwrap();
+    let (walks, revision) = (vectorcraft_doc::tree_walks(), s.doc().unwrap().revision);
+    for i in 2..=100 {
+        s.pointer(&at(PointerKind::Drag, i), v).unwrap();
+    }
+    let (walks, previews) = (vectorcraft_doc::tree_walks() - walks, (s.doc().unwrap().revision - revision) / 2);
+    assert!(previews >= 99, "{previews} previews for 99 moves");
+    assert!(walks <= 2, "{previews} previews walked the tree {walks} times");
+    s.pointer(&at(PointerKind::Up, 100), v).unwrap();
+    let path = NodeId(first);
+    assert_eq!(layer(&s, 0).len(), 20_001);
+    assert!(s.doc().unwrap().doc.node(path).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert!(selected(&s, &[path]));
+    let layer_id = before.layers[0].id;
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.ancestry(path), Some(vec![layer_id, group, path]));
+    assert_eq!(children(&s, group), [path]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.ancestry(path), Some(vec![layer_id, path]));
+    assert!(s.doc().unwrap().doc.node(group).is_none());
+    undo_gives_back(&mut s, &before);
+    assert!(s.doc().unwrap().doc.node(path).is_none());
+
+    // The same stroke, canceled after 50 moves.
+    s.pointer(&at(PointerKind::Down, 0), v).unwrap();
+    for i in 1..=50 {
+        s.pointer(&at(PointerKind::Drag, i), v).unwrap();
+    }
+    assert!(s.doc().unwrap().doc.node(path).is_some(), "the preview holds the path");
+    s.cancel_interaction().unwrap();
+    assert!(*s.doc().unwrap().doc == *before, "Cancel gives back the document");
+    assert!(s.doc().unwrap().doc.node(path).is_none() && s.doc().unwrap().doc.index_path(path).is_none());
+}
+
 /// The ids under `n`: a child that can hold children is a list of its id and theirs.
 fn outline(n: &Node) -> Value {
     let ids = n.children().into_iter().flatten().map(|c| match c.children() {

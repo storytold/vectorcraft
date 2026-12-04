@@ -1,7 +1,8 @@
 //! Arrange Tools in the interface: its submenu (Object › Plug-ins › Arrange Tools); the dialogs of
 //! Arrange in Grid, Offset Objects, Replace with Top Object, Set Size of Each, Match Objects, Group by Row, Randomize
-//! Opacity, Sort Objects and Mark Bounds of Each, which preview on the canvas and run their `addon.arrange.*` command
-//! on OK; Group Overlapping Objects; and Zoom to Selection ([`ZOOM`]), which fits the active view to the selection.
+//! Opacity, Sort Objects, Add Artboard Guides and Mark Bounds of Each, which preview on the canvas and run their
+//! `addon.arrange.*` command on OK; Group Overlapping Objects; and Zoom to Selection ([`ZOOM`]), which fits the active
+//! view to the selection.
 
 use std::borrow::Cow;
 
@@ -29,9 +30,10 @@ const MATCH: &str = "addon.arrange.match";
 const ROWS: &str = "addon.arrange.groupRows";
 const OPACITY: &str = "addon.arrange.randomizeOpacity";
 const SORT: &str = "addon.arrange.sort";
+const GUIDES: &str = "addon.arrange.artboardGuides";
 const MARKS: &str = "addon.arrange.markBounds";
 /// Each dialog's command and heading.
-const DIALOGS: [(&str, &str); 9] = [
+const DIALOGS: [(&str, &str); 10] = [
     (GRID, "Arrange in Grid"),
     (OFFSET, "Offset Objects"),
     (REPLACE, "Replace with Top Object"),
@@ -40,8 +42,11 @@ const DIALOGS: [(&str, &str); 9] = [
     (ROWS, "Group by Row"),
     (OPACITY, "Randomize Opacity"),
     (SORT, "Sort Objects"),
+    (GUIDES, "Add Artboard Guides"),
     (MARKS, "Mark Bounds of Each"),
 ];
+/// The artboards Add Artboard Guides puts guides around: `all` false or true.
+const SCOPES: [(&str, &str); 2] = [("active", "Active Artboard"), ("all", "All Artboards")];
 /// The mark lengths (pt) Mark Bounds of Each takes, and its stroke weights.
 const MARK_LENGTHS: std::ops::RangeInclusive<f64> = 0.001..=1e6;
 const WEIGHTS: std::ops::RangeInclusive<f64> = 0.01..=1000.0;
@@ -77,6 +82,7 @@ pub fn menu() -> Vec<Node> {
         c("Group by Row…", ROWS),
         c("Randomize Opacity…", OPACITY),
         c("Sort Objects…", SORT),
+        c("Add Artboard Guides…", GUIDES),
         c("Mark Bounds of Each…", MARKS),
         Sep,
         cp("Zoom to Selection", ZOOM, json!({})),
@@ -91,6 +97,7 @@ static MATCH_SPEC: Spec = Spec { command: MATCH, params: match_params, found: No
 static ROWS_SPEC: Spec = Spec { command: ROWS, params: group_rows_params, found: None };
 static OPACITY_SPEC: Spec = Spec { command: OPACITY, params: opacity_params, found: None };
 static SORT_SPEC: Spec = Spec { command: SORT, params: sort_params, found: None };
+static GUIDES_SPEC: Spec = Spec { command: GUIDES, params: guides_params, found: None };
 static MARKS_SPEC: Spec = Spec { command: MARKS, params: marks_params, found: None };
 
 /// The dialog over `rows`, titled by the heading of `command`.
@@ -201,6 +208,11 @@ fn sort_rows() -> Vec<Param> {
     ]
 }
 
+fn guides_rows(lengths: LengthUnits) -> Vec<Param> {
+    // More than 0 outside the artboard, less than 0 inside it.
+    vec![length("offset", "Offset:", 0.0, GAPS, lengths), choice("scope", "Artboards:", &SCOPES, "active")]
+}
+
 fn marks_rows(lengths: LengthUnits) -> Vec<Param> {
     let styles = [("corners", "Corner Marks"), ("rectangle", "Rectangle")];
     let bounds = [("geometric", "Geometric Bounds"), ("visual", "Visual Bounds")];
@@ -258,10 +270,39 @@ fn sort_params(fields: &DialogFields) -> Value {
     Value::Object(form::json_of(&sort_rows(), fields))
 }
 
+/// Add Artboard Guides' offset, and `all` for All Artboards, else the artboard active when the dialog opened.
+fn guides_params(fields: &DialogFields) -> Value {
+    let mut params = form::json_of(&guides_rows(POINTS), fields);
+    let all = fields.text("scope") == Some("all");
+    params.remove("scope");
+    if all {
+        params.remove("artboardId");
+    }
+    params.insert("all".into(), json!(all));
+    Value::Object(params)
+}
+
+pub(super) fn resolve_guides_artboard(app: &VectorcraftApp, params: &mut Value) -> Result<(), String> {
+    if params["all"] == true {
+        return Ok(());
+    }
+    let id = params["artboardId"].as_u64();
+    let index = app.session.active().and_then(|st| st.doc.artboards.iter().position(|a| Some(u64::from(a.id)) == id));
+    let Some(index) = index else { return Err("The artboard no longer exists.".into()) };
+    if let Some(params) = params.as_object_mut() {
+        params.remove("artboardId");
+        params.insert("artboard".into(), json!(index));
+    }
+    Ok(())
+}
+
 /// Opens the dialog of command `id` on the active document; `None` for another command and without a document.
 pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, String>> {
     let &(command, _) = DIALOGS.iter().find(|(command, _)| *command == id)?;
     let st = app.session.active()?;
+    if command == GUIDES && st.doc.artboards.is_empty() {
+        return Some(Err("the document has no artboards".into()));
+    }
     let strokes = app.session.prefs.scale_strokes;
     let key = st.selection.key.is_some();
     let lengths = general_lengths(app);
@@ -293,6 +334,13 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
             sort_rows(),
             json!({
                 "by": "area", "apply": "stacking", "order": "ascending", "distribute": false, "seed": st.revision % SEEDS, "scaleStrokes": strokes,
+            }),
+        ),
+        GUIDES => (
+            guides_rows(lengths),
+            json!({
+                "offset": 0, "scope": "active",
+                "artboardId": st.doc.artboards.get(crate::panels::artboards::selected(app, st.doc.artboards.len())).map(|a| a.id),
             }),
         ),
         MARKS => (marks_rows(lengths), json!({ "style": "corners", "bounds": "geometric", "length": 10, "weight": 1, "color": "#ff0000" })),
@@ -328,6 +376,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
             dialog(OPACITY, opacity_rows()).ok_enabled(min <= max).values(Bind::bound(fields))
         }),
         SORT => super::dialogs::open(app, &SORT_SPEC, fields, |fields| dialog(SORT, sort_rows()).values(Bind::bound(fields))),
+        GUIDES => super::dialogs::open(app, &GUIDES_SPEC, fields, move |fields| dialog(GUIDES, guides_rows(lengths)).values(Bind::bound(fields))),
         MARKS => super::dialogs::open(app, &MARKS_SPEC, fields, move |fields| dialog(MARKS, marks_rows(lengths)).values(Bind::bound(fields))),
         _ => super::dialogs::open(app, &SIZE_SPEC, fields, move |fields| {
             let either = fields.bool("widthOn").unwrap_or(true) || fields.bool("heightOn").unwrap_or(true);

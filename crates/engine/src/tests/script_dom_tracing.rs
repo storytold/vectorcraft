@@ -1164,6 +1164,28 @@ fn the_source_image_cannot_leave_its_tracing() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A tracing's shown source image cannot be removed, which would leave the tracing without it, and
+/// the refused remove leaves the document as it was.
+#[test]
+fn a_shown_source_image_cannot_be_removed() {
+    let base = folder("source-removed");
+    let (mut s, _) = session(&base, false);
+    log(&mut s, &base, "app.activeDocument.rasterItems[0].trace().tracing.sourceArt.hidden = false;");
+    let saved = vectorcraft_format::save(&s.active().unwrap().doc, false);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, p = d.pageItems[0], m = 'none';\
+         try { p.tracing.sourceArt.remove(); } catch (e) { m = e.message; }\
+         vc.log(m); vc.log(p.isTracing);",
+    );
+    assert_eq!(out, [json!("a tracing's source image cannot leave its tracing"), json!(true)]);
+    assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), saved);
+    assert_eq!(undo_steps(&s), steps);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn trace_source_art_is_not_listed_with_the_images() {
     let base = folder("lists");
