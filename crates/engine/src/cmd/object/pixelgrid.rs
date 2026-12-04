@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign};
+use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign, changed_nodes};
 
 use super::{
     Affine, Arc, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Scaling, Session, Value, Vec2, bad, json,
@@ -142,6 +142,18 @@ pub(crate) fn keep_compound_aligned(d: &mut Document, id: NodeId, sc: Scaling) {
     }
 }
 
+/// [`keep_compound_aligned`] for the object at `path` in `d`'s tree, found already: the compound
+/// path is read at the parent's place, without looking either object up by id.
+pub(crate) fn keep_compound_aligned_at(d: &mut Document, path: &[usize], sc: Scaling) {
+    let Some((_, up)) = path.split_last() else { return };
+    if up.is_empty() || !d.node_at(up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned) {
+        return;
+    }
+    if let Some(n) = d.node_mut_at(up) {
+        snap_object(n, sc);
+    }
+}
+
 /// After any edit ([`Session::edit`]): snap each pixel-aligned object that the edit changed or added
 /// (its node in `doc` is not the one in `before`), with the pixel-aligned art of its linked opacity
 /// mask, to the pixel grid. Objects the edit did not touch are not visited.
@@ -226,15 +238,7 @@ fn refresh_symbols(before: &Document, doc: &mut Document) {
 /// groups too: the instances of the symbols in `natural` (`ids`), and the objects whose opacity
 /// mask art holds such instances (`masked`).
 fn changed_instances(before: &[Arc<Node>], after: &[Arc<Node>], natural: &HashMap<String, Affine>, ids: &mut Vec<NodeId>, masked: &mut Vec<NodeId>) {
-    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+    for (_, a, b) in changed_nodes(before, after) {
         if a.extras().mask.as_ref().is_some_and(|m| holds_instance(&m.art, natural)) {
             masked.push(a.id);
         }
@@ -398,6 +402,15 @@ fn snap_instance(n: &mut Node, natural: &HashMap<String, Affine>) {
 /// pixel-aligned objects and the instances of pixel-aligned symbols in them to the pixel grid
 /// again.
 pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
+    if ids.is_empty() {
+        return;
+    }
+    let natural = aligned_symbol_transforms(doc);
+    keep_aligned_in_with(doc, ids, &natural);
+}
+
+/// [`keep_aligned_in`] with the symbols' natural-size transforms from [`aligned_symbol_transforms`].
+pub(crate) fn keep_aligned_in_with(doc: &mut Document, ids: &[NodeId], natural: &HashMap<String, Affine>) {
     for id in ids {
         if doc.node(*id).is_some_and(holds_aligned)
             && let Some(n) = doc.node_mut(*id)
@@ -405,17 +418,39 @@ pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
             keep_pixel_aligned(n, Scaling::default());
         }
     }
-    let aligned = doc.pixel_aligned_symbols();
-    if aligned.is_empty() {
+    if natural.is_empty() {
         return;
     }
-    let natural: HashMap<String, Affine> = aligned.iter().map(|name| (name.clone(), doc.symbol_natural_xf(name))).collect();
     for id in ids {
-        if doc.node(*id).is_some_and(|n| holds_instance(n, &natural))
+        if doc.node(*id).is_some_and(|n| holds_instance(n, natural))
             && let Some(n) = doc.node_mut(*id)
         {
-            snap_instances_in(n, &natural);
+            snap_instances_in(n, natural);
         }
+    }
+}
+
+/// The natural-size transform of each symbol aligned to the pixel grid, by name.
+pub(crate) fn aligned_symbol_transforms(doc: &Document) -> HashMap<String, Affine> {
+    doc.pixel_aligned_symbols()
+        .into_iter()
+        .map(|name| {
+            let xf = doc.symbol_natural_xf(&name);
+            (name, xf)
+        })
+        .collect()
+}
+
+/// Snap the natural-size instances of the symbols in `natural` that object `id` holds to the pixel
+/// grid again, except in a symbol's editing layer, whose instances the outer symbol places.
+pub(crate) fn keep_symbol_instances_aligned(doc: &mut Document, id: NodeId, natural: &HashMap<String, Affine>) {
+    if natural.is_empty() || doc.symbol_edit.as_ref().is_some_and(|e| doc.layer_of(id) == Some(e.layer)) {
+        return;
+    }
+    if doc.node(id).is_some_and(|n| holds_instance(n, natural))
+        && let Some(n) = doc.node_mut(id)
+    {
+        snap_instances_in(n, natural);
     }
 }
 
@@ -423,15 +458,7 @@ pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
 /// pixel-aligned or hold pixel-aligned art in a linked opacity mask. Inside such an object the
 /// walk stops: [`keep_pixel_aligned`] visits what it holds.
 fn changed_aligned(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
-    let mut by_id: Option<std::collections::HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+    for (_, a, b) in changed_nodes(before, after) {
         if a.extras().pixel_aligned || a.extras().mask.as_ref().is_some_and(|m| m.linked && holds_aligned(&m.art)) {
             out.push(a.id);
         } else if let Some(children) = a.children() {

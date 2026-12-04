@@ -21,6 +21,7 @@ pub(crate) struct HoverKey {
     last_tools: (Option<&'static str>, Option<&'static str>),
     ctrl_click_selects_behind: bool,
     object_selection_by_path_only: bool,
+    select_inside_unfilled_shapes: bool,
     type_selection_by_path_only: bool,
     selection_tolerance: f64,
     anchor_size: u32,
@@ -364,6 +365,7 @@ impl Session {
             last_tools: (self.last_selection_tool, self.last_part_selection_tool),
             ctrl_click_selects_behind: p.ctrl_click_selects_behind,
             object_selection_by_path_only: p.object_selection_by_path_only,
+            select_inside_unfilled_shapes: p.select_inside_unfilled_shapes,
             type_selection_by_path_only: p.type_selection_by_path_only,
             selection_tolerance: p.selection_tolerance,
             anchor_size: p.anchor_size,
@@ -409,11 +411,14 @@ impl Session {
     /// The selection tool a press at `p` with `mods` borrows ([`Self::lent_tool`]): none when
     /// the Selection tool keeps a Cmd press on a selected object to select the object behind it
     /// (Selection & Anchor Display › Command Click to Select Objects Behind), which an earlier Cmd
-    /// press armed ([`Self::behind_armed`]).
+    /// press armed ([`Self::behind_armed`]); none either when the active tool keeps the press
+    /// ([`vectorcraft_tools::Tool::keeps_cmd_press`]), as Direct Selection keeps one on a shown
+    /// direction handle to mirror the opposite handle.
     fn lent_tool_at(&mut self, p: Point, mods: &Mods, view: ViewInfo) -> Option<&'static str> {
         let id = self.lent_tool(self.tool.id(), mods)?;
         let behind = self.tool.id() == "selection" && self.with_tool_cx(view, |_, cx| vectorcraft_tools::select::selects_behind_at(cx, p));
-        (!behind).then_some(id)
+        let kept = !behind && self.with_tool_cx(view, |t, cx| t.keeps_cmd_press(cx, p, *mods));
+        (!behind && !kept).then_some(id)
     }
 
     /// Is the press `ev` lent a selection tool ([`Self::lend_selection_tool`])? The frontend asks
@@ -581,6 +586,7 @@ impl Session {
                 }
             }
         }
+        prefs.mark_tool_settings_current();
     }
 
     /// Keep the active tool's persistent options for the next time it, or a tool sharing them, is
@@ -648,6 +654,7 @@ impl Session {
             },
             anchor_size: self.prefs.anchor_size,
             path_only: self.prefs.object_selection_by_path_only,
+            unfilled_interiors: self.prefs.select_inside_unfilled_shapes,
             type_path_only: self.prefs.type_selection_by_path_only,
             double_click_isolate: self.prefs.double_click_to_isolate,
             double_click_adds_anchor: self.prefs.double_click_adds_anchor_points,
@@ -1359,6 +1366,11 @@ impl Session {
         self.tool.busy()
     }
 
+    /// Whether a tool began or joined the active document's interaction.
+    pub fn interaction_joined_by_tool(&self) -> bool {
+        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool_joined)
+    }
+
     /// Is the pointer button held: was the last pointer event a press or a drag, not a release or a
     /// move? A tool that is busy while the button is not held is waiting between its clicks (the
     /// Dimension tool after its first point).
@@ -1478,9 +1490,12 @@ impl Session {
         // Global Edit: the objects edited with the selected one are highlighted; before it starts,
         // with the Selection tool, the objects it would take.
         let ge_on = self.active().is_some_and(|d| d.global_edit.is_some());
-        let shown = if ge_on || self.tool.id() == "selection" { crate::cmd::globaledit::highlights(self) } else { vec![] };
-        for (path, color) in shown {
-            v.push(Overlay::Path { path, color, width: 1.0, dashed: false });
+        // One overlay per layer color, sharing the kept outlines.
+        if ge_on || self.tool.id() == "selection" {
+            let shown = crate::cmd::globaledit::highlights(self);
+            for (color, paths) in &shown.groups {
+                v.push(Overlay::Outlines { paths: paths.clone(), color: *color, revision: shown.revision });
+            }
         }
         if let Some((cmd, p)) = deferred_preview {
             v.extend(self.deferred_preview_overlays_from_command(&cmd, &p));
@@ -1819,6 +1834,7 @@ impl Session {
     }
 
     /// Apply tool actions. Errors from previews are reported but keep the interaction alive.
+    /// Headless sessions deliver plug-in events after the outer actions finish.
     pub fn apply_actions(&mut self, acts: Vec<Action>) -> Result<Vec<UiRequest>> {
         // The tool acts on its own interaction, which a command from outside it may have set aside.
         if !acts.is_empty() {
@@ -1847,6 +1863,7 @@ impl Session {
         self.back_to_painter = outer_painter;
         if !outer && self.depth == 0 {
             self.trim_histories();
+            self.plugin_events_after_command();
         }
         r
     }
@@ -1859,10 +1876,11 @@ impl Session {
                     // The snapshot of the interaction open before, which the tool's drag then joins.
                     let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
                     self.begin_interaction(&label)?;
-                    if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
-                        && open != Some(std::sync::Arc::as_ptr(&it.doc))
-                    {
-                        it.tool = true;
+                    if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+                        it.tool_joined = true;
+                        if open != Some(std::sync::Arc::as_ptr(&it.doc)) {
+                            it.tool = true;
+                        }
                     }
                 }
                 Action::Preview(cmd, p) => {

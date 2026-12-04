@@ -132,6 +132,10 @@ pub struct DocState {
     pub spelling_ignored: std::collections::BTreeSet<String>,
     /// View → Show Transparency Grid, per document (saved view state, not undoable).
     pub transparency_grid: bool,
+    /// View → Show Missing Links: transient canvas decoration, never document artwork.
+    pub show_missing_links: bool,
+    /// Last worker scan, tied to the exact document snapshot it inspected.
+    pub missing_link_markers: Option<(Arc<Document>, Vec<NodeId>)>,
     /// The format Save writes ([`cmd::fileio::SAVE_FORMATS`]): the one the document was opened
     /// from or last saved as.
     pub format: &'static str,
@@ -203,6 +207,36 @@ pub struct DocState {
     /// The selected objects as [`crate::Session::select`] last checked them or the proxies last
     /// read them, with the document they were checked in ([`SelectionRecord`]). Not saved.
     pub(crate) selection_record: Option<SelectionRecord>,
+    /// The objects that [`DocState::live_paint_covered_kept`] last found no face or edge of a Live
+    /// Paint group among, with the document it read. Not saved.
+    outside_live_paint: std::cell::RefCell<Option<OutsideLivePaint>>,
+    /// The last move of the selected objects that changed nothing else they show ([`Moved`]).
+    /// Not saved.
+    pub moved: Option<Moved>,
+}
+
+/// Objects that hold no face or edge of a Live Paint group that counts with its group
+/// ([`cmd::live_paint_covered`] is empty for them), with the document they were read in, held as
+/// [`EmptyArtboards::doc`] holds it.
+#[derive(Clone, Debug)]
+struct OutsideLivePaint {
+    doc: std::sync::Weak<Document>,
+    ids: Vec<NodeId>,
+}
+
+/// A move of whole objects that took document `from` to document `to`: each object the selection
+/// shows, the key object and the key anchor included, is the one in `from` moved by `by`, and
+/// nothing else they are drawn from changed (no member snapped to the pixel grid, no blend spine
+/// they follow, no pass after the edit). A view that drew the selection of `from` can
+/// move what it drew by `by` instead of building it again. It holds the documents as
+/// [`SelectionRecord::doc`] holds one, so a document changed in place no longer matches.
+#[derive(Clone, Debug)]
+pub struct Moved {
+    pub from: std::sync::Weak<Document>,
+    pub to: std::sync::Weak<Document>,
+    pub by: vectorcraft_geom::Vec2,
+    /// The selection the move was made with, which is also the selection after it.
+    pub selection: Selection,
 }
 
 /// A selection of objects alone ([`objects_only`]) with the document it was checked or read in:
@@ -302,6 +336,8 @@ thread_local! {
     pub(crate) static EMPTY_ARTBOARD_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: how many times [`DocState::any_art_to_fit`] measured a document on this thread.
     pub(crate) static ART_TO_FIT_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many times [`DocState::live_paint_covered_kept`] read the objects' groups on this thread.
+    pub(crate) static LIVE_PAINT_COVER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 static NEXT_DOC_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -459,6 +495,30 @@ impl SameContent {
 }
 
 impl DocState {
+    /// Cached missing links still present and visible in the current art. Geometry-only edits
+    /// keep their markers moving with the objects; relinking or embedding drops them immediately.
+    pub fn marked_missing_links(&self) -> Vec<NodeId> {
+        if !self.show_missing_links {
+            return vec![];
+        }
+        let Some((before, ids)) = &self.missing_link_markers else { return vec![] };
+        fn link(n: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::LinkInfo> {
+            match &n.kind {
+                NodeKind::Image(im) => im.link.as_ref(),
+                NodeKind::PlacedDocument(p) => Some(&p.link),
+                _ => None,
+            }
+        }
+        ids.iter()
+            .copied()
+            .filter(|id| {
+                let old = before.node(*id).and_then(link);
+                let now = self.doc.node(*id).and_then(link);
+                now.is_some() && now == old && self.doc.is_visible(*id)
+            })
+            .collect()
+    }
+
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
         let active_layer = doc.default_layer();
         // Saved view state lives here while the document is open (saves write it back).
@@ -500,6 +560,8 @@ impl DocState {
             mask_view: None,
             spelling_ignored: Default::default(),
             transparency_grid,
+            show_missing_links: false,
+            missing_link_markers: None,
             format: "vectorcraft",
             save_options: Default::default(),
             save_artboards: vec![],
@@ -522,6 +584,8 @@ impl DocState {
             measured_in_own: None,
             inline_resolved: None,
             selection_record: None,
+            outside_live_paint: Default::default(),
+            moved: None,
         }
     }
     /// The [`SelectionRecord`] of the selection now: `None` when the document or the selected
@@ -538,6 +602,25 @@ impl DocState {
     /// selection now holds it.
     pub(crate) fn selection_paints(&self) -> Option<&cmd::SelectionPaints> {
         self.selection_record().and_then(|r| r.paints.as_ref())
+    }
+    /// The faces and edges of Live Paint groups among `ids` that count with their group
+    /// ([`cmd::live_paint_covered`]). An empty answer is kept for this version of the document and
+    /// these objects, so the proxies and the Stroke panel, which ask on every frame, read the
+    /// objects' groups once after an edit.
+    pub(crate) fn live_paint_covered_kept(&self, ids: &[NodeId]) -> std::collections::HashSet<NodeId> {
+        let kept = |k: &OutsideLivePaint| std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&self.doc)) && k.ids == ids;
+        if self.outside_live_paint.try_borrow().is_ok_and(|k| k.as_ref().is_some_and(kept)) {
+            return std::collections::HashSet::new();
+        }
+        #[cfg(test)]
+        LIVE_PAINT_COVER_READS.with(|c| c.set(c.get() + 1));
+        let covered = cmd::live_paint_covered(&self.doc, ids);
+        if covered.is_empty()
+            && let Ok(mut k) = self.outside_live_paint.try_borrow_mut()
+        {
+            *k = Some(OutsideLivePaint { doc: Arc::downgrade(&self.doc), ids: ids.to_vec() });
+        }
+        covered
     }
     /// Keep the [`SelectionRecord`] of the selection that [`crate::Session::select`] left, with
     /// Lock Guides `guides_locked`. `record` is the record of the selection before, in the same

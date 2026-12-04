@@ -6,6 +6,7 @@
 //! and journal entry. One-shot `Exec` actions run immediately. This makes every gesture replayable
 //! by the control channel and MCP, and keeps tools testable without a UI.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod addons;
 pub mod bbox;
@@ -67,7 +68,7 @@ mod cursor;
 mod input;
 mod readout;
 
-pub use context::{GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, ordinary_isolation};
+pub use context::{GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, nudge_step, ordinary_isolation};
 pub use cursor::Cursor;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use readout::Readout;
@@ -88,6 +89,11 @@ pub enum Overlay {
     /// the dash pattern: the pieces of one line, each starting where the one before it ends, dash
     /// as the whole line does.
     SharedPath { path: std::sync::Arc<BezPath>, color: [u8; 3], width: f32, dash: Option<f64> },
+    /// Thin solid outlines of many objects in one color (the objects Global Edit takes). Later calls
+    /// return the same `paths` with the same `revision` for as long as the outlines do not change, and
+    /// a new `revision` when they do. The host strokes them again only when `revision` or the view
+    /// changes.
+    Outlines { paths: std::sync::Arc<[BezPath]>, color: [u8; 3], revision: u64 },
     /// A line segment (smart guide, handle line).
     Line { a: Point, b: Point, color: [u8; 3], dashed: bool },
     /// An anchor square: filled = selected.
@@ -272,6 +278,12 @@ pub trait Tool: Send {
     /// click there acts on no object, or the tool does not name one.
     fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<NodeId> {
         None
+    }
+    /// Does a press at `p` with Cmd/Ctrl and `mods` held stay with the tool, instead of going to
+    /// the selection tool the session lends for Cmd/Ctrl? Direct Selection keeps a press on a shown
+    /// direction handle, where Cmd/Ctrl mirrors the opposite handle.
+    fn keeps_cmd_press(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> bool {
+        false
     }
     /// What the Info panel shows for the tool as it is now: the drag in progress (a move of the
     /// selection, a gradient vector, a handle the Pen pulls out, a Scale, Rotate, Reflect or Shear
@@ -680,6 +692,7 @@ pub(crate) mod testutil {
             selection_tolerance: 3.0,
             anchor_size: 3,
             path_only: false,
+            unfilled_interiors: false,
             type_path_only: false,
             double_click_isolate: true,
             double_click_adds_anchor: false,

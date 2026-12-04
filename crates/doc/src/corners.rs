@@ -36,14 +36,14 @@ pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
     let was_relative = live.radii_relative();
     let base = match live {
         LiveShape::Rectangle { w, h, .. } => shapes::rectangle(Rect::new(0.0, 0.0, *w, *h)),
-        LiveShape::Polygon { .. } => live.polygon_outline(),
+        LiveShape::Polygon { .. } | LiveShape::Star { .. } => live.polygon_outline(),
         LiveShape::Path { base, .. } => base.clone(),
         LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return,
     };
     let corners = path_corners(&base);
     let radii: &mut [f64] = match live {
         LiveShape::Rectangle { radii, .. } => radii,
-        LiveShape::Polygon { radii, .. } => radii,
+        LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } => radii,
         LiveShape::Path { radii, .. } => radii,
         LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return,
     };
@@ -62,6 +62,7 @@ pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
     match live {
         LiveShape::Rectangle { radii_relative: rel, .. }
         | LiveShape::Polygon { radii_relative: rel, .. }
+        | LiveShape::Star { radii_relative: rel, .. }
         | LiveShape::Path { radii_relative: rel, .. } => {
             *rel = relative;
         }
@@ -99,7 +100,7 @@ impl<'a> LiveCorners<'a> {
                 let LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf } = l.folded() else { return None };
                 (Cow::Owned(shapes::rectangle(Rect::new(0.0, 0.0, w, h))), xf, radii.to_vec(), kinds.to_vec(), radii_relative)
             }
-            Some(l @ LiveShape::Polygon { radii, kinds, radii_relative, .. }) => {
+            Some(l @ (LiveShape::Polygon { radii, kinds, radii_relative, .. } | LiveShape::Star { radii, kinds, radii_relative, .. })) => {
                 (Cow::Owned(l.polygon_outline()), Affine::IDENTITY, radii.clone(), kinds.clone(), *radii_relative)
             }
             Some(LiveShape::Path { base, radii, kinds, radii_relative }) => {
@@ -258,6 +259,14 @@ pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corne
             edit(&outline, relative, radii, kinds, corners, radius, kind);
             trim_vec_radii(radii, kinds);
         }
+        LiveShape::Star { r1, r2, points, xf, radii, kinds, .. } => {
+            let outline = shapes::star(Point::ZERO, *r1, *r2, *points, 0.0).transformed(*xf);
+            let n = 2 * *points as usize;
+            radii.resize(n, 0.0);
+            kinds.resize(n, CornerKind::Round);
+            edit(&outline, relative, radii, kinds, corners, radius, kind);
+            trim_vec_radii(radii, kinds);
+        }
         LiveShape::Path { base, radii, kinds, .. } => {
             let n = base.anchor_count();
             radii.resize(n, 0.0);
@@ -275,6 +284,57 @@ pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corne
         Some(l) => *path = l.to_path(),
         None => {}
     }
+}
+
+/// Edit the anchors of the uncut outline that `anchors` (of the path as drawn) come from, while the
+/// path keeps its Live Corners: `edit` gets the outline in document space and those of its anchors,
+/// and the path is cut again with the same radii and kinds. A live rectangle or polygon becomes a
+/// [`LiveShape::Path`] with that outline. [`LiveCorners::sources`] before and after the edit map
+/// the anchors as drawn to the corners they come from.
+/// Returns `None`, leaving the path unchanged, when the path has no live shape or
+/// no cut corner, or is a rectangle sheared or scaled unevenly.
+pub fn edit_corner_anchors(
+    path: &mut PathData,
+    live: &mut Option<Box<LiveShape>>,
+    anchors: &BTreeSet<AnchorRef>,
+    edit: impl FnOnce(&mut PathData, &BTreeSet<AnchorRef>),
+) -> Option<()> {
+    live.as_ref()?;
+    if let Some(LiveShape::Rectangle { xf, .. }) = live.as_deref() {
+        let [a, b, c, d, _, _] = xf.as_coeffs();
+        let scale = (a * a + b * b).max(c * c + d * d).max(1e-12);
+        if ((a * a + b * b) - (c * c + d * d)).abs() > 1e-9 * scale || (a * c + b * d).abs() > 1e-9 * scale {
+            return None;
+        }
+    }
+    let (mut base, moved, radii, kinds, relative) = {
+        let lc = LiveCorners::new(path, live.as_deref())?;
+        if !lc.drawn.iter().any(|r| *r > 0.0) {
+            return None;
+        }
+        let moved: BTreeSet<usize> = anchors.iter().filter_map(|(si, ai)| lc.sources.get(*si)?.get(*ai).copied()).collect();
+        if moved.is_empty() {
+            return None;
+        }
+        let mut radii = lc.radii.clone();
+        radii.resize(lc.base.anchor_count(), 0.0);
+        (lc.base.transformed(lc.xf), moved, radii, lc.kinds.clone(), lc.relative)
+    };
+    let mut on_base = BTreeSet::new();
+    let mut k = 0;
+    for (si, sp) in base.subpaths.iter().enumerate() {
+        for ai in 0..sp.anchors.len() {
+            if moved.contains(&k) {
+                on_base.insert((si, ai));
+            }
+            k += 1;
+        }
+    }
+    edit(&mut base, &on_base);
+    let l = LiveShape::Path { base, radii, kinds, radii_relative: relative };
+    *path = l.to_path();
+    *live = Some(Box::new(l));
+    Some(())
 }
 
 #[cfg(test)]

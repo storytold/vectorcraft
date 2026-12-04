@@ -80,11 +80,14 @@ pub(crate) fn rows() -> Vec<PanelRow> {
 }
 
 /// Dims the Select row of each status no image or placed document has ([`enabled`]), in the states of
-/// the commands the Links panel's menu shows.
+/// the commands the Links panel's menu shows, and names each row and its Shift alternate for its status: the
+/// catalog's label for the command is Select by Link Status's.
 pub(crate) fn states(app: &VectorcraftApp, states: &mut CommandStates) {
-    for &(status, ..) in &STATUSES {
+    for &(status, label, _) in &STATUSES {
         let params = json!({ "status": status });
-        states.set(CommandRef::with_params(COMMAND, params.clone()), CommandState::new().enabled(enabled(app, &params)));
+        let state = CommandState::new().enabled(enabled(app, &params)).title(crate::i18n::t(label));
+        states.set(CommandRef::with_params(COMMAND, with_shift(params.clone())), state.clone());
+        states.set(CommandRef::with_params(COMMAND, params), state);
     }
 }
 

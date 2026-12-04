@@ -1265,7 +1265,7 @@ fn access_frame(a: &mut VectorcraftApp, events: Vec<egui::Event>) -> (Vec<(Strin
         script_access::show(a, &mut w.script_access, ui);
         a.prefs = Some(w);
     });
-    (crate::tests_removeanchors::shapes_text(&out.shapes.iter().map(|c| c.shape.clone()).collect::<Vec<_>>()), out)
+    (crate::tests_removeanchors::shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes)), out)
 }
 
 /// The texts of General › Script File Access after the frames it lays itself out in.
@@ -1535,4 +1535,108 @@ fn script_file_access_revoke_names_the_whole_path() {
         assert!(descriptions.iter().any(|d| d.ends_with(&*whole)), "{whole} in {descriptions:?}");
     }
     let _ = std::fs::remove_dir_all(store.parent().unwrap());
+}
+
+/// One frame of the Reset All Warning Dialogs row in the window's context with `events` → the texts it drew, each
+/// with its place.
+fn reset_warnings_frame(a: &mut VectorcraftApp, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), events, ..Default::default() };
+    let out = crate::testing::part_frame(a, &ctx, raw, |a, ui| {
+        let Some(mut w) = a.prefs.take() else { return };
+        let _ = model::Live { app: &mut *a, w: &mut w }.custom_row(ui, "resetWarningDialogs");
+        a.prefs = Some(w);
+    });
+    crate::tests_removeanchors::shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes))
+}
+
+/// Clicks Reset All Warning Dialogs with the pointer.
+fn click_reset_warnings(a: &mut VectorcraftApp) {
+    reset_warnings_frame(a, vec![]);
+    let texts = reset_warnings_frame(a, vec![]);
+    let label = "Reset All Warning Dialogs";
+    let at = texts.iter().find(|(t, _)| t == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no `{label}` in {texts:?}"));
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    reset_warnings_frame(a, vec![egui::Event::PointerMoved(at)]);
+    reset_warnings_frame(a, vec![press(true)]);
+    reset_warnings_frame(a, vec![press(false)]);
+}
+
+/// General shows Reset All Warning Dialogs beside the warning a Don't Show Again box turned off. With the warning
+/// off, the button turns it back on in the window and OK saves it; with every warning on, the button is dimmed and
+/// a click leaves the row untouched.
+#[test]
+fn reset_all_warning_dialogs_turns_a_dismissed_warning_back_on() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "showExternalScriptWarning", "value": false})).unwrap();
+    open(&mut a, Some("General"));
+    let rows: Vec<(String, String)> = with_pages(&mut a, |pages| {
+        let general = pages.iter().find(|p| p.id == "General").expect("a General page");
+        general.groups.iter().flat_map(|g| g.rows.iter().map(|r| (g.title.unwrap_or_default().to_string(), r.key.to_string()))).collect()
+    });
+    let at = |key: &str| rows.iter().position(|(_, k)| k == key).unwrap_or_else(|| panic!("no {key} in {rows:?}"));
+    let (warning, reset) = (at("showExternalScriptWarning"), at("resetWarningDialogs"));
+    assert!(warning < reset && rows[warning].0 == rows[reset].0, "the button follows the warning's row in its section: {rows:?}");
+
+    click_reset_warnings(&mut a);
+    assert_eq!(field(&a, "showExternalScriptWarning"), json!(true), "the window shows the warning on");
+    assert!(!a.session.prefs.show_external_script_warning, "nothing is saved before OK");
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.show_external_script_warning, "OK saves the warning on");
+
+    open(&mut a, Some("General"));
+    click_reset_warnings(&mut a);
+    assert!(!a.prefs.as_ref().unwrap().touched.contains("showExternalScriptWarning"), "a dimmed button changes nothing");
+}
+
+/// Preferences › AI Integrations (desktop): the page is there while the window has an agents link, it opens by
+/// name, and OK saves an edited agent setting through `prefs.agents` instead of `prefs.set`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ai_integrations_page_saves_the_agent_settings_on_ok() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some("ai integrations"));
+    assert_eq!(page(&a), Some(crate::agents::PAGE_TITLE));
+    assert!(with_pages(&mut a, |pages| pages.iter().any(|p| p.id == crate::agents::PAGE_TITLE && p.custom)));
+    a.prefs.as_mut().unwrap().draft.set("integrations.whenAppClosed", &"error");
+    confirm(&mut a).unwrap();
+    let saved = saved.lock().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].when_app_closed, craft::automation::agents::WhenAppClosed::Error);
+}
+
+/// OK sends only the agent settings changed in the window: one changed through `prefs.agents` while Preferences is
+/// open keeps its new value.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.run("prefs.agents", json!({"readRoot": "/elsewhere"})).unwrap();
+    a.prefs.as_mut().unwrap().draft.set("integrations.whenAppClosed", &"error");
+    confirm(&mut a).unwrap();
+    let last = saved.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.read_root, "/elsewhere", "the window did not send back the folder it opened with");
+    assert_eq!(last.when_app_closed, craft::automation::agents::WhenAppClosed::Error);
 }

@@ -17,7 +17,7 @@ fn a_press_on_a_selected_shaper_source_moves_it_while_a_mask_is_edited() {
     let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
     for x in [75.0, 125.0] {
         let mut t = SelectionTool::default();
-        assert_eq!(t.cursor(&c, Point::new(x, 350.0), Mods::default()), Cursor::Move, "at {x}");
+        assert_eq!(t.cursor(&c, Point::new(x, 350.0), Mods::default()), Cursor::SelectionMove, "at {x}");
         let down = t.pointer(&c, &ev(PointerKind::Down, x, 350.0));
         assert!(!down.iter().any(|a| matches!(a, Action::Exec(c, _) if c == "select.set")), "at {x}: {down:?}");
         let drag = t.pointer(&c, &ev(PointerKind::Drag, x + 20.0, 350.0));
@@ -45,7 +45,7 @@ fn a_selected_shaper_source_moves_after_other_objects_and_behind_front_art() {
     s.set([rect, ids[1]]);
     let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::Move);
+    assert_eq!(t.cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::SelectionMove);
     let down = t.pointer(&c, &ev(PointerKind::Down, 125.0, 350.0));
     assert!(!down.iter().any(|a| matches!(a, Action::Exec(c, _) if c == "select.set")), "{down:?}");
     let drag = t.pointer(&c, &ev(PointerKind::Drag, 145.0, 350.0));
@@ -55,7 +55,7 @@ fn a_selected_shaper_source_moves_after_other_objects_and_behind_front_art() {
     d.insert(Some(layer), 2, Node::path(front, square, Appearance::default_art())).unwrap();
     s.set([ids[1]]);
     let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
-    assert_ne!(SelectionTool::default().cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::Move);
+    assert_ne!(SelectionTool::default().cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::SelectionMove);
     let down = SelectionTool::default().pointer(&c, &ev(PointerKind::Down, 125.0, 350.0));
     assert!(down.iter().any(|a| matches!(a, Action::Exec(c, v) if c == "select.set" && v["ids"] == json!([front.0]))), "{down:?}");
 }
@@ -1042,7 +1042,7 @@ fn hidden_box_handles_take_no_press_while_anchors_are_selected() {
     s.anchors.entry(id).or_default().insert((0, 1));
     let c = cx(&d, &s, &p);
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, top_middle, Mods::default()), Cursor::Move);
+    assert_eq!(t.cursor(&c, top_middle, Mods::default()), Cursor::SelectionMove);
     let down = t.pointer(&c, &ev(PointerKind::Down, 150.0, 100.0));
     assert!(!down.contains(&Action::Begin("Scale".into())), "{down:?}");
     assert!(!crate::select::bbox_handle_at(&c, top_middle));
@@ -3006,9 +3006,9 @@ fn a_press_on_the_centre_point_moves_an_unfilled_shape() {
     let c = ToolContext { path_only: true, ..cx(&d, &s, &p) };
     let centre = Point::new(150.0, 150.0);
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, centre, Mods::default()), Cursor::Move);
+    assert_eq!(t.cursor(&c, centre, Mods::default()), Cursor::SelectionMove);
     // Cmd/Ctrl selects the object behind, not the centre point, so the pointer says neither.
-    assert_ne!(t.cursor(&c, centre, Mods { cmd: true, ..Mods::default() }), Cursor::Move);
+    assert_ne!(t.cursor(&c, centre, Mods { cmd: true, ..Mods::default() }), Cursor::SelectionMove);
     assert!(t.pointer(&c, &ev(PointerKind::Down, centre.x, centre.y)).is_empty());
     let a = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 160.0));
     assert_eq!(a.first(), Some(&Action::Begin("Move".into())), "{a:?}");
@@ -3024,6 +3024,30 @@ fn a_press_on_the_centre_point_moves_an_unfilled_shape() {
     let a = t.pointer(&c, &ev(PointerKind::Drag, 450.0, 450.0));
     assert!(a.is_empty(), "{a:?}");
     assert!(matches!(t.overlays(&c).first(), Some(Overlay::SelectionMarquee { .. })), "a marquee");
+}
+
+/// A drag inside an unselected unfilled shape, away from its path, makes a marquee and leaves the
+/// shape where it is by default; with Select Inside Unfilled Shapes on, the press selects the shape
+/// and the drag moves it (#9175).
+#[test]
+fn a_drag_inside_an_unfilled_shape_makes_a_marquee_unless_asked() {
+    let (d, id) = doc_with_live_rect();
+    let none = Selection::default();
+    let p = paint();
+    let inside = Point::new(130.0, 130.0);
+    let c = cx(&d, &none, &p);
+    let mut t = SelectionTool::default();
+    assert!(t.pointer(&c, &ev(PointerKind::Down, inside.x, inside.y)).is_empty(), "nothing is selected");
+    let a = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 160.0));
+    assert!(a.is_empty(), "nothing moves: {a:?}");
+    assert!(matches!(t.overlays(&c).first(), Some(Overlay::SelectionMarquee { .. })), "a marquee");
+    let c = ToolContext { unfilled_interiors: true, ..cx(&d, &none, &p) };
+    let mut t = SelectionTool::default();
+    let a = t.pointer(&c, &ev(PointerKind::Down, inside.x, inside.y));
+    assert_eq!(a, vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
+    let a = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 160.0));
+    assert!(a.iter().any(|a| *a == Action::Begin("Move".into())), "the shape moves: {a:?}");
+    assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::SelectionMarquee { .. })), "no marquee");
 }
 
 /// A Shift-press on a selected object's centre point moves the selection too, held to 45° steps,
@@ -3102,7 +3126,7 @@ fn a_ruler_guide_under_the_centre_point_keeps_the_pointer() {
     assert!(hit_center(&c, centre, c.point_tol()).is_some());
     let mut t = SelectionTool::default();
     let cursor = t.cursor(&c, centre, Mods::default());
-    assert_ne!(cursor, Cursor::Move, "the guide's cursor, not the move arrow");
+    assert_ne!(cursor, Cursor::SelectionMove, "the guide's cursor, not the move arrow");
     let down = t.pointer(&c, &ev(PointerKind::Down, centre.x, centre.y));
     let drag = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 150.0));
     assert!(drag.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "guide.move")), "the guide drags: {down:?} {drag:?}");
@@ -3177,7 +3201,7 @@ fn a_press_on_a_selected_member_of_a_group_moves_the_selected_members() {
         s.set(picked.iter().copied());
         let c = cx(&d, &s, &p);
         let mut t = SelectionTool::default();
-        assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::Move, "{picked:?}");
+        assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::SelectionMove, "{picked:?}");
         let down = t.pointer(&c, &ev(PointerKind::Down, 125.0, 125.0));
         assert!(!is_select(&down), "{picked:?}: {down:?}");
         let drag = t.pointer(&c, &ev(PointerKind::Drag, 145.0, 125.0));
@@ -3218,7 +3242,7 @@ fn a_press_on_a_selected_member_of_a_group_moves_the_selected_members() {
     s.anchors.insert(a, [(0, 0), (0, 1), (0, 2), (0, 3)].into_iter().collect());
     let c = cx(&d, &s, &p);
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::Move, "every anchor");
+    assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::SelectionMove, "every anchor");
     let down = t.pointer(&c, &ev(PointerKind::Down, 125.0, 125.0));
     assert!(!is_select(&down), "every anchor: {down:?}");
 }

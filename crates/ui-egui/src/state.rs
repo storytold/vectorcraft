@@ -410,6 +410,9 @@ pub struct ViewFlags {
     /// Preview Color.
     #[serde(default)]
     pub live_paint_gaps: bool,
+    /// View → Show/Hide Curvature Comb: draw the curvature comb of the selected paths.
+    #[serde(default)]
+    pub curvature_comb: bool,
     /// Type → Show Hidden Characters.
     pub hidden_chars: bool,
     /// Edit › Spelling › Auto Spell Check: a red underline under the words of the type its
@@ -443,6 +446,7 @@ impl Default for ViewFlags {
             text_threads: true,
             gradient_annotator: true,
             live_paint_gaps: false,
+            curvature_comb: false,
             hidden_chars: false,
             auto_spell_check: false,
             templates: true,
@@ -490,6 +494,15 @@ pub struct ContextSpelling {
     pub suggestions: Vec<String>,
 }
 
+/// The main window as saved in the UI preferences through 0.24.1. Positions are desktop pixels.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct LegacyWindow {
+    pub pos: Option<[i32; 2]>,
+    pub size: [f32; 2],
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 /// Two states are equal when they save the same: the settings store writes only a changed saved form,
 /// and the panels' session state is no change to save.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -500,6 +513,9 @@ pub struct UiState {
     /// it is never written back.
     #[serde(rename = "language", skip_serializing)]
     pub legacy_language: Option<String>,
+    /// Used until the shared window store has recorded the main window.
+    #[serde(rename = "window", skip_serializing)]
+    pub legacy_window: Option<LegacyWindow>,
     pub brightness: Brightness,
     /// The panel arrangement: docks, floating windows, closed panels and where each goes back. One
     /// `Arc` the dock area keeps across frames; writers change it through `Arc::make_mut`.
@@ -712,14 +728,36 @@ pub struct UiState {
     /// later can tell whether the line it started with is still the latest one. Not saved.
     #[serde(skip)]
     pub status_sets: u64,
+    /// How many batches of a script's print jobs the desktop's worker has failed to send, so that a
+    /// batch sent later can tell a failure from before it was submitted from one since. Not saved.
+    #[serde(skip)]
+    pub script_print_failures: u64,
+    /// The status bar's hover-note indexes for those failures, each with its count in
+    /// `script_print_failures`, while those notes are kept. Not saved.
+    #[serde(skip)]
+    pub script_print_failure_notes: Vec<(u64, usize)>,
+    /// The sent batch's note that heads the status bar's hover notes, so the next sent batch
+    /// replaces it instead of adding another. Not saved.
+    #[serde(skip)]
+    pub script_print_receipt: Option<String>,
     /// The Replace Font request behind the status bar's warning ([`ReplaceFontWarning`]). Not saved.
     #[serde(skip)]
     pub replace_font_warning: Option<ReplaceFontWarning>,
+    /// The warning a live control's last preview put in the status bar ([`crate::panels::live_run`]):
+    /// the command previewed, [`Self::status_sets`] after the warning was shown, and its text. A later
+    /// preview of the same command without a warning clears it while the status line still holds it.
+    /// Not saved.
+    #[serde(skip)]
+    pub live_warning: Option<(String, u64, String)>,
     /// The last Find and Replace search ([`crate::dialogs::find_replace`]): the dialog's Find and
     /// Replace With text, its options and the place the search reached (the walk, `found`), which
     /// Edit › Find Next goes on from while the dialog is closed. Not saved.
     #[serde(skip)]
     pub last_find: Option<serde_json::Value>,
+    /// The open Find and Replace dialog's `action` field, the button `ui.dialog.confirm` presses
+    /// ([`crate::dialogs::find_replace::dialog_method`]); `None` is `find`. Not saved.
+    #[serde(skip)]
+    pub find_action: Option<String>,
     /// The notes of the last open that gave any, or of the last save or export, with the status
     /// text that names the first of them: hovering that text lists them when there are several.
     /// Not saved.
@@ -735,6 +773,9 @@ pub struct UiState {
     /// as they are ([`crate::plugin_runs::show_notice`]). Not saved.
     #[serde(skip)]
     pub status_kept: Option<(String, String, String)>,
+    /// The status and structured plug-in event failure translated when shown. Not saved.
+    #[serde(skip)]
+    pub status_plugin_event: Option<(String, vectorcraft_engine::plugin_events::Notice)>,
     pub palette_open: bool,
     pub palette_query: String,
     /// Set when the palette's shortcut, its command or the search icon opens or closes the palette,
@@ -1448,6 +1489,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             legacy_language: None,
+            legacy_window: None,
             brightness: Brightness::MediumDark,
             dock_workspace: std::sync::Arc::new(crate::panel_docking::default_workspace(&[])),
             tools_last_used: Default::default(),
@@ -1512,11 +1554,17 @@ impl Default for UiState {
             touch_drawing_tool: None,
             status: String::new(),
             status_sets: 0,
+            script_print_failures: 0,
+            script_print_failure_notes: Vec::new(),
+            script_print_receipt: None,
             replace_font_warning: None,
+            live_warning: None,
             last_find: None,
+            find_action: None,
             status_notes: None,
             startup_notes: Vec::new(),
             status_kept: None,
+            status_plugin_event: None,
             palette_open: false,
             palette_query: String::new(),
             palette_toggled: false,

@@ -266,6 +266,52 @@ fn a_color_with_an_alpha_part_is_refused() {
     s.execute("object.rasterize", &json!({"ppi": 72, "background": "#ff0000"})).unwrap();
 }
 
+/// A color param with a component too large to store (past `f32::MAX`, which would be stored as an
+/// infinity) is refused and changes nothing, in every form a color is given in: CMYK, `[r, g, b]`,
+/// Gray, Lab and a color object. The ends of each range still set the color.
+#[test]
+fn a_color_with_a_component_too_large_to_store_is_refused() {
+    let mut s = session();
+    let id = rect(&mut s);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for bad in [
+        json!({"c": f64::MAX, "m": 0, "y": 0, "k": 0}),
+        json!({"c": 0, "m": 0, "y": 0, "k": 1e308}),
+        json!([1e300, 0, 0]),
+        json!([0, 0, -1e300]),
+        json!({"gray": 1e300}),
+        json!({"l": 1e300, "a": 0, "b": 0}),
+        json!({"l": 50, "a": 0, "b": -1e300}),
+        json!({"model": "rgb", "r": 1e300, "g": 0, "b": 0}),
+        json!({"model": "cmyk", "c": 0, "m": 1e300, "y": 0, "k": 0}),
+    ] {
+        for (cmd, p) in [
+            ("artboard.setProps", json!({"index": 0, "color": bad})),
+            ("artboard.new", json!({"color": bad})),
+            ("paint.setFill", json!({"ids": [id.0], "color": bad})),
+            ("paint.setStroke", json!({"ids": [id.0], "color": bad})),
+            ("swatch.new", json!({"name": "Far", "color": bad})),
+            ("swatch.new", json!({"colors": ["#00ff00", bad]})),
+            ("text.create", json!({"x": 10, "y": 10, "text": "a", "color": bad})),
+        ] {
+            assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
+        }
+    }
+    assert_eq!(*s.doc().unwrap().doc, *before, "a color too large to store changes nothing");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "and records no undo step");
+    let fill = |s: &Session| node(s, id).appearance.fill_paint().color();
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(fill(&s), Some(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": [1, 0, 0]})).unwrap();
+    assert_eq!(fill(&s).map(|c| c.to_hex()).as_deref(), Some("#ff0000"));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"gray": 100}})).unwrap();
+    assert_eq!(fill(&s), Some(Color::gray(1.0)));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"l": 100, "a": -128, "b": 127}})).unwrap();
+    assert_eq!(fill(&s), Some(Color::lab(100.0, -128.0, 127.0)));
+}
+
 /// The native format writes an artboard's background color and reads it back. An artboard without
 /// one is written as before, with no `color` key.
 #[test]

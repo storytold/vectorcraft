@@ -9,7 +9,8 @@
 //! The dialog's fields, as `ui.dialog.set` reads and writes them, are `file.new`'s params
 //! (`name` is the document's name, `width`, `height` (pt), `units`, `artboards`, `artboardLayout`,
 //! `bleed`, `backgroundContents`, `colorMode`, `rasterEffectsPpi`, `previewMode`,
-//! `alignNewObjectsToPixelGrid`, `profile`), plus `basedOn`, the preset the fields were filled from.
+//! `alignNewObjectsToPixelGrid`, `profile`), plus `basedOn`, the preset the fields were filled from, and
+//! `basedOnUnits`, the units of that preset or Recent entry (null when the fields were edited).
 //! The dialog opens in Preferences › Units › General, also on a Recent entry made in other units
 //! (one in pixels, or a saved preset in the units it was saved in, keeps its units); units chosen in
 //! the Units list or set with `ui.dialog.set` stay when a card is picked.
@@ -18,7 +19,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
-use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, RASTER_PPI};
+use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
 use craft::behavior::{ColumnWidth, IconId};
 use craft::ui::buttons::Button;
@@ -34,7 +35,7 @@ use craft::ui::patterns::form_dialogs::{
 use craft::ui::patterns::presets::{GroupPath, NamedPresetEvent, PresetLibrary};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
-use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind};
+use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind, WordRows};
 use craft::ui::sections::Section;
 use craft::ui::style::TypeRole;
 use craft::ui::text::{LinkMode, LinkedWords, NumberField, follow_equal, link_toggle};
@@ -96,9 +97,14 @@ pub(crate) struct VcNewDocument {
     /// The orientation automation set, which [`DocumentSettings::note_set`] turns the page to: read back from the
     /// fields, the width and height carry the orientation, so the one listed with them is not applied.
     turn: Option<Value>,
+    /// The units of the card or Recent entry the settings were filled from, which can differ from the units shown:
+    /// Recent keeps one entry per size and units, so these tell two entries of one size apart. None once a field
+    /// other than the units or the orientation was edited in Preset Details.
+    entry_units: Option<Unit>,
 }
 
-/// The same document whatever orientation a set asked for: `turn` is spent by the set that gave it.
+/// The same document whatever orientation a set asked for: `turn` is spent by the set that gave it, and
+/// `entry_units` only says which card the settings came from.
 impl PartialEq for VcNewDocument {
     fn eq(&self, other: &Self) -> bool {
         (&self.title, &self.settings) == (&other.title, &other.settings)
@@ -108,7 +114,7 @@ impl PartialEq for VcNewDocument {
 impl VcNewDocument {
     /// `settings` as they are, with an empty document name (a card's value).
     fn of(settings: DocSettings) -> Self {
-        Self { title: String::new(), settings, turn: None }
+        Self { title: String::new(), settings, turn: None, entry_units: None }
     }
 
     /// The fields as `ui.dialog.set` and `file.new` name them.
@@ -117,6 +123,7 @@ impl VcNewDocument {
         if let Value::Object(m) = &mut v {
             m.insert("name".into(), json!(self.title));
             m.insert("basedOn".into(), json!(self.settings.name));
+            m.insert("basedOnUnits".into(), json!(self.entry_units.map(Unit::label)));
         }
         v
     }
@@ -134,7 +141,11 @@ impl VcNewDocument {
         let mut settings = read(&sizes)?;
         settings.name = value.get("basedOn").and_then(Value::as_str).unwrap_or(CUSTOM).to_owned();
         let title = value.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
-        Ok(Self { title, settings, turn })
+        let entry_units = match value.get("basedOnUnits") {
+            None | Some(Value::Null) => None,
+            Some(u) => Some(u.as_str().and_then(Unit::named).ok_or_else(|| format!("basedOnUnits: unknown units `{u}`"))?),
+        };
+        Ok(Self { title, settings, turn, entry_units })
     }
 }
 
@@ -155,8 +166,8 @@ impl<'de> Deserialize<'de> for VcNewDocument {
 pub(crate) struct Setup {
     /// The name of the next untitled document.
     untitled: String,
-    /// The New Document profiles, each with whether it was edited.
-    profiles: Vec<(&'static str, bool)>,
+    /// The New Document profiles, each with what is at its file.
+    profiles: Vec<(&'static str, ProfileFile)>,
     /// Whether profiles can be edited (the web build and runs without preferences have no folder).
     has_profile_folder: bool,
     /// Numbers Without Units Are Points.
@@ -168,7 +179,7 @@ impl Setup {
     fn of(app: &VectorcraftApp) -> Self {
         Self {
             untitled: app.session.peek_untitled().to_string(),
-            profiles: newdoc::profile_names().map(|name| (name, app.session.new_doc_profile_customized(name))).collect(),
+            profiles: newdoc::profile_names().map(|name| (name, app.session.new_doc_profile_file(name))).collect(),
             has_profile_folder: app.session.new_doc_profile_dir().is_some(),
             bare_points: app.session.prefs.numbers_without_units_are_points,
         }
@@ -245,8 +256,10 @@ impl DocumentSettings for VcNewDocument {
             .map(|recent| {
                 let s = &recent.settings;
                 // The entry the fields were filled from shows the units chosen in Preset Details, which
-                // the new document will have (#2078); the others keep their own.
-                let chosen = (s.name.as_str(), s.width, s.height) == (now.name.as_str(), now.width, now.height);
+                // the new document will have (#2078); the others keep their own. Two entries of one size
+                // differ in their units, so only the one in the units the fields came from is that entry.
+                let from = cx.values.entry_units.unwrap_or(now.units);
+                let chosen = (s.name.as_str(), s.width, s.height, s.units) == (now.name.as_str(), now.width, now.height, from);
                 let shown = DocSettings { units: if chosen { now.units } else { s.units }, ..s.clone() };
                 DocumentCard::new(text(preset_name(&s.name)), shown.size_label(), recent.clone(), CardSource::Recent)
             })
@@ -262,6 +275,7 @@ impl DocumentSettings for VcNewDocument {
     fn apply_card(&mut self, card: &DocumentCard<Self>, _setup: &Setup, memory: &mut Memory) {
         let units = self.settings.units;
         self.settings = card.settings.settings.clone();
+        self.entry_units = Some(self.settings.units);
         if memory.units_chosen {
             self.settings.units = units;
         }
@@ -352,11 +366,11 @@ impl DocumentSettings for VcNewDocument {
 
         Section::new(text(tl!("Advanced Options"))).initially_open(false).show(ui, |ui, _| advanced(ui, s));
 
-        // The two buttons across the column, one above the other.
+        // The two buttons side by side, each as wide as its words.
         let (mut more, mut manage) = (None, None);
-        Stack::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
-            more = Some(Button::new(text(tl!("More Settings"))).id_salt("more-settings").sizing(Sizing::FillWidth).show(ui));
-            manage = Some(Button::new(text(tl!("Manage Profiles"))).id_salt("manage-profiles").sizing(Sizing::FillWidth).show(ui));
+        Row::new().gap(Gap::Item).show(ui, |ui, _| {
+            more = Some(Button::new(text(tl!("More Settings"))).id_salt("more-settings").sizing(Sizing::Content).show(ui));
+            manage = Some(Button::new(text(tl!("Manage Profiles"))).id_salt("manage-profiles").sizing(Sizing::Content).show(ui));
         });
         if let Some(more) = &more {
             let mut more_open = memory.more_open != clicked(more);
@@ -377,6 +391,7 @@ impl DocumentSettings for VcNewDocument {
         after.units = before.units;
         if !turned && after != before {
             values.settings.name = CUSTOM.into();
+            values.entry_units = None;
             cx.drop_card();
         }
         if let Some(o) = picked {
@@ -401,7 +416,7 @@ fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Opti
         std::mem::swap(&mut s.width, &mut s.height);
     }
     let line = s.size_label();
-    let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None };
+    let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None, entry_units: None };
     DocumentCard::new(text(preset_name(&preset.name)), line, value, CardSource::preset(None))
 }
 
@@ -535,8 +550,12 @@ fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
         }
     });
     Field::new(effects.clone()).show(ui, |ui, _| {
-        let current = s.raster_effects_ppi.clamp(1.0, 2400.0).round() as u32;
-        if let Some(v) = Select::new(effects.clone(), Bind::given(current), &ppi).show(ui).events.committed().copied() {
+        // A resolution none of the entries is (a saved preset's 144 ppi) shows as its own value, under the entry value 0.
+        let current = RASTER_PPI.iter().find(|(v, _)| *v == s.raster_effects_ppi).map_or(0, |(v, _)| *v as u32);
+        let shown = (s.raster_effects_ppi * 100.0).round() / 100.0;
+        let unlisted = text(&crate::i18n::fmt(tl!("{n} ppi"), &[("n", &shown.to_string())]));
+        let select = Select::new(effects.clone(), Bind::given(current), &ppi).unlisted_label(unlisted);
+        if let Some(v) = select.show(ui).events.committed().copied() {
             s.raster_effects_ppi = f64::from(v);
         }
     });
@@ -583,19 +602,24 @@ fn more_settings_rows(ui: &mut egui::Ui, s: &mut DocSettings, lengths: LengthUni
         let shown = f64::from(shown_columns(s));
         let field = NumberField::new(columns.clone(), Bind::given(Some(shown))).range(1.0..=n).step(1.0).commit_decimals(0).enabled(several && grid);
         if let Some(v) = field.show(ui).edit.events.committed().copied().flatten().filter(|v| v.is_finite()) {
-            // A column count replaces a preset's rows.
-            s.columns = v.round().clamp(1.0, n) as u32;
-            s.rows = 0;
+            set_columns(s, v.round().clamp(1.0, n) as u32);
         }
     });
 }
 
 /// The columns More Settings shows: for a grid by column made with `file.new`'s `rows`, the columns
 /// those rows give the current number of artboards, as `file.new` lays them out; otherwise the
-/// stored count. At most one for each artboard.
+/// stored count, where a stored 0 shows the columns `file.new` lays out for the layout. At most
+/// one for each artboard.
 fn shown_columns(s: &DocSettings) -> u32 {
     let n = s.artboards.max(1);
-    if s.layout == ArtboardLayout::GridByColumn && s.rows > 0 { u32::try_from(s.grid_columns()).unwrap_or(n) } else { s.columns.max(1).min(n) }
+    if s.layout == ArtboardLayout::GridByColumn && s.rows > 0 {
+        u32::try_from(s.grid_columns()).unwrap_or(n)
+    } else if s.columns == 0 {
+        u32::try_from(s.grid_columns()).unwrap_or(n).clamp(1, n)
+    } else {
+        s.columns.min(n)
+    }
 }
 
 /// Chooses a layout in More Settings. Another layout replaces a preset's rows and keeps the column
@@ -611,6 +635,15 @@ fn choose_layout(s: &mut DocSettings, l: ArtboardLayout) {
     s.layout = l;
 }
 
+/// A column count entered in More Settings replaces the rows of a preset made with `file.new`'s
+/// `rows`; the same count as shown changes nothing.
+fn set_columns(s: &mut DocSettings, columns: u32) {
+    if columns != shown_columns(s) {
+        s.columns = columns;
+        s.rows = 0;
+    }
+}
+
 /// Manage Profiles' pop-up: a row per New Document profile with Edit, which opens the profile as a
 /// document, and Reset, which brings back the shipped profile. The button pressed is put in `action`.
 fn manage_profiles(ui: &mut egui::Ui, setup: &Setup, action: &mut Option<String>) {
@@ -618,12 +651,22 @@ fn manage_profiles(ui: &mut egui::Ui, setup: &Setup, action: &mut Option<String>
         Text::new(text(tl!("NEW DOCUMENT PROFILES"))).role(TypeRole::SectionCaption).shade(Shade::Muted).show(ui);
         // The names in one column and the Edit and Reset buttons in columns of their own, so the buttons line up.
         Grid::new(&PROFILE_COLUMNS).gap(Gap::Item).show(ui, |ui, _| {
-            for (name, customized) in &setup.profiles {
-                Text::new(text(tl!(name))).id_salt(("profile", name)).show(ui);
-                if clicked(&Button::new(text(tl!("Edit"))).id_salt(("edit", name)).enabled(setup.has_profile_folder).show(ui)) {
+            for (name, file) in &setup.profiles {
+                // A link or a folder in the profile's place is not read: its name is dimmed and says why, Edit
+                // is off, and Reset removes a link but not a folder.
+                let unusable = matches!(file, ProfileFile::NotPlain | ProfileFile::Folder);
+                let mut shown = Text::new(text(tl!(name))).id_salt(("profile", name));
+                if unusable {
+                    let why = tl!("The profile's file is a link or a folder, so new documents get the default settings");
+                    shown = shown.shade(Shade::Muted).tooltip(text(why));
+                }
+                shown.show(ui);
+                let edit = Button::new(text(tl!("Edit"))).id_salt(("edit", name)).enabled(setup.has_profile_folder && !unusable);
+                if clicked(&edit.show(ui)) {
                     *action = Some(format!("{EDIT_PROFILE}:{name}"));
                 }
-                if clicked(&Button::new(text(tl!("Reset"))).id_salt(("reset", name)).enabled(*customized).show(ui)) {
+                let reset = Button::new(text(tl!("Reset"))).id_salt(("reset", name)).enabled(file.resettable());
+                if clicked(&reset.show(ui)) {
                     *action = Some(format!("{RESET_PROFILE}:{name}"));
                 }
             }
@@ -649,7 +692,8 @@ fn first_settings(app: &VectorcraftApp, category: &str) -> Option<VcNewDocument>
     let as_saved = newdoc::find(&app.session, &first.name).is_some_and(|p| p.units == first.units);
     let own = !category.eq_ignore_ascii_case("Recent") || first.units == Unit::Pixels || as_saved;
     let units = if own { first.units } else { app.session.default_units() };
-    Some(VcNewDocument { title: app.session.peek_untitled().to_string(), settings: DocSettings { units, ..first }, turn: None })
+    let entry_units = Some(first.units);
+    Some(VcNewDocument { title: app.session.peek_untitled().to_string(), settings: DocSettings { units, ..first }, turn: None, entry_units })
 }
 
 /// The settings New Document opens on.
@@ -658,7 +702,16 @@ fn offered(app: &VectorcraftApp) -> VcNewDocument {
         title: app.session.peek_untitled().to_string(),
         settings: DocSettings { units: app.session.default_units(), ..DocSettings::default() },
         turn: None,
+        entry_units: None,
     })
+}
+
+/// The words that name New Document's name field "Document Name" while the dialog is open, for the window's shell to
+/// show its dialogs under. The framework names the field "Name". Temporary: this is removed once the craft-libs pin
+/// includes storytold/craft-libs#5291, which names the field and gives Save Document Preset its save icon.
+pub(crate) fn name_words(app: &VectorcraftApp) -> Option<WordRows> {
+    let open = app.dialogs()?.with(|host| host.is_open::<HostedNewDocument<VcNewDocument>>());
+    open.then(|| WordRows::new().row(craft::i18n::Word::keyed("newDocument.name", "Name"), tl!("Document Name")))
 }
 
 /// Open New Document on the most recent settings (or Letter), named after the next untitled
@@ -677,11 +730,11 @@ pub fn open(app: &mut VectorcraftApp) {
     let mut saved = PresetLibrary::new();
     for preset in &app.session.prefs.new_doc_presets {
         // The engine keeps names the library refuses (an empty one); such a preset is not offered here.
-        saved.add(&GroupPath::root(), &preset.name, VcNewDocument { title: preset.name.clone(), settings: preset.clone(), turn: None }).ok();
+        saved.add(&GroupPath::root(), &preset.name, VcNewDocument { title: preset.name.clone(), ..VcNewDocument::of(preset.clone()) }).ok();
     }
     let recent: Vec<VcNewDocument> = app.session.prefs.recent_new_docs.iter().cloned().map(VcNewDocument::of).collect();
     let mut dialog = HostedNewDocument::<VcNewDocument>::new(&ctx, first, move |options| {
-        NewDocumentDialog::over(Bind::bound(options)).categories(categories.clone()).setup(setup.clone())
+        NewDocumentDialog::over(Bind::bound(options)).categories(categories.clone()).setup(setup.clone()).saved_after_recent(true).recent_items(true)
     })
     .saved(saved)
     .recent(recent);
@@ -980,6 +1033,10 @@ mod tests {
         canceled_detail_number("Height", "150");
     }
     #[test]
+    fn canceled_new_document_artboards_preserve_preset() {
+        canceled_detail_number("Artboards", "3");
+    }
+    #[test]
     fn canceled_new_document_bleed_preserves_preset() {
         canceled_detail_number("Top", "3");
     }
@@ -1014,6 +1071,41 @@ mod tests {
         assert_eq!(fields(&panel.app())["basedOn"], CUSTOM);
         let expected = fields(&panel.app());
         actual_create(&mut panel, &expected);
+    }
+
+    /// A saved preset's Raster Effects resolution that the menu does not list shows as its own value, Create keeps it,
+    /// and a pick from the menu still replaces it.
+    #[test]
+    fn a_saved_presets_unlisted_raster_effects_resolution_shows_and_reaches_the_document() {
+        for (ppi, pick) in [(144.0, false), (144.5, false), (72.4, false), (144.0, true)] {
+            let mut app = app();
+            app.session.prefs.new_doc_presets =
+                vec![DocSettings { name: "Resolution fixture".into(), raster_effects_ppi: ppi, ..DocSettings::default() }];
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1100.0));
+            open(&mut panel.app());
+            set(&panel.app(), "preset", json!("Resolution fixture")).unwrap();
+            panel.frame();
+            panel.frame();
+            panel.click("Advanced Options");
+            let shown = format!("{ppi} ppi");
+            assert_eq!(panel.value_role("Raster Effects", Role::COMBO_BOX).as_deref(), Some(shown.as_str()), "the closed menu reads {ppi} ppi");
+            assert!(panel.painted(&shown).iter().any(|r| r.width() > 0.0), "the closed menu draws {shown}");
+            assert_eq!(fields(&panel.app())["rasterEffectsPpi"], json!(ppi));
+            let mut want = ppi;
+            if pick {
+                panel.click_role("Raster Effects", Role::COMBO_BOX);
+                panel.key(Key::End, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
+                panel.frame();
+                want = 300.0;
+                assert_eq!(panel.value_role("Raster Effects", Role::COMBO_BOX).as_deref(), Some("High (300 ppi)"));
+            }
+            assert_eq!(fields(&panel.app())["rasterEffectsPpi"], json!(want));
+            let expected = fields(&panel.app());
+            actual_create(&mut panel, &expected);
+            assert_eq!(panel.app().session.active().unwrap().doc.raster_effects_ppi, want, "the document takes {want} ppi");
+        }
     }
 
     #[test]
@@ -1084,16 +1176,13 @@ mod tests {
     /// did; before, it showed the words, and Landscape, cut short, ran into Artboards.
     #[test]
     fn orientation_shows_two_page_icons_beside_artboards() {
-        fn texts(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-                _ => {}
-            }
-        }
         let mut app = app();
         open(&mut app);
         let out = laid_out(&mut app);
+        let drawn: Vec<(String, egui::Pos2)> = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), (transform * t.visual_bounding_rect()).center()))
+            .collect();
         let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
         let bounds = |label: &str, role: egui::accesskit::Role| {
             let (_, n) = nodes.iter().find(|(_, n)| n.label() == Some(label) && n.role() == role).unwrap_or_else(|| panic!("no {role:?} {label}"));
@@ -1104,13 +1193,57 @@ mod tests {
         // Artboards follows Landscape on its line, or wraps below it when the column has no room for it.
         assert!(landscape.x1 <= artboards.x0 || landscape.y1 <= artboards.y0, "Landscape {landscape:?} stays clear of Artboards {artboards:?}");
         let group = bounds("Orientation", egui::accesskit::Role::RadioGroup);
-        let mut drawn = Vec::new();
-        out.shapes.iter().for_each(|s| texts(&s.shape, &mut drawn));
         let inside: Vec<_> = drawn
             .iter()
             .filter(|(_, at)| (group.x0..=group.x1).contains(&f64::from(at.x)) && (group.y0..=group.y1).contains(&f64::from(at.y)))
             .collect();
         assert!(inside.is_empty(), "the segments draw icons, not words: {inside:?}");
+    }
+
+    /// Each preset card rests on a tile, a light veil of the scrim over the dialog's surface, with its paper on it, so a
+    /// card that is not selected still stands apart from the dialog.
+    #[test]
+    fn resting_preset_cards_stand_on_a_tile() {
+        use craft::ui::runtime::env::Env;
+        use craft::ui::style::rgba_color;
+        let mut scrim = egui::Color32::TRANSPARENT;
+        let mut theme =
+            crate::testing::ui_context().run_ui(Default::default(), |ui| scrim = rgba_color(Env::of(ui).tokens.tokens().color.surface.scrim));
+        // The test reads the theme; no renderer applies the frame's textures.
+        theme.textures_delta.clear();
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let nodes = out.platform_output.accesskit_update.as_ref().map(|u| u.nodes.clone()).unwrap_or_default();
+        // The Home screen's own document cards stand behind the dialog, and the update lists nodes in no fixed order:
+        // the card is looked for under the dialog only.
+        let by_id: std::collections::HashMap<_, _> = nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let mut in_dialog = Vec::new();
+        let mut stack: Vec<_> = nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Dialog).map(|(id, _)| *id).collect();
+        while let Some(id) = stack.pop() {
+            if let Some(node) = by_id.get(&id) {
+                in_dialog.push(*node);
+                stack.extend(node.children().iter().copied());
+            }
+        }
+        let cards: Vec<_> = in_dialog
+            .iter()
+            .filter(|n| n.role() == egui::accesskit::Role::ListItem && n.label().is_some_and(|l| !l.is_empty()) && n.is_selected() == Some(false))
+            .filter_map(|n| n.bounds())
+            .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+            .collect();
+        assert!(!cards.is_empty(), "a preset card that is not selected");
+        let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
+        let rects: Vec<_> = shapes.iter().filter_map(|shape| if let egui::Shape::Rect(rect) = shape { Some(rect) } else { None }).collect();
+        let veil = |fill: egui::Color32| fill.a() > 0 && fill.a() < scrim.a() && fill.to_opaque() == scrim.to_opaque();
+        for card in cards {
+            assert!(
+                rects.iter().any(|rect| veil(rect.fill) && rect.rect.contains_rect(card.shrink(1.0)) && card.expand(1.0).contains_rect(rect.rect)),
+                "a veil of the scrim {scrim:?} covers the resting card {card:?}: {:?}",
+                rects.iter().filter(|rect| card.expand(1.0).contains_rect(rect.rect)).map(|rect| (rect.rect, rect.fill)).collect::<Vec<_>>()
+            );
+            assert!(rects.iter().any(|rect| rect.fill == egui::Color32::WHITE && card.contains_rect(rect.rect)), "the card's paper is on the tile");
+        }
     }
 
     /// Recent shows each entry as it was made: a portrait and a landscape A3 are two documents, and
@@ -1128,6 +1261,38 @@ mod tests {
             let (w, h) = card.settings.page();
             assert!(h >= w, "{} turns portrait", preset.name);
         }
+    }
+
+    /// Recent is headed as the recent documents it lists, and Saved is the second tab, right after Recent; before,
+    /// Recent read "Blank Document Presets (n)" and Saved was the last tab.
+    #[test]
+    fn recent_heads_its_documents_and_saved_follows_it() {
+        use egui::accesskit::Role;
+        let mut app = app();
+        app.run("file.new", json!({"preset": "Letter"})).unwrap();
+        app.run("file.new", json!({"preset": "Web 1920×1080"})).unwrap();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let drawn: Vec<String> = crate::tests_labels::text_shapes(&out).into_iter().map(|(t, _)| t.galley.text().to_uppercase()).collect();
+        assert!(drawn.iter().any(|t| t == "YOUR RECENT ITEMS (2)"), "Recent counts its two documents: {drawn:?}");
+        assert!(!drawn.iter().any(|t| t.starts_with("BLANK DOCUMENT PRESETS")), "Recent is not headed as presets: {drawn:?}");
+        // The Home screen behind the dialog has tabs of its own: only the dialog's are read.
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let by_id: std::collections::HashMap<_, _> = nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let mut stack: Vec<_> = nodes.iter().filter(|(_, n)| n.role() == Role::Dialog).map(|(id, _)| *id).collect();
+        let mut tabs = Vec::new();
+        while let Some(id) = stack.pop() {
+            if let Some(node) = by_id.get(&id) {
+                if let (Role::Tab, Some(label), Some(b)) = (node.role(), node.label(), node.bounds()) {
+                    tabs.push((b.x0, label.to_owned()));
+                }
+                stack.extend(node.children().iter().copied());
+            }
+        }
+        tabs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let order: Vec<&str> = tabs.iter().map(|(_, label)| label.as_str()).collect();
+        assert!(order.len() > 2, "the dialog's tabs: {order:?}");
+        assert_eq!(order[..2], ["Recent", "Saved"], "Saved follows Recent: {order:?}");
     }
 
     #[test]
@@ -1193,6 +1358,60 @@ mod tests {
         }
     }
 
+    /// The rows of Preset Details stand at least the framework's stack gap apart: the Height caption sits that far
+    /// below the Width field, and the Top bleed field that far below Height. Before, the rows were a tight gap apart
+    /// and each caption touched the field above it.
+    #[test]
+    fn preset_details_rows_stand_a_stack_gap_apart() {
+        use craft::ui::contract::Gap;
+        let mut stack = 0.0;
+        let mut theme = crate::testing::ui_context().run_ui(Default::default(), |ui| stack = Gap::Stack.points(ui));
+        theme.textures_delta.clear();
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let captions: Vec<(String, egui::Rect)> = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+            .collect();
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let field = |label: &str| {
+            let (_, n) = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) && n.role() == egui::accesskit::Role::SpinButton)
+                .unwrap_or_else(|| panic!("no field {label}"));
+            n.bounds().expect("bounds")
+        };
+        let (width, height, top) = (field("Width"), field("Height"), field("Top"));
+        let caption_below = |text: &str, y: f64| {
+            captions.iter().filter(|(t, r)| t == text && f64::from(r.top()) >= y - 1.0).map(|(_, r)| f64::from(r.top())).fold(f64::INFINITY, f64::min)
+        };
+        let height_caption = caption_below("Height", width.y1);
+        assert!(height_caption.is_finite(), "no Height caption stands below the Width field {width:?}");
+        let gap = height_caption - width.y1;
+        assert!(gap + 0.5 >= f64::from(stack), "the Height caption stands {gap} below Width, at least the stack gap {stack}");
+        let bleed_caption = caption_below("Bleed", height.y1);
+        assert!(bleed_caption < top.y0, "Bleed's caption {bleed_caption} stands above its Top field {top:?}");
+        let gap = bleed_caption - height.y1;
+        assert!(gap + 0.5 >= f64::from(stack), "the Bleed caption stands {gap} below Height, at least the stack gap {stack}");
+    }
+
+    /// More Settings and Manage Profiles stand side by side, each as wide as its words, not across the whole column.
+    #[test]
+    fn more_settings_and_manage_profiles_stand_in_a_row() {
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let bounds = |label: &str, role: egui::accesskit::Role| {
+            let (_, n) = nodes.iter().find(|(_, n)| n.label() == Some(label) && n.role() == role).unwrap_or_else(|| panic!("no {role:?} {label}"));
+            n.bounds().expect("bounds")
+        };
+        let more = bounds("More Settings", egui::accesskit::Role::Button);
+        let manage = bounds("Manage Profiles", egui::accesskit::Role::Button);
+        assert!(more.x1 <= manage.x0 && (more.y0 - manage.y0).abs() < 1.0, "Manage Profiles {manage:?} follows More Settings {more:?} on its line");
+    }
+
     /// More Settings edits only the artboard layout, spacing and columns, and creates nothing.
     #[test]
     fn more_settings_is_a_popup_holding_only_the_artboard_layout() {
@@ -1205,6 +1424,33 @@ mod tests {
         let ctx = ctx(&app);
         crate::dialogs::host::pump(&mut app, &ctx);
         assert!(app.session.documents().is_empty(), "no document was made");
+    }
+
+    /// A new column count replaces a preset's rows; the count already shown changes nothing.
+    #[test]
+    fn a_new_column_count_replaces_a_presets_rows() {
+        let rows = DocSettings { artboards: 9, layout: ArtboardLayout::GridByColumn, columns: 2, rows: 4, ..DocSettings::default() };
+        let mut s = rows.clone();
+        set_columns(&mut s, 3);
+        assert_eq!(s, rows, "3 is what the rows show");
+        set_columns(&mut s, 2);
+        assert_eq!((s.layout, s.columns, s.rows), (ArtboardLayout::GridByColumn, 2, 0));
+        assert_eq!(s.grid_columns(), 2);
+    }
+
+    /// A stored column count of 0 shows the one row of all the artboards that `file.new` lays out, so
+    /// entering 1 is stored and the same count as the row changes nothing.
+    #[test]
+    fn a_column_count_without_rows_is_stored() {
+        let mut s = DocSettings { artboards: 4, layout: ArtboardLayout::GridByRow, columns: 0, rows: 0, ..DocSettings::default() };
+        assert_eq!(shown_columns(&s), u32::try_from(s.grid_columns()).unwrap_or(0));
+        set_columns(&mut s, 4);
+        assert_eq!((s.columns, s.rows), (0, 0), "4 is what the row shows");
+        set_columns(&mut s, 1);
+        assert_eq!((s.columns, s.rows), (1, 0));
+        assert_eq!(s.grid_columns(), 1);
+        let column = DocSettings { artboards: 4, layout: ArtboardLayout::Column, columns: 0, rows: 0, ..DocSettings::default() };
+        assert_eq!(shown_columns(&column), 1, "the Column layout is one column");
     }
 
     /// The preset keeps the artboard layout, spacing and columns More Settings set (#4893); an empty
@@ -1262,7 +1508,8 @@ mod tests {
         let mut app = app();
         open(&mut app);
         set(&app, "artboards", json!(5)).unwrap();
-        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 3.6, "spacing": 10})).unwrap();
+        assert!(set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 3.6, "spacing": 10})).is_err(), "a fraction is refused");
+        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 4, "spacing": 10})).unwrap();
         assert_eq!(fields(&app)["artboardLayout"]["rows"], json!(4));
         create(&mut app);
         let st = app.session.active().unwrap();
@@ -1353,8 +1600,7 @@ mod tests {
 
         let card = |units| DocumentCard::new("Card", "line", VcNewDocument::of(entry(units)), CardSource::Recent);
         let setup = Setup::default();
-        let mut doc =
-            VcNewDocument { title: "Mine".into(), settings: DocSettings { units: Unit::Millimeters, ..DocSettings::default() }, turn: None };
+        let mut doc = VcNewDocument { title: "Mine".into(), ..VcNewDocument::of(DocSettings { units: Unit::Millimeters, ..DocSettings::default() }) };
         let mut memory = Memory::default();
         doc.apply_card(&card(Unit::Inches), &setup, &mut memory);
         assert_eq!((doc.settings.units, doc.title.as_str()), (Unit::Inches, "Mine"), "a saved preset keeps its own units, the name stays");
@@ -1370,6 +1616,50 @@ mod tests {
         assert_eq!(shown.settings.settings.units, Unit::Millimeters, "the cards follow the chosen units");
     }
 
+    /// Recent keeps an A4 made in pixels and one made in millimeters as two entries. Only the card the fields came
+    /// from shows the units in Preset Details (the newest entry, opened in the general units unless it is in pixels);
+    /// the other card keeps its own units, also after the units are set from outside the dialog.
+    #[test]
+    fn recent_entries_of_one_size_in_two_units_show_two_sizes() {
+        let a4 = newdoc::find(&Session::new(), "A4").unwrap();
+        let entry = |units| DocSettings { units, ..a4.clone() };
+        let label = |units| entry(units).size_label();
+        let count = |panel: &Panel, units| panel.painted(&label(units)).len();
+        let opened = |newest, older| {
+            let mut app = app();
+            general_units(&mut app, "Points");
+            app.session.prefs.recent_new_docs = vec![entry(newest), entry(older)];
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1100.0));
+            open(&mut panel.app());
+            panel
+        };
+        for (newest, older, shown) in [(Unit::Pixels, Unit::Millimeters, Unit::Pixels), (Unit::Millimeters, Unit::Pixels, Unit::Points)] {
+            let mut panel = opened(newest, older);
+            panel.frame();
+            panel.frame();
+            assert_eq!(fields(&panel.app())["units"], json!(shown.label()));
+            assert_eq!(fields(&panel.app())["basedOnUnits"], json!(newest.label()));
+            assert_eq!(count(&panel, shown), 1, "the newest entry shows the units of the fields: {:?}", panel.texts());
+            assert_eq!(count(&panel, older), 1, "the older entry keeps its own units: {:?}", panel.texts());
+
+            set(&panel.app(), "units", json!("Inches")).unwrap();
+            panel.frame();
+            assert_eq!(count(&panel, Unit::Inches), 1, "the chosen units reach the newest entry only: {:?}", panel.texts());
+            assert_eq!(count(&panel, older), 1, "the older entry still keeps its own units: {:?}", panel.texts());
+
+            // The same set before the dialog's first frame.
+            let mut panel = opened(newest, older);
+            set(&panel.app(), "units", json!("Inches")).unwrap();
+            panel.frame();
+            panel.frame();
+            assert_eq!(count(&panel, Unit::Inches), 1, "a set before the first frame reaches the newest entry: {:?}", panel.texts());
+            assert_eq!(count(&panel, older), 1, "and leaves the older entry in its own units: {:?}", panel.texts());
+        }
+        let panel = opened(Unit::Pixels, Unit::Millimeters);
+        assert!(set(&panel.app(), "basedOnUnits", json!("Furlongs")).is_err(), "unknown units are refused");
+    }
+
     /// Edit opens a profile as a document and closes the dialog, Reset does not; the rows list every
     /// profile and say which were edited.
     #[test]
@@ -1382,11 +1672,11 @@ mod tests {
         let setup = Setup::of(&app);
         assert!(setup.has_profile_folder);
         assert_eq!(setup.profiles.len(), newdoc::profile_names().count());
-        assert!(setup.profiles.iter().all(|(_, customized)| !customized));
+        assert!(setup.profiles.iter().all(|(_, file)| *file == ProfileFile::None));
         assert!(profile_action(&mut app, "profile.edit:Print"), "Edit closes the dialog");
         assert_eq!(app.session.active().unwrap().doc.title, "Print");
         assert!(dir.join("Print.vectorcraft").is_file());
-        assert!(Setup::of(&app).profiles.iter().any(|(name, customized)| *name == "Print" && *customized));
+        assert!(Setup::of(&app).profiles.iter().any(|(name, file)| *name == "Print" && *file == ProfileFile::Plain));
         assert!(!profile_action(&mut app, "profile.reset:Print"), "Reset leaves the dialog open");
         assert!(!dir.join("Print.vectorcraft").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1466,6 +1756,16 @@ mod tests {
     /// The bounds of the node named `name` in `role`.
     fn node(nodes: &[(egui::accesskit::Role, String, egui::accesskit::Rect)], name: &str, role: egui::accesskit::Role) -> egui::accesskit::Rect {
         nodes.iter().find(|(r, n, _)| *r == role && n == name).map(|(_, _, b)| *b).unwrap_or_else(|| panic!("no {role:?} {name}"))
+    }
+
+    /// The name field is named Document Name; before, screen readers read it as plain Name.
+    #[test]
+    fn new_document_names_its_name_field_document_name() {
+        use egui::accesskit::Role;
+        let nodes = dialog_nodes(1280.0, 900.0);
+        let field = |name: &str| nodes.iter().any(|(role, label, _)| *role == Role::TextInput && label == name);
+        assert!(field("Document Name"), "a text field named Document Name");
+        assert!(!field("Name"), "no text field named plain Name");
     }
 
     /// Every Preset Details label stands above its field, at the field's left edge; before, Width, Height,
@@ -1556,8 +1856,8 @@ mod tests {
         }
     }
 
-    /// In small windows Height and Artboards share a row, Orientation's two buttons stand side by side under them, and
-    /// the Bleed fields form two rows of two, Top and Bottom above Left and Right, with the link button after Right;
+    /// In small windows Height and Artboards share a row, Orientation's two buttons stand side by side, and the Bleed
+    /// fields stand in one row, or in two rows of two when the column is narrow, with the link button after Right;
     /// before, at 800 by 600 Orientation's buttons stood one above the other between Height and Artboards.
     #[test]
     fn new_document_details_stay_in_rows_in_small_windows() {
@@ -1572,11 +1872,11 @@ mod tests {
             assert!(h.y0 == a.y0 && h.x1 <= a.x0, "{at}: Height {h:?} and Artboards {a:?} share a row");
             assert!(a.y1 <= portrait.y0 || landscape.x1 <= a.x0, "{at}: Orientation {landscape:?} stays clear of Artboards {a:?}");
             let [top, bottom, left, right] = ["Top", "Bottom", "Left", "Right"].map(|side| node(&nodes, side, Role::SpinButton));
-            assert!(top.y0 == bottom.y0 && left.y0 == right.y0 && top.y1 <= left.y0, "{at}: two Bleed rows: {top:?} {bottom:?} {left:?} {right:?}");
-            assert!(
-                top.x0 == left.x0 && bottom.x0 == right.x0 && top.x1 <= bottom.x0,
-                "{at}: two Bleed columns: {top:?} {bottom:?} {left:?} {right:?}"
-            );
+            // A column wide enough holds the four fields in one row; a narrower one, in two rows of two.
+            let one_row = [bottom, left, right].iter().all(|f| f.y0 == top.y0) && top.x1 <= bottom.x0 && bottom.x1 <= left.x0 && left.x1 <= right.x0;
+            let two_rows = top.y0 == bottom.y0 && left.y0 == right.y0 && top.y1 <= left.y0 && top.x0 == left.x0 && bottom.x0 == right.x0;
+            let two_rows = two_rows && top.x1 <= bottom.x0 && left.x1 <= right.x0;
+            assert!(one_row || two_rows, "{at}: the Bleed fields stand in one row or two: {top:?} {bottom:?} {left:?} {right:?}");
             let link = node(&nodes, "Make all settings the same", Role::Button);
             assert!(right.x1 <= link.x0 && link.x1 <= dialog.x1, "{at}: the link button {link:?} follows Right {right:?} inside {dialog:?}");
         }

@@ -204,7 +204,8 @@ struct Reading {
     path: Vec<Step>,
     function: Rc<str>,
     /// Objects of host classes are read as [`crate::host_ref`] gives them, a `File` as its path under
-    /// [`crate::FILE_REF_KEY`], and a plain object that has either key is refused.
+    /// [`crate::FILE_REF_KEY`], and a plain object that has one of the keys, or
+    /// [`crate::FOLDER_REF_KEY`], is refused.
     hosted: bool,
 }
 
@@ -275,6 +276,7 @@ impl Interp {
         if r.ancestors.len() >= r.limits.depth {
             return Err(self.data_error(r, ErrorType::Range, "is nested too deep"));
         }
+        // A `File` reads as its path ([`crate::FILE_REF_KEY`]).
         if r.hosted
             && let Some(path) = crate::file_classes::file_path(self, id)?
         {
@@ -285,13 +287,16 @@ impl Interp {
             Class::Host(_) if r.hosted => return self.read_host_ref(id, r),
             Class::Host(_) => return Err(self.data_error(r, ErrorType::Type, "is an object of a host class, not plain data")),
             Class::Array { length, .. } => Shape::Array(*length),
-            Class::Ordinary => {
+            Class::Ordinary | Class::FsEntry(_) => {
                 let o = self.object(id)?;
                 if o.props.len() > r.limits.entries {
                     return Err(self.data_error(r, ErrorType::Range, "has too many entries"));
                 }
                 Shape::Plain(o.props.iter().filter(|(_, p)| p.enumerable()).map(|(k, p)| (k.clone(), p.clone())).collect())
             }
+            // A host reads plain data without running script, so a proxy, whose traps are script,
+            // is refused, as is any other object that is not plain data.
+            Class::Proxy(_) => return Err(self.data_error(r, ErrorType::Type, "is a proxy, not plain data")),
             other => {
                 let what = format!("is a {}, not plain data", other.name());
                 return Err(self.data_error(r, ErrorType::Type, &what));
@@ -349,7 +354,7 @@ impl Interp {
             self.use_fuel()?;
             self.charge_reading(r, k.len().saturating_mul(3).saturating_add(8))?;
             let name = String::from_utf16_lossy(&k);
-            if r.hosted && (name == crate::HOST_REF_KEY || name == crate::FILE_REF_KEY) {
+            if r.hosted && (name == crate::HOST_REF_KEY || name == crate::FILE_REF_KEY || name == crate::FOLDER_REF_KEY) {
                 return Err(self.data_error(r, ErrorType::Type, "is not plain data"));
             }
             r.path.push(Step::Name(k));
@@ -372,6 +377,14 @@ impl Interp {
     pub(crate) fn write_data(&mut self, d: Data, depth: usize, frozen: bool) -> JsResult<Value> {
         if depth > self.data_limits.depth {
             return Err(self.throw(ErrorType::Range, "a host value is nested too deep"));
+        }
+        // A host member's `File` or `Folder` ([`crate::file_ref`], [`crate::folder_ref`]).
+        if self.write_hosted
+            && let Data::Object(items) = &d
+            && let [(k, Data::String(path))] = items.as_slice()
+            && (k == crate::FILE_REF_KEY || k == crate::FOLDER_REF_KEY)
+        {
+            return self.write_fs_ref(path, k == crate::FOLDER_REF_KEY);
         }
         Ok(match d {
             Data::Undefined => Value::Undefined,
