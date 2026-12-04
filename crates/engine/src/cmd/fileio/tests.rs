@@ -101,7 +101,7 @@ fn opens_every_readable_format() {
         let mime = &doc.images[&im.key].mime;
         assert_eq!(mime, if name.ends_with("tif") || name.ends_with("bmp") { "image/png" } else { format_for_name(name).unwrap().mime });
     }
-    assert!(s.execute("document.open", &json!({"name": "x.txt", "dataBase64": "aGVsbG8="})).is_err());
+    assert!(s.execute("document.open", &json!({"name": "x.xyz", "dataBase64": "aGVsbG8="})).is_err());
 }
 
 #[test]
@@ -457,12 +457,12 @@ fn open_exts_cover_every_readable_format() {
         assert!(readable_format(e).is_some(), ".{e} in OPEN_EXTS is no readable format");
     }
     let filters: Vec<_> = open_filters().collect();
-    assert_eq!(filters[0], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[0], ("All readable files", &[OPEN_EXTS, TEXT_DOCUMENT_EXTS].concat()[..]));
     assert_eq!(
         filters.len(),
-        13 + FORMATS.iter().filter(|f| f.read).count(),
-        "and swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export presets, composite \
-         fonts, shortcut sets, scripts, plug-ins"
+        16 + FORMATS.iter().filter(|f| f.read).count(),
+        "and text, RTF and Word, swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export \
+         presets, composite fonts, shortcut sets, scripts, plug-ins"
     );
     let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("File › Open has no {label} filter"));
     let styles: &[&str] = &[vectorcraft_doc::style_libs::STYLES_EXT];

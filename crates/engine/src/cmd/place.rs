@@ -193,6 +193,60 @@ fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool) -> Res
     Ok((l, slices))
 }
 
+/// The story of the text, RTF or Word file `name` holding `bytes`, with its format and warnings; a
+/// text file is decoded with the `text` options of `p` (errors of command `cmd`). `None` when the
+/// file is none of these.
+fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(text::Story, &'static Format, Vec<String>)>> {
+    // An Affinity file is recognised by its signature, whatever its name says.
+    if fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str()) && !vectorcraft_affinity::is_affinity(bytes) {
+        let text = text::import(bytes, text::TextOptions::parse(p, cmd)?, cmd)?;
+        return Ok(Some((text::Story::plain(text), &text::FORMAT, vec![])));
+    }
+    // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
+    if rtf::is_rtf(bytes) {
+        return Ok(Some((rtf::import(bytes, cmd)?, &rtf::FORMAT, vec![])));
+    }
+    // A Word document is recognized by its name or by its package's `word/document.xml`.
+    if docx::is_docx(name, bytes) {
+        return Ok(Some((docx::import(bytes, cmd)?, &docx::FORMAT, vec![])));
+    }
+    // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
+    // stream.
+    if doc::is_doc(name, bytes) {
+        let (story, warnings) = doc::import(bytes, cmd)?;
+        return Ok(Some((story, &doc::FORMAT, warnings)));
+    }
+    Ok(None)
+}
+
+/// The size of the document File › Open makes of a text, RTF or Word file: a letter page.
+const TEXT_DOCUMENT: (f64, f64) = (612.0, 792.0);
+
+/// File › Open of the text, RTF or Word file `name` holding `bytes` (`document.open`, whose params
+/// `p` give a text file's `text` options): a new letter-size document whose first layer holds the
+/// file's text as area type, in a frame 36 pt inside the artboard, as File › Place sets it, with
+/// the file's format and warnings. `None` when the file's extension is not one of
+/// [`fileio::TEXT_DOCUMENT_EXTS`], or when its content is none of these files (an Affinity file
+/// named `.txt`).
+pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Option<(Document, &'static Format, Vec<String>)>> {
+    const C: &str = "document.open";
+    if !fileio::TEXT_DOCUMENT_EXTS.contains(&fileio::extension(name).as_str()) {
+        return Ok(None);
+    }
+    let Some((story, format, warnings)) = text_story(name, bytes, p, C)? else { return Ok(None) };
+    if story.plain_text().trim().is_empty() {
+        return Err(bad(C, format!("`{}` has no text to open", fileio::file_name(name))));
+    }
+    let mut d = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
+    let frame = text_frame(d.artboards.first().map(|a| a.rect));
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup))));
+    let node = transformed(node, Affine::translate(frame.origin().to_vec2()));
+    let layer = d.layers.first().map(|l| l.id);
+    d.insert(layer, usize::MAX, node)?;
+    d.title = fileio::file_name(name);
+    Ok(Some((d, format, warnings)))
+}
+
 /// The file `p` names, read into placeable art; a DXF drawing's Fit to Artboard fills `board`
 /// (unless the params name their own box). A PDF/.ai page or an EPS file read from a path is placed
 /// linked with Link when `link_pdf` (false for the queries, which read it embedded). A PSD or PSB
@@ -204,39 +258,11 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
     if let Some(plugin) = fileio::importer::named_for_place(src.name, p, cmd)? {
         return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
     }
-    // An Affinity file is recognised by its signature, whatever its name says.
-    if fileio::TEXT_EXTS.contains(&fileio::extension(src.name).as_str()) && !vectorcraft_affinity::is_affinity(&src.bytes) {
-        let text = text::import(&src.bytes, text::TextOptions::parse(p, cmd)?, cmd)?;
-        if text.trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        let art = Art::Text(text::Story::plain(text));
-        return Ok(Loaded { name, format: &text::FORMAT, art, natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
-    }
-    // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
-    if rtf::is_rtf(&src.bytes) {
-        let story = rtf::import(&src.bytes, cmd)?;
+    if let Some((story, format, warnings)) = text_story(src.name, &src.bytes, p, cmd)? {
         if story.plain_text().trim().is_empty() {
             return Err(bad(cmd, format!("`{name}` has no text to place")));
         }
-        return Ok(Loaded { name, format: &rtf::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
-    }
-    // A Word document is recognized by its name or by its package's `word/document.xml`.
-    if docx::is_docx(src.name, &src.bytes) {
-        let story = docx::import(&src.bytes, cmd)?;
-        if story.plain_text().trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        return Ok(Loaded { name, format: &docx::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
-    }
-    // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
-    // stream.
-    if doc::is_doc(src.name, &src.bytes) {
-        let (story, warnings) = doc::import(&src.bytes, cmd)?;
-        if story.plain_text().trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        return Ok(Loaded { name, format: &doc::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
+        return Ok(Loaded { name, format, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
     }
     let Some(format) = fileio::detect(src.name, &src.bytes) else {
         return match fileio::importer::for_place(src.name) {

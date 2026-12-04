@@ -54,14 +54,15 @@ fn check_extension(cmd: &str, m: &Manifest, name: &str) -> Result<()> {
 
 /// The importer that opens the file `name` holding `bytes` with `document.open`'s params `p`: the
 /// one `importer` names, which must list the file's extension; else, when no built-in format reads
-/// the file, the first installed importer that lists its extension; else `None`.
+/// the file and it is no text, RTF or Word file by its extension, the first installed importer
+/// that lists its extension; else `None`.
 pub(super) fn pick(name: &str, bytes: &[u8], p: &Value) -> Result<Option<Arc<Plugin>>> {
     if let Some(id) = named(p, C)? {
         let plugin = import::named(id).map_err(|e| bad(C, e.to_string()))?;
         check_extension(C, plugin.manifest(), name)?;
         return Ok(Some(plugin));
     }
-    if detect(name, bytes).is_some() {
+    if detect(name, bytes).is_some() || super::TEXT_DOCUMENT_EXTS.contains(&extension(name).as_str()) {
         return Ok(None);
     }
     Ok(import::for_extension(&extension(name)).into_iter().next())
@@ -91,12 +92,12 @@ pub(crate) fn for_place(name: &str) -> Option<Arc<Plugin>> {
 }
 
 /// Whether an importer may read a file of extension `ext` for `mode` when none is named: no
-/// built-in format reads the extension (for Place, as text, RTF or Word either) and an importer
-/// that reads for `mode` lists it.
+/// built-in format reads the extension (nor as text, RTF or Word) and an importer that reads for
+/// `mode` lists it.
 fn importer_reads(ext: &str, mode: Mode) -> bool {
     super::readable_format(ext).is_none()
         && match mode {
-            Mode::Import => !import::for_extension(ext).is_empty(),
+            Mode::Import => !super::TEXT_DOCUMENT_EXTS.contains(&ext) && !import::for_extension(ext).is_empty(),
             Mode::Place => !super::PLACE_EXTS.contains(&ext) && !import::placing(ext).is_empty(),
         }
 }
