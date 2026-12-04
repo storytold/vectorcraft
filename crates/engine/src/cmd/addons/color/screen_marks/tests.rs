@@ -384,6 +384,20 @@ fn marks_copied_with_an_artboard_paste_back_into_their_locked_layer() {
 }
 
 #[test]
+fn marks_copied_from_an_unnamed_marks_layer_paste_back_into_it() {
+    let mut s = session();
+    let r = run(&mut s, json!({}));
+    let layer = NodeId(r["layer"].as_u64().unwrap());
+    let st = s.doc_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).node_mut(layer).unwrap().name = None;
+    s.execute("artboard.copy", &json!({"index": 0, "art": true, "lockedAndHidden": true})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    let marks = |s: &Session| s.doc().unwrap().doc.node(layer).map(|l| (l.locked, l.children().map_or(0, |k| k.len())));
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 2);
+    assert_eq!(marks(&s), Some((true, 2)), "the pasted marks go into the unnamed marks layer, which stays locked");
+}
+
+#[test]
 fn marks_pasted_into_another_document_go_into_its_marks_layer_not_a_layer_of_the_same_name() {
     let mut s = session();
     run(&mut s, json!({}));

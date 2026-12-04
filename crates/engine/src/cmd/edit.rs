@@ -1876,6 +1876,11 @@ fn remembered_layers(d: &Document, sources: &[Option<SourceLayer>], marks: &[boo
         .iter()
         .enumerate()
         .map(|(k, src)| {
+            // A marks group goes into the marks layer even when the layer it was copied from has
+            // no name.
+            if marks.get(k).copied().unwrap_or(false) && src.is_none() {
+                return Ok(Some(marks_layer_target(d)));
+            }
             let Some(src) = src else { return Ok(None) };
             let key = (src, marks.get(k).copied().unwrap_or(false));
             if let Some(r) = found.get(&key) {
@@ -1900,10 +1905,7 @@ fn remembered_layer(d: &Document, src: &SourceLayer, marks: bool, same_doc: bool
     // A marks group goes into the document's marks layer, never into an ordinary layer of the
     // same name.
     if marks {
-        return Ok(match super::addons::screen_marks_layer(d) {
-            Some(l) => Remembered::Layer(l),
-            None => Remembered::Make { parent: None, names: vec![super::addons::SCREEN_MARKS_LAYER.to_string()] },
-        });
+        return Ok(marks_layer_target(d));
     }
     let held = |id: &NodeId| d.node(*id).is_some_and(|n| n.is_layer() && n.name.as_ref() == src.names.last());
     let kept = if same_doc && src.ids.last().is_some_and(held) {
@@ -1927,6 +1929,15 @@ fn remembered_layer(d: &Document, src: &SourceLayer, marks: bool, same_doc: bool
         Some(l) if matched == rest.len() => Remembered::Layer(l),
         parent => Remembered::Make { parent, names: rest[matched..].to_vec() },
     })
+}
+
+/// Where a screen print marks group goes: the document's marks layer, locked or hidden as it is,
+/// or a new top-level marks layer when the document has none.
+fn marks_layer_target(d: &Document) -> Remembered {
+    match super::addons::screen_marks_layer(d) {
+        Some(l) => Remembered::Layer(l),
+        None => Remembered::Make { parent: None, names: vec![super::addons::SCREEN_MARKS_LAYER.to_string()] },
+    }
 }
 
 /// The deepest chain of layers inside `parent` (none: the top level) named `names` one inside the
