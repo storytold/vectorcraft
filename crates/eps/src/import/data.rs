@@ -22,4 +22,4 @@ mod pixels;
 
 pub(crate) use filters::Stream;
 #[cfg(test)]
-pub(crate) use ops::measured;
+pub(crate) use ops::{max_data, measured, with_data_limit};

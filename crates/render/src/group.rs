@@ -209,13 +209,17 @@ impl Renderer {
     pub(crate) fn finish(&mut self, ctx: &mut RenderContext, settings: vello_cpu::RasterizerSettings) -> Pixmap {
         ctx.flush();
         let Some(below) = self.picture.take() else {
-            let mut pm = Pixmap::new(ctx.width(), ctx.height());
+            let mut pm = blank_pixmap(ctx.width(), ctx.height());
             ctx.render_with(&mut pm, &mut self.resources, settings);
+            #[cfg(test)]
+            FINISHED.with(|p| p.set(pm.data().as_ptr() as usize));
             return pm;
         };
         let mut pm = Arc::unwrap_or_clone(below);
         let over = vello_cpu::RasterizerSettings { composite_mode: vello_cpu::CompositeMode::SrcOver, ..settings };
         ctx.render_with(&mut pm, &mut self.resources, over);
+        #[cfg(test)]
+        FINISHED.with(|p| p.set(pm.data().as_ptr() as usize));
         pm
     }
 
@@ -345,10 +349,31 @@ pub(crate) fn draw_pixmap(ctx: &mut RenderContext, pm: Arc<Pixmap>, at: (f64, f6
     ctx.set_transform(Affine::IDENTITY);
 }
 
+/// A transparent `w`×`h` pixmap in zeroed memory, which the allocator can hand out without
+/// writing every byte as [`Pixmap::new`] does.
+pub(crate) fn blank_pixmap(w: u16, h: u16) -> Pixmap {
+    Pixmap::from_parts(bytemuck::zeroed_vec(usize::from(w) * usize::from(h)), w, h)
+}
+
+/// `pm`'s premultiplied RGBA pixels as bytes, in the buffer `pm` held.
+pub(crate) fn into_bytes(pm: Pixmap) -> Vec<u8> {
+    bytes_of(pm.take())
+}
+
+/// `pixels` as bytes: the same allocation when `T` is aligned like a byte, else a copy.
+pub(crate) fn bytes_of<T: bytemuck::Pod>(pixels: Vec<T>) -> Vec<u8> {
+    bytemuck::allocation::try_cast_vec(pixels).unwrap_or_else(|(_, v)| bytemuck::cast_slice(&v).to_vec())
+}
+
 #[cfg(test)]
 thread_local! {
     /// The pixels [`draw_pixmap`] has drawn on this thread.
     pub(crate) static PIXELS_DRAWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The address of the pixel buffer [`Renderer::finish`] last returned on this thread.
+    pub(crate) static FINISHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The addresses of the pixmap the last Effect › Rasterize image on this thread was rendered
+    /// into and of the bytes it was returned in.
+    pub(crate) static RASTERIZE_BUFFERS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The offscreen pixels that groups drawn offscreen may keep alive at once, in frames: deeper

@@ -25,10 +25,15 @@ fn ids_stand_in_for_the_selection() {
         ("object.makePixelPerfect", json!({})),
     ] {
         let (mut s, id) = doc_with_rect();
+        assert!(s.execute(cmd, &params).is_err(), "{cmd}: nothing selected and no ids");
+        let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
         let mut p = params;
         p["ids"] = json!([id]);
         let r = s.execute(cmd, &p);
         assert!(r.is_ok(), "{cmd}: {r:?}");
+        let st = s.doc().unwrap();
+        assert_ne!(st.doc, before, "{cmd}: the object given is changed");
+        assert_eq!(st.history.undo.len(), undo + 1, "{cmd}: one undo step");
     }
 }
 

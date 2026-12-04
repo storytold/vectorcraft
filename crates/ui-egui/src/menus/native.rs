@@ -39,8 +39,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Once per frame, after the UI: bring the native menu up to date. A frame with a click or a key
-/// press reads the menus again, as input may change state the key doesn't list.
+/// Once per frame, after the UI: bring the native menu up to date. A frame with a click away from
+/// the canvas or a key a field or a dialog took reads the menus again, as that input may change
+/// state the key doesn't list ([`last_press`]).
 pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if app.services.native_menu.is_none() {
         return;

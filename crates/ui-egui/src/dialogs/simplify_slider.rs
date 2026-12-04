@@ -122,9 +122,15 @@ impl Strip {
         self.document == app.session.active().map(|doc| (doc.uid, doc.reverts))
     }
 
+    /// Rolls back the edit the strip's preview began, also when its last preview was refused and nothing shows.
+    /// An edit whose preview another command replaced, or that a tool joined after a refused preview, is left as it
+    /// is.
     fn cancel(self, app: &mut VectorcraftApp) {
         if self.in_source(app)
-            && app.session.active().and_then(|doc| doc.interaction.as_ref()?.preview.as_ref()).is_some_and(|(cmd, _)| cmd == self.kind.cmd())
+            && app.session.active().and_then(|doc| doc.interaction.as_ref()).is_some_and(|it| match &it.preview {
+                Some((cmd, _)) => cmd == self.kind.cmd(),
+                None => !app.session.interaction_joined_by_tool(),
+            })
         {
             self.preview.cancel(app);
         }
