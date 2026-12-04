@@ -3313,7 +3313,8 @@ through `$`:
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
-  and delete nothing. `remove()`, the document's `pageItems.removeAll()` and any `textFrames.removeAll()` that
+  and delete nothing. If these checks pass, `remove()` on a tracing's shown, unlocked source image that is not on a
+  locked artboard throws `a tracing's source image cannot leave its tracing` and deletes nothing. `remove()`, the document's `pageItems.removeAll()` and any `textFrames.removeAll()` that
   delete the clipping path of a clip group or clipping layer also release that clipping mask in the same undo step,
   so the object above the clipping path does not become the new clipping path; a deletion that leaves the clipping
   path keeps the mask. When the released group is named `Image Trace` and an image would be left at its bottom, they
