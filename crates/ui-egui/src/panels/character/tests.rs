@@ -546,6 +546,26 @@ fn an_unfinished_character_value_does_not_reach_another_text_range() {
     }
 }
 
+/// While the Type tool edits text, a range dragged over the whole text and Select All select the same
+/// characters, so a value typed with one selected is kept when the other replaces it.
+#[test]
+fn an_unfinished_character_value_survives_select_all_over_the_same_characters() {
+    use crate::tests::panel_harness::Panel;
+    for (panel, draw, _) in character_draws() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Abcd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 4}));
+        let mut p = Panel::new(app, draw);
+        type_unfinished(&mut p, "Tracking");
+        p.app().run("select.all", json!({})).unwrap();
+        finish_typing(&mut p);
+        assert_eq!(run_values(&p.app(), id, |s| s.tracking), [("Abcd".to_string(), 4.0)], "{panel}: Select All keeps 3+");
+    }
+}
+
 /// At a caret the Kerning field sets the pair at the caret, so a value typed there does not reach
 /// the pair at another caret position in the same text, though both pairs have the same kerning.
 #[test]
