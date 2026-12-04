@@ -179,6 +179,8 @@ pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
         && let Some(path) = &st.path
     {
         app.saves.watch.known_now(st.uid, Path::new(path));
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::doc_watch::note_contents(app, st.uid, Path::new(path));
     }
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
