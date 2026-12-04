@@ -785,6 +785,17 @@ mod tests {
         }
     }
 
+    /// A row of patches with as many columns as a mesh keeps is stitched into one mesh; one more
+    /// column is not.
+    #[test]
+    fn a_mesh_with_more_lines_than_are_kept_is_not_stitched() {
+        for (n, kept) in [(MAX_LINES, true), (MAX_LINES + 1, false)] {
+            let r = Grid::new(n, 1).read([n as f64, 1.0]);
+            let at: Vec<(usize, usize)> = (0..n).map(|i| (0, i)).collect();
+            assert_eq!(stitch(&r.cells, &at, 1, n).is_some(), kept, "{n} columns");
+        }
+    }
+
     /// A 2 × 2 mesh comes in as one mesh of 9 shared points, each where the patches put it, with
     /// the colours the separate patches had at every place.
     #[test]

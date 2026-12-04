@@ -1002,6 +1002,31 @@ fn edit_artboards_scales_the_art_with_scale_artwork_with_artboard() {
     assert_eq!((b.x0, b.y0, b.width(), b.height()), (10.0, 40.0, 20.0, 80.0));
 }
 
+/// An unfinished Opacity expression belongs to the object it was typed for: after another object with the same
+/// opacity is selected, the field shows that object's value, and further typing starts a new value instead of
+/// finishing the old expression.
+#[test]
+fn unfinished_opacity_does_not_reach_the_next_selected_object() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 200.0, 20.0, 40.0, 40.0));
+    app.run("transparency.set", json!({"ids": [a, b], "opacity": 50})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let opacity =
+        |panel: &Panel, id: &Value| panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().opacity;
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0)).frame();
+    panel.click_role("Opacity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("20+");
+    panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Opacity", Role::SPIN_BUTTON).as_deref(), Some("50%"), "the field shows the new object's value");
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!((opacity(&panel, &a), opacity(&panel, &b)), (0.5, 0.01), "the typing gives the new object 1%, not 20+1");
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }

@@ -794,6 +794,7 @@ fn a_stroke_face_through_a_fill_wall_is_cut_where_their_depths_meet() {
         illumination: [1.0; 3],
         normal,
         rgb_gradient: None,
+        highlight: None,
         outline: None,
         side: true,
         away: false,
