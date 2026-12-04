@@ -3249,7 +3249,7 @@ through `$`:
   `groupItems` or `compoundPathItems`, throws and deletes nothing when it would delete the clipping path of a group
   or layer that keeps other objects. The document's `pathItems.removeAll()` still deletes the paths of a group that
   is the clipping path when a visible text object that lays out glyphs stays inside that group, because the text then
-  clips. A visible image or placed document inside that group keeps it clipping by its frame too, when the frame encloses an area. Text beside the clipping path in the clipping group does not count. Hidden text, text
+  clips. A visible image or placed document inside that group keeps it clipping by its frame too, when the frame encloses an area. When a live geometry effect, such as an Offset Path inset, leaves no clipping region once the paths are deleted, `removeAll()` throws and deletes nothing. Text beside the clipping path in the clipping group does not count. Hidden text, text
   in a hidden group, blank text without a list marker, area text too short for its first line, and text that a clipping group nested in
   the mask clips do not keep it clipping, so `removeAll()` then throws and deletes nothing. `remove()` on an object that
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
