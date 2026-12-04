@@ -74,7 +74,8 @@ Use `run_command` with these engine commands (the `command_run` alias takes the 
 
 `links.marked` refreshes file status and returns `{on, images: [{id, bounds: [x0, y0,
 x1, y1]}]}` for visible missing linked images and placed documents in the active document.
-A caller whose read folders differ from those the document was opened with gets an answer
+A caller whose read folders do not cover the same files as those the document was opened
+with, and a call made from a script command, gets an answer
 that lists a linked file it cannot read as missing, even when the file exists and the canvas
 shows no marker for it. The markers on the canvas stay as they are.
 When the toggle is off, `images` is empty; `links.list {show: "missing"}` still lists missing
