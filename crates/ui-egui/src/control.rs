@@ -1403,7 +1403,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),
         // Each request runs confined to the window's automation roots ([`VectorcraftApp::run_control`]).
         #[cfg(not(target_arch = "wasm32"))]
-        "agent.folders" => ok(crate::agents::folders(vectorcraft_engine::file_access::current().as_deref())),
+        "agent.folders" => {
+            if !p.is_null() && !p.as_object().is_some_and(|fields| fields.is_empty()) {
+                return err("`agent.folders` takes no parameters");
+            }
+            ok(crate::agents::folders(vectorcraft_engine::file_access::current().as_deref()))
+        }
         "ui.inspect" => ok(inspect(app, ctx)),
         "ui.docking" => ok(crate::panel_docking::inspect(app, ctx)),
         // A request that stops with a panic quoting the status text, after clearing the Color Guide's

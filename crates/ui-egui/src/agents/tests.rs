@@ -114,6 +114,28 @@ fn with_the_switch_off_nothing_listens() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn agent_folders_reaches_the_window_with_unusable_saved_roots() {
+    let base = folders("agent-folders-window");
+    let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(true, true));
+    app.run("prefs.agents", json!({"readRoot": s(base.join("in/a.svg"))})).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    super::sync(&mut app, &ctx);
+    let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
+    let token = std::fs::read_to_string(&connection.token_file).unwrap();
+    let mut client = Some(ControlClient::connect(([127, 0, 0, 1], connection.port).into(), token.trim()).unwrap());
+
+    for params in [json!({}), Value::Null] {
+        let answer = agent_request(&mut app, &mut client, "agent.folders", params).unwrap();
+        assert_eq!(answer.get("read_folder"), Some(&Value::Null), "{answer}");
+        assert_eq!(answer.get("write_folder"), Some(&Value::Null), "{answer}");
+        assert_ne!(answer.get("unrestricted"), Some(&Value::Bool(true)), "{answer}");
+    }
+    let unexpected = agent_request(&mut app, &mut client, "agent.folders", json!({"unexpected": true}));
+    assert!(unexpected.as_ref().is_err_and(|e| e.contains("takes no parameters")), "{unexpected:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 // `prefs.agents` saves the person's settings, refuses unknown keys, and refuses every change from a
 // confined request: agents can't widen their own folders.
 #[test]
