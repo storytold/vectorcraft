@@ -10,9 +10,9 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 pub use craft_dwg::{WORKER_ARG, allow_in_process, use_own_worker};
 
-/// The worker argument after [`WORKER_ARG`] that gives the most seconds the worker runs
+/// The worker argument after [`WORKER_ARG`] that gives its deadline in milliseconds since the UNIX epoch
 /// ([`use_own_worker_for`]).
-const WORKER_SECONDS_ARG: &str = "--dwg-worker-seconds";
+const WORKER_UNTIL_ARG: &str = "--dwg-worker-until";
 
 /// Serve one conversion and return the exit code if this process was started as a worker. A
 /// worker started by [`use_own_worker_for`] exits with code 1 once its time is up, wherever the
@@ -22,25 +22,32 @@ pub fn serve_if_asked() -> Option<i32> {
     if args.next()? != WORKER_ARG {
         return None;
     }
-    if args.next().is_some_and(|a| a == WORKER_SECONDS_ARG)
-        && let Some(seconds) = args.next().and_then(|s| s.to_str()?.parse::<u64>().ok())
+    if args.next().is_some_and(|a| a == WORKER_UNTIL_ARG)
+        && let Some(millis) = args.next().and_then(|s| s.to_str()?.parse::<u64>().ok())
+        && let Some(until) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(millis))
     {
+        if until <= std::time::SystemTime::now() {
+            return Some(1);
+        }
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            std::thread::sleep(until.duration_since(std::time::SystemTime::now()).unwrap_or_default());
             std::process::exit(1);
         });
     }
     craft_dwg::serve_if_asked()
 }
 
-/// [`use_own_worker`], each worker exiting once `limit` (in whole seconds, at least 1) is up, so a
-/// program that ends after `limit` leaves no conversion running. If this program's path can't be
-/// found, the worker setting does not change. Web builds have no worker.
+/// [`use_own_worker`], each worker exiting once `limit` from this call is up (a deadline passed to it
+/// in milliseconds since the UNIX epoch), however late it starts, so a program that ends after
+/// `limit` leaves no conversion running. If this program's path can't be found, or the deadline
+/// can't be written, the worker setting does not change. Web builds have no worker.
 pub fn use_own_worker_for(limit: std::time::Duration) {
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
-    if let Ok(program) = std::env::current_exe() {
-        let seconds = limit.as_secs().max(1).to_string();
-        craft_dwg::worker::use_worker(program, vec![WORKER_ARG.into(), WORKER_SECONDS_ARG.into(), seconds.into()]);
+    if let Ok(program) = std::env::current_exe()
+        && let Some(until) = std::time::SystemTime::now().checked_add(limit).and_then(|until| until.duration_since(std::time::UNIX_EPOCH).ok())
+        && let Ok(millis) = u64::try_from(until.as_millis())
+    {
+        craft_dwg::worker::use_worker(program, vec![WORKER_ARG.into(), WORKER_UNTIL_ARG.into(), millis.to_string().into()]);
     }
     #[cfg(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64")))]
     let _ = limit;

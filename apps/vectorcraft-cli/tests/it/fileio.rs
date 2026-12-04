@@ -421,21 +421,25 @@ fn info_reads_a_dwg_and_a_damaged_one_is_an_error_not_a_crash() {
     }
 }
 
-/// A DWG worker started with a time limit (as `thumbnail` starts one) exits with code 1 once the
-/// time is up, even while it still waits for its drawing, so `thumbnail`'s exit leaves no
-/// conversion running.
+/// A DWG worker started with a deadline (as `thumbnail` starts one) exits with code 1 once the
+/// deadline passes, even while it still waits for its drawing, and at once when it has already
+/// passed, so `thumbnail`'s exit leaves no conversion running.
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 #[test]
 fn a_dwg_worker_with_a_time_limit_exits_when_the_time_is_up() {
-    let mut worker = Command::new(crate::bin())
-        .args(["--dwg-worker", "--dwg-worker-seconds", "1"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    // Its input stays open, so the worker never gets the whole request.
-    let input = worker.stdin.take();
-    let status = worker.wait().unwrap();
-    drop(input);
-    assert_eq!(status.code(), Some(1), "{status:?}");
+    let now = std::time::SystemTime::now();
+    for until in [now + std::time::Duration::from_secs(1), now - std::time::Duration::from_secs(1)] {
+        let millis = until.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().to_string();
+        let mut worker = Command::new(crate::bin())
+            .args(["--dwg-worker", "--dwg-worker-until", &millis])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Its input stays open, so the worker never gets the whole request.
+        let input = worker.stdin.take();
+        let status = worker.wait().unwrap();
+        drop(input);
+        assert_eq!(status.code(), Some(1), "{status:?}");
+    }
 }

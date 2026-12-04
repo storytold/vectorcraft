@@ -888,6 +888,23 @@ mod tests {
         });
     }
 
+    /// File › Open of a DWG drawing being converted for Place converts it for opening too.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_dwg_drawing_being_placed_can_also_be_opened() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-place-open");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+            crate::io::open_file(&mut app, &plan, true).unwrap();
+            assert_eq!(app.opening.converting.len(), 2);
+            finish_conversions(&mut app);
+        });
+    }
+
     /// A DWG drawing placed while it is converted goes in the document it was placed in, which
     /// becomes the active one again, on the layer that was current when Place started and, with
     /// `replace`, in place of the object selected then; it is not placed when that document was

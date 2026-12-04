@@ -61,6 +61,13 @@ pub struct Converting {
     started: f64,
 }
 
+impl Converting {
+    /// Is this drawing being converted for opening?
+    pub(crate) fn opens(&self) -> bool {
+        self.place.is_none()
+    }
+}
+
 /// Where a DWG drawing placed while it is converted goes, taken when Place started.
 pub(crate) struct Placement {
     /// The document ([`vectorcraft_engine::DocState::uid`]) and its
