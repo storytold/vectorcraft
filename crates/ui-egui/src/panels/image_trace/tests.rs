@@ -599,6 +599,64 @@ fn the_divider_slider_keeps_an_exact_divider_and_a_drag_is_one_undo_step() {
     assert_eq!(undo(&panel.app()), steps + 1, "one undo step for the edit");
 }
 
+/// Two traced objects with the same settings, the first one selected: the app, the first and the second object.
+fn two_traced_objects(app: VectorcraftApp) -> (VectorcraftApp, NodeId, NodeId) {
+    let mut app = app;
+    let a = first_selected(&app).unwrap().id;
+    app.run("edit.duplicate", json!({})).unwrap();
+    let b = first_selected(&app).unwrap().id;
+    assert_ne!(a, b);
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    (app, a, b)
+}
+
+/// Types `text` into the number box of the slider row `name` without finishing the edit.
+fn type_unfinished(panel: &mut Panel, name: &str, text: &str) {
+    panel.click_role(name, craft::ui::contract::Role::SPIN_BUTTON);
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text(text);
+}
+
+/// A value typed into a settings slider for one Image Trace object, and not finished, is dropped when another
+/// object is selected: Enter afterwards changes neither object.
+#[test]
+fn an_unfinished_slider_value_is_dropped_when_another_object_is_selected() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let (app, a, b) = two_traced_objects(traced_app());
+    let mut panel = panel_over(app);
+    panel.frame();
+    let threshold = param(&panel.app(), "threshold");
+    let steps = undo(&panel.app());
+    type_unfinished(&mut panel, "Threshold", "3");
+    select(&mut panel, b);
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(param(&panel.app(), "threshold"), threshold, "B keeps its threshold");
+    assert_eq!(undo(&panel.app()), steps, "nothing was traced");
+    select(&mut panel, a);
+    assert_eq!(param(&panel.app(), "threshold"), threshold, "A keeps its threshold");
+}
+
+/// A value typed into the Divider for one Image Trace object, and not finished, is dropped when another object is
+/// selected: Enter afterwards moves neither divider.
+#[test]
+fn an_unfinished_divider_value_is_dropped_when_another_object_is_selected() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = traced_app();
+    app.run("imageTrace.setView", json!({"view": "split", "split": 0.4})).unwrap();
+    let (app, a, b) = two_traced_objects(app);
+    let mut panel = panel_over(app);
+    panel.frame();
+    let steps = undo(&panel.app());
+    type_unfinished(&mut panel, "Divider", "8");
+    select(&mut panel, b);
+    assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.4, "B has the same divider");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.4, "B keeps its divider");
+    assert_eq!(undo(&panel.app()), steps, "no undo step");
+    select(&mut panel, a);
+    assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.4, "A keeps its divider");
+}
+
 /// Properties shows the Divider slider of the selected Image Trace object in the Split view only,
 /// with its name and value for screen readers.
 #[test]

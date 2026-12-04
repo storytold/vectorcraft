@@ -2205,3 +2205,43 @@ fn every_action_the_bar_offers_can_be_turned_off() {
         assert!(more, "{case}: the bar still shows its More Options");
     }
 }
+
+/// The bar is outlined in the accent border color on the floating surface's corners, on the same rect where the surface
+/// paints its own border.
+#[test]
+fn the_bar_is_outlined_in_the_accent_on_its_surface() {
+    use craft::theme::Tokens;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::{UiTokens, rgba_color};
+
+    let mut tokens = None;
+    crate::testing::ui_context().run_ui(Default::default(), |ui| tokens = Some(Tokens::clone(Env::of(ui).tokens.tokens()))).textures_delta.clear();
+    let tokens = tokens.expect("the frame ran");
+    let accent = rgba_color(tokens.color.accent.border);
+    let corners = UiTokens::corner(tokens.shape.radius.window);
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let ids = two_shapes(&mut app);
+    select(&mut app, &ids);
+    let (bar, outlines) = on_canvas(&mut app, |rig| {
+        let bar = rig.target(BAR).expect("the bar shows").rect;
+        let around = |r: Rect| r.expand(1.0).contains_rect(bar) && bar.expand(1.0).contains_rect(r);
+        let outlines: Vec<_> = rig
+            .fx
+            .frame_shapes()
+            .into_iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(drawn) if drawn.stroke.width > 0.0 && around(drawn.rect) => {
+                    Some((drawn.rect, drawn.stroke.color, drawn.corner_radius))
+                }
+                _ => None,
+            })
+            .collect();
+        (bar, outlines)
+    });
+    assert!(corners.nw > 0, "the floating surface has rounded corners: {corners:?}");
+    let edged = outlines.iter().find(|o| o.1 == accent).unwrap_or_else(|| panic!("the bar at {bar:?} has an accent outline: {outlines:?}"));
+    assert_eq!(edged.2, corners, "the accent outline takes the floating surface's corners");
+    let surface = outlines.iter().find(|o| o.1 != accent).unwrap_or_else(|| panic!("the surface paints its own border: {outlines:?}"));
+    assert_eq!(edged.0, surface.0, "the accent outline lies on the surface's own border");
+}
