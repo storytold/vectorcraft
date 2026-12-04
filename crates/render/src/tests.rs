@@ -34,6 +34,7 @@ mod paintedlook;
 mod placed_document;
 mod rasterize;
 mod setup;
+mod stackedmasks;
 mod strokegradient;
 mod thincoverage;
 mod tileedge;

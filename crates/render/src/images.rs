@@ -222,6 +222,8 @@ pub(crate) struct ImageKey {
     pub mip: u8,
     /// A [`TILE`]-pixel square of the pixels (column, row), when only part of them is made.
     pub tile: Option<(u16, u16)>,
+    /// Drawn under the images of this hash on its pixel grid ([`stacked`]; 0 = none).
+    pub stack: u64,
 }
 
 /// A blob's content key and whether it holds CMYK inks, worked out once per blob allocation, and
@@ -562,14 +564,72 @@ pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
 pub(crate) fn colorized(pm: &Pixmap, [r, g, b]: [u8; 3]) -> Pixmap {
     let mut out = pm.clone();
     for px in out.data_mut() {
-        // The luma of premultiplied components is the premultiplied luma: the alpha less it is
-        // the darkness times the alpha.
-        let luma = 0.2126 * px.r as f32 + 0.7152 * px.g as f32 + 0.0722 * px.b as f32;
-        let a = (px.a as f32 - luma).clamp(0.0, 255.0);
+        let a = coverage(*px);
         let mul = |c: u8| (c as f32 * a / 255.0).round() as u8;
         *px = PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 };
     }
     out
+}
+
+/// How much of pixel `px` colorizing paints ([`colorized`]), from 0 to 255: its darkness (255 less
+/// its Rec. 709 luma) times its alpha.
+fn coverage(px: PremulRgba8) -> f32 {
+    // The luma of premultiplied components is the premultiplied luma: the alpha less it is the
+    // darkness times the alpha.
+    let luma = 0.2126 * px.r as f32 + 0.7152 * px.g as f32 + 0.0722 * px.b as f32;
+    (px.a as f32 - luma).clamp(0.0, 255.0)
+}
+
+/// Whether every pixel of `pm` is either covered by colorizing or not ([`coverage`]: black or
+/// white, within rounding of the luma).
+pub(crate) fn bilevel(pm: &Pixmap) -> bool {
+    pm.data().iter().all(|px| !(0.5..=254.5).contains(&coverage(*px)))
+}
+
+/// Image pixels `own` colorized with `rgb` as an image drawn under the images `above` on the same
+/// pixel grid (colorized images drawn after it, bottom first, see [`crate::stacked`]), at mip
+/// `level` (halved that many times, sized as [`half`] sizes it). `None` when the pixels of `above`
+/// are not the size of `own`'s.
+///
+/// Averaging each image's coverage on its own and compositing the averages lets what is below show
+/// through wherever the images share a pixel: two images covering alternate pixels each cover half
+/// of a pixel of the level, and drawn one over the other they leave a quarter of it uncovered. So
+/// each pixel of the level is as opaque as `own` is where the images above leave it showing,
+/// sum(c × t) / sum(t) over its pixels, `c` the coverage of `own` and `t` the share of a pixel the
+/// images above leave uncovered: drawn in order, each over the art below it, the images then paint
+/// each pixel of the level as their pixels composited one by one and averaged would, and the art
+/// below shows only through what none of them covers. Where the images above cover all of a pixel
+/// of the level, what `own` paints there doesn't show: it takes its plain mean coverage, so that
+/// smoothing next to it mixes in no more transparency than before.
+pub(crate) fn stacked(own: &Pixmap, above: &[Arc<Pixmap>], [r, g, b]: [u8; 3], level: u8) -> Option<Pixmap> {
+    let (w, h) = (usize::from(own.width()), usize::from(own.height()));
+    if above.iter().any(|a| a.width() != own.width() || a.height() != own.height()) {
+        return None;
+    }
+    let (mut ow, mut oh) = (w, h);
+    for _ in 0..level {
+        (ow, oh) = (ow.div_ceil(2).max(1), oh.div_ceil(2).max(1));
+    }
+    // For each pixel of the level: the sums of c × t, of t, of c, and how many pixels.
+    let mut sums = vec![[0.0f64; 4]; ow * oh];
+    for (i, px) in own.data().iter().enumerate().take(w * h) {
+        let c = f64::from(coverage(*px)) / 255.0;
+        let t: f64 = above.iter().map(|a| a.data().get(i).map_or(1.0, |p| 1.0 - f64::from(coverage(*p)) / 255.0)).product();
+        let (x, y) = (i % w.max(1), i / w.max(1));
+        if let Some(s) = sums.get_mut((y >> level) * ow + (x >> level)) {
+            *s = [s[0] + c * t, s[1] + t, s[2] + c, s[3] + 1.0];
+        }
+    }
+    let data = sums
+        .iter()
+        .map(|&[shown, open, cover, n]| {
+            let a = if open > 1e-9 { shown / open } else { cover / n.max(1.0) };
+            let a = (a * 255.0).clamp(0.0, 255.0) as f32;
+            let mul = |v: u8| (f32::from(v) * a / 255.0).round() as u8;
+            PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 }
+        })
+        .collect();
+    Some(Pixmap::from_parts(data, u16::try_from(ow).ok()?, u16::try_from(oh).ok()?))
 }
 
 /// How many times to halve an image drawn with `m` (image pixels → device pixels): while a pixel
@@ -592,7 +652,18 @@ mod tests {
     use super::*;
 
     fn key(content: &str) -> ImageKey {
-        ImageKey { content: content.into(), adjust: None, grey: false, tint: None, ink: Ink::Display, luts: (0, 0), plates: 0, mip: 0, tile: None }
+        ImageKey {
+            content: content.into(),
+            adjust: None,
+            grey: false,
+            tint: None,
+            ink: Ink::Display,
+            luts: (0, 0),
+            plates: 0,
+            mip: 0,
+            tile: None,
+            stack: 0,
+        }
     }
 
     #[test]
@@ -795,6 +866,66 @@ mod tests {
         assert_eq!((h.width(), h.height()), (2, 1));
         assert_eq!(h.data()[0].r, 50);
         assert_eq!(h.data()[1].r, 140, "the last column repeats");
+    }
+
+    /// Each image of a stack drawn from its [`stacked`] level over the ones below it paints each
+    /// pixel of the level as the images' own pixels composited one by one and averaged do, at odd
+    /// sizes and with coverages that overlap.
+    #[test]
+    fn stacked_levels_composite_as_their_pixels_do() {
+        let (w, h) = (7u16, 5u16);
+        let mut seed = 12345u32;
+        let mut gray = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let v = (seed >> 16) as u8;
+            // Half the pixels black or white, the rest gray.
+            let v = match v % 4 {
+                0 => 0,
+                1 => 255,
+                _ => v,
+            };
+            PremulRgba8 { r: v, g: v, b: v, a: 255 }
+        };
+        let images: Vec<Arc<Pixmap>> = (0..3).map(|_| Arc::new(Pixmap::from_parts((0..w * h).map(|_| gray()).collect(), w, h))).collect();
+        let colors = [[255u8, 0, 0], [0, 0, 255], [0, 160, 0]];
+        let below = [40.0f64, 200.0, 120.0];
+        for level in 1..=3u8 {
+            let side = 1usize << level;
+            let (ow, oh) = (usize::from(w).div_ceil(side), usize::from(h).div_ceil(side));
+            let levels: Vec<Pixmap> = (0..3).map(|i| stacked(&images[i], &images[i + 1..], colors[i], level).unwrap()).collect();
+            for (oy, ox) in (0..oh).flat_map(|y| (0..ow).map(move |x| (y, x))) {
+                // The pixels composited one by one, then averaged.
+                let mut want = [0.0f64; 3];
+                let mut n = 0.0;
+                for y in oy * side..((oy + 1) * side).min(usize::from(h)) {
+                    for x in ox * side..((ox + 1) * side).min(usize::from(w)) {
+                        let mut out = below;
+                        for (im, col) in images.iter().zip(colors) {
+                            let c = f64::from(coverage(im.data()[y * usize::from(w) + x])) / 255.0;
+                            for k in 0..3 {
+                                out[k] = c * f64::from(col[k]) + (1.0 - c) * out[k];
+                            }
+                        }
+                        for k in 0..3 {
+                            want[k] += out[k];
+                        }
+                        n += 1.0;
+                    }
+                }
+                // The level's pixels composited in order.
+                let mut got = below;
+                for l in &levels {
+                    let p = l.data()[oy * ow + ox];
+                    let a = f64::from(p.a) / 255.0;
+                    for (k, v) in [p.r, p.g, p.b].into_iter().enumerate() {
+                        got[k] = f64::from(v) + (1.0 - a) * got[k];
+                    }
+                }
+                for k in 0..3 {
+                    assert!((got[k] - want[k] / n).abs() <= 3.0, "level {level} ({ox}, {oy}) channel {k}: {got:?} vs {:?}", want.map(|v| v / n));
+                }
+            }
+        }
     }
 
     #[test]
