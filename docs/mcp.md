@@ -3298,7 +3298,7 @@ through `$`:
   or layer that keeps other objects that are not ruler guides. `removeAll()` on the `pathItems` of a compound path that is such a clipping
   path throws the same way, since it would leave the clipping path empty. The document's `pathItems.removeAll()` still deletes the paths of a group that
   is the clipping path when a visible text object that lays out glyphs stays inside that group, because the text then
-  clips. A visible image or placed document inside that group keeps it clipping by its frame too, when the frame encloses an area. When a live geometry effect, such as an Offset Path inset, leaves no clipping region once the paths are deleted, `removeAll()` throws and deletes nothing. Text beside the clipping path in the clipping group does not count. Hidden text, text
+  clips. A visible image or placed document inside that group keeps it clipping by its frame too, when the frame encloses an area. When deleting the paths makes a live geometry effect, such as an Offset Path inset, leave no clipping region where there was one before, `removeAll()` throws and deletes nothing. A region that the effect already left empty before the call does not count as such a change; the call still throws when no clipping geometry stays in the mask. Text beside the clipping path in the clipping group does not count. Hidden text, text
   in a hidden group, blank text without a list marker, area text too short for its first line, and text that a clipping group nested in
   the mask clips do not keep it clipping, so `removeAll()` then throws and deletes nothing. `remove()` on an object that
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
