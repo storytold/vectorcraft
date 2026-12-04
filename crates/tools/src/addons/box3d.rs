@@ -152,7 +152,8 @@ impl CustomShape {
             CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode } => {
                 let raw = match spoke_ratio {
                     Some(ratio) => {
-                        let r2 = (*radius * ratio.clamp(0.01, 1.0)).max(0.01);
+                        // Any ratio a live star takes (0 to 1) draws as it is.
+                        let r2 = *radius * if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.01 };
                         shapes::star_configured(Point::ZERO, *radius, r2, *sides, 0.0, *rounded, *randomized)
                     }
                     None => shapes::polygon_configured(Point::ZERO, *radius, *sides, 0.0, *rounded, *randomized),
@@ -211,14 +212,14 @@ impl CustomShape {
                 randomized,
                 pie,
                 arc_mode,
-            } if (0.01..=1.0).contains(ratio) && rounded.abs() < 1e-9 && randomized.abs() < 1e-9 && *arc_mode == EllipseMode::Whole && {
+            } if (0.0..=1.0).contains(ratio) && rounded.abs() < 1e-9 && randomized.abs() < 1e-9 && *arc_mode == EllipseMode::Whole && {
                 let span = (pie.1 - pie.0).rem_euclid(360.0);
                 span < 1e-9 || 360.0 - span < 1e-9
             } =>
             {
                 Some(LiveShape::Star {
                     r1: *radius,
-                    r2: (*radius * ratio.clamp(0.01, 1.0)).max(0.01),
+                    r2: *radius * ratio,
                     points: (*sides).clamp(2, 1000),
                     xf: *xf,
                     radii: radii.clone(),

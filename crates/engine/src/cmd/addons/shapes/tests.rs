@@ -168,6 +168,20 @@ fn configuring_a_live_star_keeps_its_live_shape() {
     }
 }
 
+/// A live star with a ratio below 0.01, which `object.setLiveShape` accepts, keeps its inner
+/// radius and stays live when it is configured without a ratio.
+#[test]
+fn configuring_a_live_star_keeps_a_small_ratio() {
+    let mut s = new_session();
+    let id = id_of(&mut s, "shape.star", json!({"cx": 50.0, "cy": 50.0, "radius1": 60.0, "radius2": 30.0, "points": 5}));
+    s.execute("object.setLiveShape", &json!({"id": id.0, "ratio": 0.0001})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [id.0], "sides": 6})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("expected live star") };
+    assert!(matches!(live.as_ref(), LiveShape::Star { r1, r2, points: 6, .. } if *r1 == 60.0 && (r2 - 0.006).abs() < 1e-9), "{live:?}");
+    assert_eq!(path, &live.to_path());
+}
+
 /// Runs `cmd` with `p`, which must fail with `msg` and leave the document and its history as they
 /// were.
 fn refused(s: &mut Session, cmd: &str, p: serde_json::Value, msg: &str) {

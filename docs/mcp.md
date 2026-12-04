@@ -10003,8 +10003,8 @@ which drops an uneven scale or shear (its sides then differ) and keeps its centr
 length that isn't a number above 0 is an error. A star drawn with the Star tool or `shape.star` stays live (Star
 Properties): `points` (a whole number from 2 to 1000; its corners keep the radius and kind they shared) and `ratio`
 (its inner radius over its outer radius, above 0 and up to 1; the outer radius stays); any other count or ratio is an error, and a
-count or ratio the star already has adds no undo step. A change to the point count or drawn anchor count drops the star's selected anchors and segments;
-`points` with `radius` or `kind` in one call is an error, and so is a `ratio` for a star whose outer radius is 0. An ellipse (Ellipse Properties): `pieStart` and `pieEnd` (degrees
+count or ratio the star already has adds no undo step. A change to the point count, or a ratio that changes which corners a rounded star cuts, drops the star's selected anchors and segments;
+`points` with `radius` or `kind` in one call is an error, as is such a `ratio` with `radius` or `kind`, and so is a `ratio` for a star whose outer radius is 0. An ellipse (Ellipse Properties): `pieStart` and `pieEnd` (degrees
 counterclockwise from 3 o'clock; 0 to 360 is the whole ellipse) and `invertPie: true`, which swaps them.
 `constrainPie: true` with one of `pieStart` and `pieEnd` (the panels' Constrain Pie Angle link) moves the other angle
 by as much, so each selected ellipse keeps its own span, counterclockwise from its start to its end; a whole ellipse

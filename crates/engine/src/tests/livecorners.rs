@@ -439,6 +439,33 @@ fn a_live_star_takes_a_new_point_count_and_ratio() {
     assert_eq!(node_path(&s, flat), before);
 }
 
+/// A ratio that changes how many anchors a rounded star draws can't come with a radius: the
+/// corners selected before it would no longer name the same corners. A ratio alone still drops
+/// the stale anchor selection.
+#[test]
+fn a_ratio_that_relays_a_rounded_star_is_not_set_with_a_radius() {
+    let (mut s, _) = session();
+    // At this ratio the inner points lie on the lines between the outer ones.
+    let flat = 36f64.to_radians().cos();
+    let id = star(&mut s);
+    run(&mut s, json!({"id": id.0, "radius": 4}));
+    let rounded = node_path(&s, id).0.anchor_count();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    let before = (node_path(&s, id), selected_anchors(&s, id));
+    let err = s.execute("object.setLiveShape", &json!({"id": id.0, "ratio": flat, "radius": 6})).unwrap_err();
+    assert!(err.to_string().contains("`ratio`"), "{err}");
+    assert_eq!((node_path(&s, id), selected_anchors(&s, id)), before);
+    // The same ratio alone lays the anchors out again and drops the selection.
+    run(&mut s, json!({"id": id.0, "ratio": flat}));
+    assert_ne!(node_path(&s, id).0.anchor_count(), rounded);
+    assert_eq!(selected_anchors(&s, id), None);
+    // A ratio that keeps the anchors still goes with a radius.
+    let other = star(&mut s);
+    run(&mut s, json!({"id": other.0, "radius": 4}));
+    run(&mut s, json!({"id": other.0, "ratio": 0.4, "radius": 5}));
+    assert_eq!(style(&s, other).0, Some(5.0));
+}
+
 /// Each corner stops at its own limit: its cut reaches halfway along its shorter side, so a
 /// star's neighbouring corners meet without overlapping.
 #[test]

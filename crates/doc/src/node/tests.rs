@@ -186,6 +186,22 @@ fn a_star_round_trips_and_its_file_count_is_clamped() {
     assert_eq!(s.polygon_outline().anchor_count(), 18);
 }
 
+/// A corner list shorter than the corners holds sharp corners past its end, so a new point or
+/// side count does not give those corners the first corner's radius.
+#[test]
+fn a_short_corner_list_keeps_its_missing_corners_sharp() {
+    let mut star = LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf: Affine::IDENTITY, radii: vec![2.0], kinds: vec![], radii_relative: false };
+    star.set_points(6);
+    let mut want = vec![0.0; 12];
+    want[0] = 2.0;
+    assert!(matches!(&star, LiveShape::Star { radii, .. } if *radii == want), "{star:?}");
+    let mut polygon = LiveShape::Polygon { radius: 40.0, sides: 5, xf: Affine::IDENTITY, radii: vec![2.0], kinds: vec![], radii_relative: false };
+    polygon.set_sides(6);
+    let mut want = vec![0.0; 6];
+    want[0] = 2.0;
+    assert!(matches!(&polygon, LiveShape::Polygon { radii, .. } if *radii == want), "{polygon:?}");
+}
+
 #[test]
 fn a_polygon_reports_and_takes_its_radius_angle_and_equal_sides() {
     let close = |a: f64, b: f64| (a - b).abs() < 1e-9;

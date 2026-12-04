@@ -130,6 +130,16 @@ fn line_edit(l: &LiveShape, len: Option<f64>, angle: Option<f64>) -> Option<Live
     (changed && new != *l).then_some(new)
 }
 
+/// Whether a star's anchors are laid out differently after an edit: a new point count, or a ratio
+/// that changes which corners a rounded star cuts (each drawn anchor's source corner).
+fn star_relaid(old: &LiveShape, new: &LiveShape) -> bool {
+    fn layout(l: &LiveShape) -> Option<Vec<Vec<usize>>> {
+        let path = l.to_path();
+        LiveCorners::new(&path, Some(l)).map(|c| c.sources().to_vec())
+    }
+    old.star_points().is_some() && (old.star_points() != new.star_points() || layout(old) != layout(new))
+}
+
 /// The transform that takes live shape `old` to `new` where they differ only in place, angle and
 /// size (a new Rectangle, Ellipse or Polygon Angle, Polygon Radius, Side Length, Make Sides Equal,
 /// Line Length or Line Angle): what moves, turns and scales the rest of the object (a linked
@@ -443,6 +453,14 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             reshaped.insert(*id, ((**old).clone(), new));
         }
     }
+    // A ratio that changes which corners a rounded star cuts lays its anchors out again, as a new
+    // point count does, so the corners a radius or kind would set can't be told apart.
+    if ratio.is_some() && (radius.is_some() || kind.is_some()) && reshaped.values().any(|(old, new)| star_relaid(old, new)) {
+        return Err(bad(
+            "object.setLiveShape",
+            "this `ratio` changes the star's anchors, so it can't be set with `radius` or `kind`: set the corners in a call of their own",
+        ));
+    }
     // A shape that moves, turns or scales takes the rest of the object along as a transform does:
     // Scale Strokes & Effects and Transform Patterns come from `strokes` and `patterns` or the
     // preferences, and are noted in the journal so a replay does the same. Corner radii in the rest
@@ -471,11 +489,10 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 *live = Some(Box::new(new.clone()));
                 *path = new.to_path();
             }
-            // A new point count, or a ratio that changes how many anchors the rounded star draws, lays
-            // its anchors out again: anchors and segments selected on the old layout would name
-            // others, or none.
-            if old.star_points() != new.star_points() || (old.star_points().is_some() && old.to_path().anchor_count() != new.to_path().anchor_count())
-            {
+            // A new point count, or a ratio that changes which corners the rounded star cuts, lays its
+            // anchors out again: anchors and segments selected on the old layout would name others,
+            // or none.
+            if star_relaid(old, new) {
                 sel.anchors.remove(id);
                 sel.segments.remove(id);
             }

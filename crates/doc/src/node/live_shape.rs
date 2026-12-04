@@ -148,9 +148,10 @@ impl LiveShape {
     /// the corners past the old last one are sharp.
     pub fn set_sides(&mut self, n: u64) {
         let LiveShape::Polygon { sides, radii, kinds, .. } = self else { return };
+        let old = *sides as usize;
         *sides = n.clamp(3, 1000) as u32;
-        spread(radii, *sides as usize);
-        spread(kinds, *sides as usize);
+        spread(radii, old, *sides as usize);
+        spread(kinds, old, *sides as usize);
     }
     /// A star's point count. None for other shapes.
     pub fn star_points(&self) -> Option<u32> {
@@ -161,9 +162,10 @@ impl LiveShape {
     /// corners past the old last one are sharp.
     pub fn set_points(&mut self, n: u64) {
         let LiveShape::Star { points, radii, kinds, .. } = self else { return };
+        let old = 2 * *points as usize;
         *points = n.clamp(2, 1000) as u32;
-        spread(radii, 2 * *points as usize);
-        spread(kinds, 2 * *points as usize);
+        spread(radii, old, 2 * *points as usize);
+        spread(kinds, old, 2 * *points as usize);
     }
     /// A star's ratio: its inner radius over its outer radius (0 when the outer radius is 0). None
     /// for other shapes.
@@ -410,9 +412,14 @@ fn de_points<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     u32::deserialize(d).map(|n| n.clamp(2, 1000))
 }
 
-/// Give a corner list `n` entries: one value all its corners shared fills it; otherwise entries
-/// past its end are the default (sharp, round) and entries past `n` go. An empty list stays empty.
-fn spread<T: Copy + PartialEq + Default>(v: &mut Vec<T>, n: usize) {
+/// Give a corner list for `old` corners `n` entries: one value all `old` corners shared fills it;
+/// otherwise entries past its end are the default (sharp, round) and entries past `n` go. A list
+/// shorter than `old` holds the default for its missing corners, so it is shared only when that
+/// default is. An empty list stays empty.
+fn spread<T: Copy + PartialEq + Default>(v: &mut Vec<T>, old: usize, n: usize) {
+    if !v.is_empty() && v.len() < old {
+        v.resize(old, T::default());
+    }
     match v.first().copied() {
         Some(x) if v.iter().all(|y| *y == x) => *v = vec![x; n],
         Some(_) => v.resize(n, T::default()),
