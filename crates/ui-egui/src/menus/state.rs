@@ -16,7 +16,7 @@ fn selected_text(app: &VectorcraftApp, matches_kind: fn(&TextKind) -> bool) -> O
                 && let NodeKind::Text(text) = &child.kind
                 && matches_kind(&text.kind)
             {
-                found = Some(text);
+                found = Some(text.as_ref());
             }
         });
         if found.is_some() {
