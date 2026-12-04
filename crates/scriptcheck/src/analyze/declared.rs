@@ -76,10 +76,12 @@ pub(crate) struct Declared<'s> {
     /// also before its body in the text when it is a declaration, so a variable of that name may lose
     /// the value an assignment the analysis read gave it.
     pub(super) body_assigned: HashSet<&'s str>,
-    /// The variables whose document write method a function body replaces (`local.saveAs = …`,
-    /// `local['saveAs'] = …`), unless the body declared the name before it. The function may run at
-    /// any time after it is defined, also before its body in the text when it is a declaration.
-    pub(super) method_replaced: HashSet<&'s str>,
+    /// The variables whose document write method a function body may replace (`local.saveAs = …`,
+    /// `local['saveAs'] += …`, `local[k] = …`, `var y = local`), unless the body declared the name
+    /// before it, each by the offset of the `{` of the function body that declares it (`None`: the
+    /// global code's). The function may run at any time after it is defined, also before its body in
+    /// the text when it is a declaration.
+    pub(super) method_replaced: HashSet<(Option<usize>, &'s str)>,
     /// The file has an `#include` line: the included file's code may give its variables values.
     pub(super) includes: bool,
     /// The variables assigned inside a loop, its parentheses included (`name = …`), each by the
@@ -290,9 +292,7 @@ impl<'s> Declarations<'s, '_, '_> {
                 self.keep_looped(None, name, vec![id]);
             }
         }
-        if t.is("=") {
-            self.method_replacement();
-        }
+        self.method_replacement(&t);
         if let Some(after_new) = self.assign.take() {
             if t.word("new") && !after_new {
                 self.assign = Some(true);
@@ -321,21 +321,45 @@ impl<'s> Declarations<'s, '_, '_> {
         self.h = [Some(t), h0, h1];
     }
 
-    /// `=` after `local.saveAs` or `local['saveAs']`, one of the document write methods: in a loop,
-    /// `local` may hold another method when a call of it earlier in the loop runs again
-    /// ([`Declared::looped`]); in a function body that does not declare `local`, the function may
-    /// replace the method before any call of it runs ([`Declared::method_replaced`]).
-    fn method_replacement(&mut self) {
+    /// `t` changes or shares a variable's methods, as [`Analyzer::writer_use`] reads it: `=`, a
+    /// compound operator, `++` or `--` on `local.saveAs` or `local['saveAs']` (one of the document
+    /// write methods), `++local.saveAs`, a key in brackets that is not one string literal
+    /// (`local[k]`, `local['sa' + 'veAs']`), `delete local`, or `local` used as a value
+    /// (`var y = local`, `f(local)`), where another name may hold its object. In a loop, `local` may
+    /// hold another method when a call of it earlier in the loop runs again ([`Declared::looped`]); in
+    /// a function body that does not declare `local`, the function may replace the method before any
+    /// call of it runs ([`Declared::method_replaced`]).
+    fn method_replacement(&mut self, t: &Sig<'s>) {
         let [h0, h1, h2] = self.h;
-        let receiver = if is(h1, ".") && h0.is_some_and(|s| s.kind == T::Ident && catalog::DOM_FILE_WRITES.contains(&s.text)) {
-            h2.filter(|s| s.kind == T::Ident && !member_mark(self.h3))
-        } else if is(h0, "]")
+        let (h3, h4) = (self.h3, self.h4);
+        let ident = |s: Option<Sig<'s>>, before: Option<Sig<'s>>| s.filter(|s| s.kind == T::Ident && !member_mark(before));
+        let write = |s: Option<Sig<'s>>| s.is_some_and(|s| s.kind == T::Ident && catalog::DOM_FILE_WRITES.contains(&s.text));
+        let changes = t.kind == T::Punct && (t.text == "=" || COMPOUND.contains(&t.text) || matches!(t.text, "++" | "--"));
+        let key = t.is(":") && (is(h1, "{") || is(h1, ","));
+        let receiver = if changes && is(h1, ".") && write(h0) {
+            ident(h2, h3)
+        } else if changes
+            && is(h0, "]")
             && is(h2, "[")
             && let Some(key) = h1.filter(|s| s.kind == T::Str)
         {
             // A key whose escapes do not decode to one exact name may spell any method's.
             let writes = exact_unquote(key.text).is_none_or(|m| catalog::DOM_FILE_WRITES.contains(&m.as_str()));
-            self.h3.filter(|s| writes && s.kind == T::Ident && !member_mark(self.h4))
+            ident(h3, h4).filter(|_| writes)
+        } else if is(h0, ".") && (is(h2, "++") || is(h2, "--")) && write(Some(*t)) && (h2.is_some_and(|s| s.nl) || !h1.is_some_and(|s| s.nl)) {
+            // `++local.saveAs`, not `n++` ending the line before `local.saveAs`.
+            ident(h1, h2)
+        } else if word(h0, "delete") {
+            ident(Some(*t), h0)
+        } else if let Some(name) = ident(h0, h1).filter(|_| !t.is(".") && !t.is("[") && !t.is("=") && !key) {
+            // `local` used as a value, or changed by a compound or update operator.
+            Some(name)
+        } else if is(h0, "[") {
+            // `local[k]`: a key that is not one string or number literal may name any method.
+            ident(h1, h2).filter(|_| t.kind != T::Str && t.kind != T::Number)
+        } else if is(h1, "[") && h0.is_some_and(|s| s.kind == T::Str || s.kind == T::Number) {
+            // `local['sa' + k]`
+            ident(h2, h3).filter(|_| !t.is("]"))
         } else {
             None
         };
@@ -347,8 +371,11 @@ impl<'s> Declarations<'s, '_, '_> {
         // outside before the call runs.
         let own = self.untracked.is_none() && self.bodies.last().is_some_and(|b| b.names.contains(name));
         if (!self.bodies.is_empty() || self.untracked.is_some()) && !own {
-            if self.out.method_replaced.contains(name) || self.acc.room(self.out.method_replaced.len()) {
-                self.out.method_replaced.insert(name);
+            // The variable is the one the innermost body around declared so far, or the global code's.
+            let owner = self.bodies.iter().rev().find(|b| b.names.contains(name)).and_then(|b| self.out.bodies.get(b.index)).map(|(at, _)| *at);
+            let key = (owner, name);
+            if self.out.method_replaced.contains(&key) || self.acc.room(self.out.method_replaced.len()) {
+                self.out.method_replaced.insert(key);
             } else {
                 self.out.unsure = true;
             }

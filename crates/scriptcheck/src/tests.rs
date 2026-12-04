@@ -1056,6 +1056,38 @@ fn a_hoisted_function_declared_later_that_replaces_the_method_ends_the_own_save_
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 7, 11, 14, 18][..]));
 }
 
+/// A hoisted function declared after a call may also replace the variable's `saveAs` under a key
+/// the check can't read (`local[k] = w`, `local['sa' + 've' + 'As'] = w`), with a compound or update
+/// operator (`local.saveAs += w`, `local['saveAs']++`, `++local.saveAs`), or through another name
+/// that holds the object (`var y = local; y.saveAs = w`, `give(local)`): the call writes a file. The
+/// same holds in a loop, where the replacement may run before the call on a later pass.
+#[test]
+fn a_method_replaced_by_a_computed_key_an_operator_or_an_alias_ends_the_own_save_as() {
+    let head = "var f = new File(p);\nvar local = {saveAs: function () {}};\n";
+    let mut wrong = vec![];
+    for (tail, lines) in [
+        ("local.saveAs(f);\nfunction h(w, k) { local[k] = w; }\n", &[3][..]),
+        ("local.saveAs(f);\nfunction h(w) { local['sa' + 've' + 'As'] = w; }\n", &[3]),
+        ("local.saveAs(f);\nfunction h(w) { local.saveAs += w; }\n", &[3]),
+        ("local.saveAs(f);\nfunction h() { local['saveAs']++; }\n", &[3]),
+        ("local.saveAs(f);\nfunction h() { local.saveAs--; }\n", &[3]),
+        ("local.saveAs(f);\nfunction h() { ++local.saveAs; }\n", &[3]),
+        ("local.saveAs(f);\nfunction h(w) { var y = local; y.saveAs = w; }\n", &[3]),
+        ("local.saveAs(f);\nfunction h() { give(local); }\n", &[3]),
+        ("for (;;) { local.saveAs(f); local[k] = w; }\n", &[3]),
+        ("for (;;) { local.saveAs(f); local.saveAs += w; }\n", &[3]),
+        ("for (;;) { local.saveAs(f); var z = local; }\n", &[3]),
+        ("local.saveAs(f);\nfunction h() { local.saveAs(f); local['name'] = 1; }\n", &[4]),
+        ("local.saveAs(f);\nfunction h() { return local[0]; }\n", &[]),
+    ] {
+        let r = report(&format!("{head}{tail}"));
+        if feature(&r, "file.write").map_or(&[][..], |f| f.lines.as_slice()) != lines || r.truncated {
+            wrong.push((tail, feature(&r, "file.write").map(|f| f.lines.clone())));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A global variable read through the global object as a value (`$.global.local`, `this.local`,
 /// `globalThis.local`) may be held under another name, also by a hoisted function declared before
 /// the literal: the variable's `saveAs` writes a file.

@@ -570,7 +570,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 // the text.
                 let looped = at.is_some_and(|at| {
                     self.declared.looped_full
-                        || self.declared.method_replaced.contains(r.text)
+                        || self.declared.method_replaced.contains(&(self.scopes.last().map(|s| s.start), r.text))
                         || self.declared.looped.get(&(self.scopes.last().map(|s| s.start), r.text)).is_some_and(|ids| {
                             let next = self.declared.loop_spans.partition_point(|(start, _)| *start <= at);
                             next.checked_sub(1).is_some_and(|id| at < self.declared.loop_spans[id].1 && ids.binary_search(&id).is_ok())
