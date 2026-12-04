@@ -155,5 +155,7 @@ fn type_as_a_clipping_path_paints_its_characters() {
     let p = paint(&s);
     assert!(p.stroke.is_none());
     let NodeKind::Text(fill) = &p.fill.expect("the characters' fill paints").kind else { panic!("type") };
-    assert!(fill.runs.iter().all(|r| r.style.fill.color().is_some() && r.style.stroke.is_none()));
+    assert_eq!(fill.plain_text(), "Clip");
+    let blue = vectorcraft_color::Color::from_hex("#0000ff");
+    assert!(!fill.runs.is_empty() && fill.runs.iter().all(|r| r.style.fill.color() == blue && r.style.stroke.is_none()), "{:?}", fill.runs);
 }

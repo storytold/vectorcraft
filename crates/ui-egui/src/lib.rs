@@ -74,6 +74,7 @@ pub mod recovery;
 pub mod render_worker;
 pub mod retype_runs;
 pub mod screen_color;
+pub mod script_palettes;
 pub mod script_runs;
 pub mod scripts_menu;
 mod settings;
@@ -115,7 +116,7 @@ use craft::host::Host;
 use craft::ui::runtime::overlay::{self, OpenFilter};
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
-use vectorcraft_engine::{Session, UndoScope, ViewInfo};
+use vectorcraft_engine::{Session, ViewInfo};
 
 pub use settings::{AppSettings, from_app, parse_legacy};
 pub use state::{UiState, View};
@@ -164,6 +165,9 @@ pub struct VectorcraftApp {
     pub last_effect: Option<(String, serde_json::Value)>,
     /// Last successful destructive Pathfinder operation, repeated on the current selection.
     pub last_pathfinder: Option<String>,
+    /// The printers listed when `script.startup.run` queued its runs: each queued run lists them
+    /// as it starts, without asking the print service again.
+    pub(crate) queued_script_printers: Option<vectorcraft_engine::script::printing::Printers>,
     /// The parameters each object filter plug-in last ran with (Object › Plug-ins › Apply Last Filter).
     pub last_filters: dialogs::plugin::LastFilters,
     /// The Character panel field that takes the keyboard focus when the panel next draws it
@@ -277,7 +281,7 @@ pub struct VectorcraftApp {
     pub(crate) document_setup_source: Option<(u64, u64)>,
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
-    pub(crate) edit_scopes: HashMap<GestureId, UndoScope>,
+    pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
     /// The open dialogs of the Effect menu.
@@ -372,13 +376,22 @@ pub struct VectorcraftApp {
 
 impl VectorcraftApp {
     /// Whether a layer that takes the keys (a modal dialog, a popup) showed in the last pass, or a
-    /// modal dialog opened since: a command or a canvas gesture waits while one does. A modeless
-    /// dialog blocks nothing, and the job progress window does not count (its layer has the
-    /// progress role). False before the app has a context.
+    /// modal dialog opened since: a command or a canvas gesture waits while one does. This includes
+    /// job progress, which is a modal layer.
     pub(crate) fn any_dialog_open(&self) -> bool {
+        self.dialog_open(OpenFilter::Modal)
+    }
+
+    /// Whether a question or popup is open. Applying a job's result can close its progress window.
+    pub(crate) fn asking_dialog_open(&self) -> bool {
+        self.dialog_open(OpenFilter::Asks)
+    }
+
+    /// Whether a layer matching the filter, a popup or a pending app modal is open.
+    fn dialog_open(&self, filter: OpenFilter) -> bool {
         // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
         let popup = |ctx: &egui::Context| overlay::top(ctx).and_then(|id| overlay::entry(ctx, id)).is_some_and(|e| e.rank == overlay::Rank::Popup);
-        self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, OpenFilter::Modal) || popup(ctx))
+        self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, filter) || popup(ctx))
             || self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))
     }
 
@@ -391,5 +404,11 @@ impl VectorcraftApp {
             (Some(_), None) => self.host.jobs_shared().clone(),
             (None, None) => craft::host::default_jobs(),
         }
+    }
+
+    /// The host whose file service picks and saves: the one the window's context installed (the
+    /// web shell installs its browser file service there only), else the app's own host.
+    pub(crate) fn files_host(&self) -> Arc<Host> {
+        self.ui_ctx.as_ref().and_then(Host::try_of_ctx).unwrap_or_else(|| self.host.clone())
     }
 }

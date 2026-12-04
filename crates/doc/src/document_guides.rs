@@ -757,6 +757,16 @@ impl Document {
         {
             on_path.rename(&renamed);
         }
+        // An Image Trace object names the objects its trace made by id: the copy names the copies of
+        // those objects, and no other object.
+        if let Some(made) = node.trace_made() {
+            let mut old = vec![];
+            node.walk(&mut |d| old.push(d.id));
+            let mut new = vec![];
+            n.walk(&mut |d| new.push(d.id));
+            let copies = old.into_iter().zip(new).skip(1).filter(|(o, _)| made.contains(*o)).map(|(_, c)| c);
+            n.set_trace_made(&crate::TraceMade::of(copies));
+        }
         n
     }
 }

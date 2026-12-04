@@ -884,6 +884,9 @@ impl LibraryKind for BrushLibraries {
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.brush_libraries.path(id).map(str::to_string)
     }
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        Rc::ptr_eq(a, b)
+    }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibBrush>> {
         lib.iter().map(|b| Row { name: b.name(), item: Some(b) }).collect()
     }

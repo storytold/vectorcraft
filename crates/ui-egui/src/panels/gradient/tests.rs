@@ -192,6 +192,22 @@ impl Rig {
         self.fixture.click(&field).key(Key::A, Modifiers::COMMAND).type_text(text).key(Key::Enter, Modifiers::NONE).settle();
     }
 
+    /// The text the field named `label` shows.
+    fn text(&self, label: &str) -> Option<String> {
+        self.fixture.tree().value_of(self.target(label).node).map(str::to_owned)
+    }
+
+    /// Type `text` over the text of the field named `label` without committing it.
+    fn type_unfinished(&mut self, label: &str, text: &str) {
+        let field = self.target(label);
+        self.fixture.click(&field).key(Key::A, Modifiers::COMMAND).type_text(text).settle();
+    }
+
+    /// Type `text` into the focused field and commit it with Enter.
+    fn finish(&mut self, text: &str) {
+        self.fixture.type_text(text).key(Key::Enter, Modifiers::NONE).settle();
+    }
+
     /// Drag from `from` and release at `to`.
     fn drag(&mut self, from: Pos2, to: Pos2) {
         self.fixture.drag_at(from, to - from).settle();
@@ -278,6 +294,172 @@ fn a_selected_stop_and_a_picked_diamond_stay_selected_when_the_document_tab_move
     rig.fixture.settle();
     assert_eq!(selected_mid(&rig.app(), 2), Some(0), "the diamond stays picked in the moved tab");
     assert_eq!(rig.number("Location"), Some(30.0), "Location still shows the midpoint");
+}
+
+/// An unfinished Opacity or Location value belongs to the stop or midpoint it was typed for: after another stop, a
+/// midpoint or another object's stop is selected, the field shows the new target's value, even where it is the same,
+/// and further typing starts a new value instead of finishing the old expression.
+#[test]
+fn an_unfinished_stop_value_does_not_reach_another_stop() {
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.5, "color": "#808080"},
+        {"offset": 0.5, "color": "#404040"},
+        {"offset": 1, "color": "#000000"}
+    ]);
+    let mut app = app(json!({"gradient": {"stops": stops.clone()}}));
+    let a = app.session.active().unwrap().selection.objects[0];
+    let b = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let stops_of = |rig: &Rig, id: NodeId| match rig.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => g.gradient.stops.iter().map(|s| (s.offset, s.opacity)).collect::<Vec<_>>(),
+        p => panic!("expected a gradient fill, got {p:?}"),
+    };
+    let mut rig = Rig::new(app);
+
+    rig.type_unfinished("Opacity", "20+");
+    rig.app().run("gradient.selectStop", json!({"index": 2})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Opacity").as_deref(), Some("100 %"), "Opacity shows the other stop's value");
+    rig.finish("1");
+    let opacities: Vec<f32> = stops_of(&rig, a).into_iter().map(|(_, o)| o).collect();
+    assert_eq!(opacities, [1.0, 1.0, 0.01, 1.0], "the typing gives the other stop 1%, not 20+1");
+
+    rig.type_unfinished("Location", "20+");
+    rig.app().run("gradient.selectStop", json!({"index": 1})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Location").as_deref(), Some("50 %"), "Location shows the other stop's location");
+    rig.finish("1");
+    let offsets: Vec<f32> = stops_of(&rig, a).into_iter().map(|(o, _)| o).collect();
+    assert_eq!(offsets, [0.0, 0.01, 0.5, 1.0], "the other stop moves to 1%, not to 21%");
+
+    // Two midpoints, both at 50%.
+    let pick_mid = |rig: &Rig, i: usize| {
+        let mut app = rig.app();
+        app.run("gradient.selectStop", json!({"index": null})).unwrap();
+        app.ui.gradient_panel.mid_selected = Some((i, app.session.gradient_owner()));
+    };
+    pick_mid(&rig, 0);
+    rig.fixture.settle();
+    rig.type_unfinished("Location", "20+");
+    pick_mid(&rig, 2);
+    rig.fixture.settle();
+    assert_eq!(rig.text("Location").as_deref(), Some("50 %"), "Location shows the other midpoint");
+
+    // The same stop of another object's gradient.
+    rig.app().run("gradient.selectStop", json!({"index": 0})).unwrap();
+    rig.fixture.settle();
+    rig.type_unfinished("Opacity", "20+");
+    rig.app().run("select.set", json!({"ids": [b]})).unwrap();
+    rig.app().run("gradient.selectStop", json!({"index": 0})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Opacity").as_deref(), Some("100 %"), "Opacity shows the other object's stop");
+    rig.finish("1");
+    let b = NodeId(b.as_u64().unwrap());
+    assert_eq!((stops_of(&rig, a)[0].1, stops_of(&rig, b)[0].1), (1.0, 0.01), "the other object's stop takes 1%");
+}
+
+/// An unfinished value in a freeform point's Opacity or Spread field does not reach the next point selected, and one
+/// in Angle does not reach another object's gradient.
+#[test]
+fn an_unfinished_point_or_angle_value_does_not_reach_a_new_target() {
+    let mut app = app(json!({"gradient": {}}));
+    let a = app.session.active().unwrap().selection.objects[0];
+    let b = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"gradient": {}})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let mut rig = Rig::new(app);
+
+    let angle = rig.text("Angle");
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("select.set", json!({"ids": [b]})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Angle"), angle, "Angle shows the other object's angle");
+
+    rig.app().run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    let points =
+        |rig: &Rig| fill(&rig.app()).freeform.map(|f| f.points.iter().map(|p| (p.opacity, p.spread)).collect::<Vec<_>>()).unwrap_or_default();
+    let before = points(&rig);
+    for (n, label) in ["Opacity", "Spread"].into_iter().enumerate() {
+        rig.app().run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        rig.fixture.settle();
+        rig.type_unfinished(label, "20+");
+        rig.app().run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
+        rig.fixture.settle();
+        assert!(!rig.text(label).is_some_and(|t| t.contains('+')), "{label} shows the other point's value, not {:?}", rig.text(label));
+        rig.finish("1");
+        let now = points(&rig);
+        let value = |p: (f32, f32)| if n == 0 { p.0 } else { p.1 };
+        assert_eq!((value(now[0]), value(now[1])), (value(before[0]), 0.01), "{label}: the other point takes 1%, not 20+1");
+    }
+}
+
+/// An unfinished Aspect Ratio or Repeats value belongs to the gradient it was typed for: after another object with the
+/// same value is selected, the field shows that object's value, and further typing starts a new value.
+#[test]
+fn an_unfinished_aspect_or_repeats_value_does_not_reach_another_object() {
+    let gradient = json!({"gradient": {"kind": "radial", "aspect": 50, "spread": "repeat", "repeats": 3}});
+    let mut app = app(gradient.clone());
+    let a = app.session.active().unwrap().selection.objects[0];
+    let b = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    app.run("paint.setFill", gradient).unwrap();
+    let of = |rig: &Rig, id: NodeId| match rig.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => (g.geom.map(|x| (x.aspect * 100.0).round()), g.gradient.repeats),
+        p => panic!("expected a gradient fill, got {p:?}"),
+    };
+    let mut rig = Rig::new(app);
+
+    for (label, shown) in [("Aspect Ratio", "50 %"), ("Repeats", "3")] {
+        rig.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+        rig.fixture.settle();
+        rig.type_unfinished(label, "20+");
+        rig.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+        rig.fixture.settle();
+        assert_eq!(rig.text(label).as_deref(), Some(shown), "{label} shows the other object's value");
+        rig.finish("2");
+    }
+    assert_eq!(of(&rig, a), (Some(50.0), 3), "the first object keeps its gradient");
+    assert_eq!(of(&rig, b), (Some(2.0), 2), "the other object takes 2%, not 20+2, and 2 repeats, not 20+2");
+}
+
+/// An unfinished value is dropped when another object joins the selection, which keeps the same first object, and when
+/// another part of the same symbol instance is selected.
+#[test]
+fn an_unfinished_value_does_not_reach_a_wider_selection_or_another_symbol_part() {
+    let gradient = json!({"gradient": {"angle": 30}});
+    let angle_of = |rig: &Rig, id: NodeId| match rig.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => g.angle,
+        p => panic!("expected a gradient fill, got {p:?}"),
+    };
+    let mut objects = app(gradient.clone());
+    let a = objects.session.active().unwrap().selection.objects[0];
+    let b = NodeId(objects.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    objects.run("paint.setFill", gradient.clone()).unwrap();
+    objects.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let mut rig = Rig::new(objects);
+    let angle = rig.text("Angle");
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Angle"), angle, "Angle shows the wider selection's angle");
+    rig.finish("1");
+    assert_eq!((angle_of(&rig, a), angle_of(&rig, b)), (1.0, 1.0), "both objects take 1°, not 20+1");
+
+    // Two parts of one symbol instance with the same angle.
+    let mut parts = app(gradient.clone());
+    let left = parts.session.active().unwrap().selection.objects[0];
+    let right = parts.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    parts.run("paint.setFill", gradient).unwrap();
+    let symbol = parts.run("symbol.new", json!({"name": "Pair", "type": "dynamic", "ids": [left.0, right]})).unwrap()["id"].clone();
+    parts.run("symbol.instance.selectPart", json!({"id": symbol, "path": [0]})).unwrap();
+    let mut rig = Rig::new(parts);
+    let angle = rig.text("Angle");
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("symbol.instance.selectPart", json!({"id": symbol, "path": [1]})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(rig.text("Angle"), angle, "Angle shows the other part's angle");
 }
 
 /// A mirrored conic's Aspect Ratio field shows the extent's size, and a typed value keeps the
