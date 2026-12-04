@@ -9247,7 +9247,8 @@ is not a whole number of 0 or more, such as 1.5, -1 or "1" ("`subpath` must be a
 an `anchor` or `segment` in the same way. The document does not change and no undo step is recorded.
 `path.moveAnchor` to the point the anchor is at, and `path.setHandle` to the point the handle is at on an anchor that
 keeps its kind, leave the document as it is and record no undo step.
-On a path with rounded Live Corners, `path.moveAnchor` and `path.moveAnchors` (and the arrow keys) move the uncut corner
+On a path with Live Corners that store a radius (rounded, or straightened by an earlier move), `path.moveAnchor` and
+`path.moveAnchors` (and the arrow keys) move the uncut corner
 each moved anchor belongs to by the drag delta and cut the corners again at their radii. The corners stay live; a live
 rectangle or polygon becomes a path with live corners. The delta is measured from the drawn anchor, but the recut can
 move that anchor again: a grabbed arc end can finish away from a snap target, and `path.moveAnchor` can leave the drawn

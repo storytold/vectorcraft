@@ -294,6 +294,24 @@ pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corne
     }
 }
 
+/// Convert relative `radii` (fractions, one per anchor of the outline) after the outline changed
+/// from `before` to `after`: a corner that straightened keeps its document length as a fraction of
+/// `after`'s length, and a corner that bent again takes that length back as a fraction of its new
+/// maximum. Other radii are left as they are.
+pub fn rebase_relative_radii(before: &PathData, after: &PathData, radii: &mut [f64]) {
+    let (old_corners, new_corners) = (path_corners(before), path_corners(after));
+    let (old_dormant_scale, new_dormant_scale) = (dormant_radius_scale(before), dormant_radius_scale(after));
+    for (index, r) in radii.iter_mut().enumerate() {
+        let old = old_corners.binary_search_by_key(&index, |c| c.index).ok().map(|i| &old_corners[i]);
+        let new = new_corners.binary_search_by_key(&index, |c| c.index).ok().map(|i| &new_corners[i]);
+        match (old, new) {
+            (Some(c), None) => *r = (*r).clamp(0.0, 1.0) * c.max_radius() / new_dormant_scale,
+            (None, Some(c)) => *r = (*r * old_dormant_scale / c.max_radius()).clamp(0.0, 1.0),
+            _ => {}
+        }
+    }
+}
+
 /// Edit the anchors of the uncut outline that `anchors` (of the path as drawn) come from, while the
 /// path keeps its Live Corners: `edit` gets the outline in document space and those of its anchors,
 /// and the path is cut again with the same radii and kinds. A live rectangle or polygon becomes a
@@ -340,20 +358,10 @@ pub fn edit_corner_anchors(
             k += 1;
         }
     }
-    let before = relative.then(|| (path_corners(&base), dormant_radius_scale(&base)));
+    let before = relative.then(|| base.clone());
     edit(&mut base, &on_base);
-    if let Some((before, old_dormant_scale)) = before {
-        let after = path_corners(&base);
-        let new_dormant_scale = dormant_radius_scale(&base);
-        for (index, r) in radii.iter_mut().enumerate() {
-            let old = before.binary_search_by_key(&index, |c| c.index).ok().map(|i| &before[i]);
-            let new = after.binary_search_by_key(&index, |c| c.index).ok().map(|i| &after[i]);
-            match (old, new) {
-                (Some(c), None) => *r = (*r).clamp(0.0, 1.0) * c.max_radius() / new_dormant_scale,
-                (None, Some(c)) => *r = (*r * old_dormant_scale / c.max_radius()).clamp(0.0, 1.0),
-                _ => {}
-            }
-        }
+    if let Some(before) = before {
+        rebase_relative_radii(&before, &base, &mut radii);
     }
     let l = LiveShape::Path { base, radii, kinds, radii_relative: relative };
     *path = l.to_path();
