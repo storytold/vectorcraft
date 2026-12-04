@@ -1238,6 +1238,7 @@ dependencies = [
  "craft-browse",
  "craft-cms",
  "craft-color-ui",
+ "craft-control",
  "craft-dialogs",
  "craft-draw",
  "craft-font-catalog",
@@ -1278,6 +1279,16 @@ dependencies = [
  "flate2",
  "image",
  "ruzstd",
+]
+
+[[package]]
+name = "craft-ai-agents"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=d94a3593adcff504eaaad9e5aee4c84fd2f07a72#d94a3593adcff504eaaad9e5aee4c84fd2f07a72"
+dependencies = [
+ "dirs",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1417,8 +1428,13 @@ name = "craft-control"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=77ade517ecb2a6ad86feb2f9983a098ad5738fc6#77ade517ecb2a6ad86feb2f9983a098ad5738fc6"
 dependencies = [
+ "craft-ai-agents",
+ "craft-atomic",
  "craft-control-protocol",
+ "craft-flags",
  "craft-platform",
+ "dirs",
+ "log",
  "serde",
  "serde_json",
 ]
@@ -1536,6 +1552,16 @@ dependencies = [
 name = "craft-eps"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=77ade517ecb2a6ad86feb2f9983a098ad5738fc6#77ade517ecb2a6ad86feb2f9983a098ad5738fc6"
+
+[[package]]
+name = "craft-flags"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=77ade517ecb2a6ad86feb2f9983a098ad5738fc6#77ade517ecb2a6ad86feb2f9983a098ad5738fc6"
+dependencies = [
+ "craft-atomic",
+ "dirs",
+ "toml_edit",
+]
 
 [[package]]
 name = "craft-font-catalog"
@@ -8638,6 +8664,7 @@ dependencies = [
 name = "vectorcraft-cli"
 version = "0.25.1"
 dependencies = [
+ "craft",
  "log",
  "objc2-core-foundation",
  "objc2-core-text",
