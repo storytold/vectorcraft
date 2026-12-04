@@ -29,6 +29,7 @@ fn view_toggle_label(app: &VectorcraftApp, id: &str) -> Option<String> {
         "type.hiddenCharacters" => if v.hidden_chars { "Hide Hidden Characters" } else { "Show Hidden Characters" }.into(),
         "view.gradientAnnotator" => if v.gradient_annotator { "Hide Gradient Annotator" } else { "Show Gradient Annotator" }.into(),
         "view.livePaintGaps" => if v.live_paint_gaps { "Hide Live Paint Gaps" } else { "Show Live Paint Gaps" }.into(),
+        "view.curvatureComb" => if v.curvature_comb { "Hide Curvature Comb" } else { "Show Curvature Comb" }.into(),
         _ => return None,
     };
     Some(text)
@@ -356,6 +357,8 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Show Gradient Annotator",
     "Hide Live Paint Gaps",
     "Show Live Paint Gaps",
+    "Hide Curvature Comb",
+    "Show Curvature Comb",
     "Hide Artboards",
     "Show Artboards",
     "Hide Rulers",

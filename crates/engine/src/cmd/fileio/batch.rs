@@ -23,10 +23,13 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
         s.plugin_events_batch_settled(open);
     }
     let saved = (s.paint.clone(), s.fill_active, s.draw_mode, s.draw_inside, s.clipboard.clone(), s.untitled_counter, s.explicit_undo_group.clone());
+    let (clipboard_copied, copies) = (s.clipboard_copied, s.copies);
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
     let active = s.active;
+    // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
+    let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
     s.batch_stash = Some(vec![]);
     let mut grouped = Vec::with_capacity(cmds.len());
@@ -41,6 +44,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             results
         }
         Err(e) => {
+            s.swatch_renames = swatch_renames;
             roll_back(s, start, &stash);
             // The documents the steps opened are closed again: plug-ins are not told of them.
             s.forget_plugin_opens_since(opens);
@@ -48,6 +52,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.active = active;
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
+            (s.clipboard_copied, s.copies) = (clipboard_copied, copies);
             s.pending_paint = None;
             return Err(e);
         }
