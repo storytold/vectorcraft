@@ -818,8 +818,10 @@ fn next_code_line(src: &str, line: usize) -> usize {
 /// The changed new-side lines in each file. A pure deletion includes its anchor and the following
 /// line, or just line 1 when the anchor is 0, unless it deletes only blank lines and line comments
 /// ([`inert_deleted_line`]) that `can_change_test(path, old line)` places outside literals and tests.
-/// It also includes the blank and comment-only lines after it up to `code_after(path, line)`, the
-/// next new-side line with code, so a `return` that the deletion leaves after them counts as changed.
+/// When a hunk removes only blank lines and line comments and one of them can change a test, the
+/// changed lines also run from the line after the hunk's new lines up to `code_after(path, line)`,
+/// the next new-side line with code, so a `return` that a removed skip comment explained counts
+/// as changed.
 fn parse_diff_in(
     diff: &str,
     can_change_test: &dyn Fn(&str, usize) -> bool,
@@ -830,22 +832,31 @@ fn parse_diff_in(
     // Inside a file's header (from `diff --git` to its first hunk), where `+++ ` names the file.
     let (mut header, mut new_file) = (false, false);
     let mut old: Option<String> = None;
-    // The pure deletion being read: its anchor, whether a deleted line so far can change code, and
-    // the old line number of the next deleted line.
-    let mut deletion: Option<(usize, bool, usize)> = None;
-    let flush = |deletion: &mut Option<(usize, bool, usize)>, current: &Option<String>, out: &mut BTreeMap<String, Option<BTreeSet<usize>>>| {
-        if let (Some((start, true, _)), Some(path)) = (deletion.take(), current.as_ref()) {
-            let next = start.saturating_add(1);
-            let end = next.max(code_after(path, next));
+    // The hunk whose removed lines are being read: its new-side start and line count, whether a
+    // removed line so far can change code, whether every removed line so far is blank or a line
+    // comment, and the old line number of the next removed line.
+    type Removed = Option<(usize, usize, bool, bool, usize)>;
+    let mut deletion: Removed = None;
+    let flush = |deletion: &mut Removed, current: &Option<String>, out: &mut BTreeMap<String, Option<BTreeSet<usize>>>| {
+        if let (Some((start, count, true, inert, _)), Some(path)) = (deletion.take(), current.as_ref()) {
+            // Only removed comments reach past the next line, to the code that they explained.
+            let next = if count == 0 { start.saturating_add(1) } else { start.saturating_add(count) };
+            let end = if inert { next.max(code_after(path, next)) } else { next };
             if let Some(Some(lines)) = out.get_mut(path) {
-                lines.extend(start.max(1)..=end);
+                if count == 0 {
+                    lines.extend(start.max(1)..=end);
+                } else if inert {
+                    lines.extend(next..=end);
+                }
             }
         }
     };
     for line in diff.lines() {
-        if let (Some((_, significant, old_line)), false, Some(path)) = (deletion.as_mut(), header, current.as_deref()) {
+        if let (Some((_, _, significant, inert, old_line)), false, Some(path)) = (deletion.as_mut(), header, current.as_deref()) {
             if let Some(deleted) = line.strip_prefix('-') {
-                *significant |= !inert_deleted_line(deleted) || can_change_test(path, *old_line);
+                let blank_or_comment = inert_deleted_line(deleted);
+                *inert &= blank_or_comment;
+                *significant |= !blank_or_comment || can_change_test(path, *old_line);
                 *old_line += 1;
                 continue;
             }
@@ -871,11 +882,10 @@ fn parse_diff_in(
         } else if let (Some(hunk), Some(path)) = (line.strip_prefix("@@ "), &current) {
             header = false;
             if let (Some((start, count)), Some(Some(lines))) = (hunk_range(hunk), out.get_mut(path)) {
-                if count == 0 {
-                    deletion = Some((start, false, hunk_old_start(hunk).unwrap_or(0)));
-                } else {
+                if count > 0 {
                     lines.extend(start..start + count);
                 }
+                deletion = Some((start, count, false, true, hunk_old_start(hunk).unwrap_or(0)));
             }
         }
     }
@@ -1001,9 +1011,11 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
             let rest = rest.trim();
             let folded = rest.starts_with('>');
             let marks = rest.strip_prefix(['|', '>'])?;
-            marks.bytes().all(|c| matches!(c, b'-' | b'+') || c.is_ascii_digit()).then_some(folded)
+            // An indentation indicator gives the content's indentation past the `run` key's column.
+            let indent = marks.bytes().find(u8::is_ascii_digit).map(|d| key + usize::from(d - b'0'));
+            marks.bytes().all(|c| matches!(c, b'-' | b'+') || c.is_ascii_digit()).then_some((folded, indent))
         });
-        let Some(folded) = block else {
+        let Some((folded, indent)) = block else {
             units.push((line.to_owned(), false));
             continue;
         };
@@ -1012,7 +1024,7 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
             body.push(next);
             lines.next();
         }
-        let script = if folded { fold_block(&body) } else { body.iter().map(|l| format!("{}\n", l.trim_start())).collect() };
+        let script = if folded { fold_block(&body, indent) } else { body.iter().map(|l| format!("{}\n", l.trim_start())).collect() };
         units.push((script, true));
     }
     units.into_iter().flat_map(|(unit, script)| {
@@ -1035,7 +1047,9 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
         let assignments = line.match_indices('=').filter_map(|(at, _)| {
             let name = line[..at].rsplit(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).next().unwrap_or_default();
             let from = at - name.len();
-            let word_start = |p: usize| p == 0 || line.as_bytes().get(p - 1).is_some_and(|c| c.is_ascii_whitespace() || *c == b';');
+            // A command separator or a subshell opener ends the word before it (`true&&NAME=x`).
+            let word_start =
+                |p: usize| p == 0 || line.as_bytes().get(p - 1).is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b';' | b'&' | b'|' | b'('));
             // Inside quotes, only a quote that opens a whole word right before the name starts
             // an assignment, not one inside a value (`m="NAME=x"`).
             // A word is an assignment where the shell reads it as one: before the command name
@@ -1054,10 +1068,11 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
 /// The text of a folded (`>`) YAML block scalar from its content lines. A line break between two
 /// lines at the block's indentation becomes a space, a line break before blank lines is dropped and
 /// each blank line becomes a line break, and lines indented deeper keep their line breaks and their
-/// extra indentation (YAML 1.2.2, section 8.1.3).
-fn fold_block(body: &[&str]) -> String {
+/// extra indentation (YAML 1.2.2, section 8.1.3). The block's indentation is `explicit`, from an
+/// indentation indicator, or else that of its first line that is not blank.
+fn fold_block(body: &[&str], explicit: Option<usize>) -> String {
     let indent = |l: &str| l.len() - l.trim_start().len();
-    let base = body.iter().find(|l| !l.trim().is_empty()).map_or(0, |l| indent(l));
+    let base = explicit.unwrap_or_else(|| body.iter().find(|l| !l.trim().is_empty()).map_or(0, |l| indent(l)));
     let (mut out, mut prev, mut blanks) = (String::new(), None::<bool>, 0usize);
     for line in body {
         if line.trim().is_empty() {
@@ -1151,7 +1166,14 @@ fn writes_env_file(command: &str) -> bool {
     command.match_indices("GITHUB_ENV").any(|(at, name)| {
         let before = command[..at].trim_end_matches(['"', '\'', '$', '{']);
         let before = before.strip_suffix("env:").unwrap_or(before).trim_end_matches(['"', '\'', '$', '{']).trim_end();
-        if before.ends_with('>') {
+        if let Some(op) = before.strip_suffix('>') {
+            // Only a redirection of standard output (`>>`, `1>>`, `&>>`) carries what is printed.
+            let op = op.strip_suffix('>').unwrap_or(op);
+            let digits = op.len() - op.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            let word = op[..op.len() - digits].is_empty() || op[..op.len() - digits].ends_with(char::is_whitespace);
+            if digits > 0 && word && &op[op.len() - digits..] != "1" {
+                return false;
+            }
             return !stdout_redirected(command[at + name.len()..].trim_start_matches(['"', '\'', '}']));
         }
         let element = before.rfind('|').map_or(before, |p| &before[p + 1..]);
@@ -1160,7 +1182,8 @@ fn writes_env_file(command: &str) -> bool {
 }
 
 /// Whether `rest`, the text after a redirection's target, redirects standard output again before
-/// the pipeline's next command or the end of the group that holds it: a `>`, `>>`, `1>`, `&>` or
+/// the pipeline's next command, a command separator (`;`, `&&`, `&`, a line break) or the end of
+/// the group that holds it: a `>`, `>>`, `1>`, `&>` or
 /// `>&2` outside quotes. A redirection of another descriptor (`2>`, `2>&1`) leaves standard output
 /// where it was, and so does one of an enclosing `( … )` or `{ … }` group.
 fn stdout_redirected(rest: &str) -> bool {
@@ -1187,6 +1210,9 @@ fn stdout_redirected(rest: &str) -> bool {
             b')' | b'}' if depth == 0 => return false,
             b')' | b'}' => depth -= 1,
             b'|' => return false,
+            // A redirection of a later command applies to that command only.
+            b';' | b'\n' if depth == 0 => return false,
+            b'&' if depth == 0 && b.get(i + 1) != Some(&b'>') && (i == 0 || !matches!(b[i - 1], b'>' | b'<')) => return false,
             b'>' if i == 0 || b[i - 1] != b'>' => {
                 // A descriptor number counts only when it is a whole word (`2>`, not `a2>`).
                 let digits = b[..i].iter().rev().take_while(|d| d.is_ascii_digit()).count();
@@ -2631,7 +2657,8 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
         })
     });
     let sizes = Sizes { file: &v.file.m, consts: OnceCell::new(), src: v.file.src, open: v.t.open, cond: RefCell::default() };
-    if checked || first_item_guard(&body, &sizes) {
+    let (any_item, item_roots) = first_item_guard(&body, &sizes);
+    if checked || any_item {
         return vec![];
     }
     v.asserts
@@ -2669,6 +2696,10 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
             // check inside it, or after it, while nothing between the read and the `.all(…)` changes
             // its item count at all (`xs.push(1)` included).
             let guards = |root: Option<&str>, need: usize, call: usize| {
+                // An item read by a numeric index or a first-item unwrap shows that its own local has one.
+                if root.is_some_and(|r| item_roots.iter().any(|n| n == r)) {
+                    return true;
+                }
                 direct.iter().any(|(name, to, read_at, count)| {
                     // A strict bound past `usize::MAX` (`xs.len() > usize::MAX`) cannot hold, so it
                     // guards nothing.
@@ -2683,7 +2714,9 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                         !may_shrink(&body[..at], name.as_bytes(), *to)
                     } else if *to <= end {
                         let (from, until) = if *read_at < call { (read_at + name.len(), call) } else { (call, *read_at) };
-                        !may_change(&body[..until], name.as_bytes(), from, false)
+                        // A check joined to the `.all(…)` by `||` need not hold for the assertion to
+                        // pass (`xs.len() >= 2 || xs.windows(2).all(valid)`).
+                        !may_change(&body[..until], name.as_bytes(), from, false) && !joined_by_or(&body[from.min(until)..until])
                     } else {
                         !may_change(&body[..*to], name.as_bytes(), end, false)
                     };
@@ -2691,7 +2724,7 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                 })
             };
             if alls.is_empty() {
-                return !guards(None, 1, at);
+                return item_roots.is_empty() && !guards(None, 1, at);
             }
             !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call))
         })
@@ -2708,6 +2741,21 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
             h
         })
         .collect()
+}
+
+/// Whether `b` holds a `||` outside the brackets that open inside it, so the code before it and
+/// the code after it are alternatives.
+fn joined_by_or(b: &[u8]) -> bool {
+    let mut depth = 0i32;
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'|' if depth <= 0 && b.get(i + 1) == Some(&b'|') => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The plain local a method chain at the end of `text` starts from: `xs` of `{let ok=xs.windows(2)`,
@@ -4195,12 +4243,19 @@ fn strip_all_predicates(body: &mut [u8]) {
     }
 }
 
-/// Whether test code accesses an item in a way that fails on an empty collection: a first item, or
-/// an index written as a number.
-fn first_item_guard(body: &[u8], sizes: &Sizes) -> bool {
+/// Where test code accesses an item in a way that fails on an empty collection: a first item, or an
+/// index written as a number. The flag is true for an access whose collection is not a plain local
+/// (`rows()[0]`), which counts for every collection; the list names the plain locals that such
+/// accesses read (`expected` of `expected[1]`), each of which then has an item.
+fn first_item_guard(body: &[u8], sizes: &Sizes) -> (bool, Vec<String>) {
     let compact = norm(body);
+    let (mut any, mut roots) = (false, vec![]);
+    let mut add = |head: &str| match chain_root(head) {
+        Some(root) => roots.push(root.to_owned()),
+        None => any = true,
+    };
     let unwrapped = [".first().unwrap()", ".first().expect(", ".next().unwrap()", ".next().expect("];
-    let indexed = compact.match_indices('[').any(|(at, _)| {
+    let indexed = compact.match_indices('[').filter(|&(at, _)| {
         let digits = compact[at + 1..].bytes().take_while(u8::is_ascii_digit).count();
         let end = at + 1 + digits;
         if digits == 0 || compact.as_bytes().get(end) != Some(&b']') {
@@ -4234,7 +4289,10 @@ fn first_item_guard(body: &[u8], sizes: &Sizes) -> bool {
             && calls.ends_with('.');
         !all_over_item && array_literal_len(&compact[..=end], sizes).is_none_or(|n| n == 0)
     });
-    indexed || unwrapped.iter().any(|g| compact.contains(g)) || panicking_first_binding(body)
+    for (at, _) in indexed.chain(unwrapped.iter().flat_map(|g| compact.match_indices(g))) {
+        add(&compact[..at]);
+    }
+    (any || panicking_first_binding(body), roots)
 }
 
 /// Whether a `let Some(…) = ….first() else { panic!(…) }` binding checks for an item.
@@ -7219,10 +7277,16 @@ fn field_value(base: &str, field: &str, pos: usize, local: &LocalAt) -> Option<(
     };
     let v = value.as_bytes();
     let open = v.iter().take_while(|&&c| is_ident(c) || c == b':').count();
-    if open == 0 || !matches!(v.get(open), Some(b'{' | b'(')) || matching(v, open) != Some(v.len() - 1) {
+    // A tuple literal (`(5, Kind::A)`) has no name before its parenthesis.
+    let tuple = open == 0 && v.first() == Some(&b'(');
+    if (open == 0 && !tuple) || !matches!(v.get(open), Some(b'{' | b'(')) || matching(v, open) != Some(v.len() - 1) {
         return None;
     }
     let args = split_args(v, open + 1, v.len() - 1);
+    // Parentheses around one expression without a comma only group it.
+    if tuple && args.len() < 2 && !value[..v.len() - 1].trim_end().ends_with(',') {
+        return None;
+    }
     let text = |&(a, b): &(usize, usize)| value[a..b].to_owned();
     if v[open] == b'(' {
         return args.get(field.parse::<usize>().ok()?).map(|arg| (text(arg), at));
@@ -13065,6 +13129,21 @@ mod tests {
         let kept = note.replace("// a note\n", "");
         let code_after = |_: &str, line: usize| next_code_line(&kept, line);
         assert_eq!(parse_diff_in(&after, &|_, _| false, &code_after)[path], Some(BTreeSet::new()), "a comment outside every test");
+        let replaced = base.replace("        // The fixture is optional.", "");
+        let replacement = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -4 +4 @@\n-        // The fixture is optional.\n+\n");
+        let code_after = |p: &str, line: usize| if p == path { next_code_line(&replaced, line) } else { line };
+        let changed = parse_diff_in(&replacement, &can_change_test, &code_after);
+        let found = lint_file(path, &replaced, &ctx());
+        let hit = found.iter().find(|h| h.rule == Rule::EarlyReturn).unwrap();
+        assert!(touches(hit, changed[path].as_ref()), "a skip comment replaced by a blank line: {changed:?}");
+        let import = "fn helper() {}\nuse x::y;\n\n\n#[test]\nfn t() {}\n";
+        let kept = import.replace("use x::y;\n", "");
+        let removed = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -2 +1,0 @@\n-use x::y;\n");
+        let code_after = |_: &str, line: usize| next_code_line(&kept, line);
+        let changed = parse_diff_in(&removed, &|_, _| true, &code_after);
+        let found = lint_file(path, &kept, &ctx());
+        assert_eq!(found[0].rule, Rule::NoAssertion);
+        assert!(!touches(&found[0], changed[path].as_ref()), "an import deleted before blank lines: {changed:?}");
     }
 
     #[test]
@@ -13083,7 +13162,26 @@ mod tests {
         assert_eq!(upper_words(separate).collect::<Vec<_>>(), ["MY_SAMPLES"], "a blank line keeps the break");
         let deeper = "- run: >\n    echo hi\n      MY_SAMPLES=fixtures cargo test\n";
         assert_eq!(upper_words(deeper).collect::<Vec<_>>(), ["MY_SAMPLES"], "a deeper line keeps its break");
-        assert_eq!(fold_block(&["  a", "  b", "", "  c", "    d", "  e"]), "a b\nc\n  d\ne\n");
+        assert_eq!(fold_block(&["  a", "  b", "", "  c", "    d", "  e"], None), "a b\nc\n  d\ne\n");
+        let explicit = "- run: >2-\n      echo hi\n    MY_SAMPLES=fixtures cargo test\n";
+        assert_eq!(upper_words(explicit).collect::<Vec<_>>(), ["MY_SAMPLES"], "an indentation indicator sets the indentation");
+    }
+
+    #[test]
+    fn an_assignment_follows_a_separator_without_a_space() {
+        assert_eq!(upper_words("run: true&&MY_SAMPLES=fixtures cargo test\n").collect::<Vec<_>>(), ["MY_SAMPLES"]);
+        assert!(!upper_words("run: echo \"a&&MY_SAMPLES=fixtures\"\n").any(|n| n == "MY_SAMPLES"), "inside quotes");
+    }
+
+    #[test]
+    fn only_a_stdout_redirection_writes_to_the_environment_file() {
+        assert!(!writes_env_file("echo \"MY_SAMPLES=fixtures\" 2>> \"$GITHUB_ENV\""));
+        assert!(writes_env_file("echo \"MY_SAMPLES=fixtures\" 1>> \"$GITHUB_ENV\""));
+        assert!(writes_env_file("echo \"MY_SAMPLES=fixtures\" &>> \"$GITHUB_ENV\""));
+        let group = "run: { echo \"MY_SAMPLES=fixtures\" >> \"$GITHUB_ENV\"; echo done > setup.log; }\n";
+        assert_eq!(upper_words(group).collect::<Vec<_>>(), ["MY_SAMPLES"], "a redirection of the next command");
+        assert!(writes_env_file("echo MY_SAMPLES=fixtures >> \"$GITHUB_ENV\" && echo done > setup.log"));
+        assert!(!writes_env_file("echo MY_SAMPLES=fixtures >> \"$GITHUB_ENV\" > a.log; echo done"), "the same command");
     }
 
     #[test]
@@ -13146,6 +13244,20 @@ mod tests {
         let other = "#[test]\nfn t() {\n    let xs = f();\n    let ys = g();\n    assert_eq!(xs.len(), 2);\n    assert!(ys.windows(2).all(|w| w[0] < w[1]));\n}\n";
         assert_eq!(only("all-unguarded", other), [(6, "all-unguarded")]);
         assert_eq!(only("all-unguarded", &other.replace("ys.windows", "xs.windows")), []);
+    }
+
+    #[test]
+    fn a_size_check_joined_by_or_guards_no_all() {
+        let joined = "#[test]\nfn t() {\n    let xs = f();\n    assert!(xs.len() >= 2 || xs.windows(2).all(|w| w[0] < w[1]));\n}\n";
+        assert_eq!(only("all-unguarded", joined), [(4, "all-unguarded")]);
+        assert_eq!(only("all-unguarded", &joined.replace("||", "&&")), []);
+    }
+
+    #[test]
+    fn an_index_guards_only_the_collection_it_reads() {
+        let other = "#[test]\nfn t() {\n    let expected = f();\n    let actual = g();\n    let _ = expected[1];\n    assert!(actual.iter().all(|x| valid(x)));\n}\n";
+        assert_eq!(only("all-unguarded", other), [(6, "all-unguarded")]);
+        assert_eq!(only("all-unguarded", &other.replace("expected[1]", "actual[1]")), []);
     }
 
     #[test]
@@ -13312,6 +13424,7 @@ mod tests {
             "#[test]\nfn t() {\n    let shown = Kind::A.to_string();\n    assert_eq!(shown, \"a\");\n}\n",
             "#[test]\nfn t() {\n    let c: u8 = 5.into();\n    assert_eq!(c, 5);\n}\n",
             "#[test]\nfn t() {\n    let pair = Pair(5, Kind::A);\n    assert_eq!(pair.1.to_string(), \"a\");\n}\n",
+            "#[test]\nfn t() {\n    let pair = (5, Kind::A);\n    assert_eq!(pair.1.to_string(), \"a\");\n}\n",
             "#[test]\nfn t() {\n    let xs = [Input { n: 5 }];\n    assert_eq!(xs[0].len(), 5);\n}\n",
             "#[test]\nfn t() {\n    let xs = [[Input { n: 5 }]];\n    assert_eq!(xs[0][0].len(), 5);\n}\n",
         ] {
@@ -13323,6 +13436,7 @@ mod tests {
             "#[test]\nfn t() {\n    let xs = [[1, 2]];\n    assert_eq!(xs[0].len(), 2);\n}\n",
             "#[test]\nfn t() {\n    let input = Input { n: 5 };\n    assert_eq!(input.n.to_string(), \"5\");\n}\n",
             "#[test]\nfn t() {\n    let pair = Pair(5, Kind::A);\n    assert_eq!(pair.0.to_string(), \"5\");\n}\n",
+            "#[test]\nfn t() {\n    let pair = (5, Kind::A);\n    assert_eq!(pair.0.to_string(), \"5\");\n}\n",
         ] {
             assert_eq!(only("fixture-only", src), [(2, "fixture-only")], "{src}");
         }
