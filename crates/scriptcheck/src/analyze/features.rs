@@ -567,11 +567,14 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                     return 0;
                 }
                 // A function body that replaces the method may run before the call, wherever it is in
-                // the text.
+                // the text. The replacement is kept for the body that declares the variable: the
+                // innermost body around the call that declares it, or the global code.
                 let looped = at.is_some_and(|at| {
+                    let owner = self.scopes.iter().rev().find(|s| s.saved.get(r.text).is_some_and(|v| v.local)).map(|s| s.start);
                     self.declared.looped_full
-                        || self.declared.method_replaced.contains(&(self.scopes.last().map(|s| s.start), r.text))
-                        || self.declared.looped.get(&(self.scopes.last().map(|s| s.start), r.text)).is_some_and(|ids| {
+                        || self.declared.method_replaced_any.contains(r.text)
+                        || self.declared.method_replaced.contains(&(owner, r.text))
+                        || self.declared.looped.get(&(owner, r.text)).is_some_and(|ids| {
                             let next = self.declared.loop_spans.partition_point(|(start, _)| *start <= at);
                             next.checked_sub(1).is_some_and(|id| at < self.declared.loop_spans[id].1 && ids.binary_search(&id).is_ok())
                         })

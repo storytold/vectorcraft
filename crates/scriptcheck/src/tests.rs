@@ -1088,6 +1088,72 @@ fn a_method_replaced_by_a_computed_key_an_operator_or_an_alias_ends_the_own_save
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A function that replaces a variable's `saveAs` may stand before the `var` statement that declares
+/// the variable in the body around it, since `var` declares the name for the whole body: the call
+/// after the literal writes a file. A function whose own later `var` declares the name replaces
+/// the method on its own variable, which leaves the outer one the script's own.
+#[test]
+fn a_method_replaced_before_the_hoisted_var_that_declares_it_ends_the_own_save_as() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "function run() {\n",
+        "  function fix() { give(mine); }\n",
+        "  var mine = {saveAs: function () {}};\n",
+        "  mine.saveAs(f);\n",
+        "}\n",
+        "function late() {\n",
+        "  mine2 = {saveAs: function () {}};\n",
+        "  mine2.saveAs(f);\n",
+        "  function fix() { give(mine2); }\n",
+        "  var mine2;\n",
+        "}\n",
+        "function deep() {\n",
+        "  held = {saveAs: function () {}};\n",
+        "  held.saveAs(f);\n",
+        "  function a() { function b() { held.saveAs = w; } }\n",
+        "  var held;\n",
+        "}\n",
+        "function calm() {\n",
+        "  var quiet = {saveAs: function () {}};\n",
+        "  function g(w) { give(quiet); var quiet; }\n",
+        "  quiet.saveAs(f);\n",
+        "}\n",
+        "function own() {\n",
+        "  give(mine3);\n",
+        "  var mine3 = {saveAs: function () {}};\n",
+        "  mine3.saveAs(f);\n",
+        "}\n",
+        "function par() {\n",
+        "  function fix(mine4) { mine4.saveAs = w; }\n",
+        "  var mine4 = {saveAs: function () {}};\n",
+        "  mine4.saveAs(f);\n",
+        "}\n",
+        "var local = {saveAs: function () {}};\n",
+        "local.saveAs(f);\n",
+        "function h(a, local) { return local; }\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 9, 15][..]));
+}
+
+/// A call inside a nested function on a variable of the body around it, whose `saveAs` another
+/// function replaces, writes a file: the replacement is looked up for the body that declares the
+/// variable, not for the innermost body.
+#[test]
+fn a_call_in_a_nested_function_on_a_replaced_outer_variable_writes_a_file() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "function run() {\n",
+        "  var mine = {saveAs: function () {}};\n",
+        "  function use() { mine.saveAs(f); }\n",
+        "  function fix(w) { give(mine); }\n",
+        "}\n",
+        "var top = {saveAs: function () {}};\n",
+        "function use2() { var other = 1; top.saveAs(f); }\n",
+        "function fix2(w) { give(top); }\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 8][..]));
+}
+
 /// A global variable read through the global object as a value (`$.global.local`, `this.local`,
 /// `globalThis.local`) may be held under another name, also by a hoisted function declared before
 /// the literal: the variable's `saveAs` writes a file.

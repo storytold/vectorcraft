@@ -78,10 +78,14 @@ pub(crate) struct Declared<'s> {
     pub(super) body_assigned: HashSet<&'s str>,
     /// The variables whose document write method a function body may replace (`local.saveAs = …`,
     /// `local['saveAs'] += …`, `local[k] = …`, `var y = local`), unless the body declared the name
-    /// before it, each by the offset of the `{` of the function body that declares it (`None`: the
-    /// global code's). The function may run at any time after it is defined, also before its body in
-    /// the text when it is a declaration.
+    /// before it, each by the offset of the `{` of the function body that declares it anywhere in
+    /// the body (`None`: the global code's). The function may run at any time after it is defined,
+    /// also before its body in the text when it is a declaration.
     pub(super) method_replaced: HashSet<(Option<usize>, &'s str)>,
+    /// The variables of [`Declared::method_replaced`] whose declaring body is not known, because a
+    /// body around the replacement is past [`crate::Limits::nesting`] or ran out of room for its
+    /// names: the replacement counts for a variable of that name in any body.
+    pub(super) method_replaced_any: HashSet<&'s str>,
     /// The file has an `#include` line: the included file's code may give its variables values.
     pub(super) includes: bool,
     /// The variables assigned inside a loop, its parentheses included (`name = …`), each by the
@@ -159,6 +163,20 @@ struct Declarations<'s, 'a, 'l> {
     keys: Vec<Key>,
     /// The loops being read, the innermost last, up to [`crate::Limits::nesting`].
     loops: Vec<Loop>,
+    /// The replacements of a variable's methods ([`Declared::method_replaced`]) read so far, each with
+    /// the entries of [`Declared::bodies`] around it, the outermost first. A `var` statement later in
+    /// a body declares the name for the whole body, so the body that declares the variable is found
+    /// once every body's names are known.
+    replaced: HashSet<(Vec<usize>, &'s str)>,
+    /// The entries of [`Declared::bodies`] whose names ran out of room: one of them may declare any
+    /// name.
+    names_full: HashSet<usize>,
+    /// The parameters of the function whose parentheses are being read: the bracket depth inside
+    /// them, the names so far, and whether they ran out of room.
+    params: Option<(usize, Vec<&'s str>, bool)>,
+    /// The parameters of each entry of [`Declared::bodies`], which are the body's own variables
+    /// (ECMA-262 3rd edition, section 10.1.3).
+    body_params: HashMap<usize, Vec<&'s str>>,
     out: Declared<'s>,
 }
 
@@ -213,6 +231,10 @@ pub(crate) fn declarations<'s>(src: &'s str, acc: &mut Acc) -> Declared<'s> {
         untracked: None,
         keys: vec![],
         loops: vec![],
+        replaced: HashSet::new(),
+        names_full: HashSet::new(),
+        params: None,
+        body_params: HashMap::new(),
         out: Declared::default(),
     };
     let mut breaks = LineBreaks::default();
@@ -227,6 +249,7 @@ pub(crate) fn declarations<'s>(src: &'s str, acc: &mut Acc) -> Declared<'s> {
     while let Some(body) = d.bodies.pop() {
         d.settle_looped(body);
     }
+    d.settle_replaced();
     let mut out = d.out;
     for ids in out.looped.values_mut() {
         ids.sort_unstable();
@@ -261,6 +284,17 @@ impl<'s> Declarations<'s, '_, '_> {
             self.bracket(&t);
         } else if t.kind == T::Ident {
             self.declaration(&t);
+            let depth = self.depth();
+            if let Some((at, names, full)) = self.params.as_mut()
+                && *at == depth
+                && (is(h0, "(") || is(h0, ","))
+            {
+                if self.acc.room(names.len()) {
+                    names.push(t.text);
+                } else {
+                    *full = true;
+                }
+            }
         }
         let depth = self.depth();
         self.loop_end(&t, depth);
@@ -369,11 +403,62 @@ impl<'s> Declarations<'s, '_, '_> {
         }
         // Only the innermost body's own variable is not the one a nested function may reach from
         // outside before the call runs.
-        let own = self.untracked.is_none() && self.bodies.last().is_some_and(|b| b.names.contains(name));
+        let own = self.untracked.is_none()
+            && self.bodies.last().is_some_and(|b| b.names.contains(name) || self.body_params.get(&b.index).is_some_and(|p| p.contains(&name)));
         if (!self.bodies.is_empty() || self.untracked.is_some()) && !own {
-            // The variable is the one the innermost body around declared so far, or the global code's.
-            let owner = self.bodies.iter().rev().find(|b| b.names.contains(name)).and_then(|b| self.out.bodies.get(b.index)).map(|(at, _)| *at);
-            let key = (owner, name);
+            if self.untracked.is_some() {
+                // A body past the nesting limit keeps no names, so any body around may declare the
+                // variable.
+                if self.out.method_replaced_any.contains(name) || self.acc.room(self.out.method_replaced_any.len()) {
+                    self.out.method_replaced_any.insert(name);
+                } else {
+                    self.out.unsure = true;
+                }
+            } else {
+                let key = (self.bodies.iter().map(|b| b.index).collect::<Vec<_>>(), name);
+                if self.replaced.contains(&key) || self.acc.room(self.replaced.len()) {
+                    self.replaced.insert(key);
+                } else {
+                    self.out.unsure = true;
+                }
+            }
+        }
+    }
+
+    /// Keeps each replacement in [`Self::replaced`] for the innermost body around it that declares
+    /// the variable anywhere in the body, or as a parameter, or for the global code when none does.
+    /// A replacement of a variable of the innermost body itself is not kept, as when the body
+    /// declared it before the replacement. When a body around it ran out of room for its names, the
+    /// body that declares the variable is not known, and the replacement counts for the variable of
+    /// that name in every body ([`Declared::method_replaced_any`]).
+    fn settle_replaced(&mut self) {
+        for (around, name) in std::mem::take(&mut self.replaced) {
+            let mut owner = None;
+            let mut known = true;
+            for (i, &index) in around.iter().enumerate().rev() {
+                if self.out.bodies.get(index).is_some_and(|(_, names)| names.contains(&name))
+                    || self.body_params.get(&index).is_some_and(|p| p.contains(&name))
+                {
+                    owner = self.out.bodies.get(index).map(|(at, _)| (*at, i + 1 == around.len()));
+                    break;
+                }
+                if self.names_full.contains(&index) {
+                    known = false;
+                    break;
+                }
+            }
+            if !known {
+                if self.out.method_replaced_any.contains(name) || self.acc.room(self.out.method_replaced_any.len()) {
+                    self.out.method_replaced_any.insert(name);
+                } else {
+                    self.out.unsure = true;
+                }
+                continue;
+            }
+            if owner.is_some_and(|(_, innermost)| innermost) {
+                continue;
+            }
+            let key = (owner.map(|(at, _)| at), name);
             if self.out.method_replaced.contains(&key) || self.acc.room(self.out.method_replaced.len()) {
                 self.out.method_replaced.insert(key);
             } else {
@@ -666,7 +751,11 @@ impl<'s> Declarations<'s, '_, '_> {
         match t.text {
             "(" | "[" | "{" => {
                 let body = t.text == "{" && self.function.take() == Some(self.depth());
+                let params = t.text == "(" && self.function == Some(self.depth());
                 self.brackets.open(t, self.acc.limits.nesting);
+                if params {
+                    self.params = Some((self.depth(), vec![], false));
+                }
                 if t.text == "[" {
                     // After a value, `[` starts a property's name in brackets (ECMA-262 3rd
                     // edition, section 11.2.1); elsewhere it starts an array literal.
@@ -680,8 +769,17 @@ impl<'s> Declarations<'s, '_, '_> {
                 if !body {
                     return;
                 }
+                let params = self.params.take();
                 if self.bodies.len() < self.acc.limits.nesting {
                     let index = self.out.bodies.len();
+                    if let Some((_, names, full)) = params {
+                        if full {
+                            self.names_full.insert(index);
+                        }
+                        if !names.is_empty() {
+                            self.body_params.insert(index, names);
+                        }
+                    }
                     self.out.bodies.push((t.start, vec![]));
                     self.bodies.push(Body {
                         depth: self.depth(),
@@ -739,10 +837,14 @@ impl<'s> Declarations<'s, '_, '_> {
             return;
         }
         if let Some(body) = self.bodies.last_mut() {
-            if (var || body.depth == depth) && !body.names.contains(t.text) && self.acc.room(body.names.len()) {
-                body.names.insert(t.text);
-                if let Some((_, names)) = self.out.bodies.get_mut(body.index) {
-                    names.push(t.text);
+            if (var || body.depth == depth) && !body.names.contains(t.text) {
+                if self.acc.room(body.names.len()) {
+                    body.names.insert(t.text);
+                    if let Some((_, names)) = self.out.bodies.get_mut(body.index) {
+                        names.push(t.text);
+                    }
+                } else {
+                    self.names_full.insert(body.index);
                 }
             }
         } else if function && depth == 0 && !self.out.global.contains(t.text) && self.acc.room(self.out.global.len()) {
