@@ -1,0 +1,135 @@
+//! Agents in the open window: the link follows the launcher's switch, agent requests stay inside
+//! the agent folders, and agents can't change the agent settings.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use craft::automation::agents::{AgentSettings, AgentSwitch, CONNECTION_FILE, read_connection};
+use craft::automation::client::ControlClient;
+use serde_json::{Value, json};
+use vectorcraft_engine::Session;
+use vectorcraft_engine::file_access::{self, AutomationRoots};
+
+use super::Agents;
+use crate::{Services, VectorcraftApp};
+
+/// A test's folder with `settings` (the app's settings folder), `in` (the read folder, with
+/// `a.svg`), `out` (the write folder) and `outside` (with `b.svg`).
+fn folders(tag: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("vc-ui-agents-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for d in ["settings", "in", "out", "outside"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="20" height="10"/></svg>"#;
+    std::fs::write(base.join("in/a.svg"), svg).unwrap();
+    std::fs::write(base.join("outside/b.svg"), svg).unwrap();
+    base
+}
+
+fn s(p: PathBuf) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// An app with the desktop's file services whose agents link follows `switch`, with `in` and `out`
+/// as the agent folders; the settings it saves land in the returned list.
+fn app_with_agents(base: &Path, switch: AgentSwitch) -> (VectorcraftApp, Arc<Mutex<Vec<AgentSettings>>>) {
+    let services = Services {
+        read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))),
+        write: Some(Box::new(|p: &str, b: &[u8]| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()))),
+        ..Default::default()
+    };
+    let mut settings = AgentSettings::default();
+    settings.read_root = s(base.join("in"));
+    settings.write_root = s(base.join("out"));
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let into = saved.clone();
+    let save: super::SaveFn = Box::new(move |settings| {
+        into.lock().unwrap().push(settings.clone());
+        Ok(())
+    });
+    let agents = Agents::new(Some(base.join("settings")), "VectorCraft test".into(), switch, settings, save).with_default_folder(None);
+    let app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services).with_agents(agents));
+    (app, saved)
+}
+
+/// One request from an agent's client through the link's server, answered by the app's frames: the client
+/// thread hands its reply back over a channel, and the app runs a pass while it waits.
+fn agent_request(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, method: &str, params: Value) -> Result<Value, String> {
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    let mut c = client.take().expect("a connected client");
+    let sent = method.to_owned();
+    let (done, reply) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = c.call(&sent, params);
+        let _ = done.send((c, r));
+    });
+    for _ in 0..2000 {
+        app.run_control(&ctx);
+        app.poll_input(&ctx);
+        if let Ok((c, r)) = reply.recv_timeout(std::time::Duration::from_millis(5)) {
+            *client = Some(c);
+            return r;
+        }
+    }
+    panic!("the app did not answer {method:?}")
+}
+
+// With the launcher's switch naming VectorCraft, the window serves agents on loopback and publishes
+// where; their requests open and save only inside the agent folders, while the person is not confined.
+#[test]
+fn agents_reach_the_window_only_inside_the_agent_folders() {
+    let base = folders("on");
+    let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(true, true));
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    super::sync(&mut app, &ctx);
+    let port = app.agents.as_ref().and_then(|a| a.status().port).expect("the link listens while the switch allows it");
+    let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
+    assert_eq!(connection.port, port);
+    let token = std::fs::read_to_string(&connection.token_file).unwrap();
+    let mut client = Some(ControlClient::connect(([127, 0, 0, 1], port).into(), token.trim()).unwrap());
+
+    let inside = agent_request(&mut app, &mut client, "app.open", json!({"path": s(base.join("in/a.svg"))}));
+    assert!(inside.is_ok(), "{inside:?}");
+    let outside = agent_request(&mut app, &mut client, "app.open", json!({"path": s(base.join("outside/b.svg"))}));
+    assert!(outside.as_ref().is_err_and(|e| e.contains("outside the read root")), "{outside:?}");
+    let saved = agent_request(&mut app, &mut client, "app.export", json!({"path": s(base.join("outside/a.png")), "format": "png"}));
+    assert!(saved.as_ref().is_err_and(|e| e.contains("outside the write root")), "{saved:?}");
+    assert!(!base.join("outside/a.png").exists());
+    // The person at the keyboard opens what they like.
+    assert!(app.run("file.open", json!({"path": s(base.join("outside/b.svg"))})).is_ok());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// With the switch off, nothing listens and no connection file is published.
+#[test]
+fn with_the_switch_off_nothing_listens() {
+    let base = folders("off");
+    let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(true, false));
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    super::sync(&mut app, &ctx);
+    assert!(app.channel.is_none());
+    assert_eq!(app.agents.as_ref().and_then(|a| a.status().port), None);
+    assert!(!base.join("settings").join(CONNECTION_FILE).exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// `prefs.agents` saves the person's settings, refuses unknown keys, and refuses every change from a
+// confined request: agents can't widen their own folders.
+#[test]
+fn prefs_agents_saves_and_agents_cannot_change_it() {
+    let base = folders("prefs");
+    let (mut app, saved) = app_with_agents(&base, AgentSwitch::fixed(true, false));
+    let r = app.run("prefs.agents", json!({"whenAppClosed": "headless"})).unwrap();
+    assert_eq!(r["settings"]["whenAppClosed"], "headless");
+    assert_eq!(saved.lock().unwrap().len(), 1);
+    assert!(app.run("prefs.agents", json!({"port": 7})).is_err());
+    assert!(app.run("prefs.agents", json!({"controlPort": 70000})).is_err());
+    let roots = AutomationRoots::new(&[&base.join("in")], &[&base.join("out")]).unwrap().unwrap();
+    let widened = file_access::confine(Some(&roots), || app.run("prefs.agents", json!({"readRoot": s(base.clone())})));
+    assert!(widened.is_err_and(|e| e.contains("can't change the agent settings")));
+    assert_eq!(saved.lock().unwrap().len(), 1, "nothing more was saved");
+    // Reading them is fine.
+    assert!(file_access::confine(Some(&roots), || app.run("prefs.agents", json!({}))).is_ok());
+    let _ = std::fs::remove_dir_all(&base);
+}

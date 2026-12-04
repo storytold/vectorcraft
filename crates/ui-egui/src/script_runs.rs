@@ -1,15 +1,17 @@
 //! A running script, advanced one slice per frame: `script.run` starts it and [`poll`] takes it to
 //! its end, while the app goes on drawing the documents as they were before the run. The status bar
 //! shows it with a Stop button; a run that has added a great deal, or that opened a dialog with
-//! `alert`, `confirm`, `prompt`, a ScriptUI dialog's `show()` or a `File` or `Folder` file dialog,
-//! waits for the person's answer. A run that prepared jobs for a printer ends with the question
-//! before they are sent. With no run going, the oldest event a ScriptUI palette waits with starts
-//! its run ([`crate::script_palettes`]).
+//! `alert`, `confirm`, `prompt`, `app.showColorPicker`, a ScriptUI dialog's `show()` or a `File` or
+//! `Folder` file dialog, waits for the person's answer. A run that prepared jobs for a printer ends
+//! with the question before they are sent. With no run going, the oldest event a ScriptUI palette
+//! waits with starts its run ([`crate::script_palettes`]).
 
 use serde_json::{Value, json};
 use vectorcraft_engine::WindowView;
+use vectorcraft_engine::script::DialogKind;
 
 use crate::VectorcraftApp;
+use crate::dialogs::color_picker;
 use crate::dialogs::script_run::{self, GrowthQuestion, ScriptFiles, ScriptNotice};
 use crate::dialogs::script_window;
 
@@ -198,13 +200,23 @@ fn end_round(app: &mut VectorcraftApp) {
         return;
     }
     let mut notes = std::mem::take(&mut app.ui.startup_notes);
+    let mut failures = Vec::new();
     match app.ui.status_notes.take() {
-        Some((status, more)) if status == app.ui.status && more == notes => {}
-        Some((status, more)) if status == app.ui.status && !more.is_empty() => notes.extend(more),
+        Some((status, more)) if status == app.ui.status && more == notes => {
+            failures = std::mem::take(&mut app.ui.script_print_failure_notes);
+        }
+        Some((status, more)) if status == app.ui.status && !more.is_empty() => {
+            failures = std::mem::take(&mut app.ui.script_print_failure_notes);
+            for (_, i) in &mut failures {
+                *i += notes.len();
+            }
+            notes.extend(more);
+        }
         _ if app.ui.status.is_empty() || notes.contains(&app.ui.status) => {}
         _ => notes.push(app.ui.status.clone()),
     }
     show_notes(app, notes);
+    app.ui.script_print_failure_notes = failures;
 }
 
 /// Shows the first of `notes` in the status bar, and keeps them all for its hover, which lists
@@ -229,13 +241,22 @@ fn ask(app: &mut VectorcraftApp) -> bool {
     }
     script_run::forget::<ScriptFiles>(app);
     if let Some(dialog) = app.session.script_dialog() {
-        if script_run::can_ask(app) {
+        if dialog.kind == DialogKind::ColorPicker {
+            // A picker that closed this frame answers the run in its own pump.
+            if color_picker::script_picker(app).is_none()
+                && !script_run::busy(app)
+                && let Some(color) = dialog.color
+            {
+                color_picker::open_for_script(app, color, dialog.cmyk_document);
+            }
+        } else if script_run::can_ask(app) {
             script_run::open_notice(app, &dialog);
         }
         return true;
     }
     // A run asked to stop no longer waits at its dialog.
     script_run::forget::<ScriptNotice>(app);
+    script_run::forget_color_picker(app);
     // A run past its growth allowance asks about it first, also when its ScriptUI dialog waits
     // again.
     if app.session.script_waiting() {

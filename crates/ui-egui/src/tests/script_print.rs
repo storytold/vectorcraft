@@ -277,6 +277,15 @@ fn a_palette_click_waits_for_the_answer_to_the_last_runs_print_jobs() {
     cancel(&mut app, PRINT_KIND);
     script_runs::poll(&mut app);
     assert_eq!(app.session.script_palette_events_waiting(), 0, "the click's run starts once the jobs are answered");
+    for _ in 0..10_000 {
+        if !app.session.script_running() {
+            break;
+        }
+        script_runs::poll(&mut app);
+    }
+    assert!(!app.session.script_running(), "the click's run ends");
+    let report = app.session.script_report().expect("the click's run reports");
+    assert_eq!(report["log"], serde_json::json!(["clicked"]), "the click's handler ran: {report}");
 }
 
 /// Cancel, from anyone, drops the jobs and keeps the run's changes.
@@ -379,7 +388,8 @@ fn a_sent_batch_does_not_hide_an_earlier_spool_failure() {
     assert!(app.ui.status.contains("The printer Office is offline"), "{}", app.ui.status);
 }
 
-/// A spool failure stays visible after the next batch is approved and sent.
+/// A spool failure stays visible while the next batch is approved and printing, and that batch
+/// clears it once the worker sends it without a new failure.
 #[test]
 fn a_batch_submitted_after_a_spool_failure_does_not_hide_it() {
     let mut app = worker_print_app("The printer Lab is offline");
@@ -396,9 +406,97 @@ fn a_batch_submitted_after_a_spool_failure_does_not_hide_it() {
     assert!(!asking(&app));
     assert!(!app.background.jobs.is_empty(), "the next batch was submitted");
     assert_eq!(app.ui.status, "Printing from a script…");
+    assert_eq!(app.ui.status_notes, Some((failure.clone(), vec![failure.clone()])), "the failure stays while the batch prints");
     crate::background::wait_all(&mut app);
-    assert_eq!(app.ui.status, failure);
-    assert_eq!(app.ui.status_notes, Some((failure.clone(), vec![failure])));
+    assert!(!app.ui.status.contains("offline"), "{}", app.ui.status);
+    assert!(!app.ui.status.is_empty());
+    assert_eq!(app.ui.status_notes, None);
+}
+
+/// A batch that is sent clears only the failures reported before it was submitted: the same
+/// failure reported again since then stays in the status bar and its hover notes.
+#[test]
+fn a_repeated_spool_failure_keeps_its_own_hover_note() {
+    let mut app = worker_print_app("The printer Lab is offline");
+    run(&mut app, PRINT_TO_LAB);
+    click_after_delay(&mut app, 10.0, "Print");
+    crate::background::wait_all(&mut app);
+    crate::print::send_script_prints(&mut app, Vec::new()).unwrap();
+    let earlier_batch = std::mem::take(&mut app.background);
+    run(&mut app, PRINT_TO_LAB);
+    click_after_delay(&mut app, 20.0, "Print");
+    crate::background::wait_all(&mut app);
+    app.background = earlier_batch;
+    crate::background::wait_all(&mut app);
+    let failure = app.ui.status.clone();
+    assert!(failure.contains("The printer Lab is offline"), "{failure}");
+    let notes = &app.ui.status_notes.as_ref().unwrap().1;
+    assert_eq!(notes.iter().filter(|n| **n == failure).count(), 1, "{notes:?}");
+    assert_eq!(app.ui.script_print_failure_notes.len(), 1);
+}
+
+/// Two batches sent after a spool failure keep the other hover notes the failure shared, such as a
+/// startup script's error, once the first batch has cleared the failure.
+#[test]
+fn queued_sent_batches_keep_other_hover_notes() {
+    let mut app = worker_print_app("The printer Lab is offline");
+    run(&mut app, PRINT_TO_LAB);
+    click_after_delay(&mut app, 10.0, "Print");
+    crate::background::wait_all(&mut app);
+    let failure = app.ui.status.clone();
+    assert!(failure.contains("The printer Lab is offline"), "{failure}");
+    let startup = "The startup script b.jsx failed".to_string();
+    let tracked = app.ui.script_print_failure_notes.clone();
+    crate::io::show_with_notes(&mut app, failure.clone(), vec![failure.clone(), startup.clone()]);
+    app.ui.script_print_failure_notes = tracked;
+    app.services.print = worker_print_app("").services.print;
+    run(&mut app, PRINT_TO_LAB);
+    click_after_delay(&mut app, 20.0, "Print");
+    run(&mut app, PRINT_TO_LAB);
+    click_after_delay(&mut app, 30.0, "Print");
+    assert_eq!(app.background.jobs.len(), 2, "both batches are queued");
+    crate::background::wait_all(&mut app);
+    assert!(!app.ui.status.contains("offline"), "{}", app.ui.status);
+    let (status, notes) = app.ui.status_notes.as_ref().expect("the startup error stays in the hover notes");
+    assert_eq!(status, &app.ui.status, "the hover notes match the displayed status");
+    assert_eq!(notes, &vec!["Sent".to_string(), startup], "the second batch's note replaces the first's");
+}
+
+/// A batch that clears a spool failure replaces the note of the batch sent before the failure,
+/// so the hover notes hold one receipt.
+#[test]
+fn a_batch_that_clears_a_failure_replaces_the_earlier_receipt() {
+    let mut app = worker_print_app("The printer Lab is offline");
+    run(&mut app, PRINT_TO_LAB);
+    click_after_delay(&mut app, 10.0, "Print");
+    crate::background::wait_all(&mut app);
+    let failure = app.ui.status.clone();
+    let startup = "The startup script b.jsx failed".to_string();
+    let tracked = app.ui.script_print_failure_notes.clone();
+    crate::io::show_with_notes(&mut app, failure.clone(), vec![failure, startup.clone()]);
+    app.ui.script_print_failure_notes = tracked;
+    app.services.print = worker_print_app("").services.print;
+    run(&mut app, PRINT_TO_LAB);
+    click_after_delay(&mut app, 20.0, "Print");
+    app.services.print = worker_print_app("The printer Lab is offline").services.print;
+    run(&mut app, PRINT_TO_LAB);
+    click_after_delay(&mut app, 30.0, "Print");
+    assert_eq!(app.background.jobs.len(), 2, "both batches are queued");
+    crate::background::wait_all(&mut app);
+    assert!(app.ui.status.contains("The printer Lab is offline"), "{}", app.ui.status);
+    let (_, notes) = app.ui.status_notes.as_mut().expect("the failure keeps the other hover notes");
+    assert_eq!(notes.get(1..), Some(&["Sent".to_string(), startup.clone()][..]), "{notes:?}");
+    let earlier = "Sent to Lab earlier".to_string();
+    notes[1] = earlier.clone();
+    app.ui.script_print_receipt = Some(earlier);
+    app.services.print = worker_print_app("").services.print;
+    run(&mut app, PRINT_TO_LAB);
+    click_after_delay(&mut app, 40.0, "Print");
+    crate::background::wait_all(&mut app);
+    assert!(!app.ui.status.contains("offline"), "{}", app.ui.status);
+    let (status, notes) = app.ui.status_notes.as_ref().expect("the startup error stays in the hover notes");
+    assert_eq!(status, &app.ui.status);
+    assert_eq!(notes, &vec!["Sent".to_string(), startup], "one receipt, from the last batch");
 }
 
 /// A spool failure keeps the startup scripts' errors in the status bar's hover notes.

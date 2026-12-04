@@ -205,9 +205,13 @@ pub(super) struct CompositeImport {
 }
 
 impl CompositeImport {
-    pub(super) fn rename(&self, family: &mut String) {
+    pub(super) fn rename(&self, family: &mut String) -> bool {
         if let Some(name) = self.names.get(&family.to_lowercase()) {
+            let changed = family.as_str() != name.as_str();
             *family = name.clone();
+            changed
+        } else {
+            false
         }
     }
 }

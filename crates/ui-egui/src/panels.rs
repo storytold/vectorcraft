@@ -767,27 +767,33 @@ pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMo
     Some(picked.unwrap_or((n.opacity, n.blend)))
 }
 
-/// The objects a selection field edits, as a field's edit target: the document, the selected objects (or the
-/// object targeted in the Layers panel) and the selected symbol part. A field with an unfinished value drops it when
-/// these change.
-pub(crate) type SelectionTarget = (Option<u64>, Vec<NodeId>, Option<(NodeId, Vec<u32>)>);
+/// The objects a selection field edits, as a field's edit target: the document with how many times File › Revert and
+/// Undo or Redo replaced its content (after which a node id can name another object), the selected objects (or the
+/// object targeted in the Layers panel) in id order, and the selected symbol part. A field with an unfinished value
+/// drops it when these change, and keeps it when the same objects are selected in another order.
+pub(crate) type SelectionTarget = (Option<(u64, u64, u64)>, Vec<NodeId>, Option<(NodeId, Vec<u32>)>);
 
 /// The [`SelectionTarget`] of the active document.
 pub(crate) fn selection_target(app: &VectorcraftApp) -> SelectionTarget {
     let Some(st) = app.session.active() else { return (None, vec![], None) };
     let part = st.selection.symbol_part.as_ref().map(|p| (p.instance, p.path.clone()));
-    (Some(st.uid), st.selection.subjects().to_vec(), part)
+    let mut subjects = st.selection.subjects().to_vec();
+    subjects.sort_unstable();
+    (Some((st.uid, st.reverts, st.history_restores)), subjects, part)
 }
 
 /// What the Transparency panel's and the Control bar's Opacity fields edit, as their edit target: the
-/// [`SelectionTarget`], the masked object while its mask is edited, the Appearance panel's active item and the picked
-/// gradient mesh points (see [`current_transparency`]).
-pub(crate) type TransparencyTarget = (SelectionTarget, Option<NodeId>, Option<usize>, Option<Vec<(NodeId, Vec<usize>)>>);
+/// [`SelectionTarget`], the masked object while its mask is edited, the Appearance panel's active item with the first
+/// selected object, whose stack holds it, and the picked gradient mesh points (see [`current_transparency`]).
+pub(crate) type TransparencyTarget = (SelectionTarget, Option<NodeId>, Option<(NodeId, usize)>, Option<Vec<(NodeId, Vec<usize>)>>);
 
 /// The [`TransparencyTarget`] of the active document.
 pub(crate) fn transparency_target(app: &VectorcraftApp) -> TransparencyTarget {
-    let masked = app.session.active().and_then(|st| st.doc.mask_edit.as_ref()).map(|m| m.object);
-    (selection_target(app), masked, app.session.appearance_item(), app.session.mesh_points_picked())
+    let st = app.session.active();
+    let masked = st.and_then(|st| st.doc.mask_edit.as_ref()).map(|m| m.object);
+    let first = st.and_then(|st| st.selection.subjects().first().copied());
+    let item = app.session.appearance_item().zip(first).map(|(index, object)| (object, index));
+    (selection_target(app), masked, item, app.session.mesh_points_picked())
 }
 
 /// Is the active proxy "?" (the selected objects' paints differ)?
@@ -981,8 +987,27 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
         }
-        if let Err(e) = app.session.preview(cmd, &params) {
-            app.ui.status = e.to_string();
+        match app.session.preview(cmd, &params) {
+            Ok(answer) => {
+                let warning = answer
+                    .get("warning")
+                    .and_then(Value::as_str)
+                    .or_else(|| answer.get("results")?.as_array()?.iter().find_map(|step| step.get("warning").and_then(Value::as_str)));
+                let shown = app.ui.live_warning.take();
+                if let Some(warning) = warning {
+                    app.status(warning.to_string());
+                    app.ui.live_warning = Some((cmd.to_string(), app.ui.status_sets, warning.to_string()));
+                } else if let Some((shown_cmd, sets, text)) = shown {
+                    // Only a preview of the same command rechecks what warned, and only while
+                    // nothing else has written the status line since.
+                    if shown_cmd != cmd {
+                        app.ui.live_warning = Some((shown_cmd, sets, text));
+                    } else if app.ui.status_sets == sets && app.ui.status == text {
+                        app.ui.status.clear();
+                    }
+                }
+            }
+            Err(e) => app.ui.status = e.to_string(),
         }
         if phase == Live::Released
             && let Err(e) = app.session.commit_interaction()

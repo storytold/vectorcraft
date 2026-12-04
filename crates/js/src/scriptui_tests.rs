@@ -1251,6 +1251,22 @@ fn a_hidden_palette_is_not_described_after_the_run() {
 }
 
 #[test]
+fn a_palette_a_title_getter_hides_is_not_described_after_the_run() {
+    let (mut r, calls) = palette_realm(Vec::new());
+    r.run(
+        "var p = new Window('palette', 'T'); p.add('button', undefined, 'Go'); p.show(); var hiding = false; \
+         Object.defineProperty(p, 'text', {get: function () { if (hiding) { hiding = false; p.hide(); return 'New'; } return 'T'; }});",
+    )
+    .unwrap();
+    let updates = |calls: &Calls| calls.borrow().iter().filter(|(n, _)| n == "paletteUpdate").count();
+    let before = updates(&calls);
+    r.run("hiding = true;").unwrap();
+    r.refresh_script_ui().expect("the refresh reads the title");
+    assert_eq!(r.run("[hiding, p.visible].join()").unwrap(), JsValue::String("false,false".into()), "the getter ran and hid the palette");
+    assert_eq!(updates(&calls), before, "the host keeps the controls the palette had when it was hidden");
+}
+
+#[test]
 fn a_palette_event_does_not_run_a_handler_whose_getter_closed_the_palette() {
     let (mut r, calls) = palette_realm(vec![palette_event(1.0, click(1))]);
     r.run(
@@ -1339,19 +1355,24 @@ fn a_palette_list_change_runs_no_on_change_once_an_item_s_text_getter_removed_th
 
 #[test]
 fn a_palette_list_change_throws_when_a_later_item_s_text_getter_changes_an_earlier_item_s_text() {
-    let (mut r, _) = palette_realm(vec![seen_list_change(0.0)]);
     // The second read of the second item's text, which compares it with the items the person saw,
-    // changes the first item's text, which that comparison already took.
-    r.run(
-        "var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; \
-         l.onChange = function () { got.push(String(l.selection)); }; var reads = -1; \
-         Object.defineProperty(l.items[1], 'text', {get: function () { if (reads >= 0 && ++reads == 2) { l.items[0].text = 'z'; } return 'b'; }}); \
-         p.show();",
-    )
-    .unwrap();
-    let e = r.run("reads = 0; try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
-    assert_eq!(e, JsValue::String("a palette's list changed before the person's choice was taken".into()));
-    assert_eq!(r.run("got.join()").unwrap(), JsValue::String("".into()));
+    // changes the first item's text, which that comparison already took. It also puts back a plain
+    // `b` in place of its getter, so that only the first item's change can end the choice: without
+    // that change, the same choice reaches `onChange`.
+    for (mutate, error, got) in [(true, "a palette's list changed before the person's choice was taken", ""), (false, "none", "a")] {
+        let (mut r, _) = palette_realm(vec![seen_list_change(0.0)]);
+        r.run(&format!(
+            "var mutate = {mutate}; var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; \
+             l.onChange = function () {{ got.push(String(l.selection)); }}; var reads = -1; var second = l.items[1]; \
+             Object.defineProperty(second, 'text', {{configurable: true, get: function () {{ if (reads >= 0 && ++reads == 2) {{ \
+             if (mutate) {{ l.items[0].text = 'z'; }} Object.defineProperty(second, 'text', {{value: 'b', writable: true, configurable: true}}); }} \
+             return 'b'; }}}}); p.show();"
+        ))
+        .unwrap();
+        let e = r.run("reads = 0; try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+        assert_eq!(e, JsValue::String(error.into()), "mutate: {mutate}");
+        assert_eq!(r.run("got.join()").unwrap(), JsValue::String(got.into()), "mutate: {mutate}");
+    }
 }
 
 #[test]

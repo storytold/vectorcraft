@@ -357,9 +357,9 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
         let (natural, warnings) = (s.frame, s.warnings.clone());
         return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
-    let anchored = format.id == "dxf" && (opts.dxf.fit || !opts.dxf.center);
+    let anchored = matches!(format.id, "dxf" | "dwg") && (opts.dxf.fit || !opts.dxf.center);
     let (mut doc, warnings) = {
-        // Of the open options, only a DXF drawing's apply (the colour mode stays the file's).
+        // Of the open options, only a DXF or DWG drawing's apply (the colour mode stays the file's).
         let o = fileio::LoadOptions { dxf: opts.dxf, ..Default::default() };
         let mut l = fileio::load_with(src.name, &src.bytes, &o)?;
         // An Affinity file whose native document couldn't be read is only its preview: it
@@ -380,7 +380,7 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
     let layers = std::mem::take(&mut doc.layers);
     let symbols = doc.symbol_boxes();
-    let (nodes, clip) = if matches!(format.id, "svg" | "svgz" | "dxf" | "hpgl") {
+    let (nodes, clip) = if matches!(format.id, "svg" | "svgz" | "dxf" | "dwg" | "hpgl") {
         // An SVG with `crop: "crop"` asked for is framed and clipped by its viewBox (its artboard),
         // as a PDF by its page: art drawn on a shared canvas keeps its place and scale (#788). By
         // default, as Illustrator places one, it is its art's bounds.
@@ -818,13 +818,28 @@ impl Session {
         if self.doc()?.uid != read.job.doc {
             return Err(bad(PLACE, NOT_ACTIVE));
         }
+        if let Some(old) = read.job.old {
+            // Keep the asynchronous target check against the drawing currently on show.
+            if self.doc()?.doc.node(old) != read.job.replaced.as_ref() {
+                return Err(bad(PLACE, "replace: the object to replace was changed or deleted"));
+            }
+        }
         let params = read.job.params.clone();
-        let mut reselect = None;
+        // Provisional reselection and placement are one outside command. Deferring their
+        // notifications must not make an asynchronous handoff part of an unrelated tool drag.
+        if self.depth == 0 && !self.previewing && !self.in_tool_actions {
+            self.command_with_settled_warnings(|s| s.outside_interaction(PLACE, &params, |s| s.place_read_handoff(read, &params)))
+        } else {
+            self.place_read_handoff(read, &params)
+        }
+    }
+
+    fn place_read_handoff(&mut self, read: PlaceRead, params: &Value) -> Result<Value> {
         let mut rollback = None;
+        let mut reselect = None;
         let mut settled = Vec::new();
         if let Some(old) = read.job.old {
-            // The retained target must be checked against committed art even while it is still
-            // selected: deferred typing can otherwise change it later inside the Place edit.
+            // Compare the retained target after pending typing and tool work have settled.
             let (kept, warnings) = self.collect_settled_warnings(|s| {
                 if s.depth == 0 {
                     s.finish_tool_edit_later()?;
@@ -844,13 +859,12 @@ impl Session {
             if st.uid != read.job.doc {
                 return Err(bad(PLACE, NOT_ACTIVE));
             }
-            // Deleted, changed, or another object with its id: an undo that removes the object
-            // frees its id for the next object made. Settling must precede this comparison.
             if st.doc.node(old) != read.job.replaced.as_ref() {
                 return Err(bad(PLACE, "replace: the object to replace was changed or deleted"));
             }
             settled = warnings;
             if st.selection.objects != [old] || st.selection.symbol_part.is_some() {
+                // Adoption may now fail. Its provisional selection must not escape that error.
                 rollback = Some((
                     self.active,
                     st.clone(),
@@ -874,16 +888,16 @@ impl Session {
         if reselect.is_some() {
             self.in_tool_actions = true;
         }
-        let r = (|| {
+        let result = (|| {
             if let Some(old) = reselect {
                 self.execute("select.set", &json!({ "ids": [old.0] }))?;
             }
             self.place_hand_off = Some(read);
-            self.execute(PLACE, &params)
+            self.execute(PLACE, params)
         })();
         self.place_hand_off = None;
         if let Some((active, before, paint, fill_active, pending, appearance, paint_docs, journal, held)) = rollback {
-            if r.is_err() {
+            if result.is_err() {
                 if let Some(st) = self.docs.iter_mut().find(|st| st.uid == before.uid) {
                     let revision = st.revision.max(before.revision);
                     *st = before;
@@ -909,9 +923,9 @@ impl Session {
         }
         if reselect.is_some() {
             self.in_tool_actions = outer_tool_actions;
-            self.after_command(r.is_ok().then_some(PLACE));
+            self.after_command(result.is_ok().then_some(PLACE));
         }
-        r.map(|reply| place_read_warnings(reply, &settled))
+        result.map(|reply| place_read_warnings(reply, &settled))
     }
 }
 

@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{LineCap, LineJoin};
+use vectorcraft_geom::Point;
 use vectorcraft_geom::path::AnchorKind;
 
 use crate::*;
@@ -420,6 +421,9 @@ fn path_point_setters_edit_one_anchor() {
     for i in [0, 2, 3] {
         assert_eq!(anchors[i], anchors_before[i], "point {i} did not change");
     }
+    // The 300 pt tall document's y runs down, so script y 285 is document y 15.
+    let edited = &anchors[1];
+    assert_eq!((edited.p, edited.h_in, edited.h_out), (Point::new(45.0, 15.0), Point::new(35.0, 15.0), Point::new(55.0, 15.0)));
     assert!(failure(&mut s, "app.activeDocument.pathItems[0].pathPoints.index('a');").contains("Not found"));
     assert!(failure(&mut s, "app.activeDocument.pathItems[0].pathPoints[0].pointType = 'SMOOTH';").contains("PointType"));
     assert!(failure(&mut s, "app.activeDocument.pathItems[0].pathPoints[0].anchor = [1, 'x'];").contains("finite"));
@@ -678,6 +682,68 @@ fn document_path_creators_use_the_active_layer_during_isolation() {
         assert_eq!(st.selection, selection, "{create}");
         assert_eq!(undo_steps(&s), steps + 1, "{create}");
     }
+}
+
+/// A locked or hidden active layer does not take a script's new path: the path goes on the
+/// topmost shown, unlocked layer, where the app's own creation commands put new art.
+#[test]
+fn document_path_creators_skip_a_locked_or_hidden_active_layer() {
+    for (prop, value) in [("locked", true), ("visible", false)] {
+        for create in ["add()", "rectangle(100, 10, 20, 30)", "roundedRectangle(100, 10, 20, 30)", "ellipse()", "polygon()", "star()"] {
+            let (mut s, _, _) = doc();
+            let editable = s.active().unwrap().active_layer.unwrap();
+            let top = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+            assert_eq!(s.active().unwrap().active_layer, Some(top));
+            s.execute("layer.setProps", &json!({"id": top.0, prop: value})).unwrap();
+            let before = node(&s, editable).children().unwrap().len();
+            log(&mut s, &format!("app.activeDocument.pathItems.{create};"));
+            let st = s.active().unwrap();
+            assert!(st.doc.node(top).unwrap().children().unwrap().is_empty(), "{prop} {create}");
+            let children = st.doc.node(editable).unwrap().children().unwrap();
+            assert_eq!(children.len(), before + 1, "{prop} {create}");
+            let made = children.last().unwrap();
+            assert!(matches!(made.kind, NodeKind::Path { .. }), "{prop} {create}");
+        }
+    }
+}
+
+/// While an opacity mask is being edited, a locked mask layer refuses a script's new path instead
+/// of the path going on an ordinary layer outside the mask.
+#[test]
+fn document_path_creators_refuse_a_locked_mask_editing_layer() {
+    let (mut s, a, _) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    let layer = s.active().unwrap().doc.mask_edit.unwrap().layer;
+    assert_eq!(s.active().unwrap().active_layer, Some(layer));
+    s.execute("layer.setProps", &json!({"id": layer.0, "locked": true})).unwrap();
+    let before = art(&s);
+    let e = failure(&mut s, "app.activeDocument.pathItems.add();");
+    assert!(e.contains("onLayer must name an editable layer"), "{e}");
+    assert_eq!(art(&s), before);
+}
+
+#[test]
+fn document_path_creators_use_the_mask_editing_layer_after_the_active_layer_changes() {
+    let (mut s, a, _) = doc();
+    let ordinary = s.active().unwrap().active_layer.unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    let layer = s.active().unwrap().doc.mask_edit.unwrap().layer;
+    s.execute("layer.setCurrent", &json!({"id": ordinary.0})).unwrap();
+    s.execute("layer.setProps", &json!({"id": ordinary.0, "locked": true})).unwrap();
+    assert_eq!(s.active().unwrap().active_layer, Some(ordinary));
+    let before = node(&s, layer).children().unwrap().len();
+    let ordinary_before = node(&s, ordinary).children().unwrap().len();
+    log(&mut s, "app.activeDocument.pathItems.add();");
+    let st = s.active().unwrap();
+    assert_eq!(st.doc.mask_edit.unwrap().layer, layer);
+    let children = st.doc.node(layer).unwrap().children().unwrap();
+    assert_eq!(children.len(), before + 1);
+    assert!(matches!(children.last().unwrap().kind, NodeKind::Path { .. }));
+    // The mask's art is stored on its object, which stays on the ordinary layer; that layer gains
+    // no path of its own.
+    assert_eq!(node(&s, ordinary).children().unwrap().len(), ordinary_before);
 }
 
 #[test]
@@ -2321,6 +2387,95 @@ fn assigning_guides_throws_in_both_directions_while_guides_are_locked() {
     assert_eq!((is_guide(&s, a), is_guide(&s, b), undo_steps(&s)), (true, false, steps));
     log(&mut s, "var ps = app.activeDocument.pathItems; ps[0].guides = true; ps[1].guides = false;");
     assert_eq!((is_guide(&s, a), is_guide(&s, b), undo_steps(&s)), (true, false, steps), "a value the path has runs no command");
+}
+
+/// Reading and moving each point of a path with many subpaths works out where the subpaths' points
+/// start a few times for the whole loop, not once or more for each point.
+#[test]
+fn reading_and_moving_points_counts_the_subpaths_a_few_times() {
+    let (mut s, _, _) = doc();
+    let d: String = (0..500).map(|i| format!("M{x} 10 L{x} 20 ", x = i % 300)).collect();
+    let id = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    crate::script::LAYOUTS_BUILT.with(|n| n.set(0));
+    let out = log(
+        &mut s,
+        "var pp = app.activeDocument.pathItems[0].pathPoints;\
+         for (var i = 0; i < pp.length; i++) { var q = pp[i]; q.anchor = [q.anchor[0], q.anchor[1] + 1]; }\
+         vc.log(pp.length);",
+    );
+    assert_eq!(out, vec![json!(1000)]);
+    let built = crate::script::LAYOUTS_BUILT.with(std::cell::Cell::get);
+    assert!(built < 10, "{built} layouts for 1000 points");
+    let n = node(&s, id);
+    let ys: Vec<f64> = n.path_data().unwrap().subpaths.iter().flat_map(|sp| &sp.anchors).map(|an| an.p.y).collect();
+    assert_eq!(ys.len(), 1000);
+    assert!(ys.iter().all(|&y| y == 9.0 || y == 19.0), "every point moved up");
+}
+
+/// `selectedPathPoints` lists the direct-selected anchors of a path with several subpaths in the
+/// order of `pathPoints`, whatever order they were selected in.
+#[test]
+fn selected_path_points_follow_the_order_of_path_points_across_subpaths() {
+    let (mut s, _, _) = doc();
+    let id = NodeId(s.execute("path.create", &json!({"d": "M0 0 L10 0 L10 10 M20 0 L30 0"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[1, 1], [0, 2], [0, 0]], "mode": "set"})).unwrap();
+    let out = log(
+        &mut s,
+        "var sp = app.activeDocument.pathItems[0].selectedPathPoints, x = [];\
+         for (var i = 0; i < sp.length; i++) x.push(sp[i].anchor[0]); vc.log(x);",
+    );
+    assert_eq!(out, vec![json!([0, 10, 30])]);
+}
+
+/// `pageItems` and `pathItems` find a name that reads as a number but is not an index, and such a
+/// key that nothing has reads as `undefined`.
+#[test]
+fn collections_find_names_that_read_as_numbers() {
+    let (mut s, a, b) = doc();
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "-1"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [b.0], "name": "1.5"})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.pageItems, p = d.pathItems;\
+         vc.log([g['-1'].name, g[1.5].name, '-1' in g, p['-1'].name, p[-1].name, '1.5' in p]);\
+         vc.log([g[-2] === undefined, '-2' in p, p[2.5] === undefined, p[0].name, p[1].name]);",
+    );
+    assert_eq!(out, vec![json!(["-1", "1.5", true, "-1", "-1", true]), json!([true, false, true, "-1", "1.5"])]);
+}
+
+/// `typename` of a point or a point list throws for one that is stale, as the other members do.
+#[test]
+fn stale_points_throw_on_typename() {
+    let (mut s, _, _) = doc();
+    let out = log(
+        &mut s,
+        "var pp = app.activeDocument.pathItems[0].pathPoints, q = pp[3]; vc.log(q.typename); pp[0].remove();\
+         try { q.typename; vc.log('read'); } catch (e) { vc.log(e.message); }\
+         var p = app.activeDocument.pathItems[0], ps = p.pathPoints; vc.log(ps.typename); p.remove();\
+         try { ps.typename; vc.log('read'); } catch (e) { vc.log(e.message); }",
+    );
+    assert_eq!(out, vec![json!("PathPoint"), json!("Stale path point"), json!("PathPoints"), json!("Stale page item")]);
+}
+
+/// A path the creators make in a document whose ids are past 2^53 is the new path, not one whose
+/// id a double rounds to.
+#[test]
+fn made_paths_keep_ids_past_two_to_the_53() {
+    let (mut s, _, _) = doc();
+    let big = 1u64 << 53;
+    s.edit("Raise Ids", |d, _| {
+        d.raise_next_id(big);
+        Ok(())
+    })
+    .unwrap();
+    let old = rect(&mut s, 200.0, 200.0, 10.0, 10.0);
+    assert_eq!(old.0, big);
+    s.execute("select.none", &json!({})).unwrap();
+    log(&mut s, "var p = app.activeDocument.pathItems; p.add().name = 'made'; p.rectangle(50, 50, 10, 10, true).name = 'reversed';");
+    assert_eq!(node(&s, old).name, None);
+    assert_eq!(node(&s, NodeId(big + 1)).name.as_deref(), Some("made"));
+    assert_eq!(node(&s, NodeId(big + 2)).name.as_deref(), Some("reversed"));
 }
 
 /// A point change made before a call that fails and is put back, here a new document whose
