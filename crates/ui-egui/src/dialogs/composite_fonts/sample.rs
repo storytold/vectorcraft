@@ -349,7 +349,7 @@ fn image(f: &CompositeFont, zoom: u64, marks: &[Mark], ppp: f32, ink: Color32) -
             mark_line(&mut rendered, ((base - y) as f32 * ppp).round(), ppp.ceil().max(1.0) as usize, m.color());
         }
     }
-    crate::canvas::color_image_owned(rendered)
+    crate::canvas::color_image(&rendered)
 }
 
 /// Draws a horizontal line `thickness` pixels thick from row `y` across `image`; a row outside it draws nothing.

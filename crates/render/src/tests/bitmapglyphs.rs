@@ -74,6 +74,41 @@ fn bitmap_glyphs_go_with_type_that_a_geometry_effect_reshapes() {
     assert_eq!(img.pixel(50, 80), [255, 255, 255, 255], "not where it was");
 }
 
+/// Bitmap glyphs are sampled as images are (File Handling › Display Bitmaps as Anti-aliased Images,
+/// #10712), so a raster kept for type, such as a blur's, is made again when image smoothing changes.
+#[test]
+fn rasters_of_type_follow_image_smoothing() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(false).unwrap());
+    let mut d = Document::new(160.0, 160.0);
+    let st = CharStyle { font_family: colour_bitmap_family(false).into(), size: 100.0, ..Default::default() };
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), st))));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n.clone()).unwrap();
+    let symbols = d.symbol_boxes().quick();
+    let mut r = Renderer::new();
+    let mut inputs = |smooth_images: bool| {
+        let opts = RenderOptions { smooth_images, ..Default::default() };
+        let f = Frame {
+            mt: false,
+            patch: None,
+            doc: &d,
+            symbols: &symbols,
+            view: Affine::IDENTITY,
+            visible: vectorcraft_geom::Rect::new(0.0, 0.0, 160.0, 160.0),
+            px: 1.0,
+            opts: &opts,
+            ink: crate::ink::Ink::Display,
+            output: Affine::IDENTITY,
+            plates: None,
+        };
+        r.raster_inputs(&f, &n, crate::fx::Reads::of(&n))
+    };
+    let smoothed = inputs(true);
+    assert!(inputs(true) == smoothed, "the same settings: the same inputs");
+    assert!(inputs(false) != smoothed, "image smoothing changed: the raster is made again");
+}
+
 /// A colour adjustment leaves the emoji of reshaped type in their colours, as it does those of
 /// type, and as exports and Expand Appearance draw them.
 #[test]

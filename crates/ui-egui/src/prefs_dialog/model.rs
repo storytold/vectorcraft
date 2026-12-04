@@ -524,6 +524,19 @@ impl PreferencesDraft for Live<'_> {
             let read = self.w.source.get::<Map<String, Value>>(AGENTS_KEY).unwrap_or_default();
             let given: Map<String, Value> =
                 agents.iter().filter(|(k, v)| *k != "allowAgentControl" && read.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            // Agents can't widen the folders they work in. Once automation drove the window, its agent settings are
+            // put back as they were read for as long as it stays open (a field may still hold injected text), and OK
+            // applies nothing. An OK automation sends is refused and leaves the draft as it is.
+            if !given.is_empty() && self.app.automation_is_acting() {
+                return Err(tl!("Agents can't change the agent settings: the person sets them in Preferences › AI Integrations.").into());
+            }
+            if !given.is_empty() && self.w.automated {
+                self.w.draft.set(AGENTS_KEY, &read);
+                return Err(tl!(
+                    "The agent settings were changed while automation used this window, so they were put back: only the person at the keyboard can change them. Close Preferences and open it again to change them."
+                )
+                .into());
+            }
             if !given.is_empty() {
                 self.app.run("prefs.agents", Value::Object(given))?;
             }
