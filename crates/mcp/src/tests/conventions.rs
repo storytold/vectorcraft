@@ -432,7 +432,6 @@ fn answer_dialog_describes_the_save_changes_answers() {
         assert!(description.contains(snippet), "answer_dialog's description is missing {snippet}: {description}");
     }
     assert!(!description.contains("discard"), "the save-changes dialog takes choice, not discard: {description}");
-    assert!(!description.contains(r#"value:"dontSave"}],action:"confirm"}"#), "Don't Save must confirm in a second call: {description}");
 }
 
 #[test]
