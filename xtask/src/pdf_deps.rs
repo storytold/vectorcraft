@@ -5,7 +5,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const REV: &str = "77ade517ecb2a6ad86feb2f9983a098ad5738fc6";
+const REV: &str = "a0ca1b3023b27a9d8b260dfc8e2bbee78a731abf";
 const PACKAGES: &[(&str, &str, &str)] = &[
     ("craft-pdf", "0.1.0", REV),
     ("krilla", "0.8.2", REV),
@@ -18,7 +18,7 @@ const PACKAGES: &[(&str, &str, &str)] = &[
 
 /// The resolved source of a craft-libs package at `rev`.
 fn source(rev: &str) -> String {
-    format!("git+https://github.com/storytold/craft-libs?rev={rev}#{rev}")
+    format!("git+https://github.com/dotCooCoo/craft-libs?rev={rev}#{rev}")
 }
 
 pub fn run(root: &Path) -> Result<(), String> {
