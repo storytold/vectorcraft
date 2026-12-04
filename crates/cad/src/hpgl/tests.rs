@@ -7,7 +7,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeLayer};
 use vectorcraft_geom::FillRule;
 
-use super::plot::{FAR_AWAY, HATCHES, LABELS, PAGES, RASTER, SYMBOLS, TOO_MANY_POINTS, WINDOW};
+use super::plot::{FAR_AWAY, HATCHES, NOT_ASCII, PAGES, RASTER, SYMBOLS, TOO_MANY_LINES, TOO_MANY_POINTS, TOO_MUCH_TEXT, WINDOW};
 use super::*;
 
 /// Points per millimeter.
@@ -22,6 +22,22 @@ fn plot_bytes(b: &[u8]) -> Imported {
         Ok(i) => i,
         Err(e) => panic!("{e}: {:?}", String::from_utf8_lossy(b)),
     }
+}
+
+/// The text of every label line, in paint order.
+fn labels(doc: &Document) -> Vec<String> {
+    texts(doc).iter().map(|t| t.runs.iter().map(|r| r.text.as_str()).collect()).collect()
+}
+
+/// Every label line, in paint order.
+fn texts(doc: &Document) -> Vec<vectorcraft_doc::TextObject> {
+    leaves(doc)
+        .into_iter()
+        .filter_map(|n| match n.kind {
+            NodeKind::Text(t) => Some(*t),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Every object, in paint order.
@@ -370,12 +386,12 @@ fn printer_escapes_and_job_lines_are_skipped() {
 }
 
 #[test]
-fn labels_comments_and_unknown_instructions_are_skipped() {
+fn label_text_comments_and_unknown_instructions_are_not_drawn_as_instructions() {
     // A label's text, up to its terminator (ETX, or the one DT sets), isn't read as instructions.
     let i = plot("IN;SP1;LBPD9999,9999\x03DT*,1;LBPU0,0;PD5000,5000*CO\"PD8000,8000\";PD1016,0;PU;ZZ1,2;QQ;");
-    let shapes = leaves(&i.document);
-    assert_eq!(shapes.len(), 1);
-    assert_eq!(i.warnings, [LABELS.to_string(), "2 instructions of kinds VectorCraft doesn't read were skipped".to_string()]);
+    assert_eq!(leaves(&i.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count(), 1);
+    assert_eq!(labels(&i.document), ["PD9999,9999", "PU0,0;PD5000,5000"]);
+    assert_eq!(i.warnings, ["2 instructions of kinds VectorCraft doesn't read were skipped".to_string()]);
     // Symbol mode's symbols aren't drawn, with a warning; its lines are.
     let i = plot("IN;SP1;SM*;PD100,0;SM;");
     assert_eq!((i.warnings.clone(), leaves(&i.document).len()), (vec![SYMBOLS.to_string()], 1));
@@ -627,4 +643,103 @@ fn hostile_files_import_without_panics() {
         let i = plot(&moves);
         assert!(i.warnings.is_empty() && leaves(&i.document).len() == 1, "{pen}: {:?}", i.warnings);
     }
+}
+
+/// Where text space point `p` of label line `t` lies on the page.
+fn at(t: &vectorcraft_doc::TextObject, x: f64, y: f64) -> Point {
+    t.xf * Point::new(x, y)
+}
+
+/// The height of a label line's capitals on the page: its type size, scaled by its transform, times
+/// the share of the size capitals take.
+fn cap_height(t: &vectorcraft_doc::TextObject) -> f64 {
+    (at(t, 0.0, -t.runs[0].style.size) - at(t, 0.0, 0.0)).hypot() * crate::CAP_HEIGHT
+}
+
+#[test]
+fn a_label_is_type_where_the_pen_letters_it_and_the_pen_moves_past_it() {
+    // SI 0.3,0.5: characters 0.3 cm wide (a 0.45 cm cell) with capitals 0.5 cm tall.
+    let i = plot("IN;SP2;PU1000,1000;SI0.3,0.5;LBDavanti\x03PD1000,0;");
+    let t = &texts(&i.document)[0];
+    assert_eq!(labels(&i.document), ["Davanti"]);
+    assert_eq!(t.runs[0].style.fill, rgb(255, 0, 0), "in the pen's color");
+    assert!((cap_height(t) - 5.0 * MM).abs() < 1e-6, "{}", cap_height(t));
+    // The line drawn after it starts seven cells to the right of where the label starts, on its
+    // baseline.
+    let line = ends(&bez(&leaves(&i.document)[1]));
+    let start = at(t, 0.0, 0.0);
+    assert!((line[0].y - start.y).abs() < 1e-6 && (line[0].x - start.x - 7.0 * 4.5 * MM).abs() < 1e-6, "{line:?} from {start:?}");
+    assert!(line[1].y > line[0].y, "the line goes down the page from there");
+    // The type runs the label's cells: wider for a longer label at the same size.
+    let wide = |s: &str| {
+        let t = &texts(&plot(&format!("IN;SP1;SI0.3,0.5;LB{s}\x03")).document)[0];
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines[0].x1
+    };
+    assert!(wide("WWWW") > wide("WW"));
+}
+
+#[test]
+fn direction_slant_and_origin_place_a_label() {
+    // Each plot marks the pen's place with a line down from it, the label's reference point.
+    let one = |s: &str| {
+        let d = plot(&format!("IN;SP1;PU2000,2000;PD2000,1000;PU2000,2000;SI0.3,0.5;{s}LBAB\x03")).document;
+        (texts(&d)[0].clone(), ends(&bez(&leaves(&d)[0]))[0])
+    };
+    let (flat, pen) = one("");
+    let (o, along, up) = (at(&flat, 0.0, 0.0), at(&flat, 10.0, 0.0), at(&flat, 0.0, -10.0));
+    assert!(near(o, pen) && along.x > o.x && (along.y - o.y).abs() < 1e-9 && up.y < o.y);
+    // DI 0,1 letters upward, and DR in P2 - P1's proportions: across them, the same.
+    for di in ["DI0,1;", "DR0,50;"] {
+        let (t, _) = one(di);
+        let (o, along) = (at(&t, 0.0, 0.0), at(&t, 10.0, 0.0));
+        assert!(along.y < o.y && (along.x - o.x).abs() < 1e-9, "{di}");
+    }
+    // A slant leans the capitals' tops forward.
+    let (t, _) = one("SL0.5;");
+    assert!(at(&t, 0.0, -10.0).x > at(&t, 0.0, 0.0).x);
+    // LO 5 centers the label on the pen, LO 9 puts its top right corner there.
+    let (c, pen) = one("LO5;");
+    let (left, right) = (at(&c, 0.0, 0.0), at(&c, c_width(&c), 0.0));
+    assert!((pen.x - (left.x + right.x) / 2.0).abs() < 1e-3 && left.y > pen.y, "{left:?} {right:?} {pen:?}");
+    let (tr, pen) = one("LO9;");
+    assert!(at(&tr, 0.0, 0.0).x < pen.x && at(&tr, 0.0, 0.0).y > pen.y);
+}
+
+/// How far across a label line's characters reach, in its text space.
+fn c_width(t: &vectorcraft_doc::TextObject) -> f64 {
+    vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines[0].x1
+}
+
+#[test]
+fn line_breaks_in_a_label_make_a_group_of_lines_one_below_another() {
+    let i = plot("IN;SP1;PU0,5000;LBPiece 4\r\nFront\x03LB, cut 2\x03");
+    assert_eq!(labels(&i.document), ["Piece 4", "Front", ", cut 2"]);
+    let t = texts(&i.document);
+    let (first, second, third) = (at(&t[0], 0.0, 0.0), at(&t[1], 0.0, 0.0), at(&t[2], 0.0, 0.0));
+    assert!((first.x - second.x).abs() < 1e-6 && second.y > first.y, "CR returns, LF goes down a line");
+    assert!(third.x > second.x && (third.y - second.y).abs() < 1e-6, "the next label goes on after the last character");
+    let NodeKind::Layer { children, .. } = &i.document.layers[0].kind else { panic!("a layer") };
+    assert!(matches!(children[0].kind, NodeKind::Group { .. }), "the two lines are one object");
+}
+
+#[test]
+fn what_labels_cannot_show_is_left_out_or_warned_about() {
+    // No pen draws no label, but the pen still moves past it.
+    let i = plot("IN;SP0;LBhidden\x03SP1;PD0,0;");
+    assert!(labels(&i.document).is_empty());
+    assert!(ends(&bez(&leaves(&i.document)[0]))[0].x > 0.0);
+    // Characters outside ASCII are kept as U+FFFD, with a warning.
+    let i = plot_bytes(b"IN;SP1;LBcaf\xe9\x03");
+    assert_eq!(labels(&i.document), ["caf\u{fffd}"]);
+    assert_eq!(i.warnings, [NOT_ASCII]);
+    // BL keeps a label that PB prints.
+    assert_eq!(labels(&plot("IN;SP1;BLkept\x03PU100,100;PB;").document), ["kept"]);
+    // A label too far away is left out; past the budget for label text, the rest is.
+    let i = plot("IN;SP1;SI99999999,99999999;LBfar\x03");
+    assert!(labels(&i.document).is_empty() && i.warnings == [FAR_AWAY], "{:?}", i.warnings);
+    let i = plot(&format!("IN;SP1;LB{}\x03", "x".repeat((1 << 12) + 10)));
+    assert!(i.warnings == [TOO_MUCH_TEXT] && labels(&i.document)[0].len() == 1 << 12, "{:?}", i.warnings);
+    // Past the budget for label lines, the rest are left out.
+    let i = plot(&format!("IN;SP1;LB{}\x03", "x\r\n".repeat(100)));
+    assert!(i.warnings == [TOO_MANY_LINES] && labels(&i.document).len() == 64, "{:?}", i.warnings);
 }
