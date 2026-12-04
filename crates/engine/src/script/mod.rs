@@ -47,6 +47,15 @@
 //! run. An engine keeps no document and no run: its host functions reach the run through a link
 //! that holds the run's host only while the run goes on. An error, a limit or a stop puts the
 //! documents back and keeps the engine's globals; an internal error drops the engine.
+//!
+//! A run in a named engine can show ScriptUI palettes ([`palettes`]), which stay open after it and
+//! whose events run as runs of their own in that engine, one at a time once no run is going. A run
+//! of that engine whose own code calls `update()` handles the waiting events inside the run
+//! instead. A palette closes with its engine.
+//!
+//! `Document.print` to a printer prepares its job in memory; the session holds the jobs of a run
+//! only after the run's changes are kept, for the frontend to send once the person approves them
+//! ([`printing`]).
 
 pub mod actions;
 pub mod console;
@@ -54,9 +63,12 @@ pub mod dialogs;
 pub mod dollar;
 pub mod dom;
 pub mod include;
+pub mod palettes;
+pub mod printing;
 pub mod scriptui;
 
 pub use dialogs::{DialogAnswer, DialogKind, ScriptDialog};
+pub use palettes::{ScriptPalette, Waiting};
 pub use scriptui::{ScriptUiDialog, UiEvent, UiKind, UiValue};
 
 use std::cell::{Cell, RefCell};
@@ -106,6 +118,9 @@ pub const MAX_LOG_LINES: usize = 10_000;
 pub const MAX_LOG_BYTES: usize = 4 << 20;
 /// The most bytes of `args` given to one run, as JSON.
 pub const MAX_ARGS_BYTES: usize = 1 << 20;
+/// The shortest run time between two ScriptUI `update()` calls that each end the slice, so the app
+/// draws the window (VectorCraft's own value, about one frame).
+const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 /// The `vc.run` calls one slice makes before the interface draws again.
 const SLICE_HOST_CALLS: u32 = 256;
 /// The bytes that may cross between a script and the host in one run.
@@ -477,6 +492,7 @@ struct World {
     draw_mode: DrawMode,
     draw_inside: Option<NodeId>,
     clipboard: Clipboard,
+    clipboard_copied: bool,
     untitled_counter: u32,
     menu: cmd::menucmds::MenuState,
     last_solid: crate::Color,
@@ -493,11 +509,13 @@ struct World {
 
 /// The choices outside the documents that a script's commands can change: the preferences, the
 /// global edit options, the Select Similar Objects attribute, the recent URLs, the chosen gradient stop, freeform point and appearance
-/// item, the Eyedropper's sample, the envelope defaults and the Caps Lock state.
+/// item, the Eyedropper's sample, the envelope defaults, the Caps Lock state and whether Overprint
+/// Preview turns on when the run ends.
 #[derive(Clone)]
 struct Choices {
     prefs: crate::Prefs,
     caps_lock: bool,
+    overprint_after_run: bool,
     eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
     global_edit_options: cmd::globaledit::Options,
     select_similar: &'static str,
@@ -513,6 +531,7 @@ impl Choices {
         Self {
             prefs: s.prefs.clone(),
             caps_lock: s.caps_lock,
+            overprint_after_run: s.overprint_after_run,
             eyedropper_sample: s.eyedropper_sample.clone(),
             global_edit_options: s.global_edit_options.clone(),
             select_similar: s.select_similar,
@@ -527,6 +546,7 @@ impl Choices {
     fn put(self, s: &mut Session) {
         s.prefs = self.prefs;
         s.caps_lock = self.caps_lock;
+        s.overprint_after_run = self.overprint_after_run;
         s.eyedropper_sample = self.eyedropper_sample;
         s.global_edit_options = self.global_edit_options;
         s.select_similar = self.select_similar;
@@ -541,6 +561,7 @@ impl Choices {
         use std::mem::swap;
         swap(&mut self.prefs, &mut s.prefs);
         swap(&mut self.caps_lock, &mut s.caps_lock);
+        swap(&mut self.overprint_after_run, &mut s.overprint_after_run);
         swap(&mut self.eyedropper_sample, &mut s.eyedropper_sample);
         swap(&mut self.global_edit_options, &mut s.global_edit_options);
         swap(&mut self.select_similar, &mut s.select_similar);
@@ -553,19 +574,35 @@ impl Choices {
 }
 
 /// The preferences after a run: `current`, the session's, which the app may have changed while the
-/// run went on, with each preference the run changed from `start` set to the run's value.
+/// run went on, with each preference the run changed from `start` set to the run's value. A
+/// preference the run emptied, which is then left out of the saved form, is left out of the result.
+/// The values scripts store with `app.preferences` are merged the same way one key at a time.
 fn merged_prefs(start: &crate::Prefs, run: &crate::Prefs, current: &crate::Prefs) -> crate::Prefs {
-    let (Ok(Value::Object(start)), Ok(Value::Object(run)), Ok(Value::Object(mut out))) =
+    const SCRIPT_KEYS: &str = "scriptPreferences";
+    let (Ok(Value::Object(start_json)), Ok(Value::Object(run_json)), Ok(Value::Object(mut out))) =
         (serde_json::to_value(start), serde_json::to_value(run), serde_json::to_value(current))
     else {
         return current.clone();
     };
-    for (key, value) in run {
-        if start.get(&key) != Some(&value) {
+    for key in start_json.keys().filter(|k| *k != SCRIPT_KEYS && !run_json.contains_key(*k)) {
+        out.remove(key);
+    }
+    for (key, value) in run_json {
+        if key != SCRIPT_KEYS && start_json.get(&key) != Some(&value) {
             out.insert(key, value);
         }
     }
-    serde_json::from_value(Value::Object(out)).unwrap_or_else(|_| current.clone())
+    let mut merged: crate::Prefs = serde_json::from_value(Value::Object(out)).unwrap_or_else(|_| current.clone());
+    let script = &mut merged.script_preferences;
+    for key in start.script_preferences.keys().filter(|k| !run.script_preferences.contains_key(*k)) {
+        script.remove(key);
+    }
+    for (key, value) in &run.script_preferences {
+        if start.script_preferences.get(key) != Some(value) {
+            script.insert(key.clone(), value.clone());
+        }
+    }
+    merged
 }
 
 impl World {
@@ -585,6 +622,7 @@ impl World {
             draw_mode: s.draw_mode,
             draw_inside: s.draw_inside,
             clipboard: s.clipboard.clone(),
+            clipboard_copied: s.clipboard_copied,
             untitled_counter: s.untitled_counter,
             menu: s.menu.clone(),
             last_solid: s.last_solid,
@@ -608,6 +646,7 @@ impl World {
         swap(&mut self.draw_mode, &mut s.draw_mode);
         swap(&mut self.draw_inside, &mut s.draw_inside);
         swap(&mut self.clipboard, &mut s.clipboard);
+        swap(&mut self.clipboard_copied, &mut s.clipboard_copied);
         swap(&mut self.untitled_counter, &mut s.untitled_counter);
         swap(&mut self.menu, &mut s.menu);
         swap(&mut self.last_solid, &mut s.last_solid);
@@ -619,9 +658,11 @@ impl World {
     }
 }
 
-/// The commands that can change the clipboard and still fail, and that do not put it back
-/// themselves. The clipboard can hold a great deal, so a savepoint copies it only for these.
-const CAN_FAIL_AFTER_COPYING: &[&str] = &["action.batch", "edit.cut"];
+/// The commands that can change the clipboard and still fail, or still be put back because their
+/// result cannot reach the script, and that do not put it back themselves. The clipboard can hold
+/// a great deal, so a savepoint copies it only for these.
+const CAN_FAIL_AFTER_COPYING: &[&str] =
+    &["action.batch", "artboard.copy", "artboard.cut", "clipboard.importSvg", "command.batch", "edit.copy", "edit.cut"];
 
 /// The commands that remove a document's undo history, or the document: a savepoint keeps a whole
 /// copy of the histories for these. Any other command that removes or changes a step under the
@@ -645,7 +686,8 @@ pub(crate) struct Savepoint {
     fill_active: bool,
     draw_mode: DrawMode,
     draw_inside: Option<NodeId>,
-    clipboard: Option<Clipboard>,
+    /// The clipboard, [`Session::clipboard_copied`] and [`Session::copies`].
+    clipboard: Option<(Clipboard, bool, u64)>,
     untitled_counter: u32,
     menu: cmd::menucmds::MenuState,
     last_solid: crate::Color,
@@ -654,6 +696,8 @@ pub(crate) struct Savepoint {
     pending_paint: Option<crate::Paint>,
     choices: Choices,
     journal: usize,
+    /// The plug-in events queued before the command ([`Session::plugin_events_mark`]).
+    plugin_events: u64,
 }
 
 impl Savepoint {
@@ -679,7 +723,7 @@ impl Savepoint {
             fill_active: s.fill_active,
             draw_mode: s.draw_mode,
             draw_inside: s.draw_inside,
-            clipboard: CAN_FAIL_AFTER_COPYING.contains(&id).then(|| s.clipboard.clone()),
+            clipboard: CAN_FAIL_AFTER_COPYING.contains(&id).then(|| (s.clipboard.clone(), s.clipboard_copied, s.copies)),
             untitled_counter: s.untitled_counter,
             menu: s.menu.clone(),
             last_solid: s.last_solid,
@@ -688,6 +732,7 @@ impl Savepoint {
             pending_paint: s.pending_paint.clone(),
             choices: Choices::of(s),
             journal: s.journal.len(),
+            plugin_events: s.plugin_events_mark(),
         }
     }
 
@@ -729,8 +774,10 @@ impl Savepoint {
         s.fill_active = self.fill_active;
         s.draw_mode = self.draw_mode;
         s.draw_inside = self.draw_inside;
-        if let Some(clipboard) = self.clipboard {
+        if let Some((clipboard, copied, copies)) = self.clipboard {
             s.clipboard = clipboard;
+            s.clipboard_copied = copied;
+            s.copies = copies;
         }
         s.untitled_counter = self.untitled_counter;
         s.menu = self.menu;
@@ -740,6 +787,8 @@ impl Savepoint {
         s.pending_paint = self.pending_paint;
         self.choices.put(s);
         s.journal.truncate(self.journal);
+        // The documents the command opened are closed again: plug-ins are not told of them.
+        s.forget_plugin_opens_since(self.plugin_events);
         s.sync_front_profiles();
         exact
     }
@@ -766,6 +815,9 @@ struct Host {
     log: RefCell<Vec<Value>>,
     log_bytes: Cell<usize>,
     written: RefCell<Written>,
+    /// A command ran a Copy or Cut ([`Session::copies`]), also inside a batch or an action, and
+    /// the run kept it.
+    copied: Cell<bool>,
     /// The run's number in its session, and the script's name, which its console lines carry.
     run: u64,
     name: Arc<str>,
@@ -806,6 +858,8 @@ struct Host {
     started: Option<std::time::Instant>,
     /// The time since [`Host::started`] at which a `$.sleep` ends.
     wake_at: Cell<Option<std::time::Duration>>,
+    /// The time since [`Host::started`] at which a ScriptUI `update()` last ended the slice.
+    drawn_at: Cell<Option<std::time::Duration>>,
     /// Set while a host function runs where the run can stop at the call ([`Realm::wait_flag`]).
     can_wait: Rc<Cell<bool>>,
     /// What the last `#strict` line of the file `$.evalFile` last gave set (`None` without one).
@@ -814,10 +868,24 @@ struct Host {
     dollar: dollar::RunState,
     /// The run's `args`, which `vc.args` gives, and their size as `vc.args` charges it.
     args: RefCell<(Data, u64)>,
+    /// The named engine the run is in; `None` for a new realm.
+    engine: Option<String>,
+    /// The script file the run was read from; `None` for a script given as text.
+    file: Option<String>,
+    /// For the run of a palette's handler, the palette's id and the event, until the palette takes
+    /// it ([`palettes`]).
+    palette_event: RefCell<Option<palettes::Queued>>,
     /// The run's state of the script object model (`app`).
     dom: dom::State,
+    /// While a slice runs: the documents the interface has open ([`World::docs`] of the run's
+    /// job), which a capture must not write over either. Empty between slices.
+    interface_docs: RefCell<Vec<DocState>>,
     /// The actions `app.doScript` can play.
     actions: Vec<actions::Playable>,
+    /// While a palette's `update()` gives a waiting event to its palette, the actions of the run
+    /// that showed that palette, which `app.doScript` plays in place of [`Host::actions`]. A
+    /// palette's `paletteTake` sets them and its `palettePending` clears them.
+    palette_actions: RefCell<Option<Vec<actions::Playable>>>,
     /// The index of each open document's active artboard as the run starts, by document uid. The
     /// view keeps that index while the run goes on, so the steps `app.doScript` plays act on it.
     active_artboards: Vec<(u64, usize)>,
@@ -1051,6 +1119,24 @@ impl Host {
             self.pause.set(true);
         }
         Ok(())
+    }
+
+    /// A palette's `update()` in the script's own code: in the app, ends the slice so the palette is
+    /// drawn as the script left it, at most once per [`UPDATE_INTERVAL`] of the run's time. →
+    /// whether it does, and the palette's controls are to be given now. Without a clock (the web
+    /// build), and in a run with nobody to draw for, the palette is drawn when the slice or the run
+    /// ends for another reason.
+    fn update_drawn(&self) -> bool {
+        if !self.framed {
+            return false;
+        }
+        let Some(now) = self.elapsed() else { return false };
+        if self.drawn_at.get().is_some_and(|t| now.saturating_sub(t) < UPDATE_INTERVAL) {
+            return false;
+        }
+        self.drawn_at.set(Some(now));
+        self.pause.set(true);
+        true
     }
 
     /// The time left of a `$.sleep`, or none when the run is not asleep.
@@ -1322,8 +1408,9 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
     raise_ids(s);
     s.script_style_trail = StyleTrail::start(s);
     let mutating = waits_for_tool_edit(id);
-    // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back.
-    let save = (mutating && !host.dom.saving()).then(|| Savepoint::take(s, id));
+    // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back. A
+    // query that fills the clipboard (`clipboard.importSvg`) takes one too, for the clipboard.
+    let save = ((mutating || CAN_FAIL_AFTER_COPYING.contains(&id)) && !host.dom.saving()).then(|| Savepoint::take(s, id));
     let before: Vec<(u64, Arc<crate::Document>, u64)> =
         if mutating { s.docs.iter().map(|d| (d.uid, d.doc.clone(), d.doc.peek_next_id())).collect() } else { Vec::new() };
     crate::file_access::start_recording_writes();
@@ -1331,7 +1418,10 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
     // the open documents; it also reads the files the documents open when the run began link to, as the
     // person left them. A document a script's command opened gives it no file.
     let documents = s.docs.iter().filter_map(|d| d.as_person_left().and_then(|(_, path, _)| path.map(str::to_string))).collect();
-    let gate = host.disk.borrow().gate(documents, host.linked());
+    // The linked files are fixed at the run's first step, also when that step is an exact open that gets none.
+    let linked = host.linked();
+    let linked = if id == "document.open" && host.disk.borrow().exact { Default::default() } else { linked };
+    let gate = host.disk.borrow().gate(documents, linked);
     let was: Vec<(u64, RunDoc)> = s.docs.iter().map(|d| (d.uid, (d.doc.clone(), d.path.clone(), d.links_from.clone()))).collect();
     let r = crate::file_access::with_script_gate(gate, || s.execute(id, params));
     // What the command opened, changed or gave another file is not as the person left it.
@@ -1405,14 +1495,25 @@ fn command(host: &Host, id: &str, params: &Value) -> std::result::Result<Data, H
 
 /// [`command`], with the command's result as it gave it as well as the script's copy of it.
 fn command_value(host: &Host, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
+    command_crossing(host, id, params, true).map(|(data, value)| (data.unwrap_or(Data::Undefined), value))
+}
+
+/// [`command`] for a member that keeps the command's result itself: the result does not cross to
+/// the script, so it is not held to the limits of a crossing. → the result as the command gave it.
+fn command_kept(host: &Host, id: &str, params: &Value) -> std::result::Result<Value, HostError> {
+    command_crossing(host, id, params, false).map(|(_, value)| value)
+}
+
+/// [`command_value`], with the script's copy of the result made only when `cross` is true.
+fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::result::Result<(Option<Data>, Value), HostError> {
     // Point changes that wait in the object model are written before any command runs.
     dom::flush(host)?;
     let session = host.session.clone();
     let started = clock();
     let before = dom::before_command(host, id);
-    let r = {
+    let (copies, r) = {
         let mut s = session.borrow_mut();
-        step(&mut s, host, id, params)
+        (s.copies, step(&mut s, host, id, params))
     };
     // Only commands that exist are timed, so the table holds at most one row per command.
     if let (Some(started), Some(spec)) = (started, crate::find_command(id)) {
@@ -1430,29 +1531,39 @@ fn command_value(host: &Host, id: &str, params: &Value) -> std::result::Result<(
     };
     let mark = host.growth_mark();
     let crossed = host.charge_growth(objects, added).and_then(|()| {
+        if !cross {
+            return Ok(None);
+        }
         let data = to_data(&value, &result_limits(), 0, &mut (0, 0))
             .map_err(|place| HostError::Range(format!("vc.run: the result{place} is too large for a script")))?;
         host.charge_call(data_size(&data))?;
-        Ok(data)
+        Ok(Some(data))
     });
     // A command whose result does not reach the script is put back, like one that failed, and so is
     // the growth it was charged.
     if crossed.is_err() {
         host.put_growth_back(mark);
     }
+    let mut s = session.borrow_mut();
     if let Some(save) = save {
-        let mut s = session.borrow_mut();
         if crossed.is_ok() {
             save.keep(&mut s);
         } else if !save.restore(&mut s) {
             return Err(HostError::Abort(HISTORY_LOST.to_string()));
         }
     }
+    // A Copy or Cut counts for the run only once what it put on the clipboard is kept.
+    if s.copies != copies {
+        host.copied.set(true);
+    }
+    drop(s);
     dom::after_command(host, before);
     // Style objects follow only a command that is kept.
     if crossed.is_ok() {
-        dom::see_points(host);
+        // The command stays kept when the look at its changes passes a limit, which ends the run.
+        let seen = dom::see_points(host);
         dom::after_kept_command(host);
+        seen?;
     } else {
         session.borrow_mut().script_style_trail = StyleTrail::default();
     }
@@ -1907,6 +2018,7 @@ impl Session {
         match gone {
             Some(engine) => {
                 drop(engine);
+                self.keep_engines_palettes();
                 Ok(())
             }
             None => Err(EngineError::Other(format!("there is no script engine named {name:?}"))),
@@ -1985,6 +2097,22 @@ impl Session {
         self.script_report.as_ref()
     }
 
+    /// Whether jobs a run prepared for a printer wait to be sent or dropped ([`printing`]).
+    pub fn script_prints_waiting(&self) -> bool {
+        !self.script_prints.is_empty()
+    }
+
+    /// The jobs that wait, as [`Self::take_script_prints`] would give them.
+    pub fn script_prints(&self) -> &[printing::PreparedPrint] {
+        &self.script_prints
+    }
+
+    /// The jobs the last run that printed to a printer prepared, which the session no longer holds:
+    /// the frontend sends them or drops them ([`printing`]).
+    pub fn take_script_prints(&mut self) -> Vec<printing::PreparedPrint> {
+        std::mem::take(&mut self.script_prints)
+    }
+
     /// The Script Console: the lines of this session's runs, oldest first.
     pub fn script_console(&self) -> &console::Console {
         &self.script_console
@@ -2037,12 +2165,28 @@ impl Session {
         self.script_key.as_ref().and_then(|k| with_job(k, |j| j.host.dialogs.waiting())).flatten()
     }
 
+    /// Whether [`Session::script_dialog`] is the confirm the app opened to turn off the external
+    /// script warning, which only a person answers Yes to. A script's own confirm with the same
+    /// text is not.
+    pub fn script_dialog_turns_warning_off(&self) -> bool {
+        self.script_dialog().is_some() && self.script_key.as_ref().and_then(|k| with_job(k, |j| j.host.dialogs.asks_warning_off())).unwrap_or(false)
+    }
+
     /// Gives the dialog the running script waits at its answer; the next [`Session::script_pump`]
     /// goes on from the call. → false when nothing waits, the answer is for another kind of
-    /// dialog, or a prompt's text is longer than [`dialogs::MAX_PROMPT_BYTES`].
+    /// dialog, or a prompt's text is longer than [`dialogs::MAX_PROMPT_BYTES`]. Yes to a confirm the
+    /// app opened for the script ([`dialogs::Dialogs::ask`]) also does what it asked.
     pub fn script_answer(&mut self, answer: DialogAnswer) -> bool {
         let Some(k) = self.script_key.as_ref().filter(|_| !self.script_stop.is_set()) else { return false };
-        with_job(k, |j| j.host.dialogs.answer(&mut j.realm, answer)).unwrap_or(false)
+        with_job(k, |j| {
+            let given = j.host.dialogs.answer(&mut j.realm, answer);
+            // Between slices the run's preferences are in its working copy.
+            if let Some(dialogs::OnYes::ExternalScriptWarningOff) = j.host.dialogs.take_approved() {
+                j.world.choices.prefs.show_external_script_warning = false;
+            }
+            given
+        })
+        .unwrap_or(false)
     }
 
     /// The ScriptUI dialog the running script's `show()` waits at for what the person does. A run
@@ -2162,6 +2306,9 @@ impl Session {
             lost
         });
         drop(lost);
+        self.keep_engines_palettes();
+        // The job's working copy went with it, with the documents the run opened.
+        self.plugin_events_script_ended(false);
         raise_ids(self);
         self.script_stop.clear();
         self.reset_tool();
@@ -2181,6 +2328,10 @@ impl Session {
     /// A script can't start while a document holds a drag in progress or an undo group, which its
     /// one undo step could not take in.
     fn settle_for_script(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if SETTLE_FAILS.with(Cell::get) {
+            return Err(EngineError::Other("the open edit could not be settled".into()));
+        }
         self.finish_tool_edit_later()?;
         if self.active().is_some() {
             cmd::settle_interaction(self)?;
@@ -2193,6 +2344,7 @@ impl Session {
 
     /// Begins a run of `request`. → the run's name.
     pub(crate) fn script_start(&mut self, request: Request) -> Result<String> {
+        let palette_event = self.script_palettes.starting.take();
         self.settle_for_script()?;
         // In a build where a fault ends the program, every unsaved document has a copy first.
         if self.script_copy_first && self.docs.iter().any(DocState::is_dirty) && cmd::recovery::save_copies(self).is_err() {
@@ -2252,13 +2404,16 @@ impl Session {
         // A `.js` script reads ECMAScript 2015; `eval`, `Function`, includes and `$.evalFile` read
         // code the way the script does. Its realm has `Promise`; a kept realm retains it.
         let es2015 = request.module || include::es2015_script(request.file.as_deref());
-        let options = Options { max_source_units: include::MAX_TOTAL_BYTES.saturating_mul(2), es2015, e4x: true, ..Options::default() };
+        // It also reads async functions and `await` (ECMAScript 2017).
+        let options =
+            Options { max_source_units: include::MAX_TOTAL_BYTES.saturating_mul(2), es2015, es2017: es2015, e4x: true, ..Options::default() };
         let strict = options.strict;
         // A kept engine reads each run's code the way that run's script does.
         let mut realm = match realm {
             Some(mut realm) => {
                 realm.set_limits(limits);
                 realm.set_es2015(es2015);
+                realm.set_es2017(es2015);
                 if es2015 {
                     realm.add_es2015();
                 }
@@ -2295,6 +2450,7 @@ impl Session {
             log: RefCell::new(Vec::new()),
             log_bytes: Cell::new(0),
             written: RefCell::new(Written::default()),
+            copied: Cell::new(false),
             run: self.script_runs,
             name: console::line_name(&name),
             console: RefCell::default(),
@@ -2310,6 +2466,7 @@ impl Session {
                     script: request.file.clone(),
                     // The text with its included files, so a changed included file asks again.
                     source: expanded.as_ref().map_or_else(|_| request.source.clone(), |e| e.source.clone()),
+                    own: palette_event.as_ref().and_then(|q| q.grants.clone()),
                     data_dir: self.script_data_dir.clone(),
                     engine_code: kept_maps.as_ref().map_or_else(Default::default, |m| {
                         let m = m.borrow();
@@ -2327,12 +2484,18 @@ impl Session {
             kept_maps,
             started: clock(),
             wake_at: Cell::new(None),
+            drawn_at: Cell::new(None),
             can_wait: realm.wait_flag(),
             eval_strict: Cell::new(None),
             dollar: dollar::RunState::new(&request.locale),
             args: RefCell::new((Data::Undefined, 0)),
-            dom: dom::State::new(heap_bytes),
+            engine: engine.clone(),
+            file: request.file.clone(),
+            palette_event: RefCell::new(palette_event),
+            dom: dom::State::new(self.documents(), heap_bytes),
+            interface_docs: RefCell::new(Vec::new()),
             actions: request.actions,
+            palette_actions: RefCell::new(None),
             active_artboards: self.docs.iter().map(|d| (d.uid, dom::active_artboard(d))).collect(),
             artboard_picks,
             run_docs: RefCell::new(
@@ -2344,6 +2507,9 @@ impl Session {
             ),
             linked: std::cell::OnceCell::new(),
         });
+        // The printers the frontend listed are this run's alone, and a run may not print while
+        // jobs an earlier run prepared still wait for the person.
+        host.dom.start_printing(self.script_printers.take(), !self.script_prints.is_empty());
         *link.borrow_mut() = Some(host.clone());
         let args = match to_data(&Value::Object(request.args), &DataLimits::default(), 0, &mut (0, 0)) {
             Ok(args) => args,
@@ -2406,6 +2572,7 @@ impl Session {
             // error drops a kept one.
             let keep = !fresh && e.kind != RunErrorKind::Internal;
             self.return_engine(engine.as_deref(), &link, keep.then_some(realm));
+            self.keep_engines_palettes();
             let mut report = failure_report(&name, &e, file.as_deref(), &host, 0, 0);
             close_run(self, &host, &mut report, ending(&e.kind));
             let message = failure_text(&report);
@@ -2554,6 +2721,8 @@ impl Session {
         let mut report = failure_report(&job.name, &e, file.as_deref(), &job.host, fuel_left, job.realm.limits().fuel.saturating_sub(fuel_left));
         close_run(self, &job.host, &mut report, ending(&e.kind));
         self.end_job(job, e.kind == RunErrorKind::Internal);
+        self.keep_engines_palettes();
+        self.plugin_events_script_ended(false);
         raise_ids(self);
         self.script_stop.clear();
         self.reset_tool();
@@ -2630,6 +2799,9 @@ impl Session {
         self.script_stop.clear();
         self.reset_tool();
         cmd::compositefonts::sync(self);
+        if std::mem::take(&mut self.overprint_after_run) {
+            cmd::colormgmt::turn_on_overprint_preview(self);
+        }
         let host = &job.host;
         let mut report = json!({
             "ok": true,
@@ -2641,6 +2813,23 @@ impl Session {
             "hostCalls": host.calls.get(),
         });
         host.more_written(&mut report);
+        let start: Vec<(u64, usize)> = host.dom.boards_at_start.iter().chain(host.dom.boards_chosen_in_new.borrow().iter()).copied().collect();
+        if let Some(boards) = dom::layers::active_artboards(&host.dom.active_artboards.borrow(), &start, self.documents()) {
+            report["activeArtboards"] = boards;
+        }
+        // The run ran a Copy or Cut, and the clipboard still holds what one put there.
+        if host.copied.get()
+            && self.clipboard_copied
+            && let Some(o) = report.as_object_mut()
+        {
+            o.insert("copied".into(), json!(true));
+        }
+        // The jobs it prepared for a printer wait for the frontend now that its changes are kept.
+        let prints = host.dom.take_prints();
+        if !prints.is_empty() {
+            report["prints"] = json!(prints.len());
+            self.script_prints = prints;
+        }
         let rejections = rejections_report(host, &job.realm);
         if let (false, Some(o)) = (rejections.is_empty(), report.as_object_mut()) {
             o.insert("unhandledRejections".into(), Value::Array(rejections));
@@ -2649,6 +2838,7 @@ impl Session {
         close_run(self, host, &mut report, console::Ending::Finished);
         let tool = host.dom.chosen_tool();
         self.end_job(job, false);
+        self.plugin_events_script_ended(true);
         // The tool `app.selectTool` chose last becomes the current tool, as a choice on the
         // toolbar makes it; the run's changes are kept when the tool cannot be chosen.
         if let Some(id) = tool
@@ -2678,7 +2868,7 @@ impl Session {
     }
 }
 
-const OPEN_EDIT: &str = "a drag or an undo group is open; finish it before running a script";
+pub(crate) const OPEN_EDIT: &str = "a drag or an undo group is open; finish it before running a script";
 const INVALID_RESULT: &str = "the script left a document that cannot be kept";
 const UNWRITTEN_FILES: &str = "Error: the script left open files that could not be written";
 const JOB_GONE: &str = "the script's run is no longer available";
@@ -2863,6 +3053,8 @@ fn failure_frame(report: &Value) -> (String, String) {
 fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result::Result<Progress, RunError>, String> {
     let depth = std::mem::replace(&mut s.depth, 0);
     job.world.swap(s);
+    // The interface's documents are the host's to read during the slice, and the job's again after.
+    std::mem::swap(&mut job.world.docs, &mut *job.host.interface_docs.borrow_mut());
     // The run's front document draws and converts through its own profiles, and the interface's
     // again after the slice.
     s.sync_front_profiles();
@@ -2871,6 +3063,7 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     std::mem::swap(s, &mut *cell.borrow_mut());
     let scope = job.scope.clone();
     let realm = &mut job.realm;
+    let named = job.engine.is_some();
     let host = &job.host;
     let started = clock();
     let r = scope.run(|| {
@@ -2881,12 +3074,34 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
             }
             // Point changes that still wait in the object model are written when the script ends. Between
             // slices the run's documents are put aside, so they can wait across slices.
-            realm.advance(SLICE_FUEL).and_then(|progress| {
+            let progress = realm.advance(SLICE_FUEL).and_then(|progress| {
                 if matches!(progress, Progress::Done(_)) {
                     dom::flush(host).map_err(end_flush_error)?;
                 }
                 Ok(progress)
-            })
+            });
+            // A limit that ends a palette's handler which `update()` took leaves the handler's
+            // actions in place of the run's: once the run ends, the refresh's getters play the
+            // run's own.
+            if !matches!(progress, Ok(Progress::Paused)) {
+                *host.palette_actions.borrow_mut() = None;
+            }
+            match progress {
+                // The palettes of a named engine show the controls as the run left them. A getter
+                // the refresh reads may change points, which are written before the run ends.
+                Ok(Progress::Done(v)) if named => realm.refresh_script_ui().and_then(|()| {
+                    dom::flush(host).map_err(end_flush_error)?;
+                    Ok(Progress::Done(v))
+                }),
+                // A failed run keeps its globals, so its palettes show what it left too; a refresh
+                // that fails as well (the fuel is spent, a stop) leaves them as they were, and the
+                // run's error keeps its place.
+                Err(e) if named && e.kind != RunErrorKind::Internal => {
+                    realm.refresh_script_ui_after_error();
+                    Err(e)
+                }
+                r => r,
+            }
         })
     });
     if let Some(started) = started {
@@ -2894,6 +3109,9 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     }
     std::mem::swap(s, &mut *cell.borrow_mut());
     s.script_in_run = false;
+    // A panic in a member that opened the fence for one command skips its own reset.
+    s.script_unfenced = None;
+    std::mem::swap(&mut job.world.docs, &mut *job.host.interface_docs.borrow_mut());
     job.world.swap(s);
     s.depth = depth;
     s.sync_front_profiles();
@@ -2960,6 +3178,10 @@ thread_local! {
     pub(crate) static TEST_RESULT_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: makes the next slice panic.
     pub(crate) static PANIC_IN_SLICE: Cell<bool> = const { Cell::new(false) };
+    /// Tests: makes settling the open edits before a run fail.
+    pub(crate) static SETTLE_FAILS: Cell<bool> = const { Cell::new(false) };
+    /// Tests: makes the next command a member runs past the script fence panic before it runs.
+    pub(crate) static PANIC_WHILE_UNFENCED: Cell<bool> = const { Cell::new(false) };
     /// Tests: the objects a run may add in place of [`GROWTH_OBJECTS`].
     pub(crate) static TEST_GROWTH: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the bytes a run may keep in place of [`GROWTH_BYTES`].

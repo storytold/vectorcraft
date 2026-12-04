@@ -56,6 +56,9 @@ pub(crate) struct Known {
     /// A file gives names values the analysis doesn't read ([`Declared::unsure`]): no object counts
     /// as a Folder object whatever the path names.
     pub unsure: bool,
+    /// The script includes another file ([`Declared::includes`]), whose code may give a file's
+    /// variables values the scan of that file does not read.
+    pub others: bool,
 }
 
 impl Known {
@@ -75,6 +78,7 @@ impl Known {
     /// object only when both sides say so; otherwise it may hold a File object.
     pub fn add(&mut self, other: Known, entries: usize) {
         self.unsure |= other.unsure;
+        self.others |= other.others;
         for (name, chain) in other.bound {
             if self.bound.len() < entries || self.bound.contains_key(&name) {
                 self.bound.entry(name).or_insert(chain);
@@ -286,8 +290,8 @@ struct ObjectValue {
     /// key's whole value, a bit each ([`Analyzer::writers`]).
     bits: u8,
     /// It is the value of the first name a `var` statement declares, and the statement is directly
-    /// in a function body or the global code, not in a block and not after `if (…)`, `else`, `do` or
-    /// a loop's parentheses: only then does the variable hold `bits` after it.
+    /// in a function body or the global code, not in a block and not after `if (…)`, `else`, `do`, a
+    /// loop's parentheses or a label: only then does the variable hold `bits` after it.
     whole: bool,
     /// The bit of the method whose value is being read, and how far that value has been read.
     value: Option<(u8, Value)>,
@@ -475,6 +479,10 @@ struct Chain {
     group: Option<usize>,
 }
 
+/// Characters a member chain holds at least, more than the longest chain the checks compare
+/// (`app.documents.addDocumentNoUI().print()` has 39).
+const CHAIN_CHARS: usize = 64;
+
 impl Chain {
     fn new(root: String, bare: bool, line: usize) -> Self {
         let (chars, cut) = (root.chars().count(), root.ends_with('…'));
@@ -522,6 +530,42 @@ impl Chain {
         self.change_call |= call && self.last_change;
         self.last_change = false;
         self.append(if call { "()" } else { "[]" }, cap);
+    }
+
+    /// The index that ends the chain is of the member `name`, which a string literal in brackets
+    /// named: `[]` becomes `.name` when one of [`catalog::DOM_DOCUMENTS`] reads that member as a
+    /// property (`app['activeDocument']`, `app['documents'][0]`). Any other name keeps the index.
+    fn name_index(&mut self, name: &str, cap: usize) {
+        let Some(base) = self.path.strip_suffix("[]").filter(|_| !self.cut) else { return };
+        let property = |d: &&str| {
+            d.strip_prefix(base)
+                .and_then(|m| m.strip_prefix('.'))
+                .and_then(|m| m.strip_prefix(name))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+        };
+        let ident = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+        if !ident || !catalog::DOM_DOCUMENTS.iter().any(property) {
+            return;
+        }
+        self.path.truncate(self.path.len() - 2);
+        self.chars = self.chars.saturating_sub(2);
+        self.last_change = false;
+        for s in [".", name] {
+            self.append(s, cap);
+        }
+    }
+
+    /// The call that ends the chain is of the member `name`, which a string literal in brackets
+    /// named: `[]()` becomes `.name()`.
+    fn name_call(&mut self, name: &str, cap: usize) {
+        if self.cut || !self.path.ends_with("[]()") {
+            return;
+        }
+        self.path.truncate(self.path.len() - 4);
+        self.chars = self.chars.saturating_sub(4);
+        for s in [".", name, "()"] {
+            self.append(s, cap);
+        }
     }
 }
 
@@ -656,6 +700,8 @@ struct Analyzer<'s, 'a, 'l> {
     /// What the receiver before the last `[` read defines in [`Analyzer::writers`], 0 for a receiver
     /// that is not such a variable.
     index_receiver: u8,
+    /// The script includes another file ([`Known::others`]): no variable joins [`Analyzer::writers`].
+    others: bool,
     /// The variables that may get another value when code read elsewhere runs: assigned inside a
     /// function body that does not declare them, or as a property of `this` ([`Analyzer::reassigned_later`]).
     /// None of them joins [`Analyzer::writers`].
@@ -743,6 +789,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             objects: vec![],
             closed: None,
             index_receiver: 0,
+            others: known.others || declared.includes,
             later: HashSet::new(),
             later_full: false,
             unsure: known.unsure || declared.unsure,
@@ -862,10 +909,16 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
     // ---------- member chains ----------
 
+    /// The most characters a member chain holds while it is read: [`crate::Limits::echo`], and at least
+    /// [`CHAIN_CHARS`], so a short echo limit cuts only the chains the report lists.
+    fn chain_cap(&self) -> usize {
+        self.acc.limits.echo.max(CHAIN_CHARS)
+    }
+
     /// Whether the active chain takes `t` (a `.`, a member's name, `[` or `(`); any other token ends
     /// it.
     fn continue_chain(&mut self, t: &Sig<'s>) -> bool {
-        let cap = self.acc.limits.echo;
+        let cap = self.chain_cap();
         let Some(c) = self.active.as_mut() else { return false };
         if c.after_dot {
             c.after_dot = false;
@@ -1262,6 +1315,16 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                     }
                     if self.suspended.last().is_some_and(|c| c.wait == self.depth()) {
                         self.active = self.suspended.pop();
+                        // `app['activeDocument']`: a string literal in the brackets names a member.
+                        if t.text == "]"
+                            && is(self.h[1], "[")
+                            && let Some(name) = self.h[0].filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 32))
+                        {
+                            let cap = self.chain_cap();
+                            if let Some(c) = self.active.as_mut() {
+                                c.name_index(&name, cap);
+                            }
+                        }
                     }
                     self.close_scopes();
                     let grouped = self.close_parens(t);
@@ -1462,10 +1525,21 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// The variable of the [`ObjectValue::whole`] literal whose `}` the token before `t` was joins
     /// [`Analyzer::writers`] when `t` ends the value (`;`, `,` or a line break). It is read before `t`
     /// closes a function body, so a literal given to the body's own variable stays inside the body.
-    /// Calls inside a loop that assigns the variable use [`Declared::looped`] to classify its methods.
+    /// No variable joins when code the scan does not follow at that point may give it another value:
+    /// a function body that assigns its name ([`Declared::body_assigned`], [`Analyzer::later`]), a
+    /// member assignment of a property of that name, which may be the global object's
+    /// ([`Declared::rebound`]), a function body that assigns a `saveAs` or `exportFile` property of
+    /// any object ([`Declared::body_writer_assigned`]), code given as text or a `with` statement
+    /// ([`Analyzer::unsure`]), and an included file ([`Analyzer::others`]). Calls inside a loop that
+    /// assigns the variable use [`Declared::looped`] to classify its methods.
     fn settle_literal(&mut self, t: &Sig<'s>) {
         if let Some((name, bits)) = self.closed.take()
             && (t.is(";") || t.is(",") || (t.nl && !goes_on_with(t)))
+            && !self.unsure
+            && !self.others
+            && !self.declared.rebound.contains(&name)
+            && !self.declared.body_assigned.contains(name.as_str())
+            && !self.declared.body_writer_assigned
             && !self.later_full
             && !self.later.contains(&name)
             && !self.declared.looped_full
@@ -1799,7 +1873,13 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         // A variable that any assignment gave a value that may be a File object leaves as one.
         let folders = self.folders.iter().filter(|name| self.folder(name)).cloned().collect();
-        let known = Known { bound: std::mem::take(&mut self.bound), files: std::mem::take(&mut self.files), folders, unsure: self.unsure };
+        let known = Known {
+            bound: std::mem::take(&mut self.bound),
+            files: std::mem::take(&mut self.files),
+            folders,
+            unsure: self.unsure,
+            others: self.others,
+        };
         (std::mem::take(&mut self.includes), module, known)
     }
 }

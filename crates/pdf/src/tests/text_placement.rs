@@ -745,7 +745,7 @@ fn text_heavy(columns: usize, rows: usize) -> Vec<u8> {
 
 /// How long a text-heavy file takes to open as type (run by hand: `-- --ignored --nocapture`).
 #[test]
-#[ignore]
+#[ignore = "timing, run by hand"]
 fn perf_text_heavy_open() {
     let bytes = text_heavy(20, 200);
     for _ in 0..2 {
