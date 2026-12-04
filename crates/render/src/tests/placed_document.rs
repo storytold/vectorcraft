@@ -10,8 +10,9 @@ use crate::*;
 /// Every file reads as a 40×20 artboard filled blue; a file whose bytes start with `loop` also
 /// places itself (the same key) in its middle, one whose bytes start with `cut` also shows an
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
-/// shows a linked red image over its left half (its own Show Images in Outline Mode off), and one
-/// whose bytes start with `bad` can't be read.
+/// shows a linked red image over its left half (its own Show Images in Outline Mode off), one
+/// whose bytes start with `checker` also shows a 2×2 black and white checker image over all of it,
+/// and one whose bytes start with `bad` can't be read.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"bad") {
         return None;
@@ -48,6 +49,23 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
             pixels: None,
         };
         children.push(Arc::new(Node::new(NodeId(4), NodeKind::Image(Box::new(im)))));
+    }
+    if bytes.starts_with(b"checker") {
+        let raw: Vec<u8> = (0..4).flat_map(|i| if i == 0 || i == 3 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
+        let checker =
+            craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).ok()?;
+        let png = craft_image_codecs::encode(&checker, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
+        d.images.insert("checker-image".into(), ImageBlob::new("image/png", png.to_vec()));
+        let im = vectorcraft_doc::ImageObject {
+            key: "checker-image".into(),
+            width: 2,
+            height: 2,
+            xf: Affine::scale_non_uniform(20.0, 10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        children.push(Arc::new(Node::new(NodeId(5), NodeKind::Image(Box::new(im)))));
     }
     if bytes.starts_with(b"loop") {
         d.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
@@ -674,6 +692,28 @@ fn bitmaps_with_and_without_undecoded_marks_are_asked_for_apart() {
         Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
     }
     assert_eq!(placed_document::scheduled("marks-1"), 2, "one for each");
+}
+
+/// A placed file's bitmap draws its images as the frame does (File Handling › Display Bitmaps as
+/// Anti-aliased Images, #10712): smoothed, a scaled-up 2×2 checker shows greys between its
+/// squares; not smoothed, every pixel is one of its own colors. Frames with and without smoothing
+/// ask for bitmaps of their own.
+#[test]
+fn a_bitmap_smooths_its_images_when_the_frame_does() {
+    let _serial = serial();
+    let d = doc_with("checker-1", b"checker");
+    let greys = |smooth_images: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, smooth_images, ..Default::default() };
+        Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        settle();
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        // The placed box spans x 10 to 90; the checker's squares meet at x = 50.
+        (12..88).filter(|x| (16..240).contains(&r.pixel(*x, 20)[0])).count()
+    };
+    assert_eq!(greys(false), 0, "not smoothed: black, then white");
+    assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
+    assert_eq!(greys(false), 0, "not smoothed again: the smoothed bitmap is not shown");
+    assert_eq!(placed_document::scheduled("checker-1"), 2, "one for each");
 }
 
 /// Once bitmaps are ready, drawing again where [`placed_area`] says gives what drawing the whole

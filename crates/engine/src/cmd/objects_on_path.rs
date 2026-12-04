@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The Objects on Path groups of `ids`: the ones among them, and the innermost one around each
 /// object in one.
-fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+pub(crate) fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut out = vec![];
     for id in ids {
         let group = d.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| d.node(*a).is_some_and(is_objects_on_path));

@@ -285,11 +285,14 @@ fn area_spans(from: usize, to: usize) -> Vec<Vec<(usize, f64)>> {
         .collect()
 }
 
-/// A rendered image (premultiplied RGBA8, row-major).
-pub struct Rendered {
+/// A rendered image (premultiplied RGBA8, row-major). Its pixels are bytes, or, from
+/// [`crate::Renderer::render_words`], words of four bytes that hold each pixel's bytes in memory
+/// in the same order: a buffer aligned to four bytes, which a 4-byte pixel type can take over
+/// without a copy.
+pub struct Rendered<P = Vec<u8>> {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: P,
 }
 
 impl Rendered {
