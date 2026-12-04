@@ -7299,7 +7299,9 @@ The document stores their numeric settings; manual edits remain possible through
 
 Revolve, Extrude & Bevel, Inflate and Rotate take `shadow` (boolean, default false), `shadowPosition` (`"behind"`
 or `"below"`, default `"behind"`), `shadowDistance` (0..100%, default 0) and `shadowBounds` (10..400%, default 100),
-set with `effect.apply` or `effect.setParams` in one undo step. With `shadow` on, the first light casts a
+set with `effect.apply` or `effect.setParams` in one undo step. With `shadow` and `shade` on and `render.mode`
+`"rendered"`, every light with an intensity above 0 casts shadows in the image instead ([3D render mode](#3d-render-mode)); the rest of this
+section covers the shaded faces. With `shadow` on, the first light casts a
 shadow of the solid, drawn behind the solid as one path filled black at 50% opacity times the opacity
 of the art that casts it, in that art's blending mode. At the first light's `softness` (or `lightSoftness`) 0 the
 path is hard-edged; above 0 it carries a Gaussian Blur of radius softness × the object's largest size × (5% + 20% ×
@@ -7326,8 +7328,9 @@ a hard shadow as a path and turns a blurred one into an image. Extrude & Bevel (
 
 ## 3D render mode
 
-Revolve, Extrude & Bevel, Inflate and Rotate take `render`, an object whose `mode` is `"shaded"` (the default) or
-`"wireframe"` (**Window › 3D and Materials** › Render Settings › Wireframe), set with `effect.apply` or
+Revolve, Extrude & Bevel, Inflate and Rotate take `render`, an object whose `mode` is `"shaded"` (the default),
+`"wireframe"` (**Window › 3D and Materials** › Render Settings › Wireframe) or `"rendered"` (Render Settings ›
+Rendered), set with `effect.apply` or
 `effect.setParams` in one undo step. In wireframe mode the effect stays live and draws the edges of the faces it
 builds instead of its shaded surface: each edge once, in the paths [Expand as Wireframes](#expand-as-wireframes)
 gives for the 3D effect, with a 0.5 pt black stroke, round joins and no fill (VectorCraft's own choice), and no shadow or graphics.
@@ -7336,13 +7339,26 @@ object's own opacity, blending mode and opacity mask apply to them as a whole.
 Geometry effects after the 3D effect reshape the drawn edges. Expand as Wireframes reshapes each face before it
 joins the edges, so with such an effect its paths can differ from the drawn ones. The mode is saved in the native file, SVG and PDF exports
 draw the edges, and `effect.expandAppearance` keeps them as paths. Past 1,000,000 edges the source path is drawn, as
-it is for a solid past its limits. A `render` that is not an object, a key other than `mode`, another mode, and
-`render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic) are refused before the document
-changes. In wireframe mode the graphics' art is not checked against the graphics limits, so art too complex for the
-shaded surface does not refuse the wireframe. See [three-d.md](three-d.md#3d-and-materials-panel).
+it is for a solid past its limits. In rendered mode the effect draws its solid as one image with a depth buffer, lit
+by every light. With `shadow` and `shade` both on, every light with an intensity above 0 casts shadows on the solid and on the
+effect's shadow plane, drawn in the image; with either off, none does. `render` then also takes
+`quality` (`"low"`, `"medium"` or `"high"`: 1, 2 × 2 or 3 × 3 samples a pixel, default `"medium"`, VectorCraft's own
+values), `resolution` (`null` for Document Raster Effects Settings › Resolution, the default, or 1..2400 ppi) and
+`background` (`"transparent"`, the default, or `"white"`). A quality whose samples would pass 16,777,216 pixels
+takes fewer, and an image past that limit at one sample a pixel draws the shaded faces. The shaded faces are also
+drawn for a scene past the renderer's limits on triangles, vertices, lights or work, for a mesh point at or behind
+the eye, for Revolve on a group or on a fill or stroke, for solids painted with a gradient, a pattern, graphics, an
+opacity below 100% or a blending mode other than Normal, and for a later geometry effect that reshapes paths but
+leaves images unchanged. The status bar and
+the command result's `warning` field report when the shaded faces are drawn instead. A `render` that is not an
+object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic)
+are refused before the document changes. In wireframe mode the graphics' art is not checked against the graphics
+limits, so art too complex for the shaded surface does not refuse the wireframe. See
+[three-d.md](three-d.md#3d-and-materials-panel).
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"render":{"mode":"wireframe"}}}}}
+{"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"render":{"mode":"rendered","quality":"high","background":"white"}}}}}
 ```
 
 ## 3D material

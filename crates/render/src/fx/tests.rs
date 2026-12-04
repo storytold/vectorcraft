@@ -9,6 +9,47 @@ use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, f
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
 use crate::{RenderOptions, Rendered, Renderer};
 
+/// Rasterize and culling include the complete rendered image under lights from opposite sides.
+#[test]
+fn rendered_three_d_painted_bounds_hold_both_shadows() {
+    let d = Document::new(400.0, 400.0);
+    for id in [vectorcraft_effects::EXTRUDE, vectorcraft_effects::REVOLVE] {
+        let mut n = Node::path(
+            vectorcraft_doc::NodeId(100),
+            shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        n.appearance.effects.push(
+            vectorcraft_effects::new_effect(
+                id,
+                &json!({
+                    "depth": 40, "rotationX": 0, "rotationY": 0, "rotationZ": 0, "shadow": true,
+                    "lights": [{"rotation": 0, "height": 30, "intensity": 100}, {"rotation": 180, "height": 30, "intensity": 100}],
+                    "render": {"mode": "rendered", "quality": "low"}
+                }),
+            )
+            .unwrap(),
+        );
+        let rasterize = crate::drawn_bounds(&d, &n).unwrap();
+        let culling = crate::painted_bounds(&d, &n).unwrap();
+        let art = vectorcraft_effects::revolve_art_drawn_in(Some(&d), &n).or_else(|| vectorcraft_effects::solid_art_drawn_in(Some(&d), &n)).unwrap();
+        let mut images = 0;
+        art.walk(&mut |piece| {
+            if matches!(piece.kind, vectorcraft_doc::NodeKind::Image(_)) {
+                images += 1;
+                let image = piece.visual_bounds().unwrap();
+                for bounds in [rasterize, culling] {
+                    assert!(
+                        bounds.x0 <= image.x0 && bounds.y0 <= image.y0 && bounds.x1 >= image.x1 && bounds.y1 >= image.y1,
+                        "{id}: {bounds:?} holds {image:?}"
+                    );
+                }
+            }
+        });
+        assert_eq!(images, 1, "{id}: draws the rendered image");
+    }
+}
+
 /// The hash renderers compare to redraw art linked to swatches changes with a global swatch's
 /// color and spot flag and with the Spot Colors option.
 #[test]
@@ -2338,4 +2379,37 @@ fn geometry_effects_work_from_bounds_that_hold_lone_anchors() {
             assert!((p.x - first.x).abs() < 1e-9 && (p.y - first.y).abs() < 1e-9, "{path:?} starts at {p:?}, not {first:?}");
         }
     }
+}
+
+#[test]
+fn rendered_art_follows_document_raster_resolution() {
+    let mut d = Document::new(200.0, 200.0);
+    d.raster_effects_ppi = 36.0;
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(50.0, 50.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    n.appearance.effects.push(crate::effects::new_effect("threeD.extrude", &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    let n = Arc::new(n);
+    let mut renderer = Renderer::new();
+    // The width of the art's image, counted only when the image carries its pixels.
+    let image_width = |art: &Node| {
+        let mut width = 0;
+        art.walk(&mut |n| {
+            if let vectorcraft_doc::NodeKind::Image(image) = &n.kind {
+                assert!(image.pixels.is_some(), "the rendered image has no pixels");
+                width = image.width;
+            }
+        });
+        width
+    };
+    let before = renderer.fx_art(&d.symbol_boxes(), &n, true);
+    d.raster_effects_ppi = 144.0;
+    renderer.stamp += 1;
+    let measured = renderer.measured_fx_art(&d.symbol_boxes(), &n);
+    let after = renderer.fx_art(&d.symbol_boxes(), &n, true);
+    assert!(image_width(&before) > 0);
+    assert!(image_width(&after) > image_width(&before));
+    assert!(Arc::ptr_eq(&measured, &after));
 }

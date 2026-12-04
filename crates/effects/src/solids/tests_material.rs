@@ -398,5 +398,7 @@ fn meshes_carry_the_material() {
     let mut n = square_node();
     let Some(fx) = crate::new_effect(EXTRUDE, &json!({})) else { panic!("extrude") };
     n.appearance.effects.push(fx);
-    assert!(three_d_meshes(&n).unwrap_or_default().iter().all(|m| m.material.is_default()));
+    let meshes = three_d_meshes(&n).unwrap_or_else(|e| panic!("extrude: {e}"));
+    assert!(!meshes.is_empty(), "extrude");
+    assert!(meshes.iter().all(|m| m.material.is_default()));
 }

@@ -2010,6 +2010,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-raster3d"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=77ade517ecb2a6ad86feb2f9983a098ad5738fc6#77ade517ecb2a6ad86feb2f9983a098ad5738fc6"
+dependencies = [
+ "rayon",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-review"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=77ade517ecb2a6ad86feb2f9983a098ad5738fc6#77ade517ecb2a6ad86feb2f9983a098ad5738fc6"
@@ -8727,6 +8736,7 @@ name = "vectorcraft-effects"
 version = "0.25.1"
 dependencies = [
  "craft-image-codecs",
+ "craft-raster3d",
  "craft-svg",
  "image",
  "kurbo 0.13.1",
