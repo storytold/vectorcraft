@@ -143,6 +143,42 @@ fn pages(pdf: &[u8]) -> usize {
     vectorcraft_pdf::info(pdf, None).unwrap().pages.len()
 }
 
+/// The texts the whole window paints, with where each is drawn, once the open dialog has faded in (each frame is a
+/// quarter second on).
+fn window_texts(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
+    let ctx = ctx(app);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+    let mut texts = vec![];
+    for k in 0..4 {
+        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(k) * 0.25), ..Default::default() };
+        let out = crate::testing::app_frame(app, &ctx, raw);
+        texts = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.galley.rect.translate(t.pos.to_vec2())))
+            .collect();
+    }
+    texts
+}
+
+#[test]
+fn the_print_dialog_is_titled_print_and_the_preset_editor_keeps_its_title() {
+    let (mut printing, _) = app();
+    printing.run("file.print", json!({})).unwrap();
+    let texts = window_texts(&mut printing);
+    let painted = |texts: &[(String, egui::Rect)], text: &str| texts.iter().filter(|(t, _)| t == text).map(|(_, r)| *r).collect::<Vec<_>>();
+    assert!(painted(&texts, "Print Settings").is_empty(), "the Print dialog is not titled Print Settings: {texts:?}");
+    let preset_row = painted(&texts, "Print Preset");
+    let preset_row = preset_row.first().expect("the Print Preset row is shown");
+    // The title sits above the dialog's first row; the Print button sits below it.
+    assert!(painted(&texts, "Print").iter().any(|title| title.bottom() <= preset_row.top()), "the dialog is titled Print: {texts:?}");
+
+    // The preset editor keeps the framework's title.
+    let (mut editing, _) = app();
+    editing.run("ui.printPresetDialog", json!({"preset": vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET})).unwrap();
+    let texts = window_texts(&mut editing);
+    assert!(!painted(&texts, "Print Settings").is_empty(), "the preset editor is titled Print Settings: {texts:?}");
+}
+
 #[test]
 fn print_sends_every_page_to_the_chosen_printer_and_keeps_the_settings() {
     let (mut app, jobs) = app();
