@@ -245,7 +245,7 @@
 	Move Plane to Match Object	ຍ້າຍລະນາບໃຫ້ກົງກັບວັດຖຸ
 	Edit Text	ແກ້ໄຂຂໍ້ຄວາມ
 	Live Paint	ໄລຟ໌ເພນຕ໌ (Live Paint)
-	Merge	ຮວມເຂົ້າກັນ
+	Merge	ຜະສານ
 	Gap Options…	ຕົວເລືອກຊ່ອງຫວ່າງ…
 	Image Trace	ແປງຮູບເປັນລາຍເສັ້ນ (Image Trace)
 	Image Tracing	ການແປງຮູບເປັນລາຍເສັ້ນ
@@ -679,7 +679,7 @@
 	Expand Panels	ຂະຫຍາຍແຜງອອກ
 	  — missing	  — ຂາດ
 	  — substituted by {style}	  — ແທນທີ່ດ້ວຍ {style}
-	  — {n} characters from another font	  — ຕົວອັກສອນ {n} ຕົວຈາກຟອນອື່ນ
+	  — {n} characters from another font	  — ຕົວອັກສອນ {n} ຕົວຈາກຟອນອື່ນ|  — ຕົວອັກສອນ {n} ຕົວຈາກຟອນອື່ນ
 	 a pin to warp  |  	 ກົດໝຸດເພື່ອບິດເບືອນ  |  
 	 a point to edit it  |  	 ກົດຈຸດເພື່ອແກ້ໄຂ  |  
 	 a stroke to add a width point  |  	 ກົດເສັ້ນເພື່ອເພີ່ມຈຸດຄວາມກວ້າງ  |  
@@ -1061,7 +1061,7 @@
 	Compress text and line art	ບີບອັດຂໍ້ຄວາມ ແລະ ຮູບລາຍເສັ້ນ
 	Compression:	ການບີບອັດ:
 	Condition identifier:	ຕົວລະບຸເງື່ອນໄຂ:
-	Conflict {n} of {count}	ຂໍ້ຂັດແຍ່ງ {n} ຈາກ {count}
+	Conflict {n} of {count}	ຂໍ້ຂັດແຍ່ງ {n} ຈາກ {count}|ຂໍ້ຂັດແຍ່ງ {n} ຈາກ {count}
 	Constrain Angle	ຈຳກັດມຸມ
 	Constrain Width and Height Proportions	ຮັກສາອັດຕາສ່ວນລວງກວ້າງ ແລະ ລວງສູງ
 	Construction Guides	ເສັ້ນຊ່ວຍສ້າງ
@@ -1591,8 +1591,8 @@
 	Import Matches	ການຈັບຄູ່ນຳເຂົ້າ
 	Remember Import Matches	ຈື່ການຈັບຄູ່ນຳເຂົ້າ
 	Forget Import Matches	ລຶບການຈື່ຈຳການຈັບຄູ່ນຳເຂົ້າ
-@plural	agrees with {n} default shortcut|agrees with {n} default shortcuts	ກົງກັບປຸ່ມລັດເລີ່ມຕົ້ນ {n} ປຸ່ມ|ກົງກັບປຸ່ມລັດເລີ່ມຕົ້ນ {n} ປຸ່ມ
-@plural	{n} part of the file wasn't read|{n} parts of the file weren't read	{n} ສ່ວນຂອງໄຟລ໌ບໍ່ໄດ້ຖືກອ່ານ|{n} ສ່ວນຂອງໄຟລ໌ບໍ່ໄດ້ຖືກອ່ານ
+@plural	agrees with {n} default shortcut|agrees with {n} default shortcuts	ກົງກັບປຸ່ມລັດເລີ່ມຕົ້ນ {n} ປຸ່ມກົງກັບປຸ່ມລັດເລີ່ມຕົ້ນ {n} ປຸ່ມ|ກົງກັບປຸ່ມລັດເລີ່ມຕົ້ນ {n} ປຸ່ມກົງກັບປຸ່ມລັດເລີ່ມຕົ້ນ {n} ປຸ່ມ
+@plural	{n} part of the file wasn't read|{n} parts of the file weren't read	{n} ສ່ວນຂອງໄຟລ໌ບໍ່ໄດ້ຖືກອ່ານ{n} ສ່ວນຂອງໄຟລ໌ບໍ່ໄດ້ຖືກອ່ານ|{n} ສ່ວນຂອງໄຟລ໌ບໍ່ໄດ້ຖືກອ່ານ{n} ສ່ວນຂອງໄຟລ໌ບໍ່ໄດ້ຖືກອ່ານ
 	Import Transparency Flattener Presets	ນຳເຂົ້າຄ່າຕັ້ງໄວ້ລ່ວງໜ້າການຮວບຄວາມໂປ່ງໃສ
 	Import…	ນຳເຂົ້າ…
 	In Tangent Handles	ດ້າມຈັບເສັ້ນສຳຜັດຂາເຂົ້າ
@@ -2216,7 +2216,7 @@
 	Arrange by Column	ຈັດຮຽງຕາມຖັນຕັ້ງ
 	Move Artwork with Artboard	ຍ້າຍງານສິນລະປະໄປພ້ອມກັບພື້ນທີ່ເຮັດວຽກ
 	Scale Artwork with Artboard	ຍໍ້-ຂະຫຍາຍງານສິນລະປະໄປພ້ອມກັບພື້ນທີ່ເຮັດວຽກ
-	Artboards: {n}	ພື້ນທີ່ເຮັດວຽກ: {n}
+	Artboards: {n}	ພື້ນທີ່ເຮັດວຽກ: {n}|ພື້ນທີ່ເຮັດວຽກ: {n}
 	Recall Selection	ຮຽກຄືນສ່ວນທີ່ເລືອກ
 	Recent Colors	ສີຫຼ້າສຸດ
 	Recent Files	ໄຟລ໌ຫຼ້າສຸດ
@@ -2967,7 +2967,7 @@
 	PDF	PDF
 	Shift	Shift
 	XML ID	XML ID
-	Action {n}	ຄຳສັ່ງປະຕິບັດການ {n}
+	Action {n}	ຄຳສັ່ງປະຕິບັດການ {n}|ຄຳສັ່ງປະຕິບັດການ {n}
 	Add Swatches	ເພີ່ມຕົວຢ່າງສີ
 	Align center	ຈັດກຶ່ງກາງ
 	Align left	ຈັດຊິດຊ້າຍ
@@ -3005,8 +3005,8 @@
 	Color Library	ຄັງສີ
 	Color Management	ການຈັດການສີ
 	Color Mixer (Shift-click the chip)	ເຄື່ອງປະສົມສີ (Shift-ຄລິກໃສ່ຊິບ)
-	Color Table ({n} color)	ຕາຕະລາງສີ ({n} ສີ)
-	Color Table ({n} colors)	ຕາຕະລາງສີ ({n} ສີ)
+	Color Table ({n} color)	ຕາຕະລາງສີ ({n} ສີ)|ຕາຕະລາງສີ ({n} ສີ)
+	Color Table ({n} colors)	ຕາຕະລາງສີ ({n} ສີ)|ຕາຕະລາງສີ ({n} ສີ)
 	Color Theme	ຊຸດຮູບແບບສີ
 	Color bars	ແຖບສີ
 	Compression	ການບີບອັດ
@@ -3031,8 +3031,8 @@
 	Default Figure	ຕົວເລກເລີ່ມຕົ້ນ
 	Default Fill and Stroke (D)	ສີຖົມ ແລະ ເສັ້ນຂອບເລີ່ມຕົ້ນ (D)
 	Default Printer	ເຄື່ອງພິມເລີ່ມຕົ້ນ
-	Delete these {n} graphic styles?	ລຶບສະໄຕລ໌ກຣາຟິກທັງ {n} ແບບນີ້ແທ້ບໍ່?
-	Delete this {n} graphic style?	ລຶບສະໄຕລ໌ກຣາຟິກ {n} ແບບນີ້ແທ້ບໍ່?
+	Delete these {n} graphic styles?	ລຶບສະໄຕລ໌ກຣາຟິກທັງ {n} ແບບນີ້ແທ້ບໍ່?|ລຶບສະໄຕລ໌ກຣາຟິກທັງ {n} ແບບນີ້ແທ້ບໍ່?
+	Delete this {n} graphic style?	ລຶບສະໄຕລ໌ກຣາຟິກ {n} ແບບນີ້ແທ້ບໍ່?|ລຶບສະໄຕລ໌ກຣາຟິກ {n} ແບບນີ້ແທ້ບໍ່?
 	Discarded {} recovered document(s)	ຍົກເລີກເອກະສານທີ່ກູ້ຄືນໄດ້ {} ສະບັບແລ້ວ
 	Discord	Discord
 	Do Not Move	ບໍ່ຍ້າຍ
@@ -3048,8 +3048,8 @@
 	Duplicate and Offset 10 pt	ສຳເນົາ ແລະ ຫຍັບຕຳແໜ່ງ 10 pt
 	Edit Toolbar	ແກ້ໄຂແຖບເຄື່ອງມື
 	Edit Views	ແກ້ໄຂມຸມມອງ
-	Embedded {n} image(s)	ຝັງຮູບພາບ {n} ຮູບແລ້ວ
-	Embedded {n} image(s); {missing} missing: relink them first	ຝັງຮູບພາບ {n} ຮູບແລ້ວ; ຂາດຫາຍ {missing} ຮູບ: ກະລຸນາເຊື່ອມໂຍງໃໝ່ກ່ອນ
+	Embedded {n} image(s)	ຝັງຮູບພາບ {n} ຮູບແລ້ວ|ຝັງຮູບພາບ {n} ຮູບແລ້ວ
+	Embedded {n} image(s); {missing} missing: relink them first	ຝັງຮູບພາບ {n} ຮູບແລ້ວ; ຂາດຫາຍ {missing} ຮູບ: ກະລຸນາເຊື່ອມໂຍງໃໝ່ກ່ອນ|ຝັງຮູບພາບ {n} ຮູບແລ້ວ; ຂາດຫາຍ {missing} ຮູບ: ກະລຸນາເຊື່ອມໂຍງໃໝ່ກ່ອນ
 	English	English
 	Entire Font	ຟອນທັງໝົດ
 	Export Asset	ສົ່ງອອກຊັບສິນ
@@ -3183,8 +3183,8 @@
 	Output Black	ສີດຳຜົນອອກ
 	Output White	ສີຂາວຜົນອອກ
 	Output › Mode	ຜົນອອກ › ໂໝດ
-	Packaged {n} file(s) in {folder}{note}	ສ້າງແພັກເກດ {n} ໄຟລ໌ໄວ້ໃນ {folder} ແລ້ວ{note}
-	Packaged {n} file(s){note}	ສ້າງແພັກເກດ {n} ໄຟລ໌ແລ້ວ{note}
+@plural	Packaged {n} file {note} in {folder}|Packaged {n} files {note} in {folder}	ສ້າງແພັກເກດ {n} ໄຟລ໌ໄວ້ໃນ {folder} {note}
+@plural	Packaged {n} file{note}|Packaged {n} files{note}	ສ້າງແພັກເກດ {n} ໄຟລ໌{note}
 	Page information	ຂໍ້ມູນໜ້າ
 	Paragraph Style	ຮູບແບບຫຍໍ້ໜ້າ
 	Part of ArtCraft. MIT OR Apache-2.0. Fonts: Source Sans 3, Inter, JetBrains Mono (OFL). Icons: Lucide (ISC) + VectorCraft.	ສ່ວນໜຶ່ງຂອງ ArtCraft. MIT ຫຼື Apache-2.0. ຟອນ: Source Sans 3, Inter, JetBrains Mono (OFL). ໄອຄອນ: Lucide (ISC) + VectorCraft.
@@ -3212,8 +3212,8 @@
 	Registration marks	ເຄື່ອງໝາຍທາບຕຳແໜ່ງພິມ
 	Regular	ປົກກະຕິ
 	Relink Linked Files to the Document	ເຊື່ອມໂຍງໄຟລ໌ທີ່ເຊື່ອມຕໍ່ໃສ່ເອກະສານຄືນໃໝ່
-	Relinked {n} image(s)	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ
-	Relinked {n} image(s); not in that folder: {}	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ພົບໃນໂຟນເດີນັ້ນ: {}
+	Relinked {n} image(s)	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ|ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ
+	Relinked {n} image(s); not in that folder: {}	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ພົບໃນໂຟນເດີນັ້ນ: {}|ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ພົບໃນໂຟນເດີນັ້ນ: {}
 	Relinked {} image(s)	ເຊື່ອມໂຍງຮູບພາບ {} ຮູບໃໝ່ແລ້ວ
 	Repeat Options	ຕົວເລືອກການເຮັດຊ້ຳ
 	Reset with Mesh	ຕັ້ງຄ່າໃໝ່ດ້ວຍຕາໜ່າງ
@@ -3228,7 +3228,7 @@
 	Saved	ບັນທຶກແລ້ວ
 	Saved recovery data for {title}	ບັນທຶກຂໍ້ມູນກູ້ຄືນສຳລັບ {title} ແລ້ວ
 	Saved to User Defined: {}	ບັນທຶກລົງໃນສ່ວນກຳນົດເອງແລ້ວ: {}
-	Saved {n} files beside {path}	ບັນທຶກ {n} ໄຟລ໌ໄວ້ຂ້າງ {path} ແລ້ວ
+	Saved {n} files beside {path}	ບັນທຶກ {n} ໄຟລ໌ໄວ້ຂ້າງ {path} ແລ້ວ|ບັນທຶກ {n} ໄຟລ໌ໄວ້ຂ້າງ {path} ແລ້ວ
 	Saved {path}	ບັນທຶກ {path} ແລ້ວ
 	Saved {path} with {} note(s): {first}	ບັນທຶກ {path} ພ້ອມ {} ຂໍ້ຄວາມແຈ້ງເຕືອນ: {first}
 	Saving	ກຳລັງບັນທຶກ
@@ -3308,7 +3308,7 @@
 	Vertical Distribute Center	ແຈກຢາຍລວງຕັ້ງເຄິ່ງກາງ
 	Vertical Distribute Top	ແຈກຢາຍລວງຕັ້ງດ້ານເທິງ
 	Very High	ສູງຫຼາຍ
-	View {n}	ມຸມມອງ {n}
+	View {n}	ມຸມມອງ {n}|ມຸມມອງ {n}
 	Web 1920×1080	ເວັບ 1920×1080
 	Web Safe RGB	RGB ທີ່ປອດໄພສຳລັບເວັບ
 	Weight	ຄວາມໜາ
@@ -3319,19 +3319,19 @@
 	[Normal Character Style]	[ຮູບແບບຕົວອັກສອນປົກກະຕິ]
 	[Normal Paragraph Style]	[ຮູບແບບຫຍໍ້ໜ້າປົກກະຕິ]
 imageTrace	Outline	ເສັ້ນໂຄງຮ່າງ
-@plural	Color Table ({n} color)|Color Table ({n} colors)	ຕາຕະລາງສີ ({n} ສີ)|ຕາຕະລາງສີ ({n} ສີ)
-@plural	Delete this {n} graphic style?|Delete these {n} graphic styles?	ລຶບສະໄຕລ໌ກຣາຟິກ {n} ແບບນີ້ແທ້ບໍ່?|ລຶບສະໄຕລ໌ກຣາຟິກທັງ {n} ແບບນີ້ແທ້ບໍ່?
-@plural	{n} Layer|{n} Layers	{n} ເລເຍີ|{n} ເລເຍີ
-@plural	{n} Object|{n} Objects	{n} ວັດຖຸ|{n} ວັດຖຸ
-@plural	{n} area highlighted|{n} areas highlighted	ໄຮໄລ້ {n} ພື້ນທີ່|ໄຮໄລ້ {n} ພື້ນທີ່
+@plural	Color Table ({n} color)|Color Table ({n} colors)	ຕາຕະລາງສີ ({n} ສີ)ຕາຕະລາງສີ ({n} ສີ)|ຕາຕະລາງສີ ({n} ສີ)ຕາຕະລາງສີ ({n} ສີ)
+@plural	Delete this {n} graphic style?|Delete these {n} graphic styles?	ລຶບສະໄຕລ໌ກຣາຟິກ {n} ແບບນີ້ແທ້ບໍ່? ລຶບສະໄຕລ໌ກຣາຟິກທັງ {n} ແບບນີ້ແທ້ບໍ່?|ລຶບສະໄຕລ໌ກຣາຟິກ {n} ແບບນີ້ແທ້ບໍ່? ລຶບສະໄຕລ໌ກຣາຟິກທັງ {n} ແບບນີ້ແທ້ບໍ່?
+@plural	{n} Layer|{n} Layers	{n} ເລເຍີ{n} ເລເຍີ|{n} ເລເຍີ{n} ເລເຍີ
+@plural	{n} Object|{n} Objects	{n} ວັດຖຸ{n} ວັດຖຸ|{n} ວັດຖຸ{n} ວັດຖຸ
+@plural	{n} area highlighted|{n} areas highlighted	ໄຮໄລ້ {n} ພື້ນທີ່ໄຮໄລ້ {n} ພື້ນທີ່|ໄຮໄລ້ {n} ພື້ນທີ່ໄຮໄລ້ {n} ພື້ນທີ່
 @plural	{n} color|{n} colors	{n} ສີ|{n} ສີ
-@plural	{n} fill|{n} fills	{n} ສີຖົມ|{n} ສີຖົມ
-@plural	{n} glyph|{n} glyphs	{n} ອັກຂະຫຼະ|{n} ອັກຂະຫຼະ
-@plural	{n} item|{n} items	{n} ລາຍການ|{n} ລາຍການ
-@plural	{n} object highlighted|{n} objects highlighted	ໄຮໄລ້ {n} ວັດຖຸ|ໄຮໄລ້ {n} ວັດຖຸ
-@plural	{n} star|{n} stars	{n} ດາວ|{n} ດາວ
-@plural	{n} step|{n} steps	{n} ຂັ້ນຕອນ|{n} ຂັ້ນຕອນ
-@plural	{n} stroke|{n} strokes	{n} ເສັ້ນຂອບ|{n} ເສັ້ນຂອບ
+@plural	{n} fill|{n} fills	{n} ສີຖົມ{n} ສີຖົມ|{n} ສີຖົມ{n} ສີຖົມ
+@plural	{n} glyph|{n} glyphs	{n} ອັກຂະຫຼະ{n} ອັກຂະຫຼະ|{n} ອັກຂະຫຼະ{n} ອັກຂະຫຼະ
+@plural	{n} item|{n} items	{n} ລາຍການ{n} ລາຍການ|{n} ລາຍການ{n} ລາຍການ
+@plural	{n} object highlighted|{n} objects highlighted	ໄຮໄລ້ {n} ວັດຖຸໄຮໄລ້ {n} ວັດຖຸ|ໄຮໄລ້ {n} ວັດຖຸໄຮໄລ້ {n} ວັດຖຸ
+@plural	{n} star|{n} stars	{n} ດາວ{n} ດາວ|{n} ດາວ{n} ດາວ
+@plural	{n} step|{n} steps	{n} ຂັ້ນຕອນ{n} ຂັ້ນຕອນ|{n} ຂັ້ນຕອນ{n} ຂັ້ນຕອນ
+@plural	{n} stroke|{n} strokes	{n} ເສັ້ນຂອບ{n} ເສັ້ນຂອບ|{n} ເສັ້ນຂອບ{n} ເສັ້ນຂອບ
 	Delete Anchor Points	ລຶບຈຸດຍຶດ
 	Edit Selection	ແກ້ໄຂພື້ນທີ່ເລືອກ
 	Saved Selection 1	ພື້ນທີ່ເລືອກທີ່ບັນທຶກໄວ້ 1
@@ -3499,7 +3499,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	the drawing is too large to open	ແບບແຕ້ມໃຫຍ່ເກີນໄປ ຈົນບໍ່ສາມາດເປີດໄດ້
 @msg	scale must be a number from {_1} to {_2}, not {_3}	ມາດຕາສ່ວນຕ້ອງເປັນຕົວເລກແຕ່ {_1} ຫາ {_2}, ບໍ່ແມ່ນ {_3}
 @msg	image '{key}' has no pixels and was left out	ຮູບພາບ '{key}' ບໍ່ມີພິກເຊວ ຈຶ່ງຖືກຕັດອອກ
-@msg	Embedded {n} image(s)	ຝັງຮູບພາບ {n} ຮູບແລ້ວ
+@msg	Embedded {n} image(s)	ຝັງຮູບພາບ {n} ຮູບແລ້ວ|ຝັງຮູບພາບ {n} ຮູບແລ້ວ
 @msg	object {0} cannot have children	ວັດຖຸ {0} ບໍ່ສາມາດມີລາຍການຍ່ອຍໄດ້
 @msg	range `{s}` is empty	ໄລຍະ `{s}` ວ່າງເປົ່າ
 @msg	range `{s}`: `{part}` names no number	ໄລຍະ `{s}`: `{part}` ບໍ່ໄດ້ລະບຸຕົວເລກ
@@ -3619,7 +3619,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	the art is too light for any dots	ງານສິລະປະສະຫວ່າງເກີນໄປ ຈົນບໍ່ສາມາດສ້າງຈຸດໄດ້
 @msg	the document has no symbols	ເອກະສານບໍ່ມີສັນຍະລັກ
 @msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` ບໍ່ແມ່ນສີ (#rrggbb ຫຼື ຊື່ຄ່າທີ່ຕັ້ງໄວ້ລ່ວງໜ້າ)
-@msg	a colour index is 0 to {_1}, not {n}	ດັດຊະນີສີຕ້ອງແມ່ນ 0 ຫາ {_1}, ບໍ່ແມ່ນ {n}
+@msg	a colour index is 0 to {_1}, not {n}	ດັດຊະນີສີຕ້ອງແມ່ນ 0 ຫາ {_1}, ບໍ່ແມ່ນ {n}|ດັດຊະນີສີຕ້ອງແມ່ນ 0 ຫາ {_1}, ບໍ່ແມ່ນ {n}
 @msg	a colour is an index, #rrggbb or a preset name, not {v}	ສີຕ້ອງເປັນດັດຊະນີ, #rrggbb ຫຼື ຊື່ຄ່າທີ່ຕັ້ງໄວ້ລ່ວງໜ້າ, ບໍ່ແມ່ນ {v}
 @msg	a document needs at least one layer	ເອກະສານຕ້ອງມີຢ່າງໜ້ອຍໜຶ່ງເລເຍີ
 @msg	no artwork	ບໍ່ມີງານສິລະປະ
@@ -3888,7 +3888,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	`{tool}` isn't a freehand tool	`{tool}` ບໍ່ແມ່ນເຄື່ອງມືແຕ້ມແບບອິດສະຫຼະ
 @msg	bad colour `{hex}` (#rrggbb)	ສີບໍ່ຖືກຕ້ອງ `{hex}` (#rrggbb)
 @msg	no gradient stop or freeform point is selected	ບໍ່ໄດ້ເລືອກຈຸດຢຸດສີໄລ່ລະດັບ ຫຼື ຈຸດອິດສະຫຼະ
-@msg	no graphic style `{n}`	ບໍ່ມີສະໄຕລ໌ກຣາຟິກ `{n}`
+@msg	no graphic style `{n}`	ບໍ່ມີສະໄຕລ໌ກຣາຟິກ `{n}`|ບໍ່ມີສະໄຕລ໌ກຣາຟິກ `{n}`
 @msg	select two or more graphic styles to merge	ເລືອກສະໄຕລ໌ກຣາຟິກສອງແບບຂຶ້ນໄປເພື່ອຮວມເຂົ້າກັນ
 @msg	the PDF is no longer loaded	PDF ບໍ່ໄດ້ຖືກໂຫຼດອີກຕໍ່ໄປ
 @msg	no such layer or object	ບໍ່ມີເລເຍີ ຫຼື ວັດຖຸດັ່ງກ່າວ
@@ -3897,8 +3897,8 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	{_1} linked image(s) changed on disk: Update Links shows the new versions	ຮູບພາບທີ່ເຊື່ອມໂຍງ {_1} ຮູບມີການປ່ຽນແປງເທິງດິສກ໌: ອັບເດດລິ້ງເພື່ອສະແດງເວີຊັນໃໝ່
 @msg	Updated {_1} linked file(s) changed on disk	ອັບເດດໄຟລ໌ທີ່ເຊື່ອມໂຍງ {_1} ໄຟລ໌ທີ່ມີການປ່ຽນແປງເທິງດິສກ໌ແລ້ວ
 @msg	pick a colour, gradient or pattern to save as a swatch	ເລືອກສີ, ສີໄລ່ລະດັບ ຫຼື ລວດລາຍເພື່ອບັນທຶກເປັນຕົວຢ່າງສີ
-@msg	Packaged {n} file(s) in {folder}{note}	ສ້າງແພັກເກດ {n} ໄຟລ໌ໄວ້ໃນ {folder} ແລ້ວ{note}
-@msg	Packaged {n} file(s){note}	ສ້າງແພັກເກດ {n} ໄຟລ໌ແລ້ວ{note}
+@plural	Packaged {n} file {note} in {folder}|Packaged {n} files {note} in {folder}	ສ້າງແພັກເກດ {n} ໄຟລ໌ໄວ້ໃນ {folder} {note}
+@plural	Packaged {n} file{note}|Packaged {n} files{note}	ສ້າງແພັກເກດ {n} ໄຟລ໌{note}
 @msg	choose a location for the package	ເລືອກບ່ອນຈັດເກັບສຳລັບແພັກເກດ
 @msg	missing `folder`	ຂາດຫາຍ `folder`
 @msg	the package came back damaged	ແພັກເກດກັບຄືນມາໃນສະພາບເສຍຫາຍ
@@ -3920,7 +3920,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	Preview in Browser needs the desktop app (the web downloads files instead)	ການສະແດງຕົວຢ່າງໃນບຣາວເຊີຕ້ອງການແອັບເດັສທັອບ (ເທິງເວັບຈະດາວໂຫຼດໄຟລ໌ແທນ)
 @msg	no file system here	ບໍ່ມີລະບົບໄຟລ໌ຢູ່ນີ້
 @msg	nothing to preview	ບໍ່ມີຫຍັງໃຫ້ສະແດງຕົວຢ່າງ
-@msg	Saved {n} files beside {path}	ບັນທຶກ {n} ໄຟລ໌ໄວ້ຂ້າງ {path} ແລ້ວ
+@msg	Saved {n} files beside {path}	ບັນທຶກ {n} ໄຟລ໌ໄວ້ຂ້າງ {path} ແລ້ວ|ບັນທຶກ {n} ໄຟລ໌ໄວ້ຂ້າງ {path} ແລ້ວ
 @msg	`{_1}` is no save command	`{_1}` ບໍ່ແມ່ນຄຳສັ່ງບັນທຶກ
 @msg	name the file	ກະລຸນາຕັ້ງຊື່ໄຟລ໌
 @msg	unknown format	ບໍ່ຮູ້ຈັກຮູບແບບ
@@ -4004,10 +4004,10 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	no library `{key}` (see {list})	ບໍ່ມີຄັງ `{key}` (ເບິ່ງ {list})
 @msg	select a linked image: an embedded one has no file	ເລືອກຮູບພາບທີ່ເຊື່ອມໂຍງ: ຮູບພາບທີ່ຝັງໄວ້ຈະບໍ່ມີໄຟລ໌
 @msg	{path} can't be found: relink it first	ບໍ່ພົບ {path}: ກະລຸນາເຊື່ອມໂຍງໃໝ່ກ່ອນ
-@msg	Embedded {n} image(s); {missing} missing: relink them first	ຝັງຮູບພາບ {n} ຮູບແລ້ວ; ຂາດຫາຍ {missing} ຮູບ: ກະລຸນາເຊື່ອມໂຍງໃໝ່ກ່ອນ
+@msg	Embedded {n} image(s); {missing} missing: relink them first	ຝັງຮູບພາບ {n} ຮູບແລ້ວ; ຂາດຫາຍ {missing} ຮູບ: ກະລຸນາເຊື່ອມໂຍງໃໝ່ກ່ອນ|ຝັງຮູບພາບ {n} ຮູບແລ້ວ; ຂາດຫາຍ {missing} ຮູບ: ກະລຸນາເຊື່ອມໂຍງໃໝ່ກ່ອນ
 @msg	Relinked {_1} image(s)	ເຊື່ອມໂຍງຮູບພາບ {_1} ຮູບໃໝ່ແລ້ວ
-@msg	Relinked {n} image(s)	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ
-@msg	Relinked {n} image(s); not in that folder: {_1}	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ພົບໃນໂຟນເດີນັ້ນ: {_1}
+@msg	Relinked {n} image(s)	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ|ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ
+@msg	Relinked {n} image(s); not in that folder: {_1}	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ພົບໃນໂຟນເດີນັ້ນ: {_1}|ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ພົບໃນໂຟນເດີນັ້ນ: {_1}
 @msg	Unembedded to {_1}	ຍົກເລີກການຝັງໄປຍັງ {_1} ແລ້ວ
 @msg	Updated {_1} image(s)	ອັບເດດຮູບພາບ {_1} ຮູບແລ້ວ
 @msg	no swatch library `{l}` (see swatch.library.list)	ບໍ່ມີຄັງຕົວຢ່າງສີ `{l}` (ເບິ່ງ swatch.library.list)
@@ -4060,9 +4060,9 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	every search thread stopped on an internal error (please report this bug)	ທຸກເທຣດການຄົ້ນຫາຢຸດຕິລົງຍ້ອນຂໍ້ຜິດພາດພາຍໃນ (ກະລຸນາລາຍງານຂໍ້ຜິດພາດນີ້)
 @msg	VectorCraft's Fonts folder isn't set here: the desktop app and vectorcraft-cli set it	ໂຟນເດີ Fonts ຂອງ VectorCraft ບໍ່ໄດ້ຕັ້ງຄ່າຢູ່ນີ້: ແອັບເດັສທັອບ ແລະ vectorcraft-cli ເປັນຜູ້ກຳນົດ
 @msg	choose the font files to add	ເລືອກໄຟລ໌ຟອນທີ່ຈະເພີ່ມ
-@msg	{n} font file(s) are now in {folder}	ໄຟລ໌ຟອນ {n} ໄຟລ໌ຕອນນີ້ຢູ່ໃນ {folder} ແລ້ວ
-@msg	{n} font file(s) are now in {folder}; {failed} couldn't be added: {reason}	ໄຟລ໌ຟອນ {n} ໄຟລ໌ຕອນນີ້ຢູ່ໃນ {folder} ແລ້ວ; ບໍ່ສາມາດເພີ່ມໄດ້ {failed} ໄຟລ໌: {reason}
-@msg	{n} font(s) aren't available here: their text shows in another font	ບໍ່ມີຟອນ {n} ຟອນໃຫ້ໃຊ້ຢູ່ນີ້: ຂໍ້ຄວາມຈະສະແດງດ້ວຍຟອນອື່ນແທນ
+@msg	{n} font file(s) are now in {folder}	ໄຟລ໌ຟອນ {n} ໄຟລ໌ຕອນນີ້ຢູ່ໃນ {folder} ແລ້ວ|ໄຟລ໌ຟອນ {n} ໄຟລ໌ຕອນນີ້ຢູ່ໃນ {folder} ແລ້ວ
+@msg	{n} font file(s) are now in {folder}; {failed} couldn't be added: {reason}	ໄຟລ໌ຟອນ {n} ໄຟລ໌ຕອນນີ້ຢູ່ໃນ {folder} ແລ້ວ; ບໍ່ສາມາດເພີ່ມໄດ້ {failed} ໄຟລ໌: {reason}|ໄຟລ໌ຟອນ {n} ໄຟລ໌ຕອນນີ້ຢູ່ໃນ {folder} ແລ້ວ; ບໍ່ສາມາດເພີ່ມໄດ້ {failed} ໄຟລ໌: {reason}
+@msg	{n} font(s) aren't available here: their text shows in another font	ບໍ່ມີຟອນ {n} ຟອນໃຫ້ໃຊ້ຢູ່ນີ້: ຂໍ້ຄວາມຈະສະແດງດ້ວຍຟອນອື່ນແທນ|ບໍ່ມີຟອນ {n} ຟອນໃຫ້ໃຊ້ຢູ່ນີ້: ຂໍ້ຄວາມຈະສະແດງດ້ວຍຟອນອື່ນແທນ
 @msg	not a file	ບໍ່ແມ່ນໄຟລ໌
 @msg	not a font file	ບໍ່ແມ່ນໄຟລ໌ຟອນ
 @msg	that document is no longer open	ເອກະສານນັ້ນບໍ່ໄດ້ເປີດຢູ່ອີກຕໍ່ໄປ
@@ -4071,7 +4071,7 @@ theme	Appearance	ຮູບລັກສະນະ
 @msg	every numbered name for it is taken in the Fonts folder	ຊື່ຕົວເລກທັງໝົດສຳລັບລາຍການນີ້ຖືກໃຊ້ແລ້ວໃນໂຟນເດີ Fonts
 @msg	every numbered name for {name} is taken in the document's folder	ຊື່ຕົວເລກທັງໝົດສຳລັບ {name} ຖືກໃຊ້ແລ້ວໃນໂຟນເດີຂອງເອກະສານ
 @msg	No linked files to look for	ບໍ່ມີໄຟລ໌ທີ່ເຊື່ອມໂຍງໃຫ້ຊອກຫາ
-@msg	Relinked {n} image(s); {name} couldn't be relinked: {reason}	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ສາມາດເຊື່ອມໂຍງ {name} ໃໝ່ໄດ້: {reason}
+@msg	Relinked {n} image(s); {name} couldn't be relinked: {reason}	ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ສາມາດເຊື່ອມໂຍງ {name} ໃໝ່ໄດ້: {reason}|ເຊື່ອມໂຍງຮູບພາບ {n} ຮູບໃໝ່ແລ້ວ; ບໍ່ສາມາດເຊື່ອມໂຍງ {name} ໃໝ່ໄດ້: {reason}
 @msg	`id` is the step reference {r}, which only `run` and `command_batch` resolve	`id` ແມ່ນການອ້າງອີງຂັ້ນຕອນ {r} ເຊິ່ງມີພຽງ `run` ແລະ `command_batch` ເທົ່ານັ້ນທີ່ແກ້ໄຂໄດ້
 @msg	`ids` must be an array of object ids, not {v}	`ids` ຕ້ອງເປັນອາເຣຂອງລະຫັດ id ວັດຖຸ, ບໍ່ແມ່ນ {v}
 @msg	`corners` must be an array of anchor indices, not {v}	`corners` ຕ້ອງເປັນອາເຣຂອງດັດຊະນີຈຸດຍຶດ, ບໍ່ແມ່ນ {v}
@@ -4344,3 +4344,44 @@ lighting	Light	ແຫຼ່ງກຳເນີດແສງ
 	Softness	ຄວາມນຸ່ມນວນ
 	Ambient Light	ແສງສະພາບແວດລ້ອມ
 	Light behind the object	ແສງດ້ານຫຼັງວັດຖຸ
+Swatch libraries	ຄັງຕົວຢ່າງສີ
+PDF presets	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າ PDF
+Tracing presets	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າການດຣາຟ
+Action sets	ຊຸດຄຳສັ່ງດຳເນີນການ
+Export presets	ຄ່າຕັ້ງໄວ້ລ່ວງໜ້າການສົ່ງອອກ
+Composite fonts	ຟອນປະສົມ
+`tShow Font Height Options`tສະແດງຕົວເລືອກຄວາມສູງຟອນ
+`tHide Font Height Options`tເຊື່ອງຕົວເລືອກຄວາມສູງຟອນ
+`tSet Font Height Reference`tກຳນົດຈຸດອ້າງອີງຄວາມສູງຟອນ
+`tEm Box`tກ່ອງ Em
+`tCap Height`tຄວາມສູງ Cap
+`tx-Height`tຄວາມສູງ x
+`tICF Box`tກ່ອງ ICF
+`tAttributes Panel Options`tຕົວເລືອກແຜງຄຸນລັກສະນະ
+`tNumber of Recent URLs:`tຈຳນວນ URL ຫຼ້າສຸດ:
+`tDevice to Simulate:`tອຸປະກອນຈຳລອງ:
+`tPreserve RGB Numbers`tຮັກສາຄ່າຕົວເລກ RGB
+`tSimulate Paper Color`tຈຳລອງສີເຈ້ຍ
+`tSimulate Black Ink`tຈຳລອງມຶກດຳ
+`tLoad…`tໂຫຼດ…
+`tNature Icons`tໄອຄອນທຳມະຊາດ
+`tLeaf`tໃບໄມ້
+`tFlower`tດອກໄມ້
+`tTree`tຕົ້ນໄມ້
+`tMountain`tພູເຂົາ
+`tWave`tຄື້ນ
+`tDetach`tແຍກອອກ
+`tDetach Object from Path`tແຍກວັດຖຸອອກຈາກເສັ້ນທາງ
+`t{format}; {size}; {detail}`t{format}; {size}; {detail}
+`t{x} × {y} ppi`t{x} × {y} ppi
+`tresolution unavailable`tບໍ່ມີຂໍ້ມູນຄວາມລະອຽດ
+`testimated memory {memory}`tໜ່ວຍຄວາມຈຳປະມານ {memory}
+`tmemory unavailable`tບໍ່ມີຂໍ້ມູນໜ່ວຍຄວາມຈຳ
+`tUnknown format`tຮູບແບບບໍ່ຮູ້ຈັກ
+`tStart Lists From Typed Markers`tເລີ່ມລາຍການຈາກເຄື່ອງໝາຍທີ່ພິມ
+`tShow Character Alternates`tສະແດງຕົວອັກສອນທາງເລືອກ
+`tClick to replace`tຄລິກເພື່ອແທນທີ່
+`tShow all alternates in the Glyphs panel`tສະແດງຕົວເລືອກທັງໝົດໃນແຜງ Glyphs
+`tLow-Latency Drawing`tການແຕ້ມແບບ Low-Latency
+`tRearrange…`tຈັດລຽງໃໝ່…
+`tSelected Artboards: {n}`tອາຣ໌ດບອດທີ່ເລືອກ: {n}
