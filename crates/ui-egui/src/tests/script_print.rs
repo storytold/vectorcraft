@@ -256,6 +256,29 @@ fn the_print_question_waits_while_a_text_field_has_the_keyboard() {
     assert!(sent.borrow().is_empty());
 }
 
+/// A palette's click waits while the last run's print jobs wait for their answer, and runs after it.
+#[test]
+fn a_palette_click_waits_for_the_answer_to_the_last_runs_print_jobs() {
+    let (mut app, _, _) = print_app(true);
+    run(
+        &mut app,
+        "#targetengine tools\nvar p = new Window('palette', 'Tools'); var go = p.add('button', undefined, 'Go'); \
+         go.onClick = function () { vc.log('clicked'); }; p.show();",
+    );
+    let id = app.session.script_palettes()[0].id;
+    run(&mut app, PRINT_TO_LAB);
+    assert!(app.session.script_prints_waiting() || asking(&app), "the jobs wait for their answer");
+    app.session.script_palette_event(id, vectorcraft_engine::script::UiEvent::Click(1)).unwrap();
+    for _ in 0..5 {
+        script_runs::poll(&mut app);
+    }
+    assert!(!app.session.script_running(), "the palette's run does not start while the jobs wait");
+    assert_eq!(app.session.script_palette_events_waiting(), 1);
+    cancel(&mut app, PRINT_KIND);
+    script_runs::poll(&mut app);
+    assert_eq!(app.session.script_palette_events_waiting(), 0, "the click's run starts once the jobs are answered");
+}
+
 /// Cancel, from anyone, drops the jobs and keeps the run's changes.
 #[test]
 fn cancel_drops_a_scripts_print_jobs_and_keeps_its_changes() {

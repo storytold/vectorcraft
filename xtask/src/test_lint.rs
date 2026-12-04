@@ -6574,6 +6574,8 @@ fn inert(op: &str, pos: usize, local: &LocalAt) -> Option<(bool, bool)> {
     // Non-ASCII letters (`数`) are part of a name; their UTF-8 bytes are all 0x80 or above.
     let ident = |c: u8| is_ident(c) || c >= 0x80;
     let mut reads_local = false;
+    // Where the path that ends at the current name starts: `Vec` in `Vec::<u8>::new`.
+    let mut path_start = 0;
     let mut i = 0;
     while i < b.len() {
         if fixture_operator_runs(op, i, pos, local) {
@@ -6590,9 +6592,14 @@ fn inert(op: &str, pos: usize, local: &LocalAt) -> Option<(bool, bool)> {
         }
         let end = i + b[i..].iter().take_while(|&&c| ident(c)).count();
         let name = &op[i..end];
-        let after = &op[end..];
+        // Turbofish arguments name types only, and the `(` after them makes a call of `name`.
+        let rest = skip_turbofish(b, end);
+        let after = &op[rest..];
         let method = op[..i].ends_with('.') && !op[..i].ends_with("..");
         let path_tail = op[..i].ends_with("::");
+        if !path_tail {
+            path_start = i;
+        }
         if method {
             if after.starts_with('(') {
                 let receiver = &op[receiver_start(b, i - 1)..i - 1];
@@ -6612,7 +6619,10 @@ fn inert(op: &str, pos: usize, local: &LocalAt) -> Option<(bool, bool)> {
             }
         } else if after.starts_with('(') {
             let builder = ["Some", "Ok", "Err"].contains(&name)
-                || (path_tail && ["Box::new", "String::from", "Vec::new"].iter().any(|p| op[..end].ends_with(p)))
+                || (path_tail && {
+                    let path = without_turbofish(&op[path_start..end]);
+                    ["Box::new", "String::from", "Vec::new"].iter().any(|p| path.ends_with(p))
+                })
                 || screaming_or_camel(name);
             if !builder {
                 return None;
@@ -6625,7 +6635,7 @@ fn inert(op: &str, pos: usize, local: &LocalAt) -> Option<(bool, bool)> {
             reads_local = true;
             local(name, pos)?;
         }
-        i = end;
+        i = rest;
     }
     Some((reads_local, user_value(op, pos, local)))
 }
@@ -6849,6 +6859,23 @@ fn field_value(base: &str, field: &str, pos: usize, local: &LocalAt) -> Option<(
             _ => None,
         })
         .map(|value| (value, at))
+}
+
+/// `s` with every `::<…>` turbofish removed: `Vec::<u8>::new` becomes `Vec::new`.
+fn without_turbofish(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let next = if b[i..].starts_with(b"::<") { skip_turbofish(b, i) } else { i };
+        if next > i {
+            i = next;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The initializer of the last immutable `let <name> = …;` in `body[..before]`: `None` when there is
@@ -10189,6 +10216,20 @@ mod tests {
         let mut_pattern =
             "#[test]\nfn t() {\n    let n = 0;\n    if let Some(mut n) = compute() {\n        n += 1;\n        assert_eq!(n, 2);\n    }\n}\n";
         assert_eq!(only("fixture-only", mut_pattern), [], "`mut n` in an `if let` binds `n`");
+    }
+
+    #[test]
+    fn echoes_read_through_turbofish_arguments() {
+        let empty = "#[test]\nfn t() {\n    assert_eq!(Vec::<Amount>::new(), EXPECTED);\n}\n";
+        assert_eq!(only("constant-echo", empty), [(2, "constant-echo")], "a builder with a turbofish");
+        let later = "#[test]\nfn t() {\n    assert_eq!(vec![Box::new(1), std::vec::Vec::<u8>::new()], EXPECTED);\n}\n";
+        assert_eq!(only("constant-echo", later), [(2, "constant-echo")], "a builder path after other elements");
+        let ok = "#[test]\nfn t() {\n    assert_eq!(Ok::<_, String>(1), Ok(1));\n}\n";
+        assert_eq!(only("constant-echo", ok), [(2, "constant-echo")], "a variant with a turbofish");
+        let call = "#[test]\nfn t() {\n    assert_eq!(parse::<u8>(\"1\"), 1);\n}\n";
+        assert_eq!(only("constant-echo", call), [], "a generic function called with a turbofish");
+        let method = "#[test]\nfn t() {\n    let s = \"1\";\n    assert_eq!(s.parse::<u8>(), Ok(1));\n}\n";
+        assert_eq!(only("fixture-only", method), [], "a method called with a turbofish");
     }
 
     #[test]
