@@ -4,6 +4,37 @@ use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
 use craft::keymap::{Chord, CommandRef};
 use craft::ui::runtime::commands;
+use vectorcraft_engine::doc::{NodeKind, TextKind, TextObject};
+
+/// The first matching text object among the selection and its descendants, in command order.
+fn selected_text(app: &VectorcraftApp, matches_kind: fn(&TextKind) -> bool) -> Option<&TextObject> {
+    let st = app.session.active()?;
+    for node in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
+        let mut found = None;
+        node.walk(&mut |child| {
+            if found.is_none()
+                && let NodeKind::Text(text) = &child.kind
+                && matches_kind(&text.kind)
+            {
+                found = Some(text);
+            }
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// Conversion rows in the Type menu require an object of the source kind.
+fn type_conversion_hidden(app: &VectorcraftApp, id: &str) -> bool {
+    let matches_kind: fn(&TextKind) -> bool = match id {
+        "type.convertToAreaType" => |kind| matches!(kind, TextKind::Point),
+        "type.convertToPointType" => |kind| matches!(kind, TextKind::Area { .. }),
+        _ => return false,
+    };
+    selected_text(app, matches_kind).is_none()
+}
 
 /// Checked state for toggle items.
 pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
@@ -19,26 +50,6 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
     let v = &app.ui.view;
     // An item that can be on or off is `Some` whatever the document and selection (off with none):
     // the macOS menu bar can't change an item's kind without rebuilding.
-    // The first type object of a kind `kinds` takes among the selected objects and the objects
-    // inside them, in the order the type commands act on them.
-    let selected_text = |kinds: fn(&vectorcraft_engine::doc::TextKind) -> bool| {
-        let st = app.session.active()?;
-        let mut found = None;
-        for n in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
-            n.walk(&mut |c| {
-                if found.is_none()
-                    && let vectorcraft_engine::doc::NodeKind::Text(t) = &c.kind
-                    && kinds(&t.kind)
-                {
-                    found = Some(t);
-                }
-            });
-            if found.is_some() {
-                break;
-            }
-        }
-        found
-    };
     Some(match id {
         "type.orientation.vertical" | "type.orientation.horizontal" => {
             crate::panels::character::shared_text_flag(app, |t| t.vertical) == Some(id == "type.orientation.vertical")
@@ -46,14 +57,14 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         "type.opticalMarginAlignment" => crate::panels::character::shared_text_flag(app, |t| t.optical_margin) == Some(true),
         // Dynamic Text of the first selected type, which the item turns the other way (point type
         // counts as off: the item turns it into area type with Block on).
-        "type.dynamicText" => selected_text(|_| true).is_some_and(|t| t.dynamic_text && !matches!(t.kind, vectorcraft_engine::doc::TextKind::Point)),
+        "type.dynamicText" => selected_text(app, |_| true).is_some_and(|t| t.dynamic_text && !matches!(t.kind, TextKind::Point)),
         "view.outline" => app.outline_view(),
         "view.pixelPreview" => v.pixel_preview,
         "view.trimView" => v.trim_view,
         "view.snapToPixel" => v.snap_to_pixel,
         "view.snapToGlyph" => v.snap_to_glyph,
         // Type on a Path effect of the selected path type.
-        "type.pathOptions" if p.get("effect").is_some() => selected_text(|k| matches!(k, vectorcraft_engine::doc::TextKind::OnPath { .. }))
+        "type.pathOptions" if p.get("effect").is_some() => selected_text(app, |k| matches!(k, TextKind::OnPath { .. }))
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
         "view.smartGuides" => v.smart_guides,
         "edit.autoSpellCheck" => v.auto_spell_check,
@@ -172,7 +183,7 @@ fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
 /// How the menus show item `id` (params `p`) now: (enabled, checked: `Some` for an item that is on
 /// or off), or `None` while they leave it out: an empty slot ([`hidden_when_disabled`]), an item
 /// another stands in for ([`swapped_out`]) or an East Asian item with those options hidden
-/// ([`east_asian_hidden`]).
+/// ([`east_asian_hidden`]), or a type conversion without eligible text ([`type_conversion_hidden`]).
 pub fn shown_state(app: &VectorcraftApp, id: &str, p: &Value) -> Option<(bool, Option<bool>)> {
     shown_state_with(app, id, p, &mut |id| why_off(app, id))
 }
@@ -188,7 +199,7 @@ pub(crate) fn shown_state_with(
     let en = why_off(id).is_none()
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
-    if (!en && hidden_when_disabled(id)) || swapped_out(id, why_off) || east_asian_hidden(app, id) {
+    if (!en && hidden_when_disabled(id)) || swapped_out(id, why_off) || east_asian_hidden(app, id) || type_conversion_hidden(app, id) {
         return None;
     }
     Some((en, checked(app, id, p)))
