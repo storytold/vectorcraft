@@ -22,7 +22,7 @@ impl<'a> Device<'a> for Builder<'_> {
         }
     }
 
-    fn set_blend_mode(&mut self, blend_mode: craft_pdf::interpret::BlendMode) {
+    fn set_blend_mode(&mut self, blend_mode: craft::pdf::interpret::BlendMode) {
         let b = blend(blend_mode);
         if b != self.blend {
             self.flush_glyphs();
@@ -31,7 +31,7 @@ impl<'a> Device<'a> for Builder<'_> {
         }
     }
 
-    fn draw_path(&mut self, path: &BezPath, transform: Affine, paint: &craft_pdf::interpret::Paint<'a>, draw_mode: &PathDrawMode) {
+    fn draw_path(&mut self, path: &BezPath, transform: Affine, paint: &craft::pdf::interpret::Paint<'a>, draw_mode: &PathDrawMode) {
         self.flush_glyphs();
         self.flush_type3();
         let walked = self.walked(false);
@@ -46,11 +46,11 @@ impl<'a> Device<'a> for Builder<'_> {
             return;
         }
         let shading = match paint {
-            craft_pdf::interpret::Paint::Pattern(p) => match p.as_ref() {
+            craft::pdf::interpret::Paint::Pattern(p) => match p.as_ref() {
                 Pattern::Shading(sp) => Some(sp),
                 Pattern::Tiling(_) => None,
             },
-            craft_pdf::interpret::Paint::Color(_) => None,
+            craft::pdf::interpret::Paint::Color(_) => None,
         };
         // Patch and triangle meshes are gradient meshes; a stroke's, clipped to the stroke's outline
         // (as Illustrator writes a freeform gradient on a stroke).
@@ -149,7 +149,7 @@ impl<'a> Device<'a> for Builder<'_> {
         self.stack.push(Frame::new(kind));
     }
 
-    fn push_transparency_group(&mut self, opacity: f32, mask: Option<SoftMask<'a>>, blend_mode: craft_pdf::interpret::BlendMode) {
+    fn push_transparency_group(&mut self, opacity: f32, mask: Option<SoftMask<'a>>, blend_mode: craft::pdf::interpret::BlendMode) {
         self.flush();
         let mask = mask.map(|m| self.soft_mask(&m));
         self.stack.push(Frame::new(FrameKind::Group { opacity, blend: blend(blend_mode), mask, isolate: false, knockout: false }));
@@ -162,7 +162,7 @@ impl<'a> Device<'a> for Builder<'_> {
         glyph: &Glyph<'a>,
         transform: Affine,
         glyph_transform: Affine,
-        paint: &craft_pdf::interpret::Paint<'a>,
+        paint: &craft::pdf::interpret::Paint<'a>,
         draw_mode: &GlyphDrawMode,
     ) {
         // Clipping text paints nothing; its outlines arrive separately as a clip path.
@@ -246,8 +246,13 @@ impl<'a> Device<'a> for Builder<'_> {
                 // replaces DeviceCMYK, so it is cached apart from the same image drawn where one does.
                 let intent = !white && self.intent_cmyk.is_some() && self.scan.cmyk_defaults.get(&r.stream().dict().obj_id()) == Some(&false);
                 // Inside an alpha mask the same image is read again, white (its own cache key).
-                let key = craft_pdf::interpret::CacheKey::cache_key(&r) ^ if white { WHITE_KEY } else { 0 } ^ if intent { INTENT_KEY } else { 0 };
                 let st = r.stream();
+                // An inline image (no object of its own) is keyed by its samples too: the
+                // interpreter keys an image by its dictionary, the same for inline images of one
+                // size and encoding (#9247).
+                let inline = if st.dict().obj_id().is_none() { crate::import_scan::hash128(&*st.raw_data()) } else { 0 };
+                let key =
+                    craft::pdf::interpret::CacheKey::cache_key(&r) ^ inline ^ if white { WHITE_KEY } else { 0 } ^ if intent { INTENT_KEY } else { 0 };
                 let (w, h) = (r.width(), r.height());
                 // CMYK images keep their samples (read once per image).
                 let known = !white && self.cmyk_keys.contains(&key);
@@ -292,7 +297,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 let cs_ok = dict.get::<Name<'_>>(b"ColorSpace").is_some_and(|n| matches!(n.as_ref(), b"DeviceRGB" | b"DeviceGray"));
                 let jpeg = !white
                     && filters.len() == 1
-                    && matches!(filters[0], craft_pdf::syntax::Filter::DctDecode)
+                    && matches!(filters[0], craft::pdf::syntax::Filter::DctDecode)
                     && cs_ok
                     && !dict.contains_key(b"SMask")
                     && !dict.contains_key(b"Mask")
@@ -344,7 +349,7 @@ impl<'a> Device<'a> for Builder<'_> {
             }
             Image::Stencil(s) => {
                 let white = self.white_images;
-                let key = craft_pdf::interpret::CacheKey::cache_key(&s) ^ if white { WHITE_KEY } else { 0 };
+                let key = craft::pdf::interpret::CacheKey::cache_key(&s) ^ if white { WHITE_KEY } else { 0 };
                 // A mask painted in a solid color comes in as a grayscale image of what it paints
                 // (black, the rest white) colorized by that color, as the `.ai` reader opens an
                 // image mask: Fill and Recolor Artwork reach the color, a spot color keeps its ink,
@@ -355,7 +360,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 s.with_stencil(
                     |luma, paint| {
                         let px = match paint {
-                            craft_pdf::interpret::Paint::Color(_) if !white => {
+                            craft::pdf::interpret::Paint::Color(_) if !white => {
                                 // The walk doesn't count images: the ink is found by its color space.
                                 colorize = Some(self.paint(paint, false, None).0);
                                 luma.data.iter().map(|a| u8::MAX - a).collect()
@@ -370,6 +375,9 @@ impl<'a> Device<'a> for Builder<'_> {
                     None,
                 );
                 let Some((px, w, h, sf)) = decoded else { return };
+                // Keyed by its pixels too, as an inline raster image is by its samples: a stencil
+                // doesn't show its stream, and inline ones of one size share a dictionary (#9247).
+                let key = key ^ crate::import_scan::hash128(&px);
                 let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
                 match colorize {
                     // Its own key: its pixels are the gray ones, whatever color paints it.

@@ -26,28 +26,7 @@ pub(crate) fn declarations<'a>(props: impl IntoIterator<Item = &'a (&'static str
 
 /// A CSS string.
 pub(crate) fn css_string(s: &str) -> String {
-    quoted(s, '"')
-}
-
-/// `s` as a CSS string in `quote`s. A backslash and the quote are escaped, and so are line breaks
-/// and other control characters (a newline would end the string and let the rest be rules) and
-/// `<` and `>` (which could end a `<style>` element), as hex escapes.
-fn quoted(s: &str, quote: char) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if c.is_control() || matches!(c, '<' | '>') => out.push_str(&format!("\\{:x} ", u32::from(c))),
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
+    craft_svg::simple_css::quote_css_string(s, '"')
 }
 
 pub(crate) fn blend_css(b: BlendMode) -> &'static str {
@@ -133,7 +112,7 @@ pub(crate) fn font_props(st: &CharStyle, len: &dyn Fn(f64) -> String) -> Props {
     // Only a plain identifier (no leading digit) can be written bare; anything else is quoted.
     let bare = st.font_family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
         && st.font_family.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
-    let fam = if !bare { quoted(&st.font_family, '\'') } else { st.font_family.clone() };
+    let fam = if !bare { craft_svg::simple_css::quote_css_string(&st.font_family, '\'') } else { st.font_family.clone() };
     p.push(("font-family", format!("{fam}{}", generic_fallback(&st.font_family))));
     p.push(("font-size", len(st.size * st.v_scale / 100.0)));
     let (weight, italic) = font_descriptor(st);
@@ -560,8 +539,11 @@ impl Rules<'_> {
 
     /// A stroke as a border: weight, style (dashed; dotted for round dots) and colour.
     fn border(&mut self, s: &StrokeLayer, bounds: Rect, art: &mut Art) {
-        // Aligned strokes still draw as borders; arrowheads, profiles, brushes and fitted dashes don't.
-        if !vectorcraft_effects::stroke::is_plain(&StrokeLayer { align: StrokeAlign::Center, ..s.clone() }) {
+        // Aligned strokes still draw as borders, and evenly spaced round dots as `dotted`;
+        // arrowheads, profiles, brushes and fitted dashes don't.
+        let dots = s.dash.as_ref().is_some_and(|d| d.is_dashed() && s.cap == LineCap::Round && !d.align_corners && even_dots(&d.pattern));
+        let dash = if dots { None } else { s.dash.clone() };
+        if !vectorcraft_effects::stroke::is_plain(&StrokeLayer { align: StrokeAlign::Center, dash, ..s.clone() }) {
             art.unsupported("arrowheads, width profiles, brushes or dashes fitted to corners");
         }
         let style = match &s.dash {
@@ -574,6 +556,11 @@ impl Rules<'_> {
             Paint::Solid { color, .. } => art.props.push(("border", format!("{width} {style} {}", color_css(color, s.opacity)))),
             Paint::Gradient(g) => match self.gradient(g, s.paint_bounds(bounds), s.opacity) {
                 Some(css) => {
+                    // A border image takes the place of the border's style
+                    // (https://www.w3.org/TR/css-backgrounds-3/#border-images).
+                    if style != "solid" {
+                        art.unsupported("dashes or dots on a gradient border");
+                    }
                     art.props.push(("border", format!("{width} {style}")));
                     art.props.push(("border-image", format!("{css} 1")));
                 }
@@ -818,10 +805,22 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
             (sweep < 1e-6 || (sweep - 360.0).abs() < 1e-6).then_some(Corners::Ellipse)
         }
         Some(
-            LiveShape::Rectangle { .. } | LiveShape::Ellipse { .. } | LiveShape::Polygon { .. } | LiveShape::Line { .. } | LiveShape::Path { .. },
+            LiveShape::Rectangle { .. }
+            | LiveShape::Ellipse { .. }
+            | LiveShape::Polygon { .. }
+            | LiveShape::Star { .. }
+            | LiveShape::Line { .. }
+            | LiveShape::Path { .. },
         ) => None,
         None => is_upright_rectangle(path).then_some(Corners::Square),
     }
+}
+
+/// Whether `pattern` (dash, gap, dash, gap…) draws evenly spaced dots: every dash has zero length
+/// and every gap is the same. An odd-length pattern repeats with dashes and gaps swapped, so its
+/// dashes can't all be zero unless the whole pattern is.
+fn even_dots(pattern: &[f64]) -> bool {
+    pattern.len().is_multiple_of(2) && pattern.chunks(2).all(|c| c.first() == Some(&0.0) && c.get(1) == pattern.get(1))
 }
 
 /// One closed subpath of four straight sides along the axes.

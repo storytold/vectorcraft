@@ -821,9 +821,17 @@ fn a_library_of_many_repeated_swatches_is_read_once_per_color() {
         })
         .collect();
     let params = TraceParams { mode: Mode::Color, palette: Palette::DocumentLibrary, swatches, colors: 2, ..TraceParams::default() };
-    let start = std::time::Instant::now();
+    let distinct = 50_000;
+    let count = params.swatches.len();
+    quantize::LIBRARY_COMPARISONS.with(|n| n.set(0));
+    quantize::SWATCH_LOOKUPS.with(|n| n.set(0));
     let q = quantize(&img, &params);
-    assert!(start.elapsed() < std::time::Duration::from_secs(30), "{:?}", start.elapsed());
+    // Each swatch is looked up once to drop the repeats. The two colors of the picture are each
+    // compared with every distinct swatch once, and the image's few bins with the two swatches kept.
+    let lookups = quantize::SWATCH_LOOKUPS.with(|n| n.get());
+    assert!(lookups > 0 && lookups <= count, "{lookups} lookups for {count} swatches");
+    let comparisons = quantize::LIBRARY_COMPARISONS.with(|n| n.get());
+    assert!(comparisons > 0 && comparisons <= 2 * distinct + 1_000, "{comparisons} comparisons for {distinct} distinct swatches");
     assert_eq!(q.labels.len(), 2);
 }
 
@@ -904,11 +912,11 @@ fn snap_curves_to_lines_straightens_near_lines() {
 
 #[test]
 fn presets_resolve() {
-    assert_eq!(presets().len(), 15);
-    for n in PRESET_NAMES {
-        assert!(preset(n).is_some(), "{n}");
-    }
-    assert!(preset("[Default]").is_some());
+    // Every name resolves: `presets` leaves out a name `preset` does not know.
+    assert_eq!(PRESET_NAMES.len(), 15);
+    assert_eq!(presets().len(), PRESET_NAMES.len());
+    assert_eq!(preset("[Default]"), preset("Default"));
+    assert_eq!(preset(" Line Art "), preset("line art"));
     assert_eq!(preset("16 colors").unwrap().colors, 16);
     assert_eq!(preset("Shades of Gray").unwrap().mode, Mode::Grayscale);
     assert_eq!(preset("flat logo").unwrap().mode, Mode::Logo);

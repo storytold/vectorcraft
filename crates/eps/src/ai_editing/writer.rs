@@ -50,7 +50,7 @@ pub(super) use paints::{
 };
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, hex_decode};
 #[cfg(test)]
-pub(super) use symbols::{MISSING_SYMBOL, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
+pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
 #[cfg(test)]
 pub(super) use texts::{FONT_RESOLVES, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
 #[cfg(test)]
@@ -69,9 +69,9 @@ pub(super) const CLIP_PAINT: &str = "the fills and strokes of clipping paths tha
 pub(super) const CLIP_PAINT_MASKS: &str = "the opacity masks of clipping paths whose fills and strokes are written as paths of their own stay on the clipping path, not on those paths, in the editing data for other apps";
 pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
-pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort more than 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
+pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
-pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
+pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
 pub(super) const ITEM_TRANSPARENCY: &str =
     "the opacity and blending modes of single fills and strokes are left out of the editing data for other apps";
 pub(super) const LAYER_MASKS: &str = "opacity masks on layers are left out of the editing data for other apps";
@@ -269,6 +269,7 @@ pub(super) struct Writer<'a> {
     /// Whether each symbol's art paints with a pattern, nested symbols included
     /// ([`Self::symbol_paints_pattern`]).
     patterned_symbols: HashMap<String, bool>,
+    symbol_omissions: HashMap<*const Node, symbols::OmissionFacts>,
     /// Pattern tiles were written in the art being written ([`Self::define_symbol`] starts it over
     /// for each symbol's art).
     wrote_pattern: bool,
@@ -289,6 +290,7 @@ pub(super) struct Writer<'a> {
     symbol_scales: HashMap<String, f64>,
     /// The entries a symbol's dictionary adds to its art's dictionary, and the art's id.
     root_entries: Option<(vectorcraft_doc::NodeId, String)>,
+    /// The override dictionary entries prepared by [`Self::live_instance`], and the instance's id.
     instance_entries: Option<(vectorcraft_doc::NodeId, String)>,
     /// The objects that may be written with an art style, as they were before baking, by id
     /// ([`styles::styled_objects`]).
@@ -402,6 +404,7 @@ impl<'a> Writer<'a> {
             defining_symbols: vec![],
             pattern_symbols: HashMap::new(),
             patterned_symbols: HashMap::new(),
+            symbol_omissions: HashMap::new(),
             wrote_pattern: false,
             pattern_written: HashSet::new(),
             wrote_fixed: false,
@@ -974,8 +977,9 @@ impl<'a> Writer<'a> {
             self.warn(w);
         }
         let moved = bounds && self.wrap_on_bounds(n, state);
-        // A gradient mesh's drawn look is paths, which hold nothing: it is written at any depth.
-        if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) {
+        // A gradient mesh's drawn look is paths, and a distorted image's is clipped copies of its
+        // image, which hold nothing: they are written at any depth.
+        if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
             self.nest += 1;
             self.drawn += 1;
@@ -1622,6 +1626,18 @@ impl<'a> Writer<'a> {
         if !self.take_objects(stub) {
             return;
         }
+        // The art styles that hold the swatch links of its colors, its thread's too.
+        let members: Vec<&vectorcraft_doc::TextObject> = match thread {
+            Some(thread) => thread
+                .iter()
+                .filter_map(|id| match &doc.node(*id)?.kind {
+                    NodeKind::Text(t) => Some(t.as_ref()),
+                    _ => None,
+                })
+                .collect(),
+            None => vec![t],
+        };
+        self.link_type_colors(&members);
         let placed = if let Some(thread) = thread {
             // A thread is checked for what it loses, in every frame, when its story is written.
             let placed = self.texts.thread(doc, thread, n.id, self.canvas, &|id| !cut_to_clipping_object(doc, id), &self.wraps_held);

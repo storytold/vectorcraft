@@ -1,15 +1,18 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::dialogs;
+use craft::ui::runtime::windows::WindowHost;
+
 use super::{VectorcraftApp, browsable_url};
 
 impl VectorcraftApp {
     /// Open a link in the browser (Help → Discord, website, GitHub…).
     pub fn open_url(&mut self, url: &str) {
-        match self.services.open_url.as_mut() {
-            Some(open) => open(url),
-            None => self.pending_url = Some(url.to_string()),
-        }
+        self.pending_url = Some(url.to_string());
         self.ui.status = format!("Opened {url}");
+        // The next frame's tick opens it: one asked for in a frame needs another.
+        if let Some(ctx) = &self.ui_ctx {
+            ctx.request_repaint();
+        }
     }
 
     /// Open `url`, which came from a document (an object's URL attribute), in the browser:
@@ -30,17 +33,17 @@ impl VectorcraftApp {
         Ok(())
     }
 
-    /// Did automation send what is being handled now: a control or MCP request, or a frame of
-    /// synthetic input?
+    /// Did automation send what is being handled now: a control or MCP request, or a pass that
+    /// carries injected input?
     pub(crate) fn automation_is_acting(&self) -> bool {
-        self.ui.answering_control || self.synthetic_frame
+        self.ui.answering_control || self.ui_ctx.as_ref().is_some_and(|ctx| WindowHost::of(ctx).injected_pass())
     }
 
     /// Did automation ask for what is being handled now: [`Self::automation_is_acting`], or the
-    /// answer of a file dialog that automation opened ([`crate::picks::as_automated`]), even when a
+    /// answer of a file dialog that automation opened ([`crate::file_asks::as_automated`]), even when a
     /// person picked the file in it?
     pub(crate) fn automation_asked(&self) -> bool {
-        self.automation_is_acting() || self.picks.automated()
+        self.automation_is_acting() || self.file_asks.automated()
     }
 
     /// Run a Help link command and open the URL it returns.
@@ -86,13 +89,15 @@ impl VectorcraftApp {
         let focused = ctx.input(|i| i.focused);
         let was_focused: bool = ctx.data(|d| d.get_temp(focus_key)).unwrap_or(focused);
         ctx.data_mut(|d| d.insert_temp(focus_key, focused));
-        if self.ui.dialog.is_some() || self.session.active().is_none() {
+        if self.any_dialog_open() || self.session.active().is_none() {
             return;
         }
         let last: f64 = ctx.data(|d| d.get_temp(last_key)).unwrap_or(f64::NEG_INFINITY);
         // The active document as the last look saw it: its uid and revision.
         let (seen_key, doc) = (egui::Id::unique("linkWatch.seen"), self.session.active().map(|d| (d.uid, d.revision)));
-        if now - last >= 2.0 || (focused && !was_focused) {
+        // View › Show Missing Links just turned on: its first scan runs on the worker now, and
+        // the canvas repaints from the result (the toggle itself never reads files).
+        if now - last >= 2.0 || (focused && !was_focused) || self.session.missing_link_scan_due() {
             // Walking the document's links costs a pass over it: only when a look is due.
             // `start_link_scan` starts none for a document without links, which then doesn't
             // wake the app for looks of its own (any frame still looks once one is due).

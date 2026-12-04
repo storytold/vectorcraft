@@ -46,6 +46,7 @@
 //! it, so each enclosed outline is fitted once. An area that holds a transparent pixel or a color
 //! left out stays a hole.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod centerline;
 mod contour;

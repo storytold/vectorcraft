@@ -7,21 +7,26 @@ mod affinity_corpus;
 mod assets;
 mod brands;
 mod bundle;
+mod cache_units;
 mod cursors;
+mod doc_tests;
+mod grant_sites;
 mod ico;
 mod layers;
 mod pdf_deps;
 mod pngsuite;
+mod script_corpus;
 mod sha256;
 mod shards;
 mod stats;
 mod test262;
+mod test_lint;
 mod ui_commands;
 mod version;
 mod web_fonts;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
@@ -30,33 +35,48 @@ commands:
   assets          check that every icon/image/font/asset is attributed in ASSETS.md
   brands          check that user-visible text (labels, params docs, MCP, docs, packaging) names no other vendor's products
   cursors         warn about Cursor values with no entry in crates/tools/src/cursors.toml (never fails)
+  grant-sites     check that only the listed shipped code makes a plug-in grant token or records a grant
+  test-lint [--base <rev>] [--all]
+                  weak tests in the lines changed since the base: fail on self-compares, reasonless
+                  #[ignore], sleeps, reads of Rust source and tests no CI target runs; list only
+                  is_ok/is_some checks, unguarded .all(), no assertion, early returns, unset env
+                  gates, constant echoes, exact pixels... (xtask/src/test_lint.rs); --all lists every hit
+                  by crate and never fails
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
   pdf-deps        verify immutable shared PDF writer and patched Krilla sources
   layers          enforce the crate dependency layering (plan/architecture.md §3)
-  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates and the web app
+  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, pdf-deps, assets, brands, cursors (warnings only), ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci (xtask/src/shards.rs): a test shard runs
                   the tests and doctests of its crates, the last shard the other steps
-  ci warm         build what every shard builds, without running it (fills the gate's cache)
+  ci warm         build what every shard builds, without running it (fills the gate's cache); with
+                  GATE_SHARD of GATE_SHARDS set, only what that shard builds; with
+                  CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for each build to that file
   shards          list the crates each shard tests; fails when a member is in no shard or in two,
                   or builds with other features in its shard than in the whole workspace
-  corpus [--download] [--affinity]
+  corpus [--download | --affinity | --scripts]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite,
-                  --affinity the pinned public Affinity documents into corpus/affinity
+                  --affinity the pinned public Affinity documents into corpus/affinity, --scripts
+                  the pinned public scripts of xtask/script-corpus.txt into corpus/scripts
   bundle          build dist/VectorCraft.app (macOS) with assets/app-icon/vectorcraft.icns
   ico <out.ico> <png>...
                   pack PNGs into a Windows .ico (used by packaging/icons.sh)
+  scripts --pass-rate [--report <path>]
+                  run each script in corpus/scripts headless in a process of its own and report how
+                  many pass, as JSON (default target/script-corpus/report-<time>-<pid>.json, a new
+                  file); script failures never fail it, and without the corpus it skips
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
   test262         fetch the pinned ECMAScript conformance suite into corpus/test262 (sha256
                   verified), parse its ES5 subset with vectorcraft-js and run the ES5 language
                   and built-in tests its interpreter supports and the String, Number, RegExp
                   and Date built-ins tests, printing the counts; then fetch json2.js into
                   corpus/json2 (sha256 verified) and run it
-  web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site (the Trunk
-                  post_build hook; a no-op without CRAFT_FONTS_DIR)
+  web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, the
+                  interface's startup and demand faces also under fonts/ui/ (the Trunk post_build
+                  hook; a no-op without CRAFT_FONTS_DIR)
 ";
 
 fn main() -> ExitCode {
@@ -66,6 +86,8 @@ fn main() -> ExitCode {
         Some("assets") => assets::run(&root()),
         Some("brands") => brands::run(&root()),
         Some("cursors") => cursors::run(&root()),
+        Some("grant-sites") => grant_sites::run(&root()),
+        Some("test-lint") => test_lint::run(&root(), &rest),
         Some("i18n-report") => cmd_i18n_report(),
         Some("ui-commands") => ui_commands::run(&root(), rest.contains(&"--check")),
         Some("layers") => cmd_layers(),
@@ -76,8 +98,8 @@ fn main() -> ExitCode {
         Some("ci") if rest.first() == Some(&"warm") => cmd_ci_warm(),
         Some("ci") => cmd_ci(),
         Some("shards") => shards::run().map(drop),
-        Some("corpus") if rest.contains(&"--affinity") => affinity_corpus::fetch(),
-        Some("corpus") => cmd_corpus(rest.contains(&"--download")),
+        Some("corpus") => cmd_corpus_args(&rest),
+        Some("scripts") => script_corpus::scripts(&rest),
         Some("bundle") => bundle::run(&root()),
         Some("ico") => ico::run(&rest),
         Some("version") => version::run(&root(), &rest),
@@ -110,13 +132,13 @@ pub fn root() -> PathBuf {
 pub fn repo_files(root: &Path) -> Result<Vec<String>, String> {
     let out = Command::new("git")
         .current_dir(root)
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
         .output()
         .map_err(|e| format!("git ls-files: {e}"))?;
     if !out.status.success() {
         return Err(format!("git ls-files failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|l| root.join(l).exists()).map(str::to_owned).collect())
+    Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|l| !l.is_empty() && root.join(l).exists()).map(str::to_owned).collect())
 }
 
 /// A `cargo` command (the one running xtask, else `cargo` on the PATH) run in the workspace root.
@@ -179,7 +201,8 @@ pub fn metadata() -> Result<serde_json::Value, String> {
 }
 
 fn cmd_layers() -> Result<(), String> {
-    let crates = layers::from_metadata(&metadata()?)?;
+    let meta = metadata()?;
+    let crates = layers::from_metadata(&meta)?;
     println!("Dependency layering (plan/architecture.md §3)\n");
     println!("{:<28} {:<14} workspace deps", "crate", "layer");
     for c in &crates {
@@ -198,22 +221,24 @@ fn cmd_layers() -> Result<(), String> {
             .collect();
         println!("{:<28} {:<14} {}", c.name, layers::describe(layers::classify(&c.name)), ws.join(", "));
     }
-    let violations = layers::check(&crates);
+    let mut violations: Vec<String> = layers::check(&crates).iter().map(ToString::to_string).collect();
+    violations.extend(doc_tests::check(&meta)?);
     println!();
     if violations.is_empty() {
-        println!("OK: {} crates, no layering violations.", crates.len());
+        println!("OK: {} crates, no layering violations, and every library's doc tests deny unsafe code.", crates.len());
         Ok(())
     } else {
         println!("{} violation(s):", violations.len());
         for v in &violations {
             println!("  - {v}");
         }
-        Err(format!("{} layering violation(s)", violations.len()))
+        Err(format!("{} violation(s)", violations.len()))
     }
 }
 
 /// Workspace packages that must build for wasm32: all L0–L5 crates, the egui
-/// shell, and the web app (its wasm-only code is compiled by nothing else). Each comes with its
+/// shell, and the web app and its plug-in worker (their wasm-only code is compiled by nothing
+/// else). Each comes with its
 /// package id, which `-p` takes where the name would be ambiguous: craft-libs builds against this
 /// repo's geom and pathops by git, so the graph can hold a second, older copy of a workspace crate.
 fn wasm_set() -> Result<Vec<(String, String)>, String> {
@@ -225,7 +250,7 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
         .filter(|c| match layers::classify(&c.name) {
             Some(layers::Class::Layer(l)) => l <= 5 || layers::short_name(&c.name) == "ui-egui",
             Some(layers::Class::Standalone) => true,
-            _ => layers::short_name(&c.name) == "web",
+            _ => matches!(layers::short_name(&c.name), "web" | "plugin-worker"),
         })
         .map(|c| {
             let id = ids.get(c.name.as_str()).ok_or_else(|| format!("cargo metadata: no package id for {}", c.name))?.to_string();
@@ -244,7 +269,7 @@ fn cmd_wasm() -> Result<(), String> {
         c.args(["-p", id]);
     }
     let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
-    run(c, &format!("cargo check --target wasm32-unknown-unknown --keep-going ({} crates: {})", set.len(), names.join(", ")))
+    cache_units::run(c, &format!("cargo check --target wasm32-unknown-unknown --keep-going ({} crates: {})", set.len(), names.join(", ")))
 }
 
 /// Whether `cargo nextest` is installed.
@@ -255,32 +280,70 @@ fn has_nextest() -> bool {
 /// The workspace's unit and integration tests, without examples (clippy still checks those).
 /// nextest runs each test in its own process, in parallel across all test binaries.
 fn cmd_test() -> Result<(), String> {
-    test_packages(&["--workspace".to_owned()], "--workspace")
+    test_packages(&["--workspace".to_owned()], "--workspace", shards::Targets::All, None)
 }
 
-/// [`cmd_test`] for the packages `select` picks (`--workspace` or `-p` ids), shown as `shown`.
-fn test_packages(select: &[String], shown: &str) -> Result<(), String> {
-    const TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
+/// [`cmd_test`] for the `targets` of the packages `select` picks (`--workspace` or `-p` ids),
+/// shown as `shown`; with `part`, only that part's share of their tests (xtask/src/shards.rs),
+/// which needs nextest. A part runs its counted share, then its pinned tests, each with
+/// nextest's default thread count. Every run finishes before the first error is returned.
+fn test_packages(select: &[String], shown: &str, targets: shards::Targets, part: Option<shards::Part>) -> Result<(), String> {
+    let (listed, targets) = (targets.shown(), targets.args());
+    if let Some(part) = part {
+        if !has_nextest() {
+            return Err(format!("cargo nextest run {shown}: a shard that runs part of a crate's tests needs cargo-nextest"));
+        }
+        let mut c = cargo();
+        c.args(["nextest", "list", "--color", "never", "--message-format", "json"]).args(select).args(targets);
+        let out = c.stderr(Stdio::inherit()).output().map_err(|e| format!("cargo nextest list {shown}: failed to spawn: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("cargo nextest list {shown}: exited with {}", out.status));
+        }
+        let missing = part.missing_pins(&String::from_utf8_lossy(&out.stdout)).map_err(|e| format!("cargo nextest list {shown}: {e}"))?;
+        if !missing.is_empty() {
+            return Err(format!(
+                "cargo nextest list {shown}: no test has the full name of pinned test(s) {} (update `pinned` in xtask/src/shards.rs)",
+                missing.join(", ")
+            ));
+        }
+        let command = |args: Vec<String>| {
+            let mut c = cargo();
+            c.args(["nextest", "run"]).args(select).args(targets).args(&args);
+            let quoted = args.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+            (c, format!("cargo nextest run {shown} {listed} {quoted}"))
+        };
+        let mut result = Ok(());
+        for args in part.runs() {
+            let (c, what) = command(args);
+            result = result.and(run(c, &what));
+        }
+        return result;
+    }
     let mut c = cargo();
     if has_nextest() {
-        c.args(["nextest", "run"]).args(select).args(TARGETS);
-        run(c, &format!("cargo nextest run {shown} --lib --bins --tests"))
+        c.args(["nextest", "run"]).args(select).args(targets);
+        run(c, &format!("cargo nextest run {shown} {listed}"))
     } else {
         eprintln!("note: cargo-nextest is not installed; running cargo test (cargo install cargo-nextest for faster runs)");
-        c.arg("test").args(select).args(TARGETS);
-        run(c, &format!("cargo test {shown} --lib --bins --tests"))
+        c.arg("test").args(select).args(targets);
+        run(c, &format!("cargo test {shown} {listed}"))
     }
 }
 
 /// The doctests, which nextest doesn't run.
 fn cmd_doctests() -> Result<(), String> {
-    doctest_packages(&["--workspace".to_owned()], "--workspace")
+    doctest_packages(&shards::members(&metadata()?)?)
 }
 
-/// [`cmd_doctests`] for the packages `select` picks, shown as `shown`.
-fn doctest_packages(select: &[String], shown: &str) -> Result<(), String> {
+/// [`cmd_doctests`] for the crates of `crates` that have doc tests.
+fn doctest_packages(crates: &[shards::Member]) -> Result<(), String> {
+    let crates = shards::with_doctests(crates);
+    if crates.is_empty() {
+        return Ok(());
+    }
+    let shown = crates.iter().map(|m| format!("-p {}", m.name)).collect::<Vec<_>>().join(" ");
     let mut c = cargo();
-    c.arg("test").args(select).arg("--doc");
+    c.arg("test").args(shards::select(&crates)).arg("--doc");
     run(c, &format!("cargo test {shown} --doc"))
 }
 
@@ -298,7 +361,8 @@ fn cmd_ci() -> Result<(), String> {
 
 /// `cargo xtask ci shard`: shard `GATE_SHARD` of `GATE_SHARDS` (1-based, as the shared gate
 /// workflow sets them). A test shard runs the shard checks, then the tests and doctests of its
-/// crates, and the i18n report where it tests vectorcraft-ui-egui. The checks shard runs every
+/// crates, and the i18n report where it tests vectorcraft-ui-egui; a part of a split runs its
+/// share of the tests, and only part 1 the doctests and the report. The checks shard runs every
 /// other `ci` step and the shard checks.
 fn cmd_ci_shard() -> Result<(), String> {
     let number = |key: &str| -> Result<usize, String> {
@@ -318,16 +382,33 @@ fn cmd_ci_shard() -> Result<(), String> {
     let checked = shards::run()?;
     let mut steps: Vec<Step> = Vec::new();
     match &checked[shard - 1] {
-        shards::Shard::Tests(crates) => {
-            let names = shards::names(crates);
-            eprintln!("ci shard {shard}/{count}: the tests of {names}");
-            let select = shards::select(crates);
-            let shown = crates.iter().map(|m| format!("-p {}", m.name)).collect::<Vec<_>>().join(" ");
-            let (s, w) = (select.clone(), shown.clone());
-            steps.push(("test", Box::new(move || test_packages(&s, &w))));
-            let (s, w) = (select.clone(), shown.clone());
-            steps.push(("doctests", Box::new(move || doctest_packages(&s, &w))));
-            if crates.iter().any(|m| m.name == "vectorcraft-ui-egui") {
+        shards::Shard::Tests(runs, part) => {
+            let share = part.map(|p| format!(" (part {} of {})", p.index, p.split.parts())).unwrap_or_default();
+            eprintln!("ci shard {shard}/{count}: the tests of {}{share}", shards::describe(runs));
+            let shown = |crates: &[shards::Member]| crates.iter().map(|m| format!("-p {}", m.name)).collect::<Vec<_>>().join(" ");
+            let part = *part;
+            let tests: Vec<(Vec<String>, String, shards::Targets)> =
+                runs.iter().map(|r| (shards::select(&r.crates), shown(&r.crates), r.targets)).collect();
+            // Each run finishes before the first error is returned.
+            steps.push((
+                "test",
+                Box::new(move || {
+                    let mut result = Ok(());
+                    for (s, w, t) in &tests {
+                        result = result.and(test_packages(s, w, *t, part));
+                    }
+                    result
+                }),
+            ));
+            // The doctests and the i18n report run once, on a split's first part.
+            let first = part.is_none_or(|p| p.is_first());
+            if first {
+                let c = shards::unit_crates(runs);
+                steps.push(("doctests", Box::new(move || doctest_packages(&c))));
+            }
+            let all = runs.iter().find(|r| r.targets == shards::Targets::All && r.crates.iter().any(|m| m.name == "vectorcraft-ui-egui"));
+            if let Some(r) = all.filter(|_| first) {
+                let (select, shown) = (shards::select(&r.crates), shown(&r.crates));
                 steps.push(("i18n-report", Box::new(move || i18n_report_packages(&select, &shown))));
             }
         }
@@ -339,32 +420,57 @@ fn cmd_ci_shard() -> Result<(), String> {
     run_steps(&steps)
 }
 
-/// `cargo xtask ci warm`: for each test shard, builds its crates' library and binary tests without
+/// `cargo xtask ci warm`: for each run of each test shard, builds the test targets it runs without
 /// running them, then builds what the checks shard builds, so one dependency-cache entry holds the
 /// dependencies of every shard with the features that shard builds them with (cargo resolves
-/// features over the packages each command selects). The integration tests are left out: they
-/// build no dependency that the library tests do not, since both take the crate's dev-dependencies.
+/// features over the packages each command selects). The test builds select the same crates and
+/// targets as the test shards' runs, so the cache also holds the test executables the shards run.
+///
+/// With `GATE_SHARD` and `GATE_SHARDS` set (the gate's split warm legs), it builds only what that
+/// shard builds: a test shard's tests, or the checks shard's builds. A split's later parts build
+/// nothing in either case, since part 1 builds the same tests.
+///
+/// In a leg that saves the cache, every build records its units in `CRAFT_CACHE_UNITS`
+/// (xtask/src/cache_units.rs), xtask's own build included.
 fn cmd_ci_warm() -> Result<(), String> {
+    let var = |key: &str| match std::env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("ci warm: {key} is not valid Unicode")),
+    };
+    let (shard, count) = (var("GATE_SHARD")?, var("GATE_SHARDS")?);
+    let only = shards::warm_only(shard.as_deref(), count.as_deref())?;
+    cache_units::record_xtask()?;
     let checked = shards::run()?;
+    let (tests, checks) = shards::warm_plan(&checked, only);
     let mut steps: Vec<Step> = Vec::new();
-    for shard in checked {
-        if let shards::Shard::Tests(crates) = shard {
-            steps.push((
-                "build tests",
-                Box::new(move || {
-                    let mut c = cargo();
-                    c.arg("test").args(shards::select(&crates)).args(["--lib", "--bins", "--no-run"]);
-                    run(c, &format!("cargo test --lib --bins --no-run ({})", shards::names(&crates)))
-                }),
-            ));
+    for i in tests {
+        if let shards::Shard::Tests(runs, _) = checked[i].clone() {
+            for r in runs {
+                steps.push((
+                    "build tests",
+                    Box::new(move || {
+                        let (c, what) = warm_tests(&r);
+                        cache_units::run(c, &what)
+                    }),
+                ));
+            }
         }
     }
+    if checks {
+        push_warm_checks(&mut steps);
+    }
+    run_steps(&steps)
+}
+
+/// The builds of the checks shard that [`cmd_ci_warm`] runs.
+fn push_warm_checks(steps: &mut Vec<Step>) {
     steps.push((
         "clippy",
         Box::new(|| {
             let mut c = cargo();
             c.args(["clippy", "--workspace", "--all-targets", "--keep-going"]);
-            run(c, "cargo clippy --workspace --all-targets --keep-going")
+            cache_units::run(c, "cargo clippy --workspace --all-targets --keep-going")
         }),
     ));
     steps.push((
@@ -372,17 +478,23 @@ fn cmd_ci_warm() -> Result<(), String> {
         Box::new(|| {
             let mut c = cargo();
             c.args(["test", "-p", "vectorcraft-text", "--no-default-features", "--test", "without_bundled_fonts", "--no-run"]);
-            run(c, "cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts --no-run")?;
+            cache_units::run(c, "cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts --no-run")?;
             let mut c = cargo();
             c.args(["clippy", "-p", "vectorcraft-ui-egui", "--no-default-features", "--all-targets"]);
-            run(c, "cargo clippy -p vectorcraft-ui-egui --no-default-features --all-targets")?;
+            cache_units::run(c, "cargo clippy -p vectorcraft-ui-egui --no-default-features --all-targets")?;
             let mut c = cargo();
             c.args(["test", "-p", "vectorcraft-ui-egui", "--no-default-features", "--test", "install_fonts", "--no-run"]);
-            run(c, "cargo test -p vectorcraft-ui-egui --no-default-features --test install_fonts --no-run")
+            cache_units::run(c, "cargo test -p vectorcraft-ui-egui --no-default-features --test install_fonts --no-run")
         }),
     ));
     steps.push(("wasm", Box::new(cmd_wasm)));
-    run_steps(&steps)
+}
+
+/// The command `ci warm` builds the tests of one run of a test shard with, and its description.
+fn warm_tests(r: &shards::Run) -> (Command, String) {
+    let mut c = cargo();
+    c.arg("test").args(shards::select(&r.crates)).args(r.targets.args()).arg("--no-run");
+    (c, format!("cargo test {} --no-run ({})", r.targets.shown(), shards::names(&r.crates)))
 }
 
 /// Runs `steps` in turn, stopping at the first that fails; the summary names the steps that passed
@@ -452,12 +564,25 @@ fn ci_steps() -> Vec<Step> {
         ("pdf-deps", Box::new(|| pdf_deps::run(&root()))),
         ("assets", Box::new(|| assets::run(&root()))),
         ("brands", Box::new(|| brands::run(&root()))),
+        ("grant-sites", Box::new(|| grant_sites::run(&root()))),
         ("cursors", Box::new(|| cursors::run(&root()))),
+        ("test-lint", Box::new(|| test_lint::run(&root(), &[]))),
         ("i18n-report", Box::new(cmd_ci_i18n_report)),
         ("ui-commands", Box::new(|| ui_commands::run(&root(), true))),
         ("layers", Box::new(cmd_layers)),
         ("wasm", Box::new(cmd_wasm)),
     ]
+}
+
+/// `cargo xtask corpus` with at most one of its flags.
+fn cmd_corpus_args(rest: &[&str]) -> Result<(), String> {
+    match rest {
+        [] => cmd_corpus(false),
+        ["--download"] => cmd_corpus(true),
+        ["--affinity"] => affinity_corpus::fetch(),
+        ["--scripts"] => script_corpus::fetch(),
+        _ => Err(format!("`corpus` takes at most one of --download, --affinity and --scripts, got `{}`\n\n{USAGE}", rest.join(" "))),
+    }
 }
 
 fn cmd_corpus(download: bool) -> Result<(), String> {
@@ -480,6 +605,10 @@ Tests that use a corpus skip cleanly when it is absent.
                      cargo xtask test262
   corpus/json2/      json2.js, the public-domain JSON polyfill, at a pinned commit, sha256 verified:
                      compared with vectorcraft-js's JSON. Fetch and run: cargo xtask test262
+  corpus/scripts/    public scripts from MIT and Apache-2.0 repositories at pinned commits, each
+                     with its repository's license file, sha256 verified (xtask/script-corpus.txt):
+                     the script host's headless pass rate. Fetch: cargo xtask corpus --scripts;
+                     run: cargo xtask scripts --pass-rate
 ",
         corpus.display()
     );
@@ -510,4 +639,22 @@ fn i18n_report_packages(select: &[String], shown: &str) -> Result<(), String> {
     let mut c = cargo();
     c.arg("test").args(select).args(["--lib", "--bins", "--tests", "--", "i18n::tests::untranslated_report", "--exact", "--nocapture"]);
     run(c, &format!("cargo test {shown} --lib --bins --tests -- i18n::tests::untranslated_report --exact --nocapture"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_builds_the_test_targets_the_shards_run() {
+        let a = shards::Member { name: "a".into(), id: "path+file:///w/a#0.1.0".into(), version: "0.1.0".into(), doctests: true };
+        let args = |r: &shards::Run| warm_tests(r).0.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<String>>();
+        let all = shards::Run::all(vec![a.clone()]);
+        assert_eq!(args(&all), ["test", "-p", "path+file:///w/a#0.1.0", "--lib", "--bins", "--tests", "--no-run"]);
+        assert_eq!(warm_tests(&all).1, "cargo test --lib --bins --tests --no-run (a)");
+        let units = shards::Run { targets: shards::Targets::Units, crates: vec![a.clone()] };
+        assert_eq!(args(&units), ["test", "-p", "path+file:///w/a#0.1.0", "--lib", "--bins", "--no-run"]);
+        let integration = shards::Run { targets: shards::Targets::Integration, crates: vec![a] };
+        assert_eq!(args(&integration), ["test", "-p", "path+file:///w/a#0.1.0", "--test", "*", "--no-run"]);
+    }
 }

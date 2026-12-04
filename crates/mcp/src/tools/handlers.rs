@@ -11,7 +11,7 @@ pub(super) fn req_str<'a>(a: &'a Args, k: &str) -> Result<&'a str, String> {
 }
 
 /// A file tool's path made absolute against this process's working directory when it goes to the app
-/// (`--connect`). Headless, and for an empty path, it is returned as given.
+/// (the open window). Headless, and for an empty path, it is returned as given.
 pub(super) fn absolute_path(b: &dyn Backend, p: &str) -> Result<String, String> {
     if p.is_empty() || !b.has_ui() {
         return Ok(p.to_owned());
@@ -25,13 +25,7 @@ pub(super) fn exec(b: &mut dyn Backend, cmd: &str, params: Value) -> Result<Valu
 }
 
 pub(super) fn need_ui(b: &dyn Backend, tool: &str) -> Result<(), String> {
-    if b.has_ui() {
-        Ok(())
-    } else {
-        Err(format!(
-            "`{tool}` needs the desktop app: run `vectorcraft --control 7979` and start the server with `vectorcraft-cli mcp --connect 127.0.0.1:7979`"
-        ))
-    }
+    if b.has_ui() { Ok(()) } else { Err(format!("`{tool}` {}", crate::agents::NEEDS_WINDOW)) }
 }
 
 /// Paint argument → `paint.setFill` / `paint.setStroke` params.
@@ -81,19 +75,24 @@ fn paint_steps(a: &Args) -> Result<(Vec<Step<'static>>, Map<String, Value>), Str
 }
 
 /// Sets the paint `a` gives on `ids` (default: the selection) and as the default for new art.
-/// Returns the paint applied and the most objects one of its edits painted (the `objects` of the
-/// `paint.setFill`, `paint.setStroke` and `stroke.set` replies).
-pub(super) fn apply_paint(b: &mut dyn Backend, a: &Args, ids: Option<Value>) -> Result<(Value, u64), String> {
+/// Returns the paint applied, the most objects one of its edits painted (the `objects` of the
+/// `paint.setFill`, `paint.setStroke` and `stroke.set` replies) and the commands among them that
+/// painted no object.
+pub(super) fn apply_paint(b: &mut dyn Backend, a: &Args, ids: Option<Value>) -> Result<(Value, u64, Vec<&'static str>), String> {
     let (steps, applied) = paint_steps(a)?;
-    let mut objects = 0;
+    let (mut objects, mut unpainted) = (0, vec![]);
     for (cmd, mut p) in steps {
         if let Some(ids) = &ids {
             p["ids"] = ids.clone();
         }
         let r = exec(b, cmd, p)?;
-        objects = objects.max(r.get("objects").and_then(Value::as_u64).unwrap_or(0));
+        let n = r.get("objects").and_then(Value::as_u64).unwrap_or(0);
+        if n == 0 {
+            unpainted.push(cmd);
+        }
+        objects = objects.max(n);
     }
-    Ok((Value::Object(applied), objects))
+    Ok((Value::Object(applied), objects, unpainted))
 }
 
 /// Checks `draw_path` / `draw_shape`'s `dash`, `cap`, `join`, `opacity`, `name` and `effects`

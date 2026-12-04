@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Recolor Artwork",
             ["Edit", "Edit Colors"],
             None,
-            "{map: rows [{from: [colour keys (recolor.colors) or \"#rrggbb\" (every colour shown as that hex); may be empty: an empty row recolours nothing, adds no library swatch and gives `group` no colour unless `added`], to: colour (hex, key, {c,m,y,k} or {l,a,b}) | null (in from, to and groupColors, #rrggbbaa and #rgba are refused), exclude?: false (the row's colours are kept), tint?: 100 (percent; with limitTo, art linked to the global or spot swatch the new color is takes this share of its tint), added?: false (an empty row's new color is a color added to `group`)}] | {\"key or #rrggbb\": colour, …} (one row per colour), method?: \"exact\" (default)|\"preserveTints\"|\"scaleTints\"|\"tintsShades\"|\"hueShift\" (how a row's colours take its new colour, relative to the row's darkest, average or most saturated colour), limitTo?: swatch library id or name; or \"document\" (the document's swatches): new colours snap to its nearest colour, group?: colour group to rewrite, groupColors?: [colour | null | \"keep\"] (what the color swatches of `group` are rewritten with, in order: a gradient, pattern or None swatch keeps its place and paint; a null removing the color swatch at its place and \"keep\" leaving that swatch its colour, without the Global Adjust (past the color swatches it adds nothing); default: the new colors of the rows with current colors, in order, then those of the empty rows with `added`, excluded rows left out), rename?: the group's new name, includeImages?: true, includePatterns?: true, globalAdjust?: {saturation?: 0, brightness?: 0, temperature?: 0, luminosity?: 0} (Global Adjust: percent from -100 to 100, 0 changes nothing; every colour a row that isn't excluded recolours, and the group's new colours, take the same change after the row's new colour: saturation scales HSB saturation by 1 + saturation/100, brightness moves HSB brightness that share of the way to full or to black, temperature adds 0.2 × temperature/100 to red and takes it from blue, luminosity moves Lab lightness that share of the way to 100 or 0 keeping a and b; with limitTo each row's new colour takes the change before it snaps to the library)} recolour the selection (gradients, text, meshes, image pixels and pattern tiles included; each new colour keeps the model of the one it replaces (model?: \"keep\" default | \"new\" (the new colour's own model, so a CMYK colour replacing RGB art gives CMYK art) | \"document\" (the document's colour mode)), except a library swatch's with limitTo: art takes the swatch itself, linked to a global or spot colour at its tints, and the swatch joins the document's swatches; art linked to a global swatch of `group` that is rewritten with its row's new color stays linked to it, at its tint, unless the row converts the color into the art's model; other recolored art, and art in a row linked to a global swatch of `group` that is rewritten with another color, keeps its row's new color and loses its swatch link) and the group, as one undo step (none when nothing changes). On a path directly in a graph series, the graph also stores the new paint of the topmost visible fill and stroke, and on a graph label the new paint of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {changed, swatches: [names added to the document's swatches], relinked?: with group, the other paints linked to its global swatches that took their new colors, note?: set when a colour kept a model other than its new colour's (see model), notChanged: {locked, hidden} (as edit.colors.invert), warning?: set when notChanged counts any object}",
+            "{map: rows [{from: [colour keys (recolor.colors) or \"#rrggbb\" (every colour shown as that hex); may be empty: an empty row recolours nothing, adds no library swatch and gives `group` no colour unless `added`], to: colour (hex, key, {c,m,y,k} or {l,a,b}) | null (in from, to and groupColors, #rrggbbaa and #rgba are refused), exclude?: false (the row's colours are kept), tint?: 100 (percent; with limitTo or swatch, art linked to the global or spot swatch the new color is takes this share of its tint), added?: false (an empty row's new color is a color added to `group`), swatch?: {name, library?: swatch library id or name; \"document\" (default)} (the swatch the new color was picked from: of the swatches with the name, the first with the row's new color (as a color key); while it is a global or spot swatch and there is no globalAdjust (or limitTo is given), the row's art takes the swatch as with limitTo, linked to it at its tints; a process swatch, or a swatch or library that is not there, links nothing; with limitTo the library's swatch of the row's new color comes first; a global swatch of `group` that is rewritten with another color links nothing, and the row's art keeps the row's new color; a null `swatch` is no swatch, and any other `swatch` that is not {name, library?} is an error)}] | {\"key or #rrggbb\": colour, …} (one row per colour), method?: \"exact\" (default)|\"preserveTints\"|\"scaleTints\"|\"tintsShades\"|\"hueShift\" (how a row's colours take its new colour, relative to the row's darkest, average or most saturated colour), limitTo?: swatch library id or name; or \"document\" (the document's swatches): new colours snap to its nearest colour, group?: colour group to rewrite, groupColors?: [colour | null | \"keep\"] (what the color swatches of `group` are rewritten with, in order: a gradient, pattern or None swatch keeps its place and paint; a null removing the color swatch at its place and \"keep\" leaving that swatch its colour, without the Global Adjust (past the color swatches it adds nothing); default: the new colors of the rows with current colors, in order, then those of the empty rows with `added`, excluded rows left out), rename?: the group's new name, includeImages?: true, includePatterns?: true, globalAdjust?: {saturation?: 0, brightness?: 0, temperature?: 0, luminosity?: 0} (Global Adjust: percent from -100 to 100, 0 changes nothing; every colour a row that isn't excluded recolours, and the group's new colours, take the same change after the row's new colour: saturation scales HSB saturation by 1 + saturation/100, brightness moves HSB brightness that share of the way to full or to black, temperature adds 0.2 × temperature/100 to red and takes it from blue, luminosity moves Lab lightness that share of the way to 100 or 0 keeping a and b; with limitTo each row's new colour takes the change before it snaps to the library)} recolour the selection (gradients, text, meshes, image pixels and pattern tiles included; each new colour keeps the model of the one it replaces (model?: \"keep\" default | \"new\" (the new colour's own model, so a CMYK colour replacing RGB art gives CMYK art) | \"document\" (the document's colour mode)), except a library swatch's with limitTo: art takes the swatch itself, linked to a global or spot colour at its tints, and the swatch joins the document's swatches; art linked to a global swatch of `group` that is rewritten with its row's new color stays linked to it, at its tint, unless the row converts the color into the art's model; other recolored art, and art in a row linked to a global swatch of `group` that is rewritten with another color, keeps its row's new color and loses its swatch link) and the group, as one undo step (none when nothing changes). On a path directly in a graph series, the graph also stores the new paint of the topmost visible fill and stroke, and on a graph label the new paint of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {changed, swatches: [names added to the document's swatches], swatchesNotFound?: [names of rows' `swatch` that are not there, which linked nothing], relinked?: with group, the other paints linked to its global swatches that took their new colors, note?: set when a colour kept a model other than its new colour's (see model), notChanged: {locked, hidden} (as edit.colors.invert), warning?: set when notChanged counts any object}",
             has_doc,
             apply
         ),
@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Randomize Colors",
             [],
             None,
-            "{map: rows as recolor.apply (an excluded row, or a row whose from is empty, keeps its new color), order?: true (shuffle the new colours among the rows that aren't excluded and hold current colors), saturationBrightness?: false (random saturation and brightness, hue kept), seed?: 0} → {map: the rows with their new colours as keys}",
+            "{map: rows as recolor.apply (an excluded row, or a row whose from is empty, keeps its new color), order?: true (shuffle the new colours among the rows that aren't excluded and hold current colors), saturationBrightness?: false (random saturation and brightness, hue kept), seed?: 0} → {map: the rows with their new colours as keys; a row's tint and swatch move with its new color and are dropped when the color changes}",
             always,
             randomize
         ),
@@ -1027,6 +1027,84 @@ fn used_colors(d: &Document, ids: &[NodeId], only: Option<&BTreeSet<NodeId>>) ->
     used.into_iter().map(|(_, u)| u).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many objects [`several_colors`] read on this thread.
+    static SEVERAL_COLORS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether [`used_colors`] lists more than one color for the objects `ids`. The objects are read
+/// until a second color turns up.
+fn several_colors(d: &Document, ids: &[NodeId], only: Option<&BTreeSet<NodeId>>) -> bool {
+    struct Seen<'a> {
+        first: Option<ColorKey>,
+        several: bool,
+        patterns: Vec<&'a str>,
+    }
+    impl<'a> Seen<'a> {
+        fn read(&mut self, m: &'a Node) {
+            #[cfg(test)]
+            SEVERAL_COLORS_READS.with(|c| c.set(c.get() + 1));
+            let (first, several) = (&mut self.first, &mut self.several);
+            paints(
+                m,
+                &mut |c, _, _, _| {
+                    let k = ColorKey::of(c);
+                    match first {
+                        None => *first = Some(k),
+                        Some(f) => *several |= *f != k,
+                    }
+                },
+                &mut self.patterns,
+            );
+        }
+        fn read_tree(&mut self, n: &'a Node, only: Option<&BTreeSet<NodeId>>) {
+            if self.several || only.is_some_and(|o| !o.contains(&n.id)) {
+                return;
+            }
+            self.read(n);
+            for c in n.children().into_iter().flatten() {
+                self.read_tree(c, only);
+                if self.several {
+                    return;
+                }
+            }
+        }
+    }
+    let mut seen = Seen { first: None, several: false, patterns: vec![] };
+    for n in ids.iter().filter_map(|id| d.node(*id)) {
+        seen.read_tree(n, only);
+        if seen.several {
+            return true;
+        }
+    }
+    let mut next = 0;
+    while !seen.several
+        && let Some(&name) = seen.patterns.get(next)
+    {
+        next += 1;
+        for a in d.pattern(name).map(|def| def.art.as_slice()).unwrap_or_default() {
+            let _ = a.try_walk(&mut |m| {
+                seen.read(m);
+                if seen.several { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+            });
+            if seen.several {
+                break;
+            }
+        }
+    }
+    seen.several
+}
+
+impl Session {
+    /// Whether the objects `recolor.colors` reads without `ids` use more than one color: the
+    /// selection, or with nothing selected the objects Select All takes. False without a document.
+    pub fn several_colors_used(&self) -> bool {
+        let Ok((ids, only)) = scope_ids(self, &Value::Null, "recolor.colors") else { return false };
+        self.doc().is_ok_and(|st| several_colors(&st.doc, &ids, only.as_ref()))
+    }
+}
+
 /// Count the colors `m` holds itself with `count` (the color, its swatch, the tint the paint
 /// stores, and whether it is a gradient stop that mixes the swatch's ink with process inks), and
 /// add the patterns it is painted with to `patterns`.
@@ -1457,6 +1535,9 @@ struct Row {
     /// `added`: with no current colors, the new color is a color added to the group, which it
     /// joins after the colors of the rows with current colors.
     added: bool,
+    /// `swatch`: the library key ("document" for the document's swatches) and the name of the
+    /// swatch the new color was picked from.
+    swatch: Option<(String, String)>,
 }
 
 /// The color model a row's colors take (`model`): each color's own, the new color's, or the
@@ -1512,7 +1593,9 @@ fn parse_rows(p: &Value, cmd: &str) -> Result<Vec<Row>> {
     match p.get("map") {
         Some(Value::Object(m)) => m
             .iter()
-            .map(|(k, v)| Ok(Row { from: vec![cur(&json!(k))?], to: new(Some(v))?, exclude: false, tint: 1.0, model: None, added: false }))
+            .map(|(k, v)| {
+                Ok(Row { from: vec![cur(&json!(k))?], to: new(Some(v))?, exclude: false, tint: 1.0, model: None, added: false, swatch: None })
+            })
             .collect(),
         Some(Value::Array(rows)) => rows
             .iter()
@@ -1525,7 +1608,21 @@ fn parse_rows(p: &Value, cmd: &str) -> Result<Vec<Row>> {
                 let tint = (super::number_or(r, "tint", 100.0, cmd)? / 100.0).clamp(0.0, 1.0) as f32;
                 let model = ModelRule::param(r, cmd)?;
                 let added = switch_or(r, "added", false, cmd)?;
-                Ok(Row { from, to: new(r.get("to"))?, exclude: switch_or(r, "exclude", false, cmd)?, tint, model, added })
+                let swatch = match r.get("swatch") {
+                    None | Some(Value::Null) => None,
+                    Some(w) => {
+                        let name = w.get("name").and_then(Value::as_str).filter(|n| !n.is_empty());
+                        let library = match w.get("library") {
+                            None | Some(Value::Null) => Some(super::swatchlib::DOCUMENT_SWATCHES),
+                            Some(l) => l.as_str().filter(|l| !l.is_empty()),
+                        };
+                        match (name, library) {
+                            (Some(n), Some(l)) => Some((l.to_string(), n.to_string())),
+                            _ => return Err(bad(cmd, format!("a row's `swatch` must be {{name, library?}} with a name and a library id: {w}"))),
+                        }
+                    }
+                };
+                Ok(Row { from, to: new(r.get("to"))?, exclude: switch_or(r, "exclude", false, cmd)?, tint, model, added, swatch })
             })
             .collect(),
         _ => Err(bad(cmd, "missing `map` (rows [{from, to}] or {current: new})")),
@@ -1603,7 +1700,9 @@ impl ColorMap {
             };
             let i = out.rows.len();
             let colors: Vec<Color> = r.from.iter().map(Match::color).collect();
-            let link = links.get(n).cloned().flatten();
+            // A global swatch of the rewritten group that takes another color links nothing, and the
+            // row recolors as it would with no swatch (its tint of the swatch left out).
+            let link = links.get(n).cloned().flatten().filter(|l| !(l.global && out.group.iter().any(|g| g.name == l.name && g.shown != l.color)));
             // Colors that can't link to the swatch take the row's tint of it too.
             let mapped = link.as_ref().filter(|l| l.global && l.tint < 1.0).map_or(to, |l| to.tinted(l.tint));
             out.rows.push(RowMap::new(method, &colors, mapped).with_own_model(r.model.unwrap_or(model) != ModelRule::Keep));
@@ -1714,10 +1813,33 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         Some(k) => super::swatchlib::library_swatches(s, k).unwrap_or_default(),
         None => vec![],
     };
+    // A row's own `swatch`, the one its new color was picked from: of the swatches with its name, the
+    // first with the row's new color (as a color key, which rounds), when that one is a global or
+    // spot swatch and no Global Adjust changes the colors the row maps. A swatch or library that is
+    // not there (deleted since the pick) links nothing, and the result names it. Limit to Library's
+    // swatch of that color comes first.
+    let same = |a: Color, b: Color| ColorKey::of(&a) == ColorKey::of(&b);
+    let mut not_found: Vec<String> = vec![];
+    let picked: Vec<Option<Swatch>> = rows
+        .iter()
+        .map(|r| {
+            let (lib, name) = r.swatch.as_ref()?;
+            let list = super::swatchlib::library_swatches(s, lib).filter(|l| l.iter().any(|w| w.name == *name));
+            if list.is_none() {
+                not_found.push(name.clone());
+            }
+            let to = r.new_color()?;
+            let w = list?.into_iter().find(|w| w.name == *name && w.paint.color().is_some_and(|c| same(c, to)))?;
+            Some(w).filter(|w| (w.global || w.spot) && mapped_adjust.is_identity())
+        })
+        .collect();
     // A row with no current colors recolors nothing, so its swatch does not join the document.
     let row_swatches: Vec<Option<Swatch>> = rows
         .iter()
-        .map(|r| r.new_color().filter(|_| !r.from.is_empty()).and_then(|c| lib_swatches.iter().find(|w| w.paint.color() == Some(c)).cloned()))
+        .zip(picked)
+        .map(|(r, own)| {
+            r.new_color().filter(|_| !r.from.is_empty()).and_then(|c| lib_swatches.iter().find(|w| w.paint.color() == Some(c)).cloned().or(own))
+        })
         .collect();
     // While an object of a dynamic symbol instance's art is selected, the selection is refused, as
     // `selected_roots` refuses it.
@@ -1794,19 +1916,28 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         // The rows' library swatches join the document (one it has with that name and colour is
         // used as it is).
         let mut added = vec![];
+        // Each library swatch added under a free name, with its library name: rows that took two
+        // library swatches of one name both find theirs again.
+        let mut renamed: Vec<(String, Swatch)> = vec![];
         let links: Vec<Option<Link>> = row_swatches
             .iter()
             .zip(&rows)
             .map(|(w, row)| {
                 let w = w.as_ref()?;
+                // A swatch is the same one when its paint, Global and spot are.
+                let alike = |x: &Swatch| x.paint == w.paint && x.global == w.global && x.spot == w.spot;
                 let name = match d.swatch(&w.name) {
-                    Some(x) if x.paint == w.paint => w.name.clone(),
-                    _ => {
-                        let name = d.free_swatch_name(&w.name);
-                        d.swatches.push(Swatch { name: name.clone(), ..w.clone() });
-                        added.push(name.clone());
-                        name
-                    }
+                    Some(x) if alike(x) => w.name.clone(),
+                    _ => match renamed.iter().find(|(_, x)| x.name == w.name && alike(x)) {
+                        Some((name, _)) => name.clone(),
+                        None => {
+                            let name = d.free_swatch_name(&w.name);
+                            d.swatches.push(Swatch { name: name.clone(), ..w.clone() });
+                            added.push(name.clone());
+                            renamed.push((name.clone(), w.clone()));
+                            name
+                        }
+                    },
                 };
                 let color = d.global_color(&name).filter(|_| w.global).or(w.paint.color())?;
                 Some(Link { name, global: w.global, color, tint: row.tint })
@@ -1854,6 +1985,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let mut out = json!({ "changed": changed, "swatches": added });
     not_changed.report(&mut out);
+    if !not_found.is_empty() {
+        out["swatchesNotFound"] = json!(not_found);
+    }
     if let Some(e) = edit {
         e.defaults(s)?;
         out["relinked"] = json!(e.relinked());
@@ -1872,21 +2006,21 @@ fn randomize(_: &mut Session, p: &Value) -> Result<Value> {
     let rows = parse_rows(p, C)?;
     let mut rng = Rng::new(super::menucmds::whole_or(p, "seed", 0, C)?);
     let (order, saturation_brightness) = (switch_or(p, "order", true, C)?, switch_or(p, "saturationBrightness", false, C)?);
-    // Each new color with its row's tint and model: a tint moves with its color, and goes when
-    // the color changes; a model moves with its color. A row with no current colors recolors
-    // nothing, so it keeps its new color and takes no other row's.
+    // Each new color with its row's tint, model and swatch: a tint and a swatch move with their
+    // color, and go when the color changes; a model moves with its color. A row with no current
+    // colors recolors nothing, so it keeps its new color and takes no other row's.
     let takes = |r: &Row| !r.from.is_empty() && r.new_color().is_some();
-    let mut news: Vec<(Color, f32, Option<ModelRule>)> =
-        rows.iter().filter(|r| takes(r)).filter_map(|r| r.new_color().map(|c| (c, r.tint, r.model))).collect();
+    type New = (Color, f32, Option<ModelRule>, Option<(String, String)>);
+    let mut news: Vec<New> = rows.iter().filter(|r| takes(r)).filter_map(|r| r.new_color().map(|c| (c, r.tint, r.model, r.swatch.clone()))).collect();
     if order {
         rng.shuffle(&mut news);
     }
     if saturation_brightness {
         news = news
             .into_iter()
-            .map(|(c, tint, model)| {
+            .map(|(c, tint, model, swatch)| {
                 let n = rng.saturation_brightness(c);
-                (n, if ColorKey::of(&n) == ColorKey::of(&c) { tint } else { 1.0 }, model)
+                if ColorKey::of(&n) == ColorKey::of(&c) { (n, tint, model, swatch) } else { (n, 1.0, model, None) }
             })
             .collect();
     }
@@ -1894,8 +2028,11 @@ fn randomize(_: &mut Session, p: &Value) -> Result<Value> {
     let map: Vec<Value> = rows
         .iter()
         .map(|r| {
-            let (to, tint, model) =
-                if takes(r) { news.next().map_or((None, 1.0, None), |(c, t, m)| (Some(c), t, m)) } else { (r.to, r.tint, r.model) };
+            let (to, tint, model, swatch) = if takes(r) {
+                news.next().map_or((None, 1.0, None, None), |(c, t, m, w)| (Some(c), t, m, w))
+            } else {
+                (r.to, r.tint, r.model, r.swatch.clone())
+            };
             let mut row = json!({"from": r.from.iter().map(Match::to_json).collect::<Vec<_>>(), "to": to.as_ref().map(key_str)});
             if r.exclude {
                 row["exclude"] = json!(true);
@@ -1905,6 +2042,9 @@ fn randomize(_: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(m) = model {
                 row["model"] = json!(m.id());
+            }
+            if let Some((library, name)) = swatch {
+                row["swatch"] = json!({"name": name, "library": library});
             }
             if r.added {
                 row["added"] = json!(true);
@@ -2048,6 +2188,69 @@ mod tests {
         // 100 patterns away.
         t.read(&p100, None, 0);
         assert!(has(&t, RED), "P100 read again at the top");
+    }
+
+    /// How many objects [`several_colors`] read on this thread.
+    fn several_reads() -> usize {
+        SEVERAL_COLORS_READS.with(std::cell::Cell::get)
+    }
+
+    /// Whether more than one color is used ([`Session::several_colors_used`]), checked against the
+    /// length of `recolor.colors`'s list, with how many objects the answer read.
+    fn several(s: &mut Session, what: &str) -> (bool, usize) {
+        let before = several_reads();
+        let several = s.several_colors_used();
+        let reads = several_reads() - before;
+        let listed = s.execute("recolor.colors", &json!({})).unwrap()["colors"].as_array().map_or(0, Vec::len);
+        assert_eq!(several, listed > 1, "{what}: {listed} colors listed");
+        (several, reads)
+    }
+
+    /// The Recolor quick action asks on every change whether the selection uses more than one
+    /// color. The answer matches `recolor.colors`, pattern tiles and Select All's objects included,
+    /// and the objects are read only until a second color turns up.
+    #[test]
+    fn several_colors_stop_at_the_second_color() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        let ids: Vec<u64> = (0..30)
+            .map(|i| {
+                let id =
+                    s.execute("shape.rectangle", &json!({"x": 10 + 20 * i, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+                s.execute("paint.setFill", &json!({"ids": [id], "color": "#ff0000"})).unwrap();
+                s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+                id
+            })
+            .collect();
+        s.execute("select.all", &json!({})).unwrap();
+        assert_eq!(several(&mut s, "one red"), (false, 30), "one color: every object is read");
+        // A blue object in the middle: the objects are read up to it, from either end.
+        s.execute("paint.setFill", &json!({"ids": [ids[15]], "color": "#0000ff"})).unwrap();
+        let (found, reads) = several(&mut s, "a blue in the middle");
+        assert!(found && matches!(reads, 15 | 16), "{reads} objects read");
+        s.execute("paint.setFill", &json!({"ids": [ids[0], ids[29]], "color": "#00ff00"})).unwrap();
+        assert_eq!(several(&mut s, "green at both ends"), (true, 2), "the second object holds the second color");
+        s.execute("select.set", &json!({"ids": &ids[1..15]})).unwrap();
+        assert!(!several(&mut s, "the red ones").0);
+        s.execute("select.none", &json!({})).unwrap();
+        assert!(several(&mut s, "Select All's objects").0);
+
+        // A red object filled with a pattern too: its tile's color counts.
+        for (tile, expect) in [(BLUE, true), (RED, false)] {
+            let filled = NodeId(ids[1]);
+            s.edit("t", |d, _| {
+                let art = square(d, 0.0, Paint::solid(tile));
+                d.patterns.retain(|p| p.name != "Tile");
+                d.patterns.push(PatternDef::new("Tile", vec![art]));
+                if let Some(n) = d.node_mut(filled) {
+                    n.appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+                }
+                Ok(())
+            })
+            .unwrap();
+            s.execute("select.set", &json!({"ids": [ids[1], ids[2]]})).unwrap();
+            assert_eq!(several(&mut s, "a pattern tile").0, expect, "a tile of {tile:?}");
+        }
     }
 
     /// A pattern tile's symbol instances charge the same limit as the art around it.

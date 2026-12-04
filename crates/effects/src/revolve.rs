@@ -10,7 +10,7 @@ use vectorcraft_three_d::{Edge, PlanarFace, Revolve, SolidFaces};
 
 use crate::solids::wireframe::{WireFace, wireframe_params};
 use crate::solids::{
-    Profile, Scope, is_container, members, object_profile, past_effect, profile, reshape_members, resolve_for, solid_paints, union_bounds,
+    Build, Profile, Scope, is_container, members, object_profile, past_effect, profile, reshape_members, resolve_for, solid_paints, union_bounds,
 };
 use crate::util::{flag, num, text};
 use crate::{GeomContext, apply_geometry_with, is_geometry, merged_params};
@@ -103,6 +103,7 @@ pub fn revolve_options(p: &Value) -> Revolve {
         light_softness: num(p, "lightSoftness", 0.0) / 100.0,
         ambient: num(p, "ambient", 25.0) / 100.0,
         shade: flag(p, "shade", true),
+        material: crate::solids::material::read(p),
         smooth_shading: true,
         cap_ends: flag(p, "cap", true),
         fill_rule: FillRule::NonZero,
@@ -158,14 +159,16 @@ pub(crate) fn validate_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value)
         let mut copies = 0;
         // In wireframe mode the edges are drawn with no paint copies, graphics or shadow.
         let wire = wireframe_params(id, p);
-        shapes.iter().try_for_each(|s| check_surface(&s.path, b, options, surface_item(&s.items).filter(|_| !wire), &mut copies))?;
+        // Each member is swept with its own fill rule, as it is drawn.
+        let ruled = |s: &Profile| Revolve { fill_rule: s.rule, ..options };
+        shapes.iter().try_for_each(|s| check_surface(&s.path, b, ruled(s), surface_item(&s.items).filter(|_| !wire), &mut copies))?;
         if wire {
             return Ok(());
         }
         // Without graphics, or without the document they draw from, no member is measured for them.
         if let Some(doc) = doc.filter(|_| id == REVOLVE && !crate::solids::mapped_graphics(p).is_empty()) {
             match graphics_member(&shapes, b, options).and_then(|k| shapes.get(k)) {
-                Some(s) => check_graphics(Some(doc), id, &s.path, b, options, p, &mut 0)?,
+                Some(s) => check_graphics(Some(doc), id, &s.path, b, ruled(s), p, &mut 0)?,
                 // With no member to carry them, the graphics' art must still fit its limits.
                 None => {
                     crate::solids::graphics::validate_symbols(doc, p)?;
@@ -174,9 +177,9 @@ pub(crate) fn validate_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value)
             }
         }
         let casting = shapes.iter().filter(|s| surface_item(&s.items).is_some_and(|i| crate::solids::shadow::casts(paint_of(i).1 * s.opacity)));
-        return check_shadow(p, casting.map(|s| &s.path), b, options);
+        return check_shadow(p, casting.map(|s| (&s.path, s.rule)), b, options);
     }
-    let (path, _) = object_profile(n, "Revolve")?;
+    let (path, rule) = object_profile(n, "Revolve")?;
     if !has_two_anchors(&path) {
         return Err("Revolve requires a shape with at least two anchors".into());
     }
@@ -184,12 +187,13 @@ pub(crate) fn validate_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value)
     let b = path.bounds().ok_or("Revolve requires a shape with at least two anchors")?;
     let paints = solid_paints(n);
     let wire = wireframe_params(id, p);
-    check_surface(&path, b, options_of(id, p), surface_item(&paints).filter(|_| !wire), &mut 0)?;
+    let options = Revolve { fill_rule: rule, ..options_of(id, p) };
+    check_surface(&path, b, options, surface_item(&paints).filter(|_| !wire), &mut 0)?;
     if wire {
         return Ok(());
     }
-    check_graphics(doc, id, &path, b, options_of(id, p), p, &mut 0)?;
-    check_shadow(p, [&path], b, options_of(id, p))
+    check_graphics(doc, id, &path, b, options, p, &mut 0)?;
+    check_shadow(p, [(&path, rule)], b, options)
 }
 
 /// An error when the graphics in Revolve (`id`) parameters `p`, with the symbols of `doc`, are past
@@ -226,14 +230,14 @@ pub(crate) fn graphics_member(shapes: &[Profile], b: Rect, options: Revolve) -> 
         .map(|(k, _)| k)
 }
 
-/// With the shadow of Revolve parameters `p` on, an error when the surfaces of `paths` it is cast
-/// from, about the axis of `b`, are past the limits together.
-fn check_shadow<'a>(p: &Value, paths: impl IntoIterator<Item = &'a PathData>, b: Rect, options: Revolve) -> Result<(), String> {
+/// With the shadow of Revolve parameters `p` on, an error when the surfaces of `paths`, each filled
+/// with its rule, it is cast from, about the axis of `b`, are past the limits together.
+fn check_shadow<'a>(p: &Value, paths: impl IntoIterator<Item = (&'a PathData, FillRule)>, b: Rect, options: Revolve) -> Result<(), String> {
     if crate::solids::shadow::options(p).is_none() {
         return Ok(());
     }
     let mut caster = vectorcraft_three_d::ShadowCaster::new();
-    paths.into_iter().try_for_each(|path| caster.revolve(path, options.fill_rule, b, options).map(|_| ()))
+    paths.into_iter().try_for_each(|(path, rule)| caster.revolve(path, rule, b, Revolve { fill_rule: rule, ..options }).map(|_| ()))
 }
 
 /// [`validate_revolve`] for a Revolve with parameters `p` at index `index` of the effects of
@@ -269,7 +273,7 @@ pub(crate) fn validate_item_of(doc: Option<&Document>, n: &Node, id: &str, p: &V
     validate_params_of(id, p)?;
     validate_map_symbols(doc, id, p)?;
     const EMPTY: &str = "Revolve requires a shape with at least two anchors";
-    let (path, _) = object_profile(n, "Revolve")?;
+    let (path, rule) = object_profile(n, "Revolve")?;
     if !has_two_anchors(&path) {
         return Err(EMPTY.into());
     }
@@ -284,7 +288,7 @@ pub(crate) fn validate_item_of(doc: Option<&Document>, n: &Node, id: &str, p: &V
             Some(fx) if crate::paints(item) => (fx.id.as_str(), merged_params(&fx.id, &fx.params)),
             _ => continue,
         };
-        let options = options_of(kind, &params);
+        let options = Revolve { fill_rule: rule, ..options_of(kind, &params) };
         let path = geometry(&path, at.and_then(|at| effects.get(..at)).unwrap_or(effects), &ctx.item(item));
         let b = path.bounds().ok_or(EMPTY)?;
         let wire = wireframe_params(kind, &params);
@@ -298,7 +302,7 @@ pub(crate) fn validate_item_of(doc: Option<&Document>, n: &Node, id: &str, p: &V
         if i == target {
             graphics?;
         }
-        check_shadow(&params, [&path], b, options)?;
+        check_shadow(&params, [(&path, rule)], b, options)?;
     }
     Ok(())
 }
@@ -313,9 +317,10 @@ fn paint_copies(faces: usize, paint: &Paint) -> usize {
     faces.saturating_mul(4).saturating_mul(paint_bytes(paint))
 }
 
-/// Do Revolve's `options` light its surface with colored lights?
+/// Do Revolve's `options` light its surface with colored lights, or with a material other than the
+/// default, which also shades in RGB?
 fn colored(options: &Revolve) -> bool {
-    options.light_color != [1.0; 3] || options.lights.is_some()
+    options.light_color != [1.0; 3] || options.lights.is_some() || (options.shade && !options.material.is_default())
 }
 
 /// Do Revolve's `faces` in `paint` lie over an underlay of themselves ([`sealed_run`])? Under
@@ -379,6 +384,7 @@ pub(crate) fn validate_params_of(id: &str, p: &Value) -> Result<(), String> {
     validate_revolve_params(p)?;
     crate::solids::graphics::validate(id, p)?;
     crate::solids::wireframe::validate_render(id, p)?;
+    crate::solids::material::validate(id, p)?;
     if id == CLASSIC_REVOLVE {
         classic::validate(p)?;
     }
@@ -484,6 +490,8 @@ fn group_shadow(
 /// Geometry does ([`crate::solids::classic::surface`]). The last two values are whether the faces
 /// go over an underlay of themselves ([`seals`]): the caller seals them ([`sealed_surface`],
 /// [`sealed_runs`]) in the order it draws them; and whether the faces were left out.
+/// A surface painted with a pattern takes no material highlight: a white coverage paint does not
+/// keep the transparency of the pattern's tiles.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn surface(
     doc: Option<&Document>,
@@ -548,6 +556,16 @@ fn surface(
     if copies.surfaces > MAX_PAINT_COPIES {
         return None;
     }
+    // Under a material's highlight the faces are drawn opaque under one mask of a transparent
+    // paint's coverage ([`crate::lighting::opaque_surface_paint`]), so the faces and their
+    // highlights take that coverage once.
+    let (paint, mask) = if options.shade && !options.material.is_default() {
+        crate::lighting::opaque_surface_paint(&paint, || {
+            faces.iter().filter_map(|f| f.path().bounds()).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO)
+        })
+    } else {
+        (paint, None)
+    };
     let order = crate::solids::surface_order(faces.iter().map(|f| (f.points.as_slice(), f.plane, f.depth)));
     let faces = in_order(faces, &order);
     let graphics = crate::solids::mapped_graphics(&merged_params(&fx.id, &fx.params));
@@ -597,11 +615,14 @@ fn surface(
                     illumination: f.illumination,
                     light_gradient: f.light_gradient,
                     rgb_gradient: f.rgb_gradient,
+                    highlight: f.highlight,
                 })
                 .collect();
             (faces, keys)
         }
     };
+    // A material's highlight goes over each face and the parts of graphics drawn on it.
+    let lights: Vec<_> = faces.iter().map(|face| (face.path.clone(), face.highlight)).collect();
     let children = faces
         .into_iter()
         .map(|face| {
@@ -664,9 +685,25 @@ fn surface(
     } else {
         children
     };
+    let children = children
+        .into_iter()
+        .zip(lights)
+        .map(|(face, (path, highlight))| {
+            if highlight.is_none() || matches!(paint, Paint::Pattern { .. }) {
+                return face;
+            }
+            let face = Arc::unwrap_or_clone(face);
+            Arc::new(crate::lighting::highlighted(n.id, face, &path, SEAM_WIDTH, highlight))
+        })
+        .collect();
     let mut group = Node::group(n.id, children);
     group.opacity = opacity;
     group.blend = blend;
+    if let Some(mask) = mask {
+        let bounds = group.visual_bounds().unwrap_or(Rect::ZERO).inflate(1.0, 1.0);
+        let coverage = Node::path(n.id, vectorcraft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
+        group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(coverage, true)));
+    }
     Some((keys, group, kept, seal, false))
 }
 
@@ -686,13 +723,14 @@ fn sealed_surface(id: NodeId, surface: Node, seal: bool) -> Node {
 /// order with its part; the part is cut to its face's outline ([`crate::solids::graphics::surface_parts`]),
 /// so the clip keeps it. `None` when [`crate::lighting::underlay`] does not take the faces.
 fn sealed_run(id: NodeId, run: &[Arc<Node>]) -> Option<Node> {
-    let faces: Vec<Arc<Node>> = run
-        .iter()
-        .map(|face| match &face.kind {
-            NodeKind::Group { children, clip: false } => children.first().cloned(),
-            _ => Some(face.clone()),
-        })
-        .collect::<Option<_>>()?;
+    let facet = |face: &Arc<Node>| {
+        let mut facet = face.clone();
+        while let NodeKind::Group { children, clip: false } = &facet.kind {
+            facet = children.first()?.clone();
+        }
+        Some(facet)
+    };
+    let faces: Vec<Arc<Node>> = run.iter().map(facet).collect::<Option<_>>()?;
     if faces.is_empty() {
         return None;
     }
@@ -807,7 +845,7 @@ pub fn revolve_art(n: &Node) -> Option<Node> {
 /// or in a group, revolve the art they show ([`resolve_for`]). `None` too when that art can't be
 /// resolved.
 pub fn revolve_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    art(doc, n, false)
+    art_reporting(doc, n, false, Build::Vector, &mut None)
 }
 
 /// [`expand_revolve_art_in`] without a document.
@@ -816,10 +854,11 @@ pub(crate) fn expand_revolve_art(n: &Node) -> Option<Node> {
     expand_revolve_art_in(None, n)
 }
 
-/// Revolve's own Expand Appearance path, with the symbols of `doc` ([`revolve_art_in`]). The shared
-/// command and UI remain unchanged.
+/// Revolve's own Expand Appearance path, with the symbols of `doc` ([`revolve_art_in`]): in
+/// Render Settings › Rendered, the rendered image where it can be made. The shared command and UI
+/// remain unchanged.
 pub(crate) fn expand_revolve_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    art(doc, n, true)
+    art_reporting(doc, n, true, Build::Draw, &mut None)
 }
 
 /// The surfaces [`revolve_art`] draws, as meshes ([`crate::three_d_meshes`]): with the effect on
@@ -879,6 +918,22 @@ fn surface_meshes(
     (paint, opacity, member): (&Paint, f32, f32),
     graphics: bool,
 ) -> Result<Vec<crate::SolidMesh>, String> {
+    let material = crate::solids::material::of(&fx.id, &merged_params(&fx.id, &fx.params));
+    let projection = Some(vectorcraft_three_d::revolve_mesh_projection(b, options));
+    surface_meshes_of(path, rule, b, fx, options, (paint, opacity, member), graphics)
+        .map(|meshes| meshes.into_iter().map(|m| crate::SolidMesh { material, projection, ..m }).collect())
+}
+
+/// [`surface_meshes`] in the default material.
+fn surface_meshes_of(
+    path: &PathData,
+    rule: FillRule,
+    b: Rect,
+    fx: &Effect,
+    options: Revolve,
+    (paint, opacity, member): (&Paint, f32, f32),
+    graphics: bool,
+) -> Result<Vec<crate::SolidMesh>, String> {
     let color = crate::solids::mesh_color(paint, opacity * member);
     let list: Vec<crate::MappedGraphic> = if graphics && fx.id == REVOLVE && options.map_surface {
         crate::solids::mapped_graphics(&merged_params(&fx.id, &fx.params)).into_iter().filter(|g| g.face == crate::PlanarFace::Front).collect()
@@ -890,8 +945,11 @@ fn surface_meshes(
     }
     let (mesh, on) = vectorcraft_three_d::revolve_mesh_surface(path, rule, b, options)?;
     let (mut side, mut rest, mut art) = (vectorcraft_three_d::Mesh::default(), vectorcraft_three_d::Mesh::default(), vec![]);
-    for (t, points) in mesh.triangles.iter().zip(&on) {
-        let corner = |i: u32| mesh.positions.get(i as usize).copied().zip(mesh.normals.get(i as usize).copied());
+    for ((t, points), part) in mesh.triangles.iter().zip(&on).zip(&mesh.parts) {
+        let corner = |i: u32| {
+            let i = i as usize;
+            Some((*mesh.positions.get(i)?, *mesh.normals.get(i)?, *mesh.uvs.get(i)?))
+        };
         let Some(corners) = t.iter().map(|&i| corner(i)).collect::<Option<Vec<_>>>() else { continue };
         let into = match points {
             Some(points) => {
@@ -901,11 +959,13 @@ fn surface_meshes(
             None => &mut rest,
         };
         let base = into.positions.len() as u32;
-        for (p, n) in corners {
+        for (p, n, uv) in corners {
             into.positions.push(p);
             into.normals.push(n);
+            into.uvs.push(uv);
         }
         into.triangles.push([base, base + 1, base + 2]);
+        into.parts.push(*part);
     }
     let mut out = vec![];
     if !rest.is_empty() {
@@ -914,7 +974,7 @@ fn surface_meshes(
     if !side.is_empty() {
         let graphics =
             crate::MeshGraphics { face: crate::PlanarFace::Front, graphics: list, center: Point::ZERO, art, opacity, object: member.clamp(0.0, 1.0) };
-        out.push(crate::SolidMesh { mesh: side, color, graphics: Some(graphics) });
+        out.push(crate::SolidMesh { graphics: Some(graphics), ..crate::SolidMesh::plain(side, color) });
     }
     Ok(out)
 }
@@ -1025,13 +1085,23 @@ fn group_meshes(n: &Node, total: &mut usize, limit: usize) -> Result<Vec<crate::
     Ok(out)
 }
 
-fn art(doc: Option<&Document>, n: &Node, expand: bool) -> Option<Node> {
+/// The art [`revolve_art_in`] builds, as it is drawn and exported: in Render Settings › Rendered,
+/// the image of the lit surface where it can be made, in place of the shaded faces that
+/// [`revolve_art_in`] keeps for bounds, hit testing and snapping.
+pub fn revolve_art_drawn_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    art_reporting(doc, n, false, Build::Draw, &mut None)
+}
+
+/// [`revolve_art_in`], or with `expand` Revolve's Expand Appearance art, built for `build`, with
+/// the reason a rendered image can't be made kept in `warning`.
+pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warning: &mut Option<String>) -> Option<Node> {
+    let check_only = build == Build::Check;
     if !has_revolve(n) {
         return None;
     }
     let n = &*resolve_for(doc, n, "Revolve", false).ok()?;
     if is_container(n) {
-        return group_art(doc, n, expand);
+        return group_art(doc, n, expand, check_only, warning);
     }
     let (path, rule) = profile(n)?;
     let ctx = GeomContext::of(n);
@@ -1045,7 +1115,43 @@ fn art(doc: Option<&Document>, n: &Node, expand: bool) -> Option<Node> {
         let paints = solid_paints(n);
         let item = surface_item(&paints)?;
         let expand = expand && !n.appearance.effects.iter().skip(index + 1).any(|e| e.visible && is_geometry(&e.id));
-        if crate::solids::renders_wireframe(fx) {
+        let p = merged_params(&fx.id, &fx.params);
+        // Rendered, the surface's image, with the shadows of every light on the surface and on the
+        // shadow plane; the shaded faces when it can't be made, and for vector measurements.
+        let image = crate::render_settings(&fx.id, &p).filter(|_| build != Build::Vector).and_then(|settings| {
+            let result = if crate::solids::rendered::reshapes_paths_only(&n.appearance.effects[index + 1..]) {
+                Err(crate::solids::rendered::PATHS_ONLY.into())
+            } else if crate::mapped_graphics(&p).is_empty() && crate::solids::rendered::takes([item], false) {
+                let b = path.bounds()?;
+                let (paint, opacity, _) = paint_of(item);
+                let options = rule_options(fx, rule);
+                surface_meshes(&path, rule, b, fx, options, (&paint, opacity, 1.0), true).and_then(|meshes| {
+                    let lighting = crate::solids::rendered::lighting(&fx.id, &p);
+                    let lighting = match crate::solids::rendered::plane_settings(&p, &lighting).filter(|_| crate::solids::shadow::casts(opacity)) {
+                        Some(shadow) => {
+                            let mut caster = vectorcraft_three_d::ShadowCaster::new();
+                            let faces = cast_surface(&mut caster, &path, b, options, None)?;
+                            crate::solids::rendered::with_receiver(lighting, &caster, shadow, &[faces])
+                        }
+                        None => lighting,
+                    };
+                    if build == Build::Bounds {
+                        crate::solids::rendered::bounds_art(doc, n.id, &lighting, &meshes, settings)
+                    } else {
+                        crate::solids::rendered::art(doc, n.id, &lighting, &meshes, settings, check_only)
+                    }
+                })
+            } else {
+                Err(crate::solids::rendered::OPAQUE_ONLY.into())
+            };
+            crate::solids::rendered::reported(result, warning)
+        });
+        if check_only {
+            return None;
+        }
+        if let Some(image) = image {
+            children.push(image);
+        } else if crate::solids::renders_wireframe(fx) {
             // In wireframe mode the edges of the faces, with no shadow.
             children.push(wire_art(n.id, [(&path, rule)], path.bounds()?, fx, fx_options(fx))?);
         } else {
@@ -1074,6 +1180,12 @@ fn art(doc: Option<&Document>, n: &Node, expand: bool) -> Option<Node> {
         for (original, item) in originals.into_iter().zip(&items) {
             if let Some(index) = item.effects().iter().position(|e| e.visible && is_revolve(&e.id)) {
                 let fx = item.effects().get(index)?;
+                if crate::renders_image(fx) {
+                    warning.get_or_insert_with(|| crate::solids::rendered::OBJECTS_ONLY.into());
+                }
+                if check_only {
+                    continue;
+                }
                 let p = geometry(&path, item.effects().get(..index)?, &ctx.item(original));
                 let expand = expand && !item.effects().iter().skip(index + 1).any(|e| e.visible && is_geometry(&e.id));
                 if crate::solids::renders_wireframe(fx) {
@@ -1226,9 +1338,15 @@ pub(crate) fn overlaps(a: Rect, b: Rect) -> bool {
 /// [`art`] of group or layer `n`: every member swept about one axis on the bounds of all of them,
 /// each in its own paint. Every member's faces are drawn in one back-to-front order. `None` when
 /// the effect is only on the group's own fills or strokes or when its members can't be revolved.
-fn group_art(doc: Option<&Document>, n: &Node, expand: bool) -> Option<Node> {
+fn group_art(doc: Option<&Document>, n: &Node, expand: bool, check_only: bool, warning: &mut Option<String>) -> Option<Node> {
     let index = n.appearance.effects.iter().position(|e| e.visible && is_revolve(&e.id))?;
     let fx = n.appearance.effects.get(index)?;
+    if crate::renders_image(fx) {
+        warning.get_or_insert_with(|| crate::solids::rendered::OBJECTS_ONLY.into());
+    }
+    if check_only {
+        return None;
+    }
     let mut shapes = members(n, "").ok()?;
     reshape_members(n, n.appearance.effects.get(..index)?, &mut shapes);
     let b = union_bounds(&shapes)?;
@@ -1948,6 +2066,65 @@ mod tests {
         let mut drawn = (*object).clone();
         drawn.appearance.effects.push(crate::new_effect(REVOLVE, &lit).unwrap());
         assert_eq!(revolve_art(&drawn), None, "past the budget the source draws");
+    }
+
+    #[test]
+    fn paint_copies_are_counted_on_the_faces_the_fill_rule_draws() {
+        use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+        use vectorcraft_geom::FillRule;
+        // Three nested squares drawn in the same direction, swept part way with Cap: under the
+        // even-odd rule each cut side is a ring and the inner square, and under the nonzero rule
+        // each cut side is one whole square.
+        let both = PathData::new(
+            [(100.0, 200.0), (120.0, 180.0), (140.0, 160.0)]
+                .iter()
+                .flat_map(|&(lo, hi)| {
+                    let mut b = BezPath::new();
+                    b.move_to((lo, lo));
+                    b.line_to((hi, lo));
+                    b.line_to((hi, hi));
+                    b.line_to((lo, hi));
+                    b.close_path();
+                    PathData::from_bezpath(&b).subpaths
+                })
+                .collect(),
+        );
+        let p = json!({"angle": 180, "cap": true});
+        let b = both.bounds().unwrap();
+        let faces = |rule| vectorcraft_three_d::revolve(&both, b, Revolve { fill_rule: rule, ..revolve_options(&p) }).unwrap().len();
+        let (drawn, other) = (faces(FillRule::EvenOdd), faces(FillRule::NonZero));
+        assert_ne!(drawn, other, "the two rules draw different faces");
+        // A gradient whose copies fit on the faces of one rule and not on those of the other.
+        let gradient = |n: usize| {
+            let stops = (0..n).map(|i| GradientStop::new(i as f32 / n as f32, Color::BLACK)).collect();
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+        };
+        let target = MAX_PAINT_COPIES / 4 * 2 / (drawn + other);
+        let paint = gradient(target / std::mem::size_of::<GradientStop>());
+        let bytes = paint_bytes(&paint);
+        let fits = |faces: usize| faces * 4 * bytes <= MAX_PAINT_COPIES;
+        assert_ne!(fits(drawn), fits(other), "{bytes} bytes per copy on {drawn} and {other} faces");
+        // The surface is drawn on the even-odd faces, so validation counts the copies on them.
+        let expected = if fits(drawn) {
+            Ok(())
+        } else {
+            Err("Revolve paint is too complex for this surface; reduce Segments or simplify the gradient".to_string())
+        };
+        let shape = |effects: Vec<Effect>| {
+            let mut fill = AppearanceItem::Fill(FillLayer::new(paint.clone()));
+            fill.effects_mut().extend(effects);
+            crate::group::shape_node(NodeId(1), both.clone(), FillRule::EvenOdd, Appearance { items: vec![fill], ..Default::default() })
+        };
+        let revolve = || crate::new_effect(REVOLVE, &p).unwrap();
+        let mut object = shape(vec![]);
+        assert_eq!(validate_revolve(&object, &p), expected, "an object");
+        object.appearance.effects.push(revolve());
+        assert_eq!(revolve_art(&object).is_some(), expected.is_ok(), "the object's surface draws when it is accepted");
+        let group = group_with(p.clone(), vec![Arc::new(shape(vec![]))]);
+        assert_eq!(validate_revolve(&group, &p), expected, "a group's member");
+        assert_eq!(revolve_art(&group).is_some(), expected.is_ok(), "the group's surface draws when it is accepted");
+        let item = shape(vec![revolve()]);
+        assert_eq!(validate_item_of(None, &item, REVOLVE, &p, 0, 0), expected, "a fill's Revolve");
     }
 
     /// Is `u` the underlay [`crate::lighting::underlay`] draws for `face`, a face [`surface`] draws?

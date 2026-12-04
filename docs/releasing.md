@@ -61,7 +61,7 @@ the host Flatpak interface, and read-only access to the shared version choices.
 | Linux riscv64 | `vectorcraft-<v>-linux-riscv64.tar.gz` (cross-compiled, glibc >= 2.39; CLI smoke-tested under QEMU) | `ubuntu-24.04` |
 | Linux AppImage updates | `vectorcraft-<v>-linux-{x86_64,aarch64}.AppImage.zsync` | with the AppImages |
 | Flatpak x86_64, aarch64 | `vectorcraft-<v>-linux-{x86_64,aarch64}.flatpak` | `ubuntu-24.04`, `ubuntu-24.04-arm` (repackages the Linux tarball) |
-| FreeBSD 14 x86_64 | `vectorcraft-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 14.3 VM on `ubuntu-latest` |
+| FreeBSD 15.1+ x86_64 | `vectorcraft-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 15.1 VM on `ubuntu-latest` |
 | Web | `vectorcraft-web-<v>.zip`, a static site (see [`packaging/web/README.md`](../packaging/web/README.md)) | `ubuntu-latest` |
 
 `vectorcraft --version` and `vectorcraft-cli --version` print the version from `Cargo.toml`.
@@ -221,8 +221,8 @@ keeps the runtime and sandbox permissions of the two manifests identical.
 
 ### FreeBSD
 
-GitHub has no FreeBSD runners, so the job builds in a FreeBSD 14.3 VM on `ubuntu-latest` (the same
-image as `.github/workflows/freebsd.yml`). `packaging/freebsd/package.sh` writes a
+The shared release workflow builds in a FreeBSD 15.1 VM on `ubuntu-latest`.
+Prebuilt archives target FreeBSD 15.1 or newer, not FreeBSD 14.x. `packaging/freebsd/package.sh` writes a
 `/usr/local`-style tree; users install it with
 `tar -xzf vectorcraft-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`.
 
@@ -243,9 +243,16 @@ the job fails and asks for a version bump (`cargo xtask version set`).
 ## Secrets
 
 The jobs that sign (macOS, Windows) and the draft-release job run in the `release` environment,
-which only the `release` branch can use and which holds the signing secrets. The other jobs get no
+which only the `release` branch can use today and which holds the signing secrets. The other jobs get no
 secrets. Every secret is optional: a missing one produces unsigned artifacts and a
 warning, never a failed build.
+
+The supervised nightly signer does not sign from `release`: it runs on `refs/heads/nightly-signer`,
+which only ever fast-forwards to reviewed main commits, and the `release` environment must admit
+`nightly-signer` alongside `release` before the first dispatch. Everything that can reach it is the
+trust closure: all of `.github/` and `packaging/`, including `packaging/env.sh`, which
+`packaging/macos/import-cert.sh` sources with the Apple keys. Stable releases still come only from
+`refs/heads/release`.
 
 | Secret | Used for |
 |---|---|

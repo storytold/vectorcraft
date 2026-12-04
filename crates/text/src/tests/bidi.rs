@@ -253,10 +253,15 @@ fn paragraph_direction_is_independent_and_neutrals_do_not_force_ltr() {
 #[test]
 fn hebrew_marks_stay_with_base_clusters() {
     let s = "שָׁלוֹם";
-    let l = text_layout(s);
-    for g in &l.glyphs {
-        assert!(s.get(g.byte..g.byte + g.len).is_some());
+    if FontDb::global().face_covering('ש').is_none_or(|face| !['ל', 'ו', 'ם'].into_iter().all(|c| face.covers(c))) {
+        eprintln!("SKIPPED: hebrew_marks_stay_with_base_clusters; no installed font covers Hebrew shin, lamed, vav and final mem");
+        return;
     }
+    let l = text_layout(s);
+    // Each glyph's source starts at one of the four letters, never at a point after one.
+    let starts: std::collections::BTreeSet<usize> = l.glyphs.iter().map(|g| g.byte).collect();
+    assert_eq!(starts, [0, 6, 8, 12].into(), "{:?}", l.glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>());
+    assert_source_coverage(s, &l);
     assert!(l.glyphs.iter().all(|g| g.rtl));
 }
 
@@ -413,6 +418,10 @@ fn bidi_isolates_numbers_and_brackets_keep_valid_clusters() {
         for g in &l.glyphs {
             assert!(s.get(g.byte..g.byte + g.len).is_some());
         }
+        // Every character but the isolate marks is drawn by a glyph whose source holds it.
+        for (i, c) in s.char_indices().filter(|&(_, c)| !matches!(c, '\u{2067}' | '\u{2069}')) {
+            assert!(l.glyphs.iter().any(|g| (g.byte..g.byte + g.len).contains(&i)), "{s}: {c:?} at {i} has no glyph");
+        }
         assert!(!selection_quads(&l, 0, s.len()).is_empty());
     }
 }
@@ -432,6 +441,7 @@ fn right_aligned_wrapped_rtl_keeps_trailing_spaces_outside_content() {
 #[test]
 fn visual_arrows_cross_rtl_paragraph_boundaries() {
     let l = text_layout("שלום\nעולם");
+    assert_eq!(l.lines.len(), 2);
     assert!(l.lines.iter().all(|l| l.rtl));
     assert_eq!(caret_horizontal(&l, 8, false), 9);
     assert_eq!(caret_horizontal(&l, 9, true), 8);
@@ -492,6 +502,7 @@ fn paragraph_direction_overrides_the_first_strong_character() {
 #[test]
 fn left_to_right_text_is_untouched() {
     let l = text_layout("Plain text, 123 (and more).");
+    assert_eq!((l.glyphs.len(), l.lines.len()), ("Plain text, 123 (and more).".len(), 1));
     assert!(l.glyphs.iter().all(|g| !g.rtl) && l.lines.iter().all(|l| !l.rtl));
     let bytes: Vec<_> = l.glyphs.iter().map(|g| g.byte).collect();
     assert!(bytes.windows(2).all(|w| w[0] < w[1]));

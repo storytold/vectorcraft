@@ -464,9 +464,10 @@ impl Gradient {
         self.repeats.clamp(1, MAX_REPEATS)
     }
     /// Does it paint something other than its end colors past the ends of its stops, or run its
-    /// stops more than once: a linear, radial, conic or diamond gradient that repeats or reflects?
+    /// stops more than once: a linear, radial, conic or diamond gradient with stops that repeats or
+    /// reflects? One without stops paints as one that pads.
     pub fn is_spread(&self) -> bool {
-        !self.spread.is_pad() && self.kind != GradientKind::Freeform
+        !self.spread.is_pad() && self.kind != GradientKind::Freeform && !self.stops.is_empty()
     }
     /// The spread and count as the gradient paints them: Pad and 1 for one that pads (whatever
     /// count it keeps) and for a freeform one, else its spread and [`Self::repeat_count`]. Equal
@@ -907,21 +908,6 @@ pub fn duplicate_stop(stops: &[GradientStop], i: usize, offset: f32) -> (Vec<Gra
     let Some(s) = v.get(i).cloned() else { return (v, i) };
     let ni = place_stop(&mut v, GradientStop { offset: offset.clamp(0.0, 1.0), ..s });
     (v, ni)
-}
-
-/// Swap the colours of stops `a` and `b` (Alt-dropping one stop on another), with their swatch
-/// links and tints; offsets, opacities and midpoints stay. Out-of-range indices leave the stops
-/// unchanged.
-pub fn swap_stop_colors(stops: &[GradientStop], a: usize, b: usize) -> Vec<GradientStop> {
-    let mut v = stops.to_vec();
-    if a < v.len() && b < v.len() && a != b {
-        let (lo, hi) = v.split_at_mut(a.max(b));
-        let (x, y) = (&mut lo[a.min(b)], &mut hi[0]);
-        std::mem::swap(&mut x.color, &mut y.color);
-        std::mem::swap(&mut x.swatch, &mut y.swatch);
-        std::mem::swap(&mut x.tint, &mut y.tint);
-    }
-    v
 }
 
 /// Set the midpoint between stop `i` and `i + 1` (clamped to the diamond's 13–87 %).

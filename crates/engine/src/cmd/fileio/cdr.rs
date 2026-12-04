@@ -1,7 +1,7 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
 //! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform fills and
 //! outlines, their hidden and locked states, fill rules and uniform transparency that
-//! `vectorcraft-cdr` reads, mapped to editable VectorCraft art. Pages become
+//! `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the
 //! reader leaves out is listed in the warnings, one line for each kind ([`note`]). `.cmx` exchange
@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_cdr::model::{self as cd, LayerKind};
+use craft_cdr::{Limits, Warning};
 use kurbo::{Affine, Rect};
-use vectorcraft_cdr::model::{self as cd, LayerKind};
-use vectorcraft_cdr::{Limits, Warning};
 use vectorcraft_doc::{Artboard, ColorMode, Document, Guide, LayerColor, Node, NodeKind};
 
 use super::load::err;
@@ -29,6 +29,14 @@ const ENVELOPES: &str = "CDR envelopes were not applied, and the shapes under th
 const LENSES: &str = "CDR lenses and object transparency were not applied, and the objects they are on show opaque";
 const TOO_DEEP: &str = "parts of the drawing nested too deeply, or past the import limits, were left out";
 const DAMAGED: &str = "damaged parts of the drawing were left out";
+/// Shown with [`UNSUPPORTED_OBJECTS`] or [`TOO_DEEP`]: `craft-cdr` opens a PowerClip frame whose
+/// contents were all left out as a plain shape. Its warnings name neither the kinds of objects
+/// left out nor the frames that lost their contents, so this line is shown whenever objects were
+/// left out. Once `craft-cdr` reports which frames lost their contents, show it only for those.
+const EMPTY_FRAMES: &str = "CDR PowerClip frames whose contents were left out opened empty, as plain shapes";
+/// The first version, in hundreds, whose PowerClip frames `craft-cdr` reads: earlier versions
+/// store their objects' styles inline, and the reader opens none of them as frames.
+const FRAMES_FROM: u16 = 400;
 const PAGES_CUT: &str = "CDR pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard";
 
 const CMX_UNSUPPORTED_OBJECTS: &str =
@@ -92,29 +100,33 @@ const MAX_LAYERS: usize = 10_000;
 
 /// Is `bytes` a `.cdr` drawing this importer reads?
 pub(super) fn is_cdr(bytes: &[u8]) -> bool {
-    vectorcraft_cdr::is_cdr(bytes)
+    craft_cdr::is_cdr(bytes)
 }
 
 pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = vectorcraft_cdr::read(bytes, Limits::default()).map_err(|e| match e {
-        vectorcraft_cdr::Error::Version(v) => {
+    let d = craft_cdr::read(bytes, Limits::default()).map_err(|e| match e {
+        craft_cdr::Error::Version(v) => {
             let version = v / 100;
             err(format!("CDR {version} drawings can't be opened: VectorCraft reads versions 1 to 27"))
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    Ok(build(&d, note, PAGES_CUT))
+    let (doc, mut warnings) = build(&d, note, PAGES_CUT);
+    if d.version >= FRAMES_FROM && d.warnings.iter().any(|w| matches!(w, Warning::UnsupportedObjects | Warning::TooDeep)) {
+        warnings.push(EMPTY_FRAMES.to_string());
+    }
+    Ok((doc, warnings))
 }
 
 /// Is `bytes` a `.cmx` file, of any byte order or coordinate size?
 pub(super) fn is_cmx(bytes: &[u8]) -> bool {
-    vectorcraft_cdr::is_cmx(bytes)
+    craft_cdr::is_cmx(bytes)
 }
 
 /// A `.cmx` file with 32-bit coordinates: its pages, layers, groups and curves with uniform fills
 /// and outlines, mapped as a `.cdr` drawing's are.
 pub(super) fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = vectorcraft_cdr::read_cmx(bytes, Limits::default()).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
+    let d = craft_cdr::read_cmx(bytes, Limits::default()).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
     Ok(build(&d, cmx_note, CMX_PAGES_CUT))
 }
 

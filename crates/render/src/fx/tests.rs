@@ -9,6 +9,47 @@ use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, f
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
 use crate::{RenderOptions, Rendered, Renderer};
 
+/// Rasterize and culling include the complete rendered image under lights from opposite sides.
+#[test]
+fn rendered_three_d_painted_bounds_hold_both_shadows() {
+    let d = Document::new(400.0, 400.0);
+    for id in [vectorcraft_effects::EXTRUDE, vectorcraft_effects::REVOLVE] {
+        let mut n = Node::path(
+            vectorcraft_doc::NodeId(100),
+            shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        n.appearance.effects.push(
+            vectorcraft_effects::new_effect(
+                id,
+                &json!({
+                    "depth": 40, "rotationX": 0, "rotationY": 0, "rotationZ": 0, "shadow": true,
+                    "lights": [{"rotation": 0, "height": 30, "intensity": 100}, {"rotation": 180, "height": 30, "intensity": 100}],
+                    "render": {"mode": "rendered", "quality": "low"}
+                }),
+            )
+            .unwrap(),
+        );
+        let rasterize = crate::drawn_bounds(&d, &n).unwrap();
+        let culling = crate::painted_bounds(&d, &n).unwrap();
+        let art = vectorcraft_effects::revolve_art_drawn_in(Some(&d), &n).or_else(|| vectorcraft_effects::solid_art_drawn_in(Some(&d), &n)).unwrap();
+        let mut images = 0;
+        art.walk(&mut |piece| {
+            if matches!(piece.kind, vectorcraft_doc::NodeKind::Image(_)) {
+                images += 1;
+                let image = piece.visual_bounds().unwrap();
+                for bounds in [rasterize, culling] {
+                    assert!(
+                        bounds.x0 <= image.x0 && bounds.y0 <= image.y0 && bounds.x1 >= image.x1 && bounds.y1 >= image.y1,
+                        "{id}: {bounds:?} holds {image:?}"
+                    );
+                }
+            }
+        });
+        assert_eq!(images, 1, "{id}: draws the rendered image");
+    }
+}
+
 /// The hash renderers compare to redraw art linked to swatches changes with a global swatch's
 /// color and spot flag and with the Spot Colors option.
 #[test]
@@ -97,6 +138,88 @@ fn doc_with(r: Rect, fill: Color, effects: Vec<(&str, serde_json::Value)>) -> Do
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     d
+}
+
+/// A stroked line from (10, 50) to (60, 50) beside a lone anchor at (90, 90), closed or open
+/// (`line` false: the lone anchor alone), its stroke 4 pt wide with `cap`, round joins and the
+/// object-level `object` and stroke-level `stroke` effects.
+fn lone_anchor_doc(line: bool, closed: bool, cap: vectorcraft_doc::LineCap, object: &[Effect], stroke: &[Effect]) -> Document {
+    use vectorcraft_geom::{PathData, SubPath};
+    let mut d = Document::new(100.0, 100.0);
+    let lone = SubPath::polyline(&[Point::new(90.0, 90.0)], closed);
+    let subpaths = if line { vec![SubPath::polyline(&[Point::new(10.0, 50.0), Point::new(60.0, 50.0)], false), lone] } else { vec![lone] };
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let s = ap.stroke_mut().unwrap();
+    (s.cap, s.join) = (cap, vectorcraft_doc::LineJoin::Round);
+    s.effects = stroke.to_vec();
+    ap.effects = object.to_vec();
+    let n = Node::path(d.alloc_id(), PathData::new(subpaths), ap);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+/// The bounds the effects are measured by hold the dot a round or projecting cap draws for a
+/// lone anchor of a closed subpath, wherever the effected path is measured: the visual and cull
+/// bounds (with the object's or the stroke's own geometry effect) and what Rasterize makes its image
+/// over (the path as drawn, and a stroke with a raster effect, with and without a geometry effect
+/// of its own). A lone anchor that draws no dot (open, or under a butt cap) leaves them as the line
+/// alone has them.
+#[test]
+fn effect_bounds_hold_a_lone_anchors_dot_only_where_its_cap_draws_one() {
+    use vectorcraft_doc::LineCap;
+    let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
+    // The object's effect moves the dot to (91, 90), the stroke's own effect to (130, 90), and the
+    // stroke's shadow paints a copy 30 pt below.
+    let moved = fx("distort.transform", json!({"moveH": 1}));
+    let far = fx("distort.transform", json!({"moveH": 40}));
+    let shadow = fx("stylize.dropShadow", json!({"x": 0, "y": 30, "blur": 0}));
+    // (what, object effects, stroke effects, measure, the center of the lowest dot painted)
+    type Measure = fn(&Document, &Node) -> Option<Rect>;
+    let visual: Measure = |d, n| super::visual_bounds(&d.symbol_boxes(), n);
+    let cull: Measure = |d, n| super::cull_bounds(&d.symbol_boxes(), n);
+    let drawn: Measure = |d, n| crate::drawn_bounds(d, n);
+    type Case = (&'static str, Vec<Effect>, Vec<Effect>, Measure, Point);
+    let cases: [Case; 7] = [
+        ("visual, object effect", vec![moved.clone()], vec![], visual, Point::new(91.0, 90.0)),
+        ("visual, stroke effect", vec![], vec![far.clone()], visual, Point::new(130.0, 90.0)),
+        ("cull, object effect", vec![moved.clone()], vec![], cull, Point::new(91.0, 90.0)),
+        ("drawn, object effect", vec![moved.clone()], vec![], drawn, Point::new(91.0, 90.0)),
+        ("drawn, stroke effect", vec![], vec![far.clone()], drawn, Point::new(130.0, 90.0)),
+        ("drawn, stroke raster effect", vec![moved.clone()], vec![shadow.clone()], drawn, Point::new(91.0, 120.0)),
+        ("drawn, stroke geometry and raster effects", vec![], vec![far.clone(), shadow.clone()], drawn, Point::new(130.0, 120.0)),
+    ];
+    for (what, object, stroke, measure, dot) in cases {
+        for (closed, cap) in [(true, LineCap::Round), (true, LineCap::Square), (true, LineCap::Butt), (false, LineCap::Round)] {
+            let d = lone_anchor_doc(true, closed, cap, &object, &stroke);
+            let b = measure(&d, &d.layers[0].children().unwrap()[0]).unwrap();
+            if closed && cap != LineCap::Butt {
+                // The dot is 4 pt across.
+                assert!(b.x1 >= dot.x + 2.0 - 1e-6 && b.y1 >= dot.y + 2.0 - 1e-6, "{what}, {cap:?}: {b:?} leaves out the dot at {dot:?}");
+            } else {
+                assert!(b.y1 < dot.y - 2.0, "{what}, closed {closed}, {cap:?}: {b:?} reaches toward a lone anchor that draws nothing");
+            }
+        }
+    }
+}
+
+/// A path of only a lone anchor is measured at that anchor, not at the origin, and an effect that
+/// paints around what the path draws (a drop shadow) is drawn over the dot a round cap draws there.
+#[test]
+fn a_path_of_a_lone_anchor_is_measured_at_its_dot() {
+    use vectorcraft_doc::LineCap;
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 1}), visible: true };
+    let d = lone_anchor_doc(false, true, LineCap::Round, std::slice::from_ref(&moved), &[]);
+    let n = &d.layers[0].children().unwrap()[0];
+    for (what, b) in [("visual", super::visual_bounds(&d.symbol_boxes(), n)), ("drawn", crate::drawn_bounds(&d, n))] {
+        let b = b.unwrap();
+        assert!(b.contains(Point::new(91.0, 90.0)) && !b.contains(Point::ZERO), "{what}: {b:?}");
+    }
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 6, "blur": 0}), visible: true };
+    let d = lone_anchor_doc(true, true, LineCap::Round, &[moved, shadow], &[]);
+    let img = render(&d);
+    assert!(lum(img.pixel(91, 90)) < 200, "the dot is drawn");
+    assert!(lum(img.pixel(91, 96)) < 600, "the dot's shadow is drawn: {:?}", img.pixel(91, 96));
 }
 
 fn render(d: &Document) -> Rendered {
@@ -289,9 +412,16 @@ fn per_stroke_raster_effects_use_the_single_threaded_pipeline() {
     }
     d.remove(id).unwrap();
     d.insert(Some(l), 0, n).unwrap();
-    let mut r = Renderer::new();
-    r.threads = 4;
-    let _ = r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+    let draw = |threads| {
+        let mut r = Renderer::new();
+        r.threads = threads;
+        r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default())
+    };
+    let (threaded, single) = (draw(4), draw(1));
+    // The stroke's glow shows outside it: red, where nothing else is drawn.
+    let glow = threaded.pixel(40, 14);
+    assert!(glow[3] > 0 && glow[0] > glow[1] && glow[0] > glow[2], "{glow:?}");
+    assert!(threaded.pixels == single.pixels, "four threads draw what one does");
 }
 
 #[test]
@@ -1531,6 +1661,78 @@ fn moved_objects_draw_their_effect_rasters_while_interacting() {
 /// frame after the drag, of the same document, is what a fresh renderer draws, as is a frame
 /// rendered while interacting without a drag (a dialog's preview).
 #[test]
+fn a_plain_patch_stops_at_a_raster_effect() {
+    let mut doc = doc_with(Rect::new(20.0, 20.0, 80.0, 76.0), Color::BLACK, vec![("texture.texturizer", json!({}))]);
+    let plain = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(94.0, 3.0, 96.0, 6.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    doc.insert(Some(doc.layers[0].id), usize::MAX, plain).unwrap();
+    let (width, height) = (2000, 1600);
+    let view = Affine::scale(20.0);
+    let still = RenderOptions::default();
+    let mut renderer = Renderer::new();
+    renderer.threads = 0;
+    renderer.render(&doc, width, height, view, &still);
+    let total_drawn = renderer.stats.drawn;
+    let mut scratch = Renderer::new();
+    scratch.threads = 0;
+    let patch_view = Affine::translate((-1850.0, -50.0)) * view;
+    assert!(scratch.render_plain_patch(&doc, 100, 100, patch_view, &still).is_some(), "the distant patch does not draw the effect");
+    assert!(scratch.render_plain_patch(&doc, width, height, view, &still).is_none(), "a patch that draws the effect needs the full render");
+    assert!(scratch.stats.drawn < total_drawn, "the rejected patch does not draw the artwork after the effect");
+}
+
+#[test]
+fn a_plain_patch_does_not_build_unrelated_3d_art_to_cull_it() {
+    let mut doc = doc_with(Rect::new(20.0, 20.0, 80.0, 76.0), Color::BLACK, vec![("threeD.extrude", json!({"depth": 10}))]);
+    let plain = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(290.0, 10.0, 300.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    doc.insert(Some(doc.layers[0].id), usize::MAX, plain).unwrap();
+    let opts = RenderOptions::default();
+    let mut whole = Renderer::new();
+    whole.threads = 0;
+    whole.render(&doc, 350, 150, Affine::IDENTITY, &opts);
+    assert!(whole.stats.three_d_built > 0, "the fixture generates 3D art");
+    let mut scratch = Renderer::new();
+    scratch.threads = 0;
+    let patch = Affine::translate((-280.0, 0.0));
+    let result = scratch.render_plain_patch(&doc, 40, 30, patch, &opts);
+    assert_eq!(scratch.stats.three_d_built, 0, "fall back before rebuilding 3D art");
+    assert!(result.is_none());
+
+    let layer = doc.layers[0].id;
+    let art = doc.layers[0].children().unwrap()[0].clone();
+    doc.remove(art.id).unwrap();
+    let mut group = Node::group(doc.alloc_id(), vec![art.clone()]);
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.innerGlow".into(), params: json!({"blur": 4}), visible: true });
+    assert!(super::has_object_fx(&group), "this group uses the alternate bounds path");
+    let group = doc.insert(Some(layer), 0, group).unwrap();
+    assert!(scratch.render_plain_patch(&doc, 40, 30, patch, &opts).is_none(), "alternate group bounds also need the 3D child");
+    doc.remove(group).unwrap();
+
+    let mut template = Node::layer(doc.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(0));
+    if let vectorcraft_doc::NodeKind::Layer { template: flag, children, .. } = &mut template.kind {
+        *flag = true;
+        children.push(art.clone());
+    }
+    let template = doc.insert(Some(layer), 0, template).unwrap();
+    let hidden = RenderOptions { hide_templates: true, ..opts.clone() };
+    assert!(scratch.render_plain_patch(&doc, 40, 30, patch, &hidden).is_none(), "layer bounds conservatively include hidden templates");
+    assert_eq!(scratch.stats.three_d_built, 0);
+
+    doc.remove(template).unwrap();
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Solid".into(), art });
+    let instance = Node::new(doc.alloc_id(), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Solid".into(), xf: Affine::IDENTITY });
+    doc.insert(Some(layer), 0, instance).unwrap();
+    assert!(scratch.render_plain_patch(&doc, 40, 30, patch, &opts).is_none(), "a symbol's definition also needs 3D bounds");
+}
+
+#[test]
 fn a_drag_renders_raster_effects_within_the_drag_budget() {
     let effects = vec![("stylize.dropShadow", json!({"x": 4, "y": 3, "blur": 7, "opacity": 80})), ("texture.texturizer", json!({}))];
     let base = doc_with(Rect::new(20.0, 20.0, 80.0, 76.0), Color::rgb(0.9, 0.4, 0.1), effects);
@@ -1557,7 +1759,7 @@ fn a_drag_renders_raster_effects_within_the_drag_budget() {
     let dragged = r.render(&d, 1600, 1000, view, &drag).pixels;
     assert_eq!(r.stats.previewed, 2, "the shadow and the filtered content");
     assert_eq!(r.stats.moved, 2, "counted as moved: the frame after the drag renders them again");
-    assert!(r.pixel_fx.is_empty() && r.shadows.values().all(|e| e.stamp < r.stamp), "no raster kept");
+    assert!(r.pixel_fx.values().all(|e| e.moved) && r.shadows.values().all(|e| e.stamp < r.stamp), "only rasters marked moved kept");
     assert!(dragged != fresh, "at the drag's lower resolution");
     let after = r.render(&d, 1600, 1000, view, &still).pixels;
     assert_eq!((r.stats.previewed, r.stats.moved), (0, 0));
@@ -1579,6 +1781,137 @@ fn a_drag_renders_raster_effects_within_the_drag_budget() {
     assert_eq!((r.shadows.len(), r.stats.previewed), (kept, 1), "the scaled shadow");
     let after = r.render(&scaled, 1600, 1000, view, &still).pixels;
     assert!(after == threaded().render(&scaled, 1600, 1000, view, &still).pixels, "the frame after the drag");
+}
+
+/// At 6400% a Texturized 200 × 150 pt rectangle covers 12800 × 9600 px, past the pixel budget,
+/// so its raster is cropped to the view. A drag filters it once, and the drag's later frames
+/// move that raster with the object until the object leaves the raster's slack, also when the
+/// view shows an edge of the object, and until a pan shows what the raster does not cover.
+#[test]
+fn a_zoomed_drag_moves_the_cropped_raster_with_its_object() {
+    let base = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("texture.texturizer", json!({}))]);
+    let id = base.layers[0].children().unwrap()[0].id;
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let drag = RenderOptions { interacting: true, dragging: true, ..still.clone() };
+    // The rectangle moved by (`dx`, `dy`) device pixels.
+    let moved = |dx: f64, dy: f64| {
+        let mut d = base.clone();
+        d.node_mut(id).unwrap().transform(Affine::translate((dx / 64.0, dy / 64.0)), false);
+        d
+    };
+    // A still frame, then eight drag frames: the filters each ran.
+    let drag_through = |r: &mut Renderer, view: Affine| {
+        let _ = r.render(&base, 1600, 1000, view, &still);
+        (1..=8).fold(0, |n, i| {
+            let _ = r.render(&moved(20.0 * f64::from(i), 13.0 * f64::from(i)), 1600, 1000, view, &drag);
+            n + r.stats.previewed
+        })
+    };
+    // Centered on (290, 175), the view shows the rectangle's right edge.
+    let edge = Affine::translate((800.0, 500.0)) * Affine::scale(64.0) * Affine::translate((-290.0, -175.0));
+    assert_eq!(drag_through(&mut Renderer::new(), edge), 1, "with the object's edge in view");
+    let view = Affine::translate((800.0, 500.0)) * Affine::scale(64.0) * Affine::translate((-200.0, -175.0));
+    let mut panned = Renderer::new();
+    assert_eq!(drag_through(&mut panned, view), 1, "the first drag frame filters the content, and the next seven move its raster");
+    // The raster covers between 250 and 300 px around the view as it was when the drag began, and
+    // the rectangle moved 160 px to the right of where it was.
+    let held = moved(160.0, 104.0);
+    let _ = panned.render(&held, 1600, 1000, view, &drag);
+    assert_eq!(panned.stats.previewed, 0, "where the drag's last frame left it");
+    for dx in [40.0, 10.5] {
+        let _ = panned.render(&held, 1600, 1000, Affine::translate((dx, 0.0)) * view, &drag);
+        assert_eq!(panned.stats.previewed, 0, "a pan within the raster's margin draws the kept raster ({dx} px)");
+    }
+    let _ = panned.render(&held, 1600, 1000, Affine::translate((200.0, 0.0)) * view, &drag);
+    assert_eq!(panned.stats.previewed, 1, "a pan that shows what the moved raster does not cover filters the content again");
+    let live = RenderOptions { dragging: false, ..drag.clone() };
+    let pixels = panned.render(&held, 1600, 1000, view, &live).pixels;
+    assert!(pixels == Renderer::new().render(&held, 1600, 1000, view, &live).pixels, "an interaction without a drag");
+    let mut r = Renderer::new();
+    assert_eq!(drag_through(&mut r, view), 1);
+    let last = moved(1000.0, 0.0);
+    let _ = r.render(&last, 1600, 1000, view, &drag);
+    assert_eq!(r.stats.previewed, 1, "a move past the raster's slack filters the content again");
+    let after = r.render(&last, 1600, 1000, view, &still).pixels;
+    let mut fresh = Renderer::new();
+    assert!(after == fresh.render(&last, 1600, 1000, view, &still).pixels, "the frame after the drag");
+    let kept = r.pixel_fx.values().find(|e| e.node.is(last.node(id).unwrap()) && e.valid.is_none()).unwrap();
+    let fresh = fresh.pixel_fx.values().next().unwrap();
+    assert_eq!(
+        (kept.image.width(), kept.image.height()),
+        (fresh.image.width(), fresh.image.height()),
+        "the first still frame keeps the same crop as a fresh renderer"
+    );
+
+    // Only a narrow strip at the rectangle's right edge lies in view, so its crop fits the drag budget.
+    let strip = Affine::translate((300.0, 500.0)) * Affine::scale(64.0) * Affine::translate((-300.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&moved(20.0, 13.0), 1600, 1000, strip, &drag);
+    assert_eq!(r.stats.previewed, 0, "the narrow crop keeps full resolution");
+    assert_eq!(r.pixel_fx.values().filter(|e| e.valid.is_some()).count(), 1, "the drag keeps one cropped raster");
+    assert!(r.pixel_fx.values().any(|e| e.valid.is_some() && e.k == 1.0), "the kept raster uses scale 1");
+    let image = r.pixel_fx.values().find(|e| e.valid.is_some()).unwrap().image.clone();
+    for i in 2..=4 {
+        let _ = r.render(&moved(20.0 * f64::from(i), 13.0 * f64::from(i)), 1600, 1000, strip, &drag);
+        assert_eq!(r.stats.previewed, 0, "a later frame within the slack keeps full resolution");
+        assert_eq!(r.pixel_fx.values().filter(|e| e.valid.is_some()).count(), 1, "the drag keeps one cropped raster");
+        let kept = r.pixel_fx.values().find(|e| e.valid.is_some()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&image, &kept.image), "a later frame within the slack draws the kept raster");
+    }
+    // The crop grows past the drag budget while the visible content stays within the 255 px slack.
+    let _ = r.render(&moved(120.0, 13.0), 1600, 1000, strip, &drag);
+    assert_eq!(r.stats.previewed, 0, "crossing the drag budget draws the full-resolution raster");
+    let kept = r.pixel_fx.values().find(|e| e.valid.is_some()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&image, &kept.image), "crossing the drag budget draws the kept raster");
+}
+
+#[test]
+fn a_zoomed_drag_keeps_the_sampling_footprint_inside_the_valid_crop() {
+    let base = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("texture.texturizer", json!({}))]);
+    let id = base.layers[0].children().unwrap()[0].id;
+    let drag = RenderOptions { interacting: true, dragging: true, background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = Affine::translate((800.0, 500.0)) * Affine::scale(64.0) * Affine::translate((-200.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&base, 1600, 1000, view, &drag);
+    let kept = r.pixel_fx.values().find(|e| e.valid.is_some()).unwrap();
+    assert!(kept.k < 1.0, "the drag raster uses a lower resolution");
+    let valid = kept.valid.unwrap();
+    let at = view * kept.anchor;
+    let footprint = 1.0 + (1.0 / kept.k).ceil();
+    let gap = (1.0 + footprint) / 2.0;
+    let dx = -at.x - valid.x0 - gap;
+    let left = -(at.x + dx);
+    assert!(left - 1.0 > valid.x0, "the visible edge and placement rounding stay inside the valid crop");
+    assert!(left - footprint < valid.x0, "the sampling footprint reaches past the valid crop");
+    let mut moved = base.clone();
+    moved.node_mut(id).unwrap().transform(Affine::translate((dx / 64.0, 0.0)), false);
+    let _ = r.render(&moved, 1600, 1000, view, &drag);
+    assert_eq!(r.stats.previewed, 1, "the sampling footprint outside the valid crop filters the content again");
+}
+
+#[test]
+fn a_drag_glow_fallback_cannot_be_spliced_into_a_still_frame() {
+    let doc = doc_with(
+        Rect::new(20.0, 20.0, 40.0, 40.0),
+        Color::BLACK,
+        vec![
+            ("stylize.outerGlow", json!({"blur": 1.3, "color": "#ff0000", "opacity": 100, "mode": "normal"})),
+            ("stylize.outerGlow", json!({"blur": 1.0, "color": "#0000ff", "opacity": 100, "mode": "normal"})),
+        ],
+    );
+    let view = Affine::translate((600.0, 600.0)) * Affine::scale(40.0) * Affine::translate((-30.0, -30.0));
+    let mut still = Renderer::new();
+    still.threads = 2;
+    let still_pixels = still.render(&doc, 1200, 1200, view, &RenderOptions::default()).pixels;
+    assert_eq!(still.stats.view_sized, 0, "the still frame draws both whole rasters");
+
+    let mut drag = Renderer::new();
+    drag.threads = 2;
+    let opts = RenderOptions { interacting: true, dragging: true, ..Default::default() };
+    let drag_pixels = drag.render(&doc, 1200, 1200, view, &opts).pixels;
+    assert_eq!(drag.stats.previewed, 0, "the fallback filter fits the drag budget without downsampling");
+    assert!(drag_pixels != still_pixels, "a glow over the first glow differs from the fallback filter");
+    assert!(drag.stats.view_sized > 0, "the fallback must replace the whole frame");
 }
 
 /// While interacting, a group holding a symbol instance whose art lies outside the 20 × 20
@@ -1787,7 +2120,7 @@ fn rasters_made_over_moved_rasters_count_as_moved() {
 /// Reproduce #1257's moving, filtered rectangle: the first frame renders as before a drag,
 /// and the next eight render as the canvas renders a drag's frames (`interacting`). Then the
 /// eighth position renders as the canvas renders the frame after the drag, and that frame
-/// renders once more with every raster cached.
+/// renders once more with every raster cached. Both draw what a fresh renderer draws.
 /// Run with `cargo test -p vectorcraft-render texture_drag_perf -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual timing probe; wall-clock performance depends on machine load"]
@@ -1825,10 +2158,12 @@ fn texture_drag_perf() {
         }
         let mut time = |o: &RenderOptions| {
             let start = std::time::Instant::now();
-            std::hint::black_box(r.render(&doc, 1800, 1500, view, o));
-            start.elapsed().as_secs_f64() * 1000.0
+            let image = r.render(&doc, 1800, 1500, view, o);
+            (start.elapsed().as_secs_f64() * 1000.0, image.pixels)
         };
-        let (after, again) = (time(&opts), time(&opts));
+        let ((after, after_px), (again, again_px)) = (time(&opts), time(&opts));
+        let fresh = Renderer::new().render(&doc, 1800, 1500, view, &opts).pixels;
+        assert!(after_px == fresh && again_px == fresh, "{effect}: the frame after the drag draws what a fresh renderer draws");
         ms.sort_by(f64::total_cmp);
         println!(
             "{effect}: moved CMYK rounded rectangle at 190.07%, DPI 1.5, 1800x1500: median {:.2} ms; samples {ms:?}; the frame after the drag {after:.2} ms, that frame again {again:.2} ms",
@@ -1841,7 +2176,7 @@ fn texture_drag_perf() {
 /// view centered on the rectangle: the first frame renders as before a drag, and the next eight
 /// render as a drag's frames, once with `interacting` alone and once with `dragging` as well (as
 /// the canvas renders them). Then the eighth position renders as the canvas renders the frame
-/// after the drag. The hashes of that frame and of a fresh renderer's frame compare builds.
+/// after the drag, which draws what a fresh renderer draws.
 /// Run with `cargo test -p vectorcraft-render zoomed_drag_perf -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual timing probe; wall-clock performance depends on machine load"]
@@ -1851,12 +2186,6 @@ fn zoomed_drag_perf() {
         ("Gaussian Blur 8 pt", vec![("blur.gaussian", json!({"radius": 8}))]),
         ("Drop Shadow and Craquelure", vec![("stylize.dropShadow", json!({"blur": 7})), ("texture.craquelure", json!({}))]),
     ];
-    let hash = |px: &[u8]| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::hash::DefaultHasher::new();
-        px.hash(&mut h);
-        h.finish()
-    };
     for (name, effects) in sets {
         for zoom in [1.0, 4.0, 16.0, 64.0] {
             let base = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), effects.clone());
@@ -1883,15 +2212,14 @@ fn zoomed_drag_perf() {
                 let still = r.render(&doc, 2560, 1440, view, &opts);
                 let after = start.elapsed().as_secs_f64() * 1000.0;
                 let fresh = Renderer::new().render(&doc, 2560, 1440, view, &opts);
+                assert!(still.pixels == fresh.pixels, "{name} at {zoom}x, dragging {dragging}: the frame after the drag");
                 ms.sort_by(f64::total_cmp);
                 println!(
-                    "{name} at {:.0}%, dragging {dragging}: drag frames median {:.1} ms (min {:.1}, max {:.1}), {previewed} previewed; the frame after the drag {after:.1} ms; hashes {:016x} {:016x}",
+                    "{name} at {:.0}%, dragging {dragging}: drag frames median {:.1} ms (min {:.1}, max {:.1}), {previewed} previewed; the frame after the drag {after:.1} ms",
                     zoom * 100.0,
                     (ms[3] + ms[4]) * 0.5,
                     ms[0],
                     ms[7],
-                    hash(&still.pixels),
-                    hash(&fresh.pixels)
                 );
             }
         }
@@ -2025,4 +2353,63 @@ fn a_3d_effect_that_builds_nothing_draws_the_item_as_without_it() {
             assert!(past > 0, "{what}: drawn past the object");
         }
     }
+}
+
+/// Geometry effects work from the object's bounds, lone anchors included, as the selection's box
+/// and Expand Appearance measure them: a Transform effect that scales a 10 pt line with a lone
+/// anchor at (100, 50) by 200% scales it about (50, 25), the center of the box that holds the
+/// anchor, and a path of one anchor stays where it is.
+#[test]
+fn geometry_effects_work_from_bounds_that_hold_lone_anchors() {
+    use vectorcraft_geom::{PathData, PathEl, SubPath};
+    let scale = Effect { id: "distort.transform".into(), params: json!({"scaleH": 200, "scaleV": 200}), visible: true };
+    let line = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false);
+    let lone = SubPath::polyline(&[Point::new(100.0, 50.0)], false);
+    let d = Document::new(200.0, 200.0);
+    for (path, first) in [(PathData::new(vec![line, lone.clone()]), Point::new(-50.0, -25.0)), (PathData::single(lone), Point::new(100.0, 50.0))] {
+        let mut n = Node::path(vectorcraft_doc::NodeId(1), path.clone(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        n.appearance.effects.push(scale.clone());
+        let bp = super::bounds::node_bezpath(&n).unwrap_or_default();
+        let want = crate::effects::apply_geometry(std::slice::from_ref(&scale), &path, path.bounds().unwrap_or_default()).to_bezpath();
+        let drawn = super::bounds::effected_path(&d, &n, &bp);
+        let (carried, _) = super::bounds::effected_path_carrying(&d, &n, &bp);
+        for g in [&drawn, &carried] {
+            assert_eq!(g, &want, "{path:?}");
+            let Some(PathEl::MoveTo(p)) = g.elements().first() else { panic!("{g:?} starts with no point") };
+            assert!((p.x - first.x).abs() < 1e-9 && (p.y - first.y).abs() < 1e-9, "{path:?} starts at {p:?}, not {first:?}");
+        }
+    }
+}
+
+#[test]
+fn rendered_art_follows_document_raster_resolution() {
+    let mut d = Document::new(200.0, 200.0);
+    d.raster_effects_ppi = 36.0;
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(50.0, 50.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    n.appearance.effects.push(crate::effects::new_effect("threeD.extrude", &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    let n = Arc::new(n);
+    let mut renderer = Renderer::new();
+    // The width of the art's image, counted only when the image carries its pixels.
+    let image_width = |art: &Node| {
+        let mut width = 0;
+        art.walk(&mut |n| {
+            if let vectorcraft_doc::NodeKind::Image(image) = &n.kind {
+                assert!(image.pixels.is_some(), "the rendered image has no pixels");
+                width = image.width;
+            }
+        });
+        width
+    };
+    let before = renderer.fx_art(&d.symbol_boxes(), &n, true);
+    d.raster_effects_ppi = 144.0;
+    renderer.stamp += 1;
+    let measured = renderer.measured_fx_art(&d.symbol_boxes(), &n);
+    let after = renderer.fx_art(&d.symbol_boxes(), &n, true);
+    assert!(image_width(&before) > 0);
+    assert!(image_width(&after) > image_width(&before));
+    assert!(Arc::ptr_eq(&measured, &after));
 }

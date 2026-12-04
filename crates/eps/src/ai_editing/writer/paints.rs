@@ -3,17 +3,16 @@
 
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::hash::{Hash, Hasher};
 
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{AppearanceItem, FillLayer, PatternDef, StrokeLayer, TileType};
-use vectorcraft_effects::stroke;
 use vectorcraft_geom::{Affine, BezPath, Rect, Shape, Vec2};
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
+use crate::gradient_key::gradient_key;
 use crate::ps;
 
 pub(in crate::ai_editing) const GRADIENTS: &str =
@@ -62,27 +61,6 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
     #[cfg(test)]
     GRADIENT_COMPARISONS.with(|c| c.set(c.get() + 1));
     a == b
-}
-
-/// A key of `g` for [`GradientDefs`]: the same gradients have the same key (each number by its
-/// bits, with -0 as 0); different gradients may share one.
-fn gradient_key(g: &Gradient) -> u64 {
-    let bits = |x: f32| if x == 0.0 { 0 } else { x.to_bits() };
-    let mut h = std::hash::DefaultHasher::new();
-    std::mem::discriminant(&g.kind).hash(&mut h);
-    std::mem::discriminant(&g.method).hash(&mut h);
-    (g.dither, g.spread, g.repeats, g.stops.len()).hash(&mut h);
-    for s in &g.stops {
-        let (model, c) = match s.color {
-            Color::Rgb { r, g, b } => (0u8, [r, g, b, 0.0]),
-            Color::Cmyk { c, m, y, k } => (1, [c, m, y, k]),
-            Color::Gray { k } => (2, [k, 0.0, 0.0, 0.0]),
-            Color::Lab { l, a, b } => (3, [l, a, b, 0.0]),
-        };
-        (model, c.map(bits), [s.offset, s.opacity, s.midpoint, s.tint].map(bits)).hash(&mut h);
-        (&s.swatch, s.plates.map(|p| p.map(bits))).hash(&mut h);
-    }
-    h.finish()
 }
 
 /// The gradient definitions, in the order they are first used, found by name and by gradient
@@ -388,7 +366,7 @@ impl Writer<'_> {
     /// Does a plain line of `s`'s paint draw it ([`Self::direct`], and the line style operators can
     /// write it)?
     pub(super) fn direct_stroke(&self, s: &StrokeLayer) -> bool {
-        self.direct(&s.paint) && stroke::is_plain(s)
+        self.direct(&s.paint) && crate::ai_ops::plain_stroke(s)
     }
 
     /// `n`'s paint `items` as one path object paints: no paint, a fill, a plain line, or both, the

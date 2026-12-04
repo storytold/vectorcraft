@@ -1,0 +1,278 @@
+//! DWG drawings, read as DXF: `craft_dwg` converts the bytes and the DXF reader reads the result.
+//!
+//! The conversion runs in a child process once the program has called [`use_own_worker`] (and
+//! [`serve_if_asked`] first thing in `main`), so a damaged file that makes the DWG reader abort
+//! ends that process, not VectorCraft. Without a worker the conversion is refused, unless
+//! [`allow_in_process`] was called (tests). Web builds answer that DWG can't be read there.
+
+use std::hash::BuildHasher;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use web_time::Instant;
+
+pub use craft_dwg::{WORKER_ARG, allow_in_process, use_own_worker};
+
+/// The worker argument after [`WORKER_ARG`] that gives its deadline in milliseconds since the UNIX epoch
+/// ([`use_own_worker_for`]).
+const WORKER_UNTIL_ARG: &str = "--dwg-worker-until";
+
+/// Serve one conversion and return the exit code if this process was started as a worker. A
+/// worker started by [`use_own_worker_for`] exits with code 1 once its time is up, wherever the
+/// conversion is.
+pub fn serve_if_asked() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != WORKER_ARG {
+        return None;
+    }
+    if args.next().is_some_and(|a| a == WORKER_UNTIL_ARG)
+        && let Some(millis) = args.next().and_then(|s| s.to_str()?.parse::<u64>().ok())
+        && let Some(until) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(millis))
+    {
+        if until <= std::time::SystemTime::now() {
+            return Some(1);
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(until.duration_since(std::time::SystemTime::now()).unwrap_or_default());
+            std::process::exit(1);
+        });
+    }
+    craft_dwg::serve_if_asked()
+}
+
+/// [`use_own_worker`], each worker exiting once `limit` from this call is up (a deadline passed to it
+/// in milliseconds since the UNIX epoch), however late it starts, so a program that ends after
+/// `limit` leaves no conversion running. If this program's path can't be found, or the deadline
+/// can't be written, the worker setting does not change. Web builds have no worker.
+pub fn use_own_worker_for(limit: std::time::Duration) {
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    if let Ok(program) = std::env::current_exe()
+        && let Some(until) = std::time::SystemTime::now().checked_add(limit).and_then(|until| until.duration_since(std::time::UNIX_EPOCH).ok())
+        && let Ok(millis) = u64::try_from(until.as_millis())
+    {
+        craft_dwg::worker::use_worker(program, vec![WORKER_ARG.into(), WORKER_UNTIL_ARG.into(), millis.to_string().into()]);
+    }
+    #[cfg(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64")))]
+    let _ = limit;
+}
+
+/// The largest DXF rendition kept for the next read of the same drawing (128 MiB).
+const MAX_KEPT: usize = 128 << 20;
+
+/// Is `bytes` a DWG drawing (an `AC10nn` version code first)?
+pub fn is_dwg(bytes: &[u8]) -> bool {
+    craft_dwg::is_dwg(bytes)
+}
+
+/// A DWG drawing as DXF bytes, and what the conversion left out.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Converted {
+    pub dxf: Vec<u8>,
+    pub notes: Vec<String>,
+}
+
+type Outcome = Result<Arc<Converted>, String>;
+
+/// The outcome of the last drawing converted, by a hash of its bytes and its length, and the
+/// conversions a [`Held`] keeps. Open reads a drawing's layouts, draws a preview of each in its
+/// dialog and then opens it, and each of those reads the same file; a file the conversion refused
+/// (or whose worker stopped) is refused again without another conversion for [`FAILURE_KEPT`],
+/// after which the next read converts it again.
+#[derive(Default)]
+struct Kept {
+    hasher: std::collections::hash_map::RandomState,
+    /// The last outcome, by key, and when it was kept.
+    last: Option<((u64, usize), Outcome, Instant)>,
+    /// The conversions handed out by [`hold`], while a [`Held`] for each exists.
+    held: Vec<((u64, usize), Weak<Converted>)>,
+}
+
+impl Kept {
+    fn key(&self, bytes: &[u8]) -> (u64, usize) {
+        (self.hasher.hash_one(bytes), bytes.len())
+    }
+
+    fn get(&self, key: (u64, usize), now: Instant) -> Option<Outcome> {
+        let fresh = |outcome: &Outcome, at: &Instant| outcome.is_ok() || now.saturating_duration_since(*at) < FAILURE_KEPT;
+        if let Some((_, outcome, _)) = self.last.as_ref().filter(|(k, outcome, at)| *k == key && fresh(outcome, at)) {
+            return Some(outcome.clone());
+        }
+        self.held.iter().filter(|(k, _)| *k == key).find_map(|(_, c)| c.upgrade()).map(Ok)
+    }
+
+    fn hold(&mut self, key: (u64, usize), converted: &Arc<Converted>) {
+        self.held.retain(|(_, c)| c.strong_count() > 0);
+        self.held.push((key, Arc::downgrade(converted)));
+    }
+
+    fn keep(&mut self, key: (u64, usize), outcome: &Outcome, now: Instant) {
+        if outcome.as_ref().is_ok_and(|c| c.dxf.len() > MAX_KEPT) {
+            self.last = None;
+        } else {
+            self.last = Some((key, outcome.clone(), now));
+        }
+    }
+}
+
+/// How long a failed conversion is returned again for the same bytes. A worker can fail for a
+/// passing cause (memory, its deadline, a failed start), so a later read converts the drawing again.
+const FAILURE_KEPT: Duration = Duration::from_secs(10);
+
+/// The conversion of `bytes` that `kept` holds, else `convert`'s, which `kept` then holds. The
+/// lock is not held while `convert` runs, so another drawing can be converted at the same time.
+fn through(kept: &Mutex<Kept>, bytes: &[u8], convert: impl FnOnce(&[u8]) -> Result<Converted, String>) -> Outcome {
+    through_at(kept, bytes, &Instant::now, convert)
+}
+
+/// [`through`] with the time read from `now`; an outcome is kept from when `convert` returned.
+fn through_at(kept: &Mutex<Kept>, bytes: &[u8], now: &dyn Fn() -> Instant, convert: impl FnOnce(&[u8]) -> Result<Converted, String>) -> Outcome {
+    let key = {
+        let kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = kept.key(bytes);
+        if let Some(outcome) = kept.get(key, now()) {
+            return outcome;
+        }
+        key
+    };
+    let outcome = convert(bytes).map(Arc::new);
+    kept.lock().unwrap_or_else(PoisonError::into_inner).keep(key, &outcome, now());
+    outcome
+}
+
+/// [`through`], and the conversion stays where `kept` finds it while the [`Held`] lasts.
+fn hold_in(kept: &Mutex<Kept>, bytes: &[u8], convert: impl FnOnce(&[u8]) -> Result<Converted, String>) -> Result<Held, String> {
+    let converted = through(kept, bytes, convert)?;
+    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = kept.key(bytes);
+    kept.hold(key, &converted);
+    Ok(Held { _converted: converted })
+}
+
+static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
+
+/// `bytes` (a DWG drawing) as DXF, within craft-dwg's default limits (512 MiB of DWG, 1 GiB of DXF).
+pub(crate) fn to_dxf(bytes: &[u8]) -> Outcome {
+    through(&KEPT, bytes, convert)
+}
+
+/// A DWG drawing's conversion, kept for every read of the same bytes ([`crate::info`],
+/// [`crate::import`]) while this value exists, whatever other drawings are converted meanwhile and
+/// however large its DXF is.
+#[derive(Debug, Clone)]
+pub struct Held {
+    _converted: Arc<Converted>,
+}
+
+/// Convert `bytes` (a DWG drawing), or take the conversion already kept, and keep it while the
+/// returned [`Held`] exists → the conversion's error when it fails.
+pub fn hold(bytes: &[u8]) -> Result<Held, String> {
+    hold_in(&KEPT, bytes, convert)
+}
+
+fn convert(bytes: &[u8]) -> Result<Converted, String> {
+    let (dxf, notes) = craft_dwg::decode(bytes, craft_dwg::Limits::DEFAULT).map_err(|e| worded(&e))?;
+    Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect() })
+}
+
+/// craft-dwg's message or note in VectorCraft's words: VectorCraft opens a DWG and never saves one.
+fn worded(message: &str) -> String {
+    message
+        .replace("accepted by this bridge", "VectorCraft opens")
+        .replace("types this bridge can't preserve", "types VectorCraft can't read")
+        .replace("; saving over the original file would lose them", "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counting<'a>(calls: &'a std::cell::Cell<usize>, dxf: &'a [u8]) -> impl FnOnce(&[u8]) -> Result<Converted, String> + 'a {
+        move |_| {
+            calls.set(calls.get() + 1);
+            Ok(Converted { dxf: dxf.to_vec(), notes: vec![] })
+        }
+    }
+
+    #[test]
+    fn the_same_drawing_is_converted_once_and_another_drawing_again() {
+        let kept = Mutex::new(Kept::default());
+        let calls = std::cell::Cell::new(0);
+        let a = through(&kept, b"AC1015 one", counting(&calls, b"0\nEOF\n")).unwrap();
+        let again = through(&kept, b"AC1015 one", counting(&calls, b"other")).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(again.dxf, a.dxf);
+        through(&kept, b"AC1015 two", counting(&calls, b"0\nEOF\n")).unwrap();
+        assert_eq!(calls.get(), 2);
+        // The first drawing is no longer held.
+        through(&kept, b"AC1015 one", counting(&calls, b"0\nEOF\n")).unwrap();
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_refused_file_is_refused_again_without_converting_and_an_oversized_rendition_is_not_kept() {
+        let kept = Mutex::new(Kept::default());
+        let calls = std::cell::Cell::new(0);
+        let start = Instant::now();
+        let at_start = move || start;
+        assert_eq!(through_at(&kept, b"AC1015 bad", &at_start, |_| Err("DWG: no".to_string())).unwrap_err(), "DWG: no");
+        let again = through_at(&kept, b"AC1015 bad", &at_start, counting(&calls, b"0\nEOF\n"));
+        assert_eq!((again.unwrap_err().as_str(), calls.get()), ("DWG: no", 0));
+        let big = vec![b' '; MAX_KEPT + 1];
+        through(&kept, b"AC1015 big", counting(&calls, &big)).unwrap();
+        through(&kept, b"AC1015 big", counting(&calls, &big)).unwrap();
+        assert_eq!(calls.get(), 2, "a rendition over MAX_KEPT is converted again");
+    }
+
+    #[test]
+    fn a_failed_conversion_is_tried_again_once_its_time_is_up() {
+        let kept = Mutex::new(Kept::default());
+        let calls = std::cell::Cell::new(0);
+        let clock = std::cell::Cell::new(Instant::now());
+        let now = || clock.get();
+        // The worker fails after running for longer than FAILURE_KEPT: the failure is kept from then.
+        let slow_failure = |_: &[u8]| {
+            clock.set(clock.get() + FAILURE_KEPT * 2);
+            Err("DWG: stopped".to_string())
+        };
+        assert!(through_at(&kept, b"AC1015 bad", &now, slow_failure).is_err());
+        clock.set(clock.get() + FAILURE_KEPT / 2);
+        let within = through_at(&kept, b"AC1015 bad", &now, counting(&calls, b"0\nEOF\n"));
+        assert_eq!((within.unwrap_err().as_str(), calls.get()), ("DWG: stopped", 0));
+        clock.set(clock.get() + FAILURE_KEPT / 2);
+        let later = through_at(&kept, b"AC1015 bad", &now, counting(&calls, b"0\nEOF\n"));
+        assert_eq!((later.unwrap().dxf.as_slice(), calls.get()), (b"0\nEOF\n".as_slice(), 1));
+        // A conversion that worked is kept whatever the time.
+        clock.set(clock.get() + FAILURE_KEPT * 100);
+        through_at(&kept, b"AC1015 bad", &now, counting(&calls, b"other")).unwrap();
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_held_drawing_is_not_converted_again_until_its_hold_is_dropped() {
+        let kept = Mutex::new(Kept::default());
+        let calls = std::cell::Cell::new(0);
+        let big = vec![b' '; MAX_KEPT + 1];
+        let one = hold_in(&kept, b"AC1015 one", counting(&calls, b"0\nEOF\n")).unwrap();
+        let large = hold_in(&kept, b"AC1015 big", counting(&calls, &big)).unwrap();
+        through(&kept, b"AC1015 two", counting(&calls, b"0\nEOF\n")).unwrap();
+        assert_eq!(calls.get(), 3);
+        // Another drawing converted since, and a rendition over MAX_KEPT, are still found.
+        through(&kept, b"AC1015 one", counting(&calls, b"other")).unwrap();
+        assert_eq!(through(&kept, b"AC1015 big", counting(&calls, b"other")).unwrap().dxf.len(), big.len());
+        assert_eq!(calls.get(), 3);
+        drop((one, large));
+        through(&kept, b"AC1015 one", counting(&calls, b"0\nEOF\n")).unwrap();
+        through(&kept, b"AC1015 big", counting(&calls, &big)).unwrap();
+        assert_eq!(calls.get(), 5, "a dropped hold no longer keeps its conversion");
+        let refused = hold_in(&kept, b"AC1015 bad", |_| Err("DWG: no".to_string()));
+        assert_eq!(refused.unwrap_err(), "DWG: no");
+    }
+
+    #[test]
+    fn messages_name_what_vectorcraft_does() {
+        let m = worded("DWG: the file is 9.9 MB, larger than the 1.0 MB accepted by this bridge");
+        assert_eq!(m, "DWG: the file is 9.9 MB, larger than the 1.0 MB VectorCraft opens");
+        let n = worded("DWG: 2 objects of types this bridge can't preserve were left out (X × 2); saving over the original file would lose them");
+        assert_eq!(n, "DWG: 2 objects of types VectorCraft can't read were left out (X × 2)");
+    }
+}

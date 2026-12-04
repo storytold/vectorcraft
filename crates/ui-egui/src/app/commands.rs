@@ -1,5 +1,7 @@
+use serde_json::Value;
+
 use super::fonts::MAX_RECENT_FONTS;
-use super::{Value, VectorcraftApp, canvas, dialogs, fileio, io, menus, panels, picks, toolbar};
+use super::{VectorcraftApp, canvas, dialogs, fileio, io, menus, panels};
 use crate::placing;
 use crate::state::ReplaceFontWarning;
 
@@ -73,19 +75,31 @@ fn substitute_warnings_follow_current_font_inventory() {
 impl VectorcraftApp {
     /// Run a UI or engine command by id. The single entry point for every frontend path.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // A plug-in run that holds the documents (the web's worker runs of a filter that calls
+        // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
+        if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
+            return Err(vectorcraft_engine::EngineError::PluginBusy.to_string());
+        }
+        // On the web a plug-in command runs in a worker ([`crate::plugin_runs`]).
+        if crate::plugin_runs::routes(self, id) {
+            return crate::plugin_runs::start_command(self, id, params);
+        }
         self.beacon.command(id);
         let touch_workspace = self.session.prefs.touch_workspace;
-        // A file dialog it shows off the UI thread runs it again with the path picked.
-        let result = if self.picks.is_entry_free() {
-            let entry = picks::Entry::Command(id.to_string(), params.clone());
-            picks::as_entry(self, move || entry, |app| app.run_now(id, params))
-        } else {
-            self.run_now(id, params)
-        };
+        // A `prefs.reset` that ran straight on the session applies before this command can switch workspaces.
+        crate::prefs_dialog::apply_prefs_resets(self);
+        let result = self.run_now(id, params);
+        crate::prefs_dialog::apply_prefs_resets(self);
         if id == "prefs.import" && result.is_ok() {
             crate::prefs_dialog::imported(self, touch_workspace);
         }
+        if let Ok(r) = &result {
+            crate::plugin_runs::show_notice(self, id, r);
+        }
         placing::settle_swatch_paste(self);
+        for (uid, from, to) in self.session.take_swatch_renames() {
+            dialogs::gradient_stop::follow_swatch_rename(self, uid, &from, &to);
+        }
         result
     }
 
@@ -118,11 +132,12 @@ impl VectorcraftApp {
     /// document without artboards they get neither.
     fn add_active_artboard(&self, id: &str, params: &mut Value) {
         let paste = matches!(id, "edit.pasteInPlace" | "edit.pasteInFront" | "edit.pasteInBack");
+        let clipboard_command = paste || matches!(id, "edit.copy" | "edit.cut");
         if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || id == "command.batch")
             && params.get("artboard").is_none()
             && !(paste && params.get("artboards").is_some())
             && self.view().is_some()
-            && let Some(n) = self.session.active().map(|d| d.doc.artboards.len()).filter(|n| *n > 0 || !paste)
+            && let Some(n) = self.session.active().map(|d| d.doc.artboards.len()).filter(|n| *n > 0 || !clipboard_command)
             && let Some(p) = params.as_object_mut()
         {
             let picked = panels::artboards::picked(self, n);
@@ -134,9 +149,8 @@ impl VectorcraftApp {
         }
     }
 
-    /// [`Self::run`] it, inside what asks for file dialogs.
+    /// [`Self::run`]'s work.
     fn run_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        crate::state::sync_zoom_stops_display_print_size(self.session.prefs.display_print_size);
         self.run_count = self.run_count.wrapping_add(1);
         // In debug builds the app's own calls are held to the params descriptions too (#1442): a
         // panel passing a key its command doesn't read shows up in the tests. Saved steps aren't
@@ -156,6 +170,8 @@ impl VectorcraftApp {
         }
         let mut params = params;
         self.add_active_artboard(id, &mut params);
+        // A script's `app.doScript` plays the Actions panel's actions.
+        panels::actions::add_script_actions(self, id, &mut params);
         // Edit Symbol from the Symbols panel in a document without artboards centers the symbol's
         // art in the view, whose center the app passes as `viewCenter`, to a batch's symbol.edit
         // steps too.
@@ -238,31 +254,18 @@ impl VectorcraftApp {
             self.ui.status = e.clone();
             return Err(e);
         }
-        // A command that changes the edited text is an application edit (undo, a panel or menu
-        // edit, a control request). Capture the bounded committed context around it so `Other`
-        // dominates the frame even if an IME receipt follows. Selection/view commands that leave
-        // the committed text and caret unchanged record nothing.
-        let ime_view = self.view_info();
-        let ime_target = crate::ime::target(&mut self.session, ime_view);
-        let ime_before = crate::ime::stamp(&mut self.session, ime_view);
-        let cursor_settings = (self.session.caps_lock, self.session.prefs.use_precise_cursors);
         let spot_base = panels::color_guide::before_command(self);
-        let r = self.session.execute(id, &params).map_err(|e| e.to_string());
+        let plugins_before = dialogs::plugin::before_command();
+        let r = crate::print::execute_listing_printers(self, id, &params);
         let r = panels::actions::after_recorded_command(self, r);
-        if r.is_ok() && cursor_settings != (self.session.caps_lock, self.session.prefs.use_precise_cursors) {
-            self.canvas.hover_cursor = None;
-        }
-        if r.is_ok()
-            && let Some(ctx) = self.ui_ctx.clone()
-        {
-            crate::ime::note_application_edit(self, &ctx, ime_view, ime_target, ime_before);
-        }
         if r.is_ok()
             && let Some(op) = completed_pathfinder_operation(id, &params)
         {
             self.last_pathfinder = Some(op.to_string());
         }
-        let copied = r.is_ok() && self.publish_copy(id);
+        // A filter plug-in run becomes Object › Plug-ins › Apply Last Filter.
+        dialogs::plugin::after_command(self, id, &params, &r, plugins_before);
+        let copied = r.as_ref().is_ok_and(|v| self.publish_copy(id, v));
         self.sync_views();
         self.refresh_replace_font_warning(false);
         // File › Revert replaces the document in its tab, keeps the tab's view and starts the tool afresh.
@@ -275,10 +278,10 @@ impl VectorcraftApp {
                 }
                 // A renamed spot color swatch stays the Color Guide's base; a deleted one ends the link.
                 panels::color_guide::after_command(self, id, &params, v, spot_base);
-                // A renamed color group stays selected in the Swatches panel.
-                if let Some(ctx) = self.ui_ctx.clone() {
-                    panels::swatches::after_command(&ctx, id, &params, v);
-                }
+                // A renamed color group stays selected in the Swatches panel, and the rows dragged
+                // from its list are checked against what the command left.
+                panels::swatches::after_command(self, id, &params, v);
+                panels::swatches::follow_drag(self);
                 if id == "file.new" {
                     self.status("");
                     // New Document's Pixel preview mode (Overprint Preview is the engine's).
@@ -328,10 +331,11 @@ impl VectorcraftApp {
         r
     }
 
-    /// After a Copy or Cut `id` that ran: offer what it copied to other apps
-    /// ([`Self::publish_clipboard`]) → whether `id` is one.
-    fn publish_copy(&mut self, id: &str) -> bool {
-        let copy = matches!(id, "edit.copy" | "edit.cut" | "artboard.copy" | "artboard.cut");
+    /// After a Copy or Cut `id` that ran, or a script run to its end (`reply` without `running`)
+    /// that reports `copied`: offer what it copied to other apps ([`Self::publish_clipboard`]) →
+    /// whether it did.
+    fn publish_copy(&mut self, id: &str, reply: &Value) -> bool {
+        let copy = matches!(id, "edit.copy" | "edit.cut" | "artboard.copy" | "artboard.cut") || (id == "script.run" && reply["copied"] == true);
         if copy {
             self.publish_clipboard(matches!(id, "edit.cut" | "artboard.cut"));
         }
@@ -464,7 +468,7 @@ impl VectorcraftApp {
     /// stays as it was.
     pub(crate) fn try_select_tool(&mut self, id: &str) -> Result<(), String> {
         let back = self.ui.brush_key_color_pick.as_ref().map(|pick| pick.back.clone());
-        crate::dialogs::cancel_brush_key_color(self, false);
+        crate::dialogs::brush_art_options::end_key_color_pick(self, false);
         // The tip of a pen whose eraser end selected the Eraser doesn't undo this choice, and
         // neither does letting go of a held tool shortcut.
         self.pen_end.forget_tool();
@@ -521,7 +525,6 @@ impl VectorcraftApp {
         {
             panels::artboards::select(self, panels::artboards::selected(self, n));
         }
-        self.ui.flyout = None;
         switched?;
         crate::panels::image_trace::cancel_ignore_sampler(self, false);
         if let Some(g) = vectorcraft_tools::catalog::group_of(id)
@@ -529,7 +532,6 @@ impl VectorcraftApp {
         {
             *slot = id.to_string();
         }
-        toolbar::remember(self, id);
         Ok(())
     }
 

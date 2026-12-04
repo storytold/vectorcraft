@@ -256,6 +256,11 @@ struct RasterOptions {
     dither: Option<String>,
     dither_amount: Option<u8>,
     transparency: Option<bool>,
+    /// GIF and PNG-8 with `transparency`: none, diffusion, pattern or noise, read by
+    /// [`RasterOptions::transparency_dither`] (other formats do not check it).
+    transparency_dither: Option<Value>,
+    /// The diffusion transparency dither's strength, 0–100, read as `transparency_dither` is.
+    transparency_dither_amount: Option<Value>,
     matte: Option<Value>,
     lossless: Option<bool>,
     lzw: Option<bool>,
@@ -293,6 +298,26 @@ impl RasterOptions {
                 .map(Some)
                 .ok_or_else(|| bad(C, format!("quality must be a whole number from 0 to 100, not {v}"))),
         }
+    }
+
+    /// GIF and PNG-8: `transparencyDither` (absent: none, which cuts at half opacity, not
+    /// `Dither`'s own default) and `transparencyDitherAmount` (0–100, default 100), or an error.
+    fn transparency_dither(&self) -> Result<(Dither, u8)> {
+        const IDS: &str = "none, diffusion, pattern or noise";
+        let method = match &self.transparency_dither {
+            None | Some(Value::Null) => PaletteOptions::default().transparency_dither,
+            Some(Value::String(s)) => parse(Some(s), Dither::from_id, "transparencyDither", IDS)?,
+            Some(v) => return Err(bad(C, format!("transparencyDither must be {IDS}, not {v}"))),
+        };
+        let amount = match &self.transparency_dither_amount {
+            None | Some(Value::Null) => 100,
+            Some(v) => v
+                .as_u64()
+                .filter(|n| *n <= 100)
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| bad(C, format!("transparencyDitherAmount must be a whole number from 0 to 100, not {v}")))?,
+        };
+        Ok((method, amount))
     }
 
     /// The pixel size each file is scaled to: `width`, else `height`; `None` when neither is set.
@@ -348,6 +373,7 @@ impl RasterOptions {
                     Some(v) => background(v).map_err(|e| bad(C, format!("matte: {e}")))?,
                     None => Some([255; 3]),
                 },
+                ..PaletteOptions::default()
             },
             tiff: TiffOptions {
                 color_model,
@@ -1043,7 +1069,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
     }
     // Formats that draw type: missing fonts come out in the fallback font (PDF and SVG say so
     // themselves: SVG only when it outlines or embeds fonts).
-    if (f.raster || matches!(f.id, "eps" | "emf" | "wmf" | "hpgl"))
+    if (f.raster || matches!(f.id, "eps" | "emf" | "wmf" | "hpgl" | "cmx"))
         && let Some(w) = crate::cmd::fonts::substitution_warning(doc)
     {
         enc.warnings.push(w);
@@ -1084,7 +1110,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
     let n = doc.artboards.len();
     // SVG reads its own `useArtboards` (an SVG option).
-    let use_artboards = if f.raster || matches!(f.id, "pdf" | "ai" | "dxf" | "emf" | "wmf" | "hpgl") { use_artboards(C, p)? } else { None };
+    let use_artboards = if f.raster || matches!(f.id, "pdf" | "ai" | "dxf" | "emf" | "wmf" | "hpgl" | "cmx") { use_artboards(C, p)? } else { None };
     // `rect`: that area of the page, as if it were the only artboard (the document is not changed).
     if let Some(rect) = page_rect(f, p)? {
         let mut q = super::export::without_artboards(p);
@@ -1130,6 +1156,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
         "emf" => return super::metafile::encode(doc, p, use_artboards, vectorcraft_metafile::Kind::Emf),
         "wmf" => return super::metafile::encode(doc, p, use_artboards, vectorcraft_metafile::Kind::Wmf),
         "hpgl" => return super::hpgl::encode(doc, p, use_artboards),
+        "cmx" => return super::cmx::encode(doc, f, p, use_artboards),
         "ai" => return super::save::encode_ai(C, f, doc, p),
         "pdf" => {
             let (bytes, notes) = super::pdf::encode(C, doc, p)?;
@@ -1158,6 +1185,9 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
             {
                 return Err(bad(C, format!("quality {q}: WebP quality is 0–100")));
             }
+            if matches!(format, RasterFormat::Gif | RasterFormat::Png8) {
+                (settings.palette.transparency_dither, settings.palette.transparency_dither_amount) = o.transparency_dither()?;
+            }
             check_options(format, &settings)?;
             // Use Artboards: one file per chosen artboard (default all); else the one chosen.
             let chosen = match use_artboards {
@@ -1180,12 +1210,29 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
                 vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
                 let region = doc.artboards.get(b).ok_or_else(|| bad(C, format!("no artboard {}", b + 1)))?.rect;
                 // `width` or `height`: each file gets the scale that makes its region that size.
-                if let Some(size) = size {
-                    settings.ppi = clamped_ppi(72.0 * size.scale_for(C, region)?);
+                let requested_scale = size.map(|size| size.scale_for(C, region)).transpose()?;
+                if let Some(scale) = requested_scale {
+                    settings.ppi = clamped_ppi(72.0 * scale);
                 }
                 let scale = settings.scale();
                 check_format_size(f, region.width() * scale, region.height() * scale)?;
-                vectorcraft_render::raster_size(region, scale).map_err(|e| bad(C, e))?;
+                let (width, height) = vectorcraft_render::raster_size(region, scale).map_err(|e| bad(C, e))?;
+                if let Some(requested_scale) = requested_scale.filter(|scale| !(0.01..=64.0).contains(scale)) {
+                    let dimension = match size {
+                        Some(ScreenSize::Width(requested)) => Some(("width", requested, width, "wide")),
+                        Some(ScreenSize::Height(requested)) => Some(("height", requested, height, "high")),
+                        _ => None,
+                    };
+                    if let Some((axis, requested, written, direction)) = dimension
+                        && f64::from(written) != requested
+                    {
+                        let limit = if requested_scale > 64.0 { "more than 64" } else { "less than 0.01" };
+                        enc.add_setting_notes([format!(
+                            "{axis} {requested} px needs {limit} pixels per point: artboard {} was written {written} px {direction}",
+                            b + 1
+                        )]);
+                    }
+                }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
                 let bytes = renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?;
                 // File Info as PNG text chunks.

@@ -76,6 +76,7 @@ impl Renderer {
             measured: PtrMap::default(),
             measured_bytes: 0,
             measured_budget: lru::MEASURED_BUDGET,
+            measuring: false,
             pass_bounds: PtrMap::default(),
             three_d_bounds: PtrMap::default(),
             three_d_kept: 0,
@@ -98,6 +99,8 @@ impl Renderer {
             moved_slices: PtrMap::default(),
             adjusts: HashMap::new(),
             dim_images: None,
+            host_outline_images: None,
+            in_warp_piece: false,
             inline_depth: 0,
             raster: vello_cpu::RasterizerSettings::default(),
             isolation: None,
@@ -111,9 +114,55 @@ impl Renderer {
     /// set in one of the document's composite fonts draws in the document's definition, also when
     /// no session has registered it (a document that is not in front, or read from a file).
     pub fn render(&mut self, doc: &Document, width: u32, height: u32, view: Affine, opts: &RenderOptions) -> Rendered {
+        self.render_document(doc, width, height, view, opts, None)
+    }
+
+    /// [`Self::render`] with the pixels in words of four bytes ([`Rendered`]), rendered into
+    /// that buffer.
+    pub fn render_words(&mut self, doc: &Document, width: u32, height: u32, view: Affine, opts: &RenderOptions) -> Rendered<Vec<u32>> {
+        self.render_document(doc, width, height, view, opts, None)
+    }
+
+    /// Render a plain RGB canvas patch using a separate renderer. Raster effects and offscreen
+    /// group compositing require the full render.
+    pub fn render_plain_patch(&mut self, doc: &Document, width: u32, height: u32, view: Affine, opts: &RenderOptions) -> Option<Rendered> {
+        self.plain_patch(doc, width, height, view, opts)
+    }
+
+    /// [`Self::render_plain_patch`] with the pixels in words of four bytes, as
+    /// [`Self::render_words`] returns them.
+    pub fn render_plain_patch_words(
+        &mut self,
+        doc: &Document,
+        width: u32,
+        height: u32,
+        view: Affine,
+        opts: &RenderOptions,
+    ) -> Option<Rendered<Vec<u32>>> {
+        self.plain_patch(doc, width, height, view, opts)
+    }
+
+    fn plain_patch<P: FramePixels>(&mut self, doc: &Document, width: u32, height: u32, view: Affine, opts: &RenderOptions) -> Option<Rendered<P>> {
+        if doc.color_mode != vectorcraft_doc::ColorMode::Rgb || opts.mask_view.is_some() || opts.supersample {
+            return None;
+        }
+        let hit = std::cell::Cell::new(false);
+        let image = self.render_document(doc, width, height, view, opts, Some(&hit));
+        (!hit.get()).then_some(image)
+    }
+
+    fn render_document<P: FramePixels>(
+        &mut self,
+        doc: &Document,
+        width: u32,
+        height: u32,
+        view: Affine,
+        opts: &RenderOptions,
+        patch: Option<&std::cell::Cell<bool>>,
+    ) -> Rendered<P> {
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, width, height, view, opts, false, 1)
+        self.render_as(doc, width, height, view, opts, false, 1, patch)
     }
 
     /// [`Self::render`], or with `inks` the ink amounts in the working CMYK space instead of
@@ -121,16 +170,28 @@ impl Renderer {
     /// pixel of the output in pixels of this render: the supersampling factor while an export
     /// draws its art at several times its size, else 1 ([`Frame::output`]).
     #[allow(clippy::too_many_arguments)]
-    fn render_as(&mut self, doc: &Document, width: u32, height: u32, view: Affine, opts: &RenderOptions, inks: bool, cell: u32) -> Rendered {
+    fn render_as<P: FramePixels>(
+        &mut self,
+        doc: &Document,
+        width: u32,
+        height: u32,
+        view: Affine,
+        opts: &RenderOptions,
+        inks: bool,
+        cell: u32,
+        patch: Option<&std::cell::Cell<bool>>,
+    ) -> Rendered<P> {
         let start = now();
         if opts.supersample && opts.anti_alias == AntiAlias::Art && opts.mask_view.is_none() {
             let (w, h) = (width.clamp(1, MAX_CONTEXT_SIDE), height.clamp(1, MAX_CONTEXT_SIDE));
             if let Some(k) = supersample_factor(w, h) {
                 let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
-                let big = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, k);
+                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, k, patch);
                 self.hairline = hairline;
                 let pixels = downsample(&big.pixels, big.width as usize, big.height as usize, k as usize);
+                drop(big);
+                let pixels = P::from_bytes(pixels);
                 self.stats.micros = now().saturating_sub(start);
                 return Rendered { width: w, height: h, pixels };
             }
@@ -162,16 +223,18 @@ impl Renderer {
         let symbols = doc.symbol_boxes().quick();
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
         let plates = proof::plate_lut(opts, doc);
-        let frame = Frame { mt: threads > 0, doc, symbols: &symbols, view, visible, px, opts, ink: screen, output, plates: plates.as_deref() };
+        let frame = Frame { mt: threads > 0, patch, doc, symbols: &symbols, view, visible, px, opts, ink: screen, output, plates: plates.as_deref() };
+        let _crossed = self.cross_placed(&frame);
         self.begin_frame();
         // View Opacity Mask: the mask's coverage in greyscale instead of the artwork.
         if let Some(m) = opts.mask_view.and_then(|id| doc.node(id)).and_then(|n| n.extras().mask.as_deref()) {
-            let pixels = self
-                .mask_values(&frame, m, w, h)
-                .unwrap_or_else(|| vec![0; w as usize * h as usize])
-                .into_iter()
-                .flat_map(|v| [v, v, v, 255])
-                .collect();
+            let pixels = P::from_bytes(
+                self.mask_values(&frame, m, w, h)
+                    .unwrap_or_else(|| vec![0; w as usize * h as usize])
+                    .into_iter()
+                    .flat_map(|v| [v, v, v, 255])
+                    .collect(),
+            );
             self.end_frame();
             self.stats.symbol_art = symbols.art_measured();
             self.stats.micros = now().saturating_sub(start);
@@ -182,23 +245,26 @@ impl Renderer {
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
             // are, images included).
             let planes = if proof::preserving(opts).is_some() { None } else { frame.plates };
-            let cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
+            let cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
             let stats = self.stats;
-            let k = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
+            let k: Vec<u8> = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
             self.stats = stats;
-            if inks {
+            let pixels = if inks {
                 ink::amounts(&cmy, &k)
             } else {
                 let (pixels, composed) = ink::compose(&cmy, &k, opts, threads);
                 self.stats.ink_threads = composed;
                 pixels
-            }
+            };
+            drop((cmy, k));
+            P::from_bytes(pixels)
         } else {
             self.draw_frame(&frame, w, h)
         };
         self.end_frame();
-        if !inks {
-            proof::post(&mut pixels, opts);
+        let bytes = pixels.bytes_mut();
+        if !inks && !bytes.is_empty() {
+            proof::post(bytes, opts);
         }
         self.stats.symbol_art = symbols.art_measured();
         self.stats.micros = now().saturating_sub(start);
@@ -208,6 +274,7 @@ impl Renderer {
     /// Start a frame: cache entries used from now on are marked with its stamp.
     fn begin_frame(&mut self) {
         self.stamp += 1;
+        self.measuring = false;
         self.inline_depth = 0;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
@@ -216,9 +283,8 @@ impl Renderer {
         self.placed_frame = None;
     }
 
-    /// End a frame: drop cache entries not used for a few frames (every render, thumbnails too,
-    /// so the nodes they hold go with them).
-    fn end_frame(&mut self) {
+    /// Drop stale bounds and paths, including old versions of edited nodes.
+    fn sweep_node_geometry(&mut self) {
         let g = self.stamp;
         // Swept however few the entries: each keeps its node alive, and an object dragged or
         // edited makes a new node (with its layer) in every frame. Kept until there were 1,024 of
@@ -228,6 +294,28 @@ impl Renderer {
         // A kept path stays while its object is in `geom`, which keeps the objects still drawn.
         let geom = &self.geom;
         self.kept.retain(|_, e| g - e.stamp <= 3 || geom.get(&(Arc::as_ptr(&e.node) as usize)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.node)));
+    }
+
+    /// Finish measuring an edit whose frame is drawn elsewhere or needs no pixel update.
+    /// Age the measurement caches and keep the previous draw's effect rasters available.
+    /// Without a [`Self::changed`] since the last frame or the last call, nothing changes:
+    /// the paths of the last frame stay for this renderer's next frame.
+    pub fn finish_measurement_only(&mut self) {
+        if !std::mem::take(&mut self.measuring) {
+            return;
+        }
+        self.stamp += 1;
+        self.sweep_node_geometry();
+        let g = self.stamp;
+        self.blends.retain(|_, e| g - e.2 <= 3);
+        self.let_go_of_measured();
+    }
+
+    /// End a frame: drop cache entries not used for a few frames (every render, thumbnails too,
+    /// so the nodes they hold go with them).
+    fn end_frame(&mut self) {
+        let g = self.stamp;
+        self.sweep_node_geometry();
         if self.strokes.len() > 1024 {
             self.strokes.retain(|_, e| g - e.stamp <= 3);
             let strokes = &self.strokes;
@@ -266,7 +354,7 @@ impl Renderer {
     /// Draw frame `f` (`w`×`h` pixels): the artboards and the page's art, then the background
     /// under them. The art blends only with itself, as it does on the canvas, where the paper is
     /// drawn apart from it: a Screen glow on the bare page stays visible on a white background (#6125).
-    fn draw_frame(&mut self, f: &Frame, w: u16, h: u16) -> Vec<u8> {
+    fn draw_frame<P: FramePixels>(&mut self, f: &Frame, w: u16, h: u16) -> P {
         let (threads, opts) = (self.threads, f.opts);
         let kept = self.contexts.iter().position(|(t, c)| *t == threads && c.width() == w && c.height() == h);
         let mut ctx = match kept.map(|i| self.contexts.remove(i)) {
@@ -307,14 +395,19 @@ impl Renderer {
         } else {
             self.draw_page(&mut ctx, f);
         }
-        let pm = self.finish(&mut ctx, self.raster);
+        let pixels = if f.patch_rejected() {
+            self.picture = None;
+            None
+        } else {
+            Some(P::finish(self, &mut ctx))
+        };
         self.contexts.push((threads, ctx));
         if self.contexts.len() > 2 {
             self.contexts.remove(0);
         }
-        let mut pixels = pm.data_as_u8_slice().to_vec();
+        let Some(mut pixels) = pixels else { return P::from_bytes(Vec::new()) };
         if let Some(bg) = opts.background {
-            over_background(&mut pixels, f.ink.fixed8(screen_under_art(f, bg)));
+            over_background(pixels.bytes_mut(), f.ink.fixed8(screen_under_art(f, bg)));
         }
         pixels
     }
@@ -348,15 +441,24 @@ impl Renderer {
     /// Render one artboard (or any document rect) at `scale` pixels per point, transparent or on white,
     /// as exported: template layers and guides are left out.
     pub fn render_region(&mut self, doc: &Document, region: Rect, scale: f64, white: bool) -> Rendered {
-        let opts = RenderOptions { background: white.then_some([255, 255, 255, 255]), skip_templates: true, ..Default::default() };
-        self.render_region_with(doc, region, scale, &opts)
+        self.region(doc, region, scale, &region_options(white))
+    }
+
+    /// [`Self::render_region`] with the pixels in words of four bytes, as [`Self::render_words`]
+    /// returns them.
+    pub fn render_region_words(&mut self, doc: &Document, region: Rect, scale: f64, white: bool) -> Rendered<Vec<u32>> {
+        self.region(doc, region, scale, &region_options(white))
     }
 
     /// Render a document rect at `scale` pixels per point with `opts`.
     pub fn render_region_with(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered {
+        self.region(doc, region, scale, opts)
+    }
+
+    fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered<P> {
         let (w, h) = region_pixels(region, scale);
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
-        self.render(doc, w, h, view, opts)
+        self.render_document(doc, w, h, view, opts, None)
     }
 
     /// `region` of `doc` as ink amounts in the working CMYK space, 4 bytes a pixel (0 = no ink):
@@ -368,7 +470,7 @@ impl Renderer {
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, w, h, view, opts, true, 1).pixels
+        self.render_as::<Vec<u8>>(doc, w, h, view, opts, true, 1, None).pixels
     }
 
     /// Render a single node (thumbnails, previews) fitted into `size`×`size` pixels.
@@ -425,8 +527,9 @@ impl Renderer {
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
         let symbols = doc.symbol_boxes().quick();
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
-        let frame = Frame { mt: false, doc, symbols: &symbols, view, visible, px, opts, ink: Ink::Display, output, plates: None };
+        let frame = Frame { mt: false, patch: None, doc, symbols: &symbols, view, visible, px, opts, ink: Ink::Display, output, plates: None };
         let raster = std::mem::replace(&mut self.raster, raster_settings(opts));
+        let _crossed = self.cross_placed(&frame);
         self.begin_frame();
         (self.knockout, self.nested, self.backdrop, self.picture) = (false, 0, None, None);
         self.clip_paths.clear();
@@ -438,7 +541,7 @@ impl Renderer {
         let pm = self.finish(&mut ctx, self.raster);
         self.end_frame();
         self.raster = raster;
-        pm.data_as_u8_slice().to_vec()
+        group::into_bytes(pm)
     }
 
     /// Render any node (also one outside the tree, e.g. opacity-mask art) fitted into
@@ -478,6 +581,11 @@ impl Renderer {
     }
 }
 
+/// The options of [`Renderer::render_region`]: as exported, transparent or on white.
+fn region_options(white: bool) -> RenderOptions {
+    RenderOptions { background: white.then_some([255, 255, 255, 255]), skip_templates: true, ..Default::default() }
+}
+
 /// The rasterizer settings for `opts`: the quality render mode when [`RenderOptions::precise`] is set.
 fn raster_settings(opts: &RenderOptions) -> vello_cpu::RasterizerSettings {
     let render_mode = if opts.precise { vello_cpu::RenderMode::OptimizeQuality } else { vello_cpu::RenderMode::OptimizeSpeed };
@@ -489,6 +597,58 @@ fn raster_settings(opts: &RenderOptions) -> vello_cpu::RasterizerSettings {
 /// through the proof.
 fn screen_under_art(f: &Frame, rgba: [u8; 4]) -> [u8; 4] {
     if matches!(f.ink.base(), Ink::Cmy | Ink::K) { rgba } else { proof::under_art(f.opts, rgba) }
+}
+
+/// The buffer a frame's premultiplied RGBA pixels are returned in ([`Rendered::pixels`]).
+pub(crate) trait FramePixels: Sized {
+    /// The pixels `ctx` holds, rendered by [`Renderer::finish`]'s rules.
+    fn finish(r: &mut Renderer, ctx: &mut RenderContext) -> Self;
+    /// The pixels in `bytes` (four a pixel).
+    fn from_bytes(bytes: Vec<u8>) -> Self;
+    /// The pixels as bytes, four a pixel.
+    fn bytes_mut(&mut self) -> &mut [u8];
+}
+
+impl FramePixels for Vec<u8> {
+    fn finish(r: &mut Renderer, ctx: &mut RenderContext) -> Self {
+        group::into_bytes(r.finish(ctx, r.raster))
+    }
+
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        bytes
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self
+    }
+}
+
+/// Each word holds a pixel's four bytes in memory in the order a byte buffer holds them.
+impl FramePixels for Vec<u32> {
+    /// Over transparency, `ctx` renders straight into the words. Over a picture
+    /// ([`Renderer::finish`]), the rendered pixmap is copied into them.
+    fn finish(r: &mut Renderer, ctx: &mut RenderContext) -> Self {
+        if r.picture.is_none() {
+            ctx.flush();
+            let (w, h) = (ctx.width(), ctx.height());
+            let mut words = vec![0u32; usize::from(w) * usize::from(h)];
+            if let Some(target) = vello_cpu::PixmapMut::new(w, h, bytemuck::cast_slice_mut(&mut words)) {
+                ctx.render_with(target, &mut r.resources, r.raster);
+                #[cfg(test)]
+                group::FINISHED.with(|p| p.set(words.as_ptr() as usize));
+                return words;
+            }
+        }
+        Self::from_bytes(group::into_bytes(r.finish(ctx, r.raster)))
+    }
+
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        bytes.as_chunks::<4>().0.iter().map(|p| u32::from_ne_bytes(*p)).collect()
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        bytemuck::cast_slice_mut(self)
+    }
 }
 
 /// Premultiplied RGBA `pixels` drawn over the solid color `background` (`[r, g, b, a]`, straight).
