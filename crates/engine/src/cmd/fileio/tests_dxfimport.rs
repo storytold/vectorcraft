@@ -322,3 +322,21 @@ fn placing_a_drawing_reads_its_images_from_its_folder_and_warns_of_missing_ones(
     let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(warnings.iter().any(|w| w.contains("'gone.png' wasn't found")), "{warnings:?}");
 }
+
+#[test]
+fn placing_a_drawing_keeps_missing_links_anchored_to_its_folder() {
+    let source = Linked::new("place-missing-source");
+    let destination = Linked::new("place-missing-destination");
+    let mut s = page();
+    s.doc_mut().unwrap().path = Some(destination.0.join("art.vectorcraft").to_string_lossy().into_owned());
+    s.execute("file.place", &json!({"path": source.drawing(), "dxf": {"unit": "pt", "scale": 1}})).unwrap();
+    let mut missing = vec![];
+    s.doc().unwrap().doc.visit_images(|_, im| {
+        if let Some(link) = im.link.as_ref().filter(|link| link.name() == "gone.png") {
+            missing.push(std::path::PathBuf::from(&link.path));
+        }
+    });
+    assert_eq!(missing, [source.0.join("gone.png")]);
+    assert!(missing[0].is_absolute());
+    assert!(!missing[0].starts_with(&destination.0));
+}

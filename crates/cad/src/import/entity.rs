@@ -210,6 +210,7 @@ const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all"
 const FAR_AWAY: &str = "entities with coordinates out of range are left out";
 const FLAT_IMAGES: &str = "images with no width or height are left out";
 const IMAGE_ADJUSTMENTS: &str = "the brightness, contrast and fade of images are left out";
+const OPAQUE_IMAGES: &str = "images set to show opaque keep their file's transparency";
 const INVERTED_CLIPS: &str = "inverted image clips are left out: those images show whole";
 
 impl Converter {
@@ -286,13 +287,13 @@ impl Converter {
             }
             // Group 70 without its Show Image bit: a hidden image (an IMAGE without group 70 shows).
             model::EntityKind::Image(_) if g.i(70).is_some_and(|flags| flags & 1 == 0) => None,
-            model::EntityKind::Image(im) => self.image(im),
+            model::EntityKind::Image(im) => self.image(im, g.i(70).is_some()),
             _ => None,
         }
     }
 
     /// An IMAGE (its points are in world coordinates).
-    fn image(&mut self, im: &model::Image) -> Option<Geom> {
+    fn image(&mut self, im: &model::Image, has_display: bool) -> Option<Geom> {
         let (u, v) = (point(im.u).to_vec2(), point(im.v).to_vec2());
         let area = u.cross(v);
         if !(area.is_finite() && area != 0.0) {
@@ -302,7 +303,10 @@ impl Converter {
         if (im.brightness, im.contrast, im.fade) != (50, 50, 0) {
             self.warn(IMAGE_ADJUSTMENTS);
         }
-        let clip = if !im.clipping {
+        if has_display && im.display & 8 == 0 {
+            self.warn(OPAQUE_IMAGES);
+        }
+        let clip = if !im.clipping || (has_display && im.display & 4 == 0) {
             None
         } else if im.clip_inverted {
             self.warn(INVERTED_CLIPS);

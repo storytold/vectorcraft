@@ -132,6 +132,33 @@ fn a_clip_boundary_clips_the_image_and_the_whole_image_s_boundary_does_not() {
 }
 
 #[test]
+fn image_display_flags_control_clipping_only_when_present() {
+    for (display, clipping, clipped) in [(None, "1", true), (Some("9"), "1", false), (Some("13"), "1", true), (Some("13"), "0", false)] {
+        let mut boundary = vec![(280, clipping), (71, "1"), (91, "2"), (14, "4.5"), (24, "1.5"), (14, "14.5"), (24, "6.5")];
+        if let Some(flags) = display {
+            boundary.push((70, flags));
+        }
+        let e = image("1F", Some(("30", "10")), &boundary);
+        let r = import(&drawing(&e, &def("1F", "scan.png")), &points()).unwrap();
+        assert_eq!(images(&r.document).len(), 1);
+        assert_eq!(nodes(&r.document).iter().any(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })), clipped, "{display:?}, {clipping}");
+    }
+}
+
+#[test]
+fn images_requested_opaque_warn_once_and_other_images_do_not() {
+    for (display, opaque) in [(None, false), (Some("9"), false), (Some("1"), true), (Some("5"), true)] {
+        let flags: Vec<_> = display.map(|flags| (70, flags)).into_iter().collect();
+        let mut e = image("1F", Some(("30", "10")), &flags);
+        e.extend(image("1F", Some(("30", "10")), &flags));
+        let r = import(&drawing(&e, &def("1F", "scan.png")), &points()).unwrap();
+        assert_eq!(images(&r.document).len(), 2);
+        let warnings: Vec<_> = r.warnings.iter().filter(|w| w.contains("opaque") && w.contains("transparency")).collect();
+        assert_eq!(warnings.len(), usize::from(opaque), "{display:?}: {:?}", r.warnings);
+    }
+}
+
+#[test]
 fn a_polygon_clip_keeps_its_points_and_an_inverted_clip_shows_the_whole_image_with_a_warning() {
     let tri = image(
         "1F",
