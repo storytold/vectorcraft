@@ -455,8 +455,11 @@ impl ToolContext<'_> {
     /// selection tolerance, but at least 2 px past the drawn point, so a point is easy to catch
     /// and wins over the segments through it, which are tested after it (#593).
     pub fn point_tol(&self) -> f64 {
-        // Anchors are drawn 5 px wide at the default Size 3, a pixel more or less per step.
-        let half = (5.0 + f64::from(self.anchor_size.clamp(1, 7)) - 3.0) / 2.0;
+        // Anchors are drawn 5 px wide at the default Size 3, 1.5 px narrower per step below (Size 1 = 2 px)
+        // and 1 px wider per step above (Size 7 = 9 px).
+        let step = f64::from(self.anchor_size.clamp(1, 7)) - 3.0;
+        let delta = if step < 0.0 { step * 1.5 } else { step };
+        let half = (5.0 + delta) / 2.0;
         self.tol(self.selection_tolerance.max(half + 2.0))
     }
     pub fn hit_options(&self) -> vectorcraft_doc::hit::HitOptions {

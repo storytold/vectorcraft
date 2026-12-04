@@ -876,6 +876,9 @@ fn curvature_marks_existing_paths_as_circles_and_leaves_a_drafts_points_to_the_t
 #[test]
 fn anchor_size_scales_anchors_and_handles() {
     let options = |size: u32, style: &str| path_options(&Prefs { anchor_size: size, handle_style: style.into(), ..Default::default() });
+    assert_eq!(options(1, "solid").anchor_size, Some(2.0), "Size 1 reaches 2.0 pt (60% below default)");
+    assert_eq!(options(0, "solid").anchor_size, Some(2.0), "Size stays within 1–7");
+    assert_eq!(options(2, "solid").anchor_size, Some(3.5), "Size 2 sits halfway between 2.0 and 5.0 pt");
     assert_eq!(options(3, "solid").anchor_size, Some(ANCHOR_AT_DEFAULT_SIZE));
     let large = options(7, "large");
     assert_eq!((large.anchor_size, large.handles), (Some(ANCHOR_AT_DEFAULT_SIZE + 4.0), HandleStyle::Large));
