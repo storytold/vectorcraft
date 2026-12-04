@@ -7,6 +7,9 @@
 
 use std::hash::BuildHasher;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use web_time::Instant;
 
 pub use craft_dwg::{WORKER_ARG, allow_in_process, use_own_worker};
 
@@ -73,11 +76,13 @@ type Outcome = Result<Arc<Converted>, String>;
 /// The outcome of the last drawing converted, by a hash of its bytes and its length, and the
 /// conversions a [`Held`] keeps. Open reads a drawing's layouts, draws a preview of each in its
 /// dialog and then opens it, and each of those reads the same file; a file the conversion refused
-/// (or whose worker stopped) is refused again without another conversion.
+/// (or whose worker stopped) is refused again without another conversion for [`FAILURE_KEPT`],
+/// after which the next read converts it again.
 #[derive(Default)]
 struct Kept {
     hasher: std::collections::hash_map::RandomState,
-    last: Option<((u64, usize), Outcome)>,
+    /// The last outcome, by key, and when it was kept.
+    last: Option<((u64, usize), Outcome, Instant)>,
     /// The conversions handed out by [`hold`], while a [`Held`] for each exists.
     held: Vec<((u64, usize), Weak<Converted>)>,
 }
@@ -87,8 +92,9 @@ impl Kept {
         (self.hasher.hash_one(bytes), bytes.len())
     }
 
-    fn get(&self, key: (u64, usize)) -> Option<Outcome> {
-        if let Some((_, outcome)) = self.last.as_ref().filter(|(k, _)| *k == key) {
+    fn get(&self, key: (u64, usize), now: Instant) -> Option<Outcome> {
+        let fresh = |outcome: &Outcome, at: &Instant| outcome.is_ok() || now.saturating_duration_since(*at) < FAILURE_KEPT;
+        if let Some((_, outcome, _)) = self.last.as_ref().filter(|(k, outcome, at)| *k == key && fresh(outcome, at)) {
             return Some(outcome.clone());
         }
         self.held.iter().filter(|(k, _)| *k == key).find_map(|(_, c)| c.upgrade()).map(Ok)
@@ -99,28 +105,37 @@ impl Kept {
         self.held.push((key, Arc::downgrade(converted)));
     }
 
-    fn keep(&mut self, key: (u64, usize), outcome: &Outcome) {
+    fn keep(&mut self, key: (u64, usize), outcome: &Outcome, now: Instant) {
         if outcome.as_ref().is_ok_and(|c| c.dxf.len() > MAX_KEPT) {
             self.last = None;
         } else {
-            self.last = Some((key, outcome.clone()));
+            self.last = Some((key, outcome.clone(), now));
         }
     }
 }
 
+/// How long a failed conversion is returned again for the same bytes. A worker can fail for a
+/// passing cause (memory, its deadline, a failed start), so a later read converts the drawing again.
+const FAILURE_KEPT: Duration = Duration::from_secs(10);
+
 /// The conversion of `bytes` that `kept` holds, else `convert`'s, which `kept` then holds. The
 /// lock is not held while `convert` runs, so another drawing can be converted at the same time.
 fn through(kept: &Mutex<Kept>, bytes: &[u8], convert: impl FnOnce(&[u8]) -> Result<Converted, String>) -> Outcome {
+    through_at(kept, bytes, &Instant::now, convert)
+}
+
+/// [`through`] with the time read from `now`; an outcome is kept from when `convert` returned.
+fn through_at(kept: &Mutex<Kept>, bytes: &[u8], now: &dyn Fn() -> Instant, convert: impl FnOnce(&[u8]) -> Result<Converted, String>) -> Outcome {
     let key = {
         let kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
         let key = kept.key(bytes);
-        if let Some(outcome) = kept.get(key) {
+        if let Some(outcome) = kept.get(key, now()) {
             return outcome;
         }
         key
     };
     let outcome = convert(bytes).map(Arc::new);
-    kept.lock().unwrap_or_else(PoisonError::into_inner).keep(key, &outcome);
+    kept.lock().unwrap_or_else(PoisonError::into_inner).keep(key, &outcome, now());
     outcome
 }
 
@@ -197,13 +212,39 @@ mod tests {
     fn a_refused_file_is_refused_again_without_converting_and_an_oversized_rendition_is_not_kept() {
         let kept = Mutex::new(Kept::default());
         let calls = std::cell::Cell::new(0);
-        assert_eq!(through(&kept, b"AC1015 bad", |_| Err("DWG: no".to_string())).unwrap_err(), "DWG: no");
-        let again = through(&kept, b"AC1015 bad", counting(&calls, b"0\nEOF\n"));
+        let start = Instant::now();
+        let at_start = move || start;
+        assert_eq!(through_at(&kept, b"AC1015 bad", &at_start, |_| Err("DWG: no".to_string())).unwrap_err(), "DWG: no");
+        let again = through_at(&kept, b"AC1015 bad", &at_start, counting(&calls, b"0\nEOF\n"));
         assert_eq!((again.unwrap_err().as_str(), calls.get()), ("DWG: no", 0));
         let big = vec![b' '; MAX_KEPT + 1];
         through(&kept, b"AC1015 big", counting(&calls, &big)).unwrap();
         through(&kept, b"AC1015 big", counting(&calls, &big)).unwrap();
         assert_eq!(calls.get(), 2, "a rendition over MAX_KEPT is converted again");
+    }
+
+    #[test]
+    fn a_failed_conversion_is_tried_again_once_its_time_is_up() {
+        let kept = Mutex::new(Kept::default());
+        let calls = std::cell::Cell::new(0);
+        let clock = std::cell::Cell::new(Instant::now());
+        let now = || clock.get();
+        // The worker fails after running for longer than FAILURE_KEPT: the failure is kept from then.
+        let slow_failure = |_: &[u8]| {
+            clock.set(clock.get() + FAILURE_KEPT * 2);
+            Err("DWG: stopped".to_string())
+        };
+        assert!(through_at(&kept, b"AC1015 bad", &now, slow_failure).is_err());
+        clock.set(clock.get() + FAILURE_KEPT / 2);
+        let within = through_at(&kept, b"AC1015 bad", &now, counting(&calls, b"0\nEOF\n"));
+        assert_eq!((within.unwrap_err().as_str(), calls.get()), ("DWG: stopped", 0));
+        clock.set(clock.get() + FAILURE_KEPT / 2);
+        let later = through_at(&kept, b"AC1015 bad", &now, counting(&calls, b"0\nEOF\n"));
+        assert_eq!((later.unwrap().dxf.as_slice(), calls.get()), (b"0\nEOF\n".as_slice(), 1));
+        // A conversion that worked is kept whatever the time.
+        clock.set(clock.get() + FAILURE_KEPT * 100);
+        through_at(&kept, b"AC1015 bad", &now, counting(&calls, b"other")).unwrap();
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

@@ -22,6 +22,7 @@ vectorcraft-text = { workspace = true }
 kurbo = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
+web-time = "1"
 
 [dev-dependencies]
 serde_json = { workspace = true }
