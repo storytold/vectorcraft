@@ -8938,8 +8938,9 @@ anchor away from `(x, y)`. When the recut changes the anchor layout, all selecte
 through their uncut outline anchors and its selected segments are cleared. An unchanged layout keeps the selection.
 Anchor edits instead make the shape a plain path when it has no rounded corner, when a live rectangle is sheared or
 unevenly scaled, when an arrow-key nudge's selected curved segments bend or hold their anchors, or when a transform of
-direct-selected anchors is other than a move. A nudge that changes nothing records no undo step and leaves Live Corners
-as they are. These fallbacks edit the drawn anchors rather than recutting the uncut outline.
+direct-selected anchors is other than a move. A nudge that changes nothing, including one that the pixel-grid snap of a
+pixel-aligned path takes back, records no undo step and leaves Live Corners as they are: a live rectangle stays a live
+rectangle. These fallbacks edit the drawn anchors rather than recutting the uncut outline.
 `path.setHandle` with `symmetric: true` also places the anchor's other handle opposite the moved one at the same
 length, and the anchor keeps its kind. At an open end, where no segment leaves the anchor on the other side,
 `symmetric` has no effect and the handle moves as it would without it. Both `symmetric` and `independent` default to false, and a call with both true is

@@ -1446,3 +1446,27 @@ fn a_nudge_the_pixel_grid_takes_back_records_no_undo_step() {
     assert_eq!(s.doc().unwrap().doc, doc);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
+
+/// The same nudge on a rounded rectangle that no anchor edit has touched yet records no undo
+/// step and leaves it a live rectangle.
+#[test]
+fn a_nudge_the_pixel_grid_takes_back_keeps_a_live_rectangle() {
+    for x in [10, 50, 137] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let id = NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.setPixelAligned", &json!({"ids": [id.0]})).unwrap();
+        run(&mut s, json!({"radius": 10}));
+        let left: Vec<[usize; 2]> = {
+            let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+            lc.anchors_of(&BTreeSet::from([0, 3])).into_iter().map(|(si, ai)| [si, ai]).collect()
+        };
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": left, "mode": "set"})).unwrap();
+        let doc = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("path.moveAnchors", &json!({"dx": 0.2, "dy": 0})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "x = {x}");
+        assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().live_shape(), Some(LiveShape::Rectangle { .. })), "x = {x}");
+        assert_eq!(s.doc().unwrap().doc, doc, "x = {x}");
+    }
+}

@@ -249,16 +249,42 @@ fn snap_keeping_selection(d: &mut Document, id: NodeId, sel: &mut Selection, bef
 /// Whether `apply` on a copy of the active document, followed by the pixel-grid snap that
 /// [`Session::edit`] makes, leaves the document as it was (a nudge that the snap of a
 /// pixel-aligned path takes back). Without a pixel-aligned path among `ids` (or a compound path
-/// holding one) the answer is `false` without trying.
+/// holding one) the answer is `false` without trying. An anchor edit turns a live rectangle or
+/// polygon into a live path with the same outline, radii and kinds; that conversion alone counts
+/// as no change, while any change to the uncut outline or the corner settings still counts.
 fn snap_undoes(s: &Session, ids: impl IntoIterator<Item = NodeId>, apply: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<bool> {
     let st = s.doc()?;
-    if !ids.into_iter().any(|id| st.doc.node(compound_or_self(&st.doc, id)).is_some_and(|n| n.extras().pixel_aligned)) {
+    let ids: Vec<NodeId> = ids.into_iter().collect();
+    if !ids.iter().any(|&id| st.doc.node(compound_or_self(&st.doc, id)).is_some_and(|n| n.extras().pixel_aligned)) {
         return Ok(false);
     }
     let mut doc = (*st.doc).clone();
     let mut sel = st.selection.clone();
     apply(&mut doc, &mut sel)?;
     super::refresh_pixel_aligned(&st.doc, &mut doc);
+    for &id in &ids {
+        let (Some(NodeKind::Path { path, live, .. }), Some(anchors)) = (st.doc.node(id).map(|n| &n.kind), st.selection.anchors.get(&id)) else {
+            continue;
+        };
+        // A live path keeps its variant through an anchor edit, so only a rectangle or polygon
+        // needs the comparison below.
+        if !matches!(live.as_deref(), Some(vectorcraft_doc::LiveShape::Rectangle { .. } | vectorcraft_doc::LiveShape::Polygon { .. })) {
+            continue;
+        }
+        // The path and live shape the same anchors, left where they are, would turn this path
+        // into. The drawn path is cut from the live shape, and a recut can differ from the stored
+        // path by rounding, so the live shapes are compared and both fields are restored.
+        let (mut converted_path, mut converted) = (path.clone(), live.clone());
+        if vectorcraft_doc::edit_corner_anchors(&mut converted_path, &mut converted, anchors, |_, _| {}).is_none() {
+            continue;
+        }
+        if let Some(NodeKind::Path { path: after_path, live: after, .. }) = doc.node_mut(id).map(|n| &mut n.kind)
+            && *after == converted
+        {
+            after.clone_from(live);
+            after_path.clone_from(path);
+        }
+    }
     Ok(doc == *st.doc)
 }
 
