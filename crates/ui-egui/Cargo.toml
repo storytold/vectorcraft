@@ -78,7 +78,9 @@ log = { workspace = true }
 # Floating panels open in OS windows of their own on the desktop; on the web they stay in the page.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The folder picker and the updater are native only (`craft/Cargo.toml`: rfd and getrandom have no wasm build).
-craft = { workspace = true, features = ["dialogs", "update"] }
+# Agents in the open window (`src/agents.rs`): the ArtCraft Launcher's switch, the link host with its control
+# server and the Agents page of Preferences (`automation-agents`), and the default agent folder (`control-agents`).
+craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "control-agents"] }
 # The local date and time the status bar's Date and Time readout shows (`chrono::Local`). Already in
 # Cargo.lock with the time-zone crates `clock` uses.
 chrono = { workspace = true, features = ["clock"] }
@@ -95,6 +97,8 @@ web-time = "1"
 rustix = { workspace = true, features = ["std", "process"] }
 
 [dev-dependencies]
+# DWG files for the DXF Import Options tests, written from DXF by craft-dwg.
+craft-dwg = { workspace = true }
 # `Fixture` and the stories sit behind craft-ui's `testing` feature.
 craft = { workspace = true, features = ["ui-testing"] }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }

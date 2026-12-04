@@ -5,6 +5,7 @@
 //! Béziers, and the pieces it splits curves into are refitted afterwards so results carry few
 //! anchors. See the crate README for the API overview.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod addons;
 mod boolean;
