@@ -182,12 +182,26 @@ pub struct Pending {
     pub hidden: bool,
     /// [`crate::export_progress::now`] when the read started.
     pub(crate) started: f64,
+    /// What stays alive until this entry is removed ([`Placing::keep_next`]).
+    _keep: Option<Box<dyn std::any::Any + Send>>,
+}
+
+#[cfg(test)]
+impl Pending {
+    /// Does this entry keep a DWG drawing's conversion?
+    pub(crate) fn holds_conversion(&self) -> bool {
+        self._keep.as_ref().is_some_and(|keep| keep.is::<vectorcraft_cad::dwg::Held>())
+    }
 }
 
 /// The files being read for Place, in the order they were started.
 #[derive(Default)]
 pub struct Placing {
     pub pending: Vec<Pending>,
+    /// What the next read started ([`spawn_labeled`]) keeps alive until it is placed, canceled or
+    /// dropped: the conversion of a DWG drawing placed through its import options, which the read
+    /// then finds without converting the drawing again.
+    pub(crate) keep_next: Option<Box<dyn std::any::Any + Send>>,
     /// A deferred paste awaiting its own Swatch Conflict dialog.
     swatch_paste: Option<PendingSwatch>,
     /// Set by unit tests whose app reads the files the user places off the UI thread.
@@ -417,6 +431,7 @@ fn spawn_labeled(
     let jobs = app.jobs();
     app.placing.lane.push(&*jobs, "vectorcraft-place", job);
     let started = crate::export_progress::now(app);
+    let keep = app.placing.keep_next.take();
     app.placing.pending.push(Pending {
         name,
         label: label.clone(),
@@ -430,6 +445,7 @@ fn spawn_labeled(
         token,
         hidden: false,
         started,
+        _keep: keep,
     });
     let status = format!("{label}…");
     app.status(status.clone());

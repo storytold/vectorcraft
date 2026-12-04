@@ -83,9 +83,10 @@ struct Source {
 
 /// A DWG drawing converted off the UI thread ([`converted`]).
 pub(crate) struct Converted {
-    /// Its conversion, kept while the dialog is open so that its previews and its OK read the
-    /// drawing without converting it again.
-    _held: vectorcraft_cad::dwg::Held,
+    /// Its conversion, kept while the dialog is open, and for a place until the place's read is
+    /// done ([`crate::placing::Placing::keep_next`]), so that its previews, its OK and that read
+    /// read the drawing without converting it again.
+    held: vectorcraft_cad::dwg::Held,
     /// Where it is placed, taken when Place started; `None` when it opens.
     placement: Option<crate::opening::Placement>,
 }
@@ -399,7 +400,7 @@ pub(crate) fn converted(
     match info {
         Ok((info, held)) => {
             let opens = place.is_none();
-            if show(app, name, &bytes, path.clone(), place, &info, Some(Converted { _held: held, placement }))
+            if show(app, name, &bytes, path.clone(), place, &info, Some(Converted { held, placement }))
                 && opens
                 && let Some(path) = &path
             {
@@ -516,7 +517,11 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
                 insertion.clone().set(app);
                 insertion
             });
+            if let Some(converted) = &source.converted {
+                app.placing.keep_next = Some(Box::new(converted.held.clone()));
+            }
             let r = crate::place::run_for_user(app, &p).map(|_| ());
+            app.placing.keep_next = None;
             if let (Some(current), Some(insertion)) = (current, restore) {
                 current.restore_changed(&insertion, app);
             }
@@ -902,6 +907,29 @@ mod tests {
             crate::io::open_file(&mut app, &plan, true).unwrap();
             assert_eq!(app.opening.converting.len(), 2);
             finish_conversions(&mut app);
+        });
+    }
+
+    /// A DWG drawing converted off the UI thread and placed keeps its conversion until the place
+    /// read off the UI thread is done.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_dwg_conversion_is_kept_for_the_pending_read() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-pending-hold");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+            finish_conversions(&mut app);
+            host::confirm(&mut app, KIND).unwrap();
+            assert!(app.placing.pending.first().is_some_and(crate::placing::Pending::holds_conversion));
+            assert!(app.placing.keep_next.is_none());
+            while !app.placing.pending.is_empty() {
+                crate::placing::wait(&mut app);
+                crate::placing::poll(&mut app);
+            }
         });
     }
 
