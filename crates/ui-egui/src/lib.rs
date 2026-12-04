@@ -343,6 +343,9 @@ pub struct VectorcraftApp {
     /// (`--automation-read-root`, `--automation-write-root`); `None`: anywhere. See
     /// [`Self::with_automation_roots`].
     automation_roots: Option<Arc<AutomationRoots>>,
+    /// The last root frame of a drop of files the OS made in a pass that carried injected input: the drag session
+    /// delivers that drop in the next frame, which [`Self::ui`] confines to the automation roots as well.
+    confined_drop: Option<u64>,
     /// The plug-in install the approval dialog asks about, kept out of the dialog's fields, which
     /// `ui.dialog.set` writes.
     pub(crate) pending_plugin_install: Option<dialogs::plugin::PendingInstall>,

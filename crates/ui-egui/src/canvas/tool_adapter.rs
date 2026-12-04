@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell, RefMut};
 
-use craft::behavior::{CancelReason, CanvasView, Cursor, DropOperation, PointerKind as Device, PressPhase};
+use craft::behavior::{CancelReason, CanvasView, Cursor, PointerKind as Device, PressPhase};
 use craft::keymap::{Chord, Key};
 use craft::ui::canvas::ToolPath;
 use craft::ui::canvas::{
@@ -362,18 +362,13 @@ impl CanvasTool for SessionTool<'_> {
         // The press ends where it went up, with the keys held at its release.
         let up = self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx));
         let covered = self.covered(pointer);
-        let carried = super::drops::carried(&self.app(), cx, pointer, covered);
-        self.app().canvas.panes.released_from = carried.as_ref().map(|art| (art.document, art.revision));
-        let given_up = cx.over_drop_target() || carried.is_some();
+        // Carried art released off the canvas goes to the target the drag session resolves in this pass, a pane drawn
+        // later in the pass included: the session delivers the drop in the next pass.
+        let carried = super::drops::carried(&self.app(), cx, pointer, covered).is_some();
+        let given_up = cx.over_drop_target() || carried;
         if given_up {
             // The art goes to the drop target, or nowhere off the canvas: the move is given up where it started.
             let _ = self.app().session.cancel_interaction();
-        }
-        if let Some(art) = carried.filter(|_| !cx.over_drop_target()) {
-            // Released over a pane in the frame the pointer reached it: no target could take it yet.
-            let op = if up.mods.alt { DropOperation::Copy } else { DropOperation::Move };
-            let mut app = self.app();
-            app.canvas.panes.released = super::drops::released_on_pane(&app, art, pointer.pos, op);
         }
         self.app().canvas.grab = None;
         // When the pointer moved or the keys changed since the drag's last move, the tool gets a move where the press went
