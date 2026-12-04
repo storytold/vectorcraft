@@ -21,11 +21,12 @@ use std::sync::Arc;
 
 use vectorcraft_color::{Color, Gradient, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv};
+use vectorcraft_geom::shapes::CornerKind;
 use vectorcraft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 
 use crate::appearance::{AngleProfile, Appearance, AppearanceItem, Dash, PressureProfile, StrokeGradientMode, StrokeLayer, WidthProfile};
 use crate::live::{BlendOrientation, BlendSpacing, BlendSpec};
-use crate::node::{Node, NodeId, NodeKind};
+use crate::node::{LiveShape, Node, NodeId, NodeKind};
 use crate::text::TextObject;
 
 // =====================================================================================
@@ -1032,6 +1033,9 @@ enum Shape {
     /// Paths and compound paths; `members`: the subpath count of each member when both keys are
     /// compound paths.
     Path { pair: PathPair, rules: (FillRule, FillRule), members: Option<(Vec<usize>, Vec<usize>)> },
+    /// Two live rectangles: each step is a live rectangle whose size, transform and corner radii
+    /// lie between the keys', so their rounded corners stay circular arcs.
+    LiveRect(Box<(LiveRectParts, LiveRectParts)>),
     /// Text, symbols and images: their transforms interpolate.
     Placed,
     /// Anything else: a copy of the nearer key moved and scaled into the interpolated box.
@@ -1044,6 +1048,43 @@ pub struct Lerp {
     a: Node,
     b: Node,
     shape: Shape,
+}
+
+/// A live rectangle's size, transform, corner kinds and corner radii in document units.
+#[derive(Clone, Debug)]
+struct LiveRectParts {
+    w: f64,
+    h: f64,
+    radii: [f64; 4],
+    kinds: [CornerKind; 4],
+    xf: Affine,
+}
+
+/// The parts of `s` when it is a live rectangle, with its radii as the lengths it draws.
+fn live_rect(s: &LiveShape) -> Option<LiveRectParts> {
+    let LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf } = s else { return None };
+    let base = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
+    let resolved = crate::corners::resolve_stored_radii(&base, radii, *radii_relative);
+    let corners = vectorcraft_geom::corners::path_corners(&base);
+    let mut drawn = [0.0; 4];
+    for (c, r) in corners.iter().zip(vectorcraft_geom::corners::fitted_radii(&corners, &resolved)) {
+        if let Some(d) = drawn.get_mut(c.index) {
+            *d = r;
+        }
+    }
+    Some(LiveRectParts { w: *w, h: *h, radii: drawn, kinds: *kinds, xf: *xf })
+}
+
+/// The parts of `a` and `b` when steps between them can be live rectangles: both are live
+/// rectangles with the same corner kinds, turned and reflected alike, and with no scale or shear
+/// left in their transforms, so each step only moves and resizes and its corners stay circular.
+fn live_rect_pair(a: &LiveShape, b: &LiveShape) -> Option<(LiveRectParts, LiveRectParts)> {
+    let (x, y) = (live_rect(a)?, live_rect(b)?);
+    let (p, q) = (x.xf.as_coeffs(), y.xf.as_coeffs());
+    // A rotation or a reflection: unit columns at right angles.
+    let rigid =
+        |c: [f64; 6]| (c[0].hypot(c[1]) - 1.0).abs() < 1e-9 && (c[2].hypot(c[3]) - 1.0).abs() < 1e-9 && (c[0] * c[2] + c[1] * c[3]).abs() < 1e-9;
+    (x.kinds == y.kinds && rigid(p) && rigid(q) && p[..4].iter().zip(&q[..4]).all(|(a, b)| (a - b).abs() < 1e-9)).then_some((x, y))
 }
 
 /// `n` shrunk to a point at `c`: the counterpart of an object only one of two groups has.
@@ -1083,6 +1124,12 @@ impl Lerp {
             | (NodeKind::SymbolInstance { .. }, NodeKind::SymbolInstance { .. })
             | (NodeKind::Image(_), NodeKind::Image(_))
             | (NodeKind::PlacedDocument(_), NodeKind::PlacedDocument(_)) => Shape::Placed,
+            // A clicked start point asks for anchors to be paired; the path route does that.
+            (NodeKind::Path { live: Some(la), .. }, NodeKind::Path { live: Some(lb), .. })
+                if let Some(parts) = live_rect_pair(la, lb).filter(|_| starts == (None, None)) =>
+            {
+                Shape::LiveRect(Box::new(parts))
+            }
             _ => match (node_path(a), node_path(b)) {
                 (Some((pa, ra, ma)), Some((pb, rb, mb))) => {
                     Shape::Path { pair: PathPair::new(&pa, &pb, starts), rules: (ra, rb), members: ma.zip(mb) }
@@ -1144,6 +1191,28 @@ impl Lerp {
                         n
                     }
                 }
+            }
+            Shape::LiveRect(parts) => {
+                let (x, y) = &**parts;
+                let (p, q) = (x.xf.as_coeffs(), y.xf.as_coeffs());
+                let live = LiveShape::Rectangle {
+                    w: lerp_f64(x.w, y.w, t),
+                    h: lerp_f64(x.h, y.h, t),
+                    radii: std::array::from_fn(|i| lerp_f64(x.radii[i], y.radii[i], t)),
+                    kinds: x.kinds,
+                    radii_relative: false,
+                    xf: Affine::new([p[0], p[1], p[2], p[3], lerp_f64(p[4], q[4], t), lerp_f64(p[5], q[5], t)]),
+                };
+                let rule = match &base.kind {
+                    NodeKind::Path { rule, .. } => *rule,
+                    _ => FillRule::default(),
+                };
+                let mut n = Node::path(NodeId(0), live.to_path(), Appearance::default());
+                if let NodeKind::Path { rule: r, live: l, .. } = &mut n.kind {
+                    *r = rule;
+                    *l = Some(Box::new(live));
+                }
+                n
             }
             Shape::Placed => {
                 let mut n = base.clone();
@@ -2319,6 +2388,110 @@ mod tests {
         let line = |x: f64| PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 10.0, 0.0)], false));
         let m = PathPair::new(&line(0.0), &line(100.0), (None, Some(1))).at(0.5);
         assert_eq!(m.subpaths[0].anchors[0].p, Point::new(55.0, 0.0));
+    }
+
+    /// A live rectangle `w` by `h` at `(x, 0)` with every corner radius `r`.
+    fn rounded(x: f64, w: f64, h: f64, r: f64) -> Node {
+        let live =
+            LiveShape::Rectangle { w, h, radii: [r; 4], kinds: [CornerKind::Round; 4], radii_relative: false, xf: Affine::translate((x, 0.0)) };
+        let mut n = Node::path(NodeId(1), live.to_path(), Appearance::default());
+        if let NodeKind::Path { live: l, .. } = &mut n.kind {
+            *l = Some(Box::new(live));
+        }
+        n
+    }
+
+    /// The step's live radii, after checking that every curve of its outline is a circular arc of
+    /// that radius about the matching corner center.
+    fn round_step_radii(step: &Node) -> [f64; 4] {
+        let Some(LiveShape::Rectangle { radii, .. }) = step.live_shape() else { panic!("a live rectangle step: {step:?}") };
+        let r = radii[0];
+        let b = step.path_data().and_then(|p| p.bounds()).unwrap_or_default();
+        let centers = [(b.x0 + r, b.y0 + r), (b.x1 - r, b.y0 + r), (b.x1 - r, b.y1 - r), (b.x0 + r, b.y1 - r)].map(|(x, y)| Point::new(x, y));
+        let path = step.path_data().map(|p| p.to_bezpath()).unwrap_or_default();
+        let curves = path.segments().filter(|s| matches!(s, vectorcraft_geom::kurbo::PathSeg::Cubic(_))).count();
+        assert_eq!(curves, if r > 1e-9 { 4 } else { 0 }, "one arc per corner: {path:?}");
+        for seg in path.segments() {
+            if let vectorcraft_geom::kurbo::PathSeg::Cubic(c) = seg {
+                for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let p = c.eval(u);
+                    let d = centers.iter().map(|q| (p - *q).hypot()).fold(f64::INFINITY, f64::min);
+                    assert!((d - r).abs() < 0.01 * r.max(1.0), "{p:?} is {d} from its corner center, not {r}");
+                }
+            }
+        }
+        *radii
+    }
+
+    /// Steps between live rectangles are live rectangles whose corner radii lie between the keys'.
+    #[test]
+    fn steps_between_rounded_rectangles_keep_round_corners() {
+        let blend = Lerp::new(&rounded(0.0, 100.0, 100.0, 10.0), &rounded(300.0, 200.0, 60.0, 30.0), (None, None));
+        for r in round_step_radii(&blend.at(0.5)) {
+            assert!((r - 20.0).abs() < 1e-9, "{r}");
+        }
+        let blend = Lerp::new(&rounded(0.0, 100.0, 100.0, 0.0), &rounded(300.0, 200.0, 60.0, 30.0), (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            for r in round_step_radii(&blend.at(t)) {
+                assert!((r - 30.0 * t).abs() < 1e-9, "{t}: {r}");
+            }
+        }
+        // A radius too large for its rectangle counts as the radius it draws.
+        let blend = Lerp::new(&rounded(0.0, 20.0, 20.0, 100.0), &rounded(300.0, 200.0, 200.0, 10.0), (None, None));
+        for r in round_step_radii(&blend.at(0.5)) {
+            assert!((r - 10.0).abs() < 1e-9, "{r}");
+        }
+        // Keys turned differently keep the anchor-by-anchor route.
+        let mut turned = rounded(300.0, 200.0, 60.0, 30.0);
+        turned.transform(Affine::rotate(0.5), false);
+        assert!(matches!(Lerp::new(&rounded(0.0, 100.0, 100.0, 10.0), &turned, (None, None)).shape, Shape::Path { .. }));
+        let mut a = rounded(0.0, 100.0, 100.0, 10.0);
+        let mut b = rounded(300.0, 100.0, 100.0, 30.0);
+        a.transform(Affine::rotate(30.0_f64.to_radians()), false);
+        b.transform(Affine::rotate(390.0_f64.to_radians()), false);
+        let blend = Lerp::new(&a, &b, (None, None));
+        assert!(matches!(&blend.shape, Shape::LiveRect(_)));
+        let step = blend.at(0.5);
+        let Some(LiveShape::Rectangle { xf, .. }) = step.live_shape() else { panic!("a live rectangle step") };
+        let Some(LiveShape::Rectangle { xf: first, .. }) = a.live_shape() else { panic!("a live rectangle key") };
+        assert_eq!(xf.as_coeffs()[..4], first.as_coeffs()[..4]);
+        for starts in [(Some(0), None), (None, Some(0))] {
+            assert!(matches!(Lerp::new(&a, &b, starts).shape, Shape::Path { .. }));
+        }
+        b.transform(Affine::scale_non_uniform(-1.0, 1.0), false);
+        assert!(matches!(Lerp::new(&a, &b, (None, None)).shape, Shape::Path { .. }));
+        for scale in [1.0, 1e-200] {
+            let mut a = rounded(0.0, 100.0, 100.0, 10.0);
+            let mut b = rounded(300.0, 100.0, 100.0, 30.0);
+            a.transform(Affine::scale_non_uniform(scale, scale * 1e-12), false);
+            b.transform(Affine::scale_non_uniform(scale, -scale * 1e-12), false);
+            assert!(matches!(Lerp::new(&a, &b, (None, None)).shape, Shape::Path { .. }));
+        }
+        // Keys whose corner kinds differ keep the anchor-by-anchor route.
+        let mut kinds = [CornerKind::Round; 4];
+        kinds[2] = CornerKind::InvertedRound;
+        let live = LiveShape::Rectangle { w: 200.0, h: 60.0, radii: [30.0; 4], kinds, radii_relative: false, xf: Affine::translate((300.0, 0.0)) };
+        let mut inverted = Node::path(NodeId(1), live.to_path(), Appearance::default());
+        if let NodeKind::Path { live: l, .. } = &mut inverted.kind {
+            *l = Some(Box::new(live));
+        }
+        let blend = Lerp::new(&rounded(0.0, 100.0, 100.0, 10.0), &inverted, (None, None));
+        assert!(matches!(blend.shape, Shape::Path { .. }));
+        // The last step is the inverted key's outline.
+        assert_eq!(blend.at(1.0).path_data().and_then(|p| p.bounds()), inverted.path_data().and_then(|p| p.bounds()));
+        // Each step keeps the fill rule of the key it is nearer.
+        let mut a = rounded(0.0, 100.0, 100.0, 10.0);
+        if let NodeKind::Path { rule, .. } = &mut a.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        let blend = Lerp::new(&a, &rounded(300.0, 200.0, 60.0, 30.0), (None, None));
+        assert!(matches!(&blend.shape, Shape::LiveRect(_)));
+        let rule = |n: &Node| match &n.kind {
+            NodeKind::Path { rule, .. } => *rule,
+            _ => panic!("a path step: {n:?}"),
+        };
+        assert_eq!(rule(&blend.at(0.25)), FillRule::EvenOdd);
+        assert_eq!(rule(&blend.at(0.75)), FillRule::NonZero);
     }
 
     /// A step between two distorted images has its corners between the keys' corners.

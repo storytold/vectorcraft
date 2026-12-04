@@ -157,6 +157,28 @@ fn inside_and_outside_are_off_for_open_paths_and_on_for_type() {
     assert_eq!(align(&panel), vectorcraft_doc::StrokeAlign::Inside, "type's characters do, around their glyphs");
 }
 
+/// A closed path without dashes still shows its cap and takes a new one, ready for when dashes are turned on.
+#[test]
+fn caps_stay_on_for_a_solid_closed_path() {
+    use craft::behavior::Mixed;
+    use vectorcraft_doc::LineCap;
+
+    let mut app = app_with_rect();
+    run(&mut app, "paint.setStroke", json!({"color": "#222222"}));
+    run(&mut app, "stroke.set", json!({"cap": "square"}));
+    let mut panel = Panel::new(app, stroke::show);
+    panel.frame();
+    let stroke = |p: &Panel| current_stroke(&p.app()).unwrap();
+    assert!(stroke(&panel).dash.is_none(), "the rectangle's stroke is solid");
+    assert!(panel.enabled("Butt / Flat"));
+    assert!(panel.enabled("Square"));
+    assert_eq!(panel.toggled("Square"), Some(Mixed::Same(true)), "the current cap is lit");
+    let baseline = panel.app().session.active().unwrap().history.undo.len();
+    panel.click("Butt / Flat");
+    assert_eq!(stroke(&panel).cap, LineCap::Butt);
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), baseline + 1);
+}
+
 /// While the Type tool edits text, Align Stroke styles the selected characters' stroke.
 #[test]
 fn align_stroke_styles_the_characters_the_type_tool_selects() {

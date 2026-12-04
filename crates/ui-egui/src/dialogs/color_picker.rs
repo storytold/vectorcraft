@@ -8,7 +8,8 @@
 //!
 //! A command dialog's colour row raises a `ColorRequest`; [`pump`] opens a picker over that dialog
 //! and answers the row with its OK. Every picker has the Color Swatches view; one over Recolor
-//! Artwork shows the library that Limit to Library limits to. The OK for a Save for Web colour table cell shifts the cell's
+//! Artwork shows the library that Limit to Library limits to and the document's swatches as they
+//! were before its preview, and its OK on a global or spot swatch gives the row that swatch. The OK for a Save for Web colour table cell shifts the cell's
 //! colour in the table instead ([`super::save_for_web::take_palette_pick`]).
 //!
 //! Fields agents set with `ui.dialog.set`: the framework picker's (`color`, `mode`, `webColors`,
@@ -19,12 +20,13 @@ use std::sync::Arc;
 
 use craft::cms::Profile;
 use craft::cms::convert::CmykConverter;
-use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickerLibrary, PickerSwatches};
+use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickedSwatch, PickerLibrary, PickerSwatches};
 use craft::theme::Srgba;
 use craft::ui::dialog::{DialogId, DialogResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
+use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::ColorMode;
 use vectorcraft_engine::cmd::color_value;
@@ -81,6 +83,11 @@ pub(crate) struct Open {
     pub keep: bool,
     /// The live preview of its colour on the target.
     pub preview: LivePreview,
+    /// What its Color Swatches view listed when it opened, over Recolor Artwork; empty otherwise.
+    pub view: ViewSwatches,
+    /// The Recolor Artwork row it opened for, as its `from` colors and its `to` color; `None`
+    /// otherwise. OK answers nothing when the row at its key no longer matches.
+    pub row: Option<Value>,
 }
 
 /// The records of the colour area's open dialogs: one holder, so the app has one field for them.
@@ -127,23 +134,91 @@ pub(crate) fn open_picker(app: &VectorcraftApp) -> Option<DialogId> {
 /// The document's swatches and the swatch libraries as the picker's Color Swatches view: solid
 /// colours only, tints as their colour.
 pub(crate) fn swatch_view(app: &VectorcraftApp) -> PickerSwatches {
-    let solid = |swatches: &[vectorcraft_color::Swatch]| -> Vec<(Label, Srgba)> {
-        swatches.iter().filter_map(|s| Some((Label::from(s.name.clone()), srgba(&s.paint.color()?)))).collect()
+    swatch_view_of(app, false).0
+}
+
+/// [`swatch_view`], with the document's swatches as they were before the preview when
+/// `before_preview` (over Recolor Artwork, whose `recolor.apply` reads them so), and the libraries
+/// it lists, which a pick's place in the view is read against.
+fn swatch_view_of(app: &VectorcraftApp, before_preview: bool) -> (PickerSwatches, ViewSwatches) {
+    let listed = view_libraries(app, before_preview);
+    let libraries = listed
+        .iter()
+        .map(|(_, name, swatches)| {
+            let cells = swatches.iter().filter_map(|s| Some((Label::from(s.name.clone()), srgba(&s.paint.color()?)))).collect();
+            PickerLibrary::new(name.clone(), cells)
+        })
+        .collect();
+    let kept = listed.into_iter().map(|(key, _, swatches)| (key, swatches)).collect();
+    (PickerSwatches::new(libraries, tl!("Open a document to see its swatches.")), kept)
+}
+
+/// The libraries a picker's Color Swatches view lists, as it opened: each with its Limit to Library
+/// key and its colour swatches, one for one with the view's cells.
+pub(crate) type ViewSwatches = Vec<(String, Vec<vectorcraft_color::Swatch>)>;
+
+/// The libraries of [`swatch_view_of`] in its order, each with its Limit to Library key, its name
+/// and its colour swatches (the swatches the view lists, one for one).
+fn view_libraries(app: &VectorcraftApp, before_preview: bool) -> Vec<(String, Label, Vec<vectorcraft_color::Swatch>)> {
+    let solid = |swatches: &mut dyn Iterator<Item = &vectorcraft_color::Swatch>| -> Vec<vectorcraft_color::Swatch> {
+        swatches.filter(|s| s.paint.color().is_some()).cloned().collect()
     };
-    let mut libraries = Vec::new();
-    if let Some(st) = app.session.active() {
-        let all: Vec<_> = st.doc.swatches.iter().chain(st.doc.swatch_groups.iter().flat_map(|g| g.swatches.iter())).cloned().collect();
-        libraries.push(PickerLibrary::new(Label::from(DOCUMENT_SWATCHES), solid(&all)));
-    } else {
-        libraries.push(PickerLibrary::new(Label::from(DOCUMENT_SWATCHES), Vec::new()));
-    }
+    let doc = app.session.active().map(|st| match &st.interaction {
+        Some(it) if before_preview => &it.doc,
+        _ => &st.doc,
+    });
+    let mut libraries = vec![(
+        swatchlib::DOCUMENT_SWATCHES.to_string(),
+        Label::from(DOCUMENT_SWATCHES),
+        doc.map(|doc| solid(&mut doc.swatches.iter().chain(doc.swatch_groups.iter().flat_map(|g| g.swatches.iter())))).unwrap_or_default(),
+    )];
     for lib in colour_libraries(app) {
         let swatches = swatchlib::library(&app.session, &lib.id)
-            .map(|(_, l)| solid(&l.swatches.iter().chain(l.groups.iter().flat_map(|g| g.swatches.iter())).cloned().collect::<Vec<_>>()))
+            .map(|(_, l)| solid(&mut l.swatches.iter().chain(l.groups.iter().flat_map(|g| g.swatches.iter()))))
             .unwrap_or_default();
-        libraries.push(PickerLibrary::new(Label::from(lib.name.clone()), swatches));
+        libraries.push((lib.id.clone(), Label::from(lib.name.clone()), swatches));
     }
-    PickerSwatches::new(libraries, tl!("Open a document to see its swatches."))
+    libraries
+}
+
+/// The swatch a Color Picker over Recolor Artwork answered with: `Some((swatch, color))` for a
+/// global or spot swatch that is not a tint of another one (`{name, library}` and its colour, in its
+/// own model), `None` for another swatch; outer `None` when the view has no such swatch. `view` is
+/// what the picker's view listed when it opened.
+fn picked_row_swatch(app: &mut VectorcraftApp, view: &ViewSwatches, picked: PickedSwatch) -> Option<Option<(Value, Color)>> {
+    let (key, swatches) = view.get(picked.library)?;
+    let s = swatches.get(picked.index)?;
+    let keeps = (s.global || s.spot) && matches!(s.paint, Paint::Solid { swatch: None, .. });
+    let color = s.paint.color()?;
+    if keeps
+        && swatches[..picked.index].iter().any(|w| {
+            w.name == s.name
+                && matches!(w.paint, Paint::Solid { swatch: None, .. })
+                && w.paint.color().is_some_and(|c| ColorKey::of(&c) == ColorKey::of(&color))
+        })
+    {
+        app.status(tl!("The swatch could not be kept because another swatch has its name and color."));
+        return Some(None);
+    }
+    Some(keeps.then(|| (json!({"name": s.name, "library": key}), color)))
+}
+
+/// Where the first swatch `name` of library `key` with colour `c` (compared as colour keys, as
+/// `recolor.apply` finds it) stands in `view`, for a picker reopened over a Recolor Artwork row
+/// that has it.
+fn view_place(app: &VectorcraftApp, view: &ViewSwatches, name: &str, key: &str, c: &Color) -> Option<PickedSwatch> {
+    let key = if key == swatchlib::DOCUMENT_SWATCHES { key.to_string() } else { swatchlib::library(&app.session, key)?.0.id };
+    view.iter().enumerate().find_map(|(li, (k, swatches))| {
+        if k != &key {
+            return None;
+        }
+        let fits = |s: &vectorcraft_color::Swatch| {
+            s.name == name
+                && matches!(s.paint, Paint::Solid { swatch: None, .. })
+                && s.paint.color().is_some_and(|w| ColorKey::of(&w) == ColorKey::of(c))
+        };
+        swatches.iter().position(fits).map(|i| PickedSwatch::new(li, i))
+    })
 }
 
 /// The index in [`swatch_view`]'s libraries of the library a Limit to Library key names
@@ -212,6 +287,12 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if let Some((document, _, index, _)) = artboard {
         dialog = dialog.instance((document, index));
     }
+    // The picker adds no dimming of its own over the canvas, so its live preview shows the true color; another open
+    // dialog's scrim can still dim the canvas. Presses on it stay blocked:
+    // the app does not take the picker's canvas eyedropper request.
+    if let Some(canvas) = crate::doc_windows::current(app).map(crate::canvas::canvas_id) {
+        dialog = dialog.canvas(canvas).canvas_samples(false);
+    }
     let id = dialogs.with(|h| h.open(dialog));
     // A picker the open replaced leaves its preview behind: end it.
     if let Some(at) = app.color_dialogs.pickers.iter().position(|open| open.id == id) {
@@ -228,8 +309,26 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     };
     // OK with the artboard's color (or the white that stands in for none) unchanged keeps the artboard as it is.
     let keep = artboard.is_some() && p.get("color").is_none();
-    app.color_dialogs.pickers.push(Open { id, target, start, keep, preview: LivePreview::default() });
+    app.color_dialogs.pickers.push(Open { id, target, start, keep, preview: LivePreview::default(), view: Vec::new(), row: None });
     Ok(Value::Null)
+}
+
+/// The reason `ui.dialog.confirm` with `params` fails, when it would confirm a picker whose Recolor
+/// Artwork row changed since the picker opened (OK would then answer nothing). The picker stays open.
+pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Result<(), String> {
+    let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
+    let Some(open) = app.color_dialogs.pickers.iter().find(|open| open.id == id) else { return Ok(()) };
+    if let (Target::Answer { parent, key }, Some(row)) = (&open.target, &open.row)
+        && super::recolor::row_identity_in(host, *parent, key).as_ref() != Some(row)
+    {
+        return Err(rows_changed());
+    }
+    Ok(())
+}
+
+/// Why a picker's OK answers nothing over Recolor Artwork.
+pub(super) fn rows_changed() -> String {
+    tl!("The Recolor Artwork rows changed while the Color Picker was open").to_string()
 }
 
 /// Once per frame (after the shell pass): opens a picker for each dialog's colour request, previews
@@ -241,12 +340,20 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let start = request.color.unwrap_or(Srgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 });
         let key = request.key.clone();
         let library = super::recolor::limit_to(&dialogs, parent).and_then(|limit| library_index(app, &limit));
+        let over_recolor = super::recolor::is_recolor(&dialogs, parent);
+        let (swatches, listed) = swatch_view_of(app, over_recolor);
+        let view = if over_recolor { listed } else { Vec::new() };
+        // A row picked from a swatch has that swatch marked again, while the row's colour is its colour.
+        let row_swatch = super::recolor::row_swatch_of(&dialogs, parent, &key)
+            .and_then(|(name, lib, to)| view_place(app, &view, &name, &lib, &to))
+            .filter(|p| picked_row_swatch(app, &view, *p).flatten().is_some());
         let child = ColorPickerDialog::from_request(request)
             .eyedropper(true)
             .add_to_swatches(false)
             .gamut(gamut(app))
             .working_rgb(WorkingRgb)
-            .swatch_view(swatch_view(app));
+            .swatch_view(swatches);
+        let row = super::recolor::row_identity(&dialogs, parent, &key);
         let id = dialogs.with(|h| h.open_child(child, parent));
         // Over Recolor Artwork, the swatches view shows the library that Limit to Library limits to.
         if let Some(i) = library
@@ -254,7 +361,21 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         {
             app.status(e);
         }
-        app.color_dialogs.pickers.push(Open { id, target: Target::Answer { parent, key }, start, keep: false, preview: LivePreview::default() });
+        // A picker set to a layout without the swatches view refuses the mark and keeps the colour. A
+        // swatch of another library than the one Limit to Library limits to is not marked, so the
+        // view keeps showing that library.
+        if let Some(p) = row_swatch.filter(|p| library.is_none_or(|i| p.library == i)) {
+            let _ = dialogs.with(|h| h.set_json_field(ctx, id, "swatch", json!([p.library, p.index])));
+        }
+        app.color_dialogs.pickers.push(Open {
+            id,
+            target: Target::Answer { parent, key },
+            start,
+            keep: false,
+            preview: LivePreview::default(),
+            view,
+            row,
+        });
     }
     let busy = app.screen_pick.busy();
     let mut pickers = std::mem::take(&mut app.color_dialogs.pickers);
@@ -310,6 +431,19 @@ fn finish(
     let preview = std::mem::take(&mut open.preview);
     match (result, &open.target) {
         (Some(DialogResult::Ok(r)), Target::Answer { parent, key }) => {
+            // A row that the dialog's rows changed under (`ui.dialog.set`) takes no answer.
+            if open.row.is_some() && super::recolor::row_identity(dialogs, *parent, key) != open.row {
+                app.status(rows_changed());
+                return;
+            }
+            // Over Recolor Artwork, a colour picked from a swatch carries the swatch to the row.
+            if let Some(swatch) = r.swatch.and_then(|p| picked_row_swatch(app, &open.view, p))
+                && super::recolor::is_recolor(dialogs, *parent)
+            {
+                super::recolor::answer_swatch(dialogs, *parent, key, swatch);
+            }
+            // The pump applies the answer later; it drops it when the row changed in between.
+            super::recolor::answer_row(dialogs, *parent, open.row.clone());
             if !super::save_for_web::take_palette_pick(app, *parent, key, open.start, r.picked.color) {
                 dialogs.with(|h| h.answer_color(*parent, key, r.picked.color));
             }

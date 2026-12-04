@@ -93,8 +93,13 @@ impl Adjust {
         {
             old.preview.cancel(app);
         }
+        let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
         let dialog = HostedParamDialog::new(&ctx, self.kind, (self.initial)(), move |fields| {
-            ParamDialog::new(self.kind, self.label, (self.rows)()).values(Bind::bound(fields)).previews(true)
+            let dialog = ParamDialog::new(self.kind, self.label, (self.rows)()).values(Bind::bound(fields)).previews(true);
+            match canvas {
+                Some(canvas) => dialog.canvas(canvas),
+                None => dialog,
+            }
         });
         let id = host::open_held(app, dialog, move |app, answer| self.commit(app, answer)).ok_or(NO_WINDOW)?;
         *(self.slot)(&mut app.color_dialogs) = Some(Open { id, document, preview: LivePreview::default() });
