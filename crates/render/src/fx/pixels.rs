@@ -570,9 +570,13 @@ impl Renderer {
         let mut off = frame.offscreen_context(w, h);
         self.inside_layer(|s| paint(s, &mut off, &frame));
         off.flush();
-        let mut pm = vello_cpu::Pixmap::new(w, h);
+        let mut pm = crate::group::blank_pixmap(w, h);
         off.render(&mut pm, &mut self.resources);
-        let mut pixels = pm.data_as_u8_slice().to_vec();
+        #[cfg(test)]
+        let rendered = pm.data().as_ptr() as usize;
+        let mut pixels = crate::group::into_bytes(pm);
+        #[cfg(test)]
+        crate::group::RASTERIZE_BUFFERS.with(|b| b.set((rendered, pixels.as_ptr() as usize)));
         r.finish(&mut pixels);
         Some((pixels, usize::from(w), usize::from(h)))
     }
