@@ -61,9 +61,10 @@ struct Paste {
 
 /// Where new art goes in the active document: the current layer, the isolated group or object, and
 /// the drawing mode with the object Draw Inside draws into. A paste and a placed file read off the
-/// UI thread keep the one from when they were given.
+/// UI thread keep the one from when they were given, and so does a DWG drawing placed while it is
+/// converted ([`crate::opening::convert_drawing`]).
 #[derive(Clone, PartialEq)]
-struct Insertion {
+pub(crate) struct Insertion {
     layer: Option<vectorcraft_doc::NodeId>,
     isolation: Option<vectorcraft_doc::NodeId>,
     draw_mode: vectorcraft_engine::DrawMode,
@@ -72,13 +73,13 @@ struct Insertion {
 
 impl Insertion {
     /// Where new art goes in `app`'s active document now.
-    fn of(app: &VectorcraftApp) -> Option<Self> {
+    pub(crate) fn of(app: &VectorcraftApp) -> Option<Self> {
         let st = app.session.doc().ok()?;
         Some(Self { layer: st.active_layer, isolation: st.isolation, draw_mode: app.session.draw_mode, draw_inside: app.session.draw_inside })
     }
 
     /// Make it where new art goes in `app`'s active document → where new art went before.
-    fn set(self, app: &mut VectorcraftApp) -> Option<Self> {
+    pub(crate) fn set(self, app: &mut VectorcraftApp) -> Option<Self> {
         let st = app.session.doc_mut().ok()?;
         let (layer, isolation) = (std::mem::replace(&mut st.active_layer, self.layer), std::mem::replace(&mut st.isolation, self.isolation));
         let draw_mode = std::mem::replace(&mut app.session.draw_mode, self.draw_mode);
@@ -104,7 +105,7 @@ impl Insertion {
 
     /// `self` when new art can still go there ([`Self::usable`]), else `now`: where new art went
     /// before the paste or the place selected anything again.
-    fn or_now(self, now: Option<&Self>, app: &VectorcraftApp, draws_inside: bool) -> Self {
+    pub(crate) fn or_now(self, now: Option<&Self>, app: &VectorcraftApp, draws_inside: bool) -> Self {
         match now {
             Some(now) if !self.usable(app, draws_inside) => now.clone(),
             _ => self,
@@ -114,7 +115,7 @@ impl Insertion {
     /// Put back each part of `self` (where new art went before [`Self::set`] set `started`) that
     /// differs from `started`, what the user changed meanwhile; a part the paste or the place
     /// itself changed stays as it left it.
-    fn restore_changed(self, started: &Self, app: &mut VectorcraftApp) {
+    pub(crate) fn restore_changed(self, started: &Self, app: &mut VectorcraftApp) {
         if let Ok(st) = app.session.doc_mut() {
             if self.layer != started.layer {
                 st.active_layer = self.layer;
@@ -181,12 +182,26 @@ pub struct Pending {
     pub hidden: bool,
     /// [`crate::export_progress::now`] when the read started.
     pub(crate) started: f64,
+    /// What stays alive until this entry is removed ([`Placing::keep_next`]).
+    _keep: Option<Box<dyn std::any::Any + Send>>,
+}
+
+#[cfg(test)]
+impl Pending {
+    /// Does this entry keep a DWG drawing's conversion?
+    pub(crate) fn holds_conversion(&self) -> bool {
+        self._keep.as_ref().is_some_and(|keep| keep.is::<vectorcraft_cad::dwg::Held>())
+    }
 }
 
 /// The files being read for Place, in the order they were started.
 #[derive(Default)]
 pub struct Placing {
     pub pending: Vec<Pending>,
+    /// What the next read started ([`spawn_labeled`]) keeps alive until it is placed, canceled or
+    /// dropped: the conversion of a DWG drawing placed through its import options, which the read
+    /// then finds without converting the drawing again.
+    pub(crate) keep_next: Option<Box<dyn std::any::Any + Send>>,
     /// A deferred paste awaiting its own Swatch Conflict dialog.
     swatch_paste: Option<PendingSwatch>,
     /// Set by unit tests whose app reads the files the user places off the UI thread.
@@ -416,6 +431,7 @@ fn spawn_labeled(
     let jobs = app.jobs();
     app.placing.lane.push(&*jobs, "vectorcraft-place", job);
     let started = crate::export_progress::now(app);
+    let keep = app.placing.keep_next.take();
     app.placing.pending.push(Pending {
         name,
         label: label.clone(),
@@ -429,6 +445,7 @@ fn spawn_labeled(
         token,
         hidden: false,
         started,
+        _keep: keep,
     });
     let status = format!("{label}…");
     app.status(status.clone());

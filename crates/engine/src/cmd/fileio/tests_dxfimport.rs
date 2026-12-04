@@ -14,7 +14,7 @@ fn b64(bytes: &[u8]) -> String {
 
 /// A millimetre drawing: a 200 × 100 rectangle on layer Walls, a circle on layer Notes, a block
 /// "Mark" (a short line) inserted twice, and a paper layout holding a line.
-fn plan() -> Vec<u8> {
+pub(super) fn plan() -> Vec<u8> {
     let pairs: &[(i32, &str)] = &[
         (0, "SECTION"),
         (2, "HEADER"),

@@ -236,6 +236,17 @@ impl Palettes {
         None
     }
 
+    /// Drops the events at the front of the line that [`Palettes::next`] would drop, so that the
+    /// line is empty or starts with an event that can still run.
+    fn drop_stale(&mut self) {
+        while let Some(q) = self.waiting.front() {
+            if self.resolved(q.clone()).is_some() {
+                break;
+            }
+            self.waiting.pop_front();
+        }
+    }
+
     /// As [`Palettes::next`], for the palettes of the engine `engine` only: the events of other
     /// engines' palettes keep their places in line. Events whose file access scopes do not cover
     /// the run's scope wait for runs of their own ([`Queued::scope`]). Eligible events run oldest
@@ -252,7 +263,13 @@ impl Palettes {
 
     /// The taken event `q` given to its control in its palette, and that palette, or `None` when it
     /// is dropped ([`Palettes::next`]).
-    fn checked(&self, mut q: Queued) -> Option<(ScriptPalette, Queued)> {
+    fn checked(&self, q: Queued) -> Option<(ScriptPalette, Queued)> {
+        let (p, q) = self.resolved(q)?;
+        Some((p.clone(), q))
+    }
+
+    /// [`Palettes::checked`] without the copy of the palette.
+    fn resolved(&self, mut q: Queued) -> Option<(&ScriptPalette, Queued)> {
         let p = self.list.iter().find(|p| p.id == q.palette && p.visible)?;
         if let Some(c) = control_of(&mut q.event) {
             *c = p.dialog.index_of(q.element?)?;
@@ -271,7 +288,7 @@ impl Palettes {
         } else {
             q.event = scriptui::check_event(&p.dialog, q.event).ok()?;
         }
-        Some((p.clone(), q))
+        Some((p, q))
     }
 
     /// The oldest waiting event for a palette of the engine `engine`, which a palette's `update()`
@@ -414,6 +431,12 @@ impl Session {
         self.script_palettes.waiting.len()
     }
 
+    /// The number of the last palette event put in line, which an event added, or merged into a
+    /// waiting one, changes.
+    pub fn script_palette_last_ticket(&self) -> u64 {
+        self.script_palettes.last_ticket
+    }
+
     /// The changes that wait for a run, as (palette id, the id of the control they change).
     pub fn script_palette_changes_waiting(&self) -> Vec<(u64, u64)> {
         self.script_palettes
@@ -456,7 +479,12 @@ impl Session {
     /// run is going or no event waits; otherwise the run's name, or the error that ended it before
     /// it began. An open edit that cannot be settled gives its error, and the events keep waiting.
     pub fn script_palette_start(&mut self) -> Option<Result<String>> {
-        if self.script_running() || self.script_palettes.waiting.is_empty() {
+        if self.script_running() {
+            return None;
+        }
+        // Events that can no longer run do not settle the open edit.
+        self.script_palettes.drop_stale();
+        if self.script_palettes.waiting.is_empty() {
             return None;
         }
         // An event waits while a drag or an undo group is open, which a run cannot start in.
@@ -507,6 +535,9 @@ impl Session {
         let want = self.script_palettes.last_ticket;
         let mut mine = None;
         loop {
+            if !self.script_running() {
+                self.script_palettes.drop_stale();
+            }
             if !self.script_running()
                 && !self.script_palettes.waiting.is_empty()
                 && let Err(e) = self.settle_for_script()
