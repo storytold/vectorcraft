@@ -226,6 +226,8 @@ pub fn char_attrs(v: &CharStyle) -> Map<String, Value> {
         ("kerning", json!(v.kerning)),
         ("opticalKerning", json!(v.optical_kerning)),
         ("features", json!(v.features)),
+        ("fill_opacity", json!(v.fill_opacity)),
+        ("stroke_opacity", json!(v.stroke_opacity)),
         ("overprint_fill", json!(v.overprint_fill)),
         ("overprint_stroke", json!(v.overprint_stroke)),
         ("stroke_cap", json!(v.stroke_cap)),
@@ -1155,12 +1157,12 @@ fn unused(s: &mut Session, kind: Kind) -> Result<Value> {
 /// The styles of `kind` in `src` that load, with their source names so that art in the file keeps
 /// referring to them: not the Normal style, and not one whose attributes don't read, whose sizes,
 /// scales, leading, tracking, kerning, shifts, rotation, Insert Aki, Tsume, diacritic positions, Warichu Settings, Small Caps,
-/// variable font axes or stroke weight, miter limit or dashes are out of the range `charStyle.new` takes ([`CharStyle::check_ranges`]), whose
+/// variable font axes, paint opacity or stroke weight, miter limit or dashes are out of the range `charStyle.new` takes ([`CharStyle::check_ranges`]), whose
 /// indents, spacing, Hyphenation or Justification options or tab stops are out of the range
 /// `paraStyle.new` takes, or whose name is empty, which are skipped. → (the styles, the names in
 /// `src` of those skipped)
 fn loadable(src: &Document, kind: Kind) -> (Vec<TextStyleDef>, Vec<String>) {
-    const RANGED: [&str; 32] = [
+    const RANGED: [&str; 34] = [
         "size",
         "h_scale",
         "v_scale",
@@ -1180,6 +1182,8 @@ fn loadable(src: &Document, kind: Kind) -> (Vec<TextStyleDef>, Vec<String>) {
         "warichuLines",
         "warichuGap",
         "warichuScale",
+        "fill_opacity",
+        "stroke_opacity",
         "stroke_width",
         "stroke_miter_limit",
         "stroke_dash",

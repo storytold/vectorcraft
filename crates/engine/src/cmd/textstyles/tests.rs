@@ -1473,6 +1473,60 @@ fn char_style_redefined_to_the_defaults_updates_its_text() {
     assert_eq!(Value::Object(s.doc().unwrap().doc.char_styles[0].attrs.clone()), json!({"charAlign": "romanBaseline"}));
 }
 
+#[test]
+fn character_style_paint_opacities_capture_apply_and_redefine() {
+    let (mut s, source) = session_with_text("Source");
+    let [linked, local] =
+        ["Linked", "Local"].map(|text| s.execute("text.create", &json!({"x": 10, "y": 90, "text": text})).unwrap()["id"].as_u64().unwrap());
+    let set = |s: &mut Session, id, fill, stroke| {
+        s.edit("Set character paint opacities", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("expected text") };
+            for r in &mut t.runs {
+                (r.style.fill_opacity, r.style.stroke_opacity) = (fill, stroke);
+            }
+            Ok(())
+        })
+        .unwrap();
+    };
+    let ids = [source, linked, local];
+    let opacities = |s: &Session| {
+        ids.map(|id| {
+            let st = &runs(s, id)[0].style;
+            (st.fill_opacity, st.stroke_opacity)
+        })
+    };
+    let def = |s: &Session| s.doc().unwrap().doc.char_styles.iter().find(|d| d.name == "Halo").unwrap().attrs.clone();
+    set(&mut s, source, 0.25, 0.5);
+    s.execute("charStyle.new", &json!({"name": "Halo", "id": source})).unwrap();
+    let translucent = def(&s);
+    assert_eq!((&translucent["fill_opacity"], &translucent["stroke_opacity"]), (&json!(0.25), &json!(0.5)));
+    s.execute("charStyle.apply", &json!({"name": "Halo", "ids": ids})).unwrap();
+    assert_eq!(opacities(&s), [(0.25, 0.5); 3]);
+
+    let saved = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    assert_eq!(saved.char_styles.iter().find(|d| d.name == "Halo").unwrap().attrs, translucent);
+
+    set(&mut s, local, 0.75, 0.5);
+    set(&mut s, source, 1.0, 1.0);
+    s.execute("charStyle.redefine", &json!({"name": "Halo", "id": source})).unwrap();
+    let opaque = def(&s);
+    assert_eq!((&opaque["fill_opacity"], &opaque["stroke_opacity"]), (&json!(1.0), &json!(1.0)));
+    let restored = [(1.0, 1.0), (1.0, 1.0), (0.75, 1.0)];
+    assert_eq!(opacities(&s), restored);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(def(&s), translucent);
+    assert_eq!(opacities(&s), [(1.0, 1.0), (0.25, 0.5), (0.75, 0.5)]);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(def(&s), opaque);
+    assert_eq!(opacities(&s), restored);
+
+    for attrs in [json!({"fill_opacity": -0.1}), json!({"stroke_opacity": 1.1})] {
+        assert!(s.execute("charStyle.setAttrs", &json!({"name": "Halo", "attrs": attrs})).is_err());
+    }
+    assert_eq!(def(&s), opaque);
+    assert_eq!(opacities(&s), restored);
+}
+
 /// A style captured from type without Variable Font settings sets none explicitly (`{}`):
 /// applying it clears type's settings, and redefining it from type whose settings were reset
 /// resets the type that uses it.
