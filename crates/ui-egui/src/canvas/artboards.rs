@@ -106,10 +106,22 @@ pub(super) fn apply(app: &mut VectorcraftApp, out: &PasteboardOutput) -> Option<
 pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win, kind: BodyKind) -> Option<Point> {
     let (Some(st), Some(view)) = (app.session.documents().get(win.0), crate::doc_windows::view(app, win)) else { return None };
     let outline = view.outline;
-    let list = frames(app, st, view, outline);
+    let comparison = kind == BodyKind::Live && super::split::enabled(app);
+    let mut list = frames(app, st, view, outline);
+    if comparison {
+        for page in &mut list {
+            page.fill = None;
+        }
+    }
     // The pasteboard's colour is the canvas's (`Canvas::pasteboard`).
-    let out =
-        Pasteboard::new("Artboards", &list).border(border(outline)).artboard_edge(ArtboardEdge::Plain).shows_outside().show_at(ui, space.view.rect);
+    let out = Pasteboard::new("Artboards", &list)
+        .border(if comparison { PageBorder::None } else { border(outline) })
+        .artboard_edge(ArtboardEdge::Plain)
+        .shows_outside()
+        .show_at(ui, space.view.rect);
+    if comparison {
+        super::split::paper(app, ui, space, win);
+    }
     match kind {
         BodyKind::Live => apply(app, &out),
         BodyKind::Pane => None,

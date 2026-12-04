@@ -123,6 +123,7 @@ impl VectorcraftApp {
             services,
             host,
             canvas: CanvasCache {
+                split: Default::default(),
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
                 key: None,
