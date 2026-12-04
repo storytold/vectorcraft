@@ -144,7 +144,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let (prefs, v) = (&s.prefs, &app.ui.view);
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
-    (v.live_paint_gaps, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
+    (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
     // The Align To choice: Object › Align's checks and the Distribute buttons with the Artboard tool.
     app.ui.align_to.hash(&mut h);
@@ -477,7 +477,10 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
         Ok(catalog) => {
             // While a text field has the keys no shortcut runs, as in production; the text-editing chords still edit it,
             // and the Type tool's commands run while it types.
-            let catalog = catalog.typing_rule(TypingRule::AllWait);
+            // The document canvas also defaults to Cmd+0, but its Fit on Screen stops at actual size.
+            // Leave that chord to VectorCraft's Fit Artboard in Window.
+            let fit_on_screen = CommandRef::from(craft::ui::canvas::ViewCommands::FitOnScreen);
+            let catalog = catalog.typing_rule(TypingRule::AllWait).replace_defaults(fit_on_screen.id, Vec::new());
             let catalog = linked_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys));
             let catalog = UNROUTED.iter().fold(catalog, |catalog, id| catalog.replace_defaults(id.as_str(), Vec::new()));
             Some(type_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys)))

@@ -25,6 +25,12 @@ fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {
 }
 
 impl Session {
+    /// Run a command callback and keep warnings from every preview it settles or restores.
+    pub(crate) fn command_with_settled_warnings(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        let (r, settled) = self.collect_settled_warnings(f);
+        r.map(|v| with_settled_warnings(v, &settled))
+    }
+
     /// `spec`'s `enabled` with `ids` selected instead of the selection, which is then put back.
     fn enabled_with_selection(&mut self, spec: &CommandSpec, ids: Vec<NodeId>) -> std::result::Result<(), String> {
         let Some(d) = self.active_mut() else { return (spec.enabled)(self) };
@@ -121,10 +127,9 @@ impl Session {
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
         let r = if self.depth == 0 {
-            let (r, settled) = self.collect_settled_warnings(|s| {
+            self.command_with_settled_warnings(|s| {
                 if outside { s.outside_interaction(id, params, |s| s.execute_spec(spec, id, params)) } else { s.execute_spec(spec, id, params) }
-            });
-            r.map(|v| with_settled_warnings(v, &settled))
+            })
         } else {
             self.execute_spec(spec, id, params)
         };
@@ -253,6 +258,10 @@ impl Session {
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
         // back, and a batch step, before the next step converts through them.
         self.sync_front_profiles();
+        if self.depth != 0 {
+            // The next batch step can measure/outline definitions this step adopted.
+            cmd::compositefonts::sync(self);
+        }
         if r.is_err() && self.depth == 0 {
             self.batch_paint_docs.clear();
             // A failed or panicked command's documents are put back: type is drawn in their

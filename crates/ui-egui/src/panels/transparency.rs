@@ -686,6 +686,99 @@ mod tests {
         assert_eq!(shown(&panel).as_deref(), Some("100%"), "the field shows the other part's value");
     }
 
+    /// Types `20+` into the panel's Opacity field without committing it.
+    fn unfinished_opacity(panel: &mut Panel) {
+        use egui::{Key, Modifiers};
+        panel.click_role("Opacity", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("20+");
+    }
+
+    /// Types `1` and Enter into the panel's focused Opacity field.
+    fn finish_opacity(panel: &mut Panel) {
+        panel.type_text("1");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    }
+
+    /// The opacity of object `id` in the active document.
+    fn opacity_of(panel: &Panel, id: &Value) -> f32 {
+        panel.app().session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().opacity
+    }
+
+    /// File › Revert drops an unfinished Opacity expression, though the reverted document has the same object,
+    /// with the same opacity, selected again before the next frame.
+    #[test]
+    fn unfinished_opacity_is_dropped_by_file_revert() {
+        let mut app = new_app();
+        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        run_cmd(&mut app, "transparency.set", json!({"ids": [a], "opacity": 50}));
+        let dir = vectorcraft_testkit::TempDir::new("opacity-revert");
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("file.saveAs", json!({"path": dir.join("Opacity.vectorcraft")})).unwrap();
+        // An unsaved change for Revert to undo, leaving the rectangle as saved.
+        run_cmd(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}));
+        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
+        let mut panel = Panel::new(app, show);
+        unfinished_opacity(&mut panel);
+        panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [a]}));
+        finish_opacity(&mut panel);
+        assert_eq!(opacity_of(&panel, &a), 0.01, "Revert drops the unfinished value: 1%, not 20+1");
+    }
+
+    /// Undo drops an unfinished Opacity expression, though the object it takes away and the object made and selected
+    /// after it have the same id and opacity.
+    #[test]
+    fn unfinished_opacity_is_dropped_by_undo() {
+        let mut app = new_app();
+        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
+        let mut panel = Panel::new(app, show);
+        unfinished_opacity(&mut panel);
+        run_cmd(&mut panel.app(), "edit.undo", json!({}));
+        let b = run_cmd(&mut panel.app(), "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        assert_eq!(b, a, "the new rectangle has the undone rectangle's id");
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b]}));
+        finish_opacity(&mut panel);
+        assert_eq!(opacity_of(&panel, &b), 0.01, "Undo drops the unfinished value: 1%, not 20+1");
+    }
+
+    /// The same objects selected in another order keep an unfinished Opacity expression.
+    #[test]
+    fn unfinished_opacity_stays_when_the_same_objects_are_selected_in_another_order() {
+        let mut app = new_app();
+        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        let b = run_cmd(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [a, b]}));
+        let mut panel = Panel::new(app, show);
+        unfinished_opacity(&mut panel);
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b, a]}));
+        panel.frame();
+        finish_opacity(&mut panel);
+        assert_eq!((opacity_of(&panel, &a), opacity_of(&panel, &b)), (0.21, 0.21), "both objects take 20+1");
+    }
+
+    /// An active Appearance row is a row of the first selected object's stack: the same objects selected in another
+    /// order, with the same row index active again, drop an unfinished Opacity expression typed for the first one's row.
+    #[test]
+    fn unfinished_row_opacity_is_dropped_when_another_object_comes_first() {
+        let mut app = new_app();
+        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        let b = run_cmd(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [a, b]}));
+        run_cmd(&mut app, "appearance.setActiveItem", json!({"index": 0}));
+        let mut panel = Panel::new(app, show);
+        unfinished_opacity(&mut panel);
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b, a]}));
+        run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": 0}));
+        finish_opacity(&mut panel);
+        let row = |panel: &Panel, id: &Value| {
+            panel.app().session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().appearance.items[0].opacity()
+        };
+        assert_eq!(row(&panel, &b), 0.01, "the first object's row takes 1%, not 20+1");
+    }
+
     /// Each knockout state and the state a click on the box moves it to.
     #[test]
     fn knockout_states_and_page_group_items() {
