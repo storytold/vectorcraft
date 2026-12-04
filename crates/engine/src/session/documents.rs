@@ -154,6 +154,7 @@ impl Session {
             package_hand_off: None,
             screens_hand_off: None,
             recovery: Default::default(),
+            revert_guard: None,
             in_tool_actions: false,
             plugin_events: Default::default(),
             plugin_event_frames: false,

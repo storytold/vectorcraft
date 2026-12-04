@@ -39,7 +39,7 @@ fn objects(app: &VectorcraftApp) -> usize {
 }
 
 #[test]
-fn provider_work_blocks_direct_and_batched_revert() {
+fn provider_work_blocks_direct_batched_and_scripted_revert() {
     use crate::file_providers::Resource;
 
     let backup = dir("provider-revert");
@@ -57,8 +57,30 @@ fn provider_work_blocks_direct_and_batched_revert() {
     assert_eq!(app.run("command.batch", revert.clone()).unwrap_err(), error);
     assert!(app.session.active().unwrap().is_dirty());
     app.run("command.batch", json!({"commands": [{"command": "select.none"}]})).unwrap();
+
+    app.session.script_frames = false;
+    let script = json!({
+        "source": "app.doScript('Reload', 'Test')",
+        "actions": [{"set": "Test", "name": "Reload", "steps": [{"command": "command.batch", "params": revert.clone()}]}]
+    });
+    for (command, params) in [
+        ("script.run", script.clone()),
+        ("script.startup.run", json!({"reason": "menu", "then": script.clone()})),
+        ("script.run", json!({"source": "vc.run('file.revert')"})),
+    ] {
+        let failure = app.run(command, params).unwrap_err();
+        assert!(failure.contains(&error), "{failure}");
+        assert!(app.session.active().unwrap().is_dirty());
+    }
+    let mut unused = script.clone();
+    unused["source"] = json!("vc.log('ran')");
+    assert_eq!(app.run("script.run", unused).unwrap()["log"], json!(["ran"]));
+
     host.cancel_open(request, String::new()).unwrap();
     host.take_events();
+    app.run("script.run", script).unwrap();
+    assert!(!app.session.active().unwrap().is_dirty());
+    rect(&mut app);
     app.run("command.batch", revert).unwrap();
     assert!(!app.session.active().unwrap().is_dirty());
     std::fs::remove_dir_all(backup).unwrap();

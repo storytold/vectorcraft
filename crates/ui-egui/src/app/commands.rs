@@ -5,6 +5,10 @@ use super::{VectorcraftApp, canvas, dialogs, fileio, io, menus, panels};
 use crate::placing;
 use crate::state::ReplaceFontWarning;
 
+pub(super) fn check_provider_revert(host: &crate::file_providers::Host) -> Result<(), String> {
+    if host.busy() { Err(tl!("Finish or cancel the pending provider operation before reverting").to_string()) } else { Ok(()) }
+}
+
 /// The last repeatable Pathfinder operation completed by a command or atomic batch.
 fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<&'a str> {
     let tracked = |id: &'a str| id.strip_prefix("object.pathfinder.").filter(|op| panels::pathfinder::operation_label(op).is_some());
@@ -156,8 +160,8 @@ impl VectorcraftApp {
                 .get("commands")
                 .and_then(Value::as_array)
                 .is_some_and(|steps| steps.iter().any(|step| step.get("command").and_then(Value::as_str) == Some("file.revert")));
-        if (id == "file.revert" || batch_reverts) && self.file_providers.busy() {
-            return Err(tl!("Finish or cancel the pending provider operation before reverting").to_string());
+        if id == "file.revert" || batch_reverts {
+            check_provider_revert(&self.file_providers)?;
         }
         self.run_count = self.run_count.wrapping_add(1);
         // In debug builds the app's own calls are held to the params descriptions too (#1442): a
