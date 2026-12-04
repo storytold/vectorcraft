@@ -119,6 +119,9 @@ fn family_names(d: &Document) -> Result<BTreeSet<String>> {
     }
     fn brush_graphs(node: &mut Node, note: &mut impl FnMut(&mut String)) {
         graph_families(node, note);
+        if let Some(dimension) = node.extras_if_any().and_then(|extras| extras.dimension.as_mut()) {
+            note(&mut dimension.options.font_family);
+        }
         if let Some(mask) = node.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
             brush_graphs(Arc::make_mut(&mut mask.art), note);
         }
