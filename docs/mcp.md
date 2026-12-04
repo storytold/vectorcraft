@@ -11513,8 +11513,8 @@ settings whose label, section or category contains it, ignoring case, in the int
 "No settings found". Choosing a setting sets `__category` to its category, sets `__found` to its key (the row is
 highlighted until another category is shown) and clears `__search`. Cmd/Ctrl+F focuses the field again; Escape in the
 field with text clears it, and Escape in the empty field closes the dialog. Its Reset Preferences button opens a
-`resetPreferences` question (fields `message`, `detail`) over Preferences: `ui.dialog.cancel` shows Preferences again
-as it was, and `ui.dialog.confirm` shows it again with every preference at its default value, applied by OK in
+question over Preferences, which `ui.inspect` does not list in `dialogs`. While it shows, `ui.dialog.cancel` on
+Preferences answers it and shows Preferences again as it was, and `ui.dialog.confirm` shows it again with every preference at its default value, applied by OK in
 Preferences. `prefs.reset` resets the preferences at once, without the question. OK in Preferences writes only the
 fields changed in the dialog since it opened or since its last Apply, so a preference, Smart Guides, Snap to Grid,
 Enable Contextual Task Bar or the document's units changed some other way while it is open (a command, a panel menu,
@@ -14835,21 +14835,21 @@ nothing changes, no undo step is recorded. An empty `find` is an error in all th
 {"name":"run_command","arguments":{"command":"edit.findNext","params":{"find":"colour","wholeWord":true,"from":{"id":12,"start":4,"end":9}}}}
 ```
 
-In the app, Edit › Find and Replace… opens a dialog that stays open (kind `findReplace`), with Find and Replace With
-fields, Match Case, Find Whole Word, Search Backwards, Check Hidden Layers and Check Locked Layers, and Find, Replace,
-Replace & Find, Replace All and Done. Its fields are `find`, `replace`, `matchCase`, `wholeWord`, `backwards`,
-`hiddenLayers`, `lockedLayers` and `action`; `ui.dialog.confirm` runs the `action`: `find` (the default), `replace`,
-`replaceFind`, `replaceAll` or `done`, which closes the dialog. It refuses an `action` whose button the open tab does
-not show: `find` runs on the Find and Replace tabs, `replace`, `replaceFind` and `replaceAll` on the Replace tab, and
-`done` on every tab. The dialog shows the match found in its line of text
+In the app, Edit › Find and Replace… opens a dialog that stays open, with Find and Replace With fields, Match Case,
+Find Whole Word, Search Backwards, Check Hidden Layers and Check Locked Layers, and Find, Replace, Replace & Find,
+Replace All and Done. `ui.inspect` lists it last in `dialogs`, with key null. Its fields are `find`, `replace`,
+`matchCase`, `wholeWord`, `backwards`, `hiddenLayers`, `lockedLayers` and `action`, and it also lists `tab`, `more`,
+`goToKind`, `goToTarget` and the read-only `message`. `ui.dialog.confirm` runs the `action`: `find` (the default),
+`replace`, `replaceFind`, `replaceAll` or `done`, which closes the dialog. It refuses an `action` whose button the open
+tab does not show: `find` runs on the Find and Replace tabs, `replace`, `replaceFind` and `replaceAll` on the Replace
+tab, and `done` on every tab. The dialog shows the match found in its line of text
 with its place among the matches. Replace and Replace & Find change a match that Find reached with the Find text and
 the options as they are now, and find one otherwise. Enter runs Find. Edit › Find Next goes on from the dialog's last
 search while the dialog is closed, and opens the dialog when there has been none. A place the search reached in one
 document is not used in another, nor once the Find text or an option that decides a match changes: the search then
 starts again as it does without `from`. `ui.paramDialog` opens
 the dialog on the last search, with the fields its `params` give in its place. A null field gives none, and a field of
-the wrong type is an error that leaves the dialog closed. Once it is open, `ui.dialog.confirm` with a field of the
-wrong type runs no action and returns the error.
+the wrong type is an error that leaves the dialog closed.
 
 For other command dialogs, `params.__doc` can supply a document uid. The dialog previews and confirms only while
 that document is active. Confirming after a document switch closes the dialog without running its command.
