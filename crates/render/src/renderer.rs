@@ -198,7 +198,21 @@ impl Renderer {
         let symbols = doc.symbol_boxes().quick();
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
         let plates = proof::plate_lut(opts, doc);
-        let frame = Frame { mt: threads > 0, patch, doc, symbols: &symbols, view, visible, px, opts, ink: screen, output, plates: plates.as_deref() };
+        let hidden_inputs = Frame::hidden_inputs(opts);
+        let frame = Frame {
+            mt: threads > 0,
+            patch,
+            doc,
+            symbols: &symbols,
+            view,
+            visible,
+            px,
+            opts,
+            hidden_inputs,
+            ink: screen,
+            output,
+            plates: plates.as_deref(),
+        };
         let _crossed = self.cross_placed(&frame);
         self.begin_frame();
         // View Opacity Mask: the mask's coverage in greyscale instead of the artwork.
@@ -490,7 +504,9 @@ impl Renderer {
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
         let symbols = doc.symbol_boxes().quick();
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
-        let frame = Frame { mt: false, patch: None, doc, symbols: &symbols, view, visible, px, opts, ink: Ink::Display, output, plates: None };
+        let hidden_inputs = Frame::hidden_inputs(opts);
+        let frame =
+            Frame { mt: false, patch: None, doc, symbols: &symbols, view, visible, px, opts, hidden_inputs, ink: Ink::Display, output, plates: None };
         let raster = std::mem::replace(&mut self.raster, raster_settings(opts));
         let _crossed = self.cross_placed(&frame);
         self.begin_frame();

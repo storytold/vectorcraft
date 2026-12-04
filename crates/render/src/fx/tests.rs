@@ -1889,6 +1889,115 @@ fn a_zoomed_drag_keeps_the_sampling_footprint_inside_the_valid_crop() {
     assert_eq!(r.stats.previewed, 1, "the sampling footprint outside the valid crop filters the content again");
 }
 
+/// At 6400% a 200 × 150 pt rectangle with Torn Edges, which looks anywhere in the object, covers
+/// 12800 × 9600 px, past the pixel budget, so its raster holds the whole object at a lower
+/// resolution. The view shows its torn right edge. Pans by whole pixels with the same sampling
+/// grid draw that raster again, and a frame through the same view copies its pixels resampled to
+/// the view; a new fill, color mode or zoom, or a pan by part of a pixel, filters the content
+/// again.
+#[test]
+fn pans_draw_the_lower_resolution_raster_of_the_whole_object_again() {
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |zoom: f64, dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(zoom) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let first = r.render(&d, 1280, 800, view(64.0, 0.0), &opts);
+    assert!(first.pixels.as_chunks::<4>().0.iter().any(|pixel| *pixel != first.pixel(0, 0)), "the view shows the torn edge");
+    assert_eq!(r.pixel_fx.len(), 1);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+    let image = kept.image.clone();
+    let drawn = |r: &Renderer, image: &Arc<vello_cpu::Pixmap>| r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image));
+    for dx in [40.0, 80.0, -40.0] {
+        let pixels = r.render(&d, 1280, 800, view(64.0, dx), &opts).pixels;
+        assert!(drawn(&r, &image), "a pan of {dx} px draws the kept raster");
+        assert!(pixels == Renderer::new().render(&d, 1280, 800, view(64.0, dx), &opts).pixels, "a pan of {dx} px as a new renderer draws it");
+    }
+    let copy = |r: &Renderer| r.pixel_fx.values().next().and_then(|e| e.shown.as_ref()).map(|(_, copy, _)| copy.clone()).unwrap();
+    let before = copy(&r);
+    let _ = r.render(&d, 1280, 800, view(64.0, -40.0), &opts);
+    assert!(Arc::ptr_eq(&before, &copy(&r)), "a frame through the same view copies the resampled pixels");
+    for pan in [(39.9999999, 0.0), (0.0, 39.9999999), (40.0000001, 0.0), (0.0, 40.0000001)] {
+        let _ = r.render(&d, 1280, 800, view(64.0, 0.0), &opts);
+        let image = r.pixel_fx.values().next().unwrap().image.clone();
+        let shifted = Affine::translate(pan) * view(64.0, 0.0);
+        let pixels = r.render(&d, 1280, 800, shifted, &opts).pixels;
+        assert!(!drawn(&r, &image), "a nearly whole-pixel pan with a different raster origin or sampling grid filters the content again");
+        assert!(pixels == Renderer::new().render(&d, 1280, 800, shifted, &opts).pixels, "after a nearly whole-pixel pan");
+    }
+    let _ = r.render(&d, 1280, 800, view(64.0, 40.0), &opts);
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    let n = d.node_mut(id).unwrap();
+    let effects = std::mem::take(&mut n.appearance.effects);
+    n.appearance = Appearance::basic(Paint::solid(Color::rgb(0.1, 0.4, 0.9)), Paint::None, 0.0).into();
+    n.appearance.effects = effects;
+    let pixels = r.render(&d, 1280, 800, view(64.0, 40.0), &opts).pixels;
+    assert!(!drawn(&r, &image), "a new fill filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(64.0, 40.0), &opts).pixels, "with the new fill");
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let pixels = r.render(&d, 1280, 800, view(64.0, 40.0), &opts).pixels;
+    assert!(!drawn(&r, &image), "a new color mode filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(64.0, 40.0), &opts).pixels, "in the new color mode");
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    let pixels = r.render(&d, 1280, 800, view(48.0, 40.0), &opts).pixels;
+    assert!(!drawn(&r, &image), "a new zoom filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(48.0, 40.0), &opts).pixels, "at the new zoom");
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    let pixels = r.render(&d, 1280, 800, view(48.0, 40.5), &opts).pixels;
+    assert!(!drawn(&r, &image), "a pan by part of a pixel filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(48.0, 40.5), &opts).pixels, "after a pan by part of a pixel");
+}
+
+/// Hiding a member of a group filters its whole-object raster again after a pan by whole pixels.
+#[test]
+fn hiding_a_member_filters_the_whole_object_raster_again_after_a_pan() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut square =
+        |r: Rect, c: Color| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0)));
+    let members = vec![square(Rect::new(100.0, 100.0, 300.0, 250.0), Color::WHITE), square(Rect::new(200.0, 100.0, 300.0, 250.0), Color::BLACK)];
+    let id = members[1].id;
+    let mut g = Node::group(d.alloc_id(), members);
+    g.appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, g).unwrap();
+    let mut opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+    opts.hidden.insert(id);
+    let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "hiding a member filters the content again");
+}
+
+/// A whole-object raster gives way to its view copy when the cache budget cannot hold both.
+/// The same view draws the copy again without filtering the content.
+#[test]
+fn a_lower_resolution_whole_raster_keeps_its_view_copy_under_the_cache_budget() {
+    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view, &opts);
+    let _ = r.render(&d, 1280, 800, view, &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.pan.is_some() && kept.k < 1.0, "the whole-object raster is kept at a lower resolution");
+    let copy = kept.shown.as_ref().unwrap().1.clone();
+    let budget = kept.bytes() - super::entries::raster_bytes(&kept.image);
+    r.trim_fx_rasters(budget);
+    assert_eq!(r.pixel_fx.len(), 1);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.view.is_some() && kept.pan.is_none() && kept.shown.is_none(), "the entry holds only its view copy");
+    assert_eq!(kept.k, 1.0);
+    assert!(Arc::ptr_eq(&kept.image, &copy), "the copy replaces the whole-object raster");
+    let pixels = r.render(&d, 1280, 800, view, &opts).pixels;
+    assert!(Arc::ptr_eq(&r.pixel_fx.values().next().unwrap().image, &copy), "the same view draws the copy without filtering again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view, &opts).pixels, "the copy draws the same pixels as a new renderer");
+}
+
 #[test]
 fn a_drag_glow_fallback_cannot_be_spliced_into_a_still_frame() {
     let doc = doc_with(

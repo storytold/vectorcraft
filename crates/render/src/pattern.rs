@@ -194,6 +194,7 @@ fn rasterize(
     // A tile drawn for a proof that preserves the colors' numbers shows its images through that
     // proof too.
     let plates = crate::proof::ink_plate_lut(ink, doc);
+    let hidden_inputs = Frame::hidden_inputs(&opts);
     for o in def.offsets_covering(region) {
         let v = view * def.instance_xf(o);
         let frame = Frame {
@@ -205,6 +206,7 @@ fn rasterize(
             visible: v.inverse().transform_rect_bbox(px_rect),
             px: 1.0 / v.determinant().abs().sqrt().max(1e-12),
             opts: &opts,
+            hidden_inputs,
             ink,
             output: v,
             plates: plates.as_deref(),
