@@ -455,9 +455,9 @@ pub fn polygon_configured(center: Point, radius: f64, sides: u32, rotation_deg: 
     contour_with_rounding(&pts, rounded)
 }
 
-/// Star with `points` tips (≥ 2), outer radius `r1`, inner radius `r2`, first tip up.
+/// Star with `points` tips (2–1000), outer radius `r1`, inner radius `r2`, first tip up.
 pub fn star(center: Point, r1: f64, r2: f64, points: u32, rotation_deg: f64) -> PathData {
-    let n = points.max(2) * 2;
+    let n = points.clamp(2, 1000) * 2;
     let rot = rotation_deg.to_radians();
     let pts: Vec<Point> = (0..n)
         .map(|i| {
@@ -1483,6 +1483,12 @@ mod tests {
         assert_eq!(p.anchor_count(), 10);
         let d: Vec<f64> = p.subpaths[0].anchors.iter().map(|a| a.p.to_vec2().hypot()).collect();
         assert!((d[0] - 10.0).abs() < 1e-9 && (d[1] - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn star_keeps_to_a_thousand_points() {
+        assert_eq!(star(Point::ZERO, 10.0, 5.0, 5000, 0.0).anchor_count(), 2000);
+        assert_eq!(star(Point::ZERO, 10.0, 5.0, 1, 0.0).anchor_count(), 4);
     }
 
     #[test]
