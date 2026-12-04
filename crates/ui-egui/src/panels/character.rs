@@ -1262,6 +1262,11 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
 }
 
+/// Whether [`show`] draws only the empty state: no type is selected and the Snap to Glyph options are hidden.
+pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
+    text_style(app).is_none() && !app.ui.snap_to_glyph_options
+}
+
 /// The Character panel: the controls over the selected type (an empty state without any), then the
 /// Snap to Glyph options while they are shown, which need no type.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
