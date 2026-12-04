@@ -86,19 +86,34 @@ enum HeldRow {
 }
 
 impl HeldRow {
-    /// Row `name` of `d`: its swatch, else the colour group of that name. `index` holds the names of `d`.
-    fn of(d: &Document, index: &SwatchIndex, name: &str) -> Option<Self> {
-        match index.swatch(d, name) {
+    /// Row `name` of `d`: its swatch, else the color group of that name. With no index, looks directly in `d`.
+    fn of(d: &Document, index: Option<&SwatchIndex>, name: &str) -> Option<Self> {
+        match index.map_or_else(|| d.swatch(name), |index| index.swatch(d, name)) {
             Some(w) => Some(HeldRow::Swatch(w.clone())),
-            None => index.groups(d, name).next().cloned().map(HeldRow::Group),
+            None => index
+                .map_or_else(|| d.swatch_groups.iter().find(|g| g.name == name), |index| index.groups(d, name).next())
+                .cloned()
+                .map(HeldRow::Group),
         }
     }
-    /// Whether `d` holds this row unchanged. `index` holds the names of `d`.
-    fn unchanged_in(&self, d: &Document, index: &SwatchIndex) -> bool {
+    /// Whether `d` holds this row unchanged. With no index, looks directly in `d`.
+    fn unchanged_in(&self, d: &Document, index: Option<&SwatchIndex>) -> bool {
         match self {
-            HeldRow::Swatch(w) => index.swatch(d, &w.name) == Some(w),
-            HeldRow::Group(g) => index.groups(d, &g.name).any(|x| x == g),
+            HeldRow::Swatch(w) => index.map_or_else(|| d.swatch(&w.name), |index| index.swatch(d, &w.name)) == Some(w),
+            HeldRow::Group(g) => index.map_or_else(|| d.swatch_groups.iter().any(|x| x == g), |index| index.groups(d, &g.name).any(|x| x == g)),
         }
+    }
+}
+
+/// The index that checks `rows` held rows against `d`: `index` when it holds the names of `d`, else an index of `d`
+/// from `cache` for more than one row, else none, so that a single row is looked up directly in `d`.
+fn checking_index(d: &Document, index: &Arc<SwatchIndex>, cache: &IndexCache, rows: usize) -> Option<Arc<SwatchIndex>> {
+    if index.of(d) {
+        Some(Arc::clone(index))
+    } else if rows > 1 {
+        Some(cache.get(d))
+    } else {
+        None
     }
 }
 
@@ -142,12 +157,12 @@ impl DragStart {
 
     /// Rows `names` as this document holds them.
     fn rows(&self, names: &[String]) -> HeldRows {
-        let rows: Vec<_> = names.iter().map(|n| (n.clone(), HeldRow::of(&self.doc, &self.index, n))).collect();
-        let back = self.back.as_deref().map(|d| {
-            let index = if self.index.of(d) { Arc::clone(&self.index) } else { Arc::new(SwatchIndex::new(d)) };
-            (d, index)
-        });
-        let back = rows.iter().map(|(_, r)| r.as_ref().zip(back.as_ref()).is_some_and(|(r, (d, index))| r.unchanged_in(d, index))).collect();
+        let rows: Vec<_> = names.iter().map(|n| (n.clone(), HeldRow::of(&self.doc, Some(&self.index), n))).collect();
+        let count = rows.iter().filter(|(_, row)| row.is_some()).count();
+        let indexes = IndexCache::default();
+        let back = self.back.as_deref().map(|d| (d, checking_index(d, &self.index, &indexes, count)));
+        let back =
+            rows.iter().map(|(_, r)| r.as_ref().zip(back.as_ref()).is_some_and(|(r, (d, index))| r.unchanged_in(d, index.as_deref()))).collect();
         HeldRows { uid: self.uid, reverts: self.reverts, doc: Arc::downgrade(&self.doc), steps: self.steps, rows, back }
     }
 }
@@ -232,27 +247,28 @@ fn checked(held: HeldRows, st: &DocState, index: &Arc<SwatchIndex>) -> HeldRows 
     // Each state is looked at once for every row still held, and states with the same swatch lists share an index.
     let mut kept: Vec<bool> = held.rows.iter().zip(&held.back).map(|((_, row), back)| row.is_some() && (*back || !undone)).collect();
     let indexes = IndexCache::default();
-    let index_of = |d: &Document| if index.of(d) { Arc::clone(index) } else { indexes.get(d) };
     match between {
         Some(b) => {
             for e in b.iter().chain(left) {
-                if !kept.contains(&true) {
+                let count = kept.iter().filter(|&&keep| keep).count();
+                if count == 0 {
                     break;
                 }
-                let at = index_of(&e.doc);
+                let at = checking_index(&e.doc, index, &indexes, count);
                 for ((_, row), keep) in held.rows.iter().zip(&mut kept) {
-                    *keep = *keep && row.as_ref().is_some_and(|r| r.unchanged_in(&e.doc, &at));
+                    *keep = *keep && row.as_ref().is_some_and(|r| r.unchanged_in(&e.doc, at.as_deref()));
                 }
             }
             for ((_, row), keep) in held.rows.iter().zip(&mut kept) {
-                *keep = *keep && row.as_ref().is_some_and(|r| r.unchanged_in(&st.doc, index));
+                *keep = *keep && row.as_ref().is_some_and(|r| r.unchanged_in(&st.doc, Some(index)));
             }
         }
         None => kept.fill(false),
     }
     let rows: Vec<_> = held.rows.into_iter().zip(kept).map(|((name, row), keep)| (name, row.filter(|_| keep))).collect();
-    let last = undo.last().filter(|_| rows.iter().any(|(_, row)| row.is_some())).map(|e| (&*e.doc, index_of(&e.doc)));
-    let back = rows.iter().map(|(_, r)| r.as_ref().zip(last.as_ref()).is_some_and(|(r, (d, at))| r.unchanged_in(d, at))).collect();
+    let count = rows.iter().filter(|(_, row)| row.is_some()).count();
+    let last = undo.last().filter(|_| count > 0).map(|e| (&*e.doc, checking_index(&e.doc, index, &indexes, count)));
+    let back = rows.iter().map(|(_, r)| r.as_ref().zip(last.as_ref()).is_some_and(|(r, (d, at))| r.unchanged_in(d, at.as_deref()))).collect();
     HeldRows { uid: held.uid, reverts: held.reverts, doc: Arc::downgrade(&st.doc), steps: now, rows, back }
 }
 
@@ -276,7 +292,7 @@ pub(super) fn follow(app: &mut VectorcraftApp, r: &SwatchRows) -> Vec<String> {
         r.names
             .iter()
             .zip(&now.rows)
-            .filter(|(n, (h, row))| *n == h && row.as_ref().is_some_and(|row| row.unchanged_in(&st.doc, &index)))
+            .filter(|(n, (h, row))| *n == h && row.as_ref().is_some_and(|row| row.unchanged_in(&st.doc, Some(&index))))
             .map(|(n, _)| n.clone())
             .collect()
     } else {

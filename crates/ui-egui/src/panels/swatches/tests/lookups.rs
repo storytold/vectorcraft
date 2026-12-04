@@ -96,6 +96,19 @@ fn a_drag_check_looks_up_names_in_proportion_to_the_swatch_count() {
     assert!(large <= 2 * small, "name lookup work in one drag check: {small} with 200 swatches, {large} with 400");
 }
 
+/// Starting a one-row drag after a swatch edit uses the panel's index and checks the undo state without building an index.
+#[test]
+fn a_one_row_drag_after_a_swatch_edit_builds_no_name_index() {
+    let mut app = crowded(200);
+    app.run("swatch.new", json!({"name": "Fresh", "color": "#336699"})).unwrap();
+    index_of(&app);
+    index::counts::take();
+    let drag = rows_drag(&app, "Ink 0", &["Ink 0"]);
+    assert_eq!(index::counts::take().1, 0, "starting a one-row drag builds no index after a swatch edit");
+    let PanelDrag::Paint { rows: Some(held), .. } = &drag else { panic!("a rows drag") };
+    assert_eq!(dnd::follow(&mut app, held), ["Ink 0"], "the drag holds its row");
+}
+
 /// Highlighting a selection looks each selected name up once in the index, however many color groups the document
 /// holds, and lights every selected name.
 #[test]
