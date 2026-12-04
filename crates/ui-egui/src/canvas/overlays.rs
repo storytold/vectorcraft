@@ -80,7 +80,8 @@ fn show_control(ui: &mut egui::Ui, rect: ScreenRect, o: &Overlay) {
             Marquee::rect(name(*enclosed), *r).look(look).show_at(ui, rect);
         }
         Overlay::SharedPath { path, color, width, dash } => {
-            let paths = std::slice::from_ref(&**path);
+            let open = super::selection::open_for_stroke(path);
+            let paths = std::slice::from_ref(&open);
             // The outline has no width prop, so `width` only keys the revision.
             let revision = super::selection::outline_revision(paths, None, (*color, width.to_bits(), dash.map(f64::to_bits)));
             let outline = if dash.is_some() { SelectionOutline::dashed(Label::Empty, paths) } else { SelectionOutline::solid(Label::Empty, paths) };
@@ -89,7 +90,8 @@ fn show_control(ui: &mut egui::Ui, rect: ScreenRect, o: &Overlay) {
         Overlay::Outlines { paths, color, revision } => {
             // The overlay's revision changes whenever its paths do, so the lines are stroked again only then or when
             // the view changes.
-            SelectionOutline::solid(Label::Empty, paths).color(data(*color)).revision(*revision).show_at(ui, rect);
+            let opened: Vec<_> = paths.iter().map(super::selection::open_for_stroke).collect();
+            SelectionOutline::solid(Label::Empty, &opened).color(data(*color)).revision(*revision).show_at(ui, rect);
         }
         Overlay::Distance { .. } => {
             if let Some((measure, color)) = distance_measure(o) {
