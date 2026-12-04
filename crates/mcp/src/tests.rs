@@ -229,10 +229,12 @@ fn initialize_negotiates_version() {
 #[test]
 fn tool_schemas_are_valid() {
     let tools = tool_definitions();
+    assert!(!tools.is_empty(), "no tools defined");
     let mut names = std::collections::HashSet::new();
     for t in &tools {
         let name = t["name"].as_str().expect("name");
-        assert!(!name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{name}");
+        assert!(!name.is_empty(), "empty tool name");
+        assert!(name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{name}");
         assert!(names.insert(name), "duplicate tool {name}");
         assert!(t["description"].as_str().is_some_and(|d| d.len() > 10), "{name} description");
         let schema = &t["inputSchema"];
