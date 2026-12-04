@@ -282,6 +282,43 @@ fn path_items_remove_all_refuses_paths_on_a_locked_artboard() {
     assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems.length);"), vec![json!(0)]);
 }
 
+/// A clipping group's `pathItems` lists only its clipping path when its other art is a group:
+/// `removeAll()` throws and deletes nothing, as `pageItems.removeAll()` does, so the group does not
+/// become the clipping path.
+#[test]
+fn path_items_remove_all_refuses_a_clipping_path_whose_group_keeps_other_objects() {
+    let (mut s, a, b) = doc();
+    s.execute("object.group", &json!({"ids": [b.0]})).unwrap();
+    let inner = s.active().unwrap().doc.parent_of(b).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, inner.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let clip = s.active().unwrap().doc.parent_of(a).unwrap();
+    s.execute("object.setProps", &json!({"ids": [clip.0], "name": "clip"})).unwrap();
+    let (before, steps) = (art(&s), undo_steps(&s));
+    let e = failure(&mut s, "app.activeDocument.groupItems.getByName('clip').pathItems.removeAll();");
+    assert!(e.contains("cannot delete a clipping path") && e.contains(&a.0.to_string()), "{e}");
+    assert_eq!(art(&s), before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+/// The document's `pathItems.removeAll()` deletes a compound path whose paths it all lists, so a
+/// clipping group that holds only its clipping path and that compound path is left with nothing
+/// and is not refused.
+#[test]
+fn path_items_remove_all_counts_compound_paths_it_empties() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let compound = s.active().unwrap().doc.parent_of(b).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, compound.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems.removeAll();");
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(a).is_none() && d.node(b).is_none() && d.node(compound).is_none());
+}
+
 #[test]
 fn shape_creators_use_documented_defaults_and_y_up() {
     let mut s = Session::new();
@@ -340,6 +377,76 @@ fn shape_creators_reject_bad_sizes_without_change() {
 }
 
 #[test]
+fn removing_a_point_deselects_a_path_with_direct_selected_anchors() {
+    // `pathItems[1]` is `b`.
+    let (mut s, a, b) = doc();
+    s.execute("select.anchors", &json!({"id": b.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.add", &json!({"ids": [a.0]})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems[1].pathPoints[0].remove();");
+    let st = s.active().unwrap();
+    assert_eq!(st.doc.node(b).and_then(|n| n.path_data()).map(|p| p.anchors().count()), Some(3));
+    let sel = &st.selection;
+    // A removal renumbers the direct selection: the selected anchor after the removed one moves
+    // down one place.
+    assert_eq!(sel.anchors.get(&b).map(|g| g.iter().copied().collect::<Vec<_>>()), Some(vec![(0, 0)]), "{sel:?}");
+    assert!(sel.objects.contains(&a));
+    // Moving a point keeps the anchors selected.
+    s.execute("select.anchors", &json!({"id": b.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    log(&mut s, "var p = app.activeDocument.pathItems[1].pathPoints[0]; p.anchor = [p.anchor[0] + 1, p.anchor[1]];");
+    assert_eq!(s.active().unwrap().selection.anchors[&b].len(), 1);
+}
+
+/// Points are found by their index across subpaths, through changes that wait to be written and
+/// removals that change how many points a subpath has or remove a subpath.
+#[test]
+fn points_are_found_across_subpaths_as_their_counts_change() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    let pt = |x: f64| json!({"x": x, "y": 0, "in": [x, 0], "out": [x, 0], "smooth": false});
+    let subs = json!([
+        {"anchors": [pt(0.0), pt(1.0)], "closed": false},
+        {"anchors": [pt(2.0)], "closed": false},
+        {"anchors": [pt(3.0), pt(4.0), pt(5.0)], "closed": false},
+    ]);
+    s.execute("path.setAnchors", &json!({"id": a.0, "subpaths": subs})).unwrap();
+    let out = log(
+        &mut s,
+        "var q = app.activeDocument.pathItems[0].pathPoints; vc.log(q.length);\
+         for (var i = 0; i < q.length; i++) q[i].anchor = [i * 10, 7];\
+         vc.log(q[2].anchor); vc.log(q[5].anchor);\
+         q[1].remove(); vc.log(q.length); vc.log(q[1].anchor); vc.log(q[4].anchor);\
+         q[0].remove(); vc.log(q.length); vc.log(q[0].anchor); vc.log(q[3].anchor); vc.log(q[4] === undefined);",
+    );
+    let want =
+        [json!(6), json!([20, 7]), json!([50, 7]), json!(5), json!([20, 7]), json!([50, 7]), json!(4), json!([20, 7]), json!([50, 7]), json!(true)];
+    assert_eq!(out, want);
+    let n = node(&s, a);
+    let counts: Vec<usize> = n.path_data().unwrap().subpaths.iter().map(|sp| sp.anchors.len()).collect();
+    assert_eq!(counts, vec![1, 3]);
+}
+
+/// Moving every point of a path, one at a time, keeps the index of where its subpaths' points
+/// start: the index is built again only when a change adds or removes points.
+#[test]
+fn moving_each_point_keeps_the_index_of_the_subpaths() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    let subs: Vec<Value> =
+        (0..50).map(|i| json!({"anchors": [{"x": i, "y": 0, "in": [i, 0], "out": [i, 0], "smooth": false}], "closed": false})).collect();
+    s.execute("path.setAnchors", &json!({"id": a.0, "subpaths": subs})).unwrap();
+    let before = crate::script::dom::index_builds();
+    let out = log(
+        &mut s,
+        "var q = app.activeDocument.pathItems[0].pathPoints; for (var i = 0; i < q.length; i++) q[i].anchor = [i, 7]; vc.log(q[49].anchor);",
+    );
+    assert_eq!(out, vec![json!([49, 7])]);
+    let built = crate::script::dom::index_builds() - before;
+    assert!(built <= 3, "the index was built {built} times");
+}
+
+#[test]
 fn set_entire_path_replaces_points_and_keeps_closed() {
     let (mut s, a, _) = doc();
     let out = log(
@@ -356,6 +463,34 @@ fn set_entire_path_replaces_points_and_keeps_closed() {
     assert_eq!(pd.subpaths.len(), 1);
     assert!(pd.subpaths[0].closed);
     assert!(pd.subpaths[0].anchors.iter().all(|an| an.h_in == an.p && an.h_out == an.p && an.kind == AnchorKind::Corner));
+}
+
+#[test]
+fn control_bounds_take_in_direction_handles() {
+    let (mut s, _, _) = doc();
+    let out = log(
+        &mut s,
+        "var r = app.activeDocument.pathItems[0]; vc.log(r.controlBounds); vc.log(r.visibleBounds);\
+         var n = app.activeDocument.pathItems.add(); n.setEntirePath([[0, 0], [100, 0]]);\
+         n.pathPoints[0].rightDirection = [50, 80]; vc.log(n.controlBounds); vc.log(n.visibleBounds);",
+    );
+    assert_eq!(out[0], out[1], "a rectangle has no handles outside its visible bounds");
+    let edges = |v: &Value| (0..4).map(|i| v[i].as_f64().unwrap()).collect::<Vec<_>>();
+    let (control, visible) = (edges(&out[2]), edges(&out[3]));
+    assert!(control[1].max(control[3]) >= 80.0 - 1e-9, "{control:?}");
+    assert!(visible[1].max(visible[3]) < 80.0, "{visible:?}");
+    assert!(control[0] <= visible[0] && control[2] >= visible[2], "{control:?} holds {visible:?}");
+}
+
+/// A clipping group's control bounds are its clipping path's: art outside the clip is left out, as
+/// it is from the visible bounds.
+#[test]
+fn a_clipping_groups_control_bounds_leave_out_the_clipped_art() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let out = log(&mut s, "var g = app.activeDocument.groupItems[0]; vc.log(g.controlBounds); vc.log(g.visibleBounds);");
+    assert_eq!(out[0], out[1]);
 }
 
 #[test]
@@ -1066,6 +1201,29 @@ fn identity_transforms_of_an_empty_path_do_nothing() {
     ] {
         assert!(failure(&mut s, source).contains("Transformation"), "{source}");
     }
+}
+
+#[test]
+fn turning_or_scaling_an_empty_path_changes_nothing() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    log(&mut s, "var n = app.activeDocument.pathItems.add(); n.rotate(90); n.resize(50, 50);");
+    assert_eq!(undo_steps(&s), 1, "only the path is added");
+}
+
+/// Scaling stroke weights and effects by the scale itself without moving the object is refused for
+/// a path with no anchors as it is for one with bounds, and the stroke weight stays.
+#[test]
+fn scaling_line_widths_alone_is_refused_for_an_empty_path() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    log(&mut s, "var n = app.activeDocument.pathItems.add(); n.stroked = true; n.strokeWidth = 4;");
+    let (before, steps) = (art(&s), undo_steps(&s));
+    let e = failure(&mut s, "app.activeDocument.pathItems[0].resize(50, 50, false, false, false, false, 50);");
+    assert!(e.contains("changeLineWidths other than 100 with changePositions false"), "{e}");
+    assert_eq!(art(&s), before);
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].strokeWidth);"), vec![json!(4)]);
 }
 
 /// The paint of the fill (`fill`) or stroke of `id`.
@@ -1790,6 +1948,39 @@ fn filled_and_stroked_true_give_the_new_art_paint() {
             assert_eq!(crate::cmd::gradient::unplaced(&got), want, "fill {fill}, {params}");
         }
     }
+}
+
+/// The pattern of a path with no anchors turns and scales about the origin, as a path without
+/// points takes any transformation; each call is one undo step.
+#[test]
+fn transforming_the_pattern_of_an_empty_path_turns_it() {
+    for source in [
+        "app.activeDocument.pathItems[0].rotate(90, true, true, true, true);",
+        "app.activeDocument.pathItems[0].resize(50, 50, true, true, true, true);",
+        "app.activeDocument.pathItems[0].resize(50, 50, false, true, false, true);",
+    ] {
+        let (mut s, _) = doc_with_paints();
+        s.execute("paint.setFill", &json!({"swatch": "Dots"})).unwrap();
+        log(&mut s, "var n = app.activeDocument.pathItems.add(); n.stroked = true; n.strokeWidth = 4;");
+        assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].fillColor.typename);"), vec![json!("PatternColor")]);
+        let (before, steps) = (art(&s), undo_steps(&s));
+        log(&mut s, source);
+        assert_ne!(art(&s), before, "{source}: the pattern transforms");
+        assert_eq!(undo_steps(&s), steps + 1, "{source}: one undo step");
+    }
+}
+
+/// Scaling a path with no anchors with its stroke weights scales its own stroke weight.
+#[test]
+fn scaling_an_empty_path_with_line_widths_scales_its_stroke() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    log(&mut s, "var n = app.activeDocument.pathItems.add(); n.stroked = true; n.strokeWidth = 10; n.strokeDashes = [3, 4];");
+    let steps = undo_steps(&s);
+    log(&mut s, "app.activeDocument.pathItems[0].resize(200, 200, true, false, true, false, 200);");
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].strokeWidth);"), vec![json!(20)]);
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].strokeDashes);"), vec![json!([6, 8])], "the dashes scale too");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
 }
 
 #[test]

@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{on?: bool (default: toggle)} show non-printing red outlines and badges on missing linked images and placed documents in the active document; transient view state, no undo step; reads no files (the desktop app scans in the background, links.marked inspects now) → {on}",
             has_doc, show_missing_links),
         cmd!(query "links.marked", "Marked Missing Links", [], None,
-            "{} inspect missing links now; only visible image objects and placed documents are marked, and none when the toggle is off → {on, images: [{id, bounds: [x0, y0, x1, y1]}]}",
+            "{} inspect missing links now; only visible image objects and placed documents are marked, and none when the toggle is off; a caller whose read folders do not cover the same files as the document's, or a script command, gets its own answer and the canvas markers stay as they are → {on, images: [{id, bounds: [x0, y0, x1, y1]}]}",
             has_doc, marked),
         cmd!(
             query "links.check",
@@ -2693,7 +2693,19 @@ fn marked(s: &mut Session, _: &Value) -> Result<Value> {
             Some(json!({"id": id.0, "bounds": [b.x0, b.y0, b.x1, b.y1]}))
         })
         .collect();
-    st.missing_link_markers = Some((st.doc.clone(), ids));
+    // The canvas draws the markers the link watch finds with the read roots the document was
+    // opened with ([`Session::start_link_scan`]). An answer found with other read roots stays the
+    // caller's, as is one found by a script command, whose file-read gate the link watch does
+    // not have.
+    let same_roots = !crate::file_access::in_script_command()
+        && match (crate::file_access::current(), &st.opened_by) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, b) || a.same_reads(b),
+            _ => false,
+        };
+    if same_roots {
+        st.missing_link_markers = Some((st.doc.clone(), ids));
+    }
     Ok(json!({"on": st.show_missing_links, "images": images}))
 }
 
