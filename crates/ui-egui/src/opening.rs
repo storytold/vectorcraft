@@ -80,6 +80,20 @@ pub(crate) struct Placement {
     pub(crate) replaced: Option<(vectorcraft_doc::NodeId, vectorcraft_doc::Node)>,
 }
 
+impl Placement {
+    /// Is the document it was placed in still open, unreverted and active?
+    pub(crate) fn check(&self, app: &VectorcraftApp) -> Result<(), String> {
+        let st = app.session.documents().iter().find(|st| st.uid == self.doc).ok_or("the document it was placed in was closed")?;
+        if st.reverts != self.reverts {
+            return Err("the document it was placed in was reverted".into());
+        }
+        if !app.session.doc().is_ok_and(|st| st.uid == self.doc) {
+            return Err("the document it was placed in is not the active document".into());
+        }
+        Ok(())
+    }
+}
+
 /// The files being read.
 #[derive(Default)]
 pub struct Opening {
@@ -292,18 +306,12 @@ pub fn poll(app: &mut VectorcraftApp) {
         // placed when that document was closed or reverted meanwhile.
         if let Some(placement) = &c.placed_in {
             let name = fileio::file_name(&c.name);
-            match app.session.documents().iter().position(|st| st.uid == placement.doc) {
-                None => {
-                    app.status(format!("Couldn't place {name}: the document it was placed in was closed"));
-                    continue;
-                }
-                Some(d) if app.session.documents()[d].reverts != placement.reverts => {
-                    app.status(format!("Couldn't place {name}: the document it was placed in was reverted"));
-                    continue;
-                }
-                Some(d) => {
-                    app.session.set_active(d);
-                }
+            if let Some(d) = app.session.documents().iter().position(|st| st.uid == placement.doc && st.reverts == placement.reverts) {
+                app.session.set_active(d);
+            }
+            if let Err(e) = placement.check(app) {
+                app.status(format!("Couldn't place {name}: {e}"));
+                continue;
             }
         }
         c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, c.path, c.place.as_ref(), c.placed_in));
