@@ -1,0 +1,35 @@
+name: Verify VectorCraft Windows XMP
+on:
+  push:
+    branches: [verify/vectorcraft-10469-windows]
+permissions:
+  contents: read
+jobs:
+  xmp:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+      - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - name: Run existing Windows XMP regressions
+        shell: pwsh
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked -p vectorcraft-engine --lib script_xmp -- --color never | Tee-Object -FilePath "$env:RUNNER_TEMP\xmp-tests.log"
+          if ($LASTEXITCODE -ne 0) { throw 'XMP test suite failed' }
+          $log = Get-Content -Raw -LiteralPath "$env:RUNNER_TEMP\xmp-tests.log"
+          foreach ($case in @('a_failed_write_is_not_listed_as_written', 'a_failed_write_keeps_the_packet_for_a_later_close', 'a_safe_close_writes_only_through_a_temporary_file', 'temporary_names_outside_the_grants_are_not_made')) {
+            if ($log -notmatch ("(?m)^test .*::" + $case + " \.\.\. ok\s*$")) { throw "Required test did not pass: $case" }
+          }
