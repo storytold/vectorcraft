@@ -197,7 +197,7 @@ tools, never checked side by side) isn't captured row by row.
 
 ## Headless (RFC-0052)
 
-**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 0 yes, 0 no (window 0, os 0, engine-gap 0), 1 partial, 377 unknown.**
+**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 0 yes, 0 no (window 0, os 0, engine-gap 0), 1 partial, 378 unknown.**
 
 Every parity table on this page has a Headless column: the Summary table (12 area rows, including the overall row) and the behaviour tables (366 rows). Every row is `unknown` until it is checked. A checked row may be marked `no (<reach>)` or `partial (<reach>)` by hand, where the reach is `window` (needs the desktop window, a dialog or the pointer), `os` (needs an OS or online service the engine doesn't wrap) or `engine-gap` (could be a command, isn't one yet). A `partial` row's notes say which part a headless client can do. `yes` only when the row cites a command id from the engine registry that `vectorcraft-cli` and the MCP server load (LightCraft's `cmd:<id>` check is the model). Some rows already cite command ids such as `toolbar.show`, `tool.select` and `guide.add`; those are not enough for `yes` until they are registry ids, and desktop-only ids (including the generated list in `crates/mcp/src/ui_catalog.rs`) do not count. Update the counts in this line when you mark rows.
 
@@ -500,6 +500,7 @@ next unit in the order a right-click on a ruler lists them, from Feet back to Po
 | Object › Expand… is dimmed while the selection has appearance attributes (effects, several fills or strokes, a fill or stroke with its own transparency or effects, a brush); its tooltip and the status bar say to use Object › Expand Appearance first, which leaves a stroked line with Zig Zag a stroked zig-zag line that Expand then outlines | done | #3089; [public behavior reference](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html); `dialogs/expand.rs` tests, engine `tests_objexpand`. `object.expand` (agents, scripts) still bakes effects in one step | unknown |
 | Select › Same matches type on its characters' fill and stroke | done | #1746 (#1737) | unknown |
 | ~40 panels with ≡ menus; dock, icon column, collapse, tabs | done | 51 panel modules incl. tests | unknown |
+| The icon column resizes like any dock column and shows each panel's name beside its icon once it is wide enough, as Illustrator's expanded icon dock does; a narrow column keeps the icon centred in it | done | craft-ui iconic column (`IconicSizes::labels`, `Action::resize_iconic`); `panel_docking` supplies the panel labels and icons | unknown |
 | Panels float, stack and dock back; on the desktop a floating group is an OS window of its own, inside the window on the web and on Wayland | done | #495, #4135 | unknown |
 | Floating groups stack into sets; sets dock as extra dock columns (a multi-column dock); groups drop anywhere in a set or column, or onto its tabs; a column taller than the window scrolls | done | `window.panel.float {below, above}`, `window.panel.dock {column}` | unknown |
 | Panels dragged onto a dock group's tabs join it; onto its upper or lower half they make a new group above or below it (a top/bottom split, resizable); onto the icon column they become icons, the tabbed group's panels too; a dock tab's context menu closes it (Window menu reopens it) | done | `window.panel.dock {anchor, zone}`, `window.panel.dock {icon: true}`, `window.panel.close` | unknown |
@@ -699,6 +700,7 @@ before release (#6373). [Paint faces and edges](https://helpx.adobe.com/illustra
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-09 | minor | Pattern Options: the Constrain Width and Height Proportions link sits right of Width and Height and keeps the tile's proportions while it is on (#8566); scores and estimates unchanged. |
+| 2026-12-04 | minor | The dock's icon column resizes like any dock column and shows each panel's name beside its icon once it is wide enough, as Illustrator's expanded icon dock does; a narrow column keeps the icon centred in it. Scores and estimates unchanged. |
 | 2026-12-02 | minor | G12: SVG Interactivity event rows have an item menu (Remove Event, Clear Events, Link JavaScript Files…) using the footer and panel menu commands; `panels::svg_interactivity::tests`. Scores and estimates unchanged. |
 | 2026-11-27 | minor | 3D effect options: unchanged approval and equivalent validated `effect.setParams` preserve the effect, document revision and Undo, including defaults. Changed options still save once. Scores and estimates unchanged. |
 | 2026-11-26 | minor | #8744: native-canvas sampler-owned release/Zoom regression source, retaining ordinary navigation, dock rejection, accepted sampling, document/selection/paint/history controls and no idle replay. Runtime pending; scores, gaps and hours unchanged. |
