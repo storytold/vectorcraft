@@ -424,6 +424,62 @@ fn an_unfinished_aspect_or_repeats_value_does_not_reach_another_object() {
     assert_eq!(of(&rig, b), (Some(2.0), 2), "the other object takes 2%, not 20+2, and 2 repeats, not 20+2");
 }
 
+/// A selected rectangle with a white-to-black gradient at 30°, then a red-to-blue one at 30° set over it.
+fn two_gradients() -> VectorcraftApp {
+    let mut app = app(json!({"gradient": {"angle": 30}}));
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    app.run("paint.setFill", json!({"gradient": {"angle": 30, "stops": stops}})).unwrap();
+    app
+}
+
+/// File › Revert drops an unfinished Angle value, though the reverted document has the same object, with a gradient at
+/// the same angle, selected again before the next frame.
+#[test]
+fn an_unfinished_angle_value_is_dropped_by_file_revert() {
+    let mut app = app(json!({"gradient": {"angle": 30}}));
+    let a = app.session.active().unwrap().selection.objects[0];
+    let dir = vectorcraft_testkit::TempDir::new("gradient-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Gradient.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo: another gradient at the same angle.
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    app.run("paint.setFill", json!({"gradient": {"angle": 30, "stops": stops}})).unwrap();
+    let mut rig = Rig::new(app);
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    rig.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+    rig.finish("1");
+    assert_eq!(hexes(&rig.app()), ["#ffffff", "#000000"], "the reverted gradient is selected");
+    assert_eq!(fill(&rig.app()).angle, 1.0, "Revert drops the unfinished value: 1°, not 20+1");
+}
+
+/// Undo drops an unfinished Angle value typed for the gradient it takes away, though the gradient it brings back has
+/// the same angle on the same selected object.
+#[test]
+fn an_unfinished_angle_value_is_dropped_by_undo() {
+    let mut rig = Rig::new(two_gradients());
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("edit.undo", json!({})).unwrap();
+    rig.finish("1");
+    assert_eq!(hexes(&rig.app()), ["#ffffff", "#000000"], "Undo brings back the first gradient");
+    assert_eq!(fill(&rig.app()).angle, 1.0, "Undo drops the unfinished value: 1°, not 20+1");
+}
+
+/// Redo drops an unfinished Angle value typed for the gradient it takes away, though the gradient it brings back has
+/// the same angle on the same selected object.
+#[test]
+fn an_unfinished_angle_value_is_dropped_by_redo() {
+    let mut app = two_gradients();
+    app.run("edit.undo", json!({})).unwrap();
+    let mut rig = Rig::new(app);
+    rig.type_unfinished("Angle", "20+");
+    rig.app().run("edit.redo", json!({})).unwrap();
+    rig.finish("1");
+    assert_eq!(hexes(&rig.app()), ["#ff0000", "#0000ff"], "Redo brings back the second gradient");
+    assert_eq!(fill(&rig.app()).angle, 1.0, "Redo drops the unfinished value: 1°, not 20+1");
+}
+
 /// An unfinished value is dropped when another object joins the selection, which keeps the same first object, and when
 /// another part of the same symbol instance is selected.
 #[test]
