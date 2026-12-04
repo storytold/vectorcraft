@@ -6679,7 +6679,7 @@ fn inert(op: &str, pos: usize, local: &LocalAt) -> Option<(bool, bool)> {
                     let path = without_turbofish(&op[path_start..end]);
                     ["Box::new", "String::from", "Vec::new"].iter().any(|p| path.ends_with(p))
                 })
-                || (!path_tail && screaming_or_camel(name));
+                || screaming_or_camel(name);
             if !builder {
                 return None;
             }
@@ -6895,7 +6895,7 @@ fn last_field(expr: &str) -> Option<(&str, &str)> {
     (n > 0 && expr.as_bytes()[dot] == b'.' && dot > 0 && expr.as_bytes()[dot - 1] != b'.').then(|| (&expr[..dot], &expr[dot + 1..]))
 }
 
-/// The expression a struct literal or tuple constructor gives `field` when `base` (a local, a field
+/// The expression a struct literal, tuple constructor or tuple literal gives `field` when `base` (a local, a field
 /// read or the literal itself) is one: `5` for `input.n` after `let input = Input { n: 5 };`.
 /// Local aliases resolve at their own binding positions. The expression comes with the position
 /// where its names are resolved.
@@ -6906,12 +6906,18 @@ fn field_value(base: &str, field: &str, pos: usize, local: &LocalAt) -> Option<(
     } else if plain_local(base) && base.as_bytes()[0].is_ascii_lowercase() {
         let (_, init, at) = local(base, pos)?;
         return field_value(&init, field, at, local);
+    } else if base.starts_with('(') && matching(base.as_bytes(), 0) == Some(base.len() - 1) && top_level_at(&base[1..base.len() - 1], ",").is_empty()
+    {
+        // Without a top-level comma the parentheses only group the value inside them: `(Pair(5))`.
+        (base[1..base.len() - 1].to_owned(), pos)
     } else {
         (base.to_owned(), pos)
     };
     let v = value.as_bytes();
     let open = v.iter().take_while(|&&c| is_ident(c) || c == b':').count();
-    if open == 0 || !matches!(v.get(open), Some(b'{' | b'(')) || matching(v, open) != Some(v.len() - 1) {
+    // A tuple literal (`(Input { n: 5 },)`) has no name before its `(`.
+    let tuple_literal = open == 0 && v.first() == Some(&b'(');
+    if (open == 0 && !tuple_literal) || !matches!(v.get(open), Some(b'{' | b'(')) || matching(v, open) != Some(v.len() - 1) {
         return None;
     }
     let args = split_args(v, open + 1, v.len() - 1);
@@ -12952,6 +12958,8 @@ mod tests {
             "#[test]\nfn t() {\n    let shown = Kind::A.to_string();\n    assert_eq!(shown, \"a\");\n}\n",
             "#[test]\nfn t() {\n    let c: u8 = 5.into();\n    assert_eq!(c, 5);\n}\n",
             "#[test]\nfn t() {\n    let pair = Pair(5, Kind::A);\n    assert_eq!(pair.1.to_string(), \"a\");\n}\n",
+            "#[test]\nfn t() {\n    let pair = (Input { n: 5 },);\n    assert_eq!(pair.0.clone().n, 6);\n}\n",
+            "#[test]\nfn t() {\n    let pair = (5, Kind::A);\n    assert_eq!(pair.1.to_string(), \"a\");\n}\n",
         ] {
             assert_eq!(only("fixture-only", src), [], "{src}");
         }
@@ -12960,6 +12968,8 @@ mod tests {
             "#[test]\nfn t() {\n    let xs = vec![Input { n: 5 }];\n    assert_eq!(xs.len(), 1);\n}\n",
             "#[test]\nfn t() {\n    let input = Input { n: 5 };\n    assert_eq!(input.n.to_string(), \"5\");\n}\n",
             "#[test]\nfn t() {\n    let pair = Pair(5, Kind::A);\n    assert_eq!(pair.0.to_string(), \"5\");\n}\n",
+            "#[test]\nfn t() {\n    let pair = (5, Kind::A);\n    assert_eq!(pair.0.to_string(), \"5\");\n}\n",
+            "#[test]\nfn t() {\n    let pair = (Pair(5));\n    assert_eq!(pair.0.to_string(), \"5\");\n}\n",
         ] {
             assert_eq!(only("fixture-only", src), [(2, "fixture-only")], "{src}");
         }
