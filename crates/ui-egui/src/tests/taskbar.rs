@@ -546,7 +546,7 @@ fn selection_kinds_offer_their_actions() {
                 let s = id(app.run("shape.star", json!({"cx": 300, "cy": 150, "radius1": 40})).unwrap());
                 select(app, &[s]);
                 app.run("object.setLiveShape", json!({"radius": 4})).unwrap();
-                assert!(matches!(live(app, s), vectorcraft_doc::LiveShape::Path { .. }));
+                assert!(matches!(live(app, s), vectorcraft_doc::LiveShape::Star { radii, .. } if !radii.is_empty()));
             },
             &["lock"],
             &["shapeProperties"],
