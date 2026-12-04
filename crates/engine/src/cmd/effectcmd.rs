@@ -5,6 +5,7 @@
 //! own stacks, groups and layers included (layers through `ids`), or with `target: "contents"`
 //! the objects inside them (see `appearance`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -115,7 +116,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Move Effect",
             [],
             None,
-            "{from: int|[int] (position in the source list; a list moves several effects of that list, which keep their order and land together), to: int (the position of the (first) moved effect in the destination list afterwards), fromItem?: appearance item index|null (the source list: that fill/stroke's effects, null the object's; omitted: the active item, else the object's), toItem?: item index|null (the destination list; default: the source list), copy?: bool (copy instead of move, as Alt-dragging the row), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (refused when the targets' appearances differ, or differ from that of a graph design's art given first)} reorder an effect or move it between the object and its fills/strokes, as one undo step → {ids, index, item}",
+            "{from: int|[int] (position in the source list; a list moves several effects of that list, which keep their order and land together), to: int (the position of the (first) moved effect in the destination list afterwards), fromItem?: appearance item index|null (the source list: that fill/stroke's effects, null the object's; omitted: the active item, else the object's), toItem?: item index|null (the destination list; default: the source list), copy?: bool (copy instead of move, as Alt-dragging the row), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (different appearances allow only a reorder within the same shared fill or stroke, or within identical object effect lists; a graph design's art given first still requires equal appearances)} reorder an effect or move it between the object and its fills/strokes, as one undo step → {ids, index, item}",
             has_doc,
             move_effect
         ),
@@ -678,6 +679,35 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "ids": ids_json(&ids) }))
 }
 
+impl Session {
+    /// Can the Appearance panel reorder shared effects on the exact subjects it displays?
+    /// A generated graph design or a selection normalized to different objects has no matching row.
+    pub fn can_reorder_selected_effects(&self) -> bool {
+        let Ok(st) = self.doc() else { return false };
+        let Ok(roots) = edit_targets(self, &Value::Null, "effect.move") else { return false };
+        let selected: HashSet<_> = st.selection.subjects().iter().copied().collect();
+        roots.len() == selected.len() && roots.iter().all(|id| selected.contains(id) && st.doc.is_editable(*id))
+    }
+}
+
+/// Resolves a same-list reorder for objects whose appearances differ. Every object must share the
+/// complete ordered object effect list or the same fill/stroke row, with its effects, before editing.
+fn shared_reorder_slots(d: &Document, ids: &[NodeId], source: ItemTarget, anchor: usize) -> Option<Vec<Option<usize>>> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut appearances: Vec<&vectorcraft_doc::Appearance> =
+        ids.iter().map(|id| d.node(*id).filter(|_| seen.insert(*id) && d.is_editable(*id)).map(|n| &*n.appearance)).collect::<Option<_>>()?;
+    let first = *appearances.get(anchor)?;
+    if source == ItemTarget::Top {
+        return appearances.iter().all(|ap| ap.effects == first.effects).then(|| vec![None; appearances.len()]);
+    }
+    let item = source.effects_item(first, "effect.move").ok()??;
+    appearances.swap(0, anchor);
+    let shared = SharedStack::of(&appearances);
+    let mut slots = (0..appearances.len()).map(|k| shared.item_in(item, k).map(Some)).collect::<Option<Vec<_>>>()?;
+    slots.swap(0, anchor);
+    Some(slots)
+}
+
 /// `effect.move`: moves (with `copy`: copies) effect `from`, or the effects `from` lists as one block in their order, to `to` in its own list or in `toItem`'s.
 fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.move";
@@ -694,17 +724,30 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let dst = if p.get("toItem").is_some() { item_target_at(s, p, "toItem", C)? } else { src };
     let copy = switch_or(p, "copy", false, C)?;
     let roots = edit_targets(s, p, C)?;
-    // Where an aligned effect would go in each of several different stacks isn't one place.
-    if aligned(p, C)? && super::appearance::appearances_differ(&s.doc()?.doc, &with_reference(design_reference(s, p, C)?, &roots)) {
-        return Err(bad(C, "effects of objects whose appearances differ can't be moved together"));
-    }
+    let reference = design_reference(s, p, C)?;
+    let d = &s.doc()?.doc;
+    let slots = if aligned(p, C)? && super::appearance::appearances_differ(d, &with_reference(reference, &roots)) {
+        // An omitted item and a numbered item can use different anchors and still name the same row.
+        let shared = (!copy && reference.is_none())
+            .then(|| {
+                shared_reorder_slots(d, &roots, src, src.anchor(s, &roots))
+                    .filter(|source| src == dst || shared_reorder_slots(d, &roots, dst, dst.anchor(s, &roots)).as_ref() == Some(source))
+            })
+            .flatten();
+        Some(shared.ok_or_else(|| bad(C, "effects of objects whose appearances differ can't be moved together"))?)
+    } else {
+        None
+    };
     // Where the effect landed in each object it moved in, in the order of `ids`.
     let mut landed = vec![];
     let ids = s.edit(if copy { "Duplicate Effect" } else { "Move Effect" }, |d, _| {
         let mut done = vec![];
-        for id in &roots {
+        for (k, id) in roots.iter().enumerate() {
             let Some(n) = d.node_mut(*id) else { continue };
-            let (si, di) = (src.effects_item(&n.appearance, C)?, dst.effects_item(&n.appearance, C)?);
+            let (si, di) = match &slots {
+                Some(slots) => (slots[k], slots[k]),
+                None => (src.effects_item(&n.appearance, C)?, dst.effects_item(&n.appearance, C)?),
+            };
             let Some(fx) = n.appearance.effects_mut(si).filter(|fx| from.iter().all(|i| *i < fx.len())) else { continue };
             // Taken out from the top down, so the lower positions stay valid; put back in order.
             let mut taken: Vec<Effect> = from.iter().rev().filter_map(|&i| if copy { fx.get(i).cloned() } else { Some(fx.remove(i)) }).collect();

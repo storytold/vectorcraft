@@ -333,6 +333,70 @@ fn direct_handle_cmd_before_press_still_lends_selection_and_returns_direct() {
 }
 
 #[test]
+fn direct_handle_cmd_held_before_pressing_a_handle_mirrors_instead_of_moving_the_path() {
+    let mut s = session();
+    let id = curve(&mut s, Point::new(50.0, 100.0));
+    let before = node(&s, id);
+    let undo = s.doc().unwrap().history.undo.len();
+    let end = Point::new(180.0, 100.0);
+    pointer(&mut s, PointerKind::Down, end, cmd());
+    assert_eq!(s.tool_id(), "directSelection", "a Cmd press on a shown handle is not lent to the Selection tool");
+    let q = Point::new(180.0, 160.0);
+    pointer(&mut s, PointerKind::Drag, q, cmd());
+    assert_mirrored(anchor(&s, id), q, AnchorKind::Smooth);
+    assert_other_geometry(&s, id, &before);
+    pointer(&mut s, PointerKind::Up, q, cmd());
+    assert_mirrored(anchor(&s, id), q, AnchorKind::Smooth);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    assert_eq!(s.tool_id(), "directSelection");
+}
+
+#[test]
+fn direct_handle_cmd_shift_held_before_pressing_a_handle_constrains_and_mirrors() {
+    let mut s = session();
+    let id = curve(&mut s, Point::new(50.0, 100.0));
+    let before = node(&s, id);
+    let p = anchor(&s, id).p;
+    let shifted = Mods { shift: true, ..cmd() };
+    pointer(&mut s, PointerKind::Down, Point::new(180.0, 100.0), shifted);
+    assert_eq!(s.tool_id(), "directSelection");
+    let raw = Point::new(180.0, 150.0);
+    pointer(&mut s, PointerKind::Drag, raw, shifted);
+    assert_mirrored(anchor(&s, id), constrained(p, raw), AnchorKind::Smooth);
+    assert_other_geometry(&s, id, &before);
+    pointer(&mut s, PointerKind::Up, raw, shifted);
+}
+
+#[test]
+fn direct_handle_cmd_press_on_a_handle_under_a_bounding_box_handle_still_lends_selection() {
+    let mut s = session();
+    let id = curve(&mut s, Point::new(50.0, 100.0));
+    // A second object widens the selection's bounding box so its top-middle handle lands on the
+    // curve's outgoing handle end at (180, 100).
+    let rect = run(&mut s, "path.create", json!({"anchors": [{"x": 330, "y": 150}, {"x": 340, "y": 150}, {"x": 340, "y": 200}], "closed": true}));
+    run(&mut s, "select.set", json!({"ids": [id.0, rect["id"]]}));
+    let boxed = ViewInfo { show_bbox: true, ..view() };
+    let end = Point::new(180.0, 100.0);
+    s.pointer(&PointerEvent::new(PointerKind::Down, end.x, end.y).with_mods(cmd()), boxed).unwrap();
+    assert_eq!(s.tool_id(), "selection", "the bounding box handle keeps the press for the lent Selection tool");
+    s.pointer(&PointerEvent::new(PointerKind::Up, end.x, end.y).with_mods(cmd()), boxed).unwrap();
+    assert_eq!(s.tool_id(), "directSelection");
+}
+
+#[test]
+fn direct_handle_cmd_alt_before_pressing_a_handle_still_lends_group_selection() {
+    let mut s = session();
+    let id = curve(&mut s, Point::new(50.0, 100.0));
+    let a = anchor(&s, id);
+    let both = Mods { alt: true, ..cmd() };
+    pointer(&mut s, PointerKind::Down, Point::new(180.0, 100.0), both);
+    assert_eq!(s.tool_id(), "groupSelection", "Cmd+Alt keeps its Group Selection loan on a handle");
+    pointer(&mut s, PointerKind::Up, Point::new(180.0, 100.0), both);
+    assert_eq!(s.tool_id(), "directSelection");
+    assert_eq!(anchor(&s, id), a);
+}
+
+#[test]
 fn direct_handle_cmd_that_lends_direct_selection_from_the_pen_does_not_mirror() {
     let mut s = session();
     let id = curve(&mut s, Point::new(50.0, 100.0));
@@ -488,6 +552,22 @@ fn direct_handle_pinned_blend_spine_cmd_shift_preserves_keys_and_mapping() {
     assert_content(&s, &before);
     run(&mut s, "edit.redo", json!({}));
     assert_content(&s, &after);
+}
+
+#[test]
+fn direct_handle_cmd_held_before_pressing_a_blend_spine_handle_mirrors() {
+    let mut s = session();
+    let id = blend(&mut s);
+    let (a, keys, _) = blend_state(&s, id);
+    pointer(&mut s, PointerKind::Down, a.h_out, cmd());
+    assert_eq!(s.tool_id(), "directSelection", "a Cmd press on a spine handle is not lent to the Selection tool");
+    let q = Point::new(180.0, 160.0);
+    pointer(&mut s, PointerKind::Drag, q, cmd());
+    pointer(&mut s, PointerKind::Up, q, cmd());
+    let (after, after_keys, _) = blend_state(&s, id);
+    near(after.p, a.p);
+    assert_mirrored(after, q, AnchorKind::Smooth);
+    assert_eq!(after_keys, keys, "the key objects did not move");
 }
 
 #[test]
