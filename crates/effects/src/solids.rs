@@ -1013,6 +1013,12 @@ fn solid_items(shape: &Profile) -> impl Iterator<Item = &AppearanceItem> {
     shape.items.iter().enumerate().filter(move |(k, i)| Some(*k) == top_fill || matches!(i, AppearanceItem::Stroke(_))).map(|(_, i)| i)
 }
 
+/// The fills and strokes 3D effect `id` draws for `shapes`: every one for Rotate, which draws a
+/// plane for each ([`meshes_for`]), and [`solid_items`] for the other effects.
+fn drawn_items<'a>(id: &str, shapes: &'a [Profile]) -> Box<dyn Iterator<Item = &'a AppearanceItem> + 'a> {
+    if is_plane(id) { Box::new(shapes.iter().flat_map(|s| s.items.iter())) } else { Box::new(shapes.iter().flat_map(solid_items)) }
+}
+
 /// The parts Extrude & Bevel and Inflate build solids from: each shape's top fill and its strokes,
 /// a group's members from the back up, each with its shape's opacity, the region it paints and its
 /// shape's scopes. The solids share the bounds of all their parts (`fallback` when none has any):
@@ -2086,7 +2092,7 @@ fn art_for(
     {
         let image = if rendered::reshapes_paths_only(later) {
             Err(rendered::PATHS_ONLY.into())
-        } else if mapped_graphics(&p).is_empty() && rendered::takes(shapes.iter().flat_map(solid_items), has_masks(shapes)) {
+        } else if mapped_graphics(&p).is_empty() && rendered::takes(drawn_items(&fx.id, shapes), has_masks(shapes)) {
             meshes_for(fx, shapes, &mut 0, MAX_MESH_TRIANGLES).and_then(|meshes| {
                 let lighting = rendered::lighting(&fx.id, &p);
                 let lighting = match cast_shadow_with(&fx.id, &p, shapes, rendered::plane_settings(&p, &lighting))? {

@@ -7351,7 +7351,8 @@ takes fewer, and an image past that limit at one sample a pixel draws the shaded
 drawn for a scene past the renderer's limits on triangles, vertices, lights or work, for a mesh point at or behind
 the eye, for Revolve on a group or on a fill or stroke, for solids painted with a gradient, a pattern, graphics, an
 opacity below 100% or a blending mode other than Normal, and for a later geometry effect that reshapes paths but
-leaves images unchanged. The status bar and
+leaves images unchanged. Extrude & Bevel and Inflate check the top fill and the strokes they build solids from; Rotate
+checks every fill and stroke, since it draws a plane for each. The status bar and
 the command result's `warning` field report when the shaded faces are drawn instead. A `render` that is not an
 object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic)
 are refused before the document changes. In wireframe mode the graphics' art is not checked against the graphics
