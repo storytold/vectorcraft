@@ -3245,9 +3245,13 @@ through `$`:
   `Stale page item`. Layer objects also become stale after their document is reverted, and so do the `pageItems`,
   `groupItems` and `compoundPathItems` of a layer or group, the `pathItems` of a compound path (`Stale page item`)
   and `Artboard` objects (`Stale artboard`); the document's own collections list the reverted document.
-  `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's
+  `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's `pathItems`,
   `groupItems` or `compoundPathItems`, throws and deletes nothing when it would delete the clipping path of a group
-  or layer that keeps other objects. `remove()` on an object that
+  or layer that keeps other objects. The document's `pathItems.removeAll()` still deletes the paths of a group that
+  is the clipping path when a visible text object that lays out glyphs stays inside that group, because the text then
+  clips. Text beside the clipping path in the clipping group does not count. Hidden text, text
+  in a hidden group, blank text without a list marker, area text too short for its first line, and text that a clipping group nested in
+  the mask clips do not keep it clipping, so `removeAll()` then throws and deletes nothing. `remove()` on an object that
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
