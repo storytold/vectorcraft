@@ -359,6 +359,46 @@ fn live_paint_gaps_follow_the_selected_groups() {
     assert!(live_paint_gap_overlays(&mut app).is_empty());
 }
 
+/// View → Show Curvature Comb: a selected circle of radius 100 gets teeth 20 screen points long at
+/// zoom 1 and 10 at zoom 2, where it shows twice as large (within 3%: the circle is made of cubics),
+/// and a line through their tips; a compound path gets a comb on each of its paths; nothing
+/// selected draws nothing.
+#[test]
+fn the_curvature_comb_follows_the_selection_and_the_zoom() {
+    let mut app = app();
+    let id = app.session.execute("shape.ellipse", &json!({"x": 100, "y": 50, "width": 200, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let teeth = |o: &[Overlay], zoom: f64| -> Vec<f64> {
+        o.iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some(a.distance(*b) * zoom) } else { None }).collect()
+    };
+    let at_one = teeth(&curvature_comb_overlays(&app, 1.0), 1.0);
+    for zoom in [1.0, 2.0] {
+        let o = curvature_comb_overlays(&app, zoom);
+        let got = teeth(&o, zoom);
+        assert_eq!(got.len(), 64, "16 teeth on each of the circle's four segments");
+        let want = 2000.0 / (100.0 * zoom);
+        assert!(got.iter().all(|t| (t - want).abs() < 0.03 * want), "{zoom}: {got:?}");
+        assert!(got.iter().zip(&at_one).all(|(t, one)| (t * zoom - one).abs() < 1e-9), "zoom divides each tooth's screen length");
+        assert_eq!(o.iter().filter(|o| matches!(o, Overlay::Path { .. })).count(), 1, "one line through the tips");
+        let Some(Overlay::Path { path, .. }) = o.iter().find(|o| matches!(o, Overlay::Path { .. })) else { panic!("no line through the tips") };
+        let ends: Vec<_> = path.elements().iter().filter_map(|e| e.end_point()).collect();
+        assert_eq!(ends.first(), ends.last(), "the closed circle's line through the tips closes");
+    }
+    let other = app.session.execute("shape.ellipse", &json!({"x": 150, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.set", &json!({"ids": [id, other]})).unwrap();
+    app.session.execute("object.compoundPath.make", &json!({})).unwrap();
+    let o = curvature_comb_overlays(&app, 1.0);
+    assert_eq!(o.iter().filter(|o| matches!(o, Overlay::Path { .. })).count(), 2, "the compound path's two paths");
+    assert_eq!(teeth(&o, 1.0).len(), 128);
+    app.session.execute("select.set", &json!({"ids": []})).unwrap();
+    assert!(curvature_comb_overlays(&app, 1.0).is_empty());
+    assert!(app.run("view.curvatureComb", json!({"on": true})).is_err(), "it takes no parameters");
+    assert!(!app.ui.view.curvature_comb, "a refused call leaves it off");
+    assert!(app.run("view.curvatureComb", json!({})).unwrap() == json!(true));
+    assert!(app.ui.view.curvature_comb);
+    assert!(app.run("view.curvatureComb", json!({})).unwrap() == json!(false));
+}
+
 /// Draw Inside's arms: an open rectangle round the object, each arm a third of its side or 16
 /// points at most, kept with the object deselected and gone with the mode.
 #[test]
