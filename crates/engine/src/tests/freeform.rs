@@ -115,7 +115,9 @@ fn cmyk_stops_recolor_the_points_with_inks() {
     let id = shape(&mut s, "shape.rectangle", 100.0, 100.0, 100.0, 100.0);
     run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": cyan_to_black}}));
     run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
-    assert!(points(&s, id).points.iter().all(|p| cyan_and_black(p.color)), "{:?}", points(&s, id).points);
+    let placed = points(&s, id).points;
+    assert!(!placed.is_empty());
+    assert!(placed.iter().all(|p| cyan_and_black(p.color)), "{placed:?}");
 }
 
 #[test]
@@ -181,6 +183,7 @@ fn reapplied_gradients_place_their_points_afresh() {
     let other = shape(&mut s, "shape.rectangle", 400.0, 300.0, 100.0, 100.0);
     run(&mut s, "paint.lastGradient", json!({}));
     let (a, (b, _)) = (points(&s, id), node(&s, other).proxy_freeform(false, None).unwrap());
+    assert!(!a.points.is_empty() && b.points.len() == a.points.len(), "{:?}", b.points);
     assert!(b.points.iter().all(|p| p.at.x >= 400.0 && p.at.y >= 300.0), "{:?}", b.points);
     assert_eq!(a.points.iter().map(|p| p.color.to_hex()).collect::<Vec<_>>(), b.points.iter().map(|p| p.color.to_hex()).collect::<Vec<_>>());
 }

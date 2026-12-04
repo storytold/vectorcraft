@@ -62,8 +62,12 @@ fn a_click_outside_an_outside_stroke_selects_it() {
     s.execute("stroke.set", &json!({"ids": [r.0], "align": "center"})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
     assert!(click(&mut s, 84.0, 200.0).is_empty(), "a centred stroke doesn't reach");
-    // With it off, a click inside the unfilled square selects it (#9175).
+    // With it off, a click inside the unfilled square selects nothing by default, and selects the
+    // square with Select Inside Unfilled Shapes on (#9175).
     s.execute("prefs.set", &json!({"key": "objectSelectionByPathOnly", "value": false})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(click(&mut s, 116.0, 200.0).is_empty(), "off by default");
+    s.execute("prefs.set", &json!({"key": "selectInsideUnfilledShapes", "value": true})).unwrap();
     assert_eq!(click(&mut s, 116.0, 200.0), [r]);
 }
 

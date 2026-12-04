@@ -385,6 +385,16 @@ impl Session {
         self.prefs.copy_as_svg && !self.clipboard_svg_refused()
     }
 
+    /// After a Copy or Cut has filled the clipboard: counts it in [`Session::copies`] when it put
+    /// something there, and marks the clipboard as holding a copy ([`Session::clipboard_copied`]).
+    pub(crate) fn note_copy(&mut self) {
+        let filled = !self.clipboard.is_empty();
+        if filled {
+            self.copies = self.copies.wrapping_add(1);
+        }
+        self.clipboard_copied = filled;
+    }
+
     /// Replace the clipboard with `clip`, centred on `p`'s `center` (default: the first
     /// artboard's centre) → the number of objects.
     pub(super) fn load_clipboard(&mut self, mut clip: Clipboard, p: &Value) -> Result<usize> {
@@ -400,6 +410,7 @@ impl Session {
         }
         let count = clip.nodes.len();
         self.clipboard = clip;
+        self.clipboard_copied = false;
         Ok(count)
     }
 }
@@ -448,6 +459,20 @@ pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
     let mut img = fileio::raster_image(bytes).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
     img.blob = links::readable_and_kept(img.blob, links::kept_unread(bytes), false).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
     Ok(ImageRead(img))
+}
+
+/// [`read_image`] for a bitmap another app put on the clipboard as decoded pixels, on any thread:
+/// the pixels are encoded once as the PNG the document keeps, and kept as the decoded image the
+/// renderers share, so neither this read nor the first frame that draws the image decodes them.
+/// When the renderers' store refuses the pixels (over its budget, or no room beside the images
+/// being drawn), they are dropped, and the renderers decode the PNG as they decode any other image,
+/// under the same memory limits. An error when the image is empty or too large to draw.
+pub fn read_pixels(img: image::RgbaImage) -> Result<ImageRead> {
+    let img = image::DynamicImage::ImageRgba8(img);
+    let read = fileio::pixels_png(&img).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
+    // Refused pixels are not held anywhere else, so the store's budget stays the only one.
+    let _kept = vectorcraft_render::keep_decoded_image(&read.blob, img);
+    Ok(ImageRead(read))
 }
 
 impl Session {

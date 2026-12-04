@@ -1350,7 +1350,9 @@ fn a_stroke_on_a_picked_type_object_without_a_weight_draws() {
     s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
     let part = s.doc().unwrap().selected_symbol_part().unwrap();
     let NodeKind::Text(tx) = &part.kind else { panic!("type: {part:?}") };
-    assert!(tx.runs.iter().all(|r| r.style.stroke_width == 1.0 && !r.style.stroke.is_none()), "{:?}", tx.runs);
+    assert_eq!(tx.plain_text(), "Hi");
+    let red = Paint::solid(vectorcraft_color::Color::from_hex("#ff0000").unwrap());
+    assert!(!tx.runs.is_empty() && tx.runs.iter().all(|r| r.style.stroke_width == 1.0 && r.style.stroke == red), "{:?}", tx.runs);
 }
 
 /// The colors the Fill and Stroke proxies show, as `paint.proxies` replies them.

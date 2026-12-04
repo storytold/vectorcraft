@@ -237,7 +237,7 @@ pub(crate) fn split_fields(width: f64, height: f64) -> DialogFields {
 
 /// One cell of Split Into Grid's grid: a labelled number field. A count (`lengths` is `None`) is a whole number;
 /// the others are lengths. A cell whose visible label repeats another's carries its axis in its name, so the visible
-/// label only describes it. Returns the value typed this pass.
+/// label only describes it. Returns the value typed this pass, or the value a canceled typing gives back.
 fn cell(ui: &mut egui::Ui, label: &'static str, name: String, describes: bool, value: f64, lengths: Option<LengthUnits>) -> Option<f64> {
     let role = if describes { FieldLabelRole::Describes } else { FieldLabelRole::Names };
     let mut edited = None;
@@ -247,7 +247,7 @@ fn cell(ui: &mut egui::Ui, label: &'static str, name: String, describes: bool, v
             Some(l) => NumberField::length(name.clone(), bind, l).show(ui),
             None => NumberField::new(name.clone(), bind).range(1.0..=500.0).commit_decimals(0).show(ui),
         };
-        edited = out.value().copied().flatten();
+        edited = out.edit.events.landed().copied().flatten();
     });
     edited
 }

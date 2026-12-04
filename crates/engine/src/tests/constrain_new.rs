@@ -345,7 +345,9 @@ fn constrain_angle_turns_the_new_objects_bounding_box() {
     let id =
         NodeId(s.execute("shape.polarGrid", &json!({"x": 0, "y": 0, "width": 40, "height": 20, "rotation": -30})).unwrap()["id"].as_u64().unwrap());
     let n = s.doc().unwrap().doc.node(id).unwrap().clone();
-    assert!(n.children().unwrap().iter().all(|c| close(c.bbox_angle, 30.0)));
+    let lines = n.children().unwrap();
+    assert!(lines.len() > 1, "{}", lines.len());
+    assert!(lines.iter().all(|c| close(c.bbox_angle, 30.0)));
     s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Hi", "rotation": -30})).unwrap();
     assert!(close(selection_rotation(&s), 30.0));
     s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Hi"})).unwrap();
