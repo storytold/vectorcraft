@@ -1029,6 +1029,157 @@ fn red_parts(art: &Node) -> Vec<PathData> {
     out
 }
 
+/// How many of `art`'s paths that [`red_parts`] counts lie under a material's highlight: before the
+/// last child of a group whose last child screens its fills, or holds paths that do.
+fn red_parts_under_highlight(art: &Node) -> usize {
+    let screens =
+        |n: &Node| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.blend == vectorcraft_doc::color::BlendMode::Screen));
+    let mut count = 0;
+    art.walk(&mut |n| {
+        if let NodeKind::Group { children, clip: false } = &n.kind
+            && let [under @ .., over] = children.as_slice()
+            && (screens(over) || over.children().is_some_and(|c| !c.is_empty() && c.iter().all(|c| screens(c))))
+        {
+            count += under.iter().map(|c| red_parts(c).len()).sum::<usize>();
+        }
+    });
+    count
+}
+
+/// Inflate's material highlight lies over the graphic pieces on its puffed front.
+#[test]
+fn a_material_highlight_lies_over_the_graphics_on_its_face() {
+    let d = document();
+    let n = object(INFLATE, json!({"shade": true, "graphics": [{"symbol": "Mark", "scale": 400.0}], "material": {"roughness": 0.5}}));
+    let art = solid_art_in(Some(&d), &n).unwrap();
+    assert!(!red_parts(&art).is_empty());
+    assert!(red_parts_under_highlight(&art) > 0, "every highlight is drawn under the graphic");
+}
+
+/// The screened paths covering an interior point of the front cap in a straight-on view.
+fn front_cap_highlights(art: &Node) -> usize {
+    let mut count = 0;
+    art.walk(&mut |n| {
+        if n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.blend == BlendMode::Screen))
+            && n.path_data().is_some_and(|p| p.to_bezpath().contains(Point::new(47.0, 53.0)))
+        {
+            count += 1;
+        }
+    });
+    count
+}
+
+/// The fills of the mapped graphic pieces, independent of their shaded colors.
+fn cap_graphic_fills(art: &Node) -> Vec<FillLayer> {
+    let mut fills = vec![];
+    art.walk(&mut |n| {
+        if let NodeKind::Group { children, clip: true } = &n.kind
+            && let [_, inner] = children.as_slice()
+            && let Some(paths) = inner.children()
+        {
+            fills.extend(paths.iter().filter(|p| p.path_data().is_some()).flat_map(|p| {
+                p.appearance.items.iter().filter_map(|i| match i {
+                    AppearanceItem::Fill(f) if f.blend != BlendMode::Screen => Some(f.clone()),
+                    _ => None,
+                })
+            }));
+        }
+    });
+    fills
+}
+
+/// Cap graphics take the material's reflected light in their paint, keep their opacity, and
+/// leave the surface's highlight paths in place, including on overlapping fill and stroke caps.
+#[test]
+fn cap_graphics_take_material_light_without_extra_highlight_paths() {
+    let mut d = document();
+    if let AppearanceItem::Fill(fill) = &mut Arc::make_mut(&mut d.symbols[0].art).appearance.items[0] {
+        fill.opacity = 0.5;
+    }
+    for id in [EXTRUDE, ROTATE] {
+        for layers in ["fill", "two fills", "fill and stroke"] {
+            // Ambient light leaves room for the highlight in every channel of the red paint.
+            let params = json!({"shade": true, "lightIntensity": 0.0, "ambient": 50.0, "material": {"roughness": 0.5}});
+            let mut bare = object(id, params.clone());
+            if layers == "two fills" {
+                let fill = bare.appearance.items[0].clone();
+                bare.appearance.items.push(fill);
+            } else if layers == "fill and stroke" {
+                bare.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 100.0)));
+            }
+            for item in &mut bare.appearance.items {
+                match item {
+                    AppearanceItem::Fill(f) => f.opacity = 0.5,
+                    AppearanceItem::Stroke(s) => s.opacity = 0.5,
+                }
+            }
+            let bare_art = solid_art_in(Some(&d), &bare).unwrap();
+            let mut mapped = bare.clone();
+            let mut mapped_params = params;
+            mapped_params["graphics"] = json!([{"symbol": "Mark", "face": "front"}]);
+            mapped.appearance.effects = vec![crate::new_effect(id, &mapped_params).unwrap()];
+            let art = solid_art_in(Some(&d), &mapped).unwrap();
+            mapped_params["material"] = json!({"roughness": 1.0, "metallic": 0.0});
+            let mut default = mapped.clone();
+            default.appearance.effects = vec![crate::new_effect(id, &mapped_params).unwrap()];
+            let default_art = solid_art_in(Some(&d), &default).unwrap();
+            let fills = cap_graphic_fills(&art);
+            let default_fills = cap_graphic_fills(&default_art);
+            let brighter = !fills.is_empty()
+                && fills.len() == default_fills.len()
+                && fills.iter().zip(&default_fills).all(|(f, before)| {
+                    let (Some(c), Some(b)) = (f.paint.color(), before.paint.color()) else { return false };
+                    c.to_rgb().iter().zip(b.to_rgb()).all(|(a, b)| *a > b) && f.opacity == 0.5 && f.opacity == before.opacity
+                });
+            let highlights = front_cap_highlights(&art);
+            let bare_highlights = front_cap_highlights(&bare_art);
+            // The graphic keeps its opacity and takes the highlight in its paint colors.
+            assert!(
+                brighter && highlights == bare_highlights && bare_highlights > 0,
+                "{id}, {layers}: highlights {highlights} vs {bare_highlights}, fills {fills:?} vs {default_fills:?}"
+            );
+        }
+    }
+}
+
+/// Missing and empty symbols leave the cap's highlight in place. A pattern surface gives
+/// neither its cap nor its graphic a material highlight.
+#[test]
+fn missing_graphics_preserve_cap_highlights_and_patterns_take_none() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Empty".into(), art: Arc::new(Node::group(NodeId(0), vec![])) });
+    for id in [EXTRUDE, ROTATE] {
+        for symbol in ["Mark", "Missing", "Empty"] {
+            let n = object(
+                id,
+                json!({
+                    "shade": true, "lightIntensity": 0.0, "ambient": 50.0,
+                    "material": {"roughness": 0.5}, "graphics": [{"symbol": symbol, "face": "front"}]
+                }),
+            );
+            let art = solid_art_in(Some(&d), &n).unwrap();
+            if symbol != "Mark" {
+                assert_eq!(front_cap_highlights(&art), 1, "{id}, {symbol}: the cap keeps its highlight");
+                assert!(red_parts(&art).is_empty());
+            }
+            let mut patterned = n.clone();
+            patterned.appearance = Appearance::basic(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
+            patterned.appearance.effects = n.appearance.effects.clone();
+            let patterned_art = solid_art_in(Some(&d), &patterned).unwrap();
+            assert_eq!(front_cap_highlights(&patterned_art), 0, "{id}, {symbol}: a pattern");
+            let mut default = patterned.clone();
+            default.appearance.effects[0].params["material"] = json!({"roughness": 1.0, "metallic": 0.0});
+            let default_art = solid_art_in(Some(&d), &default).unwrap();
+            let fills = cap_graphic_fills(&patterned_art);
+            let default_fills = cap_graphic_fills(&default_art);
+            assert_eq!(fills, default_fills, "{id}, {symbol}: pattern graphics keep their colors");
+            if symbol == "Mark" {
+                assert!(!fills.is_empty());
+            }
+        }
+    }
+}
+
 fn reach(parts: &[PathData]) -> Rect {
     parts.iter().filter_map(PathData::bounds).reduce(|a, b| a.union(b)).unwrap()
 }

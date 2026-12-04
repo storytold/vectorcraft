@@ -899,7 +899,7 @@ fn a_polygons_widget_gives_its_cut_and_a_hidden_widget_gives_none() {
     assert_eq!(got, id);
     // The arc of a 10 pt radius at a 120° corner spans 10 pt between its ends.
     let (wide, high) = (b[2] - b[0], b[3] - b[1]);
-    assert!(wide.max(high) <= 10.5 && wide.max(high) > 5.0, "{b:?}");
+    assert!((wide.max(high) - 10.0).abs() < 1e-6, "{b:?}");
     let centre = Point::new((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
     assert!(centre.distance(at) < 15.0, "{b:?} {at:?}");
     // Sheared by 30°: the rectangle's 120° corners (1 and 3) hide above 100°.

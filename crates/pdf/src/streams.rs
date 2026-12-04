@@ -1035,6 +1035,19 @@ mod tests {
     }
 
     #[test]
+    fn a_hex_string_broken_by_a_non_hex_byte_hides_no_stream_after_it() {
+        // A `<` followed by hex digits and then a byte that is neither a hex digit nor white space
+        // is no hex string: the scan goes on from the next byte instead of skipping to a `>`.
+        let bad = b"<< /Type /XRef /DecodeParms 9 0 R >> stream\nx\nendstream";
+        for lead in [&b"<4G "[..], b"<41 4z ", b"<\x00 "] {
+            let pdf = [lead, &bad[..]].concat();
+            assert!(unsafe_file_streams(&pdf), "{}", String::from_utf8_lossy(&pdf));
+        }
+        // A hex string that ends is skipped, and the stream after it is still read.
+        assert!(unsafe_file_streams(&[&b"<41 42> "[..], &bad[..]].concat()));
+    }
+
+    #[test]
     fn a_run_of_lt_in_an_image_a_string_or_a_comment_opens() {
         // #3924 review: every `<<` in a run of `<` (an image's flat area of grey 60) was read as a
         // dictionary to past the run, so 1 MiB of it spent the budget and the file was refused.

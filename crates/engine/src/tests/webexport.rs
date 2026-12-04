@@ -197,6 +197,10 @@ fn transparency_dither_keeps_a_share_of_partly_transparent_pixels() {
             let dithered = file(&mut s, p.clone());
             let [left, right] = opaque_halves(&pixels(&dithered));
             assert!((left - 0.25).abs() < 0.1 && (right - 0.75).abs() < 0.1, "{format} {method}: {left} {right}");
+            if method == "pattern" {
+                // The ordered pattern keeps exactly one pixel of each 2x2 cell at 25% and three at 75%.
+                assert_eq!([left, right], [0.25, 0.75], "{format}");
+            }
             if format == "gif" {
                 assert_eq!(gif_transparent_index(&dithered), Some(0), "{method}");
             }
@@ -352,6 +356,13 @@ fn slices_give_one_image_each_and_a_page() {
     assert_eq!(f.len(), n);
     let html = String::from_utf8(f[0].1.clone()).unwrap();
     assert!(html.contains("<b>Hi</b>") && html.contains("background: #ffffff;") && html.contains("justify-content: center"));
+    // Over the matte, at the bottom right.
+    run(&mut s, "object.slice.options", json!({"background": "matte", "hAlign": "right", "vAlign": "bottom"}));
+    let f = files(&run(&mut s, "document.exportForWeb", json!({"output": "html", "matte": "#ffff00"})));
+    let html = String::from_utf8(f[0].1.clone()).unwrap();
+    let cell = html.lines().find(|l| l.contains("<b>Hi</b>")).unwrap_or_else(|| panic!("the No Image cell in {html}"));
+    assert!(cell.contains("background: #ffff00;"), "{cell}");
+    assert!(cell.contains("justify-content: flex-end;") && cell.contains("align-items: flex-end;"), "{cell}");
     // Selected slices only.
     run(&mut s, "object.slice.select", json!({"slices": [a]}));
     let f = files(&run(&mut s, "document.exportForWeb", json!({"slices": "selected"})));
@@ -363,6 +374,14 @@ fn slices_give_one_image_each_and_a_page() {
     assert_eq!(run(&mut s, "document.exportForWeb.preview", json!({}))["slices"], n - 1);
     let one_slice = run(&mut s, "document.exportForWeb.preview", json!({"slice": layout[0]["number"]}));
     assert_eq!((one_slice["width"].as_f64(), one_slice["height"].as_f64()), (layout[0]["width"].as_f64(), layout[0]["height"].as_f64()));
+    // An HTML Text slice: the type's text, escaped, with its lines joined by <br>.
+    let t = run(&mut s, "text.create", json!({"x": 20, "y": 150, "text": "A&B\nC"}))["id"].as_u64().unwrap();
+    run(&mut s, "object.slice.make", json!({"ids": [t]}));
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    run(&mut s, "object.slice.options", json!({"kind": "htmlText"}));
+    let f = files(&run(&mut s, "document.exportForWeb", json!({"output": "html"})));
+    let html = String::from_utf8(f[0].1.clone()).unwrap();
+    assert!(html.contains(">A&amp;B<br>C</div>"), "{html}");
 }
 
 /// Save for Web writes the image of a slice named after a Windows device (`aux`, `NUL`, `COM1`…)

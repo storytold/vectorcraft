@@ -1,15 +1,5 @@
 use super::*;
 
-/// A hotspot is data a typo moves off the glyph: every painted tool cursor's lies in its icon's box.
-#[test]
-fn every_tool_cursors_hotspot_lies_inside_its_icon_box() {
-    for c in GLYPHS {
-        if let cb::Cursor::Painted(PaintedCursor::Tool { hotspot, .. }) = tool_cursor(c) {
-            assert!((0.0..=24.0).contains(&hotspot.x) && (0.0..=24.0).contains(&hotspot.y), "{c:?}: {hotspot:?}");
-        }
-    }
-}
-
 /// A click lands where the glyph points: in every painted tool cursor's image, the icon's own
 /// mark color (not only its halo) covers the hotspot pixel or one next to it.
 #[test]
@@ -17,7 +7,7 @@ fn every_tool_cursors_hotspot_is_on_its_glyph() {
     use craft::ui::primitives::{painted_image, register_app_icons};
     use craft::ui::runtime::env::Env;
     use craft::ui::style::rgba_color;
-    register_app_icons(&crate::icons::APP_ICONS);
+    crate::icons::register();
     register_app_icons(&CURSOR_ICONS);
     let mut missed = Vec::new();
     crate::testing::ui_context()
@@ -54,4 +44,41 @@ fn every_cursor_icon_the_app_names_is_in_its_set() {
             assert!(CURSOR_ICONS.icons.iter().any(|(name, _)| *name == icon.name()), "{c:?} names {}", icon.name());
         }
     }
+}
+
+/// Painted cursors use the SVG's alpha as ink. Drawing the vent in white makes it solid ink.
+#[test]
+fn the_painted_pen_nibs_keep_their_breather_holes() {
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::rgba_color;
+
+    register_app_icons(&crate::icons::APP_ICONS);
+    register_app_icons(&CURSOR_ICONS);
+    crate::testing::ui_context()
+        .run_ui(Default::default(), |ui| {
+            let env = Env::of(ui);
+            let tokens = env.tokens.tokens();
+            let ink = rgba_color(tokens.color.overlay.cursor);
+            let is_ink = |px: &[u8]| px[3] >= 240 && [ink.r(), ink.g(), ink.b()].iter().zip(px).all(|(want, got)| want.abs_diff(*got) <= 8);
+            let scale = 4.0;
+            let from_art_units = tokens.size.icon.md * scale / 24.0;
+            for c in [Cursor::Pen, Cursor::PenConvert, Cursor::PenJoin, Cursor::Curvature] {
+                let cb::Cursor::Painted(painted @ PaintedCursor::Tool { hotspot, .. }) = tool_cursor(c) else {
+                    panic!("{c:?} must have painted tool art");
+                };
+                let image = painted_image(&env, &painted, scale).expect("the cursor fits in its bitmap");
+                let [hx, hy] = image.hotspot.map(f32::from);
+                let pixel = |x: f32, y: f32| {
+                    let x = (hx + (x - hotspot.x) * from_art_units).round() as usize;
+                    let y = (hy + (y - hotspot.y) * from_art_units).round() as usize;
+                    let i = (y * usize::from(image.size[0]) + x) * 4;
+                    &image.rgba[i..i + 4]
+                };
+                assert!(is_ink(pixel(9.5, 13.2)), "{c:?}: the nib body is ink");
+                assert!(!is_ink(pixel(6.62, 12.86)), "{c:?}: the vent must break up the ink");
+            }
+        })
+        .textures_delta
+        .clear();
 }

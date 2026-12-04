@@ -1,4 +1,5 @@
-//! DXF import: a DXF drawing (ASCII or binary) of any version as a document.
+//! DXF import: a DXF drawing (ASCII or binary) of any version as a document. A DWG drawing comes
+//! in the same way, converted to DXF first ([`crate::dwg`]).
 //!
 //! The drawing's model space (or a paper layout) comes in at a ratio (1 unit of the art = N
 //! drawing units; by default the drawing's own unit at 1:1) or fitted to an artboard, centred
@@ -102,11 +103,24 @@ pub fn is_dxf(bytes: &[u8]) -> bool {
     false
 }
 
-/// The tags of a DXF file and where it is damaged (DWG files are refused).
-fn tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Option<String>), String> {
-    if bytes.starts_with(b"AC10") || bytes.starts_with(b"AC1.") {
-        return Err("this is a DWG drawing, which can't be read: save it from the CAD app as a DXF and open that".into());
+/// The tags of a DXF file, or of a DWG file converted to DXF ([`crate::dwg`]), and what the read
+/// left out: where the file is damaged, and what the DWG conversion couldn't read.
+fn tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
+    if crate::dwg::is_dwg(bytes) {
+        let converted = crate::dwg::to_dxf(bytes)?;
+        let (tags, mut notes) = dxf_tags(&converted.dxf)?;
+        notes.extend(converted.notes.iter().cloned());
+        return Ok((tags, notes));
     }
+    // R1.x and R2.x drawings (MC0.0, AC1.2 to AC2.10), and an AC10 header with no version number.
+    if [&b"AC10"[..], b"AC1.", b"AC2.", b"MC0."].iter().any(|magic| bytes.starts_with(magic)) {
+        return Err("this DWG drawing's version can't be read: save it from the CAD app as a DXF and open that".into());
+    }
+    dxf_tags(bytes)
+}
+
+/// The tags of a DXF file and where it is damaged.
+fn dxf_tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
     let (tags, damaged) = craft_dxf::parse_recovering(bytes).map_err(|e| match e {
         craft_dxf::DxfError::TooLarge { .. } => "the drawing is too large to open".to_string(),
         _ if bytes.starts_with(reader::BINARY_SENTINEL) => "this binary DXF file is damaged or cut short".to_string(),
@@ -115,7 +129,7 @@ fn tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Option<String>), String> {
     if tags.is_empty() {
         return Err("not a DXF drawing".into());
     }
-    Ok((tags, damaged.map(|line| format!("the file is damaged at line {line}: what follows is left out"))))
+    Ok((tags, damaged.map(|line| format!("the file is damaged at line {line}: what follows is left out")).into_iter().collect()))
 }
 
 /// The unit of `$INSUNITS` code `code` and the scale that shows the drawing 1:1 in it.
@@ -182,7 +196,7 @@ pub fn info(bytes: &[u8]) -> Result<DxfInfo, String> {
     })
 }
 
-/// Import a DXF drawing with `o`.
+/// Import a DXF or DWG drawing with `o`.
 pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
     let (w, h) = o.fit_to;
     if !(w > 0.0 && h > 0.0 && w.max(h) <= build::MAX_EXTENT) {
@@ -193,7 +207,7 @@ pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
     {
         return Err(format!("scale must be a number from {} to {}, not {s}", SCALE_RANGE.start(), SCALE_RANGE.end()));
     }
-    let (tags, damaged) = tags(bytes)?;
+    let (tags, notes) = tags(bytes)?;
     let d = reader::Drawing::read(craft_dxf::model::Document::read(&tags));
     if d.sections == 0 {
         return Err("not a DXF drawing".into());
@@ -214,10 +228,12 @@ pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
     };
     let (mut document, mut warnings) = build::Build::new(&d, o).run(layout, natural, ratio)?;
     document.units = if o.fit { unit } else { o.unit.unwrap_or(unit) };
-    warnings.extend(damaged);
+    warnings.extend(notes);
     document.limit_depth_noting(&mut warnings);
     Ok(Imported { document, warnings })
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_dwg;

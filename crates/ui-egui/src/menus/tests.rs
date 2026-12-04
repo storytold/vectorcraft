@@ -164,14 +164,55 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
 }
 
-/// An app with a new document whose installed fonts are cataloged, after the frames that build its first menus and the
-/// window's keymap. It runs in a process of its own ([`crate::testing::in_own_process`]): the menus' key holds the
-/// installed plug-ins' revision and the fonts' generation, which are the whole process's, so a plug-in that another test
-/// installs, or a font it adds, rebuilds this app's menus. `None` in the parent process.
-fn settled_app(test: &str) -> Option<(VectorcraftApp, egui::Context)> {
-    if !crate::testing::in_own_process(test) {
-        return None;
+/// The Window menu keeps one check column: the labels of checked and unchecked panels, of plain
+/// commands and of submenus all start at the same x.
+#[test]
+fn window_menu_labels_start_in_one_column() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+    use craft::ui::contract::Role;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
     }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let labels: Vec<String> = {
+        let ctx = crate::testing::ui_context();
+        model::refresh(&mut app, &ctx);
+        let window = app.menus.bar.menus.iter().find(|m| m.title == "Window").unwrap();
+        command_rows(&window.children).into_iter().filter(|(_, id, _)| *id == "window.panel").map(|(label, ..)| label.to_string()).collect()
+    };
+    let mut menu = Panel::new(app, draw);
+    menu.click("Window");
+    menu.frame();
+    // A row that is on and one that is off, by the state of their drawn check marks.
+    let state = |on: bool| labels.iter().find(|l| menu.shows(l) && menu.toggled(l) == Some(Mixed::Same(on))).cloned();
+    let (on, off) = (state(true).expect("a checked Window panel"), state(false).expect("an unchecked Window panel"));
+    let x = |label: &str, role: Role| {
+        let row = menu.rect_role(label, role);
+        menu.painted(label)
+            .into_iter()
+            .find(|r| row.contains(r.center()))
+            .map(|r| r.min.x)
+            .unwrap_or_else(|| panic!("{label} missing from its Window menu row in {:?}", menu.texts()))
+    };
+    let column = x(&on, Role::MENU_ITEM_CHECK_BOX);
+    for (label, role) in
+        [(off.as_str(), Role::MENU_ITEM_CHECK_BOX), ("New Window", Role::MENU_ITEM), ("Arrange", Role::MENU_ITEM), ("Workspace", Role::MENU_ITEM)]
+    {
+        let at = x(label, role);
+        assert!((at - column).abs() < 0.5, "{label:?} starts at {at}, the checked {on:?} at {column}");
+    }
+}
+
+/// An app with a new document whose installed fonts are cataloged, after the frames that build its first menus and the
+/// window's keymap. Each test that uses it runs in a process of its own ([`crate::testing::in_own_process`]): the menus'
+/// key holds the installed plug-ins' revision and the fonts' generation, which are the whole process's, so a plug-in
+/// that another test installs, or a font it adds, rebuilds this app's menus.
+fn settled_app() -> (VectorcraftApp, egui::Context) {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends: wait for it.
     vectorcraft_text::FontDb::global().family_list();
@@ -180,25 +221,128 @@ fn settled_app(test: &str) -> Option<(VectorcraftApp, egui::Context)> {
     for _ in 0..3 {
         app_frame(&mut app, &ctx, vec![]);
     }
-    Some((app, ctx))
+    (app, ctx)
 }
 
-/// A key press builds the menus' states again once: the frames after it, with no press, keep them.
+/// A key press that a dialog takes builds the menus' states again once: the frames after it, with no press, keep them.
+/// The same key with no dialog or field to take it keeps them.
 #[test]
-fn a_key_press_rebuilds_the_menus_once() {
-    let Some((mut app, ctx)) = settled_app("menus::tests::a_key_press_rebuilds_the_menus_once") else { return };
-    let before = app.menus.rebuilds;
+fn a_key_press_a_dialog_takes_rebuilds_the_menus_once() {
+    if !crate::testing::in_own_process("menus::tests::a_key_press_a_dialog_takes_rebuilds_the_menus_once") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    // F20 runs no command and changes nothing the menus show.
+    let press = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let rebuilds = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let before = app.menus.rebuilds;
+        app_frame(app, &ctx, events);
+        for _ in 0..4 {
+            app_frame(app, &ctx, vec![]);
+        }
+        app.menus.rebuilds - before
+    };
+    assert_eq!(rebuilds(&mut app, vec![]), 0, "idle frames keep the menus");
+    assert_eq!(rebuilds(&mut app, vec![press(true), press(false)]), 0, "a key nothing takes keeps the menus");
+    app.run("file.documentSetup", json!({})).unwrap();
+    rebuilds(&mut app, vec![]);
+    // No field of the dialog has the keys: the dialog itself takes them.
+    ctx.memory_mut(|m| {
+        if let Some(field) = m.focused() {
+            m.surrender_focus(field);
+        }
+    });
+    rebuilds(&mut app, vec![]);
+    assert!(app.any_dialog_open(), "Document Setup is open");
+    assert!(!craft::ui::runtime::windows::WindowHost::of(&ctx).typing(), "no text field has the keys");
+    assert_eq!(rebuilds(&mut app, vec![press(true), press(false)]), 1, "a key the dialog takes rebuilds the menus once");
+}
+
+/// Show or Hide Panels, which the framework runs itself (Tab) with no app command, takes the check marks off the Window
+/// menu's panel rows.
+#[test]
+fn hiding_the_panels_unchecks_the_window_rows() {
+    use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _, CommandState, FireSource};
+    if !crate::testing::in_own_process("menus::tests::hiding_the_panels_unchecks_the_window_rows") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let checked_panels = |app: &VectorcraftApp| {
+        app.menus
+            .bar
+            .items()
+            .into_iter()
+            .filter(|it| it.command.id == "window.panel" && app.menus.states.get(&it.command).and_then(CommandState::is_checked) == Some(true))
+            .count()
+    };
+    assert!(checked_panels(&app) > 0, "a panel shows, and its Window row is checked");
+    let raw = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0))), ..Default::default() };
+    crate::testing::part_frame(&mut app, &ctx, raw(), |app, ui| {
+        craft::ui::runtime::commands::fire(ui.ctx(), CommandRef::new(ChromeCommand::TogglePanels.id()), FireSource::Menu);
+        app.tick(ui.ctx());
+        app.ui(ui);
+    });
     for _ in 0..3 {
         app_frame(&mut app, &ctx, vec![]);
     }
-    assert_eq!(app.menus.rebuilds, before, "idle frames keep the menus");
-    // F20 runs no command and changes nothing the menus show.
-    let press = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
-    app_frame(&mut app, &ctx, vec![press(true), press(false)]);
-    for _ in 0..4 {
+    assert!(!crate::panel_docking::panels_shown(&app), "the panels are hidden");
+    assert_eq!(checked_panels(&app), 0, "no Window row is checked while the panels are hidden");
+}
+
+/// A panel flyout opened or closed without a command or input updates its Window row's check mark.
+#[test]
+fn closing_a_panel_flyout_unchecks_its_window_row() {
+    use craft::ui::runtime::commands::CommandState;
+    if !crate::testing::in_own_process("menus::tests::closing_a_panel_flyout_unchecks_its_window_row") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let row = app
+        .menus
+        .bar
+        .items()
+        .into_iter()
+        .find(|it| {
+            it.command.id == "window.panel"
+                && it.command.params["panel"]
+                    .as_str()
+                    .is_some_and(|panel| crate::panel_docking::layout_of(&app.ui).opens_in_flyout(&panel.to_owned()))
+        })
+        .expect("the default layout has an iconic panel's Window row")
+        .command
+        .clone();
+    let checked = |app: &VectorcraftApp| app.menus.states.get(&row).and_then(CommandState::is_checked) == Some(true);
+    app.ui.open_panel = Some(row.params["panel"].as_str().unwrap().to_owned());
+    for _ in 0..2 {
         app_frame(&mut app, &ctx, vec![]);
     }
-    assert_eq!(app.menus.rebuilds, before + 1);
+    assert!(checked(&app), "the Window row is checked while its panel shows in a flyout");
+    app.ui.open_panel = None;
+    for _ in 0..2 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert!(!checked(&app), "the Window row is unchecked after its panel's flyout closes");
+}
+
+/// A view turned by the canvas's navigation (a Shift+drag on the canvas), with no command and no document change, moves
+/// View › Rotate View's check to the angle it was turned to.
+#[test]
+fn a_view_turned_on_the_canvas_moves_the_rotate_view_check() {
+    use craft::ui::runtime::commands::CommandState;
+    if !crate::testing::in_own_process("menus::tests::a_view_turned_on_the_canvas_moves_the_rotate_view_check") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let rows: Vec<CommandRef> = app.menus.bar.items().into_iter().filter(|it| it.command.id == "view.rotate").map(|it| it.command.clone()).collect();
+    let angle = |row: &CommandRef| row.params["angle"].as_f64().unwrap_or(0.0);
+    let turned = rows.iter().find(|row| angle(row) != 0.0).expect("Rotate View lists an angle other than 0").clone();
+    let checked = |app: &VectorcraftApp, row: &CommandRef| app.menus.states.get(row).and_then(CommandState::is_checked) == Some(true);
+    assert!(!checked(&app, &turned), "the view starts unturned");
+    app.view_mut().expect("a view").rotation = angle(&turned);
+    for _ in 0..2 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert!(checked(&app, &turned), "the angle the view is turned to is checked");
 }
 
 /// A font added to the fonts the whole process shares builds the menus again with no input, Type › Font then lists it,
@@ -206,7 +350,10 @@ fn a_key_press_rebuilds_the_menus_once() {
 #[test]
 fn a_new_font_rebuilds_the_menus() {
     const FAMILY: &str = "Menurebuild Sans";
-    let Some((mut app, ctx)) = settled_app("menus::tests::a_new_font_rebuilds_the_menus") else { return };
+    if !crate::testing::in_own_process("menus::tests::a_new_font_rebuilds_the_menus") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
     let lists =
         |app: &VectorcraftApp| app.menus.bar.items().into_iter().any(|it| it.command.id == "text.setStyle" && it.command.params["font"] == FAMILY);
     assert!(!lists(&app));
@@ -626,6 +773,7 @@ fn last_effect_dialog_and_view_toggles() {
         ("view.textThreads", "Hide Text Threads", "Show Text Threads"),
         ("view.gradientAnnotator", "Hide Gradient Annotator", "Show Gradient Annotator"),
         ("view.livePaintGaps", "Show Live Paint Gaps", "Hide Live Paint Gaps"),
+        ("view.curvatureComb", "Show Curvature Comb", "Hide Curvature Comb"),
         ("type.hiddenCharacters", "Show Hidden Characters", "Hide Hidden Characters"),
         ("view.template", "Hide Template", "Show Template"),
     ] {

@@ -31,7 +31,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Common Tangents",
         ["Object", "Plug-ins", "Path Precision Tools"],
         None,
-        "{tangents?: \"external\" (both paths on the same side of each line) | \"internal\" (the lines that run between them) | \"all\" (\"all\"), centerline?: bool (false: true also adds the line joining the two centers, an ellipse's center or a path's center of area), ids?: [id, id] (default: the selection)} add the common tangent lines of two convex closed paths as separate open paths, each from where it touches the first path to where it touches the second (the whole stretch where a straight side lies along it), stroked with the current stroke color and weight (black when the stroke is None) and unfilled, directly above the upper of the two, as one undo step; the new lines are selected. An ellipse drawn with the Ellipse tool, turned or scaled, is measured as an exact ellipse; any other path must be closed, have one outline, bend the same way all around and have at most 10000 segments. Separate paths have two external and two internal tangents; overlapping paths only external ones; one path inside the other has none. Paths that touch, from outside or from inside, share one tangent there instead: a line centered on the point where they touch and as long as the narrower path is wide along it; paths that meet at a corner or along a shared stretch of outline get one such line, at the middle of the directions that touch both. Paths count as touching when the gap between them is at most a billionth of the larger of their sizes and the distance between their centers. One of the two may be a point (a path of one anchor): the lines then run from the point to where they touch the path, two when the point lies outside it (one that lies along a straight side covers the whole side), one when the point lies on its outline, that is, at most the touching tolerance from it, with the point's distance from the path's center in place of the distance between centers (centered on the point and as long as the path is wide along it, or the whole straight side the point lies on), none when it lies inside; every `tangents` value gives the same lines, counted as internal when `tangents` is \"internal\" and as external otherwise, and the centerline runs from the point to the path's center; two points are refused. When there is no tangent of the kind asked for, nothing changes and the result has a `warning` → {ids, external, internal, centerline (its id or null), warning?}",
+        "{tangents?: \"external\" (both paths on the same side of each line) | \"internal\" (the lines that run between them) | \"all\" (\"all\"), centerline?: bool (false: true also adds the line joining the two centers, an ellipse's center or a path's center of area), connect?: bool (false: true joins the two tangents of each kind into one closed path, along the chords between where they touch each path; a kind with one tangent stays a line), curved?: bool (false: true joins the selected circles into one outline along concave arcs that touch both, as `addon.pathtools.bridge` does, in place of the external tangents; `tangents` other than \"external\", `centerline` and `connect: false` are then an error), radius?: % 1..1000 (100; with curved, as for `addon.pathtools.bridge`), gap?: pt 0..1000 (with curved, instead of radius), reach?: pt 0..10000 (10; with curved, for three or more circles), keepOriginals?: bool (false; with curved), ids?: [id, id] (default: the selection; with curved, two or more circles)} add the common tangent lines of two convex closed paths (with curved, join circles with a smooth bridge into metaball, aka meatball, shapes instead) as separate open paths, each from where it touches the first path to where it touches the second (the whole stretch where a straight side lies along it), stroked with the current stroke color and weight (black when the stroke is None) and unfilled, directly above the upper of the two, as one undo step; the new lines are selected. An ellipse drawn with the Ellipse tool, turned or scaled, is measured as an exact ellipse; any other path must be closed, have one outline, bend the same way all around and have at most 10000 segments. Separate paths have two external and two internal tangents; overlapping paths only external ones; one path inside the other has none. Paths that touch, from outside or from inside, share one tangent there instead: a line centered on the point where they touch and as long as the narrower path is wide along it; paths that meet at a corner or along a shared stretch of outline get one such line, at the middle of the directions that touch both. Paths count as touching when the gap between them is at most a billionth of the larger of their sizes and the distance between their centers. One of the two may be a point (a path of one anchor): the lines then run from the point to where they touch the path, two when the point lies outside it (one that lies along a straight side covers the whole side), one when the point lies on its outline, that is, at most the touching tolerance from it, with the point's distance from the path's center in place of the distance between centers (centered on the point and as long as the path is wide along it, or the whole straight side the point lies on), none when it lies inside; every `tangents` value gives the same lines, counted as internal when `tangents` is \"internal\" and as external otherwise, and the centerline runs from the point to the path's center; two points are refused. When there is no tangent of the kind asked for, nothing changes and the result has a `warning` → {ids, external, internal, centerline (its id or null), warning?}, or with curved `addon.pathtools.bridge`'s {ids, alone, id?}",
         has_selection,
         common_tangents
     )]
@@ -71,9 +71,36 @@ fn refusal(e: pt::OutlineError) -> EngineError {
     )
 }
 
+/// The parameters that shape a curved bridge.
+const CURVED_KEYS: [&str; 4] = ["radius", "gap", "reach", "keepOriginals"];
+
 fn common_tangents(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = COMMON_TANGENTS;
-    let kinds = choice(p, C, "tangents", &KINDS)?.unwrap_or("all");
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    let kinds = choice(p, C, "tangents", &KINDS)?;
+    let connect = if given("connect") { Some(switch_or(p, "connect", false, C)?) } else { None };
+    if switch_or(p, "curved", false, C)? {
+        if kinds.is_some_and(|k| k != "external") {
+            return Err(bad(C, "`curved` joins the circles along their external tangents: give `tangents` \"external\" or leave it out"));
+        }
+        if given("centerline") {
+            return Err(bad(C, "`centerline` applies to the tangent lines: leave it out with `curved`"));
+        }
+        if connect == Some(false) {
+            return Err(bad(C, "a curved bridge is always connected: leave `connect` out or set it true"));
+        }
+        // The outline is Smooth Bridge's.
+        let mut bridged = serde_json::Map::new();
+        for key in CURVED_KEYS.iter().chain(&["ids"]).filter(|k| given(k)) {
+            bridged.insert((*key).to_owned(), p[*key].clone());
+        }
+        return super::bridge::bridge(s, &Value::Object(bridged));
+    }
+    if let Some(key) = CURVED_KEYS.iter().find(|k| given(k)) {
+        return Err(bad(C, format!("`{key}` applies to a curved bridge: give `curved` with it")));
+    }
+    let kinds = kinds.unwrap_or("all");
+    let connect = connect.unwrap_or(false);
     let centerline = switch_or(p, "centerline", false, C)?;
     let roots = checked_ids_or_selection(s, p, C)?;
     let d = &s.doc()?.doc;
@@ -105,6 +132,33 @@ fn common_tangents(s: &mut Session, p: &Value) -> Result<Value> {
         _ => (count(pt::TangentKind::External), count(pt::TangentKind::Internal)),
     };
     let lines: Vec<(Point, Point)> = kept.iter().map(|t| (t.from, t.to)).collect();
+    // With `connect`, the two tangents of each kind and the chords between their ends on each path make one closed
+    // shape; a kind with one tangent (paths that touch) keeps it as a line. A point's lines are all one kind.
+    let shapes: Vec<(Vec<Point>, bool)> = if connect {
+        let mut out = vec![];
+        for kind in [pt::TangentKind::External, pt::TangentKind::Internal] {
+            let of: Vec<&pt::Tangent> = kept.iter().copied().filter(|t| point || t.kind == kind).collect();
+            match of.as_slice() {
+                [l, m] => {
+                    // A point's two lines share the point, which then closes the ring once.
+                    let same = |q: Point, p: Point| (q - p).hypot() <= 1e-9 * a.size().max(b.size());
+                    let mut ring = vec![l.from, l.to, m.to, m.from];
+                    ring.dedup_by(|q, p| same(*q, *p));
+                    if ring.len() > 2 && same(ring[0], ring[ring.len() - 1]) {
+                        ring.pop();
+                    }
+                    out.push((ring, true));
+                }
+                _ => out.extend(of.iter().map(|t| (vec![t.from, t.to], false))),
+            }
+            if point {
+                break;
+            }
+        }
+        out
+    } else {
+        lines.iter().map(|&(from, to)| (vec![from, to], false)).collect()
+    };
     if lines.is_empty() && point {
         // Written as `EngineError::Other` so that the i18n message scan finds it.
         let warning = EngineError::Other("The point lies inside the path, so it has no tangents".into());
@@ -133,13 +187,14 @@ fn common_tangents(s: &mut Session, p: &Value) -> Result<Value> {
         let (parent, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
         let mut ids = vec![];
         let mut center_id = None;
-        for (k, (from, to)) in lines.iter().copied().chain(center).enumerate() {
+        let center = center.map(|(from, to)| (vec![from, to], false));
+        for (k, (points, closed)) in shapes.iter().cloned().chain(center).enumerate() {
             let id = d.alloc_id();
-            let path = PathData::single(SubPath::polyline(&[from, to], false));
+            let path = PathData::single(SubPath::polyline(&points, closed));
             let mut n = Node::new(id, NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false });
             look.apply(d, &mut n);
             d.insert(parent, idx + 1 + k, n)?;
-            if k == lines.len() {
+            if k == shapes.len() {
                 center_id = Some(id);
             }
             ids.push(id);

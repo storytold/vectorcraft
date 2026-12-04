@@ -269,7 +269,8 @@ fn overprint_black_covers_type_gradients_spots_and_groups() {
 
     s.execute("edit.colors.overprintBlack", &json!({})).unwrap();
     let NodeKind::Text(tx) = &node(&s, t).kind else { panic!() };
-    assert!(tx.runs.iter().all(|r| r.style.overprint_fill), "type characters, inside the selected group");
+    assert_eq!(tx.plain_text(), "Hi");
+    assert!(!tx.runs.is_empty() && tx.runs.iter().all(|r| r.style.overprint_fill), "type characters, inside the selected group");
     let fill = |s: &Session, id| node(s, id).appearance.fill().unwrap().overprint;
     assert!(!fill(&s, g), "a gradient with a rich-black stop");
     assert!(!fill(&s, spot), "spot blacks need includeSpotBlacks");

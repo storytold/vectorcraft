@@ -134,6 +134,9 @@ pub struct Prefs {
     /// Selection-tool marquee: touching (default), enclosed, or screen drag direction.
     pub marquee_selection: String,
     pub object_selection_by_path_only: bool,
+    /// Off (the default), a selection tool click inside a closed path with no fill starts a
+    /// marquee; on, it selects the path when no other object is hit there (#9175).
+    pub select_inside_unfilled_shapes: bool,
     pub snap_to_point_tolerance: f64,
     pub ctrl_click_selects_behind: bool,
     pub zoom_to_selection: bool,
@@ -243,6 +246,9 @@ pub struct Prefs {
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
+    /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
+    /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
+    pub ui_tool_icons: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
     pub ui_scaling: f64,
@@ -463,6 +469,34 @@ pub struct Prefs {
     /// preferences keeps it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub import_matches: Vec<cmd::importmatches::ImportMatch>,
+    /// The values scripts store with `app.preferences` under keys that are not VectorCraft
+    /// preferences. Not a Preferences dialog field: it has no [`cmd::prefscmds::PREF_SPECS`] row,
+    /// and resetting the preferences keeps it.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub script_preferences: std::collections::BTreeMap<String, ScriptPreference>,
+}
+
+/// A value a script stored with `app.preferences`, with the type it was stored as. Two real
+/// values are equal when their bits are, so 0 and -0 differ.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScriptPreference {
+    Boolean(bool),
+    Integer(i64),
+    Real(f64),
+    String(String),
+}
+
+impl PartialEq for ScriptPreference {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Boolean(a), Self::Boolean(b)) => a == b,
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::Real(a), Self::Real(b)) => a.to_bits() == b.to_bits(),
+            (Self::String(a), Self::String(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// The default Hold Shortcut Delay, in seconds (VectorCraft's own value).
@@ -562,6 +596,7 @@ impl Default for Prefs {
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
+            select_inside_unfilled_shapes: false,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
             zoom_to_selection: true,
@@ -636,6 +671,7 @@ impl Default for Prefs {
             canvas_color: s("matchUi"),
             auto_collapse_icon_panels: false,
             tool_group_labels: false,
+            ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
             ui_scaling: 1.0,
@@ -712,6 +748,7 @@ impl Default for Prefs {
             blend_options: None,
             perspective_widget: Default::default(),
             import_matches: vec![],
+            script_preferences: Default::default(),
         }
     }
 }

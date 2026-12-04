@@ -283,3 +283,38 @@ fn parts_sharing_a_picture_write_it_once() {
     assert_eq!(mesh_file_names("A @b", "gltf", &[false, false]).unwrap(), ["A @b.gltf"]);
     assert_eq!(texture_name("A @b#c", 0), "A__b_c-texture-1.png");
 }
+
+/// A part in `roughness` and `metallic`.
+fn shiny(color: [f32; 4], roughness: f64, metallic: f64) -> SolidMesh {
+    let Some(material) = vectorcraft_three_d::Material::new(roughness, metallic) else { panic!("material") };
+    SolidMesh { material, ..square(color) }
+}
+
+#[test]
+fn gltf_and_usda_write_each_parts_roughness_and_metallic() {
+    let parts = [square(RED), shiny(RED, 0.25, 0.75)];
+    let g: Value = serde_json::from_str(&text(&plain_files("Box", "gltf", &parts).unwrap(), "Box.gltf")).unwrap();
+    let pbr = |k: usize| {
+        (g["materials"][k]["pbrMetallicRoughness"]["roughnessFactor"].as_f64(), g["materials"][k]["pbrMetallicRoughness"]["metallicFactor"].as_f64())
+    };
+    assert_eq!(g["materials"].as_array().map(Vec::len), Some(2), "one red material per surface");
+    assert_eq!((pbr(0), pbr(1)), ((Some(1.0), Some(0.0)), (Some(0.25), Some(0.75))));
+    let u = text(&plain_files("Box", "usda", &parts).unwrap(), "Box.usda");
+    assert_eq!(u.matches("float inputs:roughness = 1\n").count(), 1, "{u}");
+    assert_eq!(u.matches("float inputs:roughness = 0.25\n").count(), 1, "{u}");
+    assert_eq!(u.matches("float inputs:metallic = 0.75\n").count(), 1, "the default material writes no metallic: {u}");
+    // OBJ's materials carry no factors; both red parts share one material.
+    let files = plain_files("Box", "obj", &parts).unwrap();
+    assert_eq!(text(&files, "Box.mtl").matches("newmtl").count(), 1);
+    let o = text(&files, "Box.obj");
+    assert_eq!(o.lines().filter(|line| line.starts_with("usemtl ")).collect::<Vec<_>>(), ["usemtl Material_1", "usemtl Material_1"]);
+}
+
+/// Parts in the default material write what they wrote before materials existed.
+#[test]
+fn the_default_material_writes_the_earlier_factors() {
+    let g = text(&plain_files("Box", "gltf", &[square(RED)]).unwrap(), "Box.gltf");
+    assert!(g.contains("\"metallicFactor\": 0.0,") && g.contains("\"roughnessFactor\": 1.0\n"), "{g}");
+    let u = text(&plain_files("Box", "usda", &[square(RED)]).unwrap(), "Box.usda");
+    assert!(u.contains("                float inputs:roughness = 1\n") && !u.contains("inputs:metallic"), "{u}");
+}
