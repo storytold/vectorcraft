@@ -458,3 +458,24 @@ fn a_key_equivalent_paste_pastes_a_picture_from_another_app() {
         assert_eq!(images(&m), n, "press {n} pastes one picture");
     }
 }
+
+/// AppKit handles a menu shortcut's key-down before winit delivers the matching key-up.
+/// The two must reach the same input batch, even if this frame can have only one pass.
+#[test]
+fn a_native_undo_and_redo_key_equivalent_each_change_the_canvas_once() {
+    let mut m = Mac::new(true);
+    m.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let id = m.app.run("shape.rectangle", json!({"x": 200, "y": 150, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let id = vectorcraft_doc::NodeId(id);
+    m.frame(vec![]);
+    for (chord, shift, present) in [("Cmd+Z", false, false), ("Cmd+Shift+Z", true, true)] {
+        let mut modifiers = if crate::keymap::platform().is_mac() { Modifiers::MAC_CMD } else { Modifiers::CTRL };
+        modifiers.command = true;
+        modifiers.shift = shift;
+        m.fake.report(MenuEvent::Key(Chord::parse(chord).unwrap()));
+        m.frame(vec![Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers }]);
+        assert_eq!(m.app.session.active().unwrap().doc.node(id).is_some(), present, "{chord} with the native key-up");
+        m.frame(vec![]);
+        assert_eq!(m.app.session.active().unwrap().doc.node(id).is_some(), present, "{chord} was applied once");
+    }
+}

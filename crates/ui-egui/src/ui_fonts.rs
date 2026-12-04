@@ -89,6 +89,28 @@ mod tests {
         assert_covers(&ui_fonts().stack(), [Sample::new("hi", "hindi", HINDI)]);
     }
 
+    /// The face the web serves for Gujarati (a `demand` line of `crates/text/web-fonts.txt`) draws
+    /// every Gujarati character of the Gujarati catalog on its own, as on the web, which has no
+    /// other Gujarati face.
+    #[test]
+    fn web_gujarati_face_covers_the_gujarati_catalog() {
+        if !embeds("Gujr") {
+            eprintln!("skipped: built without craft-fonts, or one without a Gujarati face");
+            return;
+        }
+        let served: Vec<_> = vectorcraft_text::CRAFT_FONTS
+            .iter()
+            .filter(|f| {
+                vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Gujr") && w.family == f.family && w.style == f.style)
+            })
+            .copied()
+            .collect();
+        assert!(!served.is_empty(), "the web serves a Gujarati face (a `demand` line of web-fonts.txt)");
+        let gujarati: String = include_str!("i18n/gu.tsv").chars().filter(|c| ('\u{0A80}'..='\u{0AFF}').contains(c)).collect();
+        assert!(!gujarati.is_empty());
+        assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("gu", "gu.tsv", &gujarati)]);
+    }
+
     #[test]
     fn japanese_renders_with_the_craft_fonts_without_installed_fonts() {
         if !embeds("Jpan") {

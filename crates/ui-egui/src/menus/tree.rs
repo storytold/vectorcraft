@@ -678,6 +678,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Hide Gradient Annotator", "view.gradientAnnotator"),
                 c("Hide Corner Widget", "view.cornerWidget"),
                 c("Show Live Paint Gaps", "view.livePaintGaps"),
+                c("Show Curvature Comb", "view.curvatureComb"),
                 Sep,
                 sub(
                     "Guides",
@@ -858,6 +859,7 @@ pub(super) fn transform_items() -> Vec<Node> {
         c("Shear…", "object.shear"),
         Sep,
         c("Transform Each…", "object.transformEach"),
+        c("Step and Repeat…", "object.stepAndRepeat"),
         Sep,
         c("Reset Bounding Box", "object.resetBoundingBox"),
         cp("Rotate Bounding Box…", "object.rotateBoundingBox", json!({"angle": 0})),

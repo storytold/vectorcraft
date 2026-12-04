@@ -102,6 +102,13 @@ pub struct GradientUi {
     /// `paint.editGradient` sorts the stops, so the gradient shown mid-gesture is the last preview
     /// re-sorted: the editor's tags name stops of this one.
     pub(crate) begun: Option<Vec<GradientStop>>,
+    /// The press of a double click that asked for a stop's color is still held. Until craft-libs#5131 reaches the
+    /// pin, the slider also drags the stop when the pointer drifts during that press, and the moved stop closes the
+    /// popover the double click opened: the panel drops that press's slider edits.
+    pub(crate) color_press: bool,
+    /// The slider's gesture that the press above began, dropped until its `Commit` or `Cancel`, which can arrive in a
+    /// pass after the button is up.
+    pub(crate) color_drag: bool,
 }
 
 /// Select stop `i` (the session's selected stop, shared with the Gradient tool's annotator, the
@@ -291,6 +298,15 @@ fn selected_mid(app: &VectorcraftApp, stops: usize) -> Option<usize> {
     (app.session.selected_stop().is_none() && i + 1 < stops && owner == app.session.gradient_owner()).then_some(i)
 }
 
+/// What the panel's number fields edit: the gradient behind the active proxy
+/// ([`vectorcraft_engine::Session::gradient_owner`], which names the selected part of a symbol instance) on the selected
+/// objects. Each field passes it to [`NumberField::edit_target`], with the stop, midpoint or point it shows, so a value
+/// left unfinished in the field is dropped when another one is selected.
+fn field_target(app: &VectorcraftApp) -> egui::IdSalt {
+    let objects = app.session.active().map(|st| &st.selection.objects);
+    egui::IdSalt::new((app.session.gradient_owner(), objects))
+}
+
 /// A stored fraction as the percent a field shows, without the `f32` noise (`0.3` is `30`, not `30.000001`).
 fn percent(v: f32) -> f64 {
     (f64::from(v) * 1e6).round() / 1e4
@@ -430,6 +446,7 @@ fn angle_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed:
         .range(-180.0..=180.0)
         .presets(&presets)
         .enabled(placed)
+        .edit_target(field_target(app))
         .show(ui);
     apply_number(app, &field.edit, |app, a, phase| edit(app, json!({"angle": a}), phase));
 }
@@ -446,8 +463,13 @@ fn aspect_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed
         let mirror = g.geom.map_or(1.0, |x| if x.is_mirrored() && kind == GradientKind::Conic { -1.0 } else { 1.0 });
         let asp = g.geom.map_or(100.0, |x| (x.aspect.abs() * 1000.0).round() / 10.0);
         let presets = number_presets(&ASPECT_PRESETS, "%");
-        let field =
-            NumberField::new(tl!("Aspect Ratio"), Bind::given(Some(asp))).unit("%").range(0.5..=f64::MAX).presets(&presets).enabled(radial).show(ui);
+        let field = NumberField::new(tl!("Aspect Ratio"), Bind::given(Some(asp)))
+            .unit("%")
+            .range(0.5..=f64::MAX)
+            .presets(&presets)
+            .enabled(radial)
+            .edit_target(field_target(app))
+            .show(ui);
         apply_number(app, &field.edit, |app, a, phase| edit(app, json!({"aspect": a * mirror}), phase));
     });
 }
@@ -492,6 +514,7 @@ fn spread_select(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gr
             .commit_decimals(0)
             .presets(&presets)
             .enabled(is_grad && !current.is_pad())
+            .edit_target(field_target(app))
             .show(ui);
         apply_number(app, &repeats.edit, |app, r, phase| edit(app, json!({"repeats": r.round()}), phase));
     });
@@ -596,11 +619,12 @@ fn freeform_rows(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint) {
             Text::new(p.color.to_hex().to_uppercase()).shade(Shade::Muted).show(ui);
         }
     });
+    let target = (field_target(app), sel);
     Row::new().show(ui, |ui, _| {
         for (label, key, value) in [(tl!("Opacity"), "opacity", point.map(|p| p.opacity)), (tl!("Spread"), "spread", point.map(|p| p.spread))] {
             // Blank while no point is selected.
             let shown = value.map(|v| (f64::from(v) * 1000.0).round() / 10.0);
-            let field = NumberField::new(label, Bind::given(shown)).range(0.0..=100.0).unit("%").enabled(sel.is_some()).show(ui);
+            let field = NumberField::new(label, Bind::given(shown)).range(0.0..=100.0).unit("%").enabled(sel.is_some()).edit_target(target).show(ui);
             if let Some(Some(v)) = field.edit.events.committed()
                 && let Some(i) = sel
             {
@@ -696,12 +720,18 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
             }
         });
     }
+    let target = field_target(app);
     // In a narrow panel the row wraps; each caption stays on the line of its field.
     Row::new().wrap(true).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             Text::new(tl!("Opacity:")).shade(Shade::Muted).show(ui);
             let shown = stop.map_or(100.0, |s| f64::from(s.opacity) * 100.0);
-            let opacity = NumberField::new(tl!("Opacity"), Bind::given(Some(shown))).range(0.0..=100.0).unit("%").enabled(sel.is_some()).show(ui);
+            let opacity = NumberField::new(tl!("Opacity"), Bind::given(Some(shown)))
+                .range(0.0..=100.0)
+                .unit("%")
+                .enabled(sel.is_some())
+                .edit_target((target, sel))
+                .show(ui);
             apply_number(app, &opacity.edit, |app, v, phase| {
                 let Some(i) = sel else { return };
                 let mut v2 = stops.clone();
@@ -722,6 +752,7 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
                 .range(0.0..=100.0)
                 .unit("%")
                 .enabled(sel.is_some() || mid.is_some())
+                .edit_target((target, sel, mid))
                 .show(ui);
             apply_number(app, &location.edit, |app, v, phase| {
                 let v = (v / 100.0) as f32;
@@ -805,6 +836,21 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         .shared_selection(Bind::bound(&mut shared))
         .drop_target::<PanelDrag>()
         .show(ui);
+    let panel = &mut app.ui.gradient_panel;
+    let color_press = panel.color_press || out.color_requested.is_some();
+    let held = craft::ui::runtime::pointer::press_state(ui.ctx()).buttons.contains(craft::behavior::Buttons::PRIMARY);
+    let dropping = panel.color_drag || (color_press && out.edit.events.began());
+    let ended = matches!(out.edit.events.last(), Some(EditEvent::Commit { .. } | EditEvent::Cancel { .. } | EditEvent::Set { .. }));
+    panel.color_press = color_press && held;
+    panel.color_drag = dropping && !ended;
+    if color_press || dropping {
+        // The drift of the press that asked for the color moves no stop (craft-libs#5131).
+        if is_grad && let Some(request) = &out.color_requested {
+            let at = request.rect.map_or(out.edit.response.rect.left_bottom(), |r| r.left_bottom());
+            open_popover(app, request.index, at);
+        }
+        return;
+    }
     let events = &out.edit.events;
     if !is_grad {
         // The slider shows the default gradient: an edit of it applies a gradient first.

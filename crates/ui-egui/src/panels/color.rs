@@ -6,7 +6,7 @@
 //!
 //! The mode follows the colour's own model: the last mode picked comes back for colours in its model
 //! and the defaults for new art, and the app keeps it between sessions. Alt on the spectrum, a chip
-//! or a recent colour targets the inactive proxy (the framework's `PanelTarget::Background`);
+//! or a recent colour targets the inactive proxy;
 //! Cmd/Ctrl-clicking the spectrum recolours (Complement, with Shift Invert).
 //!
 //! `ui.colorPanel` picks a mode, shows or hides the options and checks or unchecks Show Recent
@@ -432,12 +432,11 @@ fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) {
     }
 }
 
-/// Run what the panel reported this pass on the document: the edits (the inactive proxy for a
-/// `Background` target), the Tint row, None, a recolour click and the proxy's own events. The
+/// Run the panel's edits, Tint row, None, recolour clicks and proxy events on the document. The
 /// gradient stop popover, which embeds the panel, hands its output here too.
 pub(crate) fn apply_output(app: &mut VectorcraftApp, out: &ColorPanelOutput) {
     let tgt = target_now(app);
-    apply_with(app, &tgt, out);
+    apply_with(app, &tgt, PanelTarget::Foreground, out);
 }
 
 /// [`target`] with the "?" state of [`mixed_now`], for callers without the panel's pass.
@@ -445,9 +444,9 @@ pub(crate) fn target_now(app: &VectorcraftApp) -> Target {
     target_with(app, mixed_now(app))
 }
 
-fn apply_with(app: &mut VectorcraftApp, tgt: &Target, out: &ColorPanelOutput) {
+fn apply_with(app: &mut VectorcraftApp, tgt: &Target, active: PanelTarget, out: &ColorPanelOutput) {
     for (which, event) in &out.edits {
-        let behind = matches!(which, PanelTarget::Background);
+        let behind = *which != active;
         apply_event(app, event, &EditPath::Preview, &mut |app, picked: &PickedColor, phase| {
             choose(app, tgt, picked_color(picked), phase, behind);
         });
@@ -462,7 +461,7 @@ fn apply_with(app: &mut VectorcraftApp, tgt: &Target, out: &ColorPanelOutput) {
         });
     }
     if let Some(which) = out.none {
-        let cmd = super::proxy_cmd(app, matches!(which, PanelTarget::Background));
+        let cmd = super::proxy_cmd(app, which != active);
         app.run(cmd, json!({"none": true})).ok();
     }
     if let Some(r) = out.recolor {
@@ -549,16 +548,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (fill, stroke) = super::current_paints(app);
     let (fill_well, fill_color) = well(tl!("Fill"), &fill, fill_mixed);
     let (stroke_well, stroke_color) = well(tl!("Stroke"), &stroke, stroke_mixed);
-    let fill_active = app.session.fill_active;
-    let colors = if fill_active { [fill_color, stroke_color] } else { [stroke_color, fill_color] };
-    let active = if fill_active { Well::Primary } else { Well::Secondary };
+    // The shared panel uses fixed slots for both the displayed colors and its edit targets.
+    let (active, active_target) =
+        if app.session.fill_active { (Well::Primary, PanelTarget::Foreground) } else { (Well::Secondary, PanelTarget::Background) };
     let edited = tgt.color().map(|c| PickedColor::in_model(srgba(&c), model_values(&c)));
     let rows = shown(app, &tgt);
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
     let before = app.ui.color_panel;
-    let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), colors)
+    let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), [fill_color, stroke_color])
         .layout(LAYOUT)
         .wells([fill_well, stroke_well], Bind::given(active))
         .edited(edited)
@@ -570,7 +569,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .working_rgb(&WorkingRgb)
         .show(ui);
     // PLAN: a click on a recent chip reports only its sRGB, so a CMYK recent colour paints as RGB; co.K18 needs the edit to name the chip.
-    apply_with(app, &tgt, &out);
+    apply_with(app, &tgt, active_target, &out);
     let now = app.ui.color_panel.mode;
     // Shift-click on the spectrum cycles the mode inside the panel; the colour follows it here.
     if now != before.mode && picked_mode(now).is_some() {
