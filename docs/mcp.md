@@ -3086,7 +3086,8 @@ through `$`:
   describes: `app.documents`, `app.activeDocument` (assigning an open document makes it the active one),
   `app.selection` (assigning it sets the active document's selection), `app.coordinateSystem`,
   `app.redraw()`, `app.undo()`, `app.redo()`,
-  `app.getIsFileOpen(path)`, `app.selectTool(name)` and `app.executeMenuCommand(name)`. `app.redraw()` returns without changing
+  `app.getIsFileOpen(path)`, `app.selectTool(name)`, `app.showColorPicker(color)` (described with the dialogs
+  below) and `app.executeMenuCommand(name)`. `app.redraw()` returns without changing
   anything. `app.undo()` and `app.redo()` run `edit.undo` and `edit.redo` in the active document and reach
   only the steps the run made; with no such step they change nothing, and with no document open they throw
   `No active document` (VectorCraft's own rules). After a run that succeeds, each document that was open
@@ -3765,7 +3766,9 @@ through `$`:
   `NOSELECTION` removes it, through `select.anchorsMany`, with the other selected objects and anchors kept.
   `selectedPathPoints` lists the points that read `ANCHORPOINT`, in the order of `pathPoints`. `new RGBColor()` (0 to
   255), `new CMYKColor()` (0 to 100), `new GrayColor()` (0 to 100, 0 black and 100 white, as
-  https://ai-scripting.docsforadobe.dev/jsobjref/GrayColor/ gives it), `new LabColor()` and `new NoColor()`
+  https://ai-scripting.docsforadobe.dev/jsobjref/GrayColor/ gives it; a gray within about 1e-14 % of white reads as
+  100; assigning it to a fill or stroke whose gray also reads as 100 leaves that paint as it is, and assigning it
+  to any other paint gives white), `new LabColor()` and `new NoColor()`
   (https://ai-scripting.docsforadobe.dev/jsobjref/NoColor/) make plain color objects; assigning a `NoColor` removes
   the fill or stroke. The enumerations `PointType`, `PathPointSelection`, `StrokeCap`, `StrokeJoin`, `PolarityValues`
   and `Transformation` hold strings such as `"StrokeCap.ROUNDENDCAP"`.
@@ -4431,8 +4434,10 @@ app's own errors, syntax errors and limits. The status bar shows a `script` mess
   for `prompt` and `{kind, title, controls, events, answer}` for a ScriptUI dialog's `show()` (kind `window`).
   `answer` is `"ok"`, `true`, `false`, the prompt's text, `null` for Cancel, the number `show()` returned, `"stop"`
   for a dialog the run ended at, `"missing"` for a dialog `answers` had no answer or no step for, or `"error"` for a
-  `show()` that ended with an error. `dialogCount` counts every dialog, and `dialogsTruncated` is true when the list
-  stopped at its limit.
+  `show()` that ended with an error. `app.showColorPicker` is listed as `{kind: "colorPicker", color, answer}`, with
+  the color it opened on and the color picked, `null` for Cancel, `"stop"` or `"missing"`, each color as
+  `paint.setFill` takes it. `dialogCount` counts every dialog, and `dialogsTruncated` is true when the list stopped at
+  its limit.
 
 ```json
 {"name":"run_command","arguments":{"command":"script.run","params":{"source":"vc.run('shape.rectangle', {x: 0, y: 0, width: 10, height: 10});"}}}
@@ -4478,6 +4483,22 @@ left, when the next answer is for another kind of dialog, or when the script end
 `script.run` refuses a list that is malformed, longer than 10,000 answers or larger than 1 MiB before the run starts,
 and refuses any answers for a run in the app, where the person answers. An omitted `answers`, an empty list and an
 empty object are the same.
+
+`app.showColorPicker(color)` opens the Color Picker on `color` and returns a color, as the type definitions at
+https://www.indesignjs.de/indesignapi/illustrator/illustrator.d.ts describe it. `color` must be an `RGBColor`,
+`CMYKColor`, `GrayColor` or `LabColor`; anything else throws a `TypeError`, and a component out of its range throws a
+`RangeError`. The rest of this paragraph gives VectorCraft's own rules. OK returns the color picked; in the app,
+when the run's active document (a document the script made included) is in CMYK, an RGB pick is returned as CMYK, so
+the color's `typename` can differ from the picker's model and from the color given. An answer taken from `answers`
+keeps the color model it was given. The picker opens on the color as
+given, whatever Only Web Colors was left at in another picker. OK with both the color and its model unchanged, and Cancel, return a new object of the color the
+script gave. The picker shows no preview on the selection and has no Stop button: the status bar's Stop and quitting
+end the run as they do at the other dialogs, and close the picker. They also end a screen color sample
+(`ui.sampleScreenColor` with `picker`, or the picker's eyedropper) that the picker started, and drop a sampled color
+it has not taken; a sample started for the fill, the stroke or another picker keeps running. A run with nobody to ask takes `{kind:
+"colorPicker", value: color}` from `answers`, with the color in any form `paint.setFill` takes, each component in its
+range (a color key such as `"rgb 300 0 0"` is refused, not clamped), or `{kind: "colorPicker", value: null}` for Cancel. In the app, the picker's dialog key is `script`, and
+`ui.dialog.set` and `ui.dialog.confirm` answer it as they answer any Color Picker.
 
 ```sh
 vectorcraft-cli run --cmd script.run --params '{"source": "if (confirm(\"Add a frame?\")) vc.log(prompt(\"Name\", \"Frame\"));", "answers": [{"kind": "confirm", "value": true}, {"kind": "prompt", "value": "Border"}]}'
