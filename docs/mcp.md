@@ -47,7 +47,7 @@ only the folders given on its command line, as before.
 Preferences › AI Integrations shows the switch's state, the port agents connect on, Control Port (0: any free
 port), the two folders and the closed-app choice. Without the `AI-MCP` flag it only says that agents use
 VectorCraft without a window. The same settings are the UI command `prefs.agents {controlPort?, readRoot?,
-writeRoot?, whenAppClosed?}`, which agents' own requests can read but not change. Started with `--control`,
+writeRoot?, whenAppClosed?}`, which agents' own requests and `--control` clients can read but not change. Started with `--control`,
 the window serves that channel for the whole run instead, and the page says so.
 
 ### Command catalogue (headless vs remote)
