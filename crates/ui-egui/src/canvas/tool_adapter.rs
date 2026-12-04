@@ -369,8 +369,9 @@ impl CanvasTool for SessionTool<'_> {
             // The art goes to the drop target, or nowhere off the canvas: the move is given up where it started.
             let _ = self.app().session.cancel_interaction();
         }
-        if let Some(art) = carried.filter(|_| !cx.over_drop_target()) {
-            // Released over a pane in the frame the pointer reached it: no target could take it yet.
+        let shared_drag = self.app().ui_ctx.as_ref().is_some_and(|ctx| craft::ui::runtime::drag::active::<super::drops::CarriedArt>(ctx).is_some());
+        if let Some(art) = carried.filter(|_| !cx.over_drop_target() && !shared_drag) {
+            // This release reached the pane before the tool handed the carry to the shared runtime.
             let op = if up.mods.alt { DropOperation::Copy } else { DropOperation::Move };
             let mut app = self.app();
             app.canvas.panes.released = super::drops::released_on_pane(&app, art, pointer.pos, op);

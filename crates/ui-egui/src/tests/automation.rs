@@ -586,6 +586,7 @@ fn a_pass_with_injected_input_runs_inside_the_roots() {
     let pass = |app: &mut VectorcraftApp, hovered: bool, dropped: bool| {
         let mut raw = egui::RawInput::default();
         if hovered {
+            raw.events.push(egui::Event::PointerMoved(egui::pos2(20.0, 20.0)));
             raw.hovered_files.push(egui::HoveredFile { path: Some(outside.clone()), mime: String::new() });
         }
         if dropped {
@@ -600,10 +601,11 @@ fn a_pass_with_injected_input_runs_inside_the_roots() {
     app.run_control(&ctx);
     assert_eq!(pass(&mut app, false, true), 0, "the pass carrying the key is confined");
     for _ in 0..4 {
-        pass(&mut app, false, false);
+        assert_eq!(pass(&mut app, false, false), 0, "delivery stays confined on later passes");
     }
     pass(&mut app, true, false);
-    assert_eq!(pass(&mut app, false, true), 1, "the person's pass is not");
+    pass(&mut app, false, true);
+    assert_eq!(pass(&mut app, false, false), 1, "the person's drop opens on delivery");
     let _ = std::fs::remove_dir_all(base);
 }
 

@@ -23,6 +23,7 @@ use egui::{Response, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_geom::Point;
 
 use crate::file_asks::Owner;
@@ -110,7 +111,18 @@ pub struct PlaceState {
     /// The import options dialog a click of the cursor opened (the token in its params'
     /// [`ASKED`]), with the automation roots the cursor was loaded in: its OK, pressed outside any
     /// roots, places the file within them. Cleared when the cursor is loaded again.
-    asked: Option<(u64, std::sync::Arc<vectorcraft_engine::file_access::AutomationRoots>)>,
+    asked: Option<(u64, Arc<AutomationRoots>)>,
+    /// Roots in force when the runtime received an OS drop, which it can deliver in a later pass.
+    os_drop_roots: Option<Arc<AutomationRoots>>,
+}
+
+impl PlaceState {
+    /// Retains the receiving pass's scope until the runtime delivers the file batch.
+    pub(crate) fn note_os_drop(&mut self, ctx: &egui::Context, roots: Option<&Arc<AutomationRoots>>) {
+        if ctx.input(|input| !input.raw.dropped_files.is_empty()) {
+            self.os_drop_roots = roots.cloned();
+        }
+    }
 }
 
 /// The `file.place` param that ties an import options dialog's OK to the click of the place cursor
@@ -955,7 +967,8 @@ pub(crate) fn os_drop(app: &mut VectorcraftApp, files: Vec<OsFile>, spot: DropSp
             Some((app.drop_target(&f.name, spot, shift), (f.name, path, bytes)))
         })
         .collect();
-    drop_files(app, files);
+    let roots = app.place.os_drop_roots.take();
+    file_access::confine(roots.as_ref(), || drop_files(app, files));
 }
 
 /// The style of the window's file catcher: it paints nothing of its own.

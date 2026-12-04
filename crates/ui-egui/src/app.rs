@@ -728,6 +728,7 @@ impl VectorcraftApp {
         }
         self.adopt_context(&ctx);
         let confined = self.automation_scope(&ctx);
+        self.place.note_os_drop(&ctx, confined.as_ref());
         if let Err(msg) = file_access::confine(confined.as_ref(), || {
             vectorcraft_engine::guard::catch_panic(|| {
                 self.handle_input(&ctx);
