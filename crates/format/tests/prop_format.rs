@@ -11,6 +11,20 @@ use vectorcraft_testkit::fixtures;
 use vectorcraft_testkit::invariants::{check_document, check_native_roundtrip, check_native_roundtrip_exact, doc_json, json_approx_eq};
 use vectorcraft_testkit::strategies::arb_ops;
 
+/// `v` (a document's JSON) with every live star's `live` taken off its path.
+fn without_live_stars(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            if o.get("live").and_then(|l| l.get("shape")).and_then(Value::as_str) == Some("star") {
+                o.remove("live");
+            }
+            o.values_mut().for_each(without_live_stars);
+        }
+        Value::Array(a) => a.iter_mut().for_each(without_live_stars),
+        _ => {}
+    }
+}
+
 fn rich_doc() -> Document {
     (*fixtures::rich_session().doc().unwrap().doc).clone()
 }
@@ -117,9 +131,13 @@ proptest! {
         }
         let d = s.doc().unwrap().doc.clone();
         let want = doc_json(&load(&save(&d, false)).unwrap());
+        // Older versions get live stars as plain paths.
+        let mut older = want.clone();
+        without_live_stars(&mut older);
         for o in [SaveOptions { compress: true, ..SaveOptions::default() }, SaveOptions { version: 2, ..SaveOptions::default() }, SaveOptions { version: 1, pretty: true, ..SaveOptions::default() }] {
             let back = load(&save_with(&d, &o).unwrap()).unwrap();
-            prop_assert!(json_approx_eq(&doc_json(&back), &want, 1e-12), "{:?} differs", o);
+            let want = if o.version < vectorcraft_format::VERSION { &older } else { &want };
+            prop_assert!(json_approx_eq(&doc_json(&back), want, 1e-12), "{:?} differs", o);
         }
     }
 

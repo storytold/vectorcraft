@@ -112,7 +112,8 @@ const INSIDE: &[(&str, &str)] = &[
          concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut documents doScript \
          executeMenuCommand getIdentityMatrix getIsFileOpen getRotationMatrix getScaleMatrix getTranslationMatrix \
          invertMatrix isEqualMatrix isSingularMatrix loadAction loadAction= open paste PPDFileList preferences printPresetsList \
-         printerList redo redraw selection selection= selectTool textFonts toString typename undo unloadAction unloadAction= \
+         printerList redo redraw selection selection= selectTool showColorPicker textFonts toString typename undo unloadAction \
+         unloadAction= \
          userInteractionLevel \
          userInteractionLevel=",
     ),

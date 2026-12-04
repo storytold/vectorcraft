@@ -218,6 +218,18 @@ pub(crate) fn keep_fields(w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String>
 /// as the script in `w` would check it first; when one is refused, every field keeps its text,
 /// `events` stays as it was and the error is returned.
 pub(crate) fn commit_texts(w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String>, events: &mut Vec<UiEvent>) -> Result<(), String> {
+    commit_texts_over(w, drafts, events, &[])
+}
+
+/// [`commit_texts`] for fields whose earlier changes still wait to be delivered: a draft of a field
+/// whose id is in `queued` is given even when it matches the field's text, since the script reads the
+/// waiting change's text first.
+pub(crate) fn commit_texts_over(
+    w: &ScriptUiDialog,
+    drafts: &mut BTreeMap<u64, String>,
+    events: &mut Vec<UiEvent>,
+    queued: &[u64],
+) -> Result<(), String> {
     let mut given = Vec::new();
     let mut changes = Vec::new();
     for (i, n) in w.nodes.iter().enumerate() {
@@ -230,7 +242,7 @@ pub(crate) fn commit_texts(w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String
             continue;
         }
         if let Some(text) = drafts.get(&n.id) {
-            if *text != n.text {
+            if *text != n.text || queued.contains(&n.id) {
                 changes.push(check_event(w, UiEvent::Change(i, UiValue::Text(text.clone())))?);
             }
             given.push(n.id);
@@ -336,7 +348,7 @@ impl StackDialog for ScriptWindow {
         let dialog = Dialog::new(heading).buttons(buttons).initial_focus(initial).opened(Bind::bound(open));
         // The body can run twice in a pass (measure, then paint), so it only reports what the
         // person did; the dialog applies the last run's report after the container.
-        let shown = dialog.show(ui, |ui, _| controls(ui, window, drafts, waiting));
+        let shown = dialog.show(ui, |ui, _| controls(ui, window, drafts, waiting, &[]));
         let pass = shown.inner.unwrap_or_default();
         if pass.layer.is_some() {
             self.layer = pass.layer;
@@ -416,7 +428,7 @@ pub(crate) fn heading(w: &ScriptUiDialog) -> String {
 
 /// Draws the visible controls of the ScriptUI window `w` at the places the engine laid them out,
 /// with the text typed in its edit fields (`drafts`); none can be used unless `usable`.
-pub(crate) fn controls(ui: &mut Ui, w: &ScriptUiDialog, drafts: &BTreeMap<u64, String>, usable: bool) -> Pass {
+pub(crate) fn controls(ui: &mut Ui, w: &ScriptUiDialog, drafts: &BTreeMap<u64, String>, usable: bool, queued: &[u64]) -> Pass {
     let (width, height) = w.size();
     let size = egui::vec2(width.max(1.0), height.max(1.0));
     let mut pass = Pass { layer: overlay::drawing_parent(ui.ctx()), ..Pass::default() };
@@ -432,7 +444,13 @@ pub(crate) fn controls(ui: &mut Ui, w: &ScriptUiDialog, drafts: &BTreeMap<u64, S
                     continue;
                 }
                 let parent = containers.get(n.parent).copied().flatten();
-                let place = Place { origin, enabled: usable && n.enabled, default: w.default_element == Some(i), parent };
+                let place = Place {
+                    origin,
+                    enabled: usable && n.enabled,
+                    default: w.default_element == Some(i),
+                    parent,
+                    queued_text: queued.contains(&n.id),
+                };
                 let shown = control(ui, drafts, &place, (i, n, prompt_of(w, i)));
                 if let Some(slot) = containers.get_mut(i) {
                     *slot = shown.container;
@@ -453,6 +471,7 @@ struct Place {
     enabled: bool,
     default: bool,
     parent: Option<egui::Id>,
+    queued_text: bool,
 }
 
 /// What drawing a control gave: the event it gives, whether an edit field has the keyboard focus,
@@ -531,7 +550,7 @@ fn control(ui: &mut Ui, drafts: &BTreeMap<u64, String>, place: &Place, (i, n, pr
                 shown.event = Some(UiEvent::Click(i));
             }
         }
-        UiKind::EditText => shown = edit(ui, rect, drafts, enabled, (i, n, prompt)),
+        UiKind::EditText => shown = edit(ui, rect, drafts, enabled, place.queued_text, (i, n, prompt)),
         UiKind::DropDownList => {
             let entries: Vec<Entry<Option<usize>>> = n.items.iter().enumerate().map(|(k, item)| Entry::new(Some(k), item.clone())).collect();
             let out = Select::new(list_name(n, prompt), Bind::given(n.selection), &entries).id_salt(salt).enabled(enabled).show_at(ui, rect);
@@ -634,9 +653,15 @@ pub(crate) fn screen_reader_name(n: &UiNode, prompt: &str) -> String {
 /// accepts, so that a text that is too long can still be typed, refused and shortened.
 pub(crate) const DRAFT_CHARS: usize = 2 * MAX_TEXT_BYTES;
 
+/// The change an edit field `n` at index `i` gives when its text `text` is committed: none for a
+/// read-only field, or for the field's own text unless a change of the field waits (`queued`).
+pub(crate) fn text_change(i: usize, n: &UiNode, text: String, queued: bool) -> Option<UiEvent> {
+    (!n.readonly && (text != n.text || queued)).then_some(UiEvent::Change(i, UiValue::Text(text)))
+}
+
 /// An edit field: its text is kept in the dialog while it is typed and given to the script when
 /// the field loses the focus, or at Enter in a one-line field.
-fn edit(ui: &mut Ui, rect: egui::Rect, drafts: &BTreeMap<u64, String>, enabled: bool, (i, n, prompt): (usize, &UiNode, &str)) -> Shown {
+fn edit(ui: &mut Ui, rect: egui::Rect, drafts: &BTreeMap<u64, String>, enabled: bool, queued: bool, (i, n, prompt): (usize, &UiNode, &str)) -> Shown {
     let mut text = drafts.get(&n.id).cloned().unwrap_or_else(|| n.text.clone());
     let mut field = TextField::new(screen_reader_name(n, prompt), Bind::bound(&mut text))
         .limit(DRAFT_CHARS)
@@ -648,13 +673,15 @@ fn edit(ui: &mut Ui, rect: egui::Rect, drafts: &BTreeMap<u64, String>, enabled: 
     }
     let out = field.show_at(ui, rect);
     let focused = out.response.has_focus();
-    let mut draft = (out.events.value().is_some() || text != n.text).then(|| Some(text.clone()));
-    let committed = out.submitted || out.events.committed().is_some() || out.response.lost_focus();
-    if committed && text != n.text && !n.readonly {
-        return Shown { event: Some(UiEvent::Change(i, UiValue::Text(text))), typing: true, container: None, draft: Some(None) };
+    let queued = queued && (drafts.contains_key(&n.id) || out.events.value().is_some());
+    let mut draft = (out.events.value().is_some() || text != n.text || queued).then(|| Some(text.clone()));
+    // The focus is on the field's text part, so the text part's focus loss is the one that counts.
+    let committed = out.submitted || out.events.committed().is_some() || out.text_lost_focus;
+    if committed && let Some(event) = text_change(i, n, text.clone(), queued) {
+        return Shown { event: Some(event), typing: true, container: None, draft: Some(None) };
     }
     // A text the script refused stays in the field until the person changes it.
-    if !focused && text == n.text {
+    if !focused && text == n.text && !queued {
         draft = Some(None);
     }
     Shown { event: None, typing: focused || committed, container: None, draft }
