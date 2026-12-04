@@ -288,6 +288,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Object Selection by Path Only: a click inside a filled path
     /// doesn't pick it, only one on its path does.
     pub path_only: bool,
+    /// Selection & Anchor Display → Select Inside Unfilled Shapes (off by default): a selection
+    /// tool click inside a closed path with no fill picks it where nothing else is hit, instead of
+    /// starting a marquee.
+    pub unfilled_interiors: bool,
     /// Type → Type Object Selection by Path Only: type is picked on its type path only (point
     /// type's baseline, area type's frame, type on a path's path), not anywhere in its bounds.
     pub type_path_only: bool,
@@ -476,15 +480,16 @@ impl ToolContext<'_> {
 
     /// [`Self::hit_options`] for the selection tools (Selection, Direct Selection, Group
     /// Selection): a clipping path is also hit on its outline ([`HitOptions::clip_outlines`]), and
-    /// where nothing else is hit, an unfilled closed path is hit inside unless Object Selection by
-    /// Path Only is on ([`HitOptions::unfilled_interiors`]).
+    /// with Select Inside Unfilled Shapes on ([`Self::unfilled_interiors`]), an unfilled closed path
+    /// is hit inside where nothing else is hit, unless Object Selection by Path Only is on
+    /// ([`HitOptions::unfilled_interiors`]).
     /// Only for what a press or a hover selects: a double-click, loaded text or a guide's release
     /// acts on what is drawn and takes [`Self::hit_options`].
     ///
     /// [`HitOptions::clip_outlines`]: vectorcraft_doc::hit::HitOptions::clip_outlines
     /// [`HitOptions::unfilled_interiors`]: vectorcraft_doc::hit::HitOptions::unfilled_interiors
     pub fn selection_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
-        vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors: true, ..self.hit_options() }
+        vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors: self.unfilled_interiors, ..self.hit_options() }
     }
 }
 

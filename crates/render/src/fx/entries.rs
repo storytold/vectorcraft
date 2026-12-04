@@ -344,6 +344,7 @@ pub(crate) struct DocInputs {
     /// may name (`crate::live`).
     pub(crate) names: u64,
     pub(crate) cms: usize,
+    pub(crate) raster_ppi: u64,
     /// Whether an object in a pattern's or a symbol's art, or in an opacity mask there, has a
     /// visible plug-in effect.
     pub(super) plugins: bool,

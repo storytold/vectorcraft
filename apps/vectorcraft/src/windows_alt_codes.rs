@@ -5,11 +5,12 @@
 //! `WM_CHAR` holding the character the code stands for (in the system's ANSI code page for a code
 //! with a leading 0, else its OEM code page), the convention every Windows text field follows
 //! (<https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input>). winit reports
-//! that character as a key press of its own with the character as its text (storytold/winit W36),
-//! so egui types it like any other character. Each keypad digit typed with Alt held also arrives
-//! as Alt and a digit, which would run a shortcut bound to Alt and that digit: winit's message
-//! hook sees each message before winit handles it. [`AltCodes`] records the keypad digits for
-//! the receiving window so its input hook can take them out of that window's frame.
+//! that character as a key press of its own after Alt's release, and egui hands it to the frame as
+//! typed text, so the Type tool (or a panel's text field) types it like any other character, in the
+//! same undo step as the typing round it. [`AltCodes`] records the keypad digits from each window's
+//! keyboard messages before winit handles them. The viewport input hook removes those digits before
+//! they can run a shortcut or cause the framework to compose the code again. It also calls
+//! `alt_code_digits_taken`, so the framework does not treat the release as a lone Alt tap.
 //!
 //! With NumLock off the keypad keys arrive as Insert, End, Down, Page Down, Left, Clear, Right,
 //! Home, Up and Page Up, and Windows still composes the code from them. They are told from the
@@ -18,8 +19,10 @@
 //! so with Alt held they count as digits and are taken out of the frame too, rather than moving
 //! the caret before the character arrives.
 //!
-//! egui reports a keypad digit as the same key as the digit above the letters, so the other
-//! platforms, whose systems have no such convention, can't tell them apart either.
+//! egui reports a keypad digit as the same key as the digit above the letters and tells them apart
+//! only by the physical key. On the other platforms the framework types keypad codes itself, and on
+//! every platform Alt with a top-row digit stays a key press (`AltCodeKeys::Keypad`, set in the
+//! app's root values).
 
 use egui::{Event, Key};
 
@@ -31,16 +34,14 @@ const VK_NUMPAD9: usize = 0x69;
 /// The keypad's virtual keys with NumLock off, by digit (`winuser.h`): `VK_INSERT`, `VK_END`,
 /// `VK_DOWN`, `VK_NEXT`, `VK_LEFT`, `VK_CLEAR`, `VK_RIGHT`, `VK_HOME`, `VK_UP` and `VK_PRIOR`.
 const NUMLOCK_OFF_KEYS: [usize; 10] = [0x2D, 0x23, 0x28, 0x22, 0x25, 0x0C, 0x27, 0x24, 0x26, 0x21];
-/// The keys egui reports for the keypad with NumLock off, by digit (Clear has no egui key, so it
-/// comes as the top-row digit key, `Num5`).
-const NUMLOCK_OFF_EGUI_KEYS: [Key; 10] =
-    [Key::Insert, Key::End, Key::ArrowDown, Key::PageDown, Key::ArrowLeft, Key::Num5, Key::ArrowRight, Key::Home, Key::ArrowUp, Key::PageUp];
-const DIGIT_KEYS: [Key; 10] = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+/// The physical keys egui reports for the keypad's keys, by digit, with NumLock on or off.
+const KEYPAD_KEYS: [Key; 10] =
+    [Key::Numpad0, Key::Numpad1, Key::Numpad2, Key::Numpad3, Key::Numpad4, Key::Numpad5, Key::Numpad6, Key::Numpad7, Key::Numpad8, Key::Numpad9];
 /// Bit 24 of a key message's `lParam`: an extended key, such as the navigation keys beside the
 /// keypad (the keypad's own keys clear it).
 const EXTENDED_KEY: isize = 1 << 24;
 
-/// The keypad digits typed with Alt held, from one window's keyboard messages.
+/// The keypad digits of Alt + keypad codes, from one window's keyboard messages.
 #[derive(Default)]
 pub(super) struct AltCodes {
     /// The digits of the keypad presses and releases with Alt held since the last frame, which
@@ -73,23 +74,27 @@ impl AltCodes {
         }
     }
 
-    /// Take out of the frame `events` the keypad digits typed with Alt held since the last frame.
-    /// The character a code types comes from winit, as typed text.
-    pub(super) fn drain(&mut self, events: &mut Vec<Event>) {
+    /// Take the keypad digits typed with Alt held since the last frame out of the frame `events`.
+    /// The characters the codes type stay in `events` as winit reported them. Returns whether it
+    /// took any digit out.
+    pub(super) fn drain(&mut self, events: &mut Vec<Event>) -> bool {
         let mut keypad = std::mem::take(&mut self.keypad_events);
         if keypad.is_empty() {
-            return;
+            return false;
         }
+        let before = events.len();
         events.retain(|e| {
-            let Event::Key { key, modifiers, .. } = e else {
+            let Event::Key { physical_key, modifiers, .. } = e else {
                 return true;
             };
             if !modifiers.alt {
                 return true;
             }
-            // The first keypad key still to take out that egui reports as `key`.
-            let stands_for = |d: &usize| DIGIT_KEYS.get(*d) == Some(key) || NUMLOCK_OFF_EGUI_KEYS.get(*d) == Some(key);
-            match keypad.iter().position(stands_for) {
+            // The first keypad key still to take out on the physical key `physical_key`. egui reports a
+            // keypad digit as the same logical key as the top-row digit, so a top-row Alt and digit in
+            // the same frame is left in the frame.
+            let on_key = |d: &usize| KEYPAD_KEYS.get(*d).is_some_and(|k| *physical_key == Some(*k));
+            match keypad.iter().position(on_key) {
                 Some(i) => {
                     keypad.remove(i);
                     false
@@ -97,6 +102,7 @@ impl AltCodes {
                 None => true,
             }
         });
+        events.len() < before
     }
 }
 
@@ -121,43 +127,76 @@ mod tests {
         c.message(WM_CHAR, usize::from(posted), 0);
     }
 
+    /// The top-row digit keys, by digit: the logical keys egui reports for the keypad digits with
+    /// NumLock on.
+    const DIGIT_KEYS: [Key; 10] = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+
+    /// A key that is not on the keypad: egui reports `key` as both its logical and its physical key.
     fn key(key: Key, alt: bool, pressed: bool) -> Event {
         let modifiers = egui::Modifiers { alt, ..Default::default() };
         Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }
     }
 
-    #[test]
-    fn an_alt_codes_keypad_digits_leave_the_frame_and_its_character_is_typed_once() {
-        let mut c = AltCodes::default();
-        alt_code(&mut c, "0176", 0xB0);
-        alt_code(&mut c, "0151", 0x2014);
-        // winit reports each code's character as typed text.
-        let mut events = vec![
-            key(Key::Num0, true, true),
-            key(Key::Num0, true, false),
-            key(Key::Num1, false, true),
-            Event::Text("°".into()),
-            Event::Text("—".into()),
-        ];
-        c.drain(&mut events);
-        // The keypad digits typed with Alt are gone (eight presses and eight releases, two here);
-        // the digit typed without Alt stays, and each character stays once.
-        assert_eq!(events, vec![key(Key::Num1, false, true), Event::Text("°".into()), Event::Text("—".into())]);
-        let mut events = vec![key(Key::Num0, true, true)];
-        c.drain(&mut events);
-        assert_eq!(events.len(), 1, "counts don't carry over to a later frame");
+    /// The keypad's key for digit `d`, which egui reports as the logical key `key`.
+    fn keypad_key(key: Key, d: usize, alt: bool, pressed: bool) -> Event {
+        let modifiers = egui::Modifiers { alt, ..Default::default() };
+        Event::Key { key, physical_key: Some(KEYPAD_KEYS[d]), pressed, repeat: false, modifiers }
+    }
+
+    /// The keypad digit `d` with NumLock on.
+    fn keypad(d: usize, alt: bool, pressed: bool) -> Event {
+        keypad_key(DIGIT_KEYS[d], d, alt, pressed)
     }
 
     #[test]
-    fn characters_are_left_to_winit() {
+    fn an_alt_codes_keypad_digits_are_taken_out_and_its_character_stays() {
         let mut c = AltCodes::default();
-        // A plain key press's character, Alt pressed and released alone, and a code's character.
+        alt_code(&mut c, "0176", 0xB0);
+        alt_code(&mut c, "0151", 0x2014);
+        // The characters as winit reports them after each Alt release.
+        let mut events =
+            vec![keypad(0, true, true), keypad(0, true, false), keypad(1, false, true), Event::Text("°".into()), Event::Text("—".into())];
+        assert!(c.drain(&mut events));
+        // The keypad digits typed with Alt are gone (eight presses and eight releases, two here);
+        // the digit typed without Alt and the characters stay, each once.
+        assert_eq!(events, vec![keypad(1, false, true), Event::Text("°".into()), Event::Text("—".into())]);
+        let mut events = vec![keypad(0, true, true)];
+        assert!(!c.drain(&mut events));
+        assert_eq!(events.len(), 1, "counts don't carry over to a later frame");
+    }
+
+    /// egui reports keypad 2 and the top-row 2 as the same logical key. When both come with Alt in
+    /// one frame, the keypad 2 is taken out and the top-row 2 stays for the shortcuts, whichever
+    /// comes first.
+    #[test]
+    fn a_top_row_alt_digit_in_the_same_frame_stays() {
+        let mut c = AltCodes::default();
+        c.message(WM_SYSKEYDOWN, ALT, 0);
+        c.message(WM_SYSKEYDOWN, VK_NUMPAD0 + 2, 0);
+        let mut events = vec![key(Key::Num2, true, true), keypad(2, true, true)];
+        assert!(c.drain(&mut events));
+        assert_eq!(events, vec![key(Key::Num2, true, true)]);
+
+        c.message(WM_SYSKEYUP, VK_NUMPAD0 + 2, 0);
+        let mut events = vec![keypad(2, true, false), key(Key::Num2, true, false)];
+        assert!(c.drain(&mut events));
+        assert_eq!(events, vec![key(Key::Num2, true, false)]);
+    }
+
+    /// winit reports the character a code types, so the hook adds none of its own: a code's
+    /// `WM_CHAR`, the two halves of a code above the basic plane, and a character without a code
+    /// before it give the frame no text.
+    #[test]
+    fn the_hook_types_no_character_of_its_own() {
+        let mut c = AltCodes::default();
+        alt_code(&mut c, "0176", 0xB0);
+        c.message(WM_SYSKEYDOWN, ALT, 0);
+        c.message(WM_SYSKEYDOWN, VK_NUMPAD0 + 1, 0);
+        c.message(WM_KEYUP, ALT, 0);
+        c.message(WM_CHAR, 0xD83D, 0);
+        c.message(WM_CHAR, 0xDE00, 0);
         c.message(WM_KEYDOWN, 0x41, 0);
         c.message(WM_CHAR, usize::from(b'a'), 0);
-        c.message(WM_SYSKEYDOWN, ALT, 0);
-        c.message(WM_KEYUP, ALT, 0);
-        c.message(WM_CHAR, usize::from(b'b'), 0);
-        alt_code(&mut c, "0176", 0xB0);
         let mut events = vec![];
         c.drain(&mut events);
         assert!(events.is_empty(), "{events:?}");
@@ -171,7 +210,7 @@ mod tests {
         // Alt+F: a shortcut, not a code.
         c.message(WM_SYSKEYDOWN, 0x46, 0);
         c.message(WM_KEYUP, ALT, 0);
-        let mut events = vec![key(Key::Num1, true, true), key(Key::F, true, true)];
+        let mut events = vec![keypad(1, true, true), key(Key::F, true, true)];
         c.drain(&mut events);
         assert_eq!(events, vec![key(Key::F, true, true)]);
     }
@@ -194,15 +233,16 @@ mod tests {
         let mut c = AltCodes::default();
         alt_code_numlock_off(&mut c, "0176", 0xB0);
         // What egui reports for keypad 0, 1, 7 and 6 with NumLock off and Alt held, a press and a
-        // release each, then a plain Home typed after Alt came up.
+        // release each, then the character winit reports and a plain Home typed after Alt came up.
         let mut events = vec![];
-        for k in [Key::Insert, Key::End, Key::Home, Key::ArrowRight] {
-            events.push(key(k, true, true));
-            events.push(key(k, true, false));
+        for (k, d) in [(Key::Insert, 0), (Key::End, 1), (Key::Home, 7), (Key::ArrowRight, 6)] {
+            events.push(keypad_key(k, d, true, true));
+            events.push(keypad_key(k, d, true, false));
         }
+        events.push(Event::Text("°".into()));
         events.push(key(Key::Home, false, true));
         c.drain(&mut events);
-        assert_eq!(events, vec![key(Key::Home, false, true)]);
+        assert_eq!(events, vec![Event::Text("°".into()), key(Key::Home, false, true)]);
     }
 
     #[test]
@@ -212,10 +252,16 @@ mod tests {
         // 0234 uses Insert, Down, Page Down and Left.
         alt_code_numlock_off(&mut c, "0151", 0x2014);
         alt_code_numlock_off(&mut c, "0234", 0xEA);
-        let mut events =
-            vec![key(Key::Num5, true, true), key(Key::ArrowDown, true, true), key(Key::PageDown, true, true), key(Key::ArrowLeft, true, true)];
+        let mut events = vec![
+            keypad_key(Key::Num5, 5, true, true),
+            Event::Text("—".into()),
+            keypad_key(Key::ArrowDown, 2, true, true),
+            keypad_key(Key::PageDown, 3, true, true),
+            keypad_key(Key::ArrowLeft, 4, true, true),
+            Event::Text("ê".into()),
+        ];
         c.drain(&mut events);
-        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(events, vec![Event::Text("—".into()), Event::Text("ê".into())]);
     }
 
     #[test]
@@ -228,7 +274,8 @@ mod tests {
         c.message(WM_SYSKEYDOWN, NUMLOCK_OFF_KEYS[7], EXTENDED_KEY);
         c.message(WM_SYSKEYUP, NUMLOCK_OFF_KEYS[7], EXTENDED_KEY);
         c.message(WM_KEYUP, ALT, 0);
-        let mut events = vec![key(Key::End, true, true), key(Key::End, true, false), key(Key::Home, true, true), key(Key::Home, true, false)];
+        let mut events =
+            vec![keypad_key(Key::End, 1, true, true), keypad_key(Key::End, 1, true, false), key(Key::Home, true, true), key(Key::Home, true, false)];
         c.drain(&mut events);
         assert_eq!(events, vec![key(Key::Home, true, true), key(Key::Home, true, false)]);
     }
