@@ -440,6 +440,19 @@ fn match_gives_the_others_the_key_objects_size() {
 }
 
 #[test]
+fn match_keeps_the_proportion_of_a_very_thin_target() {
+    let b = Rect::new(0.0, 0.0, 1e-10, 1.0);
+    let [w, h] = super::match_goal("width", (1.0, 5.0), b);
+    assert_eq!(w, 1.0);
+    assert!((h - 1e10).abs() <= 1.0, "{h}");
+    let [w, h] = super::match_goal("height", (5.0, 1.0), Rect::new(0.0, 0.0, 1.0, 1e-10));
+    assert!((w - 1e10).abs() <= 1.0, "{w}");
+    assert_eq!(h, 1.0);
+    // A target with no width keeps its height.
+    assert_eq!(super::match_goal("width", (1.0, 5.0), Rect::new(0.0, 0.0, 0.0, 3.0)), [1.0, 3.0]);
+}
+
+#[test]
 fn match_takes_the_top_or_the_bottom_object_without_a_key() {
     let mut s = session();
     let (a, b, c) = three(&mut s);
@@ -638,6 +651,44 @@ fn replays_the_stroke_scaling_it_ran_with(cmd: &str, p: Value) {
     assert!((weight(&s) - 4.0).abs() < 1e-9, "{cmd} replayed: {}", weight(&s));
 }
 
+/// Running `cmd` with Scale Corners on doubles the 2 pt corner radius of a 10 pt rounded square,
+/// and replaying its journal entry after the preference is turned off scales the corners the same way.
+fn replays_the_corner_scaling_it_ran_with(cmd: &str, p: Value) {
+    let mut s = session();
+    let a = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "radius": 2})).unwrap()["id"].as_u64().unwrap());
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    let radius = |s: &Session| match s.doc().unwrap().doc.node(a).unwrap().live_shape() {
+        Some(vectorcraft_doc::LiveShape::Rectangle { radii, xf, .. }) => radii[0] * xf.as_coeffs()[0],
+        _ => panic!("not a live rectangle"),
+    };
+    select(&mut s, &[a, b]);
+    s.execute("prefs.set", &json!({"key": "scaleCorners", "value": true})).unwrap();
+    s.execute(cmd, &p).unwrap();
+    assert!((radius(&s) - 4.0).abs() < 1e-9, "{cmd}: {}", radius(&s));
+    let (id, q) = s.journal.last().unwrap().clone();
+    assert_eq!(id, cmd);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("prefs.set", &json!({"key": "scaleCorners", "value": false})).unwrap();
+    select(&mut s, &[a, b]);
+    s.replay(&id, &q).unwrap();
+    assert!((radius(&s) - 4.0).abs() < 1e-9, "{cmd} replayed: {}", radius(&s));
+}
+
+#[test]
+fn match_replays_with_the_corner_scaling_it_ran_with() {
+    replays_the_corner_scaling_it_ran_with("addon.arrange.match", json!({"size": "both"}));
+}
+
+#[test]
+fn set_size_of_each_replays_with_the_corner_scaling_it_ran_with() {
+    replays_the_corner_scaling_it_ran_with("addon.arrange.size", json!({"width": 20, "height": 20}));
+}
+
+#[test]
+fn swap_replays_with_the_corner_scaling_it_ran_with() {
+    replays_the_corner_scaling_it_ran_with("addon.arrange.swap", json!({"size": true}));
+}
+
 #[test]
 fn match_stacking_leaves_a_clipping_path_in_place() {
     let mut s = session();
@@ -662,6 +713,16 @@ fn match_size_refuses_a_target_with_no_width() {
     // Its height can still take the source's.
     s.execute("addon.arrange.match", &json!({"size": "height"})).unwrap();
     assert!((bounds(&s, line).height() - 20.0).abs() < 1e-6, "{:?}", bounds(&s, line));
+}
+
+#[test]
+fn match_size_refuses_a_target_with_no_width_for_a_narrow_tall_source() {
+    let mut s = session();
+    let line = NodeId(s.execute("shape.line", &json!({"x1": 0, "y1": 0, "x2": 0, "y2": 50})).unwrap()["id"].as_u64().unwrap());
+    let b = rect(&mut s, 100.0, 0.0, 0.05, 100000.0);
+    select(&mut s, &[line, b]);
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    refuses(&mut s, "addon.arrange.match", &[json!({"size": "both"})]);
 }
 
 #[test]
@@ -763,6 +824,169 @@ fn set_size_of_each_replays_with_the_stroke_scaling_it_ran_with() {
 #[test]
 fn swap_replays_with_the_stroke_scaling_it_ran_with() {
     replays_the_stroke_scaling_it_ran_with("addon.arrange.swap", json!({"size": true}));
+}
+
+/// Running `cmd` with Scale Corners on scales the 2 pt corners of two rounded squares with them,
+/// and replaying its journal entry after the preference is turned off scales them the same way.
+fn replays_the_corner_shapes_it_ran_with(cmd: &str, p: Value) {
+    let mut s = session();
+    let square = |s: &mut Session, x: f64, w: f64| {
+        NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": w, "height": w, "radius": 2})).unwrap()["id"].as_u64().unwrap())
+    };
+    let a = square(&mut s, 0.0, 10.0);
+    let b = square(&mut s, 100.0, 20.0);
+    let shapes = |s: &Session| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.walk(|n| out.push(format!("{:?}", n.kind)));
+        out.sort();
+        out
+    };
+    s.execute("prefs.set", &json!({"key": "scaleCorners", "value": true})).unwrap();
+    select(&mut s, &[a, b]);
+    s.execute(cmd, &p).unwrap();
+    let ran = shapes(&s);
+    let (id, q) = s.journal.last().unwrap().clone();
+    assert_eq!(id, cmd);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("prefs.set", &json!({"key": "scaleCorners", "value": false})).unwrap();
+    select(&mut s, &[a, b]);
+    s.replay(&id, &q).unwrap();
+    assert_eq!(shapes(&s), ran, "{cmd} replayed with other corners");
+}
+
+#[test]
+fn match_replays_two_rounded_squares_with_the_corners_it_ran_with() {
+    replays_the_corner_shapes_it_ran_with("addon.arrange.match", json!({"size": "both"}));
+}
+
+#[test]
+fn set_size_of_each_replays_two_rounded_squares_with_the_corners_it_ran_with() {
+    replays_the_corner_shapes_it_ran_with("addon.arrange.size", json!({"width": 30, "height": 30}));
+}
+
+#[test]
+fn swap_replays_two_rounded_squares_with_the_corners_it_ran_with() {
+    replays_the_corner_shapes_it_ran_with("addon.arrange.swap", json!({"size": true}));
+}
+
+#[test]
+fn replace_replays_with_the_corner_scaling_it_ran_with() {
+    replays_the_corner_shapes_it_ran_with("addon.arrange.replace", json!({"fit": "bounds"}));
+}
+
+#[test]
+fn match_size_reaches_a_size_that_pixel_alignment_then_snaps() {
+    let mut s = session();
+    let target = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[target]);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    let source = rect(&mut s, 100.0, 0.0, 15.5, 15.5);
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "width"})).unwrap();
+    let b = bounds(&s, target);
+    assert!((b.width() - 15.5).abs() <= 1.0 && (b.height() - 15.5).abs() <= 1.0, "{b:?}");
+}
+
+#[test]
+fn match_size_fits_a_transform_copy_once_the_target_is_turned() {
+    for size in ["width", "both"] {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        let target = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "item": null, "params": {"moveH": 10, "copies": 1}})).unwrap();
+        let source = rect(&mut s, 100.0, 0.0, 30.0, 20.0);
+        s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+        let wanted = s.transform_box(&[source]).unwrap();
+        select(&mut s, &[target, source]);
+        s.execute("select.key", &json!({"id": source.0})).unwrap();
+        s.execute("addon.arrange.match", &json!({"size": size, "rotate": true, "scaleStrokes": false})).unwrap();
+        let measured = s.transform_box(&[target]).unwrap();
+        assert!((measured.angle - wanted.angle).abs() < 1e-6, "{size}: {measured:?}");
+        assert!((measured.rect.width() - wanted.rect.width()).abs() < 1e-6, "{size}: {measured:?} {wanted:?}");
+        if size == "both" {
+            assert!((measured.rect.height() - wanted.rect.height()).abs() < 1e-6, "{size}: {measured:?} {wanted:?}");
+        }
+    }
+}
+
+#[test]
+fn match_size_fits_a_turned_target_whose_copy_fills_the_height_before_the_turn() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let target = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "item": null, "params": {"moveV": 10, "copies": 1}})).unwrap();
+    let source = rect(&mut s, 100.0, 0.0, 20.0, 5.0);
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    let wanted = s.transform_box(&[source]).unwrap();
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "both", "rotate": true, "scaleStrokes": false})).unwrap();
+    let measured = s.transform_box(&[target]).unwrap();
+    assert!((measured.rect.width() - wanted.rect.width()).abs() < 1e-6, "{measured:?} {wanted:?}");
+    assert!((measured.rect.height() - wanted.rect.height()).abs() < 1e-6, "{measured:?} {wanted:?}");
+}
+
+#[test]
+fn match_size_keeps_the_center_of_a_turned_target_whose_copy_stays_on_the_page() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let target = rect(&mut s, 0.0, 0.0, 2000.0, 20.0);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "item": null, "params": {"moveH": 10, "copies": 1}})).unwrap();
+    let center = s.transform_box(&[target]).unwrap().center();
+    let source = rect(&mut s, 100.0, 100.0, 11.0, 20.0);
+    s.execute("object.rotate", &json!({"angle": 180})).unwrap();
+    let wanted = s.transform_box(&[source]).unwrap();
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "both", "rotate": true, "scaleStrokes": false})).unwrap();
+    let measured = s.transform_box(&[target]).unwrap();
+    assert!((measured.rect.width() - wanted.rect.width()).abs() < 1e-6, "{measured:?} {wanted:?}");
+    assert!((measured.rect.height() - wanted.rect.height()).abs() < 1e-6, "{measured:?} {wanted:?}");
+    assert!((measured.center() - center).hypot() < 1e-6, "{measured:?} {center:?}");
+}
+
+#[test]
+fn match_size_refuses_a_width_below_a_fixed_transform_copy() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let target = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "item": null, "params": {"moveH": 100000.05, "copies": 1}})).unwrap();
+    let before = s.transform_box(&[target]).unwrap();
+    assert!((before.rect.width() - 100020.05).abs() < 1e-6, "{before:?}");
+    let source = rect(&mut s, 0.0, 100.0, 100000.0, 20.0);
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    let out = s.execute("addon.arrange.match", &json!({"size": "both", "scaleStrokes": false}));
+    assert!(out.is_err(), "{out:?} {:?}", s.transform_box(&[target]));
+}
+
+#[test]
+fn match_size_refuses_dimensions_a_fixed_rotated_copy_cannot_reach_together() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let target = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    s.execute(
+        "effect.apply",
+        &json!({"effect": "distort.transform", "item": null, "params": {"rotate": 90, "reference": 4, "moveH": 99990.05, "copies": 1}}),
+    )
+    .unwrap();
+    let source = rect(&mut s, 0.0, 100.0, 100000.0, 20.0);
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    refuses(&mut s, "addon.arrange.match", &[json!({"size": "both", "scaleStrokes": false})]);
+}
+
+#[test]
+fn match_size_takes_a_huge_object_down_to_a_point() {
+    let mut s = session();
+    let target = rect(&mut s, 0.0, 0.0, 20000.0, 20000.0);
+    let source = rect(&mut s, 100.0, 0.0, 1.0, 1.0);
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "both"})).unwrap();
+    let b = bounds(&s, target);
+    assert!((b.width() - 1.0).abs() < 1e-6 && (b.height() - 1.0).abs() < 1e-6, "{b:?}");
 }
 
 #[test]

@@ -598,10 +598,17 @@ fn finish_pending_update(nightly: bool) {
 }
 
 fn main() -> std::process::ExitCode {
+    // A copy of this program started with `--dwg-worker` alone converts one DWG drawing and exits,
+    // before the launch profile, the logger or any window.
+    if let Some(code) = vectorcraft_engine::dwg::serve_if_asked() {
+        std::process::exit(code);
+    }
     // The launch profile first: a nightly build self-isolates or uses the Launcher's profile here,
     // before the update helper, the logger, fonts or any saved state, and `--version` is answered
     // here too.
     let Some(arguments) = prepare_launch() else { return std::process::ExitCode::SUCCESS };
+    // DWG drawings open through that copy, so a damaged file can't end this process.
+    vectorcraft_engine::dwg::use_own_worker();
     let nightly = launch_profile::current().is_nightly();
     #[cfg(windows)]
     finish_pending_update(nightly);

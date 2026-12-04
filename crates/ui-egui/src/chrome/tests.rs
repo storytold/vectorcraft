@@ -3194,6 +3194,36 @@ fn the_control_bar_opacity_drops_an_unfinished_value_when_the_selection_changes(
     assert_eq!((opacity(&bar, &a), opacity(&bar, &b)), (0.5, 0.01), "the typing gives the other object 1%, not 20+1");
 }
 
+/// File › Revert drops an unfinished Opacity expression in the Control bar, though the reverted document has the same
+/// object, with the same opacity, selected again before the next frame.
+#[test]
+fn the_control_bar_opacity_drops_an_unfinished_value_on_file_revert() {
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let a = app.run("shape.rectangle", json!({"x": 20, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
+    app.run("transparency.set", json!({"ids": [a], "opacity": 50})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("control-bar-opacity-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Opacity.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the rectangle as saved.
+    app.run("shape.rectangle", json!({"x": 200, "y": 50, "width": 40, "height": 40})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    bar.click_role("Opacity:", Role::SPIN_BUTTON);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.type_text("20+");
+    bar.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    bar.app().run("select.set", json!({"ids": [a]})).unwrap();
+    bar.type_text("1");
+    bar.key(Key::Enter, Modifiers::NONE);
+    let opacity = bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a.as_u64().unwrap())).unwrap().opacity;
+    assert_eq!(opacity, 0.01, "Revert drops the unfinished value: 1%, not 20+1");
+}
+
 /// With the Artboard tool in use, the Control bar shows the Align buttons after the artboard
 /// controls while it has room, and the Distribute buttons for two or more selected artboards with
 /// Align to Artboard and three or more with Align to Selection. A

@@ -224,6 +224,12 @@ fn help() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    // A copy of this program started with `--dwg-worker` alone converts one DWG drawing and exits.
+    if let Some(code) = vectorcraft_engine::dwg::serve_if_asked() {
+        std::process::exit(code);
+    }
+    // DWG drawings open through that copy, so a damaged file can't end this process.
+    vectorcraft_engine::dwg::use_own_worker();
     // Before the first render: the cores the process may run on.
     #[cfg(windows)]
     windows_cores::install();
@@ -668,6 +674,8 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         }
     }
     let [input, output] = <[&str; 2]>::try_from(files).map_err(|_| "thumbnail needs IN and OUT")?;
+    // A DWG worker ends by then too, so the exit below leaves no conversion running.
+    vectorcraft_engine::dwg::use_own_worker_for(THUMBNAIL_TIME);
     // The process ends when the time is up, wherever the work is: OUT is written whole or not at all.
     std::thread::spawn(|| {
         std::thread::sleep(THUMBNAIL_TIME);

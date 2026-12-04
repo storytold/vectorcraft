@@ -117,6 +117,7 @@ mod tracing;
 mod transform;
 mod variables;
 
+pub(super) use colors::of_color as color_data;
 #[cfg(test)]
 pub(crate) use paths::POINT_LOOKS;
 
@@ -1153,6 +1154,13 @@ fn app_coords(h: &Host, _: &[Data]) -> Answer {
 fn app_set_coords(h: &Host, a: &[Data]) -> Answer {
     h.dom.coords.set(coords_of(arg(a, 1))?);
     Ok(Data::Undefined)
+}
+
+/// `app.showColorPicker(color)`: the Color Picker on `color`, which must be an `RGBColor`,
+/// `CMYKColor`, `GrayColor` or `LabColor` ([`super::dialogs::show_color_picker`]).
+fn app_show_color_picker(h: &Host, a: &[Data]) -> Answer {
+    let color = colors::solid(arg(a, 1), "showColorPicker's color")?;
+    super::dialogs::show_color_picker(h, color)
 }
 
 /// A path as `getIsFileOpen` compares it. A Windows path (any path on Windows, or one that starts
@@ -3381,6 +3389,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("selection", property(l, app_selection, app_set_selection), typed("*")),
         ("coordinateSystem", property(l, app_coords, app_set_coords), typed("CoordinateSystem")),
         ("getIsFileOpen", method(l, app_is_open), returns("boolean", &[("filePath", "string")])),
+        ("showColorPicker", method(l, app_show_color_picker), returns("Color", &[("color", "Color")])),
         ("redraw", method(l, app_redraw), returns("undefined", &[])),
         ("selectTool", method(l, app_select_tool), returns("boolean", &[("toolName", "string")])),
         ("undo", method(l, app_undo), returns("undefined", &[])),

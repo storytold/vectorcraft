@@ -114,6 +114,8 @@ apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 
 [dev-dependencies]
+# DWG files for the `.dwg` open and place tests, written from DXF by craft-dwg.
+craft-dwg = { workspace = true }
 # JPEG XL files for the `.jxl` open and place tests.
 zune-jpegxl = { workspace = true }
 zune-core = { workspace = true }
