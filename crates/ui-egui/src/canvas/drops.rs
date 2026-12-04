@@ -10,6 +10,7 @@ use craft::ui::canvas::{ToolContext, ToolPointer};
 use craft::ui::contract::{
     Common, Component, Cx, DragPreview, DropMark, DropTarget, ListDrag, MeasureCx, OsFiles, Pointer as _, Props, Role, Show as _,
 };
+use craft::ui::runtime::{drag, env::Env};
 use craft::ui::style::{ComponentStyle, StyleCx};
 use egui::{Pos2, Rect, Response, Ui, Vec2};
 use serde_json::{Value, json};
@@ -294,11 +295,21 @@ pub(crate) fn released_on_pane(app: &VectorcraftApp, art: CarriedArt, at: Pos2, 
 /// Starts carrying the art of a Selection, Direct Selection or Group Selection move that left the canvas, handing it
 /// to the drag session. Moves of anchors or segments stay reshapes. `covered`: another window is over the canvas at the
 /// pointer. → whether a carry runs.
-pub(crate) fn carry_out(app: &mut VectorcraftApp, cx: &mut ToolContext<'_>, pointer: &ToolPointer, covered: bool) -> bool {
+pub(crate) fn carry_out(app: &VectorcraftApp, ctx: &egui::Context, cx: &ToolContext<'_>, pointer: &ToolPointer, covered: bool) -> bool {
     let Some(reverts) = app.session.active().map(|st| st.reverts) else { return false };
     let Some(art) = carried(app, cx, pointer, covered) else { return false };
-    let panel = PanelDrag::Art { document: art.document, reverts, ids: art.ids.clone() };
-    cx.start_drag_also(art, Arc::new(panel), DragPreview::None);
+    if drag::active::<CarriedArt>(ctx).is_none() {
+        // The press belongs to the tool; the carry belongs to the app and outlives switching document tabs.
+        let panel = PanelDrag::Art { document: art.document, reverts, ids: art.ids.clone() };
+        drag::start(
+            ctx,
+            egui::Id::unique("vectorcraft.carried-art"),
+            &Env::of_root(ctx).view(),
+            Arc::new(art),
+            vec![Arc::new(panel)],
+            DragPreview::None,
+        );
+    }
     true
 }
 

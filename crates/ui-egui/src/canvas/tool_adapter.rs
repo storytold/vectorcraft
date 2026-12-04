@@ -338,7 +338,7 @@ impl CanvasTool for SessionTool<'_> {
         }
         // Art carried off the canvas waits where it last moved; back on the canvas the move goes on.
         let covered = self.covered(pointer);
-        let carried = super::drops::carry_out(&mut self.app(), cx, pointer, covered);
+        let carried = super::drops::carry_out(&self.app(), &self.ctx, cx, pointer, covered);
         if !carried {
             // The moves of the pass that releases the press came before its release, with the keys held then.
             let ev = self.at_release(pointer, pointer_event(PointerKind::Drag, pointer, cx));
@@ -364,13 +364,14 @@ impl CanvasTool for SessionTool<'_> {
         let covered = self.covered(pointer);
         let carried = super::drops::carried(&self.app(), cx, pointer, covered);
         self.app().canvas.panes.released_from = carried.as_ref().map(|art| (art.document, art.revision));
-        let given_up = cx.over_drop_target() || carried.is_some();
+        let shared_drag = craft::ui::runtime::drag::active::<super::drops::CarriedArt>(&self.ctx).is_some();
+        let over_target = cx.over_drop_target() || (shared_drag && craft::ui::runtime::drag::mark(&self.ctx).is_some());
+        let given_up = over_target || carried.is_some();
         if given_up {
             // The art goes to the drop target, or nowhere off the canvas: the move is given up where it started.
             let _ = self.app().session.cancel_interaction();
         }
-        let shared_drag = self.app().ui_ctx.as_ref().is_some_and(|ctx| craft::ui::runtime::drag::active::<super::drops::CarriedArt>(ctx).is_some());
-        if let Some(art) = carried.filter(|_| !cx.over_drop_target() && !shared_drag) {
+        if let Some(art) = carried.filter(|_| !over_target && !shared_drag) {
             // This release reached the pane before the tool handed the carry to the shared runtime.
             let op = if up.mods.alt { DropOperation::Copy } else { DropOperation::Move };
             let mut app = self.app();
