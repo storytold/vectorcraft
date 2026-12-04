@@ -48,6 +48,69 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>
     out.textures_delta.clear();
 }
 
+/// A frame where the canvas does not run, as with a dialog or another tab in front.
+fn frame_without_canvas(ctx: &egui::Context, events: Vec<egui::Event>) {
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+    let mut out = ctx.run_ui(raw, |_| {});
+    out.textures_delta.clear();
+}
+
+fn space_key(pressed: bool) -> egui::Event {
+    egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+/// Space let go while the canvas is away for long enough that the shortcut board drops its queued release (two
+/// frames) ends the momentary Hand at the canvas's next pass, and Space still held across such frames keeps it. The
+/// Rectangle tool runs through the session's tool, and the Zoom tool through the framework's.
+#[test]
+fn space_let_go_while_the_canvas_is_away_ends_the_momentary_hand() {
+    for tool in ["rectangle", "zoom"] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool(tool);
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![space_key(true)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(view_tool_held(&app), "{tool}: Space down holds the Hand");
+        frame_without_canvas(&ctx, vec![]);
+        frame_without_canvas(&ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(view_tool_held(&app), "{tool}: Space still down keeps the Hand across frames without the canvas");
+        frame_without_canvas(&ctx, vec![space_key(false)]);
+        frame_without_canvas(&ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!view_tool_held(&app), "{tool}: Space let go while the canvas was away ends the Hand");
+    }
+}
+
+/// A momentary Hand whose key is down at another physical position than the one its shortcut names (another keyboard
+/// layout) stays held across passes while that key is down, and ends once it goes up while the canvas is away.
+#[test]
+fn a_momentary_hand_from_another_layout_position_lasts_while_its_key_is_down() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("rectangle");
+    let ctx = crate::testing::ui_context();
+    let key = |pressed| egui::Event::Key {
+        key: egui::Key::Space,
+        physical_key: Some(egui::Key::Backtick),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![key(true)]);
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    assert!(view_tool_held(&app), "the key still down keeps the Hand");
+    frame_without_canvas(&ctx, vec![key(false)]);
+    frame_without_canvas(&ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    assert!(!view_tool_held(&app), "the key let go while the canvas was away ends the Hand");
+}
+
 /// With the Live Paint Bucket and the pointer still, an Alt-only pass changes the cursor and back.
 #[test]
 fn bucket_modifier_only_hover_updates_the_visible_cursor() {
