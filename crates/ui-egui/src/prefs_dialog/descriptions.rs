@@ -346,12 +346,12 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "smoothBitmaps",
         "Smooths images unless Pixel Preview draws its own pixel raster and uses the setting below. \
-         When off, image pixels have hard edges except inside pattern fills.",
+         When off, image pixels have hard edges.",
     ),
     (
         "antiAliasedBitmaps",
         "Smooths images while Pixel Preview draws its own pixel raster; otherwise the setting above applies. \
-         When off, image pixels have hard edges except inside pattern fills.",
+         When off, image pixels have hard edges.",
     ),
     (
         "updateLinks",

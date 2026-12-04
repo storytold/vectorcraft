@@ -3195,6 +3195,51 @@ fn every_view_smooths_bitmaps_unless_turned_off() {
     assert!(smooth(&mut app), "on again");
 }
 
+/// File Handling › Display Bitmaps as Anti-aliased Images (#10712), in the canvas's pixels: a 2×2
+/// black and white checker zoomed far in shows only black and white with the setting off, and a
+/// ramp of greys between its squares with it on.
+#[test]
+fn a_zoomed_in_bitmap_shows_hard_pixels_with_smoothing_off() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    let img = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba(if (x + y) % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let data = vectorcraft_format::base64_encode(&png);
+    app.run("file.place", json!({"name": "checker.png", "dataBase64": data, "link": false, "at": [200, 150]})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let ctx = crate::testing::ui_context();
+    // How many pixels of the canvas's middle row, across the checker's top row, are neither its
+    // black nor its white.
+    let greys = |app: &mut VectorcraftApp| {
+        let (_, mut delta) = frame_output(app, &ctx);
+        let art = app.canvas.texture.as_ref().unwrap().id();
+        let (w, h, px) = delta
+            .set
+            .iter()
+            .find(|e| e.0.eq(&art))
+            .and_then(|e| e.1.last())
+            .map(|d| {
+                let egui::ImageData::Color(img) = &d.image;
+                (img.width(), img.height(), img.pixels.clone())
+            })
+            .expect("the art rendered");
+        delta.clear();
+        // The checker is centered in the view, 2 pt square at a zoom of 32: 64 pixels a side.
+        let (cx, y) = (w / 2, h / 2 - 16);
+        (cx - 28..cx + 28).filter(|x| (16..240).contains(&px[y * w + x].r())).count()
+    };
+    frame_output(&mut app, &ctx).1.clear(); // the first frame fits the view to the artboard
+    let view = app.view_mut().unwrap();
+    (view.zoom, view.center) = (32.0, Point::new(200.0, 150.0));
+    assert!(greys(&mut app) >= 8, "on by default: a ramp from black to white");
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": false})).unwrap();
+    assert_eq!(greys(&mut app), 0, "off: each pixel is black or white");
+}
+
 /// Appearance of Black › On Screen (#394): Display All Blacks Accurately (the default) shows
 /// pure CMYK black through the CMYK profile, a dark grey; Display All Blacks as Rich Black
 /// shows it as RGB black. A rich black shows the same either way.

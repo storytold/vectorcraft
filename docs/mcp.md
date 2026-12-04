@@ -10762,8 +10762,8 @@ desktop app): in View › Pixel Preview, on softens placed and embedded bitmaps;
 `smoothBitmaps` (Display Bitmaps as Anti-aliased Images, on by default): the same choice for the canvas unless
 Pixel Preview draws its own pixel raster, which requires a document pixel larger than a screen pixel and a region
 within the display's texture limit; off, placed and embedded bitmaps drawn larger than their pixels show each pixel
-as a hard-edged square. An image marked pixelated is never softened. Neither preference reaches images inside pattern
-tiles, which are drawn smoothed.
+as a hard-edged square. Both preferences also cover images inside pattern tiles and placed documents. An image marked
+pixelated is never softened.
 `pdfTextAs` (Preferences › File Handling › PDF Text, `text` by default; `text` or `outlines`): what the text of a PDF
 opened or placed embedded from the app becomes when the open or place gives no `textAs` (see `document.open`).
 `disableAutoAddDelete` (off by default): on, the Pen no longer adds or deletes an anchor when a click lands on a
