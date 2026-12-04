@@ -74,6 +74,9 @@ craft-image-codecs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+# Unpacks the interface language catalogs, which build.rs stores Brotli-compressed (src/i18n.rs).
+# Pure Rust, builds for wasm32, and already in Cargo.lock through craft-i18n.
+brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
 
 # Floating panels open in OS windows of their own on the desktop; on the web they stay in the page.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -110,10 +113,14 @@ vectorcraft-tools = { workspace = true, features = ["testing"] }
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 wat = { workspace = true }
+# Compresses bad catalogs for the i18n unpacking tests.
+brotli = { version = "9", default-features = false, features = ["std"] }
 
 [build-dependencies]
 serde_json = { workspace = true }
 toml = "1"
+# Compresses the interface language catalogs (src/i18n/*.tsv); already in Cargo.lock through craft-i18n.
+brotli = { version = "9", default-features = false, features = ["std"] }
 
 # The files of other crates that this crate's tests read, for CI's test selection.
 [package.metadata.craft]
