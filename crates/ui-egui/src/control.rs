@@ -1198,7 +1198,10 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlReques
         }
     };
     let Reply::Done(mut reply) = reply else { return reply };
-    hide_in_reply(app, &mut reply, &req.params, before);
+    // `agent.folders` names the request's own roots, which it may use whole.
+    if method != "agent.folders" {
+        hide_in_reply(app, &mut reply, &req.params, before);
+    }
     Reply::Done(reply)
 }
 
@@ -1398,6 +1401,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         }
         "engine.commands" => ok(all_commands(app)),
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),
+        // Each request runs confined to the window's automation roots ([`VectorcraftApp::run_control`]).
+        #[cfg(not(target_arch = "wasm32"))]
+        "agent.folders" => ok(crate::agents::folders(vectorcraft_engine::file_access::current().as_deref())),
         "ui.inspect" => ok(inspect(app, ctx)),
         "ui.docking" => ok(crate::panel_docking::inspect(app, ctx)),
         // A request that stops with a panic quoting the status text, after clearing the Color Guide's

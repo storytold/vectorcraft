@@ -133,3 +133,23 @@ fn prefs_agents_saves_and_agents_cannot_change_it() {
     assert!(file_access::confine(Some(&roots), || app.run("prefs.agents", json!({}))).is_ok());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// `agent.folders` answers with the roots the request runs inside: roots that grant nothing (a saved
+// folder the window can't use) list no folder.
+#[test]
+fn agent_folders_reports_the_roots_a_request_runs_inside() {
+    let base = folders("agent-folders");
+    let roots = AutomationRoots::new(&[&base.join("in")], &[&base.join("out")]).unwrap().unwrap();
+    let answer = super::folders(Some(&roots));
+    assert!(answer["read_folder"].as_str().is_some_and(|f| f.ends_with("in")), "{answer}");
+    assert!(answer["write_folder"].as_str().is_some_and(|f| f.ends_with("out")), "{answer}");
+    assert!(answer.get("read_folders").is_none(), "{answer}");
+    let two = AutomationRoots::new(&[&base.join("in"), &base.join("outside")], &[&base.join("out")]).unwrap().unwrap();
+    let answer = super::folders(Some(&two));
+    assert_eq!(answer["read_folders"].as_array().map(Vec::len), Some(2), "{answer}");
+    assert!(answer.get("write_folders").is_none(), "{answer}");
+    let none = super::folders(Some(&AutomationRoots::none()));
+    assert_eq!((&none["read_folder"], &none["write_folder"]), (&Value::Null, &Value::Null), "{none}");
+    assert_eq!(super::folders(None)["unrestricted"], true);
+    let _ = std::fs::remove_dir_all(&base);
+}

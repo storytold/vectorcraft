@@ -19,8 +19,13 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789a
 
 /// A stand-in for the window's control server holding `token`: it authenticates as the shared
 /// server does and answers every request with `{"window": true, "method"}`. The count is of the
-/// requests it got after authentication.
+/// requests it got after authentication. It doesn't know `agent.folders`, as a window from before it.
 fn fake_window(token: &'static str) -> (u16, Arc<AtomicUsize>) {
+    fake_window_with_folders(token, None)
+}
+
+/// [`fake_window`], answering `agent.folders` with `folders` when given.
+fn fake_window_with_folders(token: &'static str, folders: Option<Value>) -> (u16, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let served = Arc::new(AtomicUsize::new(0));
@@ -29,6 +34,7 @@ fn fake_window(token: &'static str) -> (u16, Arc<AtomicUsize>) {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             let count = count.clone();
+            let folders = folders.clone();
             std::thread::spawn(move || {
                 let mut writer = stream.try_clone().unwrap();
                 let mut handshake = ServerHandshake::new();
@@ -38,7 +44,11 @@ fn fake_window(token: &'static str) -> (u16, Arc<AtomicUsize>) {
                     let reply = if signed_in {
                         count.fetch_add(1, Ordering::SeqCst);
                         let req: Value = serde_json::from_str(&line).unwrap();
-                        json!({"id": req["id"], "ok": true, "result": {"window": true, "method": req["method"]}})
+                        match (&folders, req["method"] == FOLDERS_METHOD) {
+                            (Some(f), true) => json!({"id": req["id"], "ok": true, "result": f}),
+                            (None, true) => json!({"id": req["id"], "ok": false, "error": format!("unknown method `{FOLDERS_METHOD}`")}),
+                            _ => json!({"id": req["id"], "ok": true, "result": {"window": true, "method": req["method"]}}),
+                        }
                     } else {
                         let (reply, step) = handshake.reply(&line, token);
                         signed_in = matches!(step, AuthStep::Authenticated);
@@ -102,10 +112,23 @@ fn plain_mcp_reaches_the_window_while_agents_are_allowed() {
     let r = b.call("document.inspect", json!({})).unwrap();
     assert_eq!(r["window"], true, "{r}");
     assert!(served.load(Ordering::SeqCst) >= 1);
-    // The window's folders are the agent folders as the window opens them: the default one here.
+    // A window without `agent.folders`: the saved agent folders, the default one here.
     let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
     assert_eq!(folders["read_folder"], json!(dir.file("Agents").to_string_lossy()));
     assert_eq!(folders["write_folder"], folders["read_folder"]);
+}
+
+// `agent_folders` shows the folders the window enforces, not the saved ones: none here, as when a
+// saved folder can't be used and the window refuses every file.
+#[test]
+fn the_window_reports_the_folders_it_enforces() {
+    let dir = TempFolder::new("agents-window-enforced");
+    let (port, served) = fake_window_with_folders(TOKEN, Some(json!({"read_folder": null, "write_folder": null})));
+    publish(&dir, port);
+    let mut b = live(&dir, || true, settings_headless, dir.file("Agents"));
+    let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
+    assert_eq!(folders, json!({"read_folder": null, "write_folder": null}));
+    assert!(served.load(Ordering::SeqCst) >= 1);
 }
 
 // With agents off the app doesn't listen (its link is the gate), and plain `mcp` runs headless with
