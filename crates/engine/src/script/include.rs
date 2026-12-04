@@ -238,9 +238,10 @@ pub(crate) struct Files {
     entry_key: Option<String>,
 }
 
-/// A script at `path` runs with [`vectorcraft_js::Options::es2015`] when its file name ends in
-/// `.js` or `.mjs` (in any letter case); a `.jsx` script, any other file and a script given as text
-/// run as ECMAScript 5.1 with the ExtendScript extensions.
+/// A script at `path` runs with [`vectorcraft_js::Options::es2015`] and
+/// [`vectorcraft_js::Options::es2017`] when its file name ends in `.js` or `.mjs` (in any letter
+/// case); a `.jsx` script, any other file and a script given as text run as ECMAScript 5.1 with
+/// the ExtendScript extensions.
 pub(crate) fn es2015_script(path: Option<&str>) -> bool {
     path.and_then(|p| Path::new(p).extension()).is_some_and(|e| e.eq_ignore_ascii_case("js") || e.eq_ignore_ascii_case("mjs"))
 }
@@ -496,7 +497,7 @@ impl Files {
 
     /// The options a file of this run is parsed with, preprocessor lines aside.
     pub(crate) fn options(&self) -> Options {
-        Options { max_source_units: MAX_TOTAL_BYTES, es2015: self.es2015, e4x: true, ..Options::default() }
+        Options { max_source_units: MAX_TOTAL_BYTES, es2015: self.es2015, es2017: self.es2015, e4x: true, ..Options::default() }
     }
 
     /// The `JSINCLUDE` folders of this process: absolute folders separated by `;`.

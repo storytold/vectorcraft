@@ -4,6 +4,7 @@
 //! [`Document::node_mut`], which clones only the nodes on the path from the root to the edited node.
 //! Keeping the previous `Document` value around is therefore a cheap undo snapshot.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod appearance;
 pub mod assets;
@@ -142,7 +143,7 @@ pub use text::{
     TextObject, TextRun, TextStyleDef, TextWrap, VerticalAlign, WrapShape,
 };
 pub use text::{CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet};
-pub use trace::TraceView;
+pub use trace::{TraceMade, TraceView};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
 pub use vectorcraft_geom as geom;
