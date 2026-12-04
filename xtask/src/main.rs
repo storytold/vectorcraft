@@ -9,6 +9,7 @@ mod brands;
 mod bundle;
 mod cache_units;
 mod cursors;
+mod doc_tests;
 mod grant_sites;
 mod ico;
 mod layers;
@@ -200,7 +201,8 @@ pub fn metadata() -> Result<serde_json::Value, String> {
 }
 
 fn cmd_layers() -> Result<(), String> {
-    let crates = layers::from_metadata(&metadata()?)?;
+    let meta = metadata()?;
+    let crates = layers::from_metadata(&meta)?;
     println!("Dependency layering (plan/architecture.md §3)\n");
     println!("{:<28} {:<14} workspace deps", "crate", "layer");
     for c in &crates {
@@ -219,17 +221,18 @@ fn cmd_layers() -> Result<(), String> {
             .collect();
         println!("{:<28} {:<14} {}", c.name, layers::describe(layers::classify(&c.name)), ws.join(", "));
     }
-    let violations = layers::check(&crates);
+    let mut violations: Vec<String> = layers::check(&crates).iter().map(ToString::to_string).collect();
+    violations.extend(doc_tests::check(&meta)?);
     println!();
     if violations.is_empty() {
-        println!("OK: {} crates, no layering violations.", crates.len());
+        println!("OK: {} crates, no layering violations, and every library's doc tests deny unsafe code.", crates.len());
         Ok(())
     } else {
         println!("{} violation(s):", violations.len());
         for v in &violations {
             println!("  - {v}");
         }
-        Err(format!("{} layering violation(s)", violations.len()))
+        Err(format!("{} violation(s)", violations.len()))
     }
 }
 

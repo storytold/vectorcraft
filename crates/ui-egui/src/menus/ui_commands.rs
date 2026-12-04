@@ -263,6 +263,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle drawing the gaps of the selected Live Paint groups (those livePaint.info lists) in each group's Gap Preview Color while edges show → true when on",
     ),
     (
+        "view.curvatureComb",
+        "Show Curvature Comb",
+        "",
+        "{} toggle drawing the curvature comb of the selected paths and compound paths while edges show: 16 teeth per segment along the normal, on the outer side of the bend, each as long as the curvature there (a radius of 100 screen points gives a 20-point tooth at any zoom), with a line through their tips in the layer color; about 20,000 teeth at most, fewer per segment on a large selection; a view setting, not saved in the document and not an undo step → true when on",
+    ),
+    (
         "type.hiddenCharacters",
         "Show Hidden Characters",
         "Cmd+Alt+I",
@@ -1592,7 +1598,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.hyphenation",
         "Hyphenation…",
         "",
-        "{} open Hyphenation (the Paragraph panel menu's Hyphenation…) on the paragraphs the Paragraph panel acts on, filled in with the values it shows (dialog `hyphenation`: hyphenate, wordsLongerThan 1..25, afterFirst 1..15, beforeLast 1..15, hyphenLimit 0..25 (0: no limit), hyphenationZone (pt), hyphenateCapitalized): OK runs text.setFormat with the values that changed, as one undo step; an error with no type selected",
+        "{} open Hyphenation (the Paragraph panel menu's Hyphenation…) on the paragraphs the Paragraph panel acts on, filled in with the values it shows (dialog `hyphenation`: hyphenate, wordsLongerThan 1..25, afterFirst 1..15, beforeLast 1..15, hyphenLimit 0..25 (0: no limit), hyphenationZone (pt), hyphenateCapitalized; the fields after hyphenate take input only while it is true, and hyphenationZone, which only a single-line composer uses, never while every paragraph uses another composer): OK runs text.setFormat with the values that changed, as one undo step; an error with no type selected",
     ),
     (
         "ui.tateChuYokoSettings",

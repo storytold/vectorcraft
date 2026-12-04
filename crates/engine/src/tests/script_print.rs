@@ -622,6 +622,94 @@ fn assigned_job_and_scale_options_apply_over_the_saved_settings() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Each option group prints the PostScript `file.print` writes for the settings it maps to, and
+/// each of those settings changes the file.
+#[test]
+fn option_groups_print_what_their_settings_print() {
+    let base = folder("groups");
+    let mut s = session(&base);
+    // A red rectangle whose fill overprints, printed through a CMYK printer profile: the intent
+    // decides its inks and the overprint option whether it keeps overprinting.
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("attributes.set", &json!({"overprintFill": true})).unwrap();
+    let profile = vectorcraft_color::cms::GENERIC_CMYK;
+    let saved =
+        json!({"media": "letter", "autoRotate": false, "orientation": "portrait", "artboards": "range", "range": "1", "color": {"profile": profile}});
+    s.execute("print.setup", &json!({"settings": saved})).unwrap();
+    let dir = data_folder(&mut s, &base);
+    // The jobs print to PostScript, whose only line that depends on the clock is its
+    // `%%CreationDate` comment.
+    let undated = |path: &Path| {
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.starts_with("%!PS"), "{}: {}", path.display(), &text[..text.len().min(40)]);
+        text.lines().filter(|l| !l.starts_with("%%CreationDate:")).collect::<Vec<_>>().join("\n")
+    };
+    s.execute("file.print", &json!({"format": "postscript", "path": dir.join("plain.ps").to_string_lossy()})).unwrap();
+    let plain = undated(&dir.join("plain.ps"));
+    let mut wrong = Vec::new();
+    let cases = [
+        ("o.flattenerOptions.overprint = PDFOverprint.DISCARDPDFOVERPRINT;", json!({"advanced": {"overprints": "discard"}})),
+        (
+            "o.pageMarksOptions.pageMarksType = PageMarksTypes.Japanese; o.pageMarksOptions.trimMarks = true;",
+            json!({"marks": {"kind": "japanese", "trim": true}}),
+        ),
+        ("o.coordinateOptions.orientation = PrintOrientation.LANDSCAPE;", json!({"autoRotate": false, "orientation": "landscape"})),
+        ("o.colorSeparationOptions.colorSeparationMode = PrintColorSeparationMode.HOSTBASEDSEPARATION;", json!({"output": {"mode": "separations"}})),
+        (
+            "var m = o.pageMarksOptions; m.trimMarks = true; m.registrationMarks = true; m.trimMarksWeight = 1;",
+            json!({"marks": {"trim": true, "registration": true, "weight": 1.0}}),
+        ),
+        ("o.paperOptions.width = 400; o.paperOptions.height = 300;", json!({"media": "custom", "width": 400.0, "height": 300.0})),
+        ("o.paperOptions.transverse = true;", json!({"transverse": true})),
+        ("o.coordinateOptions.emulsion = true;", json!({"output": {"emulsion": "down"}})),
+        ("o.postScriptOptions.negativePrinting = true;", json!({"output": {"image": "negative"}})),
+        ("o.coordinateOptions.position = PrintPosition.TRANSLATETOPLEFT;", json!({"placement": {"origin": "topLeft"}})),
+    ];
+    for (i, (body, settings)) in cases.iter().enumerate() {
+        let [want, got] = ["want", "got"].map(|name| dir.join(format!("{name}{i}.ps")));
+        s.execute("file.print", &json!({"format": "postscript", "settings": settings, "path": want.to_string_lossy()})).unwrap();
+        logged(
+            &mut s,
+            &base,
+            &format!(
+                "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({}); {body} app.activeDocument.print(o);",
+                quoted(&got)
+            ),
+        );
+        let want = undated(&want);
+        if want == plain {
+            wrong.push(format!("{i}: {settings} does not change the printed file"));
+        }
+        if undated(&got) != want {
+            wrong.push(format!("{i}: {body} does not print as {settings}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let page_count = |path: &Path| undated(path).lines().filter(|l| l.starts_with("%%Page:")).count();
+    assert!(page_count(&dir.join("want3.ps")) > page_count(&dir.join("plain.ps")), "a page for each ink");
+    // PostScript leaves the printer profile out, so the intent is compared in PDF, by the art the
+    // printed file opens as, which leaves out the file's date.
+    let art = |name: &str| {
+        let doc = vectorcraft_pdf::import(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+        serde_json::to_string(&doc.layers).unwrap()
+    };
+    let perceptual = json!({"color": {"intent": "perceptual"}});
+    s.execute("file.print", &json!({"path": dir.join("plain.pdf").to_string_lossy()})).unwrap();
+    s.execute("file.print", &json!({"settings": perceptual, "path": dir.join("want.pdf").to_string_lossy()})).unwrap();
+    logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({});\n\
+             o.colorManagementOptions.intent = PrintColorIntent.PERCEPTUALINTENT; app.activeDocument.print(o);",
+            quoted(&dir.join("got.pdf"))
+        ),
+    );
+    assert!(art("want.pdf") != art("plain.pdf"), "the intent changes the inks");
+    assert_eq!(art("got.pdf"), art("want.pdf"), "PrintColorIntent.PERCEPTUALINTENT prints as {perceptual}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// The format follows the name `jobOptions.file` gives, not the extension of the file a link in the
 /// granted folder leads to.
 #[cfg(unix)]

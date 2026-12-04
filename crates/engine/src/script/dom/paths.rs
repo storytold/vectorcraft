@@ -342,7 +342,12 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
     let subpaths: Vec<Value> =
         subs.iter().map(|sp| json!({"anchors": sp.anchors.iter().map(anchor_json).collect::<Vec<_>>(), "closed": sp.closed})).collect();
     super::atomically(h, |h| {
+        // The anchors and segments the new points no longer have leave the selection before the
+        // points are written. The undo step of the edit keeps the selection from before that, so
+        // undoing it selects them again.
+        let mut kept = None;
         if let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid) {
+            kept = Some(st.selection.clone());
             let selection = &mut st.selection;
             if let Some(anchors) = selection.anchors.get_mut(&item.id) {
                 anchors.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.anchors.len()));
@@ -361,8 +366,24 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
             {
                 selection.remove(item.id);
             }
+            if kept.as_ref().is_some_and(|before| *before == st.selection) {
+                kept = None;
+            }
         }
-        edit_item(h, item, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))
+        // The document as the edit's step keeps it, read after the switch to it, which can measure
+        // its type again.
+        let doc = super::edit_item_with(h, item, |h| {
+            let doc = h.session.borrow().active().map(|st| st.doc.clone());
+            super::command(h, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))?;
+            Ok(doc)
+        })?;
+        if let Some((doc, selection)) = doc.zip(kept)
+            && let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid)
+            && let Some(step) = st.history.undo.last_mut().filter(|step| Arc::ptr_eq(&step.doc, &doc))
+        {
+            step.selection = Arc::new(selection);
+        }
+        Ok(())
     })?;
     Ok(())
 }
@@ -538,23 +559,92 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
 
 /// `pathItems.removeAll()`: deletes every path of the document in one command. A hidden or locked
 /// path, one in a hidden or locked layer or group, or one on a locked artboard stops it before
-/// anything is deleted, as `PageItems.removeAll()` does.
+/// anything is deleted, as `PageItems.removeAll()` does. So does the clipping path of a group or
+/// layer that keeps other objects, or a compound path or group that clips one and would be left
+/// with no visible path or visible type that lays out glyphs to clip by.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     if super::layers::is_scoped(a, "PathItems") {
         return super::layers::scoped_remove_all(h, a);
     }
     let doc = items_doc(h, a)?;
-    let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, masks) = with_doc(h, doc, |_, st| {
         let ids = path_items(h, st)?;
+        let d = &st.doc;
         if h.session.borrow().menu.guides_locked
-            && let Some(id) = ids.iter().find(|id| st.doc.node(**id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: true, .. })))
+            && let Some(id) = ids.iter().find(|id| d.node(**id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: true, .. })))
         {
             return Err(HostError::Error(format!("Cannot edit PathItem {}: guides are locked", id.0)));
         }
-        let refused: Vec<u64> = ids.iter().filter(|i| !editable(&st.doc, **i)).map(|i| i.0).take(20).collect();
-        let locks = st.doc.locked_artboards();
+        let refused: Vec<u64> = ids.iter().filter(|i| !editable(d, **i)).map(|i| i.0).take(20).collect();
+        let locks = d.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        Ok::<_, HostError>((ids, refused, on_locked))
+        let mut next: Vec<_> = d.layers.iter().collect();
+        let mut nodes = Vec::new();
+        while let Some(n) = next.pop() {
+            nodes.push(n);
+            next.extend(n.children().into_iter().flatten());
+        }
+        let mut going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        let mut affected: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        for n in nodes.iter().rev() {
+            if n.children().into_iter().flatten().any(|k| affected.contains(&k.id)) {
+                affected.insert(n.id);
+            }
+        }
+        // Type is laid out only inside a mask that loses a path; no other outline decides a refusal.
+        let mut in_mask = std::collections::HashSet::new();
+        for n in &nodes {
+            if n.clips()
+                && let Some(mask) = n.children().and_then(|k| k.first())
+                && affected.contains(&mask.id)
+            {
+                let mut stack = vec![mask];
+                while let Some(m) = stack.pop() {
+                    if in_mask.insert(m.id) {
+                        stack.extend(m.children().into_iter().flatten());
+                    }
+                }
+            }
+        }
+        let mut geometry = std::collections::HashSet::new();
+        let mut masks = Vec::new();
+        for n in nodes.into_iter().rev() {
+            let kids = n.children().map_or(&[][..], Vec::as_slice);
+            // Clear removes compound paths emptied of direct members, but keeps empty groups.
+            if matches!(n.kind, NodeKind::Compound { .. })
+                && !kids.is_empty()
+                && kids.iter().all(|k| matches!(k.kind, NodeKind::Path { .. }) && going.contains(&k.id))
+            {
+                going.insert(n.id);
+            }
+            // A clip outline takes in visible paths and the glyphs of visible type, as
+            // `push_clip_shapes` does; type that lays out no glyphs (blank, or overset) gives no
+            // outline. A list marker is a glyph too, so whitespace-only type is laid out as well.
+            let shape = n.visible
+                && match &n.kind {
+                    NodeKind::Path { .. } => true,
+                    NodeKind::Text(t) => {
+                        in_mask.contains(&n.id) && !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).to_bezpath().elements().is_empty()
+                    }
+                    _ => false,
+                };
+            // A clipping group's outline is its first member's alone.
+            let inner =
+                if n.clips() { kids.first().is_some_and(|k| geometry.contains(&k.id)) } else { kids.iter().any(|k| geometry.contains(&k.id)) };
+            if n.visible && ((shape && !going.contains(&n.id)) || inner) {
+                geometry.insert(n.id);
+            }
+            if n.clips()
+                && let Some(mask) = kids.first()
+                && affected.contains(&mask.id)
+                && !geometry.contains(&mask.id)
+                && kids.iter().skip(1).any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
+                && masks.len() < 20
+            {
+                masks.push(mask.id.0);
+            }
+        }
+        Ok::<_, HostError>((ids, refused, on_locked, masks))
     })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -563,6 +653,12 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     if !on_locked.is_empty() {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
+    }
+    if !masks.is_empty() {
+        let list = masks.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        return Err(HostError::Error(format!(
+            "cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}"
+        )));
     }
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
@@ -1389,7 +1485,8 @@ fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
 /// [`see_points`] for each path whose points the run has read, after each command, so that a
 /// change that a later command reverses still makes the points stale. Paths under the object that
 /// the object model is changing ([`super::State`]), or that object itself, take the change as the
-/// object model's own, and their points stay valid. A document that is the one the run last looked
+/// object model's own, and their points stay valid; the other Global Edit members, which take the
+/// object model's edit too, are looked at as well. A document that is the one the run last looked
 /// at is skipped, as are its paths. The look is charged by the objects it looks at.
 pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostError> {
     let (keys, looked_at): (Vec<(u64, u64)>, u64) = {
@@ -1399,7 +1496,8 @@ pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostErr
         let mut keys = Vec::new();
         let mut looked_at = 0u64;
         docs.retain(|uid, before| {
-            let after = s.documents().iter().find(|d| d.uid == *uid).map(|st| &st.doc);
+            let state = s.documents().iter().find(|d| d.uid == *uid);
+            let after = state.map(|st| &st.doc);
             if after.is_some_and(|after| Arc::ptr_eq(before, after)) {
                 return true;
             }
@@ -1409,16 +1507,28 @@ pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostErr
                 return false;
             }
             // Editing a path in an Objects on Path group can move the other paths in the group, so
-            // the outermost such group is looked at in place of the path.
+            // the outermost such group is looked at in place of the path. While Global Edit is on,
+            // an edit of the selected member (also one made by moving a group that holds it) is
+            // given to the other members, so each of them, or the outermost Objects on Path group
+            // holding it, is looked at too. Subtrees the command left as they were are skipped.
             // Each node is paired with the node of the same id under the same parent now, so that no
             // node is searched for through the whole document.
             let mut todo: Vec<_> = match h.dom.editing.get().filter(|item| item.doc.uid == *uid) {
                 Some(item) => {
-                    let group = before
-                        .ancestry(item.id)
-                        .and_then(|a| a.into_iter().find(|g| before.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)));
-                    let id = group.unwrap_or(item.id);
-                    node_arc(before, id).map(|n| (n, after.and_then(|d| node_arc(d, id)))).into_iter().collect()
+                    let root = |id: NodeId| {
+                        before
+                            .ancestry(id)
+                            .and_then(|a| a.into_iter().find(|g| before.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)))
+                            .unwrap_or(id)
+                    };
+                    let members = state.and_then(|st| st.global_edit.as_ref()).map(|ge| ge.members.iter().map(|(id, _)| *id)).into_iter().flatten();
+                    let mut roots = std::collections::HashSet::new();
+                    std::iter::once(item.id)
+                        .chain(members)
+                        .map(root)
+                        .filter(|id| roots.insert(*id))
+                        .filter_map(|id| node_arc(before, id).map(|n| (n, after.and_then(|d| node_arc(d, id)))))
+                        .collect()
                 }
                 None => paired(&before.layers, after.map(|d| &d.layers), &mut looked_at),
             };
@@ -1460,6 +1570,8 @@ pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostErr
                 false
             }
         });
+        keys.sort_unstable();
+        keys.dedup();
         (keys, looked_at)
     };
     if looked_at > 0 {
@@ -2050,6 +2162,46 @@ mod tests {
             .unwrap();
         assert_eq!(out["log"], json!([2]));
         LOCATE_STEPS.with(|steps| assert!(steps.get() <= 512, "subpath visits: {}", steps.get()));
+    }
+
+    #[test]
+    fn undoing_a_point_write_selects_the_anchors_it_removed_again() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 3]]})).unwrap();
+        let source = "var p = app.activeDocument.pathItems[0]; p.setEntirePath([[0, 0], [10, 0], [10, 10]]); \
+                      vc.log(p.selectedPathPoints.length); app.undo();";
+        let out = s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+        assert_eq!(out["log"], json!([1]));
+        let id = NodeId(id.as_u64().unwrap());
+        let anchors: Vec<(usize, usize)> = s.active().unwrap().selection.anchors.get(&id).map(|a| a.iter().copied().collect()).unwrap_or_default();
+        assert_eq!(anchors, vec![(0, 1), (0, 3)], "the undo puts back the selection the write changed");
+    }
+
+    #[test]
+    fn undoing_a_point_write_in_a_background_document_selects_its_anchors_again() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let text = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Text"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 3]]})).unwrap();
+        let uid = s.active().unwrap().uid;
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let st = s.document_mut(uid).unwrap();
+        let NodeKind::Text(t) = &mut Arc::make_mut(&mut st.doc).node_mut(NodeId(text)).unwrap().kind else { panic!("not a text object") };
+        t.cached_bounds = None;
+        let before_activation = st.doc.clone();
+        let source = "var d; for (var i = 0; i < app.documents.length; i++) { if (app.documents[i].pathItems.length) d = app.documents[i]; } \
+                      d.pathItems[0].setEntirePath([[0, 0], [10, 0], [10, 10]]); app.activeDocument = d; app.undo();";
+        s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+        let id = NodeId(id.as_u64().unwrap());
+        let st = s.documents().iter().find(|d| d.uid == uid).unwrap();
+        assert!(!Arc::ptr_eq(&st.doc, &before_activation));
+        assert!(matches!(&st.doc.node(NodeId(text)).unwrap().kind, NodeKind::Text(t) if t.cached_bounds.is_some()));
+        assert_eq!(st.doc.node(id).and_then(|n| n.path_data()).map(|pd| pd.subpaths[0].anchors.len()), Some(4));
+        let anchors: Vec<(usize, usize)> = st.selection.anchors.get(&id).map(|a| a.iter().copied().collect()).unwrap_or_default();
+        assert_eq!(anchors, vec![(0, 1), (0, 3)], "the undo puts back the selection the write changed");
     }
 
     #[test]

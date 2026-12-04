@@ -1210,12 +1210,29 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
                 vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
                 let region = doc.artboards.get(b).ok_or_else(|| bad(C, format!("no artboard {}", b + 1)))?.rect;
                 // `width` or `height`: each file gets the scale that makes its region that size.
-                if let Some(size) = size {
-                    settings.ppi = clamped_ppi(72.0 * size.scale_for(C, region)?);
+                let requested_scale = size.map(|size| size.scale_for(C, region)).transpose()?;
+                if let Some(scale) = requested_scale {
+                    settings.ppi = clamped_ppi(72.0 * scale);
                 }
                 let scale = settings.scale();
                 check_format_size(f, region.width() * scale, region.height() * scale)?;
-                vectorcraft_render::raster_size(region, scale).map_err(|e| bad(C, e))?;
+                let (width, height) = vectorcraft_render::raster_size(region, scale).map_err(|e| bad(C, e))?;
+                if let Some(requested_scale) = requested_scale.filter(|scale| !(0.01..=64.0).contains(scale)) {
+                    let dimension = match size {
+                        Some(ScreenSize::Width(requested)) => Some(("width", requested, width, "wide")),
+                        Some(ScreenSize::Height(requested)) => Some(("height", requested, height, "high")),
+                        _ => None,
+                    };
+                    if let Some((axis, requested, written, direction)) = dimension
+                        && f64::from(written) != requested
+                    {
+                        let limit = if requested_scale > 64.0 { "more than 64" } else { "less than 0.01" };
+                        enc.add_setting_notes([format!(
+                            "{axis} {requested} px needs {limit} pixels per point: artboard {} was written {written} px {direction}",
+                            b + 1
+                        )]);
+                    }
+                }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
                 let bytes = renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?;
                 // File Info as PNG text chunks.

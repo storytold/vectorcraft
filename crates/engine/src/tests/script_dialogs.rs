@@ -200,6 +200,30 @@ fn prompt_cancel_returns_null() {
     assert_eq!(pump(&mut s).unwrap().unwrap()["log"], json!([true]));
 }
 
+/// A prompt's answer that the engine's nearly full heap cannot hold ends the run, and the report
+/// lists the prompt with the answer `"error"`, not the text that did not reach the script.
+#[test]
+fn a_prompt_answer_that_cannot_reach_the_script_is_listed_as_an_error() {
+    use crate::script::TEST_ENGINE_HEAP;
+    TEST_ENGINE_HEAP.with(|h| h.set(Some(8 << 20)));
+    let mut s = one_doc();
+    let filled = headless(
+        &mut s,
+        "#targetengine full\nvar head = null, c = 'x';\nwhile (c.length < 4096) c += c;\nfor (var i = 0; ; i++) head = {s: c + i, n: head};",
+        json!([]),
+    );
+    framed(&mut s, "#targetengine full\nvar a = prompt('Name', '');");
+    let waited = pump(&mut s).is_none();
+    let answered = s.script_answer(DialogAnswer::Prompt(Some("x".repeat(dialogs::MAX_PROMPT_BYTES))));
+    let ended = pump(&mut s);
+    let report = s.script_report();
+    TEST_ENGINE_HEAP.with(|h| h.set(None));
+    assert!(filled.unwrap_err().to_string().contains("Heap"));
+    assert!(waited && answered);
+    assert!(ended.unwrap().is_err(), "the answer did not fit in the heap");
+    assert_eq!(report.unwrap()["dialogs"][0]["answer"], "error");
+}
+
 #[test]
 fn dialog_loop_stops_or_exhausts() {
     let mut s = one_doc();
