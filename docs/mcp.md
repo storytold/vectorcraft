@@ -12644,9 +12644,9 @@ blending, opacity masks, raster effects, clipping) comes back in `warnings`. In 
 no linked file, and `warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such
 images.
 
-DWG can't be written (no openly licensed writer exists): `document.formats` lists it under `unsupported` with that
-hint, and exporting to it answers with the hint to export DXF. PICT files open and place (see PICT import) but can't
-be written.
+DWG drawings open and place (see DXF import) but can't be written: `document.formats` lists `dwg` as readable and
+not writable, and exporting to it answers with the hint to export DXF. PICT files open and place (see PICT
+import) but can't be written.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.exportDxf","params":{"path":"/tmp/plan.dxf","version":"2013","unit":"mm","scale":10,"preserve":"editability"}}}
@@ -12670,7 +12670,19 @@ hatches filled, pattern hatches as their boundaries), text and multiline text po
 (one per look when their art takes colour "by block"), anonymous blocks such as dimensions groups. Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes, unknown entities) is
-listed in `warnings`. ASCII and binary DXF files are read; DWG files answer an error saying to save them as DXF.
+listed in `warnings`. ASCII and binary DXF files are read.
+
+DWG drawings (by content or the `.dwg` extension) open, place and answer `document.dxfInfo` the same way, with the
+same `dxf` options: craft-dwg converts the drawing to DXF (acadrust 0.6.6, MPL-2.0) and the DXF reader reads that.
+In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
+a damaged file stops that copy, not the app; it gives up after 30 minutes. Files over 512 MiB, or whose DXF would
+pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`. R1.x and
+R2.x drawings (`MC0.`, `AC1.` and `AC2.` headers) and the web build answer an error saying to save the drawing as DXF.
+When the user opens or places a DWG drawing in the desktop app, it is converted off the UI thread: the status bar and,
+after 0.4 s, the open progress window show it (`file.cancelOpen` drops it, `file.openInBackground` closes the window),
+and its DXF Import Options open once it is converted. A drawing being placed goes in the document, on the layer and
+(with `replace`) in place of the object that were current when Place started; it is not placed when that document
+was closed or reverted meanwhile, or when the object to replace was changed or deleted.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.dxfInfo","params":{"path":"/tmp/plan.dxf"}}}

@@ -1739,13 +1739,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.cancelOpen",
         "Cancel Opening",
         "",
-        "{} stop opening every file being read in the background (its progress window's Cancel): the files don't open → {cancelled: n}",
+        "{} stop opening every file being read in the background and every DWG drawing being converted (its progress window's Cancel): the files don't open and the drawings don't open or place → {cancelled: n}",
     ),
     (
         "file.openInBackground",
         "Continue in Background",
         "",
-        "{} close the progress window of the files being opened; they go on being read, shown in the status bar → {hidden: n}",
+        "{} close the progress window of the files being opened and the DWG drawings being converted; they go on, shown in the status bar → {hidden: n}",
     ),
     (
         "file.cancelPlace",

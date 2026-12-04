@@ -3,6 +3,30 @@
 version = 4
 
 [[package]]
+name = "acadrust"
+version = "0.6.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8923c99ea1f151cb7fc17ce2fc14f8b1e330fa22611e535602d985c0cc3c89a2"
+dependencies = [
+ "anyhow",
+ "bitflags 2.13.2",
+ "byteorder",
+ "encoding_rs",
+ "flate2",
+ "foldhash 0.2.0",
+ "indexmap",
+ "itoa",
+ "memmap2",
+ "nom 7.1.3",
+ "oem_cp",
+ "once_cell",
+ "rayon",
+ "ryu",
+ "thiserror 2.0.21",
+ "web-time",
+]
+
+[[package]]
 name = "accesskit"
 version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1524,6 +1548,15 @@ dependencies = [
  "kurbo 0.13.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "craft-dwg"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=77ade517ecb2a6ad86feb2f9983a098ad5738fc6#77ade517ecb2a6ad86feb2f9983a098ad5738fc6"
+dependencies = [
+ "acadrust",
+ "log",
 ]
 
 [[package]]
@@ -5901,6 +5934,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oem_cp"
+version = "2.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c7959d3349f484aec36462f98226983578bf7d33f9b034c32967489c7000e1f"
+dependencies = [
+ "phf 0.11.3",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6074,6 +6116,15 @@ dependencies = [
 
 [[package]]
 name = "phf"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
+dependencies = [
+ "phf_shared 0.11.3",
+]
+
+[[package]]
+name = "phf"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1562dc717473dbaa4c1f85a36410e03c047b2e7df7f45ee938fbef64ae7fadf"
@@ -6137,6 +6188,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
+dependencies = [
+ "siphasher",
 ]
 
 [[package]]
@@ -8654,6 +8714,7 @@ dependencies = [
 name = "vectorcraft-cad"
 version = "0.25.1"
 dependencies = [
+ "craft-dwg",
  "craft-dxf",
  "craft-image-codecs",
  "craft-plotter",
@@ -8667,6 +8728,7 @@ dependencies = [
  "vectorcraft-geom 0.25.1",
  "vectorcraft-pathops 0.25.1",
  "vectorcraft-text",
+ "web-time",
 ]
 
 [[package]]
@@ -8674,6 +8736,7 @@ name = "vectorcraft-cli"
 version = "0.25.1"
 dependencies = [
  "craft",
+ "craft-dwg",
  "log",
  "objc2-core-foundation",
  "objc2-core-text",
@@ -8764,6 +8827,7 @@ dependencies = [
  "craft-codepage",
  "craft-doc",
  "craft-docpath",
+ "craft-dwg",
  "craft-font-catalog",
  "craft-font-store",
  "craft-image-codecs",
@@ -9211,6 +9275,7 @@ dependencies = [
  "bytemuck",
  "chrono",
  "craft",
+ "craft-dwg",
  "craft-image-codecs",
  "egui",
  "egui_extras",
