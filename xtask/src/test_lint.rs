@@ -808,16 +808,18 @@ fn parse_diff(diff: &str, can_change_test: &dyn Fn(&str, usize) -> bool) -> BTre
     parse_diff_in(diff, can_change_test, &|_, line| line)
 }
 
-/// The first line of `src`, from 1-based `line` on, that is not blank, or `line` when none is.
+/// The first line of `src`, from 1-based `line` on, that holds code outside comments, or `line`
+/// when none does. A line with only a block comment (`/* spacer */`) holds no code.
 fn next_code_line(src: &str, line: usize) -> usize {
-    src.lines().enumerate().skip(line.saturating_sub(1)).find(|(_, l)| !l.trim().is_empty()).map_or(line, |(n, _)| n + 1)
+    let code = mask_parts(src, true, false);
+    code.split(|&c| c == b'\n').enumerate().skip(line.saturating_sub(1)).find(|(_, l)| !l.trim_ascii().is_empty()).map_or(line, |(n, _)| n + 1)
 }
 
 /// The changed new-side lines in each file. A pure deletion includes its anchor and the following
 /// line, or just line 1 when the anchor is 0, unless it deletes only blank lines and line comments
 /// ([`inert_deleted_line`]) that `can_change_test(path, old line)` places outside literals and tests.
-/// It also includes the blank lines after it up to `code_after(path, line)`, the next new-side line
-/// with code, so a `return` that the deletion leaves after blank lines counts as changed.
+/// It also includes the blank and comment-only lines after it up to `code_after(path, line)`, the
+/// next new-side line with code, so a `return` that the deletion leaves after them counts as changed.
 fn parse_diff_in(
     diff: &str,
     can_change_test: &dyn Fn(&str, usize) -> bool,
@@ -983,29 +985,34 @@ fn ci_env(root: &Path, files: &[String]) -> Result<HashSet<String>, String> {
     Ok(names)
 }
 
-/// Workflow mapping keys and assignments with capitalized environment variable names. A literal
-/// `run: |` block is read as one script, so a `{ … }` group that spans lines keeps its redirection.
+/// Workflow mapping keys and assignments with capitalized environment variable names. A `run: |`
+/// or `run: >` block is read as one script, so a `{ … }` group that spans lines keeps its
+/// redirection. The block ends at the first line indented no deeper than the `run` key, and a
+/// folded block joins its lines as YAML does ([`fold_block`]).
 fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
     let mut units: Vec<(String, bool)> = vec![];
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         let code = workflow_code(line);
-        let indent = line.len() - line.trim_start().len();
         let start = code.trim_start().strip_prefix("- ").unwrap_or(code.trim_start()).trim_start();
-        let literal_block = start
-            .strip_prefix("run:")
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-            .is_some_and(|rest| rest.trim().strip_prefix('|').is_some_and(|m| m.bytes().all(|c| matches!(c, b'-' | b'+') || c.is_ascii_digit())));
-        if !literal_block {
+        // `start` is a suffix of `code`, which is a prefix of `line`, so this is the key's column.
+        let key = code.len() - start.len();
+        let block = start.strip_prefix("run:").filter(|rest| rest.starts_with(char::is_whitespace)).and_then(|rest| {
+            let rest = rest.trim();
+            let folded = rest.starts_with('>');
+            let marks = rest.strip_prefix(['|', '>'])?;
+            marks.bytes().all(|c| matches!(c, b'-' | b'+') || c.is_ascii_digit()).then_some(folded)
+        });
+        let Some(folded) = block else {
             units.push((line.to_owned(), false));
             continue;
-        }
-        let mut script = String::new();
-        while let Some(next) = lines.peek().filter(|l| l.trim().is_empty() || l.len() - l.trim_start().len() > indent) {
-            script.push_str(next.trim_start());
-            script.push('\n');
+        };
+        let mut body: Vec<&str> = vec![];
+        while let Some(&next) = lines.peek().filter(|l| l.trim().is_empty() || l.len() - l.trim_start().len() > key) {
+            body.push(next);
             lines.next();
         }
+        let script = if folded { fold_block(&body) } else { body.iter().map(|l| format!("{}\n", l.trim_start())).collect() };
         units.push((script, true));
     }
     units.into_iter().flat_map(|(unit, script)| {
@@ -1042,6 +1049,36 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
         });
         mapping.into_iter().chain(assignments).collect::<Vec<_>>()
     })
+}
+
+/// The text of a folded (`>`) YAML block scalar from its content lines. A line break between two
+/// lines at the block's indentation becomes a space, a line break before blank lines is dropped and
+/// each blank line becomes a line break, and lines indented deeper keep their line breaks and their
+/// extra indentation (YAML 1.2.2, section 8.1.3).
+fn fold_block(body: &[&str]) -> String {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let base = body.iter().find(|l| !l.trim().is_empty()).map_or(0, |l| indent(l));
+    let (mut out, mut prev, mut blanks) = (String::new(), None::<bool>, 0usize);
+    for line in body {
+        if line.trim().is_empty() {
+            blanks += 1;
+            continue;
+        }
+        let deeper = indent(line) > base;
+        let breaks = match prev {
+            None => blanks,
+            Some(was_deeper) if was_deeper || deeper => blanks + 1,
+            Some(_) => blanks,
+        };
+        if breaks == 0 && prev.is_some() {
+            out.push(' ');
+        }
+        out.extend(std::iter::repeat_n('\n', breaks));
+        out.push_str(if deeper { &line[base..] } else { line.trim_start() });
+        (prev, blanks) = (Some(deeper), 0);
+    }
+    out.push('\n');
+    out
 }
 
 /// The shell words of `text`, split at whitespace outside quotes. A backslash before a line break
@@ -1108,17 +1145,61 @@ fn command_word(text: &str) -> Option<&str> {
 
 /// Whether a shell command writes to the environment file: a redirection to `$GITHUB_ENV`, or a
 /// pipeline command that takes it as its output file (`tee`, `Out-File`, `Add-Content`,
-/// `Set-Content`). An `echo` that only names the path prints it.
+/// `Set-Content`). An `echo` that only names the path prints it. A later redirection of standard
+/// output in the same pipeline command (`>> "$GITHUB_ENV" > setup.log`) replaces the first one.
 fn writes_env_file(command: &str) -> bool {
-    command.match_indices("GITHUB_ENV").any(|(at, _)| {
+    command.match_indices("GITHUB_ENV").any(|(at, name)| {
         let before = command[..at].trim_end_matches(['"', '\'', '$', '{']);
         let before = before.strip_suffix("env:").unwrap_or(before).trim_end_matches(['"', '\'', '$', '{']).trim_end();
         if before.ends_with('>') {
-            return true;
+            return !stdout_redirected(command[at + name.len()..].trim_start_matches(['"', '\'', '}']));
         }
         let element = before.rfind('|').map_or(before, |p| &before[p + 1..]);
         command_word(element).is_some_and(|w| ["tee", "out-file", "add-content", "set-content"].contains(&w.to_ascii_lowercase().as_str()))
     })
+}
+
+/// Whether `rest`, the text after a redirection's target, redirects standard output again before
+/// the pipeline's next command or the end of the group that holds it: a `>`, `>>`, `1>`, `&>` or
+/// `>&2` outside quotes. A redirection of another descriptor (`2>`, `2>&1`) leaves standard output
+/// where it was, and so does one of an enclosing `( … )` or `{ … }` group.
+fn stdout_redirected(rest: &str) -> bool {
+    let b = rest.as_bytes();
+    let (mut quote, mut escaped, mut depth) = (None, false, 0usize);
+    for (i, &c) in b.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == b'\\' && quote != Some(b'\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == c {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => quote = Some(c),
+            b'(' | b'{' => depth += 1,
+            b')' | b'}' if depth == 0 => return false,
+            b')' | b'}' => depth -= 1,
+            b'|' => return false,
+            b'>' if i == 0 || b[i - 1] != b'>' => {
+                // A descriptor number counts only when it is a whole word (`2>`, not `a2>`).
+                let digits = b[..i].iter().rev().take_while(|d| d.is_ascii_digit()).count();
+                let from = i - digits;
+                let fd = if from == 0 || b[from - 1].is_ascii_whitespace() { &rest[from..i] } else { "" };
+                if fd.is_empty() || fd == "1" {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Decodes a quoted YAML `run` value so shell quote checks see the command itself.
@@ -2589,7 +2670,15 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
             // its item count at all (`xs.push(1)` included).
             let guards = |root: Option<&str>, need: usize, call: usize| {
                 direct.iter().any(|(name, to, read_at, count)| {
-                    let least = count.as_ref().and_then(|(c, strict)| sizes.count(c).map(|n| n + usize::from(*strict))).unwrap_or(1).max(1);
+                    // A strict bound past `usize::MAX` (`xs.len() > usize::MAX`) cannot hold, so it
+                    // guards nothing.
+                    let least = match count.as_ref().map(|(c, strict)| (sizes.count(c), strict)) {
+                        Some((Some(n), strict)) => match n.checked_add(usize::from(*strict)) {
+                            Some(least) => least.max(1),
+                            None => return false,
+                        },
+                        _ => 1,
+                    };
                     let unchanged = if *to < at {
                         !may_shrink(&body[..at], name.as_bytes(), *to)
                     } else if *to <= end {
@@ -7084,9 +7173,12 @@ fn holds_user_value(expr: &str, pos: usize, local: &LocalAt) -> bool {
     let b = expr.as_bytes();
     let Some(open) = b.iter().position(|c| matches!(c, b'(' | b'[' | b'{')) else { return user_value(expr, pos, local) };
     let Some(close) = matching(b, open) else { return false };
-    // An element indexed out of a local (`xs[0]`) is a user value when the local's value holds one.
-    if b[open] == b'[' && close + 1 == b.len() && plain_local(&expr[..open]) && b[0].is_ascii_lowercase() {
-        return holds_user_value(&expr[..open], pos, local);
+    // An element indexed out of a local (`xs[0]`, `数[0]`, `rows[1][2]`) is a user value when the
+    // local's value holds one.
+    if b[open] == b'['
+        && let Some(name) = indexed_local(expr)
+    {
+        return holds_user_value(name, pos, local);
     }
     // Only a whole container exposes its elements, not the result of a method such as `len`.
     if close + 1 != b.len() || expr[..open].bytes().any(|c| !is_ident(c) && !matches!(c, b':' | b'!')) {
@@ -8448,6 +8540,8 @@ mod tests {
             assert_eq!(hits(&strict_reversed), [], "{view} after a reversed strict comparison");
             let strict_short = short.replace("assert_eq!(xs.len(), 1);", "assert!(xs.len() > 0);");
             assert_eq!(hits(&strict_short), [(5, "all-unguarded")], "{view} after a length of more than zero");
+            let unbounded = joined.replace("xs.len() >= 2", "xs.len() > 0xffff_ffff_ffff_ffffusize");
+            assert_eq!(hits(&unbounded), [(4, "all-unguarded")], "{view} after a strict bound past the largest length");
         }
         let counted = good.replace("assert_eq!(xs.len(), 3);", "assert_eq!(xs.iter().count(), 3);");
         assert_eq!(hits(&counted), [], "a count of the local's iterator");
@@ -12957,6 +13051,15 @@ mod tests {
         let found = lint_file(path, &src, &ctx());
         let hit = found.iter().find(|h| h.rule == Rule::EarlyReturn).unwrap();
         assert!(touches(hit, changed[path].as_ref()), "{changed:?}");
+        let spaced = base.replace("\n\n        return;", "\n        /* spacer */\n\n        return;");
+        let src = spaced.replace("        // The fixture is optional.\n", "");
+        let lines = lines_affecting_tests(&spaced);
+        let can_change_test = |p: &str, line: usize| p == path && lines.contains(&line);
+        let code_after = |p: &str, line: usize| if p == path { next_code_line(&src, line) } else { line };
+        let changed = parse_diff_in(&diff, &can_change_test, &code_after);
+        let found = lint_file(path, &src, &ctx());
+        let hit = found.iter().find(|h| h.rule == Rule::EarlyReturn).unwrap();
+        assert!(touches(hit, changed[path].as_ref()), "a block comment before the return: {changed:?}");
         let note = "#[test]\nfn t() {}\n// a note\n\n\nfn helper() {}\n";
         let after = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -3 +2,0 @@\n-// a note\n");
         let kept = note.replace("// a note\n", "");
@@ -12970,6 +13073,38 @@ mod tests {
         assert_eq!(upper_words(block).collect::<Vec<_>>(), ["MY_SAMPLES"]);
         let printed = "run: |\n  echo \"MY_SAMPLES=fixtures\"\n  echo OTHER=1 >> \"$GITHUB_ENV\"\n";
         assert!(!upper_words(printed).any(|n| n == "MY_SAMPLES"));
+    }
+
+    #[test]
+    fn a_folded_run_block_is_one_command_line() {
+        let folded = "- run: >-\n    echo\n    MY_SAMPLES=fixtures\n";
+        assert!(!upper_words(folded).any(|n| n == "MY_SAMPLES"), "an echo argument after folding");
+        let separate = "- run: >-\n    echo hi\n\n    MY_SAMPLES=fixtures cargo test\n";
+        assert_eq!(upper_words(separate).collect::<Vec<_>>(), ["MY_SAMPLES"], "a blank line keeps the break");
+        let deeper = "- run: >\n    echo hi\n      MY_SAMPLES=fixtures cargo test\n";
+        assert_eq!(upper_words(deeper).collect::<Vec<_>>(), ["MY_SAMPLES"], "a deeper line keeps its break");
+        assert_eq!(fold_block(&["  a", "  b", "", "  c", "    d", "  e"]), "a b\nc\n  d\ne\n");
+    }
+
+    #[test]
+    fn a_literal_run_block_ends_at_the_next_step_key() {
+        let step = "- run: |\n    cargo test\n  env:\n    MY_SAMPLES: fixtures\n";
+        assert_eq!(upper_words(step).collect::<Vec<_>>(), ["MY_SAMPLES"]);
+        let nested = "- run: |\n    cargo test\n    MY_SAMPLES: fixtures\n";
+        assert!(!upper_words(nested).any(|n| n == "MY_SAMPLES"), "a line of the script");
+    }
+
+    #[test]
+    fn a_later_stdout_redirection_replaces_the_environment_file() {
+        assert!(writes_env_file("echo \"MY_SAMPLES=fixtures\" >> \"$GITHUB_ENV\""));
+        assert!(!writes_env_file("echo \"MY_SAMPLES=fixtures\" >> \"$GITHUB_ENV\" > setup.log"));
+        assert!(!writes_env_file("echo MY_SAMPLES=fixtures >> ${GITHUB_ENV} >&2"));
+        assert!(writes_env_file("echo MY_SAMPLES=fixtures >> \"$GITHUB_ENV\" 2> err.log"));
+        assert!(writes_env_file("echo MY_SAMPLES=fixtures >> \"$GITHUB_ENV\" 2>&1"));
+        assert!(writes_env_file("echo MY_SAMPLES=fixtures >> \"$GITHUB_ENV\" | cat > out.log"));
+        assert!(writes_env_file("{ echo MY_SAMPLES=fixtures >> \"$GITHUB_ENV\"; } > out.log"));
+        let block = "run: echo \"MY_SAMPLES=fixtures\" >> \"$GITHUB_ENV\" > setup.log\n";
+        assert!(!upper_words(block).any(|n| n == "MY_SAMPLES"));
     }
 
     #[test]
@@ -13254,6 +13389,10 @@ mod tests {
         assert_eq!(only("fixture-only", non_ascii), [], "a non-ASCII container local");
         let primitive = "#[test]\nfn t() {\n    let 数 = vec![5];\n    assert_eq!(数.clone()[0], 6);\n}\n";
         assert_eq!(only("fixture-only", primitive), [(2, "fixture-only")], "a non-ASCII local of primitive values");
+        let element = "#[test]\nfn t() {\n    let 数 = [Input { n: 5 }];\n    assert_eq!(数[0].clone().n, 6);\n}\n";
+        assert_eq!(only("fixture-only", element), [], "a clone of an element of a non-ASCII local");
+        let primitive_element = "#[test]\nfn t() {\n    let 数 = [5];\n    assert_eq!(数[0].clone(), 6);\n}\n";
+        assert_eq!(only("fixture-only", primitive_element), [(2, "fixture-only")], "a clone of a primitive element");
         for expr in ["vec![Input { n: 5 }].len()", "vec![5].clone().len()"] {
             let src = format!("#[test]\nfn t() {{\n    assert_eq!({expr}, 1);\n}}\n");
             assert_eq!(only("constant-echo", &src), [(2, "constant-echo")], "{expr}");
