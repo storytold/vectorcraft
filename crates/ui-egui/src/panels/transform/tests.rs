@@ -1678,3 +1678,102 @@ fn an_unfinished_value_for_a_copy_does_not_reach_the_original() {
     let width = p.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)).unwrap().geometric_bounds().unwrap().width();
     assert_eq!(width, 30.0, "a does not take the width typed for the copy");
 }
+
+/// How the document is replaced while a value is typed and not yet entered.
+#[derive(Clone, Copy, Debug)]
+enum Replaced {
+    /// File › New opens another document of the same size, which numbers its objects, guides and artboards from the
+    /// start again.
+    New,
+    /// The document is edited and File › Revert restores its saved copy, with the same node IDs.
+    Revert,
+}
+
+impl Replaced {
+    const ALL: [Replaced; 2] = [Replaced::New, Replaced::Revert];
+
+    fn run(self, app: &mut VectorcraftApp) {
+        match self {
+            Replaced::New => {
+                app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+            }
+            Replaced::Revert => {
+                app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 10, "height": 10})).unwrap();
+                app.run("file.revert", json!({"confirmed": true})).unwrap();
+            }
+        }
+    }
+}
+
+/// Saves `app`'s document to a file in the returned directory, so File › Revert has a copy to restore.
+fn saved(app: &mut VectorcraftApp, tag: &str) -> vectorcraft_testkit::TempDir {
+    let dir = vectorcraft_testkit::TempDir::new(tag);
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+    dir
+}
+
+#[test]
+fn an_unfinished_rotate_value_does_not_reach_a_new_or_reverted_document() {
+    for how in Replaced::ALL {
+        let mut app = new_app();
+        let a = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let _dir = saved(&mut app, "transform-rotate-replaced");
+        let mut p = panel(app);
+        let mut b = None;
+        finish_after(&mut p, "Rotate", |app| {
+            how.run(app);
+            let id = match how {
+                Replaced::New => app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap(),
+                Replaced::Revert => a,
+            };
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            b = Some(id);
+        });
+        assert_eq!(b, Some(a), "{how:?}: the square selected has the first square's node ID");
+        let angle = box_of(&mut p.app(), a).angle;
+        assert!((angle - 1.0).abs() < 1e-9, "{how:?}: the square turns to 1°, not 3+1: {angle}");
+    }
+}
+
+#[test]
+fn an_unfinished_guide_position_does_not_reach_a_new_or_reverted_document() {
+    for how in Replaced::ALL {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        let _dir = saved(&mut app, "transform-guide-replaced");
+        let mut p = panel(app);
+        finish_after(&mut p, "X", |app| {
+            how.run(app);
+            if let Replaced::New = how {
+                app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+            }
+            app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        });
+        let at = p.app().session.active().unwrap().doc.ruler_guides()[0].pos;
+        assert_eq!(at, 1.0, "{how:?}: the guide moves to 1 pt, not 3+1");
+    }
+}
+
+#[test]
+fn an_unfinished_artboard_size_does_not_reach_a_new_or_reverted_document() {
+    for how in Replaced::ALL {
+        let mut app = new_app();
+        let _dir = saved(&mut app, "transform-artboard-replaced");
+        app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+        app.session.set_tool_option("active", &json!(0));
+        let mut p = panel(app);
+        finish_after(&mut p, "Width", |app| {
+            how.run(app);
+            app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+            app.session.set_tool_option("active", &json!(0));
+        });
+        let width = |p: &Panel| p.app().session.active().unwrap().doc.artboards[0].rect.width();
+        assert_eq!(width(&p), 300.0, "{how:?}: the artboard does not take 3+1 or anything typed after it");
+        retype(&mut p, "Width");
+        assert_eq!(width(&p), 1.0, "{how:?}: the artboard takes 1 pt");
+    }
+}
