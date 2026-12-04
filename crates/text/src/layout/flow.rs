@@ -130,13 +130,15 @@ fn compose_para(
     let cands = candidates(cx.text, sg, para.hyphenate.then_some(&para.hyphenation), kinsoku);
     let justify_last = para.justify == Justify::JustifyAll;
     let hyphen_limit = usize::try_from(para.hyphenation.hyphen_limit).unwrap_or(usize::MAX);
-    let params = |tolerance| Params { justify_last, ragged, tolerance, uniform_from, hyphen_limit };
+    let balance = ragged && composer.is_balanced();
+    let params = |tolerance| Params { justify_last, ragged, tolerance, uniform_from, hyphen_limit, balance };
     // First look for breaks that keep every line within its range (ragged: at most one rag zone,
     // a sixth of the width, left on each line; justified: the Justification options' Minimum and
     // Maximum), then accept any lines that fit, the loosest scored worst. Justified text used to
     // stop at four times its stretch and fall back to the single-line composer; the documented
     // default range (word spacing up to 133%) is narrow enough that most paragraphs would.
-    let (strict, loose) = (1.0, f64::INFINITY);
+    // Balanced lines leave more than a rag zone on each line by design: they need only the second.
+    let tolerances: &[f64] = if balance { &[f64::INFINITY] } else { &[1.0, f64::INFINITY] };
     // A line's last character is set narrower, as the line loop sets it.
     let end_credit = |end: usize| end.checked_sub(1).and_then(|k| line_end.get(k)).copied().unwrap_or(0.0);
     if shaped {
@@ -144,11 +146,9 @@ fn compose_para(
         let mirror = mirrors_indents(para, rtl, cx.vertical);
         let mut measure = super::shaped::Shaped::new(sg, line_end, para, &start_credit, continued, mirror, pen);
         let mut pass = |p: &Params| crate::composer::compose_with(sg, &mut measure, &start_credit, &end_credit, &cands, flex, p);
-        let lines = pass(&params(strict));
-        return lines.or_else(|| pass(&params(loose)));
+        return tolerances.iter().find_map(|&tolerance| pass(&params(tolerance)));
     }
-    let pass = |p: &Params| compose(sg, &width, &start_credit, &end_credit, &cands, flex, p);
-    pass(&params(strict)).or_else(|| pass(&params(loose)))
+    tolerances.iter().find_map(|&tolerance| compose(sg, &width, &start_credit, &end_credit, &cands, flex, &params(tolerance)))
 }
 
 /// The list marker of each of the paragraphs `paras` of `t` (None for none): bullets, and numbers

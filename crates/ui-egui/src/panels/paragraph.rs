@@ -86,8 +86,8 @@ pub(crate) fn align(app: &mut VectorcraftApp, justify: &str) -> Result<Value, St
 }
 
 /// `type.lineComposer` (Cmd+Alt+Shift+C): the Single-line Composer for the paragraphs the panel
-/// acts on when they all break their lines every-line (either shaping), else the Every-line
-/// Composer. Paragraphs that all use a Standard composer keep it; any other mix takes the Middle
+/// acts on when they all break their lines over the whole paragraph (every-line or balanced,
+/// either shaping), else the Every-line Composer. Paragraphs that all use a Standard composer keep it; any other mix takes the Middle
 /// Eastern & South Asian one. Returns the composer set.
 pub(crate) fn toggle_composer(app: &mut VectorcraftApp) -> Result<Value, String> {
     text_style(app).ok_or("select some type first")?;
@@ -106,6 +106,8 @@ fn composer_id(composer: Composer) -> &'static str {
         Composer::EveryLine => "everyLine",
         Composer::StandardSingleLine => "standardSingleLine",
         Composer::StandardEveryLine => "standardEveryLine",
+        Composer::Balanced => "balanced",
+        Composer::StandardBalanced => "standardBalanced",
     }
 }
 
@@ -913,13 +915,15 @@ fn kinsoku_types() -> [(&'static str, KinsokuShoriType, &'static str); 3] {
     ]
 }
 
-/// The four composers, as the menu lists them.
-fn composers() -> [(&'static str, Composer); 4] {
+/// The six composers, as the menu lists them.
+fn composers() -> [(&'static str, Composer); 6] {
     [
         (tl!("Middle Eastern & South Asian Single-line Composer"), Composer::SingleLine),
         (tl!("Middle Eastern & South Asian Every-line Composer"), Composer::EveryLine),
+        (tl!("Middle Eastern & South Asian Balanced Composer"), Composer::Balanced),
         (tl!("Standard Single-line Composer"), Composer::StandardSingleLine),
         (tl!("Standard Every-line Composer"), Composer::StandardEveryLine),
+        (tl!("Standard Balanced Composer"), Composer::StandardBalanced),
     ]
 }
 

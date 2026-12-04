@@ -1815,10 +1815,10 @@ fn text_set_format() {
     assert_eq!(t.para.composer, vectorcraft_doc::Composer::EveryLine);
 }
 
-/// `text.setFormat {composer}` takes the two Middle Eastern & South Asian and the two Standard
+/// `text.setFormat {composer}` takes the three Middle Eastern & South Asian and the three Standard
 /// composers, each per paragraph and one undo step; any other value is refused and names them all.
 #[test]
-fn text_set_format_takes_the_four_composers() {
+fn text_set_format_takes_the_six_composers() {
     use vectorcraft_doc::Composer;
     let mut s = session();
     let r = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "One\nTwo"})).unwrap();
@@ -1832,6 +1832,8 @@ fn text_set_format_takes_the_four_composers() {
         ("singleLine", Composer::SingleLine),
         ("standardSingleLine", Composer::StandardSingleLine),
         ("standardEveryLine", Composer::StandardEveryLine),
+        ("balanced", Composer::Balanced),
+        ("standardBalanced", Composer::StandardBalanced),
         ("everyLine", Composer::EveryLine),
     ] {
         s.execute("text.setFormat", &json!({"ids": [id.0], "composer": value, "start": 4, "end": 4})).unwrap();
@@ -1841,7 +1843,7 @@ fn text_set_format_takes_the_four_composers() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(composers(&s), [Composer::EveryLine; 2], "one undo step");
     let e = s.execute("text.setFormat", &json!({"ids": [id.0], "composer": "standard"})).unwrap_err().to_string();
-    assert!(e.contains("standardSingleLine") && e.contains("standardEveryLine"), "{e}");
+    assert!(["standardSingleLine", "standardEveryLine", "\"balanced\"", "standardBalanced"].iter().all(|c| e.contains(c)), "{e}");
 }
 
 #[test]

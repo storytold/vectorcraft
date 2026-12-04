@@ -103,7 +103,7 @@ fn indic_hyphenation_reaches_both_composers_without_splitting_marks() {
             None,
         );
         assert_eq!((end, hyphen), (4, true), "{tag}");
-        let params = Params { justify_last: false, ragged: true, tolerance: 1.0, uniform_from: 0, hyphen_limit: 0 };
+        let params = Params { justify_last: false, ragged: true, tolerance: 1.0, uniform_from: 0, hyphen_limit: 0, balance: false };
         let lines = compose(&glyphs, &|_| 4.5, &|_| 0.0, &|_| 0.0, &cands, &[], &params).expect("every-line composition");
         assert!(lines.iter().any(|(_, hyphen)| *hyphen), "{tag}");
         assert!(lines.iter().all(|(end, _)| end % 2 == 0), "{tag}: {lines:?}");
@@ -1003,7 +1003,7 @@ fn composition_counts_the_narrower_line_end() {
     let text = "一二三」四五六";
     let glyphs = full_width(text);
     let cands = candidates(text, &glyphs, None, Kinsoku::Hard);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let lines =
         |width: f64, end_credit: &dyn Fn(usize) -> f64, cands: &[Breakpoint]| compose(&glyphs, &|_| width, &|_| 0.0, end_credit, cands, &[], &params);
     let half = |t: usize| if t == 4 { 5.0 } else { 0.0 };
@@ -1050,7 +1050,7 @@ fn composition_with_a_measure_from_the_lines_above() {
     let text = "가나다 라마바";
     let glyphs = korean(text, false);
     let cands = candidates(text, &glyphs, None, Kinsoku::Hard);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let with = |calls: usize, full_after: usize| {
         let mut measure = Measured { width: 50.0, calls, full_after };
         crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, &[], &params)
@@ -1090,7 +1090,7 @@ fn composition_tries_a_longer_line_that_gets_more_room() {
     let text = "가나다 라마바";
     let glyphs = korean(text, false);
     let cands = candidates(text, &glyphs, None, Kinsoku::Hard);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     // "가나다" is 30 wide and does not fit 25; the whole paragraph reaches past glyph 4 and fits 100.
     let mut measure = Widening { narrow: 25.0, wide: 100.0, from: 4 };
     let lines = crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, &[], &params);
@@ -1125,7 +1125,7 @@ fn composition_tries_a_longer_line_after_one_that_cannot_be_set() {
     let text = "가나다 라마바";
     let glyphs = korean(text, false);
     let cands = candidates(text, &glyphs, None, Kinsoku::Hard);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     // "가나다" finds no room; the whole paragraph reaches past glyph 4 and fits 100.
     let mut measure = Unplaced { wide: 100.0, from: 4 };
     let lines = crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, &[], &params);
@@ -1272,7 +1272,7 @@ fn shaped_composition_searches_share_the_frame_budget() {
     ]);
     let regions = region::Region::cells(&frame, &LayoutOptions::default(), &[]);
     let para = ParaStyle::default();
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let pen = |search: Rc<Budget>| breaking::Pen {
         regions: Some(&regions),
         ri: 0,
@@ -1389,7 +1389,7 @@ fn korean_words_break_at_spaces_unless_line_break_anywhere() {
     assert_eq!(greedy(&korean(text, true), 50.0), 5, "on: the line ends after 라");
     assert_eq!(ends(&korean(text, false)), [4]);
     assert_eq!(ends(&korean(text, true)), [1, 2, 4, 5, 6]);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let off = korean(text, false);
     let cands = candidates(text, &off, None, Kinsoku::Hard);
     assert_eq!(compose(&off, &|_| 50.0, &|_| 0.0, &|_| 0.0, &cands, &[], &params), Some(vec![(4, false), (7, false)]));
@@ -1503,7 +1503,7 @@ fn bunri_kinshi_keeps_jlreq_pairs_in_both_composers() {
     assert_eq!(greedy(&pairs(text, true), 35.0), 2, "on: both dashes go to the next line");
     assert_eq!(breaking::word_width(&pairs("——あ", true), 0, &[], Kinsoku::Hard, Burasagari::None), 20.0);
     assert_eq!(breaking::word_width(&pairs("——あ", false), 0, &[], Kinsoku::Hard, Burasagari::None), 10.0);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let on = pairs("あい——う", true);
     let cands = candidates("あい——う", &on, None, Kinsoku::Hard);
     assert_eq!(compose(&on, &|_| 35.0, &|_| 0.0, &|_| 0.0, &cands, &[], &params), Some(vec![(2, false), (5, false)]));

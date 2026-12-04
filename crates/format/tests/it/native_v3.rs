@@ -212,11 +212,11 @@ fn text_composer_round_trips() {
     assert!(!String::from_utf8_lossy(&save(&d2, false)).contains("composer"));
 }
 
-/// Every composer reads back as it was saved (the two Standard ones as their own values), and the
+/// Every composer reads back as it was saved (the Standard and Balanced ones as their own values), and the
 /// ME&SA names are the ones files have always used: `everyLine` stays the unwritten default and
 /// `singleLine` keeps its spelling, so a document that never picks a Standard composer is unchanged.
 #[test]
-fn all_four_composers_round_trip() {
+fn all_six_composers_round_trip() {
     use vectorcraft_doc::{TextKind, TextObject};
     let one = |c: Composer| {
         let mut d = Document::new(200.0, 200.0);
@@ -232,6 +232,8 @@ fn all_four_composers_round_trip() {
         (Composer::EveryLine, None),
         (Composer::StandardSingleLine, Some("standardSingleLine")),
         (Composer::StandardEveryLine, Some("standardEveryLine")),
+        (Composer::Balanced, Some("balanced")),
+        (Composer::StandardBalanced, Some("standardBalanced")),
     ] {
         let bytes = save(&one(c), false);
         let text = String::from_utf8_lossy(&bytes);

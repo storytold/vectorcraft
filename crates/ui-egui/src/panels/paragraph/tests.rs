@@ -241,9 +241,9 @@ fn toggling_the_line_composer_keeps_the_shaping() {
     assert_eq!(toggle_composer(&mut app).unwrap(), json!("singleLine"));
 }
 
-/// The Paragraph panel menu lists the four composers, and ticks the one every selected paragraph has.
+/// The Paragraph panel menu lists the six composers, and ticks the one every selected paragraph has.
 #[test]
-fn the_paragraph_menu_sets_each_of_the_four_composers() {
+fn the_paragraph_menu_sets_each_of_the_six_composers() {
     let (mut app, _) = editing_text("A\nB\n");
     app.session.set_tool_option("selectAll", &json!(true));
     // Each composer row sets its composer, and the menu checks that row (and only it).

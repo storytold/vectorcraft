@@ -1036,6 +1036,37 @@ fn every_line_composer_balances_ragged_lines() {
     }
 }
 
+/// The Balanced composers set ragged lines, the last one too, closer to the same length than
+/// Every-line does, in as many lines, with every line fitting. Justified lines fill the measure
+/// already: they break as Every-line breaks them.
+#[test]
+fn balanced_composer_evens_out_the_line_lengths() {
+    const S: &str = "Destroy all creatures with toughness X or less.";
+    let w = natural_width("Destroy all creatures with toughness X or", 12.0) + 2.0;
+    let spread = |lines: &[String]| {
+        let widths: Vec<f64> = lines.iter().map(|line| natural_width(line.trim_end(), 12.0)).collect();
+        widths.iter().copied().fold(f64::NEG_INFINITY, f64::max) - widths.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    for (text, width) in [(S, w), (COPY, 190.0), (COPY, 310.0)] {
+        for (justify, composer) in [(Justify::Left, Composer::Balanced), (Justify::Center, Composer::StandardBalanced)] {
+            let mut t = area(text, style(12.0), Rect::new(0.0, 0.0, width, 4000.0), justify);
+            t.para.composer = Composer::EveryLine;
+            let every = line_texts(&t, &layout(db(), &t));
+            t.para.composer = composer;
+            let l = layout(db(), &t);
+            let balanced = line_texts(&t, &l);
+            assert_eq!(balanced.len(), every.len(), "as many lines: {balanced:?}");
+            assert_eq!(balanced.concat().replace(' ', ""), every.concat().replace(' ', ""), "nothing is lost");
+            assert!(spread(&balanced) < spread(&every), "{width}: {balanced:?} against {every:?}");
+            assert!(l.lines.iter().all(|line| line.x1 - line.x0 <= width + 1e-6), "every line fits");
+        }
+    }
+    let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 190.0, 4000.0), Justify::JustifyLeft);
+    let every = line_texts(&t, &layout(db(), &t));
+    t.para.composer = Composer::Balanced;
+    assert_eq!(line_texts(&t, &layout(db(), &t)), every, "justified");
+}
+
 /// Every-line evens the rag of a long ragged paragraph: the spread of the line ends is no worse
 /// than greedy breaking, every line fits, and nothing is lost.
 #[test]
