@@ -399,6 +399,9 @@ pub struct Session {
     pub(crate) script_style_trail: script::StyleTrail,
     /// While a slice of a script runs in this session.
     pub(crate) script_in_run: bool,
+    /// The ScriptUI palettes the named engines' runs showed, and the events that wait for a run
+    /// ([`script::palettes`]).
+    pub(crate) script_palettes: script::palettes::Palettes,
     /// A script's `file.new` asked for Overprint Preview, which is turned on when the run ends and
     /// is not turned on when the run fails.
     pub(crate) overprint_after_run: bool,
