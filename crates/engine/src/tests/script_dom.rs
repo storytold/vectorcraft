@@ -4014,6 +4014,66 @@ fn document_path_items_remove_all_refuses_to_empty_a_clipping_group_with_an_empt
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// An image's frame clips as a clipping path does, so a clipping group whose clipping path keeps
+/// an image still has an outline after its paths are deleted.
+#[test]
+fn document_path_items_remove_all_keeps_a_clipping_group_whose_clipping_path_keeps_an_image() {
+    for flat in [false, true] {
+        remove_all_beside_an_image(flat);
+    }
+}
+
+/// A clipping group whose clipping path is a group of one path and an image, the image's frame
+/// collapsed to a line when `flat`, then the document's `pathItems.removeAll()`.
+fn remove_all_beside_an_image(flat: bool) {
+    let (mut s, a, b) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let image = s
+        .edit("Place", |d, _| {
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "pic".into(),
+                width: 4,
+                height: 4,
+                xf: kurbo::Affine::scale_non_uniform(10.0, if flat { 0.0 } else { 10.0 }),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(Some(mask), 0, vectorcraft_doc::Node::new(id, NodeKind::Image(Box::new(im))))?;
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [mask.0, t.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    if flat {
+        assert_eq!(
+            out[0],
+            json!(format!("cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {}", mask.0))
+        );
+        assert_eq!(s.active().unwrap().doc, before);
+        return;
+    }
+    assert_eq!(out, [json!(""), json!(0)]);
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(a).is_none() && d.node(b).is_none());
+    assert!(d.node(outer).unwrap().clips());
+    assert_eq!(d.parent_of(image), Some(mask));
+    assert!(d.node(t).is_some());
+}
+
 #[test]
 fn document_path_items_remove_all_keeps_empty_groups_but_removes_empty_compounds() {
     for compound in [false, true] {
