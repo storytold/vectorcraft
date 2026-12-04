@@ -76,6 +76,7 @@ impl Renderer {
             measured: PtrMap::default(),
             measured_bytes: 0,
             measured_budget: lru::MEASURED_BUDGET,
+            measuring: false,
             pass_bounds: PtrMap::default(),
             three_d_bounds: PtrMap::default(),
             three_d_kept: 0,
@@ -244,6 +245,7 @@ impl Renderer {
     /// Start a frame: cache entries used from now on are marked with its stamp.
     fn begin_frame(&mut self) {
         self.stamp += 1;
+        self.measuring = false;
         self.inline_depth = 0;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
@@ -267,7 +269,12 @@ impl Renderer {
 
     /// Finish measuring an edit whose frame is drawn elsewhere or needs no pixel update.
     /// Age the measurement caches and keep the previous draw's effect rasters available.
+    /// Without a [`Self::changed`] since the last frame or the last call, nothing changes:
+    /// the paths of the last frame stay for this renderer's next frame.
     pub fn finish_measurement_only(&mut self) {
+        if !std::mem::take(&mut self.measuring) {
+            return;
+        }
         self.stamp += 1;
         self.sweep_node_geometry();
         let g = self.stamp;

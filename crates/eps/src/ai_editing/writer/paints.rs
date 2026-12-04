@@ -8,7 +8,6 @@ use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{AppearanceItem, FillLayer, PatternDef, StrokeLayer, TileType};
-use vectorcraft_effects::stroke;
 use vectorcraft_geom::{Affine, BezPath, Rect, Shape, Vec2};
 
 use super::{MAX_NEST, Writer, Xy};
@@ -367,7 +366,7 @@ impl Writer<'_> {
     /// Does a plain line of `s`'s paint draw it ([`Self::direct`], and the line style operators can
     /// write it)?
     pub(super) fn direct_stroke(&self, s: &StrokeLayer) -> bool {
-        self.direct(&s.paint) && stroke::is_plain(s)
+        self.direct(&s.paint) && crate::ai_ops::plain_stroke(s)
     }
 
     /// `n`'s paint `items` as one path object paints: no paint, a fill, a plain line, or both, the
