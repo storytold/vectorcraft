@@ -242,6 +242,26 @@ fn a_polygon_clip_keeps_its_points_and_an_inverted_clip_shows_the_whole_image_wi
     assert!(r.warnings.iter().any(|w| w.contains("inverted image clips")), "{:?}", r.warnings);
 }
 
+#[test]
+fn images_without_usable_file_references_do_not_expand_the_artboard() {
+    for objects in [def("1F", "scan.png"), def("2A", "  ")] {
+        let mut far = image("2A", Some(("30", "10")), &[]);
+        for (code, value) in &mut far {
+            if *code == 10 || *code == 20 {
+                *value = "100000";
+            }
+        }
+        let mut entities = vec![(0, "LINE"), (10, "0"), (20, "0"), (11, "100"), (21, "50")];
+        entities.extend(far);
+        let r = import(&drawing(&entities, &objects), &points()).unwrap();
+        assert!(images(&r.document).is_empty());
+        assert!(r.warnings.iter().any(|w| w.contains("name no image file")), "{:?}", r.warnings);
+        assert!(nodes(&r.document).iter().any(|n| matches!(n.kind, NodeKind::Path { .. })));
+        let board = r.document.artboards[0].rect;
+        assert!(board.width() < 1000.0 && board.height() < 1000.0, "{board:?}");
+    }
+}
+
 /// Entities, objects, and the warning they give.
 type Case<'a> = (Vec<(i32, &'a str)>, Vec<(i32, &'a str)>, &'a str);
 

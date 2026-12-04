@@ -326,6 +326,7 @@ impl<'d, 'a> Build<'d, 'a> {
                 cells.map(Some).chain(attribs).fold(None, vectorcraft_geom::union_opt)
             }
             Geom::Image(im) => {
+                self.image_file(im)?;
                 let (w, h) = self.image_size(im)?;
                 let place = im.placement(h);
                 let whole = place.transform_rect_bbox(Rect::new(0.0, 0.0, w, h));
@@ -609,6 +610,11 @@ impl<'d, 'a> Build<'d, 'a> {
         Some(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj))))
     }
 
+    /// The non-empty, trimmed file path that image `im`'s IMAGEDEF names.
+    fn image_file(&self, im: &ImageItem) -> Option<String> {
+        im.def.and_then(|h| self.d.images.get(&h)).map(|f| f.path.trim().to_string()).filter(|p| !p.is_empty())
+    }
+
     /// The size in pixels of image `im`: its own, else its file's as its IMAGEDEF gives it.
     fn image_size(&self, im: &ImageItem) -> Option<(f64, f64)> {
         let def = im.def.and_then(|h| self.d.images.get(&h)).map_or([0.0; 2], |f| f.size);
@@ -621,7 +627,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// found from the drawing's folder when the document opens): until the file is read it shows
     /// a placeholder over its pixels. A clip boundary makes it a clip group.
     fn image(&mut self, im: &ImageItem, map: Affine) -> Option<Node> {
-        let Some(path) = im.def.and_then(|h| self.d.images.get(&h)).map(|f| f.path.trim().to_string()).filter(|p| !p.is_empty()) else {
+        let Some(path) = self.image_file(im) else {
             self.warn(NO_IMAGE_FILE);
             return None;
         };
