@@ -340,6 +340,13 @@ fn polygon_meshes_draw_their_m_and_n_lines_from_above() {
     }
     e.extend_from_slice(&grid("16", "2", "3", &["0", "10"])[5..]);
     assert_eq!(edges(&e), open_grid);
+    // When the surface counts (2 by 4) don't fit, the frame's (3 by 2) don't describe the surface
+    // vertices either: the mesh is left out with a warning.
+    let i = e.iter().position(|t| *t == (74, "3")).unwrap_or_else(|| panic!("no group 74 in {e:?}"));
+    e[i] = (74, "4");
+    let r = open(&entities(&e), &points());
+    assert!(leaves(&r.document).is_empty());
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
     // Vertices that don't fill the grid: the mesh is left out with a warning.
     let r = open(&entities(&grid("16", "2", "4", &["0", "10"])), &points());
     assert!(leaves(&r.document).is_empty());

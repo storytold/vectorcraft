@@ -307,8 +307,13 @@ impl Converter {
             (m > 0 && n > 0 && m.checked_mul(n) == Some(points.len())).then_some((m, n))
         };
         let (frame, surface) = ((p.m, p.n), (g.i_or(73, 0), g.i_or(74, 0)));
-        let (first, then) = if p.vertices.iter().any(model::Vertex::is_spline_frame) { (surface, frame) } else { (frame, surface) };
-        let Some((m, n)) = size(first.0, first.1).or_else(|| size(then.0, then.1)) else {
+        // Without the frame's vertices only the surface's counts describe the grid.
+        let dims = if p.vertices.iter().any(model::Vertex::is_spline_frame) {
+            size(surface.0, surface.1)
+        } else {
+            size(frame.0, frame.1).or_else(|| size(surface.0, surface.1))
+        };
+        let Some((m, n)) = dims else {
             self.warn(MESH_VERTICES);
             return None;
         };
