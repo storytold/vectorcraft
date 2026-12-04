@@ -33,6 +33,7 @@
 //! noise (`seed` parameter, default 0); the random Pixelate filters hash their pattern's cells,
 //! anchored at the object's centre.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod addons;
 mod adjust;
