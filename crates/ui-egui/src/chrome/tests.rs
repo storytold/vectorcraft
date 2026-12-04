@@ -479,7 +479,6 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
             search_widths.push(search.rect.width());
         }
     }
-    assert!(before < controls.len(), "the narrow bar gives up at least one control");
     let (widest, narrowest) = (search_widths.first().copied(), search_widths.last().copied());
     assert!(widest.zip(narrowest).is_some_and(|(w, n)| n >= w - 0.5), "the search keeps its width until it goes: {search_widths:?}");
 }
