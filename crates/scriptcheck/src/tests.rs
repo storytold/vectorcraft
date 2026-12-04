@@ -999,11 +999,85 @@ fn an_own_save_as_that_may_replace_itself_writes_a_file() {
         "var a = {saveAs: function () { this.saveAs = function (g) { doc.saveAs(g); }; }};\n",
         "var b = {saveAs: function () { b.saveAs = w; }};\n",
         "var c = {saveAs: function (g) { return g; }, install: function () { this.n = 1; }};\n",
-        "a.saveAs(f); a.saveAs(f);\n",
+        "a.saveAs(f);\n",
+        "a.saveAs(f);\n",
         "b.saveAs(f);\n",
         "c.saveAs(f);\n",
     ));
-    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 6, 7][..]));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 6, 7, 8][..]));
+}
+
+/// A loop that replaces a variable's `saveAs` (`local.saveAs = …`, `local['saveAs'] = …`) may run a
+/// call of it before the replacement in the text on a later pass: the call writes a file. A loop
+/// that only calls the method, or replaces it on another object, leaves it the script's own.
+#[test]
+fn an_own_save_as_replaced_later_in_a_loop_writes_a_file() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var local = {saveAs: function () {}};\n",
+        "for (;;) { local.saveAs(f); local.saveAs = g; }\n",
+        "var other = {saveAs: function () {}};\n",
+        "while (n--) { other.saveAs(f); other['saveAs'] = g; }\n",
+        "var calm = {saveAs: function () {}};\n",
+        "for (;;) { calm.saveAs(f); holder.calm.saveAs = g; }\n",
+        "for (;;) { calm.saveAs(f); }\n",
+        "for (;;) { calm.saveAs(f); holder.calm['saveAs'] = g; }\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 5][..]));
+}
+
+/// A function declared after a call is hoisted, so it may replace the variable's `saveAs` before the
+/// call runs: the call writes a file. A function that only calls the method, or replaces it on a
+/// variable of its own, leaves it the script's own.
+#[test]
+fn a_hoisted_function_declared_later_that_replaces_the_method_ends_the_own_save_as() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var local = {saveAs: function () {}};\n",
+        "local.saveAs(f);\n",
+        "install();\n",
+        "function install() { local.saveAs = app.activeDocument.saveAs; }\n",
+        "var other = {saveAs: function () {}};\n",
+        "other.saveAs(f);\n",
+        "function swap(w) { other['saveAs'] = w; }\n",
+        "var calm = {saveAs: function () {}};\n",
+        "calm.saveAs(f);\n",
+        "function d() { calm.saveAs(f); }\n",
+        "function e() { var calm = {}; calm.saveAs = 1; }\n",
+        "var third = {saveAs: function () {}};\n",
+        "third.saveAs(f);\n",
+        "function h(w) { third['save\\x41s'] = w; }\n",
+        "function run() {\n",
+        "  var mine = {saveAs: function () {}};\n",
+        "  fix(); mine.saveAs(f);\n",
+        "  function fix() { mine.saveAs = app.activeDocument.saveAs; }\n",
+        "}\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 7, 11, 14, 18][..]));
+}
+
+/// A global variable read through the global object as a value (`$.global.local`, `this.local`,
+/// `globalThis.local`) may be held under another name, also by a hoisted function declared before
+/// the literal: the variable's `saveAs` writes a file.
+#[test]
+fn a_global_member_used_as_a_value_ends_the_own_save_as() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "function a() { var alias = $.global.local; alias.saveAs = app.activeDocument.saveAs; }\n",
+        "var local = {saveAs: function () {}};\n",
+        "local.saveAs(f);\n",
+        "var other = {saveAs: function () {}};\n",
+        "var held = this.other;\n",
+        "other.saveAs(f);\n",
+        "function b() { use(globalThis.third); }\n",
+        "var third = {saveAs: function () {}};\n",
+        "third.saveAs(f);\n",
+        "var calm = {saveAs: function () {}};\n",
+        "use(holder.calm);\n",
+        "calm.saveAs(f);\n",
+        "function g() { var mine = {saveAs: function () {}}; var alias = $.global.mine; mine.saveAs(f); }\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 7, 10][..]));
 }
 
 /// A function declared before the literal is hoisted, so it may change or share the variable before

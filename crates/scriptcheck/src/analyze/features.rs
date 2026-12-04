@@ -495,6 +495,25 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
     }
 
+    /// The global variable `name` read through the global object may be held under another name
+    /// ([`Self::forget_writer`]). A variable of that name that the innermost function body or a
+    /// `catch` block declares is another variable, and keeps its literal's methods.
+    fn forget_global_writer(&mut self, name: &str) {
+        let shadowed = self.scopes.last().is_some_and(|s| s.saved.contains_key(name)) || self.catches.iter().any(|c| c.name == name);
+        if !shadowed {
+            self.forget_writer(name);
+            return;
+        }
+        for s in &mut self.scopes {
+            if let Some(saved) = s.saved.get_mut(name) {
+                saved.writer = 0;
+            }
+        }
+        for c in self.catches.iter_mut().filter(|c| c.name == name) {
+            c.saved.writer = 0;
+        }
+    }
+
     /// Any variable may have been given another value through the global object
     /// ([`Self::forget_writer`] for every name).
     fn forget_writers(&mut self) {
@@ -547,8 +566,11 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 if at.is_some() && !self.scopes.is_empty() && !self.declared_in_body(r.text) {
                     return 0;
                 }
+                // A function body that replaces the method may run before the call, wherever it is in
+                // the text.
                 let looped = at.is_some_and(|at| {
                     self.declared.looped_full
+                        || self.declared.method_replaced.contains(r.text)
                         || self.declared.looped.get(&(self.scopes.last().map(|s| s.start), r.text)).is_some_and(|ids| {
                             let next = self.declared.loop_spans.partition_point(|(start, _)| *start <= at);
                             next.checked_sub(1).is_some_and(|id| at < self.declared.loop_spans[id].1 && ids.binary_search(&id).is_ok())
@@ -675,11 +697,21 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         {
             match name.clone() {
                 Some(name) => {
-                    self.forget_writer(&name);
+                    self.forget_global_writer(&name);
                     self.share_early_as(&name, true);
                 }
                 None => self.forget_writers(),
             }
+        }
+        // `$.global.local`, `this.local` or `globalThis.local` used as a value (`var alias = this.local`),
+        // not `holder.local`: another name may hold the global variable's object.
+        if !changes
+            && !t.is(".")
+            && !t.is("[")
+            && let Some(m) = h0.filter(|s| s.kind == T::Ident && self.global_member == Some(s.start))
+        {
+            self.forget_global_writer(m.text);
+            self.share_early_as(m.text, true);
         }
         // A document write method of a global variable replaced through a bracket form:
         // `$.global['local'].saveAs = …`, `this['local']['saveAs'] = …` or `$.global.local['saveAs'] = …`.

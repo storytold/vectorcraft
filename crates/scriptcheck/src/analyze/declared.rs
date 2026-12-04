@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Acc, Brackets, COMPOUND, Lexer, LineBreaks, Read, Sig, T, Token, catalog, directives, for_in, goes_on_after, goes_on_with, is, member_mark,
-    unquote, word,
+    Acc, Brackets, COMPOUND, Lexer, LineBreaks, Read, Sig, T, Token, catalog, directives, exact_unquote, for_in, goes_on_after, goes_on_with, is,
+    member_mark, unquote, word,
 };
 
 /// The names that give variables values the analysis doesn't read: a `with` statement makes an
@@ -76,6 +76,10 @@ pub(crate) struct Declared<'s> {
     /// also before its body in the text when it is a declaration, so a variable of that name may lose
     /// the value an assignment the analysis read gave it.
     pub(super) body_assigned: HashSet<&'s str>,
+    /// The variables whose document write method a function body replaces (`local.saveAs = …`,
+    /// `local['saveAs'] = …`), unless the body declared the name before it. The function may run at
+    /// any time after it is defined, also before its body in the text when it is a declaration.
+    pub(super) method_replaced: HashSet<&'s str>,
     /// The file has an `#include` line: the included file's code may give its variables values.
     pub(super) includes: bool,
     /// The variables assigned inside a loop, its parentheses included (`name = …`), each by the
@@ -134,6 +138,9 @@ struct Declarations<'s, 'a, 'l> {
     brackets: Brackets,
     /// The three significant tokens before this one, the latest first.
     h: [Option<Sig<'s>>; 3],
+    /// The two significant tokens before the three of `h`, the latest first.
+    h3: Option<Sig<'s>>,
+    h4: Option<Sig<'s>>,
     /// `function` was read at this bracket depth, and its body's `{` is still to come.
     function: Option<usize>,
     /// The bracket depth of the `var` statement being read.
@@ -195,6 +202,8 @@ pub(crate) fn declarations<'s>(src: &'s str, acc: &mut Acc) -> Declared<'s> {
         acc,
         brackets: Brackets::default(),
         h: [None; 3],
+        h3: None,
+        h4: None,
         function: None,
         var_depth: None,
         assign: None,
@@ -281,6 +290,9 @@ impl<'s> Declarations<'s, '_, '_> {
                 self.keep_looped(None, name, vec![id]);
             }
         }
+        if t.is("=") {
+            self.method_replacement();
+        }
         if let Some(after_new) = self.assign.take() {
             if t.word("new") && !after_new {
                 self.assign = Some(true);
@@ -304,7 +316,43 @@ impl<'s> Declarations<'s, '_, '_> {
         if !self.bodies.is_empty() || self.untracked.is_some() {
             self.body_assignment(&t, depth);
         }
+        self.h4 = self.h3;
+        self.h3 = self.h[2];
         self.h = [Some(t), h0, h1];
+    }
+
+    /// `=` after `local.saveAs` or `local['saveAs']`, one of the document write methods: in a loop,
+    /// `local` may hold another method when a call of it earlier in the loop runs again
+    /// ([`Declared::looped`]); in a function body that does not declare `local`, the function may
+    /// replace the method before any call of it runs ([`Declared::method_replaced`]).
+    fn method_replacement(&mut self) {
+        let [h0, h1, h2] = self.h;
+        let receiver = if is(h1, ".") && h0.is_some_and(|s| s.kind == T::Ident && catalog::DOM_FILE_WRITES.contains(&s.text)) {
+            h2.filter(|s| s.kind == T::Ident && !member_mark(self.h3))
+        } else if is(h0, "]")
+            && is(h2, "[")
+            && let Some(key) = h1.filter(|s| s.kind == T::Str)
+        {
+            // A key whose escapes do not decode to one exact name may spell any method's.
+            let writes = exact_unquote(key.text).is_none_or(|m| catalog::DOM_FILE_WRITES.contains(&m.as_str()));
+            self.h3.filter(|s| writes && s.kind == T::Ident && !member_mark(self.h4))
+        } else {
+            None
+        };
+        let Some(name) = receiver.map(|s| s.text) else { return };
+        if !self.loops.is_empty() {
+            self.looped(name);
+        }
+        // Only the innermost body's own variable is not the one a nested function may reach from
+        // outside before the call runs.
+        let own = self.untracked.is_none() && self.bodies.last().is_some_and(|b| b.names.contains(name));
+        if (!self.bodies.is_empty() || self.untracked.is_some()) && !own {
+            if self.out.method_replaced.contains(name) || self.acc.room(self.out.method_replaced.len()) {
+                self.out.method_replaced.insert(name);
+            } else {
+                self.out.unsure = true;
+            }
+        }
     }
 
     /// `t` inside a function body at bracket depth `depth`: the name it assigns, when it assigns one
