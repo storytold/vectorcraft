@@ -750,19 +750,14 @@ pub fn recent_files(app: &VectorcraftApp) -> &[String] {
     &r[..r.len().min(app.session.prefs.recent_files_count as usize)]
 }
 
-/// File → Revert: ask first; OK runs `file.revert` with `confirmed`, which goes to the engine.
+/// File → Revert: ask first ([`dialogs::confirm::ask_revert`]); Revert runs `file.revert` with `confirmed`, which goes
+/// to the engine.
 pub fn ask_revert(app: &mut VectorcraftApp) -> Result<Value, String> {
     let c = vectorcraft_engine::find_command("file.revert").ok_or("no revert command")?;
     (c.enabled)(&app.session)?;
     let name = app.session.active().map(|d| d.title()).unwrap_or_default();
     let message = crate::i18n::fmt(tl!("Revert to the saved version of “{name}”?"), &[("name", &name)]);
-    dialogs::confirm::ask_in_document(
-        app,
-        &message,
-        tl!("Changes made since it was last saved will be lost."),
-        "file.revert",
-        json!({ "confirmed": true }),
-    );
+    dialogs::confirm::ask_revert(app, &message, tl!("Changes made since it was last saved will be lost."));
     Ok(json!({ "pending": dialogs::confirm::KIND }))
 }
 

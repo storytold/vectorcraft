@@ -1,10 +1,12 @@
 //! Questions and messages on the dialog host: a question answered with OK or Cancel, where OK runs
 //! a command ([`ask`]); a message with a Close button ([`tell`]); the question whether a save or
 //! export may replace files ([`ask_replace_files`]); the Type tool's missing-fonts question
-//! ([`ask_missing_font_edit`]). Both texts are shown as given: callers translate their template
-//! before filling in a name, so the name is never translated.
+//! ([`ask_missing_font_edit`]); File › Revert's question, answered with Revert or Cancel
+//! ([`ask_revert`]). Both texts are shown as given: callers translate their template before
+//! filling in a name, so the name is never translated.
 
 use craft::ui::dialog::{Alert, DialogHost, DialogId, DialogResult, HostedAlert, PromptChoice, StackDialog, StandardPrompt, StartupStage};
+use craft::ui::sections::DialogRole;
 use egui::Context;
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::ScopeHandle;
@@ -82,7 +84,8 @@ macro_rules! wrapped_dialog {
 }
 pub(crate) use wrapped_dialog;
 
-/// A confirmation: its tag is an [`Asked`].
+/// A confirmation: its tag is an [`Asked`]. Its answer other than Cancel (OK, or Revert in [`ask_revert`]'s) runs the
+/// tag's command.
 pub(crate) struct Question(StandardPrompt);
 
 /// The tag of a confirmation ([`ask`]): the command OK runs, and the access it runs under.
@@ -155,17 +158,48 @@ pub(crate) fn ask_in_document_contents(app: &mut VectorcraftApp, message: &str, 
 }
 
 fn ask_for(app: &mut VectorcraftApp, document: Option<DocumentOwner>, message: &str, detail: &str, command: &str, params: Value) {
+    let prompt = StandardPrompt::custom(message.to_string()).button(PromptChoice::Proceed, tl!("OK")).button(PromptChoice::Cancel, tl!("Cancel"));
+    open_asked(app, document, prompt, message, detail, command, params);
+}
+
+/// Ask File › Revert's question about the active document: `message` (with an optional `detail` line), both in the UI
+/// language. Revert, in the danger look, runs `file.revert` with `confirmed` while that document is active; Cancel keeps
+/// the changes. Cancel is the default button: it has the focus first and Enter answers it, so no key press on its own
+/// throws the changes away. A programmatic OK (`ui.dialog.confirm`) answers Revert.
+pub(crate) fn ask_revert(app: &mut VectorcraftApp, message: &str, detail: &str) {
+    let Some(document) = app.session.active().map(|st| DocumentOwner { uid: st.uid, reverts: None }) else {
+        return;
+    };
+    let mut prompt = StandardPrompt::custom(message.to_string())
+        .button(PromptChoice::Alternate, tl!("Revert"))
+        .button(PromptChoice::Cancel, tl!("Cancel"))
+        .alternate_role(DialogRole::Destructive)
+        .default_choice(PromptChoice::Cancel);
+    // What automation's OK answers, kept apart from the default the user sees.
+    prompt.set_choice(PromptChoice::Alternate);
+    open_asked(app, Some(document), prompt, message, detail, "file.revert", json!({ "confirmed": true }));
+}
+
+/// Opens `prompt`, the question `message`, with `detail` under it when there is one; its answer other than Cancel runs
+/// `command` with `params` ([`pump`]).
+fn open_asked(
+    app: &mut VectorcraftApp,
+    document: Option<DocumentOwner>,
+    mut prompt: StandardPrompt,
+    message: &str,
+    detail: &str,
+    command: &str,
+    params: Value,
+) {
     let Some(dialogs) = app.dialogs() else {
         app.status(format!("{message} (no window to ask in)"));
         return;
     };
-    let mut prompt = StandardPrompt::custom(message.to_string());
     if !detail.is_empty() {
         prompt = prompt.paragraph(detail.to_string());
     }
     let asked = Asked { command: command.to_string(), params, document, scope: ScopeHandle::capture(), automated: app.automation_asked() };
-    let prompt = prompt.button(PromptChoice::Proceed, tl!("OK")).button(PromptChoice::Cancel, tl!("Cancel")).tag(asked);
-    dialogs.with(|host| host.open(Question(prompt)));
+    dialogs.with(|host| host.open(Question(prompt.tag(asked))));
 }
 
 /// Tell the user `message` (with an optional `detail` line), both in the UI language, in a dialog
@@ -280,15 +314,15 @@ fn answer_missing_font_edit(app: &mut VectorcraftApp, token: u64, ok: bool) {
     }
 }
 
-/// Each frame: runs the command of a confirmation answered OK, and forgets the messages the user
-/// closed. The command runs after the host's lock is released and the question is closed, so a
-/// dialog the command opens stays open.
+/// Each frame: runs the command of a confirmation answered OK (or Revert), and forgets the
+/// messages the user closed. The command runs after the host's lock is released and the question
+/// is closed, so a dialog the command opens stays open.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
     let Some(dialogs) = app.dialogs() else {
         return;
     };
     if let Some(DialogResult::Ok(mut answer)) = dialogs.with(|host| host.take::<Question>())
-        && answer.choice == PromptChoice::Proceed
+        && matches!(answer.choice, PromptChoice::Proceed | PromptChoice::Alternate)
         && let Some(Asked { command, params, document, scope, automated }) = answer.take_tag::<Asked>()
     {
         let refusal = document.and_then(|owner| match app.session.active() {
