@@ -492,6 +492,18 @@ pub(crate) fn snap_if_aligned(n: &mut Node) {
     }
 }
 
+/// Whether the pixel-grid snap after an edit ([`refresh`]) can move object `n`: `n` holds
+/// pixel-aligned art ([`holds_aligned`]) or an instance of a symbol in `symbols`, the document's
+/// pixel-aligned symbols ([`aligned_symbols`]).
+pub(crate) fn snaps_after_edit(n: &Node, symbols: &HashMap<String, Affine>) -> bool {
+    holds_aligned(n) || !symbols.is_empty() && holds_instance(n, symbols)
+}
+
+/// The pixel-aligned symbols of `d`, keyed by name, for [`snaps_after_edit`].
+pub(crate) fn aligned_symbols(d: &Document) -> HashMap<String, Affine> {
+    d.pixel_aligned_symbols().into_iter().map(|name| (name, Affine::IDENTITY)).collect()
+}
+
 /// Whether `n` or an object in it, or in the art of a linked opacity mask in it, is pixel-aligned.
 /// It goes only where a transform of `n` goes: not into unlinked masks.
 fn holds_aligned(n: &Node) -> bool {
