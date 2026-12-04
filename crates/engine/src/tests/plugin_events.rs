@@ -44,7 +44,11 @@ fn local_session() -> Session {
 }
 
 fn subscribe(s: &mut Session, id: &str, events: &str, handler: &str) {
-    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["progress","events"],"events":{events}}}"#);
+    subscribe_with_permissions(s, id, events, handler, &["progress", "events"]);
+}
+
+fn subscribe_with_permissions(s: &mut Session, id: &str, events: &str, handler: &str, permissions: &[&str]) {
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{},"events":{events}}}"#, json!(permissions));
     let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, handler)).unwrap();
     let plugin = vectorcraft_plugins::Plugin::load(&wasm, vectorcraft_plugins::Limits::default()).unwrap();
     s.plugin_events.test_subscribers.as_mut().unwrap().push(std::sync::Arc::new(plugin));
@@ -565,6 +569,9 @@ fn a_plugin_installed_before_the_delivery_gets_no_earlier_events() {
 /// frame, reaches it.
 #[test]
 fn a_change_after_the_install_in_the_same_frame_reaches_the_plugin() {
+    if !super::in_own_process("tests::plugin_events::a_change_after_the_install_in_the_same_frame_reaches_the_plugin") {
+        return;
+    }
     let id = "test.events.same_frame";
     let mut s = session();
     let doc = s.doc().unwrap().uid;
@@ -584,12 +591,18 @@ fn a_change_after_the_install_in_the_same_frame_reaches_the_plugin() {
 #[test]
 fn a_change_to_a_document_opened_since_the_last_delivery_gives_its_event() {
     let id = "test.events.new_doc";
-    let mut s = session();
+    let mut s = local_session();
     let dir = std::env::temp_dir().join(format!("vectorcraft-engine-plugin-events-new-doc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("new-doc.vectorcraft").to_string_lossy().into_owned();
     run(&mut s, "document.save", json!({"path": path}));
-    install(&mut s, id, r#"["selection.changed","document.opened","layer.changed"]"#, &["doc.read"], "", tpl::LOG_EVENT, &[]);
+    subscribe_with_permissions(
+        &mut s,
+        id,
+        r#"["selection.changed","document.opened","layer.changed"]"#,
+        tpl::LOG_EVENT,
+        &["progress", "events", "doc.read"],
+    );
     s.plugin_event_frames = true;
     s.deliver_plugin_events();
     assert!(given(&mut s, id).is_empty());
@@ -598,12 +611,14 @@ fn a_change_to_a_document_opened_since_the_last_delivery_gives_its_event() {
     let created = s.doc().unwrap().uid;
     let r = rect(&mut s, 10.0);
     run(&mut s, "select.set", json!({"ids": [r.0]}));
+    s.begin_plugin_event_frame();
     s.deliver_plugin_events();
     assert_eq!(given(&mut s, id), [json!({"type": "selection.changed", "document": created, "count": 1, "ids": [r.0], "truncated": false})]);
 
     run(&mut s, "document.open", json!({"path": path}));
     let opened = s.doc().unwrap().uid;
     let layer = run(&mut s, "layer.new", json!({"name": "Notes"}))["id"].as_u64().unwrap();
+    s.begin_plugin_event_frame();
     s.deliver_plugin_events();
     let got = given(&mut s, id);
     assert_eq!(types(&got), ["document.opened", "layer.changed"], "{got:?}");
@@ -612,7 +627,6 @@ fn a_change_to_a_document_opened_since_the_last_delivery_gives_its_event() {
     s.deliver_plugin_events();
     assert!(given(&mut s, id).is_empty(), "once");
     std::fs::remove_dir_all(&dir).ok();
-    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 /// A save waiting for delivery is not given to the same module removed and installed again before
@@ -658,6 +672,9 @@ fn a_module_installed_again_by_another_session_gets_no_earlier_event() {
 /// reason of the change after its install; the plug-in installed before is given both.
 #[test]
 fn a_plugin_installed_between_layer_changes_gets_only_the_later_reason() {
+    if !super::in_own_process("tests::plugin_events::a_plugin_installed_between_layer_changes_gets_only_the_later_reason") {
+        return;
+    }
     let (early, late) = ("test.events.reasons_early", "test.events.reasons_late");
     let mut s = session();
     let first = s.doc().unwrap().active_layer.unwrap();
@@ -773,9 +790,9 @@ fn a_failed_script_gives_its_save_but_not_its_open() {
 #[test]
 fn a_delivery_between_script_slices_holds_the_script_events() {
     let id = "test.events.between_slices";
-    let mut s = session();
+    let mut s = local_session();
     let doc = s.doc().unwrap().uid;
-    install(&mut s, id, r#"["document.saved","document.opened"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    subscribe(&mut s, id, r#"["document.saved","document.opened"]"#, tpl::LOG_EVENT);
     s.plugin_event_frames = true;
     let dir = std::env::temp_dir().join(format!("vectorcraft-engine-plugin-events-between-slices-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -794,6 +811,7 @@ fn a_delivery_between_script_slices_holds_the_script_events() {
     let bytes = vectorcraft_format::base64_decode(&data).unwrap();
     let index = crate::cmd::fileio::open_bytes(&mut s, "front.vectorcraft", &bytes, None).unwrap()["index"].as_u64().unwrap();
     let front = s.documents()[index as usize].uid;
+    s.begin_plugin_event_frame();
     s.deliver_plugin_events();
     assert_eq!(given(&mut s, id), [json!({"type": "document.opened", "document": front})], "only the frontend's open, while the run is paused");
     let mut slices = 0;
@@ -805,10 +823,10 @@ fn a_delivery_between_script_slices_holds_the_script_events() {
         }
     };
     assert!(r.is_err(), "the script threw");
+    s.begin_plugin_event_frame();
     s.deliver_plugin_events();
     assert_eq!(given(&mut s, id), [json!({"type": "document.saved", "document": doc})], "the script's save, and not its open");
     std::fs::remove_dir_all(&dir).ok();
-    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 /// A `selection.changed` event of a plug-in without `doc.read` gives the count and no ids; one
