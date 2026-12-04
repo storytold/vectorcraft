@@ -3245,9 +3245,13 @@ through `$`:
   `Stale page item`. Layer objects also become stale after their document is reverted, and so do the `pageItems`,
   `groupItems` and `compoundPathItems` of a layer or group, the `pathItems` of a compound path (`Stale page item`)
   and `Artboard` objects (`Stale artboard`); the document's own collections list the reverted document.
-  `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's
+  `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's `pathItems`,
   `groupItems` or `compoundPathItems`, throws and deletes nothing when it would delete the clipping path of a group
-  or layer that keeps other objects. `remove()` on an object that
+  or layer that keeps other objects. The document's `pathItems.removeAll()` still deletes the paths of a group that
+  is the clipping path when a visible text object that lays out glyphs stays inside that group, because the text then
+  clips. Text beside the clipping path in the clipping group does not count. Hidden text, text
+  in a hidden group, blank text without a list marker, area text too short for its first line, and text that a clipping group nested in
+  the mask clips do not keep it clipping, so `removeAll()` then throws and deletes nothing. `remove()` on an object that
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
@@ -4881,7 +4885,9 @@ carriage returns and the two together break lines, and other control characters 
 Pictures. The console keeps at most 2,048 lines and 1 MiB of text and drops the oldest lines past that. A line longer
 than 4,096 bytes, and a script's name longer than 256 bytes, is cut with `…`. When the console has dropped or cut any lines, a note at the top counts them. The panel lays out only the
 rows in view. Click a line to select it and Shift-click to extend the selection. Clear, Copy Selected and Copy All are
-at the bottom of the panel and in its menu. Output goes on while the panel is closed.
+at the bottom of the panel and in its menu. Right-click a selected line to keep the range. Choose Copy Line
+to copy just that line, or Copy Selected to copy from the first selected line through the last. Right-clicking
+an unselected line selects it. Output goes on while the panel is closed.
 
 - `script.console {}` returns `{lines: [{run, name, kind, text}], droppedLines, truncatedLines}`. `run` is the
   run's number in the session, and `kind` is `start`, `output`, `log`, `error`, `end` or `report`. An end line's text
@@ -11961,7 +11967,8 @@ every artboard, and Lock All Except Selected acts on the artboards that are not 
 that is not selected first selects it alone. An entry that cannot run is left out: Cut with a locked artboard or every
 artboard selected, Delete Artboards with no artboard to delete, Select All Artboards with every artboard selected, Fit
 to Artwork Bounds with no art on a selected unlocked artboard, Switch Orientation with no selected artboard to change,
-and a lock entry with no artboard to change. The menu measures the art for Delete Empty Artboards and
+and a lock entry with no artboard to change. When two lock or unlock entries would change the same artboards, the
+menu shows the more specific action. The menu measures the art for Delete Empty Artboards and
 Fit to Artwork Bounds once, at the right-click. Paste centers copied artboards on the right-click's point
 (`edit.paste {artboardsAt: [x, y]}`) and centers copied objects there too (`center`). Chosen from a menu or the command
 palette with the tool in use, `artboard.new` makes the new artboard active, `artboard.duplicate` selects the copies,
@@ -17073,7 +17080,13 @@ key holds a gradient or a pattern, the count is the largest distance between the
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
 keys without bounds make 1 step. `starts` gives, per object, the anchor of its first subpath the blend starts
-from (as the Blend tool's clicks on anchor points do; an open path's last anchor runs it the other way). With the
+from (as the Blend tool's clicks on anchor points do; an open path's last anchor runs it the other way). Steps
+between two live rectangles with the same corner kinds and the same rotation and reflection, and with no scale
+or shear left in their transforms, are live rectangles whose width, height and drawn corner radii lie between
+the keys', so their rounded corners stay circular arcs. The drawn radius is a key's radius fitted to its sides (a
+20 by 10 key that stores a radius of 50 blends with a radius of 5). On a straight spine the steps' positions also
+lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching. A start anchor given in
+`starts` for either key also sends live rectangles through anchor matching; an all-null `starts` does not. With the
 Blend tool, `press_key` Escape drops the object clicked first and stops the next click adding to the blend
 just made; the document and the selection stay as they are. A blend
 among the objects takes the others in as more key objects, keeping its options, name, transparency and whether it

@@ -742,18 +742,24 @@ fn the_data_of_an_image_too_large_to_hold_is_skipped() {
 }
 
 /// Measuring the data of an image too large to hold decompresses it, and that is charged to the
-/// operation budget: a program kept in a reusable stream, whose image over 300 MB of compressed
-/// zeros is left out and measured again each time a loop runs the stream from its start, runs out
-/// of the budget after it measured the data in full more than once and at most five times.
+/// operation budget: a program kept in a reusable stream, whose image over compressed zeros is
+/// left out and measured again each time a loop runs the stream from its start, runs out of the
+/// budget after it measured the data in full more than once and at most five times. The reader
+/// holds 1 MiB here, the zeros decompress to 4 MiB, and the budget a file has whatever its length
+/// pays for measuring them twice.
 #[test]
 fn measuring_data_too_large_to_hold_in_a_loop_runs_out_of_the_budget() {
+    const LIMIT: usize = 1 << 20;
+    const DECODED: usize = 4 * LIMIT;
     let mut program =
         b"10000 10000 8 [1 0 0 1 0 0] currentfile << /Predictor 15 /Colors 3 /Columns 10000 >> /FlateDecode filter false 3 colorimage\n".to_vec();
-    program.extend(crate::ps::deflate(&vec![0u8; 300 << 20]));
+    program.extend(crate::ps::deflate(&vec![0u8; DECODED]));
     let hex: String = program.iter().map(|b| format!("{b:02x}")).collect();
-    let measured =
-        super::tests::runs_out_of_budget_measuring(&format!("/P <{hex}> /ReusableStreamDecode filter def {{ P 0 setfileposition P cvx exec }} loop"));
-    assert!(((300 << 20) + 1..=5 * (300 << 20)).contains(&measured), "{measured} bytes measured");
+    let body = format!("/P <{hex}> /ReusableStreamDecode filter def {{ P 0 setfileposition P cvx exec }} loop");
+    let measured = super::interp::with_ops_limit(DECODED as u64 / 8, || {
+        crate::import::data::with_data_limit(LIMIT, || super::tests::runs_out_of_budget_measuring(&body))
+    });
+    assert!((DECODED as u64 + 1..=5 * DECODED as u64).contains(&measured), "{measured} bytes measured");
 }
 
 /// When an image too large to read is left out, the data of its mask (`InterleaveType` 3) is

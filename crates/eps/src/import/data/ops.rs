@@ -22,7 +22,7 @@ pub(super) const fn max_data() -> usize {
 
 /// The most bytes one filter or image reads: [`DATA_LIMIT`] of this thread.
 #[cfg(test)]
-pub(super) fn max_data() -> usize {
+pub(crate) fn max_data() -> usize {
     DATA_LIMIT.get()
 }
 
