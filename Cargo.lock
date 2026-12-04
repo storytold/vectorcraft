@@ -9005,6 +9005,7 @@ dependencies = [
 name = "vectorcraft-render"
 version = "0.25.1"
 dependencies = [
+ "bytemuck",
  "craft-gif",
  "craft-image-codecs",
  "craft-psd",
