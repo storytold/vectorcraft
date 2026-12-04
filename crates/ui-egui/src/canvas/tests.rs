@@ -6975,7 +6975,7 @@ fn the_worker_s_frame_reaches_its_texture_image_in_the_buffer_it_was_rendered_in
     let color = color_image_owned(frame);
     assert_eq!(color.pixels.as_ptr() as usize, at, "the frame's pixels are handed to the image, not copied");
     let bytes = vectorcraft_render::Renderer::new().render(&doc, job.w, job.h, job.view, &job.opts);
-    assert!(color.pixels == color_image(&bytes).pixels, "the image holds the frame's pixels");
+    assert!(bytemuck::cast_slice::<Color32, u8>(&color.pixels) == bytes.pixels.as_slice(), "the image holds the frame's pixels");
     assert_eq!(color.size, [256, 128]);
     // A raster whose pixels don't match its size gives an empty image of that size.
     let short = vectorcraft_render::Rendered { width: 3, height: 2, pixels: vec![u32::MAX; 5] };
