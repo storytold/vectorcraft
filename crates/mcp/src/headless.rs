@@ -1,7 +1,9 @@
 //! An in-process engine session that answers the control-channel methods itself.
 
+use std::path::Path;
 use std::sync::Arc;
 
+use craft::platform::open::same_file;
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
@@ -376,8 +378,15 @@ impl Headless {
 
     /// `app.open {path, importer?, params?}`: any readable file as a new active document
     /// (`document.open`, with the importer plug-in `importer` names and its parameters `params`).
+    /// A file that is already open comes to the front with its unsaved edits instead, as in the
+    /// app; `importer` (File › Open With) always reads the file again.
     pub fn open(&mut self, p: &Value) -> Result<Value, String> {
         let path = s(p, "path").ok_or("missing `path`")?;
+        if p.get("importer").is_none_or(Value::is_null)
+            && let Some(r) = self.activate_open(path)?
+        {
+            return Ok(r);
+        }
         let mut params = json!({"path": path});
         for k in ["importer", "params"] {
             if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
@@ -386,6 +395,26 @@ impl Headless {
         }
         let roots = self.roots.clone();
         file_access::confine(roots.as_ref(), || self.session.execute("document.open", &params)).map_err(|e| e.to_string())
+    }
+
+    /// The document already open from the file `path`, made active → the app's reply for it
+    /// (`activated: true`), or `None` when no document is open from that file.
+    fn activate_open(&mut self, path: &str) -> Result<Option<Value>, String> {
+        // A folder the agent may not read stays out of reach, open or not.
+        file_access::check_read(path).map_err(|e| e.to_string())?;
+        let canonical = std::fs::canonicalize(path).ok();
+        let Some(index) = self
+            .session
+            .documents()
+            .iter()
+            .position(|st| st.path.as_deref().is_some_and(|open| same_file(Path::new(open), Path::new(path), canonical.as_deref())))
+        else {
+            return Ok(None);
+        };
+        let st = &self.session.documents()[index];
+        let r = json!({"index": index, "title": st.title(), "format": st.format, "warnings": [], "restored": false, "activated": true});
+        self.session.execute("document.activate", &json!({"index": index})).map_err(|e| e.to_string())?;
+        Ok(Some(r))
     }
 
     /// `app.save {path?, format?, options?}`: `document.save` (by default the document's own path and
