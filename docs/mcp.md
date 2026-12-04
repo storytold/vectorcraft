@@ -7129,7 +7129,8 @@ act on several fills/strokes at once, and `appearance.showAllHidden` makes every
 visible again. In remote mode, `effect.dialog {effect, index, item}` opens an applied effect's dialog prefilled
 (`ui.dialog.confirm` runs `effect.setParams`); see the control protocol for the "already applied" question.
 `effect.move` rejects a `copy` value that is not a boolean, and every command that takes `aligned` rejects an `aligned`
-value that is not a boolean.
+value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within an
+identical object effect list or within a shared fill or stroke. Copies and moves between lists require equal appearances.
 
 Effect dialogs use the targeted object, group, or layer shown in Appearance. The Transform dialog previews valid
 numbers as they are typed, including Copies, distances with units, and rotation. With Preview off, changes apply

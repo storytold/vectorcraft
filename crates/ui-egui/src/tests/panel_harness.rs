@@ -510,6 +510,11 @@ impl Panel {
         self.fixture.tree().focused_key() == self.look(name).node
     }
 
+    /// Whether the row or item named `name` reports itself selected.
+    pub(crate) fn selected(&self, name: &str) -> bool {
+        self.fixture.tree().selected_of(self.look(name).node).unwrap_or(false)
+    }
+
     /// Whether the zero-based control of `role` has focus, including rows with identical names.
     pub(crate) fn focused_nth(&self, role: craft::ui::contract::Role, index: usize) -> bool {
         self.fixture.tree().focused_key() == self.look_nth(role, index).node
