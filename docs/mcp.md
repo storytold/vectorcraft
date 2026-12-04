@@ -42,7 +42,8 @@ does: open VectorCraft and wait for it (the default), run the call in a session 
 the agent folders, or answer with an error that asks to open VectorCraft. `--when-closed
 launch|headless|error` overrides the choice for one server. A session that went headless stays headless, so
 documents don't move under the agent. While agents may not use VectorCraft, plain `mcp` runs headless with
-only the folders given on its command line, as before.
+only the folders given on its command line, as before. If no agent folder is set and the default folder cannot
+be created, a headless agent session has no file access. Its `agent_folders` response lists no folders.
 
 Preferences › AI Integrations shows the switch's state, the port agents connect on, Control Port (0: any free
 port), the two folders and the closed-app choice. Without the `AI-MCP` flag it only says that agents use
