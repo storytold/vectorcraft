@@ -4392,7 +4392,7 @@ https://www.indesignjs.de/indesignapi/illustrator/illustrator.d.ts describe it. 
 when the run's active document (a document the script made included) is in CMYK, an RGB pick is returned as CMYK, so
 the color's `typename` can differ from the picker's model and from the color given. An answer taken from `answers`
 keeps the color model it was given. The picker opens on the color as
-given, whatever Only Web Colors was left at in another picker. OK with the color unchanged and Cancel return a new object of the color the
+given, whatever Only Web Colors was left at in another picker. OK with both the color and its model unchanged, and Cancel, return a new object of the color the
 script gave. The picker shows no preview on the selection and has no Stop button: the status bar's Stop and quitting
 end the run as they do at the other dialogs, and close the picker. They also end a screen color sample
 (`ui.sampleScreenColor` with `picker`, or the picker's eyedropper) that the picker started, and drop a sampled color
