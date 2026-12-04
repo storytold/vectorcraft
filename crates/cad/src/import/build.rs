@@ -633,8 +633,21 @@ impl<'d, 'a> Build<'d, 'a> {
         if !(xf.as_coeffs().iter().all(|v| v.is_finite()) && xf.determinant() != 0.0) {
             return None;
         }
-        // The clip boundary in document space, unless it shows the whole image.
-        let clip: Option<Vec<Point>> = im.clip.as_ref().filter(|c| !covers(c, w, h)).map(|c| c.iter().map(|p| xf * *p).collect());
+        // The clip boundary, unless it shows the whole image. Its path and the image are objects of
+        // their own (`item` counts the group), and its points and the close are path elements: both
+        // are checked against the limits before the points are read.
+        let clip = im.clip.as_ref().filter(|c| !covers(c, w, h));
+        let elements = clip.map_or(0, |c| c.len().saturating_add(1));
+        if clip.is_some() && self.nodes.saturating_add(2) >= MAX_NODES {
+            self.warn(TOO_MANY);
+            return None;
+        }
+        if self.elements.saturating_add(elements) > MAX_ELEMENTS {
+            self.warn(TOO_MANY_POINTS);
+            return None;
+        }
+        // In document space.
+        let clip: Option<Vec<Point>> = clip.map(|c| c.iter().map(|p| xf * *p).collect());
         let on_canvas = |p: &Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= MAX_EXTENT && p.y.abs() <= MAX_EXTENT;
         if clip.as_ref().is_some_and(|c| !c.iter().all(on_canvas)) {
             self.warn(FAR_CLIPS);
@@ -659,19 +672,8 @@ impl<'d, 'a> Build<'d, 'a> {
         let image = ImageObject { key, width: w_px, height: h_px, xf, link: Some(LinkInfo::new(path)), placement: Default::default(), pixels: None };
         let image = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(image)));
         let Some(clip) = clip else { return Some(image) };
-        // The clip path and the image are objects of their own (`item` counts the group).
-        if self.nodes.saturating_add(2) >= MAX_NODES {
-            self.warn(TOO_MANY);
-            return None;
-        }
-        // Its points, and the close.
-        let n = clip.len().saturating_add(1);
-        if self.elements.saturating_add(n) > MAX_ELEMENTS {
-            self.warn(TOO_MANY_POINTS);
-            return None;
-        }
         self.nodes += 2;
-        self.elements += n;
+        self.elements += elements;
         let mut bp = BezPath::new();
         for (i, p) in clip.iter().enumerate() {
             if i == 0 { bp.move_to(*p) } else { bp.line_to(*p) }
@@ -799,6 +801,9 @@ fn fill_span(obj: &mut TextObject, span: Span, s: f64) {
 /// Does clip boundary `clip` (pixel space) show the whole `w` × `h` image: is it a rectangle
 /// square to the image that holds it?
 fn covers(clip: &[Point], w: f64, h: f64) -> bool {
+    if clip.len() != 4 {
+        return false;
+    }
     let Some(b) = clip.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) else { return false };
     let corner = |p: &Point| (p.x == b.x0 || p.x == b.x1) && (p.y == b.y0 || p.y == b.y1);
     // Each point a corner, and each edge along one side: the four corners in order around.
