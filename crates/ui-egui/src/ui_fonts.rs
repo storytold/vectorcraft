@@ -1,10 +1,12 @@
 //! The app's interface font stack: the craft faces it embeds (Japanese, Georgian, Devanagari,
 //! Gujarati), JetBrains Mono for monospace, and the framework's loader for every other script.
-//! The stack is installed once by the shell (`embed::install`).
+//! The shell installs the stack at startup and refreshes it when the interface language changes.
 
 use std::sync::Arc;
 
-use craft::ui::fonts::{Family, I18nScripts, SEMIBOLD, UiFonts};
+use craft::ui::fonts::{Family, FontFetcher, I18nScripts, SEMIBOLD, UiFonts};
+
+use crate::i18n::{Lang, LangExt};
 
 /// The interface fonts configuration. Characters no face covers are looked up in the installed
 /// system fonts on native; the web build has the faces its server offers instead.
@@ -19,6 +21,49 @@ pub fn ui_fonts() -> UiFonts<'static> {
     {
         // The fetcher (`BrowserFetcher`) lives in the web app and is added by the web shell's install.
         fonts.on_demand(Arc::new(craft::ui::fonts::NoCandidates)).served_faces(vectorcraft_text::SERVED_FONTS)
+    }
+}
+
+#[derive(Clone)]
+struct FontSelection {
+    language: Lang,
+    fetcher: Option<Arc<dyn FontFetcher>>,
+}
+
+impl FontSelection {
+    fn fonts(&self) -> UiFonts<'static> {
+        let fonts = ui_fonts().ui_language(self.language.code());
+        match &self.fetcher {
+            Some(fetcher) => fonts.fetcher(Arc::clone(fetcher)),
+            None => fonts,
+        }
+    }
+}
+
+fn font_selection_id() -> egui::Id {
+    egui::Id::unique("vectorcraft-interface-font-selection")
+}
+
+/// Builds the shell's initial font configuration and keeps its language and font fetcher with
+/// this context so they can be reused when the interface language changes.
+pub fn configure_ui_fonts(ctx: &egui::Context, language: Lang, fetcher: Option<Arc<dyn FontFetcher>>) -> UiFonts<'static> {
+    let selection = FontSelection { language, fetcher };
+    let fonts = selection.fonts();
+    ctx.data_mut(|data| data.insert_temp(font_selection_id(), Some(selection)));
+    fonts
+}
+
+pub(crate) fn follow_language(ctx: &egui::Context, language: Lang) {
+    let changed = ctx.data_mut(|data| {
+        let selection = data.get_temp_mut_or_default::<Option<FontSelection>>(font_selection_id()).as_mut()?;
+        if selection.language == language {
+            return None;
+        }
+        selection.language = language;
+        Some(selection.clone())
+    });
+    if let Some(selection) = changed {
+        selection.fonts().install(ctx);
     }
 }
 
@@ -73,6 +118,37 @@ mod tests {
             return;
         }
         assert_covers(&ui_fonts().stack(), [Sample::new("ja", "japanese", JAPANESE)]);
+    }
+
+    #[test]
+    fn han_fonts_follow_the_interface_language() {
+        if !embeds("Hans") || !embeds("Jpan") {
+            eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+            return;
+        }
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.session.prefs.interface_language = "zh-hans".into();
+        configure_ui_fonts(&ctx, app.ui_language(), None).install(&ctx);
+
+        for (language, preferred, alternate) in [
+            (None, "Noto Sans CJK SC", "BIZ UDPGothic"),
+            (Some("ja"), "BIZ UDPGothic", "Noto Sans CJK SC"),
+            (Some("zh-hans"), "Noto Sans CJK SC", "BIZ UDPGothic"),
+        ] {
+            if let Some(language) = language {
+                crate::menus::run_ui_command(&mut app, "app.language", &serde_json::json!({"lang": language})).unwrap().unwrap();
+            }
+            crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |_, ui| {
+                ui.ctx().fonts(|fonts| {
+                    let chain = &fonts.definitions().families[&egui::FontFamily::Proportional];
+                    let index = |family: &str| {
+                        chain.iter().position(|face| face.starts_with(family)).unwrap_or_else(|| panic!("missing {family} in {chain:?}"))
+                    };
+                    assert!(index(preferred) < index(alternate), "expected {preferred} before {alternate} in {chain:?}");
+                });
+            });
+        }
     }
 
     #[test]
