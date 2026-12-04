@@ -167,6 +167,7 @@ impl VectorcraftApp {
                 hover_object: None,
                 grab: None,
                 carry_target: None,
+                removed_press: false,
                 last_drag: None,
                 escaped_press: false,
                 pressed_at: None,
