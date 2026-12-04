@@ -95,6 +95,8 @@ web-time = "1"
 rustix = { workspace = true, features = ["std", "process"] }
 
 [dev-dependencies]
+# DWG files for the DXF Import Options tests, written from DXF by craft-dwg.
+craft-dwg = { workspace = true }
 # `Fixture` and the stories sit behind craft-ui's `testing` feature.
 craft = { workspace = true, features = ["ui-testing"] }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }

@@ -616,6 +616,25 @@ mod tests {
         assert_eq!(w, 100.0, "1 pt = 1 unit");
     }
 
+    /// craft-dwg reads and writes DWG everywhere but wasm32 and FreeBSD on aarch64.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_dwg_drawing_opens_and_places_through_the_dialog() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let dwg = craft_dwg::dxf_to_dwg_as(&drawing(), "AC1018").unwrap();
+        let mut app = host::app();
+        io::open_bytes(&mut app, "plan.dwg", &dwg, None).unwrap();
+        let f = host::fields(&app, KIND);
+        assert_eq!((&f["mode"], &f["layout"], &f["unit"]), (&json!("open"), &json!("Model"), &json!("Millimeters")));
+        host::confirm(&mut app, KIND).unwrap();
+        assert!(!host::is_open(&app, KIND));
+        let w = app.session.doc().unwrap().doc.artboards[0].rect.width();
+        assert!((w - 100.0 * Unit::Millimeters.points()).abs() < 1e-6, "the model space line at 1:1: {w}");
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        crate::place::run(&mut app, &json!({"name": "plan.dwg", "dataBase64": vectorcraft_format::base64_encode(&dwg)})).unwrap();
+        assert_eq!(host::fields(&app, KIND)["mode"], "place");
+    }
+
     #[test]
     fn placing_a_drawing_asks_then_places_one_group() {
         let mut app = host::app();

@@ -47,6 +47,8 @@ objc2-core-text = { version = "0.3", default-features = false, features = ["std"
 [dev-dependencies]
 tempfile = "3"
 vectorcraft-testkit = { workspace = true }
+# DWG files for the `info` test, written from DXF by craft-dwg.
+craft-dwg = { workspace = true }
 serde_json = { workspace = true }
 
 # The files of other crates that this crate compiles or its tests read, for CI's test selection.

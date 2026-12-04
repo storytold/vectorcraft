@@ -247,9 +247,9 @@ mod tests_svgimport;
 mod tests_eps;
 
 #[cfg(test)]
-mod tests_dxfimport;
-#[cfg(test)]
 mod tests_dwgimport;
+#[cfg(test)]
+mod tests_dxfimport;
 #[cfg(test)]
 mod tests_hpgl;
 #[cfg(test)]
