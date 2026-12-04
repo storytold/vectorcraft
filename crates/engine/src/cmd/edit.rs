@@ -1365,8 +1365,11 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
         let clipped = clipped_ancestors(d, ids.iter().copied());
         let emptied = if keep_empty { Vec::new() } else { emptied_compounds(d, &ids) };
         // A compound path inside another emptied one leaves with it.
-        let outer: Vec<NodeId> =
-            emptied.iter().copied().filter(|p| !d.ancestry(*p).unwrap_or_default().iter().rev().skip(1).any(|a| emptied.binary_search(a).is_ok())).collect();
+        let outer: Vec<NodeId> = emptied
+            .iter()
+            .copied()
+            .filter(|p| !d.ancestry(*p).unwrap_or_default().iter().rev().skip(1).any(|a| emptied.binary_search(a).is_ok()))
+            .collect();
         d.remove_many(&ids)?;
         d.remove_many(&outer)?;
         if with_guides {

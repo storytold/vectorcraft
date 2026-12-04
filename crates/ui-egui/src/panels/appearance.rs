@@ -474,7 +474,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let pass = pass.into_inner();
     if let Some(list) = shown.inner {
         let opener = list.response.clone();
-        apply_list(app, node.as_deref(), &order, selection, list);
+        apply_list(app, node.as_deref(), &order, mix, selection, list);
         if let (Some(key), Some(n)) = (app.ui.appearance_panel.menu, node.as_deref()) {
             row_menu(app, ui, &opener, n, key);
         }
@@ -530,8 +530,7 @@ fn object_row_label(app: &VectorcraftApp, summary: Option<&Summary>, mixed: bool
     }
 }
 
-/// The list over `rows` (`order` their keys), bound to `selection`. A mixed selection's rows don't
-/// drag: where one would go in each of the different stacks isn't one place.
+/// The list over `rows` (`order` their keys), bound to `selection`.
 fn show_list(
     ui: &mut Ui,
     cx: &RowCx<'_>,
@@ -555,10 +554,11 @@ fn show_list(
         .deletable(true)
         .selection(Bind::bound(selection))
         .can_drag(|key: &RowKey| key.drags());
-    if let Some(n) = cx.node.filter(|_| cx.mix.is_none()) {
+    if let Some(n) = cx.node {
+        let mix = cx.mix;
         list = list
             .reorder(ReorderRule::new().copy_with(CopyKeys::Alt).into_groups())
-            .accepts(move |drag: &ListDrag<RowKey>, over: Option<&RowKey>, insert: usize| accepts(n, order, drag, over, insert, copy));
+            .accepts(move |drag: &ListDrag<RowKey>, over: Option<&RowKey>, insert: usize| accepts(n, order, mix, drag, over, insert, copy));
     }
     list.show_items(ui, rows, &mut |key, item| build_row(cx, *key, item))
 }
@@ -569,6 +569,7 @@ fn apply_list(
     app: &mut VectorcraftApp,
     node: Option<&Node>,
     order: &[RowKey],
+    mix: Option<&Mixed>,
     selection: Selection<RowKey>,
     list: CollectionResponse<RowKey, RowEvent>,
 ) {
@@ -610,7 +611,7 @@ fn apply_list(
         delete_selected(app, node, sel).ok();
     }
     if let Some(mv) = moved {
-        reorder(app, n, order, &mv);
+        reorder(app, n, order, mix, &mv);
     }
 }
 
@@ -1192,7 +1193,14 @@ fn mixed(app: &VectorcraftApp) -> Option<Mixed> {
     }
     let aps: Vec<&vectorcraft_doc::Appearance> = nodes.iter().map(|n| &*n.appearance).collect();
     let fills_differ = rest.iter().any(|n| n.appearance.fill_paint() != first.appearance.fill_paint());
-    Some(Mixed { shared: vectorcraft_doc::appearance::SharedStack::of(&aps), transparency, fills_differ })
+    let object_effects_match = rest.iter().all(|n| n.appearance.effects == first.appearance.effects);
+    Some(Mixed {
+        shared: vectorcraft_doc::appearance::SharedStack::of(&aps),
+        transparency,
+        fills_differ,
+        object_effects_match,
+        effect_targets_match: app.session.can_reorder_selected_effects(),
+    })
 }
 
 /// A mixed selection as the panel lists it ([`mixed`]).
@@ -1203,6 +1211,10 @@ struct Mixed {
     transparency: bool,
     /// Their topmost fills differ: the object row shows no fill chip.
     fills_differ: bool,
+    /// All objects have the same complete, ordered object effect list.
+    object_effects_match: bool,
+    /// The command edits the same subjects whose rows the panel shows.
+    effect_targets_match: bool,
 }
 
 /// The selection's [`object_label`] and [`mixed`] summary for the active document as of one
@@ -1673,17 +1685,40 @@ fn delete_selected(app: &mut VectorcraftApp, node: Option<&Node>, sel: Sel) -> R
 /// Whether the rows of `drag` may land before position `insert` of `order` (`over`: the row under
 /// the pointer, which takes them when it holds rows): a drop that moves or copies them
 /// ([`reorder_command`]).
-fn accepts(n: &Node, order: &[RowKey], drag: &ListDrag<RowKey>, over: Option<&RowKey>, insert: usize, copy: bool) -> bool {
+fn accepts(n: &Node, order: &[RowKey], mix: Option<&Mixed>, drag: &ListDrag<RowKey>, over: Option<&RowKey>, insert: usize, copy: bool) -> bool {
     let before = order.get(..insert).map_or(0, |rows| rows.iter().filter(|key| drag.keys.contains(key)).count());
     let mv = ReorderMove::new(drag.grabbed, drag.keys.clone(), insert.saturating_sub(before), copy);
     let into = over.copied().filter(|key| key.has_children()).map(|key| mv.clone().in_group(Some(key)));
-    reorder_command(n, order, &mv).is_some() || into.is_some_and(|mv| reorder_command(n, order, &mv).is_some())
+    reorder_for_selection(n, order, mix, &mv).is_some() || into.is_some_and(|mv| reorder_for_selection(n, order, mix, &mv).is_some())
+}
+
+/// A mixed selection has an unambiguous destination only within a list that all its objects share.
+fn reorder_for_selection(n: &Node, order: &[RowKey], mix: Option<&Mixed>, mv: &ReorderMove<RowKey>) -> Option<(&'static str, Value)> {
+    let (cmd, params) = reorder_command(n, order, mv)?;
+    let Some(mix) = mix else { return Some((cmd, params)) };
+    let (item, _) = mv.key.effect()?;
+    let shared = item.map_or(mix.object_effects_match, |i| mix.shared.has_item(i));
+    (cmd == "effect.move" && !mv.copy && mix.effect_targets_match && shared && params["fromItem"] == params["toItem"]).then_some((cmd, params))
 }
 
 /// Runs the reorder `mv` of the rows `order` of `n` and picks the moved rows (the copies), the
 /// grabbed one the lead; a moved Contents row keeps its selection.
-fn reorder(app: &mut VectorcraftApp, n: &Node, order: &[RowKey], mv: &ReorderMove<RowKey>) {
-    let Some((cmd, params)) = reorder_command(n, order, mv) else { return };
+fn reorder(app: &mut VectorcraftApp, n: &Node, order: &[RowKey], mix: Option<&Mixed>, mv: &ReorderMove<RowKey>) {
+    let Some((cmd, mut params)) = reorder_for_selection(n, order, mix, mv) else { return };
+    if mix.is_some() {
+        if let Some((Some(item), _)) = mv.key.effect() {
+            // The panel shows the first selected object's rows. The engine's implicit active
+            // item uses that same anchor, even when another target paints first.
+            if app.session.appearance_item() != Some(item) && app.run("appearance.setActiveItem", json!({"index": item})).is_err() {
+                return;
+            }
+            if let Some(fields) = params.as_object_mut() {
+                fields.remove("fromItem");
+                fields.remove("toItem");
+            }
+        }
+        params = aligned(app, params);
+    }
     let Ok(result) = app.run(cmd, params.clone()) else { return };
     let Some((kind, grabbed)) = mv.key.sel().rows() else { return };
     let mut set: Vec<usize> = mv.keys.iter().filter_map(|key| key.sel().rows().map(|(_, k)| k)).collect();
@@ -1808,6 +1843,20 @@ fn items_move(
     Some(("appearance.moveItem", params))
 }
 
+/// An edge between rows in an expanded fill or stroke can report that item as its parent.
+/// A drop immediately after the item header still means append to its effects.
+fn item_effect_gap(remaining: &[RowKey], gap: usize, item: usize) -> Option<usize> {
+    let above = gap.checked_sub(1).and_then(|at| remaining.get(at)).copied();
+    if above == Some(RowKey::Item(item)) {
+        return None;
+    }
+    let index = |key: Option<RowKey>| match key {
+        Some(RowKey::ItemEffect(row, index)) if row == item => Some(index),
+        _ => None,
+    };
+    index(remaining.get(gap).copied()).or_else(|| index(above).map(|at| at + 1))
+}
+
 /// The effects `set` (ascending) of list `from_item` moved or copied to `gap` of `remaining`.
 fn effects_move(
     n: &Node,
@@ -1818,7 +1867,11 @@ fn effects_move(
     mv: &ReorderMove<RowKey>,
 ) -> Option<(&'static str, Value)> {
     let (item, pos) = match mv.parent {
-        Some(RowKey::Item(i)) => (Some(i), n.appearance.effects_at(Some(i))?.len()),
+        Some(RowKey::Item(i)) => {
+            let end = n.appearance.effects_at(Some(i))?.len();
+            let pos = if from_item == Some(i) && !mv.copy { item_effect_gap(remaining, gap, i).unwrap_or(end) } else { end };
+            (Some(i), pos)
+        }
         Some(key) => key.effect()?,
         None => {
             let above = gap.checked_sub(1).and_then(|at| remaining.get(at)).copied();

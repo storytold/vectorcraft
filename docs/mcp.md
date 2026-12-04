@@ -2734,8 +2734,8 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
 - `needs` lists what the script needs from the app that runs it: `language` (the script language's own objects,
   syntax and directives, such as `$`, `alert`, `UnitValue`, `reflect`, the XML object and E4X, `#target` and
   `#targetengine`), `dom` (the reference app's document model, `app.selectTool` included), `files`, `menuCommands`,
-  `dialogs`, and `hostOnly` (features only the reference app has: palettes, BridgeTalk, sockets, native code, XMP,
-  operator overloading and actions).
+  `dialogs` (dialogs and palettes), and `hostOnly` (features only the reference app has: BridgeTalk, sockets, native
+  code, XMP, operator overloading and actions).
 - `directives` lists the `#include`, `#includepath`, `#script`, `#strict`, `#target` and `#targetengine` lines,
   and `targets` splits each `#target` line's application specifier into `app`, `instance`, `version` and
   `locale`. A directive is read where it starts a line, written `#name` or `//@name`.
@@ -3246,9 +3246,13 @@ through `$`:
   `Stale page item`. Layer objects also become stale after their document is reverted, and so do the `pageItems`,
   `groupItems` and `compoundPathItems` of a layer or group, the `pathItems` of a compound path (`Stale page item`)
   and `Artboard` objects (`Stale artboard`); the document's own collections list the reverted document.
-  `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's
+  `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's `pathItems`,
   `groupItems` or `compoundPathItems`, throws and deletes nothing when it would delete the clipping path of a group
-  or layer that keeps other objects. `remove()` on an object that
+  or layer that keeps other objects. The document's `pathItems.removeAll()` still deletes the paths of a group that
+  is the clipping path when a visible text object that lays out glyphs stays inside that group, because the text then
+  clips. Text beside the clipping path in the clipping group does not count. Hidden text, text
+  in a hidden group, blank text without a list marker, area text too short for its first line, and text that a clipping group nested in
+  the mask clips do not keep it clipping, so `removeAll()` then throws and deletes nothing. `remove()` on an object that
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
@@ -4243,6 +4247,49 @@ change anything outside the documents: `script.*` except `script.check`, `plugin
 an error. With Data Recovery off for complex documents, a run in the web build does not start while a complex document
 has unsaved changes.
 
+#### Create a numbered grid
+
+Open the drawing, save the code below as `Number Grid.jsx`, then run it with **File › Scripts › Other Script…**.
+Change the first number, count, columns and spacing before running it. Positions and spacing are in document
+points. `left` and `top` set the baseline origin of the first label, and numbers advance across each row.
+Every label stays editable with the Type tool. One Undo removes the entire grid.
+
+```javascript
+var firstNumber = 1;
+var count = 31;
+var columns = 7;
+var left = 36;
+var top = 54;
+var columnSpacing = 42;
+var rowSpacing = 32;
+var size = 16;
+
+if (count < 1 || count > 1000 || count !== Math.floor(count)) {
+    throw new Error("Count must be a whole number from 1 to 1000.");
+}
+if (!isFinite(columns) || columns < 1 || columns !== Math.floor(columns)) {
+    throw new Error("Columns must be a positive whole number.");
+}
+var maxInteger = 9007199254740991;
+var lastNumber = firstNumber + (count - 1);
+if (firstNumber !== Math.floor(firstNumber) ||
+    Math.abs(firstNumber) > maxInteger || Math.abs(lastNumber) > maxInteger) {
+    throw new Error("The first and last label number must be safe integers.");
+}
+
+for (var i = 0; i < count; i++) {
+    vc.run("text.create", {
+        x: left + (i % columns) * columnSpacing,
+        y: top + Math.floor(i / columns) * rowSpacing,
+        text: String(firstNumber + i),
+        size: size
+    });
+}
+```
+
+This example creates up to 1,000 labels in one run. Make more room between larger labels by increasing
+`columnSpacing`.
+
 ### Script engines
 
 A named engine (`#targetengine`) keeps its globals and functions between the runs that name it, until it is dropped
@@ -4391,8 +4438,9 @@ https://extendscript.docsforadobe.dev/user-interface-tools/control-objects/ and
 https://extendscript.docsforadobe.dev/user-interface-tools/types-of-controls/ describe ScriptUI's `Window` and its
 controls. `vc.api.has("scriptui")` is true. A script builds a modal dialog and shows it:
 
-- `new Window("dialog"[, title, bounds, properties])` makes a dialog. Another type (`palette`, `window`) throws
-  an `Error` that says it is not available yet.
+- `new Window("dialog"[, title, bounds, properties])` makes a dialog, and `new Window("palette", ...)` a palette,
+  which is described after the dialogs below. The type `window` throws an `Error` that says it is not available
+  yet.
 - `new Window` and `add` also take a resource specification in place of the type, as
   https://extendscript.docsforadobe.dev/user-interface-tools/resource-specifications/ describes it:
   `"dialog { text: 'Settings', g: Group { label: StaticText { text: 'Name:' }, ok: Button { text: 'OK' } } }"`, or
@@ -4424,14 +4472,20 @@ controls. `vc.api.has("scriptui")` is true. A script builds a modal dialog and s
   object whose `width` and `height` are -1, so a script can set one side, as in `preferredSize.width = 100`; a side
   of 0 or less is left to the layout (VectorCraft's own starting values). A container also has `children`,
   `orientation` (`row`, `column` or `stack`; a group starts as a row and the dialog and a panel as a column),
-  `alignChildren`, `spacing` (10 to start), `margins` (15 to start, 0 for a group), `findElement(name)` and
-  `remove(what)`, which removes the control given by its index, the control itself or its text. Removing an item
+  `alignChildren`, `spacing` (10 to start), `margins` (15 to start, 0 for a group), `findElement(name)`, `update()`
+  and `remove(what)`, which removes the control given by its index, the control itself or its text. Removing an item
   or a control that is not there does nothing. A removed control has no `parent`, it and the controls it holds have
   no `window`, and its events no longer reach the containers it was in, also when a handler removes it while its
   event runs; `add`, `remove` and `removeAll` on it, or on a control it holds, throw an `Error`. When a `text`
   getter changes the list or container while `remove(text)` looks for a match, `remove` throws an `Error` and
-  removes nothing. The dialog has `defaultElement`, `cancelElement`, `close([result])`
-  and `hide()`. `center()`, `layout.layout()` and `layout.resize()` do nothing.
+  removes nothing. The dialog has `defaultElement`, `cancelElement`, `close([result])`, `hide()` and `update()`.
+  `center()`, `layout.layout()` and `layout.resize()` do nothing.
+- `update()` on the showing dialog, or on a group or panel in it, runs without an error and does nothing more: a handler
+  runs to its end before the app draws again, so the dialog shows the handler's changes when the handler
+  returns, and a progress bar that a handler moves shows only its last value. On a window that is not showing
+  it throws an `Error`, and on a control that is not a container it throws a `TypeError`. It does not take the
+  person's clicks or changes: the dialog takes them once the running handler returns, so a loop that waits for
+  a Cancel button's `onClick` to set a flag does not see the click.
 - Radio buttons added one after another in a container form a set: setting one's `value` to true, or clicking it,
   sets the others in the set to false. A control of another kind between two radio buttons starts a new set, as
   the JavaScript Tools Guide describes radio buttons
@@ -4511,6 +4565,88 @@ an error in a handler ends `show()`, with steps it did not use.
 
 ```sh
 vectorcraft-cli run --cmd script.run --params '{"source": "var w = new Window(\"dialog\", \"Frame\"); var name = w.add(\"edittext\", undefined, \"Frame\", {name: \"name\"}); w.add(\"button\", undefined, \"OK\"); w.add(\"button\", undefined, \"Cancel\"); if (w.show() == 1) vc.log(name.text);", "answers": [{"kind": "window", "value": [{"control": "name", "event": "change", "value": "Border"}, {"control": "OK", "event": "click"}]}]}'
+```
+
+A palette is a ScriptUI window that stays open beside the documents after the script that showed it has ended, and
+that the person can use while they work (the window-object help page above). A script builds it like a dialog, with
+the same controls, handlers and limits:
+
+- A palette needs a named engine, which keeps its controls and handlers after the run. In a script without
+  `#targetengine`, or with `#targetengine main`, `new Window("palette")` throws an `Error` that says to add a
+  `#targetengine` line (see [Script engines](#script-engines)).
+- `show()` runs `onShow` and returns `undefined` at once. `hide()` hides the palette, and `show()` shows it again.
+  While a palette is hidden, `script.palettes` lists its controls as they were when it was hidden; `show()` gives
+  the controls as they are then. `close()` runs `onClose` and closes the palette unless `onClose` returns `false`; the close box does the same.
+  A palette also closes when `script.engine.drop` drops its engine, when its engine ends with an internal error,
+  and when the session ends. The palette shows its controls as `show()`, `add()`, each event's handlers and each
+  run of its engine leave them; a run that a limit or `script.stop` ended can leave it showing them as they were.
+  `update()` on the palette, or on a group or panel in it, first runs the handlers of the clicks, changes and
+  closes that wait for the palettes of the run's engine, oldest first, so a Cancel button's `onClick` can stop
+  a loop that calls `update()` (https://extendscript.docsforadobe.dev/user-interface-tools/window-object/).
+  `update()` takes eligible events oldest first. Events whose recorded file access scopes do not reach the same
+  files as the run's scope stay queued for runs of their own, while later eligible events for the same engine can run. Events within
+  one scope keep their order. A desktop event keeps the scope in force when the widget records it, even if the app
+  hands it to the engine under different automation roots. Each deferred event runs in its recorded scope within
+  the scope in force when its run starts. Each one is checked against the palette as the script and the
+  handlers before it left it, as an event's own run would be, so a click on a control that an earlier handler
+  disabled, hid or removed runs no handler. In the app, an `update()` in the script's own code then
+  pauses the run so the app draws the palette as it is, at most once every 16 ms of the run's time
+  (VectorCraft's own interval); an `update()` within the same 16 ms does not pause the run, and the app draws
+  its changes at the next pause or when the run ends. An `update()` in a handler, in a callback of a built-in
+  function such as `forEach`, in a getter or in a conversion does not pause the run, since the run cannot
+  pause there, and on the web `update()` does not pause the run; the app draws those changes when the run ends.
+  On a palette that `hide()` hid, or that is not shown, it throws an `Error`; setting the palette's `visible`
+  does not change this.
+  A handler's run reads and writes the files the person allowed the script that first showed the palette with
+  Always. A file allowed once stays with the run whose dialog allowed it, as for any later run. Its
+  `app.doScript` plays the actions the run that first showed the palette had (`script.run`'s `actions`, or in
+  the app the Actions panel's actions when the palette was first shown).
+- Each click, change or close the person gives a palette runs its handler as a run of its own in the palette's
+  engine, with its own report and, when it changes a document, its own Run Script undo step. While another run
+  goes on, the event waits and runs after it; events run one at a time, oldest first. A run of the same engine
+  whose own code calls `update()` takes a waiting event inside that run instead: the event then has no report or
+  undo step of its own, and its changes are part of that run's. An `update()` in the handler of a palette event
+  that waited for a run of its own takes no waiting event, so the event waits until that run ends. With nobody to ask, `script.palette.event` answers
+  with the report of the run that handled the event it gave. While an event waits, a
+  newer click on the same control, change of the same control or close of the same palette replaces the most
+  recent waiting event of that kind for that control or palette only when it has the same file access scope.
+  Otherwise the new event waits at the end of the line (`merged: false`). A click or close takes its place only if no
+  change of its palette waits after it, and a change takes its place only if no click or close of its palette waits
+  after it; otherwise it waits as a new event (`merged: false`). A text typed in
+  a field goes to the script under what both its typing scope and the scope that commits it allow. A click
+  or close waits under what its scope and all the texts it commits allow. A text edited in several scopes
+  goes under what all of them allow. A waiting click or change, and a text typed in a field, stay with their control when a
+  run adds controls before it. A waiting event whose control is gone, or that its control can no longer take
+  because a handler, or a getter read while the palette is described for the event, disabled or hid it or a group
+  above it, is dropped. A palette's control or group whose `enabled`
+  or `visible` state a getter gives is shown disabled or hidden, and its events are dropped. A list's change is dropped, with no error and no handler run,
+  when a script added or removed the list's items after the person chose and before the app put the change in
+  line. Once the change waits in line, it ends its run with an error when a script added or removed the list's
+  items or changed an item's text, even if the list again holds the same texts, and when an item's text comes from a getter rather than a
+  plain value. A text typed in a palette's field that is longer than 16 KiB stays in the field with the error in the status bar, and the click or close
+  given with it is dropped: correct the text, then click or close again. An error in a handler that ends its run fails that run like any failed run, puts the
+  documents back, and leaves the palette open. A handler that a palette's `update()` runs throws its error from
+  that `update()` call: when the script catches it, the run goes on and keeps the handler's changes. In the app, `alert`, `confirm`, `prompt` and a dialog's `show()` throw inside a
+  handler; with nobody to ask, a handler's run has no `answers` and ends at the first of them.
+- A session keeps at most 16 palettes, shown or hidden, past which `show()` throws a `RangeError`, and at most 64
+  waiting events, past which an event is refused. Hiding or closing a palette drops its waiting events. These
+  limits are VectorCraft's own.
+
+`script.palettes {}` lists the palettes in the order they were first shown: `{palettes: [{id, engine, title,
+visible, controls: [{index, kind, name, text, enabled, visible, value?, items?, selection?}]}], waiting, limit: 16,
+waitingLimit: 64}`. `script.palette.event {palette, event, control?, value?}` gives a shown palette a `click`, a
+`change` or a `close`, with `control` and `value` as in a `window` answer's step (`control` can also be a control's
+index). In the app it returns `{waiting: true, merged, waitingEvents}`, and the handler's report is later in
+`ui.inspect`'s `scriptReport`. With nobody to ask, it runs the waiting events in order and returns the report of
+the run that handled this one, or its error, even when it took the place of an earlier waiting event; an event
+dropped without a run is an error. An event whose run cannot begin ends it with that error, or with this event's
+result when this one has run, and the events after it keep waiting. When an open edit cannot be finished before
+a run, it ends with that error and this event no longer waits. A hidden palette, a disabled or hidden
+control, and a control that cannot take the event are errors, and with nobody to ask so is an event while an undo
+group or a drag in a document other than the active one is open.
+
+```sh
+vectorcraft-cli run --cmd script.run --params '{"source": "#targetengine tools\nvar p = new Window(\"palette\", \"Tools\"); var go = p.add(\"button\", undefined, \"Add\"); go.onClick = function () { vc.run(\"shape.rectangle\", {x: 0, y: 0, width: 20, height: 20}); }; p.show();"}'
 ```
 
 The help pages https://extendscript.docsforadobe.dev/file-system-access/file-object/ and
@@ -4794,7 +4930,9 @@ carriage returns and the two together break lines, and other control characters 
 Pictures. The console keeps at most 2,048 lines and 1 MiB of text and drops the oldest lines past that. A line longer
 than 4,096 bytes, and a script's name longer than 256 bytes, is cut with `…`. When the console has dropped or cut any lines, a note at the top counts them. The panel lays out only the
 rows in view. Click a line to select it and Shift-click to extend the selection. Clear, Copy Selected and Copy All are
-at the bottom of the panel and in its menu. Output goes on while the panel is closed.
+at the bottom of the panel and in its menu. Right-click a selected line to keep the range. Choose Copy Line
+to copy just that line, or Copy Selected to copy from the first selected line through the last. Right-clicking
+an unselected line selects it. Output goes on while the panel is closed.
 
 - `script.console {}` returns `{lines: [{run, name, kind, text}], droppedLines, truncatedLines}`. `run` is the
   run's number in the session, and `kind` is `start`, `output`, `log`, `error`, `end` or `report`. An end line's text
@@ -6993,7 +7131,8 @@ act on several fills/strokes at once, and `appearance.showAllHidden` makes every
 visible again. In remote mode, `effect.dialog {effect, index, item}` opens an applied effect's dialog prefilled
 (`ui.dialog.confirm` runs `effect.setParams`); see the control protocol for the "already applied" question.
 `effect.move` rejects a `copy` value that is not a boolean, and every command that takes `aligned` rejects an `aligned`
-value that is not a boolean.
+value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within an
+identical object effect list or within a shared fill or stroke. Copies and moves between lists require equal appearances.
 
 Effect dialogs use the targeted object, group, or layer shown in Appearance. The Transform dialog previews valid
 numbers as they are typed, including Copies, distances with units, and rotation. With Preview off, changes apply
@@ -11874,7 +12013,8 @@ every artboard, and Lock All Except Selected acts on the artboards that are not 
 that is not selected first selects it alone. An entry that cannot run is left out: Cut with a locked artboard or every
 artboard selected, Delete Artboards with no artboard to delete, Select All Artboards with every artboard selected, Fit
 to Artwork Bounds with no art on a selected unlocked artboard, Switch Orientation with no selected artboard to change,
-and a lock entry with no artboard to change. The menu measures the art for Delete Empty Artboards and
+and a lock entry with no artboard to change. When two lock or unlock entries would change the same artboards, the
+menu shows the more specific action. The menu measures the art for Delete Empty Artboards and
 Fit to Artwork Bounds once, at the right-click. Paste centers copied artboards on the right-click's point
 (`edit.paste {artboardsAt: [x, y]}`) and centers copied objects there too (`center`). Chosen from a menu or the command
 palette with the tool in use, `artboard.new` makes the new artboard active, `artboard.duplicate` selects the copies,
@@ -16986,7 +17126,13 @@ key holds a gradient or a pattern, the count is the largest distance between the
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
 keys without bounds make 1 step. `starts` gives, per object, the anchor of its first subpath the blend starts
-from (as the Blend tool's clicks on anchor points do; an open path's last anchor runs it the other way). With the
+from (as the Blend tool's clicks on anchor points do; an open path's last anchor runs it the other way). Steps
+between two live rectangles with the same corner kinds and the same rotation and reflection, and with no scale
+or shear left in their transforms, are live rectangles whose width, height and drawn corner radii lie between
+the keys', so their rounded corners stay circular arcs. The drawn radius is a key's radius fitted to its sides (a
+20 by 10 key that stores a radius of 50 blends with a radius of 5). On a straight spine the steps' positions also
+lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching. A start anchor given in
+`starts` for either key also sends live rectangles through anchor matching; an all-null `starts` does not. With the
 Blend tool, `press_key` Escape drops the object clicked first and stops the next click adding to the blend
 just made; the document and the selection stay as they are. A blend
 among the objects takes the others in as more key objects, keeping its options, name, transparency and whether it
