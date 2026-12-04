@@ -1269,3 +1269,412 @@ fn escape_in_the_corner_list_keeps_an_edit_made_by_automation_meanwhile() {
     p.app().run("edit.undo", json!({})).unwrap();
     assert_eq!(polygon_corner_and_fill(&p.app()), (kind, fill), "Undo takes back the fill");
 }
+
+/// Two 30 pt squares in a new document, `a` at (0, 0) and `b` at (`x`, `y`), with `a` selected.
+fn two_squares(x: f64, y: f64) -> (VectorcraftApp, u64, u64) {
+    let mut app = new_app();
+    let a = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("shape.rectangle", json!({"x": x, "y": y, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    (app, a, b)
+}
+
+/// Types `3+` into the field `name`, runs `switch` before the value is finished, then types `1` and presses Enter.
+fn finish_after(p: &mut Panel, name: &str, switch: impl FnOnce(&mut VectorcraftApp)) {
+    finish_typing_after(p, name, ["3+", "1"], switch);
+}
+
+/// Types a value in two parts, runs `between` and draws a frame between them, then presses Enter.
+fn finish_typing_after(p: &mut Panel, name: &str, parts: [&str; 2], between: impl FnOnce(&mut VectorcraftApp)) {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    p.click_role(name, Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text(parts[0]);
+    between(&mut p.app());
+    p.frame();
+    p.type_text(parts[1]);
+    p.key(Key::Enter, Modifiers::NONE);
+}
+
+/// Clicks the field `name` again, types `1` and presses Enter. An X, Y, W or H field loses its focus with the value it
+/// drops, so a new value is typed after a new click.
+fn retype(p: &mut Panel, name: &str) {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    p.click_role(name, Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+}
+
+/// The box of object `id`, selected on its own.
+fn box_of(app: &mut VectorcraftApp, id: u64) -> OrientedBox {
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.selection_box().unwrap()
+}
+
+#[test]
+fn an_unfinished_rotate_value_does_not_reach_another_object() {
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        // Both squares are at 0°: the field shows the same angle for each.
+        let (app, a, b) = two_squares(100.0, 0.0);
+        let mut p = Panel::new(app, draw);
+        finish_after(&mut p, "Rotate", |app| {
+            app.run("select.set", json!({"ids": [b]})).unwrap();
+        });
+        let at_a = box_of(&mut p.app(), a).angle;
+        let at_b = box_of(&mut p.app(), b).angle;
+        assert!(at_a.abs() < 1e-9 && (at_b - 1.0).abs() < 1e-9, "{name}: a stays at 0°, b turns to 1°, not 3+1: {at_a} {at_b}");
+        // With the selection unchanged, the value typed so far is kept.
+        let (app, a, _) = two_squares(100.0, 0.0);
+        let mut p = Panel::new(app, draw);
+        finish_after(&mut p, "Rotate", |_| {});
+        let at_a = box_of(&mut p.app(), a).angle;
+        assert!((at_a - 4.0).abs() < 1e-9, "{name}: a turns to 3+1: {at_a}");
+    }
+}
+
+#[test]
+fn a_previewed_rotate_value_does_not_reach_another_object_at_the_same_angle() {
+    // `b` already stands at 3°; `3` previews a turn of `a` to 3°, and `b` is selected before the value is finished.
+    let (mut app, a, b) = two_squares(100.0, 0.0);
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.run("object.rotate", json!({"angle": 3, "absolute": true})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    finish_typing_after(&mut p, "Rotate", ["3", "1"], |app| {
+        assert!(app.session.in_interaction(), "the typed value previews");
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+    });
+    assert!(!p.app().session.in_interaction(), "Enter ends the gesture");
+    let at_a = box_of(&mut p.app(), a).angle;
+    let at_b = box_of(&mut p.app(), b).angle;
+    assert!((at_b - 1.0).abs() < 1e-9, "b turns to 1°, not 31°: a {at_a}, b {at_b}");
+    assert!((at_a - 31.0).abs() > 1e-9, "a does not take 31°: {at_a}");
+}
+
+#[test]
+fn a_previewed_shear_value_does_not_reach_another_object() {
+    // `3` previews a shear of `a`; `b` is selected before the value is finished.
+    let (app, a, b) = two_squares(100.0, 0.0);
+    let mut p = panel(app);
+    finish_typing_after(&mut p, "Shear", ["3", "1"], |app| {
+        assert!(app.session.in_interaction(), "the typed value previews");
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+    });
+    assert!(!p.app().session.in_interaction(), "Enter ends the gesture");
+    let (mut want, wa, wb) = two_squares(100.0, 0.0);
+    want.run("select.set", json!({"ids": [wb]})).unwrap();
+    want.run("object.shear", json!({"angle": 1, "axis": "horizontal", "origin": [115, 15]})).unwrap();
+    assert_eq!(box_of(&mut p.app(), b), box_of(&mut want, wb), "b is sheared by 1°, not 31°");
+    want.run("select.set", json!({"ids": [wa]})).unwrap();
+    want.run("object.shear", json!({"angle": 31, "axis": "horizontal", "origin": [15, 15]})).unwrap();
+    assert_ne!(box_of(&mut p.app(), a), box_of(&mut want, wa), "a does not take a 31° shear");
+}
+
+#[test]
+fn an_unfinished_rotate_value_keeps_its_preview_converted_guide_in_one_gesture() {
+    let selected = || {
+        let (mut app, a, b) = two_squares(100.0, 0.0);
+        app.run("guide.add", json!({"vertical": true, "pos": 60})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+        let st = app.session.active().unwrap();
+        assert!(st.doc.guide_editable(&st.doc.ruler_guides()[0]));
+        (app, a, b)
+    };
+    let guide_path = |app: &VectorcraftApp, a: u64| {
+        let st = app.session.active().unwrap();
+        assert!(st.selection.guides.is_empty());
+        assert!(st.doc.ruler_guides().is_empty());
+        assert_eq!(st.selection.objects.len(), 2, "the square and converted guide stay selected");
+        let id = *st.selection.objects.iter().find(|id| id.0 != a).unwrap();
+        match &st.doc.node(id).unwrap().kind {
+            NodeKind::Path { guide: true, path, .. } => path.clone(),
+            kind => panic!("expected a guide path, got {kind:?}"),
+        }
+    };
+    let (app, a, b) = selected();
+    let mut p = panel(app);
+    let depth = undo_depth(&p.app());
+    finish_typing_after(&mut p, "Rotate", ["30", ".5"], |app| {
+        assert!(app.session.in_interaction(), "the oblique preview keeps the gesture active");
+        assert_eq!(undo_depth(app), depth, "the preview records no undo step");
+        guide_path(app, a);
+    });
+    assert!(!p.app().session.in_interaction(), "Enter ends the gesture");
+    assert_eq!(undo_depth(&p.app()), depth + 1, "the entire rotation records one undo step");
+    let (mut want, wa, wb) = selected();
+    let origin = reference_origin(&mut want);
+    want.run("object.rotate", json!({"angle": 30.5, "absolute": true, "origin": origin})).unwrap();
+    assert_eq!(guide_path(&p.app(), a), guide_path(&want, wa), "the guide receives one rotation by the final angle");
+    assert_eq!(box_of(&mut p.app(), a), box_of(&mut want, wa), "the square receives one rotation by the final angle");
+    assert_eq!(box_of(&mut p.app(), b), box_of(&mut want, wb), "the unselected square stays in place");
+    p.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(p.app().session.active().unwrap().doc.ruler_guides().len(), 1, "Undo restores the ruler guide");
+    assert_eq!(box_of(&mut p.app(), a).rect, Rect::new(0.0, 0.0, 30.0, 30.0), "Undo restores the square");
+}
+
+#[test]
+fn an_unfinished_shear_value_does_not_reach_another_object() {
+    let (app, a, b) = two_squares(100.0, 0.0);
+    let mut p = panel(app);
+    finish_after(&mut p, "Shear", |app| {
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+    });
+    let (mut want, _, wb) = two_squares(100.0, 0.0);
+    want.run("select.set", json!({"ids": [wb]})).unwrap();
+    want.run("object.shear", json!({"angle": 1, "axis": "horizontal", "origin": [115, 15]})).unwrap();
+    assert_eq!(box_of(&mut p.app(), b), box_of(&mut want, wb), "b is sheared by 1°, not 3+1");
+    assert_eq!(box_of(&mut p.app(), a), box_of(&mut want, a), "a is not sheared");
+}
+
+#[test]
+fn an_unfinished_rotate_value_for_a_symbol_part_does_not_reach_the_whole_instance() {
+    // A dynamic symbol of two squares, with its second square picked; the whole instance is selected before the value is
+    // finished, which leaves the same object selected.
+    let (mut app, a, b) = two_squares(100.0, 0.0);
+    let inst = app.run("symbol.new", json!({"name": "Pair", "ids": [a, b], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+    app.run("symbol.instance.selectPart", json!({"id": inst, "path": [1]})).unwrap();
+    let mut p = panel(app);
+    finish_after(&mut p, "Rotate", |app| {
+        app.run("select.set", json!({"ids": [inst]})).unwrap();
+    });
+    let angle = box_of(&mut p.app(), inst).angle;
+    assert!((angle - 1.0).abs() < 1e-9, "the instance turns to 1°, not 3+1: {angle}");
+}
+
+#[test]
+fn an_unfinished_guide_position_does_not_reach_another_guide() {
+    for (name, vertical) in [("X", true), ("Y", false)] {
+        // Two guides at 120 pt: the field shows the same position for each.
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": vertical, "pos": 120})).unwrap();
+        app.run("guide.add", json!({"vertical": vertical, "pos": 120})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        let mut p = panel(app);
+        finish_after(&mut p, name, |app| {
+            app.run("guide.select", json!({"indexes": [1]})).unwrap();
+        });
+        let at = |p: &Panel, i: usize| {
+            let app = p.app();
+            app.session.active().unwrap().doc.ruler_guides()[i].pos
+        };
+        assert_eq!((at(&p, 0), at(&p, 1)), (120.0, 1.0), "{name}: the second guide moves to 1 pt, not 3+1");
+    }
+}
+
+/// After Undo removes the guide a value was typed for, a new guide can take its place in the list.
+#[test]
+fn an_unfinished_guide_position_does_not_reach_a_guide_added_after_an_undo() {
+    let mut app = new_app();
+    app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    let mut p = panel(app);
+    finish_after(&mut p, "X", |app| {
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.session.active().unwrap().doc.ruler_guides().is_empty(), "Undo removes the guide");
+        app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    });
+    let at = p.app().session.active().unwrap().doc.ruler_guides()[0].pos;
+    assert_eq!(at, 1.0, "the new guide moves to 1 pt, not 3+1");
+}
+
+#[test]
+fn an_unfinished_guide_position_does_not_reach_a_guide_that_turns_to_its_axis() {
+    let mut app = new_app();
+    app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+    app.run("guide.add", json!({"vertical": false, "pos": 45})).unwrap();
+    app.run("guide.select", json!({"indexes": [0, 1]})).unwrap();
+    let guides = app.session.active().unwrap().selection.guides.clone();
+    let mut p = panel(app);
+    assert_eq!(p.value("X"), Some(pt(120.0)));
+    finish_after(&mut p, "X", |app| {
+        app.run("object.rotate", json!({"angle": 90, "origin": [120, 45]})).unwrap();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selection.guides, guides, "the same guides stay selected");
+        assert!(!st.doc.ruler_guides()[0].vertical && st.doc.ruler_guides()[1].vertical);
+        assert_eq!(selected_guides(app).unwrap().0.map(pt), Some(pt(120.0)), "X shows the same position after the turn");
+    });
+    let at = p.app().session.active().unwrap().doc.ruler_guides()[1].pos;
+    assert_eq!(at, 1.0, "the guide now on the X axis moves to 1 pt, not 3+1");
+}
+
+#[test]
+fn an_unfinished_position_or_size_does_not_reach_another_object() {
+    // `b` has the same Y, W and H as `a` in the first pair, and the same X in the second.
+    for (name, x, y) in [("Y position", 100.0, 0.0), ("Width", 100.0, 0.0), ("Height", 100.0, 0.0), ("X position", 0.0, 100.0)] {
+        let (app, a, b) = two_squares(x, y);
+        let mut p = panel(app);
+        finish_after(&mut p, name, |app| {
+            app.run("select.set", json!({"ids": [b]})).unwrap();
+        });
+        let rect = |p: &Panel, id: u64| p.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap();
+        let (ra, rb) = (rect(&p, a), rect(&p, b));
+        assert_eq!(ra, Rect::new(0.0, 0.0, 30.0, 30.0), "{name}: a stays");
+        assert_eq!(rb, Rect::new(x, y, x + 30.0, y + 30.0), "{name}: b does not take 3+1 or anything typed after it");
+        retype(&mut p, name);
+        let rb = rect(&p, b);
+        let got = match name {
+            "Y position" => rb.center().y,
+            "Width" => rb.width(),
+            "Height" => rb.height(),
+            _ => rb.center().x,
+        };
+        assert!((got - 1.0).abs() < 1e-9, "{name}: b takes 1 pt, not 3+1: {rb:?}");
+    }
+}
+
+/// After Undo removes the object a value was typed for, a new object can take its node ID. The value is dropped when
+/// that object is selected, so it does not reach an object it was not typed for.
+#[test]
+fn an_unfinished_size_does_not_reach_an_object_that_takes_an_undone_objects_id() {
+    let mut app = new_app();
+    let a = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    let mut b = None;
+    finish_after(&mut p, "Width", |app| {
+        app.run("edit.undo", json!({})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        b = Some(id);
+    });
+    assert_eq!(b, Some(a), "the new square takes the undone square's node ID");
+    let width = |p: &Panel| p.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)).unwrap().geometric_bounds().unwrap().width();
+    assert_eq!(width(&p), 30.0, "the new square does not take 3+1 or anything typed after it");
+    retype(&mut p, "Width");
+    let width = width(&p);
+    assert!((width - 1.0).abs() < 1e-9, "the new square takes 1 pt, not 3+1: {width}");
+}
+
+#[test]
+fn an_unfinished_position_does_not_move_a_guide_selected_after_it() {
+    // A square at X 15 and a vertical guide at 200 pt; the guide joins the selection before the value is finished.
+    let (mut app, a, _) = two_squares(100.0, 0.0);
+    app.run("guide.add", json!({"vertical": true, "pos": 200})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    finish_after(&mut p, "X position", |app| {
+        app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    });
+    let at = |p: &Panel| {
+        let app = p.app();
+        let doc = &app.session.active().unwrap().doc;
+        (doc.node(vectorcraft_doc::NodeId(a)).unwrap().geometric_bounds().unwrap().center().x, doc.ruler_guides()[0].pos)
+    };
+    assert_eq!(at(&p), (15.0, 200.0), "the square and the guide do not move by 3+1 - 15 or by anything typed after it");
+    retype(&mut p, "X position");
+    assert_eq!(at(&p), (1.0, 186.0), "the square and the guide move by 1 - 15");
+}
+
+#[test]
+fn an_unfinished_position_does_not_reach_a_selected_guide_that_turns_to_another_axis() {
+    // A square at X 15 and a horizontal guide, both selected; a quarter turn about the square's center keeps its X and
+    // makes the guide vertical before the value is finished.
+    let (mut app, a, _) = two_squares(100.0, 0.0);
+    app.run("guide.add", json!({"vertical": false, "pos": 200})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let mut p = panel(app);
+    finish_after(&mut p, "X position", |app| {
+        app.run("object.rotate", json!({"angle": 90, "origin": [15, 15]})).unwrap();
+        assert!(app.session.active().unwrap().doc.ruler_guides()[0].vertical, "the guide turns vertical");
+    });
+    let at = |p: &Panel| {
+        let app = p.app();
+        let doc = &app.session.active().unwrap().doc;
+        (doc.node(vectorcraft_doc::NodeId(a)).unwrap().geometric_bounds().unwrap().center().x, doc.ruler_guides()[0].pos)
+    };
+    let (x, guide) = at(&p);
+    assert!((x - 15.0).abs() < 1e-9, "the square does not take 3+1 or anything typed after it: {x} (guide at {guide})");
+}
+
+#[test]
+fn an_unfinished_artboard_size_does_not_reach_another_artboard() {
+    // A second 300 × 300 artboard: W shows the same width for each.
+    let mut app = new_app();
+    app.run("artboard.new", json!({"x": 400, "y": 0, "width": 300, "height": 300})).unwrap();
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    app.session.set_tool_option("active", &json!(0));
+    let mut p = panel(app);
+    finish_after(&mut p, "Width", |app| {
+        app.session.set_tool_option("active", &json!(1));
+    });
+    let widths = |p: &Panel| -> Vec<f64> { p.app().session.active().unwrap().doc.artboards.iter().map(|a| a.rect.width()).collect() };
+    assert_eq!(widths(&p), [300.0, 300.0], "the second artboard does not take 3+1 or anything typed after it");
+    retype(&mut p, "Width");
+    assert_eq!(widths(&p), [300.0, 1.0], "the second artboard takes 1 pt");
+
+    // The first artboard active, and the second added to the artboards a new width goes to before the value is finished.
+    p.app().run("artboard.setProps", json!({"index": 1, "x": 400, "y": 0, "width": 300, "height": 300})).unwrap();
+    p.app().session.set_tool_option("active", &json!(0));
+    finish_after(&mut p, "Width", |app| {
+        app.session.set_tool_option("selected", &json!([0, 1]));
+    });
+    assert_eq!(widths(&p), [300.0, 300.0], "neither artboard takes 3+1 or anything typed after it");
+    retype(&mut p, "Width");
+    assert_eq!(widths(&p), [1.0, 1.0], "both artboards take 1 pt");
+}
+
+#[test]
+fn a_previewed_position_ends_its_gesture_when_another_object_is_selected() {
+    // `3` previews a move of `a`; `b` is selected before the value is finished.
+    let (app, a, b) = two_squares(100.0, 0.0);
+    let mut p = panel(app);
+    finish_typing_after(&mut p, "Y position", ["3", "1"], |app| {
+        assert!(app.session.in_interaction(), "the typed value previews");
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+    });
+    assert!(!p.app().session.in_interaction(), "the preview's gesture ends with the new selection");
+    let rect = |p: &Panel, id: u64| p.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap();
+    assert_eq!(rect(&p, a).center().y, 3.0, "a keeps the value it previewed");
+    assert_eq!(rect(&p, b), Rect::new(100.0, 0.0, 130.0, 30.0), "b does not move");
+}
+
+#[test]
+fn a_position_entered_to_a_copy_keeps_the_field_for_the_copy() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (app, a, _) = two_squares(100.0, 0.0);
+    let mut p = panel(app);
+    p.click_role("Y position", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("50");
+    p.key(Key::Enter, Modifiers::ALT);
+    let copy = {
+        let app = p.app();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selection.objects.len(), 1, "the copy is selected");
+        let copy = st.selection.objects.first().unwrap().0;
+        assert_ne!(copy, a, "Alt+Enter selects the copy");
+        copy
+    };
+    // The field keeps its focus: the next value goes to the copy.
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("70");
+    p.key(Key::Enter, Modifiers::NONE);
+    let y =
+        |p: &Panel, id: u64| p.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().center().y;
+    assert_eq!((y(&p, a), y(&p, copy)), (15.0, 70.0), "the copy moves to 70 pt and a stays");
+}
+
+#[test]
+fn an_unfinished_value_for_a_copy_does_not_reach_the_original() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (app, a, _) = two_squares(100.0, 0.0);
+    let mut p = panel(app);
+    p.click_role("Y position", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("50");
+    p.key(Key::Enter, Modifiers::ALT);
+    // The copy has the original's width; `a` is selected again before the copy's width is finished.
+    finish_after(&mut p, "Width", |app| {
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+    });
+    let width = p.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)).unwrap().geometric_bounds().unwrap().width();
+    assert_eq!(width, 30.0, "a does not take the width typed for the copy");
+}
