@@ -50,12 +50,27 @@ pub struct Converting {
     name: String,
     /// The `file.place` params when it is being placed, else `None` (it opens).
     place: Option<Value>,
-    /// The document it is placed in ([`vectorcraft_engine::DocState::uid`]) and that document's
-    /// [`vectorcraft_engine::DocState::reverts`] when the conversion started, when it is placed.
-    placed_in: Option<(u64, u64)>,
+    /// Where it is placed, when it is placed.
+    placed_in: Option<Placement>,
     pub(crate) done: Receiver<Conversion>,
     /// The automation roots in force where the open or place started.
     scope: ScopeHandle,
+    /// Continue in Background: the progress window no longer shows it.
+    hidden: bool,
+    /// [`crate::export_progress::now`] when the conversion started.
+    started: f64,
+}
+
+/// Where a DWG drawing placed while it is converted goes, taken when Place started.
+pub(crate) struct Placement {
+    /// The document ([`vectorcraft_engine::DocState::uid`]) and its
+    /// [`vectorcraft_engine::DocState::reverts`].
+    doc: u64,
+    reverts: u64,
+    /// Where new art went in it.
+    pub(crate) insertion: Option<crate::placing::Insertion>,
+    /// With `replace`, the object selected to be replaced, as it was.
+    pub(crate) replaced: Option<(vectorcraft_doc::NodeId, vectorcraft_doc::Node)>,
 }
 
 /// The files being read.
@@ -165,10 +180,20 @@ pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFi
 /// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
 /// layouts and units on a job of its own. Its DXF Import Options open once that is done
 /// ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the `file.place` params
-/// `place` in the document active now, or else to open it.
+/// `place` in the document active now, where new art goes now and, with `replace`, in place of the
+/// object selected now, or else to open it.
 pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u8>, path: Option<String>, place: Option<Value>) {
+    let replace = place.as_ref().is_some_and(|p| p.get("replace").and_then(Value::as_bool) == Some(true));
     let placed_in = match place {
-        Some(_) => app.session.doc().ok().map(|st| (st.uid, st.reverts)),
+        Some(_) => app.session.doc().ok().map(|st| Placement {
+            doc: st.uid,
+            reverts: st.reverts,
+            insertion: crate::placing::Insertion::of(app),
+            replaced: match &st.selection.objects[..] {
+                [id] if replace => st.doc.node(*id).map(|n| (*id, n.clone())),
+                _ => None,
+            },
+        }),
         None => None,
     };
     let (tx, done) = channel();
@@ -193,7 +218,8 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u
     );
     let label = format!("Converting {}", fileio::file_name(name));
     app.status(format!("{label}…"));
-    app.opening.converting.push(Converting { label, path, name: name.to_string(), place, placed_in, done, scope });
+    let started = crate::export_progress::now(app);
+    app.opening.converting.push(Converting { label, path, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
 }
 
 /// Lists the file being read for `path` and tells the status bar → `{background: true, status}`.
@@ -257,14 +283,14 @@ pub fn poll(app: &mut VectorcraftApp) {
         // A drawing being placed is placed in the document it was placed in, which becomes the
         // active one again, as [`crate::placing`] places files read off the UI thread; it is not
         // placed when that document was closed or reverted meanwhile.
-        if let Some((doc, reverts)) = c.placed_in {
+        if let Some(placement) = &c.placed_in {
             let name = fileio::file_name(&c.name);
-            match app.session.documents().iter().position(|st| st.uid == doc) {
+            match app.session.documents().iter().position(|st| st.uid == placement.doc) {
                 None => {
                     app.status(format!("Couldn't place {name}: the document it was placed in was closed"));
                     continue;
                 }
-                Some(d) if app.session.documents()[d].reverts != reverts => {
+                Some(d) if app.session.documents()[d].reverts != placement.reverts => {
                     app.status(format!("Couldn't place {name}: the document it was placed in was reverted"));
                     continue;
                 }
@@ -273,7 +299,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 }
             }
         }
-        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, c.path, c.place.as_ref()));
+        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, c.path, c.place.as_ref(), c.placed_in));
         if !may_switch(app) {
             return;
         }
@@ -301,49 +327,62 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
 }
 
-/// The progress window's Cancel: the files being read don't open. An importer plug-in stops
-/// between two slices of its budget; a built-in reader finishes reading and the result is dropped
-/// → `{cancelled: n}`.
+/// The progress window's Cancel: the files being read don't open, and the DWG drawings being
+/// converted don't open or place. An importer plug-in stops between two slices of its budget; a
+/// built-in reader or a conversion finishes and the result is dropped → `{cancelled: n}`.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     let cancelled = std::mem::take(&mut app.opening.pending);
+    let converting = std::mem::take(&mut app.opening.converting);
     for p in &cancelled {
         p.token.cancel();
-        // The status bar no longer says it is opening.
-        if app.ui.status == format!("{}…", p.label) {
+    }
+    // The status bar no longer says it is opening or converting.
+    for label in cancelled.iter().map(|p| &p.label).chain(converting.iter().map(|c| &c.label)) {
+        if app.ui.status == format!("{label}…") {
             app.ui.status.clear();
         }
     }
-    json!({ "cancelled": cancelled.len() })
+    json!({ "cancelled": cancelled.len() + converting.len() })
 }
 
-/// The progress window's Continue in Background: the files go on being read, shown in the status
-/// bar only → `{hidden: n}`.
+/// Can a file being read, or a DWG drawing being converted, be cancelled?
+pub fn can_cancel(app: &VectorcraftApp) -> bool {
+    !app.opening.pending.is_empty() || !app.opening.converting.is_empty()
+}
+
+/// The progress window's Continue in Background: the files go on being read, and the drawings
+/// converted, shown in the status bar only → `{hidden: n}`.
 pub fn hide_all(app: &mut VectorcraftApp) -> Value {
     let mut n = 0;
-    for p in app.opening.pending.iter_mut().filter(|p| !p.hidden) {
-        p.hidden = true;
-        n += 1;
+    for hidden in app.opening.pending.iter_mut().map(|p| &mut p.hidden).chain(app.opening.converting.iter_mut().map(|c| &mut c.hidden)) {
+        if !*hidden {
+            *hidden = true;
+            n += 1;
+        }
     }
     json!({ "hidden": n })
 }
 
-/// Is a file being read that the progress window shows?
+/// Is a file being read, or a DWG drawing being converted, that the progress window shows?
 pub fn any_shown(app: &VectorcraftApp) -> bool {
-    app.opening.pending.iter().any(|p| !p.hidden)
+    app.opening.pending.iter().any(|p| !p.hidden) || app.opening.converting.iter().any(|c| !c.hidden)
 }
 
-/// The progress window's entry for the first file being read it shows.
+/// The progress window's entry for the first file being read, or drawing being converted, it
+/// shows.
 pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
-    let waiting: Vec<&Pending> = app.opening.pending.iter().filter(|p| !p.hidden).collect();
-    let first = *waiting.first()?;
+    let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started));
+    let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started));
+    let waiting: Vec<(&String, f64)> = pending.chain(converting).collect();
+    let &(label, started) = waiting.first()?;
     let more = waiting.len() - 1;
     Some(Shown {
-        title: format!("{}…", crate::i18n::msg(&first.label)),
+        title: format!("{}…", crate::i18n::msg(label)),
         step: tl!("Reading the file…").to_string(),
         fraction: None,
         counts: None,
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),
-        started: first.started,
+        started,
         cancel: "file.cancelOpen",
         hide: Some("file.openInBackground"),
     })

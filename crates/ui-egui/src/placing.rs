@@ -61,9 +61,10 @@ struct Paste {
 
 /// Where new art goes in the active document: the current layer, the isolated group or object, and
 /// the drawing mode with the object Draw Inside draws into. A paste and a placed file read off the
-/// UI thread keep the one from when they were given.
+/// UI thread keep the one from when they were given, and so does a DWG drawing placed while it is
+/// converted ([`crate::opening::convert_drawing`]).
 #[derive(Clone, PartialEq)]
-struct Insertion {
+pub(crate) struct Insertion {
     layer: Option<vectorcraft_doc::NodeId>,
     isolation: Option<vectorcraft_doc::NodeId>,
     draw_mode: vectorcraft_engine::DrawMode,
@@ -72,13 +73,13 @@ struct Insertion {
 
 impl Insertion {
     /// Where new art goes in `app`'s active document now.
-    fn of(app: &VectorcraftApp) -> Option<Self> {
+    pub(crate) fn of(app: &VectorcraftApp) -> Option<Self> {
         let st = app.session.doc().ok()?;
         Some(Self { layer: st.active_layer, isolation: st.isolation, draw_mode: app.session.draw_mode, draw_inside: app.session.draw_inside })
     }
 
     /// Make it where new art goes in `app`'s active document → where new art went before.
-    fn set(self, app: &mut VectorcraftApp) -> Option<Self> {
+    pub(crate) fn set(self, app: &mut VectorcraftApp) -> Option<Self> {
         let st = app.session.doc_mut().ok()?;
         let (layer, isolation) = (std::mem::replace(&mut st.active_layer, self.layer), std::mem::replace(&mut st.isolation, self.isolation));
         let draw_mode = std::mem::replace(&mut app.session.draw_mode, self.draw_mode);
@@ -104,7 +105,7 @@ impl Insertion {
 
     /// `self` when new art can still go there ([`Self::usable`]), else `now`: where new art went
     /// before the paste or the place selected anything again.
-    fn or_now(self, now: Option<&Self>, app: &VectorcraftApp, draws_inside: bool) -> Self {
+    pub(crate) fn or_now(self, now: Option<&Self>, app: &VectorcraftApp, draws_inside: bool) -> Self {
         match now {
             Some(now) if !self.usable(app, draws_inside) => now.clone(),
             _ => self,
@@ -114,7 +115,7 @@ impl Insertion {
     /// Put back each part of `self` (where new art went before [`Self::set`] set `started`) that
     /// differs from `started`, what the user changed meanwhile; a part the paste or the place
     /// itself changed stays as it left it.
-    fn restore_changed(self, started: &Self, app: &mut VectorcraftApp) {
+    pub(crate) fn restore_changed(self, started: &Self, app: &mut VectorcraftApp) {
         if let Ok(st) = app.session.doc_mut() {
             if self.layer != started.layer {
                 st.active_layer = self.layer;
