@@ -10,3 +10,4 @@ startup | Noto Sans Thai | Regular
 startup | Noto Sans Georgian | Regular
 demand | NanumGothic | Regular
 demand | Noto Sans Devanagari | Regular
+demand | Noto Sans Hebrew | Regular
