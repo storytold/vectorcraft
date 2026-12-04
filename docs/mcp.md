@@ -454,6 +454,13 @@ the document stores and `opacityPct` the 0–100 % that `object.setProps`, `tran
 `draw_shape` take (so an agent passes `opacityPct` back, never `opacity`); and `blend` when it isn't Normal, as
 the label `object.setProps {blend}` takes (`"Multiply"`, `"Color Burn"`).
 
+A client that keeps its own copy of the document writes its changes back with `run_command document.patch`, as one
+undo step: `remove`, `replace`, `insert` and `order` take objects as `document.node {id}` returns them, `threads`
+links type frames, and `patterns`, `symbols` and `images` add or replace what the objects use. `keep` names what
+changed in the document since the client read it, which the patch leaves out and reports as `skipped`; `extend: true`
+adds to the newest undo step, for a client whose step that is. A patch that fails changes nothing, and one sent during
+an interaction (a drag) applies beneath it.
+
 On a large document, drill instead of dumping: `inspect_document {depth: 0}` (or `run_command document.inspect
 {depth?, childLimit?}`, same rules) is the skeleton (artboards with top layers and counts), `run_command
 document.find {name?, kind?, text?, within?, intersects?, minArea?, …, select?, limit?}` locates nodes across the
