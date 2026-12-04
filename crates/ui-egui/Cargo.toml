@@ -116,6 +116,8 @@ toml = "1"
 reads = [
     "crates/engine/src/cmd/addons/cutting/banner.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
+    "docs/control-protocol.md",
+    "docs/mcp.md",
     "packaging/macos/nightly-lib.sh",
     "packaging/macos/nightly_plist.py",
 ]

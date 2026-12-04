@@ -399,6 +399,82 @@ mod tests {
         assert_eq!((docs(&app), app.views.len()), (1, 1));
     }
 
+    const CONTROL_DONT_SAVE: &str = r#"`ui.dialog.set {field: "choice", value: "dontSave"}` then confirm"#;
+    const CONTROL_APPLY_TO_ALL: &str = r#"`ui.dialog.set {field: "applyToAll", value: true}` before confirm"#;
+    const MCP_DONT_SAVE: &str = r#"`{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}`"#;
+    const MCP_APPLY_TO_ALL: &str = r#"adding `{field: "applyToAll", value: true}` to `set`"#;
+
+    /// Each documented Don't Save sequence closes the requested documents without writing a file,
+    /// including Apply to All for multiple modified documents. The documented requests are read
+    /// from the lines describing the `{"pending": "saveChanges"}` reply.
+    #[test]
+    fn the_documented_dont_save_answer_closes_without_saving() {
+        for (name, text, snippets) in [
+            ("docs/control-protocol.md", include_str!("../../../docs/control-protocol.md"), [CONTROL_DONT_SAVE, CONTROL_APPLY_TO_ALL]),
+            ("docs/mcp.md", include_str!("../../../docs/mcp.md"), [MCP_DONT_SAVE, MCP_APPLY_TO_ALL]),
+        ] {
+            // Check the requests on every line describing the pending Save Changes reply.
+            let lines: Vec<_> = text.lines().filter(|line| line.contains(r#"{"pending": "saveChanges"}"#)).collect();
+            assert!(!lines.is_empty(), "{name}: missing a line describing the pending Save Changes reply");
+            for line in lines {
+                for snippet in snippets {
+                    assert!(line.contains(snippet), "{name}: missing {snippet}; the test's requests must be updated with the docs");
+                }
+                assert!(!line.contains("\"discard\""), "{name}: saveChanges must use choice instead of discard: {line}");
+            }
+        }
+
+        let control = |app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, params: Value| {
+            let (req, _) = craft::automation::ControlRequest::new(method, params);
+            let craft::automation::Reply::Done(r) = crate::control::handle(app, ctx, &req) else { panic!("{method} answers at once") };
+            r
+        };
+        for (name, apply_to_all, requests) in [
+            (
+                "control protocol Don't Save",
+                false,
+                vec![("ui.dialog.set", json!({ "field": "choice", "value": "dontSave" })), ("ui.dialog.confirm", json!({}))],
+            ),
+            (
+                "control protocol applyToAll",
+                true,
+                vec![
+                    ("ui.dialog.set", json!({ "field": "choice", "value": "dontSave" })),
+                    ("ui.dialog.set", json!({ "field": "applyToAll", "value": true })),
+                    ("ui.dialog.confirm", json!({})),
+                ],
+            ),
+            (
+                "MCP Don't Save",
+                false,
+                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }] })), ("ui.dialog.confirm", json!({}))],
+            ),
+            (
+                "MCP applyToAll",
+                true,
+                vec![
+                    ("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }] })),
+                    ("ui.dialog.confirm", json!({})),
+                ],
+            ),
+        ] {
+            let mut app = app();
+            new_doc(&mut app, true);
+            new_doc(&mut app, apply_to_all);
+            let (ctx, picker) = ready_with_picks(&mut app);
+            let (method, params) = if apply_to_all { ("file.closeAll", json!({})) } else { ("file.close", json!({ "index": 0 })) };
+            assert_eq!(app.run(method, params).unwrap(), json!({ "pending": KIND }), "{name}: closing asks first");
+            for (method, params) in requests {
+                let r = control(&mut app, &ctx, method, params.clone());
+                assert!(r.get("error").is_none_or(Value::is_null), "{name}: {method} {params} is refused: {r}");
+            }
+            pump(&mut app, &ctx);
+            assert_eq!(docs(&app), if apply_to_all { 0 } else { 1 }, "{name}: the requested documents close");
+            assert!(picker.written().is_empty(), "{name}: no file is written");
+            assert!(app.closing.is_none() && !question_open(&app), "{name}: no question remains open");
+        }
+    }
+
     #[test]
     fn closing_a_modified_background_tab_keeps_the_front_document_after_dont_save() {
         let mut app = app();
