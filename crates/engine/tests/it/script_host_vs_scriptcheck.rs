@@ -116,8 +116,8 @@ const INSIDE: &[(&str, &str)] = &[
          getRotationMatrix getScaleMatrix getTranslationMatrix invertMatrix isEqualMatrix isSingularMatrix loadAction \
          loadAction= loadColorSettings loadColorSettings= open paste PPDFileList preferences printPresetsList printerList \
          redo redraw resetWorkspace resetWorkspace= saveWorkspace saveWorkspace= selection selection= selectTool \
-         showPresets showPresets= startupPresetsList switchWorkspace switchWorkspace= textFonts toString typename undo \
-         unloadAction unloadAction= userInteractionLevel userInteractionLevel=",
+         showColorPicker showPresets showPresets= startupPresetsList switchWorkspace switchWorkspace= textFonts toString \
+         typename undo unloadAction unloadAction= userInteractionLevel userInteractionLevel=",
     ),
     ("Preferences.", "prototype"),
     ("Preferences.prototype.", "constructor getBooleanPreference getIntegerPreference getRealPreference getStringPreference typename"),

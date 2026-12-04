@@ -29,6 +29,14 @@ const ENVELOPES: &str = "CDR envelopes were not applied, and the shapes under th
 const LENSES: &str = "CDR lenses and object transparency were not applied, and the objects they are on show opaque";
 const TOO_DEEP: &str = "parts of the drawing nested too deeply, or past the import limits, were left out";
 const DAMAGED: &str = "damaged parts of the drawing were left out";
+/// Shown with [`UNSUPPORTED_OBJECTS`] or [`TOO_DEEP`]: `craft-cdr` opens a PowerClip frame whose
+/// contents were all left out as a plain shape. Its warnings name neither the kinds of objects
+/// left out nor the frames that lost their contents, so this line is shown whenever objects were
+/// left out. Once `craft-cdr` reports which frames lost their contents, show it only for those.
+const EMPTY_FRAMES: &str = "CDR PowerClip frames whose contents were left out opened empty, as plain shapes";
+/// The first version, in hundreds, whose PowerClip frames `craft-cdr` reads: earlier versions
+/// store their objects' styles inline, and the reader opens none of them as frames.
+const FRAMES_FROM: u16 = 400;
 const PAGES_CUT: &str = "CDR pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard";
 
 const CMX_UNSUPPORTED_OBJECTS: &str =
@@ -103,7 +111,11 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    Ok(build(&d, note, PAGES_CUT))
+    let (doc, mut warnings) = build(&d, note, PAGES_CUT);
+    if d.version >= FRAMES_FROM && d.warnings.iter().any(|w| matches!(w, Warning::UnsupportedObjects | Warning::TooDeep)) {
+        warnings.push(EMPTY_FRAMES.to_string());
+    }
+    Ok((doc, warnings))
 }
 
 /// Is `bytes` a `.cmx` file, of any byte order or coordinate size?

@@ -134,6 +134,9 @@ pub struct Prefs {
     /// Selection-tool marquee: touching (default), enclosed, or screen drag direction.
     pub marquee_selection: String,
     pub object_selection_by_path_only: bool,
+    /// Off (the default), a selection tool click inside a closed path with no fill starts a
+    /// marquee; on, it selects the path when no other object is hit there (#9175).
+    pub select_inside_unfilled_shapes: bool,
     pub snap_to_point_tolerance: f64,
     pub ctrl_click_selects_behind: bool,
     pub zoom_to_selection: bool,
@@ -593,6 +596,7 @@ impl Default for Prefs {
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
+            select_inside_unfilled_shapes: false,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
             zoom_to_selection: true,

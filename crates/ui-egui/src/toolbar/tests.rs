@@ -259,10 +259,13 @@ fn polygon_and_star_canvas_counts_persist_without_new_toolbar_dialogs() {
                 app.select_tool(tool);
             }
             let view = app.view_info();
+            // Each round starts clear of the last shape, whose center point and side widget (a live
+            // star's too) take a press.
+            let (dx, dy) = [(0.0, 0.0), (150.0, 150.0), (0.0, 180.0)][round];
             for (kind, x, y) in [
-                (vectorcraft_tools::PointerKind::Down, 50.0, 50.0),
-                (vectorcraft_tools::PointerKind::Drag, 90.0, 90.0),
-                (vectorcraft_tools::PointerKind::Up, 90.0, 90.0),
+                (vectorcraft_tools::PointerKind::Down, 50.0 + dx, 50.0 + dy),
+                (vectorcraft_tools::PointerKind::Drag, 90.0 + dx, 90.0 + dy),
+                (vectorcraft_tools::PointerKind::Up, 90.0 + dx, 90.0 + dy),
             ] {
                 app.session.pointer(&vectorcraft_tools::PointerEvent::new(kind, x, y), view).unwrap();
             }

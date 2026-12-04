@@ -3026,6 +3026,30 @@ fn a_press_on_the_centre_point_moves_an_unfilled_shape() {
     assert!(matches!(t.overlays(&c).first(), Some(Overlay::SelectionMarquee { .. })), "a marquee");
 }
 
+/// A drag inside an unselected unfilled shape, away from its path, makes a marquee and leaves the
+/// shape where it is by default; with Select Inside Unfilled Shapes on, the press selects the shape
+/// and the drag moves it (#9175).
+#[test]
+fn a_drag_inside_an_unfilled_shape_makes_a_marquee_unless_asked() {
+    let (d, id) = doc_with_live_rect();
+    let none = Selection::default();
+    let p = paint();
+    let inside = Point::new(130.0, 130.0);
+    let c = cx(&d, &none, &p);
+    let mut t = SelectionTool::default();
+    assert!(t.pointer(&c, &ev(PointerKind::Down, inside.x, inside.y)).is_empty(), "nothing is selected");
+    let a = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 160.0));
+    assert!(a.is_empty(), "nothing moves: {a:?}");
+    assert!(matches!(t.overlays(&c).first(), Some(Overlay::SelectionMarquee { .. })), "a marquee");
+    let c = ToolContext { unfilled_interiors: true, ..cx(&d, &none, &p) };
+    let mut t = SelectionTool::default();
+    let a = t.pointer(&c, &ev(PointerKind::Down, inside.x, inside.y));
+    assert_eq!(a, vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
+    let a = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 160.0));
+    assert!(a.iter().any(|a| *a == Action::Begin("Move".into())), "the shape moves: {a:?}");
+    assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::SelectionMarquee { .. })), "no marquee");
+}
+
 /// A Shift-press on a selected object's centre point moves the selection too, held to 45° steps,
 /// and a Shift-click there (no drag) takes the object out of the selection, as a Shift-press on
 /// the object itself does.
