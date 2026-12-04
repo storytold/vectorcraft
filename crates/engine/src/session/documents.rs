@@ -198,6 +198,7 @@ impl Session {
             script_high_water: Default::default(),
             script_style_trail: Default::default(),
             script_in_run: false,
+            script_palettes: Default::default(),
             overprint_after_run: false,
             script_unfenced: None,
             script_printers: None,
