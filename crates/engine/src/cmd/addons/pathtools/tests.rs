@@ -237,6 +237,7 @@ fn add_points_splits_selected_segments_evenly() {
     let n = steps(&s);
     assert_eq!(s.execute("addon.pathtools.addPoints", &json!({"count": 3})).unwrap()["added"], json!(3));
     let xs: Vec<f64> = path(&s, l).anchors().map(|(_, _, a)| a.p.x).collect();
+    assert_eq!(xs.len(), 5, "{xs:?}");
     assert!(xs.iter().zip([0.0, 25.0, 50.0, 75.0, 100.0]).all(|(x, w)| (x - w).abs() < 1e-3), "{xs:?}");
     assert_eq!(steps(&s), n + 1);
     refuses(&mut s, "addon.pathtools.addPoints", &[json!({"count": 0}), json!({"count": 101}), json!({"count": 1.5})]);

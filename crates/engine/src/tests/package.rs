@@ -78,7 +78,9 @@ fn two_links_and_a_font_are_collected_and_relinked() {
         s.doc().unwrap().doc.visit_images(|_, im| paths.push(im.link.clone().unwrap()));
         paths
     };
-    assert!(link(&s).iter().all(|l| l.path.contains("art")));
+    let links = link(&s);
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert!(links.iter().all(|l| l.path.contains("art")), "{links:?}");
     // The packaged one opens with the copies, even with the originals gone.
     std::fs::remove_dir_all(dir.0.join("art")).unwrap();
     let r = open(&mut s, &root.join("poster.vectorcraft").to_string_lossy());

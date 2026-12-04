@@ -334,6 +334,9 @@ pub(crate) enum Op {
     DelegateResult(u32),
     /// `mode value` → `value`; for `return`, jumps with it.
     DelegateDone(u32),
+    /// `value` → its awaited value: suspends the running async function until the value settles,
+    /// and goes on with its fulfillment value or throws its rejection reason here.
+    Await,
 }
 
 /// The names a block declares, entered with [`Op::PushBlock`].
@@ -406,6 +409,11 @@ pub(crate) struct Code {
     pub(crate) vars: Vec<Key>,
     /// Function declarations to instantiate on entry: their names and indices in `functions`.
     pub(crate) fun_decls: Vec<(Key, u32)>,
+    /// In script and eval code, the variables of block functions (Annex B.3.3.2 and B.3.3.3) that
+    /// the code does not declare otherwise: each is declared, and its function assigned to it, only
+    /// when no `let`, `const` or block function between the code and its variable environment has
+    /// the name and the variable can be declared.
+    pub(crate) annex_vars: Vec<Key>,
     /// The body refers to `arguments` or calls `eval`.
     pub(crate) uses_arguments: bool,
     pub(crate) source: Rc<Source>,
@@ -453,6 +461,8 @@ pub(crate) struct Code {
     /// The code is a generator function's: a call makes a generator object ([`Op::GeneratorStart`]),
     /// and it is not a constructor.
     pub(crate) generator: bool,
+    /// The code is an async function's: a call returns a promise, and it may run [`Op::Await`].
+    pub(crate) is_async: bool,
     /// What `super` and `new.target` may do in eval code a direct `eval` in this code runs: the
     /// rules of the function's body, of the code around an arrow function, or those eval code was
     /// read with (ECMA-262 2015 section 18.2.1.1).
@@ -596,7 +606,7 @@ fn effect(op: Op, finally_tables: &[Vec<u32>]) -> Result<Effect, String> {
         Op::SuperCall(n) => e(n.checked_add(1).ok_or("operand too large")?, 1),
         Op::SuperCallSpread => e(2, 1),
         Op::BindThis => e(1, 1),
-        Op::ToStr | Op::GetIterator | Op::IterSkip | Op::RequireObjectCoercible => e(1, 1),
+        Op::ToStr | Op::Await | Op::GetIterator | Op::IterSkip | Op::RequireObjectCoercible => e(1, 1),
         Op::IterStep(t) => Effect { pops: 1, next: Some(2), jumps: vec![(t, 1)] },
         Op::IterValue(n) | Op::IterRest(n) => e(n.checked_add(1).ok_or("operand too large")?, n.checked_add(2).ok_or("operand too large")?),
         Op::PatternGet(n) => e(n.checked_add(2).ok_or("operand too large")?, n.checked_add(3).ok_or("operand too large")?),
