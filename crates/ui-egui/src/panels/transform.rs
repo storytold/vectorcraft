@@ -75,8 +75,8 @@ pub struct TransformUi {
     gesture_target: egui::IdSalt,
     /// The selection key left by the panel's last preview.
     preview_selection: Option<egui::IdSalt>,
-    /// The panel's last value previews and its gesture has not ended ([`show_for_target`]).
-    previewing: bool,
+    /// The edit target of the panel's running preview, separate from each field group's last shown target ([`show_for_target`]).
+    preview_target: Option<egui::IdSalt>,
     /// The selection the panel's last finished command left, until another selection replaces it ([`show_for_target`]).
     own_target: Option<egui::IdSalt>,
     /// The artboards' rectangles when a field's running gesture began ([`live_artboard`]).
@@ -92,7 +92,7 @@ impl Default for TransformUi {
             gesture_origin: Value::Null,
             gesture_target: egui::IdSalt::new(()),
             preview_selection: None,
-            previewing: false,
+            preview_target: None,
             own_target: None,
             gesture_boards: Vec::new(),
         }
@@ -242,13 +242,14 @@ fn try_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value)
 /// again with its Enter's modifiers (Alt: to a copy), and a relative transform (a shear, a pattern-only move) applies
 /// once. An error shows in the status bar.
 fn live_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value, live: Live) {
+    let target = selection_target(app);
     let params = with_pattern_switches(app, params);
     let label = vectorcraft_engine::find_command(cmd).map_or(cmd, |spec| spec.label);
     super::live_run(app, label, cmd, params, live);
     let key = selection_key(app);
     let panel = &mut app.ui.transform_panel;
     panel.preview_selection = Some(key);
-    panel.previewing = live == Live::Dragging;
+    panel.preview_target = (live == Live::Dragging).then_some(target);
     if live == Live::Released {
         panel.own_target = Some(key);
     }
@@ -297,7 +298,7 @@ pub fn set_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [
 /// [`set_artboard`] for a value of a field's gesture in its phase `live`: each value previews from the artboards as the
 /// gesture began, and the release keeps the last as one undo step, so Cmd+Enter keeps the proportions the artboard had
 /// before the typed value previewed.
-fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Option<f64>; 4], link: bool, live: Live) {
+fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Option<f64>; 4], link: bool, live: Live, target: egui::IdSalt) {
     if !app.session.in_interaction() {
         app.ui.transform_panel.gesture_boards = app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.rect).collect()).unwrap_or_default();
     }
@@ -307,7 +308,7 @@ fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Opt
         let label = vectorcraft_engine::find_command(CMD).map_or(CMD, |spec| spec.label);
         super::live_run(app, label, CMD, p, live);
         app.ui.transform_panel.preview_selection = Some(selection_key(app));
-        app.ui.transform_panel.previewing = live == Live::Dragging;
+        app.ui.transform_panel.preview_target = (live == Live::Dragging).then_some(target);
     }
 }
 
@@ -372,19 +373,22 @@ fn show_for_target(app: &mut VectorcraftApp, ui: &mut Ui, fields: TransformField
     let memory = ui.scope_id().with("transform-fields-target");
     let (last, scope) = ui.data(|d| d.get_temp::<(egui::IdSalt, u64)>(memory)).unwrap_or((target, 0));
     if !app.session.in_interaction() {
-        app.ui.transform_panel.previewing = false;
+        app.ui.transform_panel.preview_target = None;
+    }
+    // Showing a different edit target commits the running preview, regardless of this field group's last target.
+    if app.ui.transform_panel.preview_target.is_some_and(|preview_target| preview_target != target)
+        && app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch)
+    {
+        if let Err(e) = app.session.commit_interaction() {
+            app.ui.status = e.to_string();
+        }
+        app.sync_views();
+        app.ui.transform_panel.preview_target = None;
     }
     let scope = if last == target || app.ui.transform_panel.own_target == Some(target) {
         scope
     } else {
         app.ui.transform_panel.own_target = None;
-        if app.ui.transform_panel.previewing && app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
-            if let Err(e) = app.session.commit_interaction() {
-                app.ui.status = e.to_string();
-            }
-            app.sync_views();
-            app.ui.transform_panel.previewing = false;
-        }
         scope.wrapping_add(1)
     };
     ui.data_mut(|d| d.insert_temp(memory, (target, scope)));
@@ -580,7 +584,8 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
             crate::panels::artboards::resized_with(app, index).into_iter().map(|i| st.doc.artboards.get(i).map(|a| a.id)).collect();
         (st.uid, st.reverts, index, ids)
     });
-    let out = show_for_target(app, ui, fields(app, Some(state), r, panel_groups(), bar), egui::IdSalt::new(target));
+    let target = egui::IdSalt::new(target);
+    let out = show_for_target(app, ui, fields(app, Some(state), r, panel_groups(), bar), target);
     apply_fields(app, &out, EditPath::Preview, |app, source, row, intent, live| {
         let (w, h) = sides(row);
         let p = row.state.pivot;
@@ -592,7 +597,7 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
             TransformSource::Field(TransformField::H) => [None, None, None, Some(h)],
             _ => return,
         };
-        live_artboard(app, index, refi, xywh, intent.proportional, live);
+        live_artboard(app, index, refi, xywh, intent.proportional, live, target);
     });
     out
 }

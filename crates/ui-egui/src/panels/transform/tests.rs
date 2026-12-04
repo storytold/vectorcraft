@@ -1635,6 +1635,110 @@ fn a_previewed_position_ends_its_gesture_when_another_object_is_selected() {
 }
 
 #[test]
+fn a_control_bar_with_a_stale_target_keeps_the_transform_panels_preview_running() {
+    fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+        ui.push_id("transform-panel", |ui| show(app, ui));
+        if ui.data(|d| d.get_temp::<bool>(egui::Id::unique("show-control-bar"))).unwrap_or(true) {
+            ui.push_id("control-bar", |ui| bar(app, ui));
+        }
+    }
+
+    let (app, a, b) = two_squares(100.0, 0.0);
+    let mut p = Panel::new(app, draw);
+    p.room(egui::vec2(1600.0, 1600.0));
+    p.frame();
+    // The Control bar keeps its last target while hidden; the panel follows the selection to b.
+    p.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("show-control-bar"), false));
+    p.frame();
+    p.app().run("select.set", json!({"ids": [b]})).unwrap();
+    p.frame();
+    let depth = undo_depth(&p.app());
+    finish_typing_after(&mut p, "Shear", ["3", "1"], |app| {
+        assert!(app.session.in_interaction(), "the typed value previews on b");
+        assert_eq!(undo_depth(app), depth, "the preview records no undo step");
+        app.ui_ctx.as_ref().unwrap().data_mut(|d| d.insert_temp(egui::Id::unique("show-control-bar"), true));
+    });
+    assert!(!p.app().session.in_interaction(), "Enter ends the gesture");
+    assert_eq!(undo_depth(&p.app()), depth + 1, "the entire shear records one undo step");
+    let (mut want, wa, wb) = two_squares(100.0, 0.0);
+    let before = box_of(&mut want, wb);
+    want.run("object.shear", json!({"angle": 31, "axis": "horizontal", "origin": [115, 15]})).unwrap();
+    assert_eq!(box_of(&mut p.app(), b), box_of(&mut want, wb), "b receives the finished shear once");
+    assert_eq!(box_of(&mut p.app(), a), box_of(&mut want, wa), "a stays in place");
+    p.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(box_of(&mut p.app(), b), before, "one Undo restores b before the preview");
+}
+
+#[test]
+fn a_control_bar_with_a_stale_target_commits_a_hidden_transform_panels_preview_for_another_target() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+        if ui.data(|d| d.get_temp::<bool>(egui::Id::unique("show-transform-panel"))).unwrap_or(true) {
+            ui.push_id("transform-panel", |ui| show(app, ui));
+        }
+        if ui.data(|d| d.get_temp::<bool>(egui::Id::unique("show-control-bar"))).unwrap_or(true) {
+            ui.push_id("control-bar", |ui| bar(app, ui));
+        }
+    }
+
+    let (mut app, a, b) = two_squares(100.0, 0.0);
+    let c = app.run("shape.rectangle", json!({"x": 200, "y": 0, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    let before_a = box_of(&mut app, a);
+    let before_b = box_of(&mut app, b);
+    let before_c = box_of(&mut app, c);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut p = Panel::new(app, draw);
+    p.room(egui::vec2(1600.0, 1600.0));
+    p.frame();
+    // The hidden Control bar keeps a as its last target while the Transform panel previews b.
+    p.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("show-control-bar"), false));
+    p.frame();
+    p.app().run("select.set", json!({"ids": [b]})).unwrap();
+    p.frame();
+    let depth = undo_depth(&p.app());
+    p.click_role("Shear", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("3");
+    assert!(p.app().session.in_interaction(), "the unfinished value previews on b");
+    assert_eq!(undo_depth(&p.app()), depth, "the preview records no undo step");
+    p.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("show-transform-panel"), false));
+    p.frame();
+    assert!(!p.shows("Shear"), "the Transform panel is hidden");
+    assert!(p.app().session.in_interaction(), "hiding the panel leaves the preview running");
+    p.app().run("select.set", json!({"ids": [c]})).unwrap();
+    p.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("show-control-bar"), true));
+    p.frame();
+    assert!(p.shows("X position"), "the Control bar is shown for c");
+    assert!(!p.app().session.in_interaction(), "showing c commits b's preview");
+    assert_eq!(undo_depth(&p.app()), depth + 1, "the preview records one undo step");
+
+    let (mut want, _, wb) = two_squares(100.0, 0.0);
+    want.run("select.set", json!({"ids": [wb]})).unwrap();
+    want.run("object.shear", json!({"angle": 3, "axis": "horizontal", "origin": [115, 15]})).unwrap();
+    let sheared_b = box_of(&mut want, wb);
+    assert_ne!(sheared_b, before_b, "the preview changes b");
+    assert_eq!(box_of(&mut p.app(), b), sheared_b, "b keeps the shear previewed so far");
+    assert_eq!(box_of(&mut p.app(), a), before_a, "a stays in place");
+    assert_eq!(box_of(&mut p.app(), c), before_c, "c is neither moved nor sheared");
+    retype(&mut p, "X position");
+    assert_eq!(undo_depth(&p.app()), depth + 2, "c's move records a separate undo step");
+    let mut moved_c = before_c;
+    moved_c.rect = Rect::new(-14.0, 0.0, 16.0, 30.0);
+    assert_eq!(box_of(&mut p.app(), c), moved_c, "the Control bar moves c's X to 1 pt without shearing it");
+    assert_eq!(box_of(&mut p.app(), b), sheared_b, "editing c leaves b's shear and position unchanged");
+    assert_eq!(box_of(&mut p.app(), a), before_a, "editing c leaves a unchanged");
+    p.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(box_of(&mut p.app(), c), before_c, "one Undo restores c before its move");
+    assert_eq!(box_of(&mut p.app(), b), sheared_b, "undoing c's move keeps b's shear");
+    p.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(box_of(&mut p.app(), b), before_b, "one more Undo restores b before its preview");
+    assert_eq!(box_of(&mut p.app(), c), before_c, "undoing b's shear leaves c unchanged");
+    assert_eq!(undo_depth(&p.app()), depth, "both edits undo as separate steps");
+}
+
+#[test]
 fn a_position_entered_to_a_copy_keeps_the_field_for_the_copy() {
     use craft::ui::contract::Role;
     use egui::{Key, Modifiers};
