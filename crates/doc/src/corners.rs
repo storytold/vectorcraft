@@ -28,12 +28,19 @@ pub fn resolve_stored_radii(base: &PathData, stored: &[f64], relative: bool) -> 
     out
 }
 
+fn dormant_radius_scale(base: &PathData) -> f64 {
+    base.length().max(1e-12)
+}
+
 /// Turn stored absolute radii into fractions of each corner's maximum, or the other way.
+/// Anchors without a cuttable corner use the outline's length (at least 1e-12 document units).
+/// Their fractions are not capped at 1.
+/// When an anchor edit straightens or bends a corner, [`edit_corner_anchors`] converts its
+/// radius between these reference lengths, preserving its document length at that edit.
 pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
     if live.radii_relative() == relative {
         return;
     }
-    let was_relative = live.radii_relative();
     let base = match live {
         LiveShape::Rectangle { w, h, .. } => shapes::rectangle(Rect::new(0.0, 0.0, *w, *h)),
         LiveShape::Polygon { .. } | LiveShape::Star { .. } => live.polygon_outline(),
@@ -41,22 +48,22 @@ pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
         LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return,
     };
     let corners = path_corners(&base);
+    let dormant_scale = dormant_radius_scale(&base);
     let radii: &mut [f64] = match live {
         LiveShape::Rectangle { radii, .. } => radii,
         LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } => radii,
         LiveShape::Path { radii, .. } => radii,
         LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return,
     };
-    for c in corners {
-        if let Some(r) = radii.get(c.index) {
-            let max = c.max_radius();
-            radii[c.index] = if relative {
-                if max > 1e-12 && !was_relative { (*r / max).clamp(0.0, 1.0) } else { *r }
-            } else if was_relative {
-                (*r).clamp(0.0, 1.0) * max
-            } else {
-                *r
-            };
+    for (index, r) in radii.iter_mut().enumerate() {
+        let corner = corners.binary_search_by_key(&index, |c| c.index).ok().map(|i| &corners[i]);
+        let max = corner.map_or(dormant_scale, Corner::max_radius);
+        if relative {
+            if max > 0.0 {
+                *r = if corner.is_some() { (*r / max).clamp(0.0, 1.0) } else { (*r / max).max(0.0) };
+            }
+        } else {
+            *r = if corner.is_some() { (*r).clamp(0.0, 1.0) } else { (*r).max(0.0) } * max;
         }
     }
     match live {
@@ -143,7 +150,8 @@ impl<'a> LiveCorners<'a> {
     }
 
     /// The radius corner `index` is stored at: document lengths, or a fraction in 0..1 when
-    /// [`LiveCorners::radii_relative`].
+    /// [`LiveCorners::radii_relative`]. Dormant anchors use the reference length documented in
+    /// [`convert_radii_relative`], and their fractions can exceed 1.
     pub fn radius(&self, index: usize) -> f64 {
         self.radii.get(index).copied().unwrap_or(0.0)
     }
@@ -206,8 +214,8 @@ impl<'a> LiveCorners<'a> {
 /// Set `radius` (document units; negative: 0) and/or `kind` on the `corners` (anchor indices of
 /// the uncut outline, see [`LiveCorners`]) of a path and its live shape, then cut the path again.
 /// A path that isn't a live shape keeps its uncut outline as a [`LiveShape::Path`], which is a
-/// plain path again once no corner is cut. Ellipses and lines have no corners: they stay as they
-/// are.
+/// plain path again once no radius or nondefault corner kind is stored. A straight anchor keeps
+/// its stored radius. Ellipses and lines have no corners: they stay as they are.
 pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corners: &BTreeSet<usize>, radius: Option<f64>, kind: Option<CornerKind>) {
     fn edit(
         base: &PathData,
@@ -307,7 +315,7 @@ pub fn edit_corner_anchors(
             return None;
         }
     }
-    let (mut base, moved, radii, kinds, relative) = {
+    let (mut base, moved, mut radii, kinds, relative) = {
         let lc = LiveCorners::new(path, live.as_deref())?;
         // The stored radii decide, not the drawn ones: a corner the edit straightened draws no
         // arc but keeps its radius, and rounds again when a later edit bends it.
@@ -332,7 +340,21 @@ pub fn edit_corner_anchors(
             k += 1;
         }
     }
+    let before = relative.then(|| (path_corners(&base), dormant_radius_scale(&base)));
     edit(&mut base, &on_base);
+    if let Some((before, old_dormant_scale)) = before {
+        let after = path_corners(&base);
+        let new_dormant_scale = dormant_radius_scale(&base);
+        for (index, r) in radii.iter_mut().enumerate() {
+            let old = before.binary_search_by_key(&index, |c| c.index).ok().map(|i| &before[i]);
+            let new = after.binary_search_by_key(&index, |c| c.index).ok().map(|i| &after[i]);
+            match (old, new) {
+                (Some(c), None) => *r = (*r).clamp(0.0, 1.0) * c.max_radius() / new_dormant_scale,
+                (None, Some(c)) => *r = (*r * old_dormant_scale / c.max_radius()).clamp(0.0, 1.0),
+                _ => {}
+            }
+        }
+    }
     let l = LiveShape::Path { base, radii, kinds, radii_relative: relative };
     *path = l.to_path();
     *live = Some(Box::new(l));
@@ -452,7 +474,19 @@ mod tests {
         // Bent again: the stored radius cuts it again.
         assert!(move_corner(&mut path, &mut live, Point::new(100.0, 0.0)).is_some(), "the straightened corner stays live");
         let c = LiveCorners::new(&path, live.as_deref()).unwrap();
-        assert!(c.drawn_radius(1) > 0.0, "the corner is rounded again: {live:?}");
+        assert!((c.drawn_radius(1) - 10.0).abs() < 1e-6, "the corner keeps its radius: {live:?}");
+
+        for relative in [true, false] {
+            assert!(move_corner(&mut path, &mut live, Point::new(50.0, 40.0)).is_some());
+            assert_eq!(LiveCorners::new(&path, live.as_deref()).unwrap().drawn_radius(1), 0.0);
+            let l = live.as_deref_mut().unwrap();
+            convert_radii_relative(l, relative);
+            assert_eq!(l.radii_relative(), relative);
+            path = l.to_path();
+            assert!(move_corner(&mut path, &mut live, Point::new(100.0, 0.0)).is_some());
+            let c = LiveCorners::new(&path, live.as_deref()).unwrap();
+            assert!((c.drawn_radius(1) - 10.0).abs() < 1e-6, "the corner keeps its radius after changing modes: {live:?}");
+        }
     }
 
     #[test]
