@@ -5,6 +5,7 @@
 //! (multiple fills/strokes, opacity, blend modes, stroke alignment, dashes), clip groups,
 //! gradients, images and text (via `vectorcraft-text` glyph outlines).
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod addons;
 mod brush_fx;
