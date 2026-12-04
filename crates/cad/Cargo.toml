@@ -3,13 +3,14 @@ name = "vectorcraft-cad"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "VectorCraft CAD interchange: DXF export through craft-dxf and an HP-GL/2 plot file reader and writer"
+description = "VectorCraft CAD interchange: DXF export through craft-dxf, DXF and DWG import, and an HP-GL/2 plot file reader and writer"
 
 [lints]
 workspace = true
 
 [dependencies]
 craft-dxf = { workspace = true }
+craft-dwg = { workspace = true }
 craft-plotter = { workspace = true }
 vectorcraft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
@@ -21,6 +22,7 @@ vectorcraft-text = { workspace = true }
 kurbo = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
+web-time = "1"
 
 [dev-dependencies]
 serde_json = { workspace = true }
