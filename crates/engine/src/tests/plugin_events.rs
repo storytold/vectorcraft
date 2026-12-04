@@ -729,9 +729,9 @@ fn a_save_before_a_failed_batch_step_is_delivered() {
 #[test]
 fn a_failed_script_gives_its_save_but_not_its_open() {
     let id = "test.events.failed_script";
-    let mut s = session();
+    let mut s = local_session();
     let doc = s.doc().unwrap().uid;
-    install(&mut s, id, r#"["document.saved","document.opened"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    subscribe(&mut s, id, r#"["document.saved","document.opened"]"#, tpl::LOG_EVENT);
     s.plugin_event_frames = true;
     let dir = std::env::temp_dir().join(format!("vectorcraft-engine-plugin-events-failed-script-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -761,10 +761,10 @@ fn a_failed_script_gives_its_save_but_not_its_open() {
     assert!(r.is_err(), "the script threw");
     assert_eq!(s.docs.len(), 2, "the original and frontend-opened documents remain");
     assert!(s.docs.iter().all(|d| d.uid == doc || d.uid == front), "the script's document was discarded");
+    s.begin_plugin_event_frame();
     s.deliver_plugin_events();
     assert_eq!(given(&mut s, id), [json!({"type": "document.saved", "document": doc}), json!({"type": "document.opened", "document": front})]);
     std::fs::remove_dir_all(&dir).ok();
-    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 /// A delivery between a script's slices, as a frontend makes one for a command it runs while the
