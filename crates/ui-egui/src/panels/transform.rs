@@ -7,15 +7,15 @@
 use std::ops::RangeInclusive;
 
 use craft::behavior::IconId;
-use craft::behavior::Mixed;
 use craft::behavior::geometry::BoxState;
+use craft::behavior::{EditEvent, Mixed};
 use craft::draw::ui::transform::{
     FieldArrangement, SizeUnit, TransformField, TransformFields, TransformFieldsOutput, TransformGroups, TransformRow, TransformSource,
 };
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, GlyphLabel, LabelKind, LabelPress, Props, Show, ShowContainer, SideLabel, Sizing};
+use craft::ui::contract::{Bind, EditResponse, Entry, GlyphLabel, LabelKind, LabelPress, Props, Show, ShowContainer, SideLabel, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
@@ -75,12 +75,36 @@ pub struct TransformUi {
     gesture_target: egui::IdSalt,
     /// The selection key left by the panel's last preview.
     preview_selection: Option<egui::IdSalt>,
-    /// The edit target of the panel's running preview, separate from each field group's last shown target ([`show_for_target`]).
-    preview_target: Option<egui::IdSalt>,
+    /// The edit target and owning interaction of the panel's running preview ([`show_for_target`]).
+    preview_target: Option<PreviewTarget>,
     /// The selection the panel's last finished command left, until another selection replaces it ([`show_for_target`]).
     own_target: Option<egui::IdSalt>,
     /// The artboards' rectangles when a field's running gesture began ([`live_artboard`]).
     gesture_boards: Vec<Rect>,
+}
+
+/// The target a Transform preview edits and the document interaction it belongs to.
+#[derive(Clone, Copy, Debug)]
+struct PreviewTarget {
+    target: egui::IdSalt,
+    document: u64,
+    interaction: u64,
+}
+
+impl PreviewTarget {
+    /// Whether the active document's open interaction is the one this preview started.
+    fn owns_interaction(self, app: &VectorcraftApp) -> bool {
+        app.session.active().is_some_and(|st| st.uid == self.document && st.interaction.as_ref().is_some_and(|it| it.id == self.interaction))
+    }
+
+    /// The preview a running gesture leaves for `target`; `None` once the gesture is released or canceled.
+    fn running(app: &VectorcraftApp, target: egui::IdSalt, live: Live) -> Option<Self> {
+        if live != Live::Dragging {
+            return None;
+        }
+        let st = app.session.active()?;
+        Some(Self { target, document: st.uid, interaction: st.interaction.as_ref()?.id })
+    }
 }
 
 impl Default for TransformUi {
@@ -247,9 +271,10 @@ fn live_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value
     let label = vectorcraft_engine::find_command(cmd).map_or(cmd, |spec| spec.label);
     super::live_run(app, label, cmd, params, live);
     let key = selection_key(app);
+    let preview_target = PreviewTarget::running(app, target, live);
     let panel = &mut app.ui.transform_panel;
     panel.preview_selection = Some(key);
-    panel.preview_target = (live == Live::Dragging).then_some(target);
+    panel.preview_target = preview_target;
     if live == Live::Released {
         panel.own_target = Some(key);
     }
@@ -308,7 +333,7 @@ fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Opt
         let label = vectorcraft_engine::find_command(CMD).map_or(CMD, |spec| spec.label);
         super::live_run(app, label, CMD, p, live);
         app.ui.transform_panel.preview_selection = Some(selection_key(app));
-        app.ui.transform_panel.preview_target = (live == Live::Dragging).then_some(target);
+        app.ui.transform_panel.preview_target = PreviewTarget::running(app, target, live);
     }
 }
 
@@ -372,18 +397,17 @@ fn fields<'a>(app: &VectorcraftApp, state: Option<BoxState>, start: Rect, groups
 fn show_for_target(app: &mut VectorcraftApp, ui: &mut Ui, fields: TransformFields<'_>, target: egui::IdSalt) -> TransformFieldsOutput {
     let memory = ui.scope_id().with("transform-fields-target");
     let (last, scope) = ui.data(|d| d.get_temp::<(egui::IdSalt, u64)>(memory)).unwrap_or((target, 0));
-    if !app.session.in_interaction() {
-        app.ui.transform_panel.preview_target = None;
-    }
-    // Showing a different edit target commits the running preview, regardless of this field group's last target.
-    if app.ui.transform_panel.preview_target.is_some_and(|preview_target| preview_target != target)
-        && app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch)
-    {
-        if let Err(e) = app.session.commit_interaction() {
-            app.ui.status = e.to_string();
+    if let Some(preview) = app.ui.transform_panel.preview_target {
+        // A stale target cannot settle an interaction that replaced the Transform preview.
+        if !preview.owns_interaction(app) {
+            app.ui.transform_panel.preview_target = None;
+        } else if preview.target != target && app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
+            if let Err(e) = app.session.commit_interaction() {
+                app.ui.status = e.to_string();
+            }
+            app.sync_views();
+            app.ui.transform_panel.preview_target = None;
         }
-        app.sync_views();
-        app.ui.transform_panel.preview_target = None;
     }
     let scope = if last == target || app.ui.transform_panel.own_target == Some(target) {
         scope
@@ -408,12 +432,26 @@ fn pick_reference(app: &mut VectorcraftApp, row: &TransformRow) {
     }
 }
 
-/// Applies what the fields reported along `path`, one undo step per gesture: `run` gets each edit with the field it came
+/// Applies a Transform preview event, settling a canceled gesture only while its interaction is still active.
+fn apply_preview_event<V: Clone>(app: &mut VectorcraftApp, event: &EditEvent<V>, apply: &mut impl FnMut(&mut VectorcraftApp, &V, Live)) {
+    if matches!(event, EditEvent::Cancel { .. }) && !app.ui.transform_panel.preview_target.is_some_and(|preview| preview.owns_interaction(app)) {
+        return;
+    }
+    apply_event(app, event, &EditPath::Preview, apply);
+}
+
+/// Applies the angle field's events in order, checking preview ownership before a cancellation.
+fn apply_preview_edits<V: Clone>(app: &mut VectorcraftApp, response: &EditResponse<V>, mut apply: impl FnMut(&mut VectorcraftApp, &V, Live)) {
+    for event in response.events.iter() {
+        apply_preview_event(app, event, &mut apply);
+    }
+}
+
+/// Applies what the fields reported as previews, one undo step per gesture: `run` gets each edit with the field it came
 /// from, how it was made and its phase. A changed link is saved first.
 fn apply_fields(
     app: &mut VectorcraftApp,
     out: &TransformFieldsOutput,
-    path: EditPath,
     mut run: impl FnMut(&mut VectorcraftApp, TransformSource, &TransformRow, Intent, Live),
 ) {
     if let Some(on) = out.linked {
@@ -428,7 +466,7 @@ fn apply_fields(
             proportional: linked || entered.is_some_and(|(field, mods)| mods.cmd && matches!(field, TransformField::W | TransformField::H)),
             copy: entered.is_some_and(|(_, mods)| mods.alt) && no_anchors,
         };
-        apply_event(app, event, &path, &mut |app, row, live| run(app, source, row, intent, live));
+        apply_preview_event(app, event, &mut |app, row, live| run(app, source, row, intent, live));
     }
 }
 
@@ -462,7 +500,7 @@ pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: Trans
     let start = bx.map_or(Rect::ZERO, |b| b.rect);
     let target = selection_target(app);
     let out = show_for_target(app, ui, fields(app, state, start, groups, false), target);
-    apply_fields(app, &out, EditPath::Preview, set_object_bounds);
+    apply_fields(app, &out, set_object_bounds);
 }
 
 /// The Control bar's form of the selection's fields; `None` with nothing selected. The output's `submitted` carries
@@ -472,7 +510,7 @@ pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui) -> Option
     let state = box_state(app, &bx);
     let target = selection_target(app);
     let out = show_for_target(app, ui, fields(app, Some(state), bx.rect, panel_groups(), true).caption_press(LabelPress::Link), target);
-    apply_fields(app, &out, EditPath::Preview, set_object_bounds);
+    apply_fields(app, &out, set_object_bounds);
     // A click on a caption opens the Transform popover as the Transform link does, or closes it.
     if out.link.is_some() {
         let panel = &mut app.ui.transform_panel;
@@ -544,7 +582,7 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
     let target = bx.is_some().then(|| selection_target(app));
     let Some(out) = angle_field(ui, tl!("Rotate"), "rotate-ccw", angle, -360.0..=f64::INFINITY, presets, target) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
-    apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
+    apply_preview_edits(app, &out.edit, |app, v, live| {
         // The angle shown is the preview's while the gesture runs: its release keeps it.
         if let Some(a) = *v
             && (a != angle || app.session.in_interaction())
@@ -562,7 +600,7 @@ fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui) {
     let target = app.selection_box().is_some().then(|| selection_target(app));
     let Some(out) = angle_field(ui, tl!("Shear"), "dc-shear", 0.0, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, target) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
-    apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
+    apply_preview_edits(app, &out.edit, |app, v, live| {
         if let Some(a) = *v
             && a != 0.0
         {
@@ -586,7 +624,7 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
     });
     let target = egui::IdSalt::new(target);
     let out = show_for_target(app, ui, fields(app, Some(state), r, panel_groups(), bar), target);
-    apply_fields(app, &out, EditPath::Preview, |app, source, row, intent, live| {
+    apply_fields(app, &out, |app, source, row, intent, live| {
         let (w, h) = sides(row);
         let p = row.state.pivot;
         let xywh = match source {

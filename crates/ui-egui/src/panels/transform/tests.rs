@@ -1739,6 +1739,118 @@ fn a_control_bar_with_a_stale_target_commits_a_hidden_transform_panels_preview_f
 }
 
 #[test]
+fn a_hidden_transform_panels_stale_preview_does_not_commit_another_panels_live_edit() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+        if ui.data(|d| d.get_temp::<bool>(egui::Id::unique("show-transform-panel"))).unwrap_or(true) {
+            ui.push_id("transform-panel", |ui| show(app, ui));
+        }
+    }
+
+    for (field, switch_documents) in
+        [("X position", false), ("X position", true), ("Rotate", false), ("Rotate", true), ("Shear", false), ("Shear", true)]
+    {
+        let (app, _, b) = two_squares(100.0, 0.0);
+        let mut p = Panel::new(app, draw);
+        p.click_role(field, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("3");
+        assert!(p.app().session.in_interaction(), "the unfinished Transform value previews");
+        let transform_interaction = p.app().session.active().unwrap().interaction.as_ref().unwrap().id;
+        p.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("show-transform-panel"), false));
+        p.frame();
+        assert!(!p.shows("Shear"), "the Transform panel is hidden");
+        assert!(p.app().session.in_interaction(), "hiding Transform leaves its preview running");
+        let target = if switch_documents {
+            p.app().run("file.new", json!({"width": 300, "height": 300})).unwrap();
+            assert!(!p.app().session.in_interaction(), "switching documents ends the Transform preview");
+            p.app().run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap()
+        } else {
+            p.app().session.cancel_interaction().unwrap();
+            b
+        };
+        p.app().run("select.set", json!({"ids": [target]})).unwrap();
+        let opacity = |p: &Panel| p.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(target)).unwrap().opacity;
+        let before = opacity(&p);
+        let depth = undo_depth(&p.app());
+        // The Transparency panel's live edit keeps its previews on a document switch too.
+        super::super::live_run(&mut p.app(), "Opacity", "transparency.set", json!({"opacity": 40}), Live::Dragging);
+        let interaction = p.app().session.active().unwrap().interaction.as_ref().unwrap().id;
+        assert_ne!(interaction, transform_interaction, "the live edit owns a different interaction");
+        assert!(p.app().session.active().unwrap().interaction.as_ref().unwrap().keep_on_switch);
+        assert_ne!(opacity(&p), before, "the other panel's edit previews a change");
+        assert_eq!(undo_depth(&p.app()), depth, "the other panel's preview records no undo step");
+        p.frame();
+        assert_eq!(
+            p.app().session.active().unwrap().interaction.as_ref().unwrap().id,
+            interaction,
+            "the other panel's edit survives a frame with Transform hidden"
+        );
+        assert_eq!(undo_depth(&p.app()), depth, "the hidden frame commits nothing");
+        p.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("show-transform-panel"), true));
+        p.frame();
+        assert!(p.shows("Shear"), "Transform is shown for the other target");
+        assert!(p.app().session.in_interaction(), "showing Transform keeps the other panel's edit running");
+        assert_eq!(p.app().session.active().unwrap().interaction.as_ref().unwrap().id, interaction);
+        assert_eq!(undo_depth(&p.app()), depth, "showing Transform commits nothing");
+        assert!(p.app().ui.transform_panel.preview_target.is_none(), "Transform clears its stale preview owner");
+        p.app().session.cancel_interaction().unwrap();
+        assert_eq!(opacity(&p), before, "canceling restores the entire other panel's preview");
+        assert_eq!(undo_depth(&p.app()), depth, "canceling records no undo step");
+    }
+}
+
+#[test]
+fn a_mounted_angle_fields_stale_cancel_does_not_end_another_panels_live_edit() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    for (field, switch_documents) in [("Rotate", false), ("Rotate", true), ("Shear", false), ("Shear", true)] {
+        let (app, _, b) = two_squares(100.0, 0.0);
+        let mut p = panel(app);
+        p.click_role(field, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("3");
+        assert!(p.app().session.in_interaction(), "the unfinished angle previews");
+        let transform_interaction = p.app().session.active().unwrap().interaction.as_ref().unwrap().id;
+        let transform_target = selection_key(&p.app());
+        // End the preview through the session while the angle field keeps its unfinished gesture.
+        let target = if switch_documents {
+            p.app().run("file.new", json!({"width": 300, "height": 300})).unwrap();
+            p.app().run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap()
+        } else {
+            p.app().session.cancel_interaction().unwrap();
+            b
+        };
+        assert!(!p.app().session.in_interaction(), "the session ended the Transform preview");
+        p.app().run("select.set", json!({"ids": [target]})).unwrap();
+        assert_ne!(selection_key(&p.app()), transform_target, "the mounted angle field will receive a different target");
+        let opacity = |p: &Panel| p.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(target)).unwrap().opacity;
+        let before = opacity(&p);
+        let depth = undo_depth(&p.app());
+        super::super::live_run(&mut p.app(), "Opacity", "transparency.set", json!({"opacity": 40}), Live::Dragging);
+        let interaction = p.app().session.active().unwrap().interaction.as_ref().unwrap().id;
+        assert_ne!(interaction, transform_interaction, "the live edit owns a different interaction");
+        assert!(p.app().session.active().unwrap().interaction.as_ref().unwrap().keep_on_switch);
+        let preview = opacity(&p);
+        assert_ne!(preview, before, "the other panel's edit previews a change");
+        assert_eq!(undo_depth(&p.app()), depth, "the replacement preview records no undo step");
+        // Draw the same mounted field with its new target so it cancels its old gesture.
+        p.frame();
+        assert!(p.shows(field), "the angle field stays mounted");
+        assert!(p.app().session.in_interaction(), "the stale angle cancellation leaves the replacement preview active");
+        assert_eq!(p.app().session.active().unwrap().interaction.as_ref().unwrap().id, interaction);
+        assert_eq!(opacity(&p), preview, "the stale cancellation keeps the replacement preview's value");
+        assert_eq!(undo_depth(&p.app()), depth, "the stale cancellation does not commit the replacement preview");
+        p.app().session.cancel_interaction().unwrap();
+        assert_eq!(opacity(&p), before, "the replacement preview can still be canceled in full");
+        assert_eq!(undo_depth(&p.app()), depth, "canceling records no undo step");
+    }
+}
+
+#[test]
 fn a_position_entered_to_a_copy_keeps_the_field_for_the_copy() {
     use craft::ui::contract::Role;
     use egui::{Key, Modifiers};
