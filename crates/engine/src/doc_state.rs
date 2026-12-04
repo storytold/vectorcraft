@@ -764,6 +764,8 @@ impl DocState {
             let recorded = |first: &Arc<Document>| self.history.undo.last().is_some_and(|l| Arc::ptr_eq(&l.doc, first));
             if g.first.as_ref().is_some_and(recorded) {
                 self.history.recost_last(&self.doc);
+                // An edit, even one that extends a step: what was undone before it is gone.
+                self.history.clear_redo();
                 self.history.trim();
                 return;
             }
