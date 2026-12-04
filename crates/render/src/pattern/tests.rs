@@ -277,6 +277,34 @@ fn kept_tiles_count_the_images_they_could_not_decode() {
     assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
 }
 
+/// The images in a pattern's tile are drawn as the frame draws images (File Handling › Display
+/// Bitmaps as Anti-aliased Images, #10712): smoothed, a scaled-up 2×2 checker shows greys between
+/// its squares; not smoothed, every pixel is one of its own colors. Tiles drawn each way are kept
+/// apart.
+#[test]
+fn tiles_smooth_their_images_when_the_frame_does() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let img = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba(if (x + y) % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut d = doc_with_pattern(TileType::Grid);
+    d.images.insert("checker".into(), ImageBlob::new("image/png", png));
+    // The 2×2 image fills the 20×20 tile.
+    let im =
+        ImageObject { key: "checker".into(), width: 2, height: 2, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None };
+    d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
+    let mut r = Renderer::new();
+    let mut greys = |smooth_images: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images, ..Default::default() };
+        let out = r.render(&d, 80, 80, Affine::scale(4.0), &opts);
+        // Across the first tile, 80 pixels wide at this zoom.
+        (2..78).filter(|x| (16..240).contains(&out.pixel(*x, 20)[0])).count()
+    };
+    assert_eq!(greys(false), 0, "not smoothed: black, then white");
+    assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
+    assert_eq!(greys(false), 0, "not smoothed again: the smoothed tile is not shown");
+}
+
 #[test]
 fn missing_pattern_is_grey() {
     let mut d = doc_with_pattern(TileType::Grid);

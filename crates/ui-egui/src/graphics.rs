@@ -127,13 +127,14 @@ impl VectorcraftApp {
     /// after losing its graphics), everything uploaded to the old one is made again: the fonts and
     /// theme, the canvas, the place cursor's thumbnails and every [`TexCache`]. The host hands it
     /// the window's context when it creates the app, so the first frame's input has the app's
-    /// commands.
+    /// commands. Each new context draws its text without hinting ([`crate::ui_fonts::hinting_off`]).
     pub fn adopt_context(&mut self, ctx: &egui::Context) {
         let tag = context_tag(ctx);
         self.ui_ctx = Some(ctx.clone());
         if self.context == tag {
             return;
         }
+        crate::ui_fonts::hinting_off(ctx);
         if self.context != 0 {
             log::info!("vectorcraft: new graphics context: uploading the UI again");
             forget_textures();
@@ -158,16 +159,16 @@ thread_local! {
 pub(crate) fn doc_image(size_px: [usize; 2], build: impl FnOnce(f64, f64) -> Option<vectorcraft_doc::Document>) -> Option<egui::ColorImage> {
     let (w, h) = (size_px[0] as f64, size_px[1] as f64);
     let doc = build(w, h)?;
-    let img = RENDERER.with(|r| r.borrow_mut().render_region(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, w, h), 1.0, false));
-    Some(crate::canvas::color_image(&img))
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, w, h), 1.0, false));
+    Some(crate::canvas::color_image_owned(img))
 }
 
 /// `region` of `doc` rendered on white, its longest side `px` pixels (artboard and page
 /// thumbnails).
 pub(crate) fn region_image(doc: &vectorcraft_doc::Document, region: vectorcraft_geom::Rect, px: u32) -> egui::ColorImage {
     let scale = f64::from(px) / region.width().max(region.height()).max(1.0);
-    let img = RENDERER.with(|r| r.borrow_mut().render_region(doc, region, scale, true));
-    crate::canvas::color_image(&img)
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(doc, region, scale, true));
+    crate::canvas::color_image_owned(img)
 }
 
 #[cfg(test)]

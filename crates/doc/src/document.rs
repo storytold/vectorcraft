@@ -318,7 +318,7 @@ impl Document {
     /// it, read once and without copying its index path; otherwise, and when that place no longer holds it, as
     /// [`Document::index_path`] finds it.
     pub fn node(&self, id: NodeId) -> Option<&Node> {
-        if let Some(n) = self.index.get().and_then(|cached| cached.node_in(&self.layers, id)) {
+        if let Some(n) = self.index.get().and_then(|cached| cached.node_in(&self.layers, id).or_else(|| cached.added_node_in(&self.layers, id))) {
             crate::id_index::note_path_lookup();
             return Some(n);
         }
@@ -365,10 +365,21 @@ impl Document {
             Some(None) => return self.walk_index_path(id),
             _ => {}
         }
+        let stale = cached.contains_key(&id);
+        // An id the table doesn't have, at the path an earlier walk found for it, while the node
+        // there still has the id.
+        if !stale
+            && let Some(p) = cached.added(&id)
+            && self.node_at(&p).is_some_and(|n| n.id == id)
+        {
+            return Some(p);
+        }
         // A stale path (the tree changed) or an id the cache doesn't have (deleted or added
         // since): walk, and rebuild now and then.
         let found = self.walk_index_path(id);
-        let stale = cached.contains_key(&id);
+        if !stale && let Some(p) = &found {
+            cached.note_added(id, p);
+        }
         if (stale || found.is_some()) && self.index.missed() {
             self.index.rebuild(&self.layers);
         }
@@ -425,21 +436,35 @@ impl Document {
         // Cached paths that still check out ([`id_index`]); the rest take one walk. For a good
         // share of the document, one walk is quicker than checking each cached path.
         if let Some(cache) = self.index.get().filter(|c| want.len().saturating_mul(8) < c.len()) {
-            want.retain(|id| match cache.get(id) {
-                Some(Some(p)) if self.node_at(&p).is_some_and(|n| n.id == *id) => {
+            want.retain(|id| match self.cached_path(&cache, *id) {
+                Some(p) => {
                     out.insert(*id, p);
                     false
                 }
-                _ => true,
+                None => true,
             });
         }
         if !want.is_empty() {
             crate::id_index::note_tree_walk();
             let mut rest = HashMap::with_capacity(want.len());
             walk(&self.layers, &want, &mut Vec::new(), &mut rest);
+            // The cache keeps the paths of found ids it doesn't have, for the next lookup.
+            if let Some(cache) = self.index.get().filter(|_| rest.len() <= crate::id_index::ADDED_PATHS) {
+                rest.iter().for_each(|(id, p)| cache.note_added(*id, p));
+            }
             out.extend(rest);
         }
         out
+    }
+
+    /// The path the lookup cache `cache` has for `id`, while the node there has the id: the table's
+    /// path, or for an id the table doesn't have, the path an earlier walk found ([`id_index`]).
+    fn cached_path(&self, cache: &crate::id_index::Paths, id: NodeId) -> Option<Vec<usize>> {
+        let p = match cache.get(&id) {
+            Some(p) => p?,
+            None => cache.added(&id)?,
+        };
+        self.node_at(&p).is_some_and(|n| n.id == id).then_some(p)
     }
 
     /// Every node whose id is in `ids`, in tree order (the order of [`Document::walk`]): unlike
@@ -452,7 +477,8 @@ impl Document {
         let want: std::collections::HashSet<NodeId, std::hash::BuildHasherDefault<crate::id_index::IdHasher>> = ids.into_iter().collect();
         // As in `index_paths`, one walk is quicker than checking the cached paths of a good share
         // of the document.
-        if let Some(cache) = self.index.get().filter(|c| want.len().saturating_mul(8) < c.len()) {
+        let cache = self.index.get().filter(|c| want.len().saturating_mul(8) < c.len());
+        if let Some(cache) = &cache {
             let mut paths = Vec::with_capacity(want.len());
             let cached = want.iter().all(|id| match cache.get(id) {
                 Some(Some(p)) if self.node_at(&p).is_some_and(|n| n.id == *id) => {
@@ -476,6 +502,10 @@ impl Document {
                     out.push(n);
                 }
             });
+            // Found ids the table doesn't have count toward a rebuild for later ordered lookups.
+            if cache.is_some_and(|cache| out.iter().any(|n| !cache.contains_key(&n.id))) && self.index.missed() {
+                self.index.rebuild(&self.layers);
+            }
         }
         out
     }
@@ -584,10 +614,14 @@ impl Document {
 
     /// Remove a node and return it.
     pub fn remove(&mut self, id: NodeId) -> Result<Arc<Node>, DocError> {
-        let parent = self.parent_of(id);
         let path = self.index_path(id).ok_or(DocError::NoNode(id))?;
-        let idx = *path.last().ok_or(DocError::NoNode(id))?;
-        let ch = self.children_mut(parent)?;
+        self.remove_at(id, &path)
+    }
+
+    /// Remove the node at `path`, the index path [`Document::index_path`] gave for `id`, and return it.
+    fn remove_at(&mut self, id: NodeId, path: &[usize]) -> Result<Arc<Node>, DocError> {
+        let (&idx, up) = path.split_last().ok_or(DocError::NoNode(id))?;
+        let ch = self.children_at(up).ok_or(DocError::NoNode(id))?;
         if idx >= ch.len() {
             return Err(DocError::NoNode(id));
         }
@@ -602,10 +636,11 @@ impl Document {
         {
             return Err(DocError::Invalid("cannot move an object into itself".into()));
         }
-        if let Some(n) = self.node(id) {
+        let path = self.index_path(id).ok_or(DocError::NoNode(id))?;
+        if let Some(n) = self.node_at(&path) {
             self.check_ruler_guide_place(n, parent)?;
         }
-        let n = self.remove(id)?;
+        let n = self.remove_at(id, &path)?;
         let ch = self.children_mut(parent)?;
         let i = Node::insert_index(ch, index, &n);
         ch.insert(i, n);
@@ -623,9 +658,15 @@ impl Document {
 
     /// Position of `id` within its parent: (parent, index, sibling count).
     pub fn position(&self, id: NodeId) -> Option<(Option<NodeId>, usize, usize)> {
-        let parent = self.parent_of(id);
-        let idx = *self.index_path(id)?.last()?;
-        let n = self.children(parent)?.len();
+        let path = self.index_path(id)?;
+        let (&idx, up) = path.split_last()?;
+        let (parent, n) = match up {
+            [] => (None, self.layers.len()),
+            _ => {
+                let parent = self.node_at(up)?;
+                (Some(parent.id), parent.children()?.len())
+            }
+        };
         Some((parent, idx, n))
     }
 

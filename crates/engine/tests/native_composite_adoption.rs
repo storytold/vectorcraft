@@ -1162,6 +1162,33 @@ fn native_source_without_composites_ignores_front_font_meaning() {
     // The file's undefined family is not given a new alias or post-adoption policy by this query test.
 }
 
+#[test]
+fn placed_family_undefined_in_its_source_keeps_its_measured_size_beside_a_destination_composite() {
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-undefined-family-placed");
+    let path = dir.join("undefined-family.vectorcraft");
+    let font = CompositeFont::new("NativePlacedUndefinedFamily", "Source Sans 3", "Regular");
+    let mut source = font_document(&font);
+    source.composite_fonts = Vec::new().into();
+    write_native(&path, &source);
+    let mut larger = font.clone();
+    larger.parts.roman.size = 125.0;
+    let mut placed = Vec::new();
+    for front_fonts in [Vec::new(), vec![larger]] {
+        let mut session = destination(&front_fonts);
+        let reply = session.execute("file.place", &json!({"path": path, "link": false, "crop": "bounding", "at": [30, 25]})).unwrap();
+        let id = NodeId(reply["ids"][0].as_u64().unwrap());
+        let again = place(&mut session, &path, false);
+        assert_eq!(placed_family(&session, again), placed_family(&session, id), "placing the same art again gives its family the same name");
+        // Opening the saved result measures its type again in the fonts it draws with.
+        let bytes = vectorcraft_format::save_with(document(&session), &vectorcraft_format::SaveOptions::default()).unwrap();
+        session.add_document(vectorcraft_format::load(&bytes).unwrap(), None);
+        let doc = document(&session);
+        placed.push(doc.node(id).unwrap().geometric_bounds_with(&doc.symbol_boxes()).unwrap());
+    }
+    assert_eq!(placed[0], placed[1], "placed type keeps the size it was measured at, whatever composite the destination gives its family name");
+}
+
 fn native_mapping_source(path: &Path, incoming: &CompositeFont, location: usize, classic: bool, mixed: bool) -> (Session, Document) {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Effect};
