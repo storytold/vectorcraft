@@ -4637,7 +4637,7 @@ waitingLimit: 64}`. `script.palette.event {palette, event, control?, value?}` gi
 index). In the app it returns `{waiting: true, merged, waitingEvents}`, and the handler's report is later in
 `ui.inspect`'s `scriptReport`. When a waiting event's run cannot begin in the app, the status bar shows the error,
 and the events still in line wait until the next input in the window, another `script.palette.event`, or a change
-to a document's unsaved state, drag or undo group, or to the active document. With nobody to ask, it runs the waiting events in order and returns the report of
+to a document's unsaved state, drag or undo group, to the active document, or to the `recoveryFolder` or `recoveryOffForComplex` preference. With nobody to ask, it runs the waiting events in order and returns the report of
 the run that handled this one, or its error, even when it took the place of an earlier waiting event; an event
 dropped without a run is an error. An event whose run cannot begin ends it with that error, or with this event's
 result when this one has run, and the events after it keep waiting. When an open edit cannot be finished before

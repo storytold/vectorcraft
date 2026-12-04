@@ -302,11 +302,26 @@ fn focus_loss_commits_a_restored_text_while_another_change_of_the_field_waits() 
     follow(&mut app);
     with_palette(&app, id, |w| w.type_text(1, "a")).unwrap();
     let ctx = app.ui_ctx.clone().unwrap();
-    crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |app, ui| {
-        with_palette(app, id, |w| w.paint(ui));
-    });
+    let paint = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { events, ..Default::default() };
+        crate::testing::part_frame(app, &ctx, raw, |app, ui| {
+            with_palette(app, id, |w| w.paint(ui));
+        });
+    };
+    paint(&mut app, Vec::new());
+    // Tab gives the edit field, the palette's first control, the keyboard focus.
+    let tab = |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    paint(&mut app, vec![tab(true), tab(false)]);
+    paint(&mut app, Vec::new());
+    let focused = ctx.memory(|m| m.focused()).expect("the edit field has the keyboard focus");
+    assert!(ctx.text_edit_focused());
     assert_eq!(with_palette(&app, id, |w| w.typed(1).map(str::to_string)).flatten().as_deref(), Some("a"));
-    with_palette(&app, id, |w| w.commit_text(1, "a")).unwrap();
+    // Tab moves the keyboard focus on to the Go button, and the pass after it gives the field's text to the script.
+    paint(&mut app, vec![tab(true), tab(false)]);
+    paint(&mut app, Vec::new());
+    paint(&mut app, Vec::new());
+    assert_ne!(ctx.memory(|m| m.focused()), Some(focused), "the edit field lost the keyboard focus");
+    assert_eq!(with_palette(&app, id, |w| w.typed(1).map(str::to_string)).flatten(), None, "focus loss gives the typed text");
     follow(&mut app);
     assert_eq!(app.session.script_palette_events_waiting(), 1, "focus loss merges the restored text into the waiting change");
     give(&app, id, UiEvent::Click(2));

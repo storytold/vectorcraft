@@ -675,7 +675,8 @@ fn edit(ui: &mut Ui, rect: egui::Rect, drafts: &BTreeMap<u64, String>, enabled: 
     let focused = out.response.has_focus();
     let queued = queued && (drafts.contains_key(&n.id) || out.events.value().is_some());
     let mut draft = (out.events.value().is_some() || text != n.text || queued).then(|| Some(text.clone()));
-    let committed = out.submitted || out.events.committed().is_some() || out.response.lost_focus();
+    // The focus is on the field's text part, so the text part's focus loss is the one that counts.
+    let committed = out.submitted || out.events.committed().is_some() || out.text_lost_focus;
     if committed && let Some(event) = text_change(i, n, text.clone(), queued) {
         return Shown { event: Some(event), typing: true, container: None, draft: Some(None) };
     }
