@@ -178,7 +178,7 @@ pub(crate) struct Converter {
 
 const PATTERN_HATCH: &str = "pattern hatches come in as their boundaries";
 const GRADIENT_HATCH: &str = "gradient hatches are filled with their first colour";
-const MESHES: &str = "3D polygon meshes and polyface meshes are left out";
+const MESH_VERTICES: &str = "polygon meshes and polyface mesh faces whose vertices are missing are left out";
 const BIG_ARRAY: &str = "array inserts are limited to 10,000 copies each";
 const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all";
 const FAR_AWAY: &str = "entities with coordinates out of range are left out";
@@ -233,14 +233,20 @@ impl Converter {
                 path(ellipse(m.common.extrusion, *center, *major, *ratio, *start, *end)?)
             }
             model::EntityKind::LwPolyline(p) => lwpolyline(p, ocs),
-            model::EntityKind::Polyline(p) => self.polyline(p, ocs),
+            model::EntityKind::Polyline(p) => self.polyline(p, &g, ocs),
             model::EntityKind::Spline(s) => path(spline(s)?),
             model::EntityKind::Solid { corners } | model::EntityKind::Trace { corners } => {
                 let [a, b, c, d] = corners.map(point);
                 // The corners zigzag: the outline runs 1, 2, 4, 3.
                 Some(Geom::Path { bp: transformed(polygon(&[a, b, d, c]), ocs), fill: true, width: 0.0 })
             }
-            model::EntityKind::Face3d { corners, .. } => path(polygon(&corners.map(point))),
+            model::EntityKind::Face3d { corners, hidden_edges } => {
+                // Bit n of group 70 hides the edge from corner n.
+                let corners: Vec<(Point, bool)> = corners.iter().enumerate().map(|(i, c)| (point(*c), hidden_edges & (1 << i) == 0)).collect();
+                let mut bp = BezPath::new();
+                face(&mut bp, &corners);
+                (!bp.elements().is_empty()).then_some(bp).and_then(path)
+            }
             model::EntityKind::Hatch(h) => self.hatch(h, ocs),
             model::EntityKind::Text(t) => text(t, &g, false, ocs).map(Geom::Text),
             model::EntityKind::MText(t) => mtext(t, e.tags).map(Geom::Text),
@@ -253,10 +259,11 @@ impl Converter {
         }
     }
 
-    fn polyline(&mut self, p: &model::Polyline, ocs: Affine) -> Option<Geom> {
-        if p.is_mesh() || p.is_polyface() {
-            self.warn(MESHES);
-            return None;
+    fn polyline(&mut self, p: &model::Polyline, g: &Groups<'_>, ocs: Affine) -> Option<Geom> {
+        // Meshes are in world coordinates, seen from above.
+        if p.is_polyface() || p.is_mesh() {
+            let bp = if p.is_polyface() { self.polyface(p) } else { self.mesh(p, g) }?;
+            return Some(Geom::Path { bp, fill: false, width: 0.0 });
         }
         // Spline frame control points and polyface faces aren't on the line.
         let verts: Vec<Vertex> =
@@ -265,6 +272,60 @@ impl Converter {
         // 3D polylines are in world coordinates; 2D ones in their plane's.
         let bp = if p.is_3d() { bp } else { transformed(bp, ocs) };
         Some(Geom::Path { bp, fill: false, width: p.start_width.max(0.0) })
+    }
+
+    /// A polyface mesh's faces: each one's visible edges, closed when all of them are.
+    fn polyface(&mut self, p: &model::Polyline) -> Option<BezPath> {
+        let points: Vec<Point> = p.vertices.iter().filter(|v| !v.is_face()).map(|v| point(v.location)).collect();
+        let mut bp = BezPath::new();
+        for f in p.vertices.iter().filter(|v| v.is_face()) {
+            // Vertex numbers count from 1, negative when the edge from that vertex is hidden;
+            // 0 ends a triangle's list.
+            let corners: Option<Vec<(Point, bool)>> = f
+                .face
+                .iter()
+                .take_while(|n| **n != 0)
+                .map(|n| {
+                    let i = usize::try_from(n.unsigned_abs()).ok()?.checked_sub(1)?;
+                    Some((*points.get(i)?, *n > 0))
+                })
+                .collect();
+            match corners {
+                Some(corners) => face(&mut bp, &corners),
+                None => self.warn(MESH_VERTICES),
+            }
+        }
+        (!bp.elements().is_empty()).then_some(bp)
+    }
+
+    /// A polygon mesh as its M lines and N lines. Its vertices go row by row (N to a row); a
+    /// smoothed mesh holds its surface's vertices (groups 73 and 74 count them) after the frame.
+    fn mesh(&mut self, p: &model::Polyline, g: &Groups<'_>) -> Option<BezPath> {
+        let points: Vec<Point> = p.vertices.iter().filter(|v| !v.is_spline_frame()).map(|v| point(v.location)).collect();
+        let size = |m: i64, n: i64| {
+            let (m, n) = (usize::try_from(m).ok()?, usize::try_from(n).ok()?);
+            (m > 0 && n > 0 && m.checked_mul(n) == Some(points.len())).then_some((m, n))
+        };
+        let (frame, surface) = ((p.m, p.n), (g.i_or(73, 0), g.i_or(74, 0)));
+        // Without the frame's vertices only the surface's counts describe the grid.
+        let dims = if p.vertices.iter().any(model::Vertex::is_spline_frame) {
+            size(surface.0, surface.1)
+        } else {
+            size(frame.0, frame.1).or_else(|| size(surface.0, surface.1))
+        };
+        let Some((m, n)) = dims else {
+            self.warn(MESH_VERTICES);
+            return None;
+        };
+        let mut bp = BezPath::new();
+        for row in points.chunks(n) {
+            line(&mut bp, row, p.flags & 32 != 0);
+        }
+        for col in 0..n {
+            let pts: Vec<Point> = (0..m).map(|r| points[r * n + col]).collect();
+            line(&mut bp, &pts, p.closed());
+        }
+        (!bp.elements().is_empty()).then_some(bp)
     }
 
     fn insert(&mut self, ins: &model::Insert, followers: &[model::Record<'_>], ocs: Affine) -> Option<Geom> {
@@ -396,6 +457,46 @@ fn polygon(pts: &[Point]) -> BezPath {
     }
     bp.close_path();
     bp
+}
+
+/// Adds the line through `pts` to `bp`, closed if `closed` (nothing for fewer than two points).
+fn line(bp: &mut BezPath, pts: &[Point], closed: bool) {
+    if pts.len() < 2 {
+        return;
+    }
+    for (i, p) in pts.iter().enumerate() {
+        if i == 0 { bp.move_to(*p) } else { bp.line_to(*p) }
+    }
+    if closed {
+        bp.close_path();
+    }
+}
+
+/// Adds a face's outline to `bp`: its corners with whether the edge from each to the next is
+/// visible. All visible, the outline is closed; otherwise each run of visible edges is an open
+/// line.
+fn face(bp: &mut BezPath, corners: &[(Point, bool)]) {
+    let pts: Vec<Point> = corners.iter().map(|c| c.0).collect();
+    let Some(hidden) = corners.iter().position(|c| !c.1) else {
+        line(bp, &pts, true);
+        return;
+    };
+    // Start after a hidden edge, so that no run is split where the list wraps.
+    let n = corners.len();
+    let mut run: Vec<Point> = Vec::new();
+    for k in 1..=n {
+        let i = (hidden + k) % n;
+        if corners[i].1 {
+            if run.is_empty() {
+                run.push(pts[i]);
+            }
+            run.push(pts[(i + 1) % n]);
+        } else {
+            line(bp, &run, false);
+            run.clear();
+        }
+    }
+    line(bp, &run, false);
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
