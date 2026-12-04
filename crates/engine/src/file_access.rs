@@ -93,7 +93,7 @@ impl AutomationRoots {
 
     /// Roots that grant no access of either kind: inside [`confine`] with them, every path a
     /// command reads or writes is refused.
-    pub(crate) fn none() -> Arc<Self> {
+    pub fn none() -> Arc<Self> {
         Arc::new(Self { read: Vec::new(), write: Vec::new() })
     }
 
@@ -122,6 +122,11 @@ impl AutomationRoots {
     pub(crate) fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
         let roots = self.of(access);
         if roots.iter().any(|r| inside(real, &r.resolved)) { Ok(()) } else { Err(refused(roots, &real.display().to_string(), access)) }
+    }
+
+    /// The folders of the kind `access`, as people read them.
+    pub fn folders(&self, access: Access) -> impl Iterator<Item = &Path> {
+        self.of(access).iter().map(|r| r.shown.as_path())
     }
 
     /// The roots of the kind `access`.

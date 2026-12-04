@@ -32,7 +32,7 @@ const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
 /// on the canvas of `space`. The extras lie under the tool's own marks.
 pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay]) {
     let rect = space.view.rect;
-    let options = super::selection::path_options(&app.session.prefs);
+    let options = super::selection::path_options(&app.session.prefs, app.session.tool_id());
     let quiet = tool_adapter::in_gesture(app, ui.ctx()) || tool_adapter::view_tool_held(app);
     let lists = [extra, overlays];
     // Only the overlays that are controls get a child `Ui`: a list of 10,000 path marks makes none.

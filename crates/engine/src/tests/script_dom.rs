@@ -2713,6 +2713,32 @@ fn removing_all_the_paths_of_a_compound_path_keeps_the_compound_path() {
     assert_eq!(undo_steps(&s), steps + 1);
 }
 
+/// `removeAll()` on the `pathItems` of a compound path that clips a group keeping other art
+/// would leave an empty clipping path, so it throws and deletes nothing, as deleting the clipping
+/// path itself does. Removing some of its paths still works.
+#[test]
+fn removing_all_the_paths_of_a_clipping_compound_path_is_refused() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let compound = s.active().unwrap().doc.parent_of(a).unwrap();
+    let other = rect(&mut s, 200.0, 20.0, 30.0, 40.0);
+    s.execute("select.set", &json!({"ids": [compound.0, other.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    run(&mut s, "var g = app.activeDocument.groupItems[0]; g.compoundPathItems[0].zOrder(ZOrderMethod.BRINGTOFRONT); g.clipped = true;").unwrap();
+    let d = &s.active().unwrap().doc;
+    assert_eq!(d.parent_of(compound).and_then(|g| d.node(g)).and_then(|g| g.children()).map(|k| k[0].id), Some(compound));
+    let before = s.active().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    let e = failure(&mut s, "app.activeDocument.compoundPathItems[0].pathItems.removeAll();");
+    assert!(e.contains("cannot delete a clipping path"), "{e}");
+    assert!(e.contains(&compound.0.to_string()), "{e}");
+    assert_eq!(s.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+    run(&mut s, "app.activeDocument.compoundPathItems[0].pathItems[0].remove();").unwrap();
+    assert_eq!(s.active().unwrap().doc.node(compound).and_then(|n| n.children()).map(Vec::len), Some(1));
+}
+
 /// `move` leaves art on a locked artboard where it is, and a move that leaves an object where it
 /// is runs no command, also in a layer whose ruler guides are above its art.
 #[test]

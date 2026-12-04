@@ -144,6 +144,68 @@ fn shape_of(s: &Session, id: NodeId) -> CustomShape {
     CustomShape::read(s.doc().unwrap().doc.node(id).unwrap()).unwrap()
 }
 
+#[test]
+fn configuring_a_live_star_keeps_its_live_shape() {
+    let mut s = new_session();
+    for cmd in ["shape.star", "addon.shapes.star"] {
+        let id = id_of(&mut s, cmd, json!({"cx": 50.0, "cy": 50.0, "radius1": 40.0, "radius2": 20.0, "points": 5}));
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        assert!(matches!(&n.kind, NodeKind::Path { live: Some(live), .. } if matches!(live.as_ref(), LiveShape::Star { points: 5, .. })));
+        assert!(matches!(CustomShape::read(n), Some(CustomShape::Polygon { sides: 5, spoke_ratio: Some(_), .. })));
+
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "sides": 7})).unwrap();
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("expected live star") };
+        assert!(matches!(live.as_ref(), LiveShape::Star { points: 7, .. }));
+        assert_eq!(path, &live.to_path());
+
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "spokeRatio": 0.4})).unwrap();
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("expected live star") };
+        assert!(matches!(live.as_ref(), LiveShape::Star { points: 7, .. }));
+        assert!((live.star_ratio().unwrap() - 0.4).abs() < 1e-9);
+        assert_eq!(path, &live.to_path());
+    }
+}
+
+/// A live star with a ratio below 0.01, which `object.setLiveShape` accepts, keeps its inner
+/// radius and stays live when it is configured without a ratio.
+#[test]
+fn configuring_a_live_star_keeps_a_small_ratio() {
+    let mut s = new_session();
+    let id = id_of(&mut s, "shape.star", json!({"cx": 50.0, "cy": 50.0, "radius1": 60.0, "radius2": 30.0, "points": 5}));
+    s.execute("object.setLiveShape", &json!({"id": id.0, "ratio": 0.0001})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [id.0], "sides": 6})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("expected live star") };
+    assert!(matches!(live.as_ref(), LiveShape::Star { r1, r2, points: 6, .. } if *r1 == 60.0 && (r2 - 0.006).abs() < 1e-9), "{live:?}");
+    assert_eq!(path, &live.to_path());
+}
+
+/// Angles configured on a whole shape stay live and are kept for a later arc mode.
+#[test]
+fn angles_configured_on_a_whole_shape_are_kept_for_a_later_arc_mode() {
+    let mut s = new_session();
+    let shapes = [
+        ("shape.star", json!({"cx": 50.0, "cy": 50.0, "radius1": 40.0, "radius2": 20.0, "points": 5})),
+        ("shape.polygon", json!({"cx": 50.0, "cy": 50.0, "radius": 40.0, "sides": 5})),
+        ("shape.rectangle", json!({"x": 0.0, "y": 0.0, "width": 100.0, "height": 50.0})),
+        ("shape.ellipse", json!({"x": 0.0, "y": 0.0, "width": 80.0, "height": 60.0})),
+    ];
+    for (cmd, p) in shapes {
+        let id = id_of(&mut s, cmd, p);
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "startAngle": 0.0, "endAngle": 90.0})).unwrap();
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        assert!(matches!(&n.kind, NodeKind::Path { live: Some(_), .. }), "{cmd} stays live");
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "arcMode": "pie"})).unwrap();
+        let pie = match CustomShape::read(s.doc().unwrap().doc.node(id).unwrap()) {
+            Some(CustomShape::Rectangle { pie, .. } | CustomShape::Ellipse { pie, .. } | CustomShape::Polygon { pie, .. }) => pie,
+            other => panic!("{cmd}: {other:?}"),
+        };
+        assert_eq!(pie, (0.0, 90.0), "{cmd}");
+    }
+}
+
 /// Runs `cmd` with `p`, which must fail with `msg` and leave the document and its history as they
 /// were.
 fn refused(s: &mut Session, cmd: &str, p: serde_json::Value, msg: &str) {
