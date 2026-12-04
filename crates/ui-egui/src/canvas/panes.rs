@@ -128,10 +128,10 @@ fn render_pane(
     display: Option<&craft::color_ui::display::DisplayTransform>,
     cms: Arc<vectorcraft_color::cms::Cms>,
     over: Option<(&crate::display_profile::Backdrop, f64)>,
-) -> vectorcraft_render::Rendered {
-    let mut img = vectorcraft_color::cms::with_active(cms, || r.render(doc, w, h, view, opts));
+) -> vectorcraft_render::Rendered<Vec<u32>> {
+    let mut img = vectorcraft_color::cms::with_active(cms, || r.render_words(doc, w, h, view, opts));
     let width = img.width;
-    crate::display_profile::convert_over(display, &mut img.pixels, width, view, over);
+    crate::display_profile::convert_over(display, bytemuck::cast_slice_mut(&mut img.pixels), width, view, over);
     img
 }
 
