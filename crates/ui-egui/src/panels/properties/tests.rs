@@ -190,6 +190,94 @@ fn a_selection_change_draws_the_window_in_one_pass() {
     }
 }
 
+/// Dragging the selected object with the Selection tool, with the Properties panel docked, does not measure the
+/// panel's sections on each pointer move, and each frame of the drag takes one pass. The release measures them once
+/// for the moved object, and so does an edit made without a drag.
+#[test]
+fn a_drag_does_not_measure_the_sections_on_each_move() {
+    let measures = || SECTION_MEASURES.with(std::cell::Cell::get);
+    let mut app = new_app();
+    let a = rect(&mut app, 100.0, 100.0, 80.0, 80.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("window.panel", json!({"panel": "properties"})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    // One frame with `events` → (the passes it took, the section measures it made).
+    let mut frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+        time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let (pass, measured) = (ctx.cumulative_pass_nr(), measures());
+        let _ = crate::testing::app_frame(app, &ctx, raw);
+        (ctx.cumulative_pass_nr() - pass, measures() - measured)
+    };
+    for _ in 0..4 {
+        frame(&mut app, vec![]);
+    }
+    let x = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        st.selection.objects.first().and_then(|id| st.doc.node(*id)).and_then(|n| n.geometric_bounds()).unwrap().x0
+    };
+    let start_x = x(&app);
+    let start = app.canvas_view().unwrap().to_screen(craft::behavior::kurbo::Point::new(140.0, 140.0));
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    frame(&mut app, vec![Event::PointerMoved(start)]);
+    assert_eq!(frame(&mut app, vec![button(start, true)]), (1, 0), "the press");
+    let mut at = start;
+    for step in 1..=6 {
+        at = start + egui::vec2(8.0 * step as f32, 5.0 * step as f32);
+        assert_eq!(frame(&mut app, vec![Event::PointerMoved(at)]), (1, 0), "move {step} of the drag");
+    }
+    assert_eq!(frame(&mut app, vec![button(at, false)]), (1, 1), "the release measures the moved object's sections once");
+    assert!(x(&app) > start_x, "the drag moved the object");
+    assert_eq!(frame(&mut app, vec![]).1, 0, "a settled frame");
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(frame(&mut app, vec![]).1, 1, "an edit without a drag measures the sections");
+}
+
+/// An edit made while an undo group is open, as a scrubbed field's drag makes, is measured once the group ends, also
+/// when ending it does not move the document's revision.
+#[test]
+fn an_edit_during_a_drag_is_measured_when_the_drag_ends_without_a_new_revision() {
+    let measures = || SECTION_MEASURES.with(std::cell::Cell::get);
+    let mut app = new_app();
+    let a = rect(&mut app, 100.0, 100.0, 80.0, 80.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("window.panel", json!({"panel": "properties"})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    let mut frame = |app: &mut VectorcraftApp| {
+        time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let measured = measures();
+        let _ = crate::testing::app_frame(app, &ctx, raw);
+        measures() - measured
+    };
+    for _ in 0..4 {
+        frame(&mut app);
+    }
+    app.run("edit.undoGroup.begin", json!({})).unwrap();
+    assert_eq!(frame(&mut app), 0, "opening the group");
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(frame(&mut app), 0, "an edit inside the group");
+    let revision = app.session.active().unwrap().revision;
+    app.run("edit.undoGroup.end", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().revision, revision, "ending the group keeps the revision");
+    assert_eq!(frame(&mut app), 1, "the end of the group measures the edit");
+    assert_eq!(frame(&mut app), 0, "a settled frame");
+}
+
 /// Start Global Edit in Quick Actions starts it on the one selected path, the button then reads
 /// Stop Global Edit, and Escape stops it. Selected type has no Start Global Edit button.
 #[test]
@@ -914,6 +1002,31 @@ fn edit_artboards_scales_the_art_with_scale_artwork_with_artboard() {
     assert_eq!((b.x0, b.y0, b.width(), b.height()), (10.0, 40.0, 20.0, 80.0));
 }
 
+/// An unfinished Opacity expression belongs to the object it was typed for: after another object with the same
+/// opacity is selected, the field shows that object's value, and further typing starts a new value instead of
+/// finishing the old expression.
+#[test]
+fn unfinished_opacity_does_not_reach_the_next_selected_object() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 200.0, 20.0, 40.0, 40.0));
+    app.run("transparency.set", json!({"ids": [a, b], "opacity": 50})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let opacity =
+        |panel: &Panel, id: &Value| panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().opacity;
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0)).frame();
+    panel.click_role("Opacity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("20+");
+    panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Opacity", Role::SPIN_BUTTON).as_deref(), Some("50%"), "the field shows the new object's value");
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!((opacity(&panel, &a), opacity(&panel, &b)), (0.5, 0.01), "the typing gives the new object 1%, not 20+1");
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -1603,6 +1716,19 @@ fn a_symbol_instance_turns_about_its_registration_point() {
     let bx = app.selection_box().unwrap();
     assert!((bx.angle - 45.0).abs() < 1e-6, "turned to {}", bx.angle);
     assert!(near(bx.reference_point(8), vectorcraft_geom::Point::new(200.0, 160.0)), "the registration point moved to {:?}", bx.reference_point(8));
+}
+
+/// With nothing selected the panel's heading is No Selection and "Document" appears once, as the
+/// Document section's title, not also as the heading above it.
+#[test]
+fn nothing_selected_shows_document_once() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert!(panel.shows("No Selection"));
+    let documents = panel.texts().iter().filter(|(text, _)| text == "Document").count();
+    assert_eq!(documents, 1, "\"Document\" is shown once");
 }
 
 /// Ruler guides selected on their own (a click on one) show a Guides heading and a Transform

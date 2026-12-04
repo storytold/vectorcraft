@@ -808,6 +808,25 @@ fn a_fill_chosen_during_a_bucket_drag_stays() {
     }
 }
 
+/// With New Art Has Basic Appearance off, a fill chosen during a rectangle drag from an empty
+/// selection is the fill the drag's next preview and its release draw with.
+#[test]
+fn a_fill_chosen_during_a_rectangle_drag_draws_the_rectangle() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let (mut s, _) = session(real_time);
+        s.prefs.new_art_basic = false;
+        pointer(&mut s, PointerKind::Down, 100.0, 100.0);
+        pointer(&mut s, PointerKind::Drag, 150.0, 150.0);
+        s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": []})).unwrap();
+        let blue = s.paint.fill.clone();
+        pointer(&mut s, PointerKind::Drag, 200.0, 180.0);
+        pointer(&mut s, PointerKind::Up, 200.0, 180.0);
+        let drawn = s.doc().unwrap().selection.objects[0];
+        assert_eq!(s.doc().unwrap().doc.node(drawn).unwrap().appearance.fill_paint(), blue, "{at}");
+    }
+}
+
 /// A command run during a Quick Pen press still runs inside the press, so it records no undo
 /// step of its own while the press is held.
 #[test]

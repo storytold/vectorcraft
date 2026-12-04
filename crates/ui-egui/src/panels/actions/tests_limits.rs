@@ -295,6 +295,35 @@ fn script_run_checks_recording_step_limit_on_completion() {
     }
 }
 
+/// A script that copies type in a family that is not installed, whose Copy's formats therefore
+/// have notes, and whose commands take a recording past 10,000 steps: the status bar keeps naming
+/// the limit once the formats are written. Without the recording the notes show.
+#[test]
+fn a_scripts_copy_notes_do_not_replace_the_recording_limit() {
+    let steps = "the action already has 10,000 steps";
+    let copy = "var t = vc.run('text.create', {x: 5, y: 20, text: 'Ab', font: 'Nonexistent Sans Probe'});\
+                vc.run('select.set', {ids: [t.id]}); app.copy();";
+    for frames in [false, true] {
+        for recording in [true, false] {
+            let services = crate::tests::sysclip::fake_clipboard_services();
+            let app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+            let (mut app, _) = three_moves_in(app);
+            if recording {
+                recording_with(&mut app, files::MAX_ACTION_STEPS - 1);
+            }
+            app.ui.status.clear();
+            run_script(&mut app, copy, frames);
+            let _ = app.written_clipboard_text();
+            let what = format!("frames {frames}, recording {recording}");
+            if recording {
+                assert_eq!(app.ui.status, steps, "{what}: the limit stays in the status bar");
+            } else {
+                assert!(app.ui.status.starts_with("Copied with "), "{what}: {}", app.ui.status);
+            }
+        }
+    }
+}
+
 /// A script whose commands give the recording's set a file larger than 8 MiB keeps its edit,
 /// the status bar names the limit as the run ends, and Stop Playing/Recording keeps the steps
 /// that fit in a set that Load Actions… reads. One that fills the file exactly names no limit.

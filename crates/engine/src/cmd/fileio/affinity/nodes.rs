@@ -288,4 +288,33 @@ mod tests {
         assert!(!path_in_range(&path(&[(0.0, 0.0), (f64::NAN, 0.0)]), k));
         assert!(!path_in_range(&path(&[(0.0, 0.0), (1.0, 1.0)]), Affine::scale(1.0e9)));
     }
+
+    fn blended(blend: Blend) -> af::Node {
+        af::Node {
+            class: vectorcraft_affinity::stream::Tag::of(b"GrpN"),
+            name: String::new(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            blend,
+            kind: Kind::Group,
+            mask: None,
+            pixel_mask: None,
+            effects: vec![],
+            children: vec![],
+        }
+    }
+
+    /// A blend mode VectorCraft has keeps it; one it lacks imports as Normal with one warning.
+    #[test]
+    fn blend_modes_map_or_import_as_normal_with_a_warning() {
+        let group = || NodeKind::Group { children: vec![], clip: false };
+        let mut b = Builder::new(1.0);
+        assert_eq!(b.base(&blended(Blend::Multiply), group()).blend, BlendMode::Multiply);
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+        for _ in 0..2 {
+            assert_eq!(b.base(&blended(Blend::LinearLight), group()).blend, BlendMode::Normal);
+        }
+        assert!(b.warnings.len() == 1 && b.warnings[0].contains("Linear Light"), "{:?}", b.warnings);
+    }
 }
