@@ -562,8 +562,18 @@ pub const FORMATS: &[Format] = &[
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
     // DWG drawings, converted to DXF by craft-dwg (`vectorcraft_cad::dwg`) and read by the DXF
-    // reader with the DXF import options. Exports don't write them.
-    reader("dwg", "DWG", &["dwg"], "image/vnd.dwg", false),
+    // reader with the DXF import options. Exports write the DXF writer's drawing, converted by
+    // craft-dwg, as versions 2000 to 2018.
+    Format {
+        id: "dwg",
+        label: "DWG",
+        extensions: &["dwg"],
+        mime: "image/vnd.dwg",
+        read: true,
+        write: true,
+        raster: false,
+        options: dxf::DWG_OPTIONS,
+    },
 ];
 
 /// Every extension `document.open` reads (the "All readable files" filter of open dialogs).
