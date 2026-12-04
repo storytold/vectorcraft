@@ -35,9 +35,9 @@ pub struct Pending {
     pub(crate) started: f64,
 }
 
-/// What converting a DWG drawing hands back: its bytes, and its layouts and units or why it can't
-/// be read.
-pub(crate) type Conversion = (Vec<u8>, Result<vectorcraft_cad::DxfInfo, String>);
+/// What converting a DWG drawing hands back: its bytes, and its layouts and units with the
+/// conversion kept for its dialog's reads, or why it can't be read.
+pub(crate) type Conversion = (Vec<u8>, Result<(vectorcraft_cad::DxfInfo, vectorcraft_cad::dwg::Held), String>);
 
 /// A DWG drawing being converted to DXF off the UI thread before its import options open
 /// ([`convert_drawing`]).
@@ -50,6 +50,9 @@ pub struct Converting {
     name: String,
     /// The `file.place` params when it is being placed, else `None` (it opens).
     place: Option<Value>,
+    /// The document it is placed in ([`vectorcraft_engine::DocState::uid`]) and that document's
+    /// [`vectorcraft_engine::DocState::reverts`] when the conversion started, when it is placed.
+    placed_in: Option<(u64, u64)>,
     pub(crate) done: Receiver<Conversion>,
     /// The automation roots in force where the open or place started.
     scope: ScopeHandle,
@@ -162,8 +165,12 @@ pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFi
 /// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
 /// layouts and units on a job of its own. Its DXF Import Options open once that is done
 /// ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the `file.place` params
-/// `place`, or else to open it.
+/// `place` in the document active now, or else to open it.
 pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u8>, path: Option<String>, place: Option<Value>) {
+    let placed_in = match place {
+        Some(_) => app.session.doc().ok().map(|st| (st.uid, st.reverts)),
+        None => None,
+    };
     let (tx, done) = channel();
     // The automation roots in force here are in force there.
     let scope = ScopeHandle::capture();
@@ -172,7 +179,13 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u
         "vectorcraft-dwg",
         Box::new(move || {
             let info = run
-                .run(|| vectorcraft_engine::guard::catch_panic(|| vectorcraft_cad::info(&bytes)))
+                .run(|| {
+                    vectorcraft_engine::guard::catch_panic(|| {
+                        // Held first, so that reading its layouts reuses the one conversion.
+                        let held = vectorcraft_cad::dwg::hold(&bytes)?;
+                        Ok((vectorcraft_cad::info(&bytes)?, held))
+                    })
+                })
                 .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
             // The app may have quit meanwhile: nothing to hand it to.
             let _ = tx.send((bytes, info));
@@ -180,7 +193,7 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u
     );
     let label = format!("Converting {}", fileio::file_name(name));
     app.status(format!("{label}…"));
-    app.opening.converting.push(Converting { label, path, name: name.to_string(), place, done, scope });
+    app.opening.converting.push(Converting { label, path, name: name.to_string(), place, placed_in, done, scope });
 }
 
 /// Lists the file being read for `path` and tells the status bar → `{background: true, status}`.
@@ -240,6 +253,25 @@ pub fn poll(app: &mut VectorcraftApp) {
         // The status bar no longer says it is converting.
         if app.ui.status == format!("{}…", c.label) {
             app.ui.status.clear();
+        }
+        // A drawing being placed is placed in the document it was placed in, which becomes the
+        // active one again, as [`crate::placing`] places files read off the UI thread; it is not
+        // placed when that document was closed or reverted meanwhile.
+        if let Some((doc, reverts)) = c.placed_in {
+            let name = fileio::file_name(&c.name);
+            match app.session.documents().iter().position(|st| st.uid == doc) {
+                None => {
+                    app.status(format!("Couldn't place {name}: the document it was placed in was closed"));
+                    continue;
+                }
+                Some(d) if app.session.documents()[d].reverts != reverts => {
+                    app.status(format!("Couldn't place {name}: the document it was placed in was reverted"));
+                    continue;
+                }
+                Some(d) => {
+                    app.session.set_active(d);
+                }
+            }
         }
         c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, c.path, c.place.as_ref()));
         if !may_switch(app) {

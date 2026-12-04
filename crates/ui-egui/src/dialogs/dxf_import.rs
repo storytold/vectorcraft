@@ -77,6 +77,9 @@ struct Source {
     name: String,
     path: Option<String>,
     file: Arc<DialogFile>,
+    /// A DWG drawing's conversion, kept while the dialog is open so that its previews and its OK
+    /// read the drawing without converting it again.
+    _held: Option<vectorcraft_cad::dwg::Held>,
 }
 
 /// The DXF Import Options dialog: the layout preview and what the drawing declares on the left, the
@@ -332,7 +335,7 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
         return false;
     }
     let Ok(info) = vectorcraft_cad::info(bytes) else { return false };
-    show(app, name, bytes, path, place, &info)
+    show(app, name, bytes, path, place, &info, None)
 }
 
 /// [`offer`] for a file the user opens or places where files are read off the UI thread: a DWG
@@ -364,9 +367,9 @@ pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool 
 pub(crate) fn converted(app: &mut VectorcraftApp, name: &str, conversion: crate::opening::Conversion, path: Option<String>, place: Option<&Value>) {
     let (bytes, info) = conversion;
     match info {
-        Ok(info) => {
+        Ok((info, held)) => {
             let opens = place.is_none();
-            if show(app, name, &bytes, path.clone(), place, &info)
+            if show(app, name, &bytes, path.clone(), place, &info, Some(held))
                 && opens
                 && let Some(path) = &path
             {
@@ -378,8 +381,17 @@ pub(crate) fn converted(app: &mut VectorcraftApp, name: &str, conversion: crate:
     }
 }
 
-/// Open the dialog for `bytes`, the drawing `info` describes (see [`offer`]).
-fn show(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>, info: &vectorcraft_cad::DxfInfo) -> bool {
+/// Open the dialog for `bytes`, the drawing `info` describes (see [`offer`]), keeping `held`, its
+/// DWG conversion, while it is open.
+fn show(
+    app: &mut VectorcraftApp,
+    name: &str,
+    bytes: &[u8],
+    path: Option<String>,
+    place: Option<&Value>,
+    info: &vectorcraft_cad::DxfInfo,
+    held: Option<vectorcraft_cad::dwg::Held>,
+) -> bool {
     let mut choices = DxfChoices {
         layout: info.layouts.first().cloned().unwrap_or_else(|| "Model".into()),
         unit: info.unit,
@@ -395,7 +407,7 @@ fn show(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>
         }
     }
     let file = DialogFile::new(bytes.to_vec());
-    let source = Source { place: place.map(|p| other_place_params(p, &["dxf"])), name: name.to_string(), path, file: file.clone() };
+    let source = Source { place: place.map(|p| other_place_params(p, &["dxf"])), name: name.to_string(), path, file: file.clone(), _held: held };
     let dialog = DxfImportDialog::new(place.is_some(), file, info, choices);
     open_held(app, dialog, move |app, choices| confirm(app, &source, choices)).is_some()
 }
@@ -688,16 +700,7 @@ mod tests {
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
     #[test]
     fn a_dwg_drawing_is_converted_off_the_ui_thread_before_its_dialog_opens() {
-        fn converted(app: &mut VectorcraftApp) {
-            for c in &mut app.opening.converting {
-                let (tx, done) = std::sync::mpsc::channel();
-                if let Ok(r) = c.done.recv() {
-                    let _ = tx.send(r);
-                }
-                c.done = done;
-            }
-            crate::opening::poll(app);
-        }
+        let converted = finish_conversions;
         vectorcraft_engine::dwg::allow_in_process();
         let dwg = craft_dwg::dxf_to_dwg_as(&drawing(), "AC1018").unwrap();
         let dir = crate::tests_folder::Folder::new("dxf-import-dwg-background");
@@ -735,6 +738,121 @@ mod tests {
             assert!(!host::is_open(&app, KIND));
             assert!(app.ui.status.starts_with("Couldn't open bad.dwg"), "{}", app.ui.status);
             assert_ne!(app.ui.recent_files.first(), Some(&bad));
+        });
+    }
+
+    /// Waits for the DWG conversions under way to finish, then lets [`crate::opening::poll`] hand
+    /// them on.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    fn finish_conversions(app: &mut VectorcraftApp) {
+        for c in &mut app.opening.converting {
+            let (tx, done) = std::sync::mpsc::channel();
+            if let Ok(r) = c.done.recv() {
+                let _ = tx.send(r);
+            }
+            c.done = done;
+        }
+        crate::opening::poll(app);
+    }
+
+    /// `plan.dwg`, the [`drawing`] as a DWG file in a folder of `test`'s own → its path.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    fn dwg_file(test: &str) -> (crate::tests_folder::Folder, String) {
+        let dwg = craft_dwg::dxf_to_dwg_as(&drawing(), "AC1018").unwrap();
+        let dir = crate::tests_folder::Folder::new(test);
+        let plan = dir.join("plan.dwg");
+        std::fs::write(&plan, &dwg).unwrap();
+        let plan = plan.to_string_lossy().into_owned();
+        (dir, plan)
+    }
+
+    /// While a DWG drawing is converted the idle window keeps coming back to look, so its dialog
+    /// opens when the conversion is done without other input.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn the_idle_window_opens_the_dialog_when_the_conversion_is_done() {
+        fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) -> std::time::Duration {
+            app.now_override = Some(time);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let out = crate::testing::app_frame(app, ctx, raw);
+            out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+        }
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-idle");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            let ctx = app.ui_ctx.clone().expect("the test app has a window");
+            frame(&mut app, &ctx, 0.0);
+            crate::io::open_file(&mut app, &plan, true).unwrap();
+            // The conversion's result is held back, so the drawing is still being converted in the frames below.
+            let (tx, done) = std::sync::mpsc::channel();
+            let result = std::mem::replace(&mut app.opening.converting[0].done, done).recv().unwrap();
+            frame(&mut app, &ctx, 1.0);
+            let wait = frame(&mut app, &ctx, 2.0);
+            assert!(wait <= std::time::Duration::from_millis(100), "{wait:?}: {:?}", ctx.repaint_causes());
+            tx.send(result).unwrap();
+            frame(&mut app, &ctx, 2.0 + wait.as_secs_f64());
+            assert!(host::is_open(&app, KIND), "the dialog opens in the next frame");
+        });
+    }
+
+    /// A DWG drawing placed while it is converted goes in the document it was placed in, which
+    /// becomes the active one again; it is not placed when that document was closed or reverted
+    /// meanwhile, and the status bar says why.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_dwg_drawing_placed_while_converted_goes_in_its_own_document() {
+        fn undo_steps(app: &VectorcraftApp, uid: u64) -> usize {
+            app.session.documents().iter().find(|st| st.uid == uid).map_or(0, |st| st.history.undo.len())
+        }
+        fn placed(app: &mut VectorcraftApp) {
+            while !app.placing.pending.is_empty() {
+                crate::placing::wait(app);
+                crate::placing::poll(app);
+            }
+        }
+        vectorcraft_engine::dwg::allow_in_process();
+        let (dir, plan) = dwg_file("dxf-import-dwg-place-doc");
+        let saved = dir.join("saved.vectorcraft").to_string_lossy().into_owned();
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            app.services.write = Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            let first = app.session.doc().unwrap().uid;
+            crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            let other = app.session.doc().unwrap().uid;
+            let (before, other_before) = (undo_steps(&app, first), undo_steps(&app, other));
+            finish_conversions(&mut app);
+            assert_eq!(app.session.doc().unwrap().uid, first, "the document it was placed in is active again");
+            assert_eq!(host::fields(&app, KIND)["mode"], "place");
+            host::confirm(&mut app, KIND).unwrap();
+            placed(&mut app);
+            assert_eq!((undo_steps(&app, first), undo_steps(&app, other)), (before + 1, other_before));
+            // Closed meanwhile.
+            crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+            app.session.execute("file.close", &json!({})).unwrap();
+            let other_before = undo_steps(&app, other);
+            finish_conversions(&mut app);
+            assert!(!host::is_open(&app, KIND));
+            assert_eq!(app.ui.status, "Couldn't place plan.dwg: the document it was placed in was closed");
+            assert_eq!(undo_steps(&app, other), other_before);
+            // Reverted meanwhile.
+            app.run("file.saveAs", json!({ "path": saved })).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+            app.run("file.revert", json!({"confirmed": true})).unwrap();
+            let reverted = undo_steps(&app, other);
+            finish_conversions(&mut app);
+            assert!(!host::is_open(&app, KIND));
+            assert_eq!(app.ui.status, "Couldn't place plan.dwg: the document it was placed in was reverted");
+            assert_eq!(undo_steps(&app, other), reverted);
         });
     }
 

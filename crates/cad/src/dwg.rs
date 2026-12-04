@@ -6,7 +6,7 @@
 //! [`allow_in_process`] was called (tests). Web builds answer that DWG can't be read there.
 
 use std::hash::BuildHasher;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 pub use craft_dwg::{WORKER_ARG, allow_in_process, use_own_worker};
 
@@ -63,14 +63,16 @@ pub(crate) struct Converted {
 
 type Outcome = Result<Arc<Converted>, String>;
 
-/// The outcome of the last drawing converted, by a hash of its bytes and its length. Open reads a
-/// drawing's layouts, draws a preview of each in its dialog and then opens it, and each of those
-/// reads the same file; a file the conversion refused (or whose worker stopped) is refused again
-/// without another conversion.
+/// The outcome of the last drawing converted, by a hash of its bytes and its length, and the
+/// conversions a [`Held`] keeps. Open reads a drawing's layouts, draws a preview of each in its
+/// dialog and then opens it, and each of those reads the same file; a file the conversion refused
+/// (or whose worker stopped) is refused again without another conversion.
 #[derive(Default)]
 struct Kept {
     hasher: std::collections::hash_map::RandomState,
     last: Option<((u64, usize), Outcome)>,
+    /// The conversions handed out by [`hold`], while a [`Held`] for each exists.
+    held: Vec<((u64, usize), Weak<Converted>)>,
 }
 
 impl Kept {
@@ -79,7 +81,15 @@ impl Kept {
     }
 
     fn get(&self, key: (u64, usize)) -> Option<Outcome> {
-        self.last.as_ref().filter(|(k, _)| *k == key).map(|(_, outcome)| outcome.clone())
+        if let Some((_, outcome)) = self.last.as_ref().filter(|(k, _)| *k == key) {
+            return Some(outcome.clone());
+        }
+        self.held.iter().filter(|(k, _)| *k == key).find_map(|(_, c)| c.upgrade()).map(Ok)
+    }
+
+    fn hold(&mut self, key: (u64, usize), converted: &Arc<Converted>) {
+        self.held.retain(|(_, c)| c.strong_count() > 0);
+        self.held.push((key, Arc::downgrade(converted)));
     }
 
     fn keep(&mut self, key: (u64, usize), outcome: &Outcome) {
@@ -107,11 +117,34 @@ fn through(kept: &Mutex<Kept>, bytes: &[u8], convert: impl FnOnce(&[u8]) -> Resu
     outcome
 }
 
+/// [`through`], and the conversion stays where `kept` finds it while the [`Held`] lasts.
+fn hold_in(kept: &Mutex<Kept>, bytes: &[u8], convert: impl FnOnce(&[u8]) -> Result<Converted, String>) -> Result<Held, String> {
+    let converted = through(kept, bytes, convert)?;
+    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = kept.key(bytes);
+    kept.hold(key, &converted);
+    Ok(Held { _converted: converted })
+}
+
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
 
 /// `bytes` (a DWG drawing) as DXF, within craft-dwg's default limits (512 MiB of DWG, 1 GiB of DXF).
 pub(crate) fn to_dxf(bytes: &[u8]) -> Outcome {
     through(&KEPT, bytes, convert)
+}
+
+/// A DWG drawing's conversion, kept for every read of the same bytes ([`crate::info`],
+/// [`crate::import`]) while this value exists, whatever other drawings are converted meanwhile and
+/// however large its DXF is.
+#[derive(Debug, Clone)]
+pub struct Held {
+    _converted: Arc<Converted>,
+}
+
+/// Convert `bytes` (a DWG drawing), or take the conversion already kept, and keep it while the
+/// returned [`Held`] exists → the conversion's error when it fails.
+pub fn hold(bytes: &[u8]) -> Result<Held, String> {
+    hold_in(&KEPT, bytes, convert)
 }
 
 fn convert(bytes: &[u8]) -> Result<Converted, String> {
@@ -164,6 +197,27 @@ mod tests {
         through(&kept, b"AC1015 big", counting(&calls, &big)).unwrap();
         through(&kept, b"AC1015 big", counting(&calls, &big)).unwrap();
         assert_eq!(calls.get(), 2, "a rendition over MAX_KEPT is converted again");
+    }
+
+    #[test]
+    fn a_held_drawing_is_not_converted_again_until_its_hold_is_dropped() {
+        let kept = Mutex::new(Kept::default());
+        let calls = std::cell::Cell::new(0);
+        let big = vec![b' '; MAX_KEPT + 1];
+        let one = hold_in(&kept, b"AC1015 one", counting(&calls, b"0\nEOF\n")).unwrap();
+        let large = hold_in(&kept, b"AC1015 big", counting(&calls, &big)).unwrap();
+        through(&kept, b"AC1015 two", counting(&calls, b"0\nEOF\n")).unwrap();
+        assert_eq!(calls.get(), 3);
+        // Another drawing converted since, and a rendition over MAX_KEPT, are still found.
+        through(&kept, b"AC1015 one", counting(&calls, b"other")).unwrap();
+        assert_eq!(through(&kept, b"AC1015 big", counting(&calls, b"other")).unwrap().dxf.len(), big.len());
+        assert_eq!(calls.get(), 3);
+        drop((one, large));
+        through(&kept, b"AC1015 one", counting(&calls, b"0\nEOF\n")).unwrap();
+        through(&kept, b"AC1015 big", counting(&calls, &big)).unwrap();
+        assert_eq!(calls.get(), 5, "a dropped hold no longer keeps its conversion");
+        let refused = hold_in(&kept, b"AC1015 bad", |_| Err("DWG: no".to_string()));
+        assert_eq!(refused.unwrap_err(), "DWG: no");
     }
 
     #[test]
