@@ -1299,3 +1299,26 @@ fn a_library_is_exported_to_a_file_and_imported_from_it() {
     v.libraries.set_dir(Some(folder));
     assert_eq!(groups(&mut v), [("Logos".into(), refs(&[("graphic", &g)]))]);
 }
+
+/// A library file over 512 MB is refused from its size before it is opened: the file here cannot
+/// be opened at all, so only the size check gives this error.
+#[cfg(unix)]
+#[test]
+fn a_library_file_over_the_size_limit_is_refused_before_it_is_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("vc-library-too-big-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("big.vclibrary");
+    // Sparse: no data blocks are written.
+    std::fs::File::create(&path).unwrap().set_len((512 << 20) + 1).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A process that may read any file (root) opens it: nothing to check.
+    let opened = std::fs::File::open(&path).is_ok();
+    let r = (!opened).then(|| session().execute("library.import", &json!({"path": path.to_string_lossy()})));
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let _ = std::fs::remove_dir_all(&dir);
+    let Some(r) = r else { return }; // root opened the file: the size check is not what refuses it
+    let e = r.err().unwrap_or_else(|| panic!("the file was imported")).to_string();
+    assert!(e.contains("the file is larger than 512 MB"), "{e}");
+}

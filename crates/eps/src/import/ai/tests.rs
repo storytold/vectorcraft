@@ -291,6 +291,7 @@ fn object_tags_without_an_object_before_them_tag_nothing() {
         let doc = read7(&layer7("L", &body)).doc;
         let mut all = art(&doc);
         all.extend(all.iter().flat_map(|n| n.children().cloned().unwrap_or_default()).collect::<Vec<_>>());
+        assert!(!all.is_empty(), "{body}: no art");
         assert!(all.iter().all(|n| n.extras().attrs.is_none()), "{body}");
     }
     for bad in ["(x) (y) XT\n", "/id 3 XT\n", "XT\n"] {
@@ -2798,6 +2799,43 @@ fn ai_variable_library_without_the_layers() {
     assert_eq!(variables(stream(&square).as_bytes()), read::VariableRead::default());
 }
 
+/// A library whose `variableSets` node writes its children and attributes before its name is
+/// still found on its own when reading stops before it.
+#[test]
+fn a_variable_library_named_after_its_children_is_read_when_reading_stops_early() {
+    use vectorcraft_doc::DataValue;
+    use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_text};
+    let square = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    let value = xml_element("Team", &[], &[xml_element("p", &[], &[xml_text(XmlValue::Unicode("Home Team"))])]);
+    let set = xml_element(
+        "variableSet",
+        &[("locked", "none"), ("varSetName", "binding1")],
+        &[
+            xml_element("variables", &[], &[xml_element("variable", &[("trait", "textcontent"), ("varName", "Team")], &[])]),
+            xml_element(
+                "v:sampleDataSets",
+                &[("xmlns", "&ns_custom;"), ("xmlns:v", "&ns_vars;")],
+                &[xml_element("v:sampleDataSet", &[("dataSetName", "Home")], &[value])],
+            ),
+        ],
+    );
+    let named_first = xml_element("variableSets", &[("xmlns", "&ns_vars;")], &[set]);
+    // Move the name line from the top of the node to just before the line that closes it.
+    let name = "%_(variableSets) /String (xmlnode-nodename) ,\n";
+    let body = named_first.strip_prefix(&format!("%_/XMLNode :\n{name}")).and_then(|b| b.strip_suffix("%_;\n")).unwrap_or_default();
+    assert!(!body.is_empty(), "{named_first}");
+    let named_last = format!("%_/XMLNode :\n{body}{name}%_;\n");
+    let early = stream(&format!("LB\n{}{square}", variable_library_data(&named_last)));
+    assert!(read(early.as_bytes()).is_err());
+    let found = variables(early.as_bytes(), &mut Names::default());
+    assert!(found.present);
+    let names: Vec<&str> = found.variables.variables.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["Team"]);
+    assert_eq!(found.variables.datasets.len(), 1);
+    assert_eq!(found.variables.datasets[0].name, "Home");
+    assert_eq!(found.variables.datasets[0].values.get("Team"), Some(&DataValue::Text("Home Team".into())));
+}
+
 #[test]
 fn a_drawn_look_stands_for_its_object() {
     // The look (a group, with a part on `%_` lines for newer readers), then the object on `%_`
@@ -3151,6 +3189,35 @@ fn a_reduced_separation_image_keeps_its_ink_and_its_alpha_as_a_mask() {
     assert!(a[0].extras().mask.is_some(), "the alpha channel as an opacity mask");
     let NodeKind::Image(im) = &a[0].kind else { panic!("{:?}", a[0].kind) };
     assert!(r.doc.images[&im.key].gray_source().is_some_and(|g| !g.alpha), "no alpha in the pixels");
+}
+
+/// Images come in as PNGs written with fast compression, which keeps a file with large images
+/// quick to open: an RGB image with an alpha channel, and a Separation image with its opacity
+/// mask, at full size and reduced to fit the limits.
+#[test]
+fn images_and_their_masks_are_stored_with_fast_compression() {
+    let pngs = |doc: &Document| {
+        let fast = |n: &Node| {
+            let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+            let blob = &doc.images[&im.key];
+            assert_eq!(blob.mime, "image/png");
+            crate::import::tests::fastest_png(&blob.bytes)
+        };
+        let a = art(doc);
+        let mut out = vec![fast(&a[0])];
+        out.extend(a[0].extras().mask.as_ref().map(|m| fast(&m.art)));
+        out
+    };
+    let rgb = image("[ 10 0 0 10 50 90 ]", (2, 1), ("DeviceRGB", 3, 1), &[255, 0, 0, 0, 255, 0, 255, 128], 10);
+    assert_eq!(pngs(&read(&rgb).unwrap().doc), [true], "the RGB image");
+    let black = "1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]";
+    let ink = ink_image(black, 8, 1, 2, &[0, 255, 255, 64]);
+    assert_eq!(pngs(&read(&ink).unwrap().doc), [true, true], "the Separation image and its mask");
+    let samples = [255u8; 16].iter().chain([0u8; 16].iter()).copied().collect::<Vec<_>>();
+    let ink = ink_image(black, 8, 1, 16, &samples);
+    let r = super::with_image_limits(4, 1 << 31, 512 << 20, || read(&ink).unwrap());
+    assert!(r.warnings.iter().any(|w| w.contains("was reduced")), "{:?}", r.warnings);
+    assert_eq!(pngs(&r.doc), [true, true], "the reduced Separation image and its mask");
 }
 
 #[test]
@@ -12409,6 +12476,35 @@ fn type_with_an_art_brush_keeps_its_drawn_look() {
     let mut brushed = 0;
     r.doc.walk(|n| brushed += usize::from(n.appearance.stroke().is_some_and(|s| s.brush.is_some())));
     assert_eq!(brushed, 0, "{:?}", r.warnings);
+}
+
+/// A hidden styled text wrapper group inherits hidden state while its inner text and look retain
+/// intrinsic visibility, so showing the group makes the inner artwork visible.
+#[test]
+fn hidden_styled_text_look_wrapper_group_showing_reveals_inner_text() {
+    let own: String = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n".lines().map(|l| format!("%_{l}\n")).collect();
+    let object = format!(
+        "0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{RED}{}f\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n1 Xw\n1 A\n{own}1 (Inked) XW\n0 Xw\n0 A\n",
+        rect_path(20.0, 18.0, 100.0, 62.0)
+    );
+    let def = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let r = read_ok(&format!("{def}{}{}", art_style("Ribbon", 1.0, &STRETCHED, ""), layer(&object)));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "wrapper group created: {a:#?}");
+    let group = &a[0];
+    assert!(!group.visible, "wrapper group must inherit hidden state");
+    assert!(group.locked, "wrapper group must inherit locked state");
+    let children = group.children().expect("must be a group of look and text");
+    assert_eq!(children.len(), 2);
+    for child in children {
+        assert!(child.visible, "inner child must retain intrinsic visibility");
+        assert!(!child.locked, "inner child must not be locked");
+    }
+    let mut shown = (**group).clone();
+    shown.visible = true;
+    for child in shown.children().unwrap() {
+        assert!(child.visible, "inner child remains visible when parent group is shown");
+    }
 }
 
 /// Each copy a Scatter brush places is its section's art turned over before the copy's rotation:

@@ -138,9 +138,10 @@ fn field(i: &mut Interp, v: &Value, name: &str) -> JsResult<Value> {
     }
 }
 
-/// The value of the own data property `name` of `o`, `undefined` when it has none.
+/// The value of the own data property `name` of `o`, `undefined` when it has none. A proxy's
+/// traps do not run: a proxy has no such property.
 fn slot(i: &Interp, o: ObjId, name: &str) -> JsResult<Value> {
-    Ok(match i.get_own_property(o, &key(name))? {
+    Ok(match i.ordinary_own_property(o, &key(name))? {
         Some(Prop::Data { value, .. }) => value,
         _ => Value::Undefined,
     })
@@ -151,7 +152,8 @@ fn slot(i: &Interp, o: ObjId, name: &str) -> JsResult<Value> {
 /// object made with `Object.create(File.prototype)` included.
 pub(crate) fn file_path(i: &Interp, id: ObjId) -> JsResult<Option<String>> {
     let Some(c) = &i.files else { return Ok(None) };
-    if i.object(id)?.proto != Some(c.file_proto) {
+    let o = i.object(id)?;
+    if o.proto != Some(c.file_proto) {
         return Ok(None);
     }
     Ok(match own_path(i, id)? {

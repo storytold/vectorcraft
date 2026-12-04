@@ -368,14 +368,33 @@ pub(crate) fn open_with_options(bytes: &[u8], password: Option<&str>, options: &
     })
 }
 
-/// How many times each buffer has been read as a PDF, by its address (tests).
+/// The number the next read as a PDF gets, and every read of a buffer by the buffer's address with
+/// its number (tests). A freed buffer's reads stay under its address, so a later buffer at the same
+/// address starts with them: count from a [`read_mark`] taken before that buffer exists.
 #[cfg(any(test, feature = "read-count"))]
-static READS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+type Reads = (u64, std::collections::BTreeMap<usize, Vec<u64>>);
+
+#[cfg(any(test, feature = "read-count"))]
+static READS: std::sync::Mutex<Reads> = std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
 
 /// How many times `bytes`, at its address, has been read as a PDF on any thread (tests).
 #[cfg(any(test, feature = "read-count"))]
 pub fn reads_of(bytes: &[u8]) -> usize {
-    READS.lock().ok().and_then(|r| r.get(&(bytes.as_ptr() as usize)).copied()).unwrap_or(0)
+    READS.lock().ok().and_then(|r| r.1.get(&(bytes.as_ptr() as usize)).map(Vec::len)).unwrap_or(0)
+}
+
+/// The number the next read as a PDF gets, for [`reads_of_since`] (tests).
+#[cfg(any(test, feature = "read-count"))]
+pub fn read_mark() -> u64 {
+    READS.lock().map(|r| r.0).unwrap_or(0)
+}
+
+/// How many times `bytes`, at its address, has been read as a PDF on any thread since `mark` was
+/// taken with [`read_mark`] (tests). Reads made before `mark`, such as reads of a freed buffer
+/// that had the same address, are not counted.
+#[cfg(any(test, feature = "read-count"))]
+pub fn reads_of_since(bytes: &[u8], mark: u64) -> usize {
+    READS.lock().ok().and_then(|r| r.1.get(&(bytes.as_ptr() as usize)).map(|reads| reads.iter().filter(|&&n| n >= mark).count())).unwrap_or(0)
 }
 
 /// [`open_with_options`] without looking at the file's objects ([`hostile`]): the reader builds its
@@ -384,8 +403,9 @@ pub fn reads_of(bytes: &[u8]) -> usize {
 fn open_structural_with_options(bytes: &[u8], password: Option<&str>, options: &craft::pdf::OpenOptions) -> Result<Pdf, PdfError> {
     #[cfg(any(test, feature = "read-count"))]
     if let Ok(mut reads) = READS.lock() {
-        let n = reads.entry(bytes.as_ptr() as usize).or_default();
-        *n = n.saturating_add(1);
+        let n = reads.0;
+        reads.0 = n.saturating_add(1);
+        reads.1.entry(bytes.as_ptr() as usize).or_default().push(n);
     }
     if is_postscript(bytes) {
         return Err(PdfError::PostScript);
@@ -762,5 +782,19 @@ mod tests {
         assert_eq!(super::decoded_size(418 << 20), "418 MB");
         assert_eq!(super::decoded_size(1 << 30), "1 GB");
         assert_eq!(super::decoded_size((1 << 30) + (1 << 20)), "1025 MB");
+    }
+
+    /// Reads made before a mark, as of a freed buffer whose address a new one takes, are not
+    /// counted from that mark; reads after it are.
+    #[test]
+    fn reads_since_a_mark_leave_out_earlier_reads_at_the_same_address() {
+        let bytes = b"not a pdf".to_vec();
+        let start = super::read_mark();
+        let _ = super::open_structural_with_options(&bytes, None, &super::open_options());
+        let mark = super::read_mark();
+        assert_eq!(super::reads_of_since(&bytes, start), 1, "the read from the start");
+        assert_eq!(super::reads_of_since(&bytes, mark), 0, "the read before the mark");
+        let _ = super::open_structural_with_options(&bytes, None, &super::open_options());
+        assert_eq!(super::reads_of_since(&bytes, mark), 1, "the read after the mark");
     }
 }

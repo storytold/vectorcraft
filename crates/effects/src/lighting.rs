@@ -136,6 +136,82 @@ pub(crate) fn facet_art(
     composed_art(id, path, paint, Ramp::Rgb(light), seam)
 }
 
+/// The fills that screen `highlight`, the light a material reflects over a face's paint, over that
+/// paint: one gray ramp when its three channels match, else one ramp per channel in that channel's
+/// primary (Screen of disjoint primaries adds each channel on its own), or one flat color without
+/// a ramp. A channel with no light anywhere on the face takes no fill.
+fn highlight_fills(highlight: vectorcraft_three_d::Highlight) -> Vec<AppearanceItem> {
+    use vectorcraft_doc::color::BlendMode;
+    let screen = |paint: Paint| {
+        let mut fill = FillLayer::new(paint);
+        fill.blend = BlendMode::Screen;
+        AppearanceItem::Fill(fill)
+    };
+    let lit = |g: &vectorcraft_three_d::ShadeGradient| g.brightness.iter().any(|b| *b > 0.0);
+    let Some(ramp) = highlight.ramp else {
+        let [r, g, b] = highlight.flat.map(|v| v.clamp(0.0, 1.0) as f32);
+        return if r > 0.0 || g > 0.0 || b > 0.0 { vec![screen(Paint::solid(Color::rgb(r, g, b)))] } else { vec![] };
+    };
+    let [r, g, b] = ramp.channels;
+    if r == g && g == b {
+        let light = vectorcraft_three_d::LightGradient { diffuse: r, ambient: 0.0, color: [1.0; 3] };
+        return if lit(&r) { vec![screen(smooth_paint(light, Color::WHITE))] } else { vec![] };
+    }
+    ramp.channels
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| lit(g))
+        .map(|(channel, g)| {
+            let mut color = [0.0; 3];
+            if let Some(value) = color.get_mut(channel) {
+                *value = 1.0;
+            }
+            screen(smooth_paint(vectorcraft_three_d::LightGradient { diffuse: *g, ambient: 0.0, color }, Color::WHITE))
+        })
+        .collect()
+}
+
+/// The path that screens `highlight` over a face of outline `path` closed by a seam `seam` wide:
+/// the highlight's fills ([`highlight_fills`]) on the face and its seam ([`seamed_fill`], else the
+/// outline alone). `None` without a highlight or when it holds no light.
+pub(crate) fn highlight_over(
+    id: vectorcraft_doc::NodeId,
+    path: &vectorcraft_geom::PathData,
+    seam: f64,
+    highlight: Option<vectorcraft_three_d::Highlight>,
+) -> Option<vectorcraft_doc::Node> {
+    let items = highlight.map(highlight_fills).unwrap_or_default();
+    if items.is_empty() {
+        return None;
+    }
+    let shape = seamed_fill(path, seam).unwrap_or_else(|| path.clone());
+    Some(vectorcraft_doc::Node::path(id, shape, vectorcraft_doc::Appearance { items, ..Default::default() }))
+}
+
+/// `face`, the art of a face of outline `path` closed by a seam `seam` wide, with `highlight`
+/// screened over it: a group of the face and the highlight's path on the face and its seam
+/// ([`highlight_over`]). An opacity mask on the face moves to the group, so it covers the
+/// highlight too. `face` may hold the parts of graphics drawn on it: the highlight then lies over
+/// them too. `face` as it is without a highlight or when it holds no light. The face is drawn
+/// opaque: a transparent paint's coverage is a mask over the whole surface
+/// ([`opaque_surface_paint`]), so the highlight and the face take it once.
+pub(crate) fn highlighted(
+    id: vectorcraft_doc::NodeId,
+    mut face: vectorcraft_doc::Node,
+    path: &vectorcraft_geom::PathData,
+    seam: f64,
+    highlight: Option<vectorcraft_three_d::Highlight>,
+) -> vectorcraft_doc::Node {
+    use std::sync::Arc;
+    let Some(over) = highlight_over(id, path, seam, highlight) else { return face };
+    let mask = if face.extras().mask.is_some() { face.extras_mut().mask.take() } else { None };
+    let mut group = vectorcraft_doc::Node::group(id, vec![Arc::new(face), Arc::new(over)]);
+    if mask.is_some() {
+        group.extras_mut().mask = mask;
+    }
+    group
+}
+
 /// The width of the seam stroke of a facet's underlay: a round stroke that reaches 1 pt past each
 /// edge, over the pixels that the antialiased edges of two neighboring facets each cover only in
 /// part at 1:1. A clip to the surface's outline removes what it paints past the surface.
@@ -231,17 +307,22 @@ pub(crate) fn seamed_fill(path: &vectorcraft_geom::PathData, seam: f64) -> Optio
 /// every face is a facet a surface draws: a path filled and stroked by its seam, or a facet composed
 /// in a clip of its footprint, neither with an opacity mask. A face drawn with the parts of Inflate's
 /// graphics on it, a group of the facet and those parts, takes its facet's underlay and stays in the
-/// order with its parts, which are cut to the facet's outline, so the clip keeps them.
+/// order with its parts, which are cut to the facet's outline, so the clip keeps them. So does a
+/// facet with a material's highlight screened over it ([`highlighted`]), which lies on the facet
+/// and its seam.
 pub(crate) fn sealed(id: vectorcraft_doc::NodeId, faces: &[std::sync::Arc<vectorcraft_doc::Node>]) -> Option<vectorcraft_doc::Node> {
     use std::sync::Arc;
     use vectorcraft_doc::{Node, NodeKind};
-    let facets: Vec<Arc<Node>> = faces
-        .iter()
-        .map(|face| match &face.kind {
-            NodeKind::Group { children, clip: false } if face.extras().mask.is_none() => children.first().cloned(),
-            _ => Some(face.clone()),
-        })
-        .collect::<Option<_>>()?;
+    let facet = |face: &Arc<Node>| {
+        let mut facet = face.clone();
+        while let NodeKind::Group { children, clip: false } = &facet.kind
+            && facet.extras().mask.is_none()
+        {
+            facet = children.first()?.clone();
+        }
+        Some(facet)
+    };
+    let facets: Vec<Arc<Node>> = faces.iter().map(facet).collect::<Option<_>>()?;
     let (clip, mut underlay) = underlay(id, &facets)?;
     underlay.extend(faces.iter().cloned());
     Some(Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(Node::group(id, underlay))], clip: true }))
