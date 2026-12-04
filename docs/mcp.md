@@ -1163,6 +1163,32 @@ the document stores and `opacityPct` the 0–100 % that `object.setProps`, `tran
 `draw_shape` take (so an agent passes `opacityPct` back, never `opacity`); and `blend` when it isn't Normal, as
 the label `object.setProps {blend}` takes (`"Multiply"`, `"Color Burn"`).
 
+A client that keeps its own copy of the document writes its changes back with `run_command document.patch`, as one
+undo step:
+
+- `replace` takes objects as `document.node {id}` returns them, and `insert` such an object as `node`, with its
+  `parent` and `index`. An inserted object gets new ids; the reply's `ids` lists the one of each insert, in order.
+- `remove` takes ids, and `order` a `parent` with the ids of its `children`, the bottom one first (the summary lists
+  the top one first).
+- `threads` links type frames, `patterns` and `symbols` add or replace definitions the objects use, and `images` adds
+  image data. To give an image object other data, also `replace` it with the new content key as its `key`.
+
+`keep` names what changed in the document since the client read it, which the patch leaves out. The reply's `skipped`
+lists the objects left out and the parents whose order was, `skippedPatterns` and `skippedSymbols` the names of those, and
+`skippedLayers` is true for the layer list's order. The reply's `step` names the undo step the patch recorded or extended;
+without it, as during a drag or when nothing changed, none was. `extend` with it adds the next patch to that step while it is the
+newest one, also once the edits after it are undone; otherwise the patch records its own. A patch that fails changes
+nothing.
+
+Locked art (a locked layer, group or object with all it holds) stays as it was but for its Lock and Show flags: a patch
+that changes it, moves it out of its layer or group, removes it, puts anything in it or changes a thread through it is
+refused, unless it says `editLocked: true`, as a script engine does that acts for the user. What follows other art or a
+definition still does, as with other edits: a locked instance shows its symbol's new art, locked art its pattern's, and a
+locked dimension loses its link when the art it measures is removed.
+
+A patch sent during an interaction (a drag) applies beneath it and records no undo step: undoing the drag keeps it. It
+also leaves out what the drag changed, and reports that as skipped, without a `keep`.
+
 On a large document, drill instead of dumping: `inspect_document {depth: 0}` (or `run_command document.inspect
 {depth?, childLimit?}`, same rules) is the skeleton (artboards with top layers and counts), `run_command
 document.find {name?, kind?, text?, within?, intersects?, minArea?, …, select?, limit?}` locates nodes across the

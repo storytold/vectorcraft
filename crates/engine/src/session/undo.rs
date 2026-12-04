@@ -5,7 +5,7 @@ use crate::{BatchStepGroups, History, HistoryEntry, interaction::BatchUndoStep, 
 use super::{Arc, BatchSteps, Document, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
 
 impl UndoGroup {
-    fn has_undo_step(&self, history: &History) -> bool {
+    pub(crate) fn has_undo_step(&self, history: &History) -> bool {
         self.first.as_ref().is_some_and(|first| history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, first)))
     }
 
@@ -144,6 +144,46 @@ impl Session {
                     g.steps.push((to - 1, steps));
                 }
             }
+        }
+    }
+
+    /// Open an undo group that continues the active document's newest undo step: until
+    /// [`Session::end_extended_undo_step`], edits add to it instead of recording a step of their own. For
+    /// a caller that makes many edits over time as one step (a running script) and knows nothing
+    /// else changed the document since its last one. Without an undo step, or while another group
+    /// is open, it does nothing and edits record as usual. Returns whether it opened the group.
+    pub fn extend_newest_undo_step(&mut self) -> bool {
+        let (paint, gradient_marks) = (self.paint.clone(), self.gradient_marks());
+        let Some(st) = self.active_mut().filter(|st| st.undo_group.is_none()) else {
+            return false;
+        };
+        let Some(newest) = st.history.undo.last() else {
+            return false;
+        };
+        // The paints from before the step's first command: a colour-mode step kept them.
+        let paint = newest.color_mode_paints.as_ref().map_or(paint, |(before, _)| before.clone());
+        st.undo_group = Some(UndoGroup {
+            first: Some(newest.doc.clone()),
+            redo: vec![],
+            earlier_redo: vec![],
+            undone_target: None,
+            reselect_changed: false,
+            journal: vec![],
+            steps: vec![],
+            label: Some(newest.label.clone()),
+            paint,
+            gradient_marks: newest.gradient_marks.unwrap_or(gradient_marks),
+            isolation: st.isolation,
+            isolation_changes: st.isolation_changes,
+        });
+        true
+    }
+
+    /// Close the group [`Session::extend_newest_undo_step`] opened, leaving other documents' groups
+    /// and one begun with `edit.undoGroup.begin` open.
+    pub fn end_extended_undo_step(&mut self) {
+        if let Some(uid) = self.active().map(|st| st.uid) {
+            self.close_undo_groups(false, Some(uid), None);
         }
     }
 
