@@ -100,6 +100,7 @@
 //! letter and word spacing become character attributes (line breaks, kerning, baseline shift,
 //! rotation and style names).
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 use craft_svg::tree::usvg;
 mod css;

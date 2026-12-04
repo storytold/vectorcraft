@@ -1,6 +1,7 @@
 //! DXF export for every DXF path (`document.export {format: dxf}`, `document.exportDxf`, Export As
 //! → DXF Options): the options parsed from the params, one drawing per artboard with Use
-//! Artboards, and the formats that can't be written (DWG, PageMaker) with what to use instead.
+//! Artboards, and the formats that can't be written (DWG, which opens, and PageMaker) with what to
+//! use instead.
 
 use std::sync::Arc;
 
@@ -99,25 +100,27 @@ pub struct Unsupported {
 }
 
 /// Formats people ask for that VectorCraft doesn't read or write. Append-only.
-pub const UNSUPPORTED: &[Unsupported] = &[
-    Unsupported {
-        id: "dwg",
-        label: "DWG",
-        extensions: &["dwg"],
-        hint: "DWG is not available (no openly licensed writer exists): export DXF instead, which CAD apps open",
-    },
-    Unsupported {
-        id: "pmd",
-        label: "PageMaker",
-        extensions: &["pmd"],
-        hint: "PageMaker (.pmd) is not supported: open the layout in PageMaker and export PDF or EPS, or place a PDF export here",
-    },
-];
+pub const UNSUPPORTED: &[Unsupported] = &[Unsupported {
+    id: "pmd",
+    label: "PageMaker",
+    extensions: &["pmd"],
+    hint: "PageMaker (.pmd) is not supported: open the layout in PageMaker and export PDF or EPS, or place a PDF export here",
+}];
 
 /// The unsupported format an id or extension (any case, leading dot allowed) names.
 pub fn unsupported(id_or_ext: &str) -> Option<&'static Unsupported> {
     let k = id_or_ext.trim_start_matches('.').to_ascii_lowercase();
     UNSUPPORTED.iter().find(|u| u.id == k || u.extensions.contains(&k.as_str()))
+}
+
+/// Formats VectorCraft opens but doesn't write, with what to export instead.
+const READ_ONLY_HINTS: &[(&str, &str)] = &[("dwg", "DWG files open but can't be written: export DXF instead, which CAD apps open")];
+
+/// What to write instead of the format an id or extension (any case, leading dot allowed) names,
+/// when that format can't be written: an unsupported format's hint, or a read-only one's (DWG).
+pub fn write_hint(id_or_ext: &str) -> Option<&'static str> {
+    let k = id_or_ext.trim_start_matches('.').to_ascii_lowercase();
+    unsupported(&k).map(|u| u.hint).or_else(|| READ_ONLY_HINTS.iter().find(|(id, _)| *id == k).map(|(_, hint)| *hint))
 }
 
 impl Unsupported {

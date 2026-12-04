@@ -299,6 +299,10 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             crate::prefs_dialog::open(app, s("category").as_deref());
             Ok(Value::Null)
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        "prefs.agents" => crate::agents::command(app, p),
+        #[cfg(target_arch = "wasm32")]
+        "prefs.agents" => Err("agents in the open window need the desktop app".into()),
         // Edit → Color Settings… / Assign Profile… (no params): show the colour-management panel
         // wherever it is, as Window › Separations Preview does (it isn't in an icon column, so a
         // flyout for it never opened: #4542), scrolled to its Color Settings section, which a short

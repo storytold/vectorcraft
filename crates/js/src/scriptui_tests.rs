@@ -308,8 +308,10 @@ fn a_stop_from_end_when_show_fails_ends_the_run() {
 #[test]
 fn types_that_are_not_available_yet_throw_errors_that_say_so() {
     for (source, want) in [
-        ("new Window('palette')", "Window: a window of type palette is not available yet; use dialog"),
-        ("new Window('palette { b: Button {} }')", "Window: a window of type palette is not available yet; use dialog"),
+        ("new Window('window')", "Window: a window of type window is not available yet; use dialog or palette"),
+        ("new Window('window { b: Button {} }')", "Window: a window of type window is not available yet; use dialog or palette"),
+        ("new Window('palette')", "Window: this host shows no palettes"),
+        ("new Window('palette { b: Button {} }')", "Window: this host shows no palettes"),
         ("new Window('dialog').add('p: TabbedPanel {}')", "add: the control type tabbedpanel is not available yet"),
         ("new Window('dialog').add('tabbedpanel')", "add: the control type tabbedpanel is not available yet"),
         ("new Window('dialog').add('wobble')", "add: there is no control type wobble"),
@@ -704,6 +706,824 @@ fn a_show_that_waits_resumes_with_the_host_s_answer() {
     r.answer(click(5)).unwrap();
     assert_eq!(r.advance(1_000_000).unwrap(), Progress::Done(JsValue::String("1:clicked".into())));
     assert_eq!(seen.borrow().ends, vec![(1.0, true)]);
+}
+
+/// What a palette host was asked: each call's name and its palette id (0 for none).
+type Calls = Rc<RefCell<Vec<(String, f64)>>>;
+
+/// A realm with palette host functions: `paletteShow` gives ids from 1, and `paletteEvent` gives
+/// the events in `events`, in order, then `null`.
+fn palette_realm(events: Vec<Data>) -> (Realm, Calls) {
+    palette_realm_with(events, Vec::new(), Vec::new())
+}
+
+/// [`palette_realm`], whose `paletteTake` also gives the events in `taken`, in order, then `null`,
+/// whose `palettePending` says whether any of them is left, and whose `paletteDraw` gives the
+/// answers in `draws`, in order, then `false`.
+fn palette_realm_with(events: Vec<Data>, taken: Vec<Data>, draws: Vec<bool>) -> (Realm, Calls) {
+    let mut r = Realm::new();
+    r.set_limits(Limits { fuel: 10_000_000, ..Limits::default() });
+    let calls: Calls = Rc::default();
+    let events = Rc::new(RefCell::new(VecDeque::from(events)));
+    let id_of = |args: &[Data], at: usize| match args.get(at) {
+        Some(Data::Number(n)) => *n,
+        _ => 0.0,
+    };
+    let record = |name: &'static str, at: usize| -> HostFunction {
+        let c = calls.clone();
+        Rc::new(move |args| {
+            c.borrow_mut().push((name.to_string(), id_of(&args, at)));
+            Ok(Data::Undefined)
+        })
+    };
+    let c = calls.clone();
+    let show: HostFunction = Rc::new(move |args| {
+        let given = id_of(&args, 1);
+        let id = if given > 0.0 { given } else { 1.0 + c.borrow().iter().filter(|(n, _)| n == "paletteShow").count() as f64 };
+        c.borrow_mut().push(("paletteShow".into(), id));
+        Ok(Data::Number(id))
+    });
+    let event: HostFunction = Rc::new(move |_| Ok(events.borrow_mut().pop_front().unwrap_or(Data::Null)));
+    let taken = Rc::new(RefCell::new(VecDeque::from(taken)));
+    let c = calls.clone();
+    let left = taken.clone();
+    let take: HostFunction = Rc::new(move |_| {
+        c.borrow_mut().push(("paletteTake".into(), 0.0));
+        Ok(left.borrow_mut().pop_front().unwrap_or(Data::Null))
+    });
+    let c = calls.clone();
+    let pending: HostFunction = Rc::new(move |_| {
+        c.borrow_mut().push(("palettePending".into(), 0.0));
+        Ok(Data::Bool(!taken.borrow().is_empty()))
+    });
+    let draws = RefCell::new(VecDeque::from(draws));
+    let c = calls.clone();
+    let draw: HostFunction = Rc::new(move |_| {
+        c.borrow_mut().push(("paletteDraw".into(), 0.0));
+        Ok(Data::Bool(draws.borrow_mut().pop_front().unwrap_or(false)))
+    });
+    let none: HostFunction = Rc::new(|_| Err(HostError::Error("no dialog here".into())));
+    let items = vec![
+        ("open".into(), HostItem::Function(none.clone())),
+        ("wait".into(), HostItem::Function(none.clone())),
+        ("end".into(), HostItem::Function(none)),
+        ("palette".into(), HostItem::Function(record("palette", 0))),
+        ("paletteShow".into(), HostItem::Function(show)),
+        ("paletteUpdate".into(), HostItem::Function(record("paletteUpdate", 1))),
+        ("paletteHide".into(), HostItem::Function(record("paletteHide", 0))),
+        ("paletteClose".into(), HostItem::Function(record("paletteClose", 0))),
+        ("paletteEvent".into(), HostItem::Function(event)),
+        ("paletteTake".into(), HostItem::Function(take)),
+        ("palettePending".into(), HostItem::Function(pending)),
+        ("paletteDraw".into(), HostItem::Function(draw)),
+    ];
+    r.define_script_ui(items).unwrap();
+    (r, calls)
+}
+
+fn palette_event(palette: f64, event: Data) -> Data {
+    let Data::Object(mut fields) = event else { return Data::Null };
+    fields.push(("palette".into(), Data::Number(palette)));
+    Data::Object(fields)
+}
+
+fn names(calls: &Calls) -> Vec<String> {
+    calls.borrow().iter().map(|(n, _)| n.clone()).collect()
+}
+
+#[test]
+fn a_palette_s_show_returns_at_once_and_its_events_run_its_handlers() {
+    let (mut r, calls) = palette_realm(vec![palette_event(1.0, click(2)), palette_event(1.0, change(3, Data::String("typed".into())))]);
+    let made = r
+        .run(
+            "var p = new Window('palette', 'Tools'); var label = p.add('statictext', undefined, 'idle'); \
+             var b = p.add('button', undefined, 'Go'); var t = p.add('edittext', undefined, ''); var log = []; \
+             b.onClick = function () { log.push('click'); label.text = 'clicked'; }; \
+             t.onChange = function () { log.push('change ' + t.text); }; String(p.show())",
+        )
+        .unwrap();
+    assert_eq!(made, JsValue::String("undefined".into()), "show() gives undefined without waiting");
+    assert_eq!(names(&calls), ["palette", "paletteShow", "paletteUpdate"]);
+    r.run("Window.__vcPaletteEvent(); Window.__vcPaletteEvent();").unwrap();
+    assert_eq!(r.run("log.join('|') + '|' + label.text").unwrap(), JsValue::String("click|change typed|clicked".into()));
+    let updates = |calls: &Calls| calls.borrow().iter().filter(|(n, id)| n == "paletteUpdate" && *id == 1.0).count();
+    assert_eq!(updates(&calls), 1, "the handlers give the host nothing");
+    r.refresh_script_ui().unwrap();
+    assert_eq!(updates(&calls), 2, "the refresh after the run gives the host the new controls");
+    assert_eq!(r.run("Window.__vcPaletteEvent(); 'nothing'").unwrap(), JsValue::String("nothing".into()), "no event left: nothing runs");
+}
+
+#[test]
+fn a_palette_click_runs_no_handler_once_its_button_was_taken_out_of_the_palette() {
+    // The button's onClick getter takes it out of the palette and gives a function.
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(1))]);
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var log = []; \
+         Object.defineProperty(b, 'onClick', {get: function () { p.remove(b); return function () { log.push('ran'); }; }}); p.show();",
+    )
+    .unwrap();
+    assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("".into()), "the getter's function does not run");
+    // A capturing listener on the palette takes the button out before the button's own turn.
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(1))]);
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var log = []; \
+         b.onClick = function () { log.push('click'); }; b.addEventListener('click', function () { log.push('listener'); }); \
+         p.addEventListener('click', function () { log.push('capture'); p.remove(b); }, true); p.show();",
+    )
+    .unwrap();
+    assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("capture".into()));
+}
+
+#[test]
+fn a_palette_click_is_dropped_when_a_getter_read_for_it_disables_its_button_or_a_group_above() {
+    for disable in ["b.enabled = false;", "g.enabled = false;", "g.visible = false;"] {
+        let (mut r, _) = palette_realm(vec![palette_event(1.0, click(3))]);
+        r.run(&format!(
+            "var armed = false, log = []; var p = new Window('palette'); var label = p.add('statictext', undefined, 'L'); \
+             var g = p.add('group'); var b = g.add('button', undefined, 'Go'); b.onClick = function () {{ log.push('click'); }}; \
+             Object.defineProperty(label, 'text', {{get: function () {{ if (armed) {{ armed = false; {disable} }} return 'L'; }}}}); \
+             p.show(); armed = true;"
+        ))
+        .unwrap();
+        assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("".into()), "{disable}");
+    }
+}
+
+#[test]
+fn a_palette_click_is_dropped_when_a_getter_read_after_its_button_disables_the_button_or_a_group_above() {
+    for disable in ["b.enabled = false;", "g.enabled = false;", "g.visible = false;"] {
+        let (mut r, _) = palette_realm(vec![palette_event(1.0, click(2))]);
+        r.run(&format!(
+            "var armed = false, log = []; var p = new Window('palette'); \
+             var g = p.add('group'); var b = g.add('button', undefined, 'Go'); b.onClick = function () {{ log.push('click'); }}; \
+             var label = p.add('statictext', undefined, 'L'); \
+             Object.defineProperty(label, 'text', {{get: function () {{ if (armed) {{ armed = false; {disable} }} return 'L'; }}}}); \
+             p.show(); armed = true;"
+        ))
+        .unwrap();
+        assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("".into()), "{disable}");
+    }
+    // A getter that gives the button's state, and disables it while it says the button is visible.
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(2))]);
+    r.run(
+        "var armed = false, log = []; var p = new Window('palette'); var g = p.add('group'); var b = g.add('button', undefined, 'Go'); \
+         b.onClick = function () { log.push('click'); }; p.add('statictext', undefined, 'L'); p.show(); \
+         Object.defineProperty(b, 'visible', {get: function () { b.enabled = false; return true; }}); b.enabled = true;",
+    )
+    .unwrap();
+    assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("".into()));
+    // Without a getter that disables anything, the same click runs its handler.
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(2))]);
+    r.run(
+        "var log = []; var p = new Window('palette'); var g = p.add('group'); var b = g.add('button', undefined, 'Go'); \
+         b.onClick = function () { log.push('click'); }; p.add('statictext', undefined, 'L'); p.show();",
+    )
+    .unwrap();
+    assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("click".into()));
+}
+
+#[test]
+fn a_palette_list_change_throws_when_an_item_s_text_comes_from_a_getter() {
+    let (mut r, _) = palette_realm(vec![seen_list_change(0.0), seen_list_change(0.0)]);
+    // The first item's getter gives `label`, which the second item's getter changes after the
+    // first was compared.
+    r.run(
+        "var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; var label = 'a', armed = false; \
+         l.onChange = function () { got.push(String(l.selection)); }; \
+         Object.defineProperty(l.items[0], 'text', {get: function () { return label; }}); \
+         Object.defineProperty(l.items[1], 'text', {get: function () { if (armed) { label = 'z'; } return 'b'; }}); \
+         p.show();",
+    )
+    .unwrap();
+    for arm in ["false", "true"] {
+        let e = r.run(&format!("armed = {arm}; label = 'a'; try {{ Window.__vcPaletteEvent(); 'none'; }} catch (e) {{ e.message; }}")).unwrap();
+        assert_eq!(e, JsValue::String("a palette's list changed before the person's choice was taken".into()), "armed {arm}");
+    }
+    assert_eq!(r.run("got.join()").unwrap(), JsValue::String("".into()));
+}
+
+#[test]
+fn update_asks_the_host_once_more_after_a_handler_s_exception() {
+    let (mut r, calls) = palette_realm_with(Vec::new(), vec![palette_event(1.0, click(1))], Vec::new());
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); b.onClick = function () { throw new Error('broken'); }; p.show();",
+    )
+    .unwrap();
+    let thrown = r.run("try { p.update(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(thrown, JsValue::String("broken".into()));
+    let asked: Vec<String> = names(&calls).into_iter().filter(|n| n == "palettePending" || n == "paletteTake").collect();
+    assert_eq!(asked, ["palettePending", "paletteTake", "palettePending"], "the host learns the event's handlers ended");
+}
+
+#[test]
+fn closing_a_palette_runs_on_close_which_can_keep_it_open() {
+    let (mut r, calls) = palette_realm(vec![palette_event(1.0, close()), palette_event(1.0, close()), palette_event(1.0, click(1))]);
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var clicks = 0; b.onClick = function () { clicks++; }; \
+         var asked = 0; p.onClose = function () { asked++; p.close(); return asked > 1; }; p.show();",
+    )
+    .unwrap();
+    r.run("Window.__vcPaletteEvent();").unwrap();
+    assert!(!names(&calls).contains(&"paletteClose".to_string()), "the first onClose kept it open");
+    assert_eq!(r.run("p.visible").unwrap(), JsValue::Bool(true), "a palette onClose kept open stays visible");
+    r.run("Window.__vcPaletteEvent(); Window.__vcPaletteEvent();").unwrap();
+    assert_eq!(r.run("[asked, clicks].join()").unwrap(), JsValue::String("2,0".into()), "a close inside onClose does not run it again");
+    assert_eq!(r.run("p.visible").unwrap(), JsValue::Bool(false), "a closed palette is not visible");
+    assert_eq!(calls.borrow().iter().filter(|(n, _)| n == "paletteClose").count(), 1);
+    assert!(calls.borrow().contains(&("paletteClose".into(), 1.0)));
+}
+
+fn count(calls: &Calls, name: &str) -> usize {
+    calls.borrow().iter().filter(|(n, _)| n == name).count()
+}
+
+#[test]
+fn update_in_the_script_s_own_code_gives_the_controls_only_when_the_host_draws_the_palette() {
+    let (mut r, calls) = palette_realm_with(Vec::new(), Vec::new(), vec![true, false, false, true]);
+    r.start(
+        "var p = new Window('palette'); var bar = p.add('progressbar', undefined, 0, 4); p.show(); \
+         for (var k = 1; k <= 4; k++) { bar.value = k; p.update(); }",
+    )
+    .unwrap();
+    while r.advance(1_000_000).unwrap() == Progress::Paused {}
+    assert_eq!(count(&calls, "paletteDraw"), 4, "each update() asks whether the palette is drawn");
+    assert_eq!(count(&calls, "paletteUpdate"), 1 + 2, "show(), then only the update() calls the host draws");
+}
+
+#[test]
+fn update_in_a_handler_neither_asks_to_draw_the_palette_nor_gives_its_controls() {
+    let (mut r, calls) = palette_realm_with(vec![palette_event(1.0, click(2))], Vec::new(), vec![true; 3]);
+    r.run(
+        "var p = new Window('palette'); var bar = p.add('progressbar', undefined, 0, 3); var b = p.add('button', undefined, 'Go'); \
+         b.onClick = function () { for (var k = 1; k <= 3; k++) { bar.value = k; p.update(); } }; p.show();",
+    )
+    .unwrap();
+    let before = count(&calls, "paletteUpdate");
+    r.start("Window.__vcPaletteEvent();").unwrap();
+    while r.advance(1_000_000).unwrap() == Progress::Paused {}
+    assert_eq!(count(&calls, "paletteDraw"), 0, "a handler cannot pause, so its update() is not drawn");
+    assert_eq!(count(&calls, "paletteUpdate"), before, "the handler's update() calls give the host no controls");
+    r.refresh_script_ui().unwrap();
+    assert_eq!(count(&calls, "paletteUpdate") - before, 1, "the controls go to the host once the run ends");
+}
+
+#[test]
+fn update_hands_a_waiting_click_to_the_palette_so_a_cancel_button_stops_a_loop() {
+    let (mut r, calls) = palette_realm_with(Vec::new(), vec![palette_event(1.0, click(2))], Vec::new());
+    let done = r
+        .run(
+            "var p = new Window('palette'); var bar = p.add('progressbar', undefined, 0, 100); \
+             var cancel = p.add('button', undefined, 'Cancel'); var stopped = false; \
+             cancel.onClick = function () { stopped = true; }; p.show(); \
+             var k = 0; while (!stopped && k < 100) { k++; bar.value = k; p.update(); } k + ':' + stopped",
+        )
+        .unwrap();
+    assert_eq!(done, JsValue::String("1:true".into()), "the first update() runs the click's onClick");
+    assert_eq!(count(&calls, "paletteTake"), 1, "update() takes events while one waits");
+    assert!(count(&calls, "palettePending") >= 2, "update() asks again after each event");
+    let order = names(&calls);
+    let take = order.iter().position(|n| n == "paletteTake");
+    let last_update = order.iter().rposition(|n| n == "paletteUpdate");
+    assert!(take.zip(last_update).is_some_and(|(t, u)| u < t), "the host gets the controls before the event is taken");
+}
+
+#[test]
+fn an_update_a_getter_calls_while_a_click_waits_leaves_the_click_to_the_update_taking_it() {
+    let (mut r, calls) = palette_realm_with(Vec::new(), vec![palette_event(1.0, click(1))], Vec::new());
+    let done = r
+        .run(
+            "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var clicks = 0; var reads = 0; var armed = false; \
+             b.onClick = function () { clicks++; }; \
+             Object.defineProperty(p, 'text', {get: function () { if (armed) { reads++; p.update(); } return 'P'; }}); \
+             p.show(); armed = true; p.update(); clicks + ':' + (reads > 0)",
+        )
+        .unwrap();
+    assert_eq!(done, JsValue::String("1:true".into()), "the getter's update() runs, and the click's onClick runs once");
+    assert_eq!(count(&calls, "paletteTake"), 1);
+}
+
+#[test]
+fn update_throws_for_a_window_that_is_not_showing() {
+    let (mut r, _, _) = realm(vec![click(12)]);
+    let source = format!(
+        "{FORM} var before = 'none'; try {{ w.update(); }} catch (e) {{ before = e.message; }} var during = 'none'; \
+         ok.onClick = function () {{ w.update(); during = 'ran'; w.close(1); }}; [w.show(), before, during].join('|')"
+    );
+    assert_eq!(r.run(&source).unwrap(), JsValue::String("1|update: the window is not showing|ran".into()));
+    let (mut r, _) = palette_realm(Vec::new());
+    let hidden = r
+        .run(
+            "var p = new Window('palette'); var log = []; try { p.update(); } catch (e) { log.push('before show'); } \
+             p.show(); p.update(); p.hide(); try { p.update(); } catch (e) { log.push('hidden'); } log.join()",
+        )
+        .unwrap();
+    assert_eq!(hidden, JsValue::String("before show,hidden".into()));
+}
+
+#[test]
+fn update_on_a_showing_dialog_its_group_or_its_panel_runs_in_a_handler() {
+    let (mut r, _, _) = realm(vec![click(12)]);
+    let source = format!(
+        "{FORM} var done = 'none'; ok.onClick = function () {{ bar.value = 7; w.update(); g.update(); p.update(); done = 'ran'; w.close(1); }}; \
+         [w.show(), done].join('|')"
+    );
+    assert_eq!(r.run(&source).unwrap(), JsValue::String("1|ran".into()));
+}
+
+#[test]
+fn update_follows_whether_the_host_shows_a_palette_not_its_visible_property() {
+    let (mut r, calls) = palette_realm_with(Vec::new(), Vec::new(), vec![true; 4]);
+    r.run("var p = new Window('palette'); var g = p.add('group'); var b = g.add('button', undefined, 'Go'); p.show();").unwrap();
+    let before = count(&calls, "paletteUpdate");
+    r.start(
+        "var log = []; p.visible = false; p.update(); g.update(); log.push('shown'); \
+         p.hide(); p.visible = true; try { p.update(); } catch (e) { log.push('hidden'); } \
+         try { b.update(); } catch (e) { log.push(e.name); } log.join()",
+    )
+    .unwrap();
+    let log = loop {
+        if let Progress::Done(v) = r.advance(1_000_000).unwrap() {
+            break v;
+        }
+    };
+    assert_eq!(log, JsValue::String("shown,hidden,TypeError".into()));
+    assert_eq!(count(&calls, "paletteUpdate") - before, 2, "the palette and its group each give the host the controls while it shows");
+}
+
+#[test]
+fn a_palette_list_change_after_its_items_changed_throws() {
+    let seen = |index: f64| {
+        let Data::Object(mut fields) = palette_event(1.0, change(1, Data::Number(index))) else { return Data::Null };
+        fields.push(("items".into(), Data::Array(vec![Data::String("a".into()), Data::String("b".into())])));
+        // The two items the list was made with.
+        fields.push(("revision".into(), Data::Number(2.0)));
+        Data::Object(fields)
+    };
+    let (mut r, _) = palette_realm(vec![seen(1.0), seen(1.0), seen(1.0), seen(1.0)]);
+    r.run("var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; l.onChange = function () { got.push(String(l.selection)); }; p.show();")
+        .unwrap();
+    r.run("Window.__vcPaletteEvent(); l.removeAll(); l.add('item', 'c'); l.add('item', 'd');").unwrap();
+    let message = "a palette's list changed before the person's choice was taken";
+    let e = r.run("try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(e, JsValue::String(message.into()), "the same number of items, other texts");
+    r.run("l.removeAll(); l.add('item', 'a');").unwrap();
+    let e = r.run("try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(e, JsValue::String(message.into()), "fewer items");
+    r.run("l.removeAll(); l.add('item', 'a'); l.add('item', 'b');").unwrap();
+    let e = r.run("try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(e, JsValue::String(message.into()), "new items with the same texts");
+    assert_eq!(r.run("got.join()").unwrap(), JsValue::String("b".into()));
+}
+
+/// A palette list change as the host gives it: the item index, the items the person saw (`a` and
+/// `b`) and the revision of a list made with those two items.
+fn seen_list_change(index: f64) -> Data {
+    let Data::Object(mut fields) = palette_event(1.0, change(1, Data::Number(index))) else { return Data::Null };
+    fields.push(("items".into(), Data::Array(vec![Data::String("a".into()), Data::String("b".into())])));
+    fields.push(("revision".into(), Data::Number(2.0)));
+    Data::Object(fields)
+}
+
+#[test]
+fn a_palette_list_change_after_an_item_s_text_changed_throws() {
+    let (mut r, _) = palette_realm(vec![seen_list_change(1.0)]);
+    r.run("var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; l.onChange = function () { got.push(String(l.selection)); }; p.show();")
+        .unwrap();
+    r.run("l.items[1].text = 'z';").unwrap();
+    let e = r.run("try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(e, JsValue::String("a palette's list changed before the person's choice was taken".into()), "the same items, one with another text");
+    assert_eq!(r.run("got.join()").unwrap(), JsValue::String("".into()));
+}
+
+#[test]
+fn a_palette_list_change_throws_when_an_item_s_text_getter_replaces_the_items() {
+    let (mut r, _) = palette_realm(vec![seen_list_change(1.0)]);
+    // The event reads the first item's text twice: for the palette's description, then to compare
+    // it with the items the person saw. The second read turns the getter back into a plain text and
+    // replaces the items with ones of the same texts, so only the list's revision tells them apart.
+    r.run(
+        "var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; \
+         l.onChange = function () { got.push(String(l.selection)); }; var reads = -1; var first = l.items[0]; \
+         Object.defineProperty(first, 'text', {configurable: true, get: function () { if (reads >= 0 && ++reads == 2) { \
+         Object.defineProperty(first, 'text', {value: 'a', writable: true, enumerable: true, configurable: true}); \
+         l.removeAll(); l.add('item', 'a'); l.add('item', 'b'); } return 'a'; }}); \
+         p.show();",
+    )
+    .unwrap();
+    let e = r.run("reads = 0; try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(e, JsValue::String("a palette's list changed before the person's choice was taken".into()));
+    assert_eq!(r.run("[reads, got.join()].join()").unwrap(), JsValue::String("2,".into()));
+}
+
+#[test]
+fn a_palette_event_finds_its_control_by_its_id() {
+    let of = |id: usize, element: f64| {
+        let Data::Object(mut fields) = palette_event(1.0, click(id)) else { return Data::Null };
+        fields.push(("element".into(), Data::Number(element)));
+        Data::Object(fields)
+    };
+    // The palette is element 1, the group 2 and the button 3. The host's indexes are stale: 1 is
+    // the group, and after the group is removed, 2 is past the end.
+    let (mut r, _) = palette_realm(vec![of(1, 3.0), of(2, 3.0), of(1, 99.0)]);
+    r.run("var p = new Window('palette'); var g = p.add('group'); var b = p.add('button', undefined, 'Go'); var clicks = 0; b.onClick = function () { clicks++; }; p.show();")
+        .unwrap();
+    r.run("Window.__vcPaletteEvent();").unwrap();
+    assert_eq!(r.run("clicks").unwrap(), JsValue::Number(1.0), "the click reaches the control with its id");
+    r.run("p.remove(g); Window.__vcPaletteEvent();").unwrap();
+    assert_eq!(r.run("clicks").unwrap(), JsValue::Number(2.0), "the click follows the control after a control before it is removed");
+    let e = r.run("try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(e, JsValue::String("a palette event names a control the palette no longer holds".into()), "no control with the id");
+    assert_eq!(r.run("clicks").unwrap(), JsValue::Number(2.0));
+}
+
+#[test]
+fn a_palette_click_on_a_button_a_getter_removed_runs_no_handler_and_throws() {
+    // The palette is element 1, the label 2 and the button 3.
+    let Data::Object(mut fields) = palette_event(1.0, click(2)) else { panic!("an event is an object") };
+    fields.push(("element".into(), Data::Number(3.0)));
+    let (mut r, _) = palette_realm(vec![Data::Object(fields)]);
+    r.run(
+        "var p = new Window('palette'); var label = p.add('statictext', undefined, 'idle'); var b = p.add('button', undefined, 'Go'); \
+         var clicks = 0; b.onClick = function () { clicks++; }; var armed = false; \
+         Object.defineProperty(label, 'text', {get: function () { if (armed) { armed = false; p.remove(b); } return 'idle'; }}); p.show();",
+    )
+    .unwrap();
+    // The event reads the label's text for the palette's description, which removes the button.
+    let given = r.run("armed = true; try { Window.__vcPaletteEvent(); 'given'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(given, JsValue::String("a palette event names a control the palette no longer holds".into()));
+    assert_eq!(r.run("clicks").unwrap(), JsValue::Number(0.0), "the removed button's handler does not run");
+}
+
+#[test]
+fn a_palette_event_does_not_run_a_handler_once_a_getter_closed_the_palette() {
+    let (mut r, calls) = palette_realm(vec![palette_event(1.0, click(2))]);
+    r.run(
+        "var p = new Window('palette'); var label = p.add('statictext', undefined, 'idle'); var b = p.add('button', undefined, 'Go'); \
+         var clicks = 0; b.onClick = function () { clicks++; }; var armed = false; \
+         Object.defineProperty(label, 'text', {get: function () { if (armed) { armed = false; p.close(); } return 'idle'; }}); p.show();",
+    )
+    .unwrap();
+    // The event reads the label's text for the palette's description, which closes the palette.
+    r.run("armed = true; Window.__vcPaletteEvent();").unwrap();
+    assert_eq!(r.run("clicks").unwrap(), JsValue::Number(0.0), "the click is not given to a closed palette");
+    assert!(calls.borrow().contains(&("paletteClose".into(), 1.0)));
+}
+
+#[test]
+fn a_palette_event_runs_no_more_listeners_once_one_closed_the_palette() {
+    let (mut r, calls) = palette_realm(vec![palette_event(1.0, click(1))]);
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var later = 0; \
+         b.addEventListener('click', function () { p.close(); }); b.addEventListener('click', function () { later++; }); \
+         p.addEventListener('click', function () { later++; }); p.show();",
+    )
+    .unwrap();
+    r.run("Window.__vcPaletteEvent();").unwrap();
+    assert!(calls.borrow().contains(&("paletteClose".into(), 1.0)));
+    assert_eq!(r.run("later").unwrap(), JsValue::Number(0.0), "neither the next listener nor the palette's runs after the close");
+}
+
+#[test]
+fn a_palette_list_change_does_not_run_on_change_once_an_item_s_text_getter_closed_the_palette() {
+    let (mut r, _) = palette_realm(vec![seen_list_change(1.0)]);
+    // The event reads the first item's text twice: for the palette's description, then to compare
+    // it with the items the person saw. The second read closes the palette.
+    r.run(
+        "var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; \
+         l.onChange = function () { got.push(String(l.selection)); }; var reads = -1; \
+         Object.defineProperty(l.items[0], 'text', {get: function () { if (reads >= 0 && ++reads == 2) { p.close(); } return 'a'; }}); \
+         p.show();",
+    )
+    .unwrap();
+    let e = r.run("reads = 0; try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(e, JsValue::String("none".into()));
+    assert_eq!(r.run("[reads, got.join(), String(l.selection)].join()").unwrap(), JsValue::String("2,,null".into()));
+}
+
+#[test]
+fn a_palette_list_change_is_dropped_once_an_item_s_text_getter_disabled_or_hid_the_list() {
+    for disable in ["l.enabled = false;", "l.visible = false;"] {
+        let (mut r, _) = palette_realm(vec![seen_list_change(1.0)]);
+        // The second read of the first item's text, which compares it with the items the person
+        // saw, disables the list.
+        r.run(&format!(
+            "var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; \
+             l.onChange = function () {{ got.push(String(l.selection)); }}; var reads = -1; \
+             Object.defineProperty(l.items[0], 'text', {{get: function () {{ if (reads >= 0 && ++reads == 2) {{ {disable} }} return 'a'; }}}}); \
+             p.show();"
+        ))
+        .unwrap();
+        let e = r.run("reads = 0; try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+        assert_eq!(e, JsValue::String("none".into()), "{disable}");
+        assert_eq!(r.run("[got.join(), String(l.selection)].join()").unwrap(), JsValue::String(",null".into()), "{disable}");
+    }
+}
+
+#[test]
+fn a_palette_click_does_not_turn_over_a_check_box_its_value_getter_disabled() {
+    // Whichever read of `value` disables the box, the click neither sets it nor runs its handler.
+    for read in 1..=4 {
+        let (mut r, _) = palette_realm(vec![palette_event(1.0, click(1))]);
+        r.run(&format!(
+            "var p = new Window('palette'); var c = p.add('checkbox', undefined, 'On'); var clicks = 0, on = false, reads = -1; \
+             Object.defineProperty(c, 'value', {{get: function () {{ if (reads >= 0 && ++reads == {read}) {{ c.enabled = false; }} return on; }}, \
+             set: function (v) {{ on = v; }}}}); c.onClick = function () {{ clicks++; }}; p.show(); reads = 0;"
+        ))
+        .unwrap();
+        r.run("Window.__vcPaletteEvent();").unwrap();
+        let got = r.run(&format!("reads >= {read} ? [clicks, on].join() : 'not read'")).unwrap();
+        assert!(got == JsValue::String("0,false".into()) || (read > 1 && got == JsValue::String("not read".into())), "read {read}: {got:?}");
+    }
+}
+
+#[test]
+fn a_hidden_palette_is_not_described_after_the_run() {
+    let (mut r, calls) = palette_realm(Vec::new());
+    r.run(
+        "var p = new Window('palette', 'T'); p.add('button', undefined, 'Go'); p.show(); p.hide(); \
+         Object.defineProperty(p, 'text', {get: function () { throw new Error('read'); }});",
+    )
+    .unwrap();
+    let updates = |calls: &Calls| calls.borrow().iter().filter(|(n, _)| n == "paletteUpdate").count();
+    let before = updates(&calls);
+    r.refresh_script_ui().expect("a hidden palette's throwing title getter is not read");
+    assert_eq!(updates(&calls), before, "the host is not given a hidden palette's controls");
+}
+
+#[test]
+fn a_palette_event_does_not_run_a_handler_whose_getter_closed_the_palette() {
+    let (mut r, calls) = palette_realm(vec![palette_event(1.0, click(1))]);
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var clicks = 0; var reads = 0; \
+         Object.defineProperty(b, 'onClick', {get: function () { reads++; p.close(); return function () { clicks++; }; }}); p.show();",
+    )
+    .unwrap();
+    r.run("Window.__vcPaletteEvent();").unwrap();
+    assert_eq!(r.run("[reads, clicks].join()").unwrap(), JsValue::String("1,0".into()), "the handler read from a closed palette does not run");
+    assert!(calls.borrow().contains(&("paletteClose".into(), 1.0)));
+}
+
+#[test]
+fn a_palette_event_does_not_run_a_handler_whose_getter_hid_the_palette() {
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(1))]);
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var clicks = 0; var reads = 0; \
+         Object.defineProperty(b, 'onClick', {get: function () { reads++; p.hide(); return function () { clicks++; }; }}); p.show();",
+    )
+    .unwrap();
+    r.run("Window.__vcPaletteEvent();").unwrap();
+    assert_eq!(r.run("[reads, clicks].join()").unwrap(), JsValue::String("1,0".into()), "the handler read from a hidden palette does not run");
+}
+
+#[test]
+fn a_palette_event_does_not_run_a_handler_once_a_listener_hid_and_showed_the_palette_again() {
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(1))]);
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var clicks = 0, heard = 0; \
+         p.addEventListener('click', function () { heard++; p.hide(); p.show(); }, true); \
+         b.onClick = function () { clicks++; }; p.show();",
+    )
+    .unwrap();
+    r.run("Window.__vcPaletteEvent();").unwrap();
+    assert_eq!(
+        r.run("[heard, clicks, p.visible].join()").unwrap(),
+        JsValue::String("1,0,true".into()),
+        "a click the palette took before a hide is not its click after the palette shows again"
+    );
+}
+
+#[test]
+fn a_palette_event_does_not_run_a_handler_once_a_capturing_listener_disabled_its_group() {
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(2))]);
+    r.run(
+        "var p = new Window('palette'); var g = p.add('group'); var b = g.add('button', undefined, 'Go'); var clicks = 0, heard = 0; \
+         g.addEventListener('click', function () { heard++; g.enabled = false; }, true); \
+         b.onClick = function () { clicks++; }; p.show();",
+    )
+    .unwrap();
+    r.run("Window.__vcPaletteEvent();").unwrap();
+    assert_eq!(r.run("[heard, clicks].join()").unwrap(), JsValue::String("1,0".into()), "a control in a disabled group takes no click");
+}
+
+#[test]
+fn a_palette_refresh_that_fails_reports_no_rejection() {
+    let (mut r, _) = palette_realm(Vec::new());
+    r.add_es2015();
+    r.run(
+        "var armed = false; var p = new Window('palette'); p.add('button', undefined, 'Go'); \
+         Object.defineProperty(p, 'text', {get: function () { if (armed) { throw new Error('getter'); } return 'P'; }}); \
+         p.show(); Promise.reject(new Error('early')); armed = true;",
+    )
+    .unwrap();
+    assert_eq!(r.unhandled_rejection_count(), 1, "the run left the rejection unhandled");
+    assert!(r.refresh_script_ui().is_err());
+    assert_eq!((r.unhandled_rejections().len(), r.unhandled_rejection_count()), (0, 0), "a failed refresh reports no rejection");
+}
+
+#[test]
+fn a_palette_list_change_runs_no_on_change_once_an_item_s_text_getter_removed_the_list() {
+    let (mut r, _) = palette_realm(vec![seen_list_change(1.0)]);
+    // The second read of the first item's text, which compares it with the items the person saw,
+    // removes the list from the palette.
+    r.run(
+        "var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; \
+         l.onChange = function () { got.push(String(l.selection)); }; var reads = -1; \
+         Object.defineProperty(l.items[0], 'text', {get: function () { if (reads >= 0 && ++reads == 2) { p.remove(l); } return 'a'; }}); \
+         p.show();",
+    )
+    .unwrap();
+    let e = r.run("reads = 0; try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(e, JsValue::String("a palette event names a control the palette no longer holds".into()));
+    assert_eq!(r.run("[reads, got.join(), String(l.selection)].join()").unwrap(), JsValue::String("2,,null".into()));
+}
+
+#[test]
+fn a_palette_list_change_throws_when_a_later_item_s_text_getter_changes_an_earlier_item_s_text() {
+    let (mut r, _) = palette_realm(vec![seen_list_change(0.0)]);
+    // The second read of the second item's text, which compares it with the items the person saw,
+    // changes the first item's text, which that comparison already took.
+    r.run(
+        "var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; \
+         l.onChange = function () { got.push(String(l.selection)); }; var reads = -1; \
+         Object.defineProperty(l.items[1], 'text', {get: function () { if (reads >= 0 && ++reads == 2) { l.items[0].text = 'z'; } return 'b'; }}); \
+         p.show();",
+    )
+    .unwrap();
+    let e = r.run("reads = 0; try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(e, JsValue::String("a palette's list changed before the person's choice was taken".into()));
+    assert_eq!(r.run("got.join()").unwrap(), JsValue::String("".into()));
+}
+
+#[test]
+fn an_add_whose_palette_update_a_getter_breaks_still_returns_the_control() {
+    let (mut r, _) = palette_realm(Vec::new());
+    r.run(
+        "var p = new Window('palette'); var label = p.add('statictext', undefined, 'idle'); var armed = false; \
+         Object.defineProperty(label, 'text', {get: function () { if (armed) { throw new Error('getter'); } return 'idle'; }}); \
+         var list = p.add('listbox', undefined, ['a']); p.show();",
+    )
+    .unwrap();
+    let added = r
+        .run(
+            "armed = true; var c, d, m = []; try { c = p.add('button', undefined, 'New'); } catch (e) { m.push(e.message); } \
+             try { d = list.add('item', 'b'); } catch (e) { m.push(e.message); } \
+             try { list.remove(0); } catch (e) { m.push(e.message); } \
+             try { p.remove(c); } catch (e) { m.push(e.message); } armed = false; \
+             [String(c && c.text), String(d && d.text), list.items.length, p.children.length, m.length].join()",
+        )
+        .unwrap();
+    assert_eq!(added, JsValue::String("New,b,1,2,0".into()), "each change is made once and gives its result");
+    // A later error is at its own line, not at the getter's.
+    let e = r.run("armed = true;\np.add('button', undefined, 'Other');\narmed = false;\nthrow new Error('later');").unwrap_err();
+    assert_eq!((e.message.contains("later"), e.line), (true, 4), "{e:?}");
+}
+
+#[test]
+fn promise_jobs_a_palette_getter_queues_while_the_palette_is_refreshed_run() {
+    let (mut r, calls) = palette_realm(Vec::new());
+    r.add_es2015();
+    r.run(
+        "var ran = 0, armed = false; var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); \
+         Object.defineProperty(p, 'text', {get: function () { if (armed) { armed = false; \
+         Promise.resolve().then(function () { ran++; b.text = 'Done'; }); Promise.reject(new Error('late')); } return 'P'; }}); \
+         p.show(); armed = true;",
+    )
+    .unwrap();
+    let before = count(&calls, "paletteUpdate");
+    r.refresh_script_ui().unwrap();
+    assert_eq!(count(&calls, "paletteUpdate") - before, 2, "the host gets the controls again after the jobs ran");
+    assert_eq!(r.unhandled_rejections().len(), 1, "the job's rejection is the run's");
+    assert_eq!(r.run("[ran, b.text].join()").unwrap(), JsValue::String("1,Done".into()), "the job the getter queued ran with the refresh");
+}
+
+#[test]
+fn a_run_s_rejection_that_a_palette_getter_handles_during_the_refresh_is_not_reported() {
+    let (mut r, _) = palette_realm(Vec::new());
+    r.add_es2015();
+    r.run(
+        "var armed = false, caught = 0; var p = new Window('palette'); p.add('button', undefined, 'Go'); \
+         Object.defineProperty(p, 'text', {get: function () { if (armed) { armed = false; \
+         early.catch(function () { caught++; }); } return 'P'; }}); \
+         p.show(); var early = Promise.reject(new Error('early')); armed = true;",
+    )
+    .unwrap();
+    assert_eq!((r.unhandled_rejections().len(), r.unhandled_rejection_count()), (1, 1), "the run left the rejection unhandled");
+    r.refresh_script_ui().unwrap();
+    assert_eq!((r.unhandled_rejections().len(), r.unhandled_rejection_count()), (0, 0), "the getter gave it a handler");
+}
+
+#[test]
+fn a_rejection_a_palette_getter_makes_while_a_failed_run_is_refreshed_is_not_reported() {
+    let (mut r, _) = palette_realm(Vec::new());
+    r.add_es2015();
+    r.run(
+        "var armed = false; var p = new Window('palette'); p.add('button', undefined, 'Go'); \
+         Object.defineProperty(p, 'text', {get: function () { if (armed) { armed = false; \
+         Promise.reject('late'); } return 'P'; }}); p.show();",
+    )
+    .unwrap();
+    assert!(r.run("armed = true; throw new Error('failed');").is_err());
+    r.refresh_script_ui_after_error();
+    assert_eq!((r.unhandled_rejections().len(), r.unhandled_rejection_count()), (0, 0), "a failed run reports no rejection");
+}
+
+#[test]
+fn promise_jobs_a_palette_getter_queues_on_every_refresh_run_without_another_refresh() {
+    let (mut r, calls) = palette_realm(Vec::new());
+    r.add_es2015();
+    r.run(
+        "var n = 0, reads = 0; var p = new Window('palette'); p.add('button', undefined, 'Go'); p.show(); \
+         Object.defineProperty(p, 'text', {get: function () { reads++; \
+         Promise.resolve().then(function () { n++; }); return 'Title'; }});",
+    )
+    .unwrap();
+    let before = count(&calls, "paletteUpdate");
+    r.refresh_script_ui().unwrap();
+    assert_eq!(count(&calls, "paletteUpdate") - before, 2, "the host gets the controls again once after the jobs run");
+    assert_eq!(r.run("reads > 0 && n === reads").unwrap(), JsValue::Bool(true), "every getter read's job runs before the refresh returns");
+}
+
+#[test]
+fn promise_jobs_a_palette_getter_queues_during_refresh_leave_waiting_clicks_queued() {
+    let (mut r, calls) = palette_realm_with(Vec::new(), vec![palette_event(1.0, click(1))], Vec::new());
+    r.add_es2015();
+    r.run(
+        "var clicks = 0, jobs = 0, armed = false; var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); \
+         b.onClick = function () { clicks++; }; \
+         Object.defineProperty(p, 'text', {get: function () { if (armed) { \
+         Promise.resolve().then(function () { jobs++; p.update(); }); } return 'P'; }}); \
+         p.show(); armed = true;",
+    )
+    .unwrap();
+    r.refresh_script_ui().unwrap();
+    assert_eq!(count(&calls, "paletteTake"), 0, "the refresh leaves the waiting click queued");
+    assert_eq!(r.run("jobs > 0 && clicks === 0").unwrap(), JsValue::Bool(true), "the promise jobs run without dispatching the click");
+    assert_eq!(r.run("armed = false; p.update(); clicks").unwrap(), JsValue::Number(1.0), "a later update takes the waiting click");
+    assert_eq!(count(&calls, "paletteTake"), 1, "the refresh restores the event-taking guard");
+}
+
+#[test]
+fn an_object_on_close_throws_stays_whole_while_the_close_ends() {
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, close())]);
+    r.run("var p = new Window('palette'); p.add('button', undefined, 'Go'); p.onClose = function () { throw {tag: 'kept'}; }; p.show();").unwrap();
+    crate::interp::COLLECT_ON_RESERVE.with(|c| c.set(true));
+    let thrown = r.run("try { Window.__vcPaletteEvent(); 'none'; } catch (e) { String(e.tag); }");
+    crate::interp::COLLECT_ON_RESERVE.with(|c| c.set(false));
+    assert_eq!(thrown.unwrap(), JsValue::String("kept".into()));
+}
+
+#[test]
+fn a_palette_list_change_is_dropped_once_an_item_s_text_getter_closed_the_palette_and_on_close_changed_the_list() {
+    let (mut r, _) = palette_realm(vec![seen_list_change(1.0)]);
+    // The second read of the first item's text closes the palette, and its `onClose` adds an item.
+    r.run(
+        "var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; \
+         l.onChange = function () { got.push(String(l.selection)); }; var reads = -1; \
+         p.onClose = function () { l.add('item', 'c'); }; \
+         Object.defineProperty(l.items[0], 'text', {get: function () { if (reads >= 0 && ++reads == 2) { p.close(); } return 'a'; }}); \
+         p.show();",
+    )
+    .unwrap();
+    let e = r.run("reads = 0; try { Window.__vcPaletteEvent(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(e, JsValue::String("none".into()), "the event for a closed palette is dropped without an error");
+    assert_eq!(r.run("[reads >= 2, l.items.length, got.join(), String(l.selection)].join()").unwrap(), JsValue::String("true,3,,null".into()));
+}
+
+#[test]
+fn a_palette_s_visible_follows_hide_and_show() {
+    let (mut r, _) = palette_realm(Vec::new());
+    let v = r
+        .run("var p = new Window('palette'); p.add('button', undefined, 'Go'); p.show(); var a = p.visible; p.hide(); var b = p.visible; p.show(); [a, b, p.visible].join()")
+        .unwrap();
+    assert_eq!(v, JsValue::String("true,false,true".into()));
+}
+
+#[test]
+fn a_close_inside_a_dialog_s_on_close_does_nothing() {
+    let (mut r, seen, _) = realm(vec![close(), click(13)]);
+    let source = format!(
+        "{FORM} var asked = 0; w.onClose = function () {{ asked++; if (asked == 1) {{ w.close(5); return false; }} return true; }}; [w.show(), asked].join()"
+    );
+    assert_eq!(r.run(&source).unwrap(), JsValue::String("2,2".into()), "the dialog waited for the click on Cancel");
+    assert_eq!(seen.borrow().ends, vec![(2.0, true)]);
+}
+
+#[test]
+fn bounds_whose_ends_add_up_past_the_largest_number_stay_finite() {
+    let (mut r, seen, _) = realm(vec![close()]);
+    r.run("var w = new Window('dialog'); var b = w.add('button', undefined, 'Go'); b.bounds = {x: 1e308, y: 0, width: 1e308, height: 20}; w.show()")
+        .unwrap();
+    let described = nodes(&seen.borrow().descriptions[0]);
+    let want = Data::Array(vec![Data::Number(1e308), Data::Number(0.0), Data::Number(f64::MAX), Data::Number(20.0)]);
+    assert_eq!(field(&described[1], "bounds"), &want);
+}
+
+#[test]
+fn hide_keeps_the_palette_and_show_shows_it_again_with_the_same_id() {
+    let (mut r, calls) = palette_realm(Vec::new());
+    r.run("var p = new Window('palette'); p.add('button', undefined, 'Go'); p.show(); p.hide(); p.show();").unwrap();
+    let shows: Vec<f64> = calls.borrow().iter().filter(|(n, _)| n == "paletteShow" || n == "paletteHide").map(|(_, id)| *id).collect();
+    assert_eq!(shows, [1.0, 1.0, 1.0]);
 }
 
 #[test]
