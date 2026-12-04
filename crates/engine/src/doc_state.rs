@@ -1059,6 +1059,13 @@ impl DocState {
         e.gradient_marks = gradient_marks;
         e.transform_again = TransformAgain::at(self);
         self.history.push_undo(e);
+        self.clear_redo();
+        self.trim_history();
+    }
+
+    /// Clears the redo steps and the Reselect target they could restore, which an open undo group keeps for a
+    /// cancel.
+    pub(crate) fn clear_redo(&mut self) {
         let group_redo = self.undo_group.as_mut().map(|group| {
             group.redo.retain(|e| !e.group_redo);
             group.earlier_redo.append(&mut group.redo);
@@ -1071,7 +1078,6 @@ impl DocState {
         {
             group.undone_target = Some(target);
         }
-        self.trim_history();
     }
     /// Lets steps go while the history is over its step limit or memory budget, and the bookmarks
     /// on states that nothing keeps within reach ([`crate::history::Holds`]).
@@ -1118,6 +1124,8 @@ impl DocState {
             self.doc = it.doc;
             self.take_freed_svg_source_targets(previous_next_id);
             self.selection = Arc::unwrap_or_clone(it.selection);
+            // A patch beneath the interaction may have removed objects it had selected.
+            self.selection.prune(&self.doc);
             self.sync_new_art();
             cmd::globaledit::follow_history(self);
             self.active_layer = it.active_layer;
@@ -1125,6 +1133,7 @@ impl DocState {
             self.variables_highlight = it.variables_highlight;
             self.isolation = it.isolation;
             self.isolation_changes = it.isolation_changes;
+            self.leave_isolation_if_gone();
             self.revision += 1;
         }
     }

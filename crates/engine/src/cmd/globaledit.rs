@@ -1202,7 +1202,7 @@ struct GiveContext<'a> {
     check_outline: &'a OutlineCheck<'a>,
 }
 
-type OutlineCheck<'a> = dyn Fn(&Node, &Node) -> Result<()> + 'a;
+pub(crate) type OutlineCheck<'a> = dyn Fn(&Node, &Node) -> Result<()> + 'a;
 type MeshTransform<'a> = dyn Fn(&Document, NodeId) -> Option<(Affine, Scaling)> + 'a;
 
 fn expanded_here(n: &Node, session_id: u64) -> bool {

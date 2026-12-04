@@ -401,6 +401,79 @@ fn save_blend_matches(before: &Document, doc: &mut Arc<Document>, wrap: &mut cmd
     Ok(snapped)
 }
 
+/// An edit to [`settle`]: the document and selection before it, and what it asks of the passes.
+pub(crate) struct Edit<'a> {
+    pub before: &'a Document,
+    pub before_sel: &'a Selection,
+    /// The objects that must stay on the canvas though the edit took them out of the selection,
+    /// which Global Edit then passes the change on from alone.
+    pub trimmed: Option<&'a [NodeId]>,
+    pub mesh_effect: MeshEffect<'a>,
+    /// The generated Repeaters whose placed samples belong to the edit.
+    pub placed_backdrops: &'a HashSet<NodeId>,
+    /// The blend keys the edit moves whole, with the objects in them it did not name.
+    pub held_keys: Option<&'a HeldKeys>,
+    /// Global Edit leaves each member its own stroke width profiles.
+    pub keep_peer_profiles: bool,
+}
+
+/// What [`settle`] did beyond the edit itself.
+pub(crate) struct Settled {
+    /// The Global Edit members the edit reached besides the selection.
+    spread: Propagation,
+    snapped: bool,
+    /// The inline graphics' cache for the settled document.
+    pub inline: Option<cmd::inline::Resolved>,
+}
+
+/// Settles `doc` after `edit`: Global Edit passes it on to the other members, checking each outline
+/// with `check_outline`, and what follows other art follows it ([`refresh_after_edit`]). Refuses a
+/// result too deep or off the canvas. For [`Session::edit`], and for `document.patch` beneath an
+/// interaction, which edits the interaction's documents itself.
+pub(crate) fn settle(
+    doc: &mut Arc<Document>,
+    selection: &mut Selection,
+    &Edit { before, before_sel, trimmed, mesh_effect, placed_backdrops, held_keys, keep_peer_profiles }: &Edit<'_>,
+    global_edit: Option<&cmd::globaledit::GlobalEdit>,
+    inline: Option<&cmd::inline::Resolved>,
+    check_outline: &cmd::globaledit::OutlineCheck<'_>,
+) -> Result<Settled> {
+    let mut spread = Propagation::default();
+    // An edit that makes the canvas infinite is laid out with its limit; one that makes it
+    // standard keeps the infinite limit, so the checks see what ends past the standard one.
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit().max(doc.coord_limit()));
+    // Global Edit: the other members take what the edit changed about the one it edited.
+    if let Some(ge) = global_edit {
+        let selected_before = if trimmed.is_none() { before_sel.objects.as_slice() } else { &[] };
+        let selected = [selected_before, selection.objects.as_slice()];
+        spread = cmd::globaledit::propagate(before, Arc::make_mut(doc), ge, selected, mesh_effect, check_outline)?;
+        if keep_peer_profiles {
+            restore_peer_profiles(before, Arc::make_mut(doc), &spread.edited);
+        }
+    }
+    // The whole key moves, with the objects in it that the edit did not name. A clipping
+    // group measures as its mask, so each object inside the key is checked on its own.
+    let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();
+    let (inline, snapped) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
+    if doc.too_deep(Some(before)) {
+        // Deeper trees overflow the stack of what walks them.
+        return Err(EngineError::Other(TOO_DEEP.into()));
+    }
+    spread.created_meshes = select_created_meshes(before, doc, selection, mesh_effect);
+    if !doc_sane(doc, selection)
+        || !objects_in_range(doc, &spread.edited)
+        || !objects_in_range(doc, &held_ids)
+        || !objects_in_range(doc, trimmed.unwrap_or_default())
+    {
+        return Err(out_of_range());
+    }
+    Ok(Settled { spread, snapped, inline })
+}
+
+fn out_of_range() -> EngineError {
+    EngineError::Other("result would exceed the canvas (coordinates out of range)".into())
+}
+
 fn refresh_after_edit(
     before: &Document,
     before_sel: &Selection,
@@ -810,40 +883,23 @@ impl Session {
         // Checks made without the document use its limit (an infinite canvas reaches further).
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit());
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection, &mut placed_backdrops);
+        let edit = Edit {
+            before: &before,
+            before_sel: &before_sel,
+            trimmed,
+            mesh_effect,
+            placed_backdrops: &placed_backdrops,
+            held_keys: held_keys.as_ref(),
+            keep_peer_profiles,
+        };
         let result = edited.and_then(|v| {
-            let doc = Arc::make_mut(&mut st.doc);
-            // An edit that makes the canvas infinite is laid out with its limit; one that makes it
-            // standard keeps the infinite limit, so the checks see what ends past the standard one.
-            let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit().max(doc.coord_limit()));
-            // Global Edit: the other members take what the edit changed about the one it edited.
-            if let Some(ge) = &st.global_edit {
-                let selected_before = if trimmed.is_none() { before_sel.objects.as_slice() } else { &[] };
-                let selected = [selected_before, st.selection.objects.as_slice()];
-                spread = cmd::globaledit::propagate(&before, doc, ge, selected, mesh_effect, &|peer, replacement| {
+            let settled =
+                settle(&mut st.doc, &mut st.selection, &edit, st.global_edit.as_ref(), st.inline_resolved.as_ref(), &|peer, replacement| {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
-                if keep_peer_profiles {
-                    restore_peer_profiles(&before, doc, &spread.edited);
-                }
-            }
-            // The whole key moves, with the objects in it that the edit did not name. A clipping
-            // group measures as its mask, so each object inside the key is checked on its own.
-            let held_ids = held_keys.as_ref().map(|keys| keys.hold(doc)).unwrap_or_default();
-            let (resolved, refreshed_snap) =
-                refresh_after_edit(&before, &before_sel, &mut st.doc, &mut st.selection, st.inline_resolved.as_ref(), &placed_backdrops)?;
-            snapped = refreshed_snap;
-            if st.doc.too_deep(Some(&before)) {
-                // Deeper trees overflow the stack of what walks them.
-                return Err(EngineError::Other(TOO_DEEP.into()));
-            }
-            spread.created_meshes = select_created_meshes(&before, &st.doc, &mut st.selection, mesh_effect);
-            if !doc_sane(&st.doc, &st.selection)
-                || !objects_in_range(&st.doc, &spread.edited)
-                || !objects_in_range(&st.doc, &held_ids)
-                || !objects_in_range(&st.doc, trimmed.unwrap_or_default())
-                || !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id]))
-            {
-                return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
+            (spread, snapped) = (settled.spread, settled.snapped);
+            if !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id])) {
+                return Err(out_of_range());
             }
             validate(EditValidation::BeforeCommit {
                 before: &before,
@@ -855,7 +911,7 @@ impl Session {
                 commit: &mut commit,
             })?;
             if commit {
-                st.inline_resolved = resolved;
+                st.inline_resolved = settled.inline;
             }
             Ok(v)
         });
@@ -1250,11 +1306,13 @@ impl Session {
     /// another dialog began (it builds its preview from commands), for typing in progress
     /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen's own interaction
     /// (an edit made outside it ends the path it draws), and for a copy made with `object.transform` during a drag that
-    /// copies (it copies the document as the drag's move left it). A command that settles,
+    /// copies (it copies the document as the drag's move left it), and for `document.patch`, which
+    /// applies beneath the drag itself, keeping what the drag changed ([`cmd::patch`]): set aside, the
+    /// drag would move again what a patch wrote back as the drag had moved it. A command that settles,
     /// commits or cancels the interaction, or that hands the active tool actions to apply, gets it
     /// back first ([`Session::put_back_interaction`]), as it found it.
     pub(crate) fn outside_interaction(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        if cmd::typing_in_progress(self) {
+        if cmd::typing_in_progress(self) || id == cmd::patch::CMD {
             return f(self);
         }
         let quick_pen = self.tool_id() == vectorcraft_tools::quickpen::ID;
@@ -2901,7 +2959,11 @@ fn saves_document(id: &str) -> bool {
 /// is recorded on its own so it survives preview replacement and cancellation. An undo group begins
 /// or ends as its command runs, so its entry keeps its place in the journal.
 pub(super) fn journals_in_preview(it: &Interaction, id: &str, typing: bool) -> bool {
-    id != "text.rescanFonts" && !id.starts_with("edit.undoGroup.") && !typing && !(it.dialog_preview && saves_document(id))
+    // `document.patch` changes the document the interaction started from, beneath its preview.
+    !["text.rescanFonts", cmd::patch::CMD].contains(&id)
+        && !id.starts_with("edit.undoGroup.")
+        && !typing
+        && !(it.dialog_preview && saves_document(id))
 }
 
 /// Direct file output still to record. For screen exports, use the buffered write outcome.

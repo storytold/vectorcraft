@@ -80,6 +80,7 @@ mod paint;
 mod panelcmds;
 pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection, story_frames_in};
 pub mod params;
+pub mod patch;
 mod path;
 pub use path::can_join_selection;
 pub(crate) use path::forget_lost_points;
@@ -375,6 +376,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         let mut v = Vec::new();
         v.extend(edit::specs());
         v.extend(bookmarks::specs());
+        v.extend(patch::specs());
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());
