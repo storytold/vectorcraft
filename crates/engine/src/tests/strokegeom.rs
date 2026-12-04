@@ -41,17 +41,15 @@ fn profiles_come_from_the_preset_catalogue() {
     s.execute("stroke.set", &json!({"profile": "uniform"})).unwrap();
     assert!(stroke(&s, id).profile.is_none(), "uniform is the plain stroke");
     assert!(s.execute("stroke.set", &json!({"profile": "zigzag"})).is_err());
-    // The params doc (what agents read) lists every preset and the arrow alignment.
+    // The command's parameter choices match the selectable presets and arrowheads in order.
     let spec = command_specs().iter().find(|c| c.id == "stroke.set").unwrap();
-    for p in WidthProfile::PRESETS {
-        assert!(spec.params.contains(&format!("\"{}\"", p.id)), "{}", p.id);
-    }
+    let profiles = spec.params.split_once("profile?: ").unwrap().1.split_once("|a saved profile's name").unwrap().0;
+    let profiles: Vec<_> = profiles.split('|').map(|id| id.trim_matches('"')).collect();
+    assert_eq!(profiles, WidthProfile::PRESETS.map(|p| p.id));
     assert!(spec.params.contains("arrowAlign"));
-    // …and every arrowhead name `startArrow`/`endArrow` accept.
-    for a in vectorcraft_doc::Arrowhead::ALL {
-        let name = serde_json::to_value(&a).unwrap();
-        assert!(spec.params.contains(name.as_str().unwrap()), "{name}");
-    }
+    let arrows = spec.params.split_once("endArrow?: ").unwrap().1.split_once("|null|").unwrap().0;
+    let arrows: Vec<Arrowhead> = arrows.split('|').map(|name| serde_json::from_value(json!(name)).unwrap()).collect();
+    assert_eq!(arrows, Arrowhead::ALL);
     s.execute("stroke.set", &json!({"endArrow": "TriangleOpen", "startArrow": "Diamond"})).unwrap();
     let st = stroke(&s, id);
     assert_eq!((st.start_arrow, st.end_arrow), (Some(Arrowhead::Diamond), Some(Arrowhead::TriangleOpen)));

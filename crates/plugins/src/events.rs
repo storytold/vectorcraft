@@ -74,10 +74,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_round_trip() {
-        for e in Event::ALL {
-            assert_eq!(Event::parse(e.name()), Some(e));
-        }
+    fn published_event_names_are_stable() {
+        assert_eq!(Event::ALL.map(Event::name), ["selection.changed", "document.opened", "document.saved", "layer.changed"]);
+        assert_eq!(Event::parse("selection.changed"), Some(Event::SelectionChanged));
+        assert_eq!(Event::parse("document.opened"), Some(Event::DocumentOpened));
+        assert_eq!(Event::parse("document.saved"), Some(Event::DocumentSaved));
+        assert_eq!(Event::parse("layer.changed"), Some(Event::LayerChanged));
         assert_eq!(Event::parse("selection.change"), None);
         assert_eq!(Event::parse(""), None);
     }

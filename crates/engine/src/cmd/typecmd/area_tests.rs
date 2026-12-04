@@ -1856,11 +1856,15 @@ fn kana_style_and_roman_italics_are_character_features() {
     s.execute("text.setRangeStyle", &json!({"id": id, "featureChanges": ["-hkna", "-ital"]})).unwrap();
     let text = |s: &Session| runs(s).into_iter().map(|(t, _)| t).collect::<String>();
     assert_eq!(text(&s), "かなAB");
-    assert!(runs(&s).iter().all(|(_, f)| f.is_empty()), "{:?}", runs(&s));
+    let cleared = runs(&s);
+    assert!(!cleared.is_empty(), "the text remains styled in runs");
+    assert!(cleared.iter().all(|(_, f)| f.is_empty()), "{cleared:?}");
     s.execute("charStyle.new", &json!({"name": "Kana", "attrs": {"features": ["hkna", "ital"]}})).unwrap();
     s.execute("charStyle.apply", &json!({"name": "Kana", "id": id})).unwrap();
     assert_eq!(text(&s), "かなAB");
-    assert!(runs(&s).iter().all(|(_, f)| *f == ["hkna", "ital"]), "{:?}", runs(&s));
+    let styled = runs(&s);
+    assert!(!styled.is_empty(), "the character style applies to retained text");
+    assert!(styled.iter().all(|(_, f)| *f == ["hkna", "ital"]), "{styled:?}");
     let e = s.execute("charStyle.new", &json!({"name": "Bad", "attrs": {"features": ["ital=2"]}})).unwrap_err().to_string();
     assert!(e.contains("unknown OpenType feature `ital=2`"), "{e}");
 }

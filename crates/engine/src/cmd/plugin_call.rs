@@ -1039,6 +1039,7 @@ mod tests {
     /// not record, listed once, in order.
     #[test]
     fn event_reads_are_reviewed_reads() {
+        assert!(EVENT_READS.len() > 1, "the event allowlist has entries whose order can be checked");
         for id in EVENT_READS {
             let Some(spec) = crate::cmd::find_command(id) else { panic!("no command {id}") };
             assert_eq!(denied(spec), None, "{id} is refused to every plug-in");

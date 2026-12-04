@@ -759,6 +759,7 @@ fn a_failed_script_gives_its_save_but_not_its_open() {
         }
     };
     assert!(r.is_err(), "the script threw");
+    assert_eq!(s.docs.len(), 2, "the original and frontend-opened documents remain");
     assert!(s.docs.iter().all(|d| d.uid == doc || d.uid == front), "the script's document was discarded");
     s.deliver_plugin_events();
     assert_eq!(given(&mut s, id), [json!({"type": "document.saved", "document": doc}), json!({"type": "document.opened", "document": front})]);

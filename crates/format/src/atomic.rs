@@ -1414,12 +1414,12 @@ mod tests {
             Ok(()) => {}
             Err(e) if e == rustix::io::Errno::NOTSUP => {
                 let _ = std::fs::remove_dir_all(d);
-                return;
+                return; // test-lint: allow early-return the test filesystem cannot store the ACL fixture
             }
             Err(e) => panic!("setting the ACL: {e}"),
         }
         if File::open(&path).is_ok() {
-            // Root reads any file.
+            // A process that can bypass file permissions cannot exercise the write-only case.
             let _ = std::fs::remove_dir_all(d);
             return;
         }

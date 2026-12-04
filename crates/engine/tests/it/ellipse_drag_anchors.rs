@@ -88,8 +88,10 @@ fn ellipse_drag_anchors_baseline_up_changes_preview_and_commits_once() {
     assert_eq!(count(&s), 5, "Up changes the shape currently previewed");
     let preview = drawn(&s);
     assert!(preview.live_shape().is_none(), "a non-four count is the existing plain path");
-    assert!(preview.path_data().unwrap().subpaths.iter().all(|sp| sp.closed));
-    assert!(preview.path_data().unwrap().subpaths.iter().flat_map(|sp| &sp.anchors).all(|a| a.kind == AnchorKind::Smooth));
+    let subpaths = &preview.path_data().unwrap().subpaths;
+    assert_eq!(subpaths.len(), 1, "the ellipse is one contour");
+    assert!(subpaths.iter().all(|sp| sp.closed));
+    assert!(subpaths.iter().flat_map(|sp| &sp.anchors).all(|a| a.kind == AnchorKind::Smooth));
     bounds_are(&preview, Rect::new(100.0, 100.0, 220.0, 180.0));
     pointer(&mut s, view(), PointerKind::Up, 220.0, 180.0, Mods::default());
     assert_eq!(count(&s), 5);

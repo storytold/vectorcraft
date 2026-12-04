@@ -54,6 +54,7 @@ fn each_object_gets_its_own_color_from_the_seed() {
     assert_eq!(r["count"], json!(12));
     assert_eq!(steps(&s), n + 1, "one undo step");
     let first = fills(&s, &ids);
+    assert_eq!(first.len(), ids.len(), "one fill per selected object");
     assert!(first.iter().all(|p| matches!(p, Paint::Solid { color: Color::Rgb { .. }, swatch: None, .. })), "{first:?}");
     assert!(first.windows(2).all(|w| w[0] != w[1]), "each its own: {first:?}");
     s.execute("edit.undo", &json!({})).unwrap();
@@ -83,7 +84,9 @@ fn a_cmyk_document_gets_cmyk_colors() {
     let ids = rects(&mut s, 3);
     select(&mut s, &ids);
     s.execute(C, &json!({"scheme": "color"})).unwrap();
-    assert!(fills(&s, &ids).iter().all(|p| matches!(p, Paint::Solid { color: Color::Cmyk { .. }, .. })), "{:?}", fills(&s, &ids));
+    let fills = fills(&s, &ids);
+    assert_eq!(fills.len(), ids.len(), "one fill per selected object");
+    assert!(fills.iter().all(|p| matches!(p, Paint::Solid { color: Color::Cmyk { .. }, .. })), "{fills:?}");
 }
 
 #[test]

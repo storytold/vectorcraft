@@ -740,7 +740,9 @@ fn smooth_rounds_corners() {
     let s = smooth(&rect(0.0, 0.0, 10.0, 10.0), 1.0);
     // The four corners stay, each made smooth.
     assert_eq!(s.anchor_count(), 4, "{s:?}");
-    assert!(s.anchors().all(|(_, _, a)| a.has_in() && a.has_out()));
+    for (_, _, anchor) in s.anchors() {
+        assert!(anchor.has_in() && anchor.has_out(), "{anchor:?}");
+    }
     let same = smooth(&rect(0.0, 0.0, 10.0, 10.0), 0.0);
     assert_eq!(same, rect(0.0, 0.0, 10.0, 10.0));
 }

@@ -453,28 +453,33 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     let mut bar = Shown::new(app, egui::vec2(1600.0, 600.0), |app, ui| app.ui(ui));
     // In the order the bar gives them up; the search's name goes on with its chord.
     let controls = ["Discord", "Search commands", "Choose a workspace"];
-    let mut before: Option<Vec<bool>> = None;
+    let mut before = controls.len();
     let mut search_widths = vec![];
     for width in (30..=160).rev().map(|w| w as f32 * 10.0) {
         bar.room(egui::vec2(width, 600.0));
         bar.frame(Vec::new()).frame(Vec::new());
-        let shown: Vec<Option<Target>> = controls.iter().map(|c| bar.app_bar_control(c)).collect();
+        let shown = controls.map(|c| bar.app_bar_control(c));
         for (control, target) in controls.iter().zip(&shown) {
             if let Some(t) = target {
                 assert!(t.rect.left() >= 0.0 && t.rect.right() <= width, "{width}: {control} at {:?} lies inside the window", t.rect);
             }
         }
-        let on: Vec<bool> = shown.iter().map(Option::is_some).collect();
-        assert!(width < 1600.0 || on.iter().all(|o| *o), "a wide bar shows every control: {on:?}");
-        assert!(on.windows(2).all(|w| !w[0] || w[1]), "{width}: a control outlasted one the bar gives up after it: {on:?}");
-        if let Some(before) = &before {
-            assert!(on.iter().zip(before).all(|(now, was)| !now || *was), "{width}: a control came back as the window narrowed: {on:?}");
+        let on = shown.each_ref().map(Option::is_some);
+        if width == 1600.0 {
+            assert_eq!(on, [true; 3], "a wide bar shows every control");
         }
+        assert!(
+            matches!(on, [true, true, true] | [false, true, true] | [false, false, true] | [false, false, false]),
+            "{width}: a control outlasted one the bar gives up after it: {on:?}"
+        );
+        let visible = on.into_iter().filter(|shown| *shown).count();
+        assert!(visible <= before, "{width}: a control came back as the window narrowed: {on:?}");
+        before = visible;
         if let Some(search) = shown[1] {
             search_widths.push(search.rect.width());
         }
-        before = Some(on);
     }
+    assert!(before < controls.len(), "the narrow bar gives up at least one control");
     let (widest, narrowest) = (search_widths.first().copied(), search_widths.last().copied());
     assert!(widest.zip(narrowest).is_some_and(|(w, n)| n >= w - 0.5), "the search keeps its width until it goes: {search_widths:?}");
 }
@@ -644,16 +649,15 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
             ("X:", x_value),
             ("Y:", y_value),
         ];
-        let mut fields: Vec<&StatusText> = readouts
-            .iter()
-            .map(|(prefix, value)| {
-                let text = status_text(&texts, prefix);
-                assert!(text.text.contains(value.as_str()), "{text:?} must contain {value:?}");
-                text
-            })
-            .collect();
+        let mut fields = readouts.map(|(prefix, value)| {
+            let text = status_text(&texts, prefix);
+            assert!(text.text.contains(value.as_str()), "{text:?} must contain {value:?}");
+            text
+        });
         fields.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
-        assert!(fields.windows(2).all(|w| w[0].bounds.right() <= w[1].bounds.left()), "a readout overlaps the next: {fields:?}");
+        for pair in fields.windows(2) {
+            assert!(pair[0].bounds.right() <= pair[1].bounds.left(), "a readout overlaps the next: {pair:?}");
+        }
         let lefts = ["Saved recovery data", "render", "ui ", fps_text.as_str(), "X:", "Y:"].map(|p| status_text(&texts, p).at.x);
         if let Some(first) = baseline {
             assert_eq!(lefts, first, "the message or a readout moved as the values changed");

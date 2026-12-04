@@ -30,10 +30,12 @@ fn on_white(p: &[u8]) -> [f64; 3] {
 #[test]
 #[ignore = "local samples: set AFFINITY_SAMPLES to a folder of Affinity documents"]
 fn local_affinity_documents_render_like_their_thumbnails() {
+    // test-lint: allow env-gate-unset this ignored diagnostic reads a developer's private corpus
     let root = PathBuf::from(std::env::var_os("AFFINITY_SAMPLES").expect("AFFINITY_SAMPLES names the folder of documents to check"));
     let out = std::env::var_os("AFFINITY_SAMPLES_OUT").map(PathBuf::from);
     let mut paths = Vec::new();
     files(&root, &mut paths);
+    assert!(!paths.is_empty(), "no Affinity documents under {}", root.display());
     paths.sort();
     for path in paths {
         let name = path.file_name().unwrap().to_string_lossy().to_string();

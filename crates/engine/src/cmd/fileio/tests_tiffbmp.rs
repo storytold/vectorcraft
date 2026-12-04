@@ -110,6 +110,7 @@ fn bmp_options_reach_the_file() {
     let gray =
         image::load_from_memory_with_format(&bmp(&mut s, json!({"colorModel": "gray", "depth": 8})), image::ImageFormat::Bmp).unwrap().to_rgb8();
     assert_eq!(gray.dimensions(), (60, 40));
+    assert_eq!(gray.pixels().count(), 2400, "the export contains a full pixel grid");
     assert!(gray.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
     let [r, _, _] = gray.get_pixel(5, 20).0;
     assert!(r > 0 && r < 255, "red is a middle gray: {r}");

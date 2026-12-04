@@ -2572,8 +2572,9 @@ fn convert_to_text_in_one_frame_leaves_the_other_frames() {
     let (ta, tb) = (obj(&s, a), obj(&s, b));
     assert_eq!(ta.plain_text(), in_a, "the first frame's text is as it was");
     assert!(ta.para_at(0).list.is_some(), "the first frame stays a list");
-    assert!(tb.paragraph_count() > 1, "{:?}", tb.plain_text());
-    assert!((0..tb.paragraph_count()).all(|k| tb.para_at(k).list.is_none()), "the edited frame leaves its list");
+    let paragraphs: Vec<_> = (0..tb.paragraph_count()).map(|k| tb.para_at(k)).collect();
+    assert!(paragraphs.len() > 1, "{:?}", tb.plain_text());
+    assert!(paragraphs.iter().all(|p| p.list.is_none()), "the edited frame leaves its list");
     assert!(tb.plain_text().contains("\u{2022}\t"), "the edited frame holds its bullets as characters");
 }
 

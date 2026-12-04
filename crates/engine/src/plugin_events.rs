@@ -881,6 +881,7 @@ mod tests {
         for uid in 0..(2 * MAX_PENDING) as u64 {
             s.plugin_events.queue(Event::DocumentOpened, 100 + uid, vec![], vec![r.clone()]);
         }
+        assert_eq!(s.plugin_events.pending.len(), MAX_PENDING, "the opens fill the queue");
         assert!(s.plugin_events.pending.iter().all(|p| p.event == Event::DocumentOpened), "the save was pushed out");
         s.plugin_events.queue(Event::DocumentSaved, 999, vec![], vec![r]);
         s.forget_plugin_opens_since(mark);

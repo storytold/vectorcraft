@@ -450,6 +450,7 @@ fn cropping_off_the_pixel_grid_keeps_the_hidden_colors_in_the_pixels() {
         .unwrap()
         .to_rgba8();
     assert_eq!(own.dimensions(), (6, 5), "the cut's pixels");
+    assert_eq!(own.pixels().count(), 30, "the crop contains a full pixel grid");
     assert!(own.pixels().all(|p| p.0[3] == 255), "the cut pixels are the image's own, white included");
     assert_eq!(drawn(d, id, 0, 0)[3], 0, "white is hidden");
     s.execute(REMOVE_COLOR_MASK, &json!({"ids": [id.0]})).unwrap();

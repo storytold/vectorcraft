@@ -262,7 +262,9 @@ fn hebrew_marks_stay_with_base_clusters() {
     let starts: std::collections::BTreeSet<usize> = l.glyphs.iter().map(|g| g.byte).collect();
     assert_eq!(starts, [0, 6, 8, 12].into(), "{:?}", l.glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>());
     assert_source_coverage(s, &l);
-    assert!(l.glyphs.iter().all(|g| g.rtl));
+    for glyph in &l.glyphs {
+        assert!(glyph.rtl, "glyph at byte {}", glyph.byte);
+    }
 }
 
 #[test]

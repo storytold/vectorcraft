@@ -210,7 +210,9 @@ fn indic_digits_map_to_their_scripts_block() {
         (Digits::Malayalam, 0xD66),
     ] {
         let block: String = (zero..zero + 10).map(|u| char::from_u32(u).unwrap()).collect();
-        assert!(block.chars().all(char::is_numeric), "{d:?}: {block}");
+        for digit in block.chars() {
+            assert!(digit.is_numeric(), "{d:?}: {block}");
+        }
         for s in ["0123456789", "٠١٢٣٤٥٦٧٨٩", "۰۱۲۳۴۵۶۷۸۹"] {
             assert_eq!(map(d, s), block, "{d:?}");
         }

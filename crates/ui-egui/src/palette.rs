@@ -1765,7 +1765,8 @@ mod tests {
             .iter()
             .filter(|c| !vectorcraft_engine::cmd::is_alias(c.id) && !WRAPPED.iter().any(|(e, _)| *e == c.id) && !ui_ids.contains(c.id))
             .collect();
-        let listed: std::collections::HashSet<String> = items().into_iter().map(|(_, id)| id).collect();
+        let results = items();
+        let listed: std::collections::HashSet<&str> = results.iter().map(|(_, id)| id.as_str()).collect();
         let dropped: Vec<&vectorcraft_engine::CommandSpec> = before.iter().copied().filter(|c| !listed.contains(c.id)).collect();
         let ids: Vec<&str> = dropped.iter().map(|c| c.id).collect();
         // Close Path, Set Handle and Knife have no menu path, and each needs an `id`.
@@ -1847,7 +1848,8 @@ mod tests {
             assert!(acts(id), "a pick of {id} does something");
         }
         for id in PICK_RUNS.iter().chain(&["object.group", "select.key", "view.preciseCursors"]) {
-            assert!(listed.contains(*id), "{id} stays");
+            let count = results.iter().filter(|(_, command)| command.as_str() == *id).count();
+            assert_eq!(count, 1, "{id} has one result to pick");
         }
     }
 

@@ -2231,7 +2231,6 @@ fn brushes_without_modes_vary_randomly_as_before() {
 #[test]
 fn junk_pressure_brushes_draw_finite_art() {
     let bp = preview_path(120.0, 24.0);
-    let mut drawn = 0;
     for (size, var) in [(1e308, 1e308), (-1e308, 1e308), (0.0, -1e308), (f64::MAX, f64::MAX)] {
         for profile in [vec![], vec![(0.0, 2.0), (0.0, -1.0), (5.0, 0.5)], vec![(1.0, 1.0), (0.0, 0.0)]] {
             let out = stroke_pieces(&Document::new(1.0, 1.0), &pressure_calli(size, var), &bp, &pressed(profile));
@@ -2239,11 +2238,10 @@ fn junk_pressure_brushes_draw_finite_art() {
             for n in &out {
                 all_points(n, &mut pts);
             }
+            assert!(!pts.is_empty(), "the brush draws for {size} {var}");
             assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()), "{size} {var}");
-            drawn += usize::from(!pts.is_empty());
         }
     }
-    assert_eq!(drawn, 12, "brushes that draw");
 }
 
 /// A scatter brush of 10 × 4 pt rectangles whose size goes from `lo` % to `hi` % as `mode` says.

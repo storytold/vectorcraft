@@ -612,7 +612,10 @@ mod tests {
             assert_eq!(s.check(), Ok(()), "{kind:?}");
             let p = s.path().unwrap();
             assert!(closed(&p) && within_box(&p, &s), "{kind:?}: {:?}", p.bounds());
-            assert!(p.anchors().all(|(_, _, a)| a.p.x.is_finite() && a.p.y.is_finite()));
+            assert!(p.anchor_count() > 0, "{kind:?} must have anchors");
+            for (_, _, anchor) in p.anchors() {
+                assert!(anchor.p.x.is_finite() && anchor.p.y.is_finite(), "{kind:?}: {anchor:?}");
+            }
         }
         assert_eq!(ShapeKind::parse("gear"), Some(ShapeKind::Gear));
         assert_eq!(ShapeKind::parse("cloud"), None);
