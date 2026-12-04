@@ -3270,7 +3270,8 @@ through `$`:
   and `Artboard` objects (`Stale artboard`); the document's own collections list the reverted document.
   `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's `pathItems`,
   `groupItems` or `compoundPathItems`, throws and deletes nothing when it would delete the clipping path of a group
-  or layer that keeps other objects. The document's `pathItems.removeAll()` still deletes the paths of a group that
+  or layer that keeps other objects that are not ruler guides. `removeAll()` on the `pathItems` of a compound path that is such a clipping
+  path throws the same way, since it would leave the clipping path empty. The document's `pathItems.removeAll()` still deletes the paths of a group that
   is the clipping path when a visible text object that lays out glyphs stays inside that group, because the text then
   clips. Text beside the clipping path in the clipping group does not count. Hidden text, text
   in a hidden group, blank text without a list marker, area text too short for its first line, and text that a clipping group nested in
