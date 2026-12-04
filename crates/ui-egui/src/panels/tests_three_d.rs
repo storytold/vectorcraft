@@ -1704,6 +1704,64 @@ fn a_live_edit_without_a_warning_clears_the_earlier_one() {
     assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
 }
 
+/// A drag whose preview falls back to shaded faces and is then canceled, or dragged back to where it
+/// began, clears the fallback warning, since the restored settings render; a newer status line stays.
+#[test]
+fn a_canceled_drag_clears_the_fallback_warning_its_preview_showed() {
+    let fresh = || {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 500, "height": 500})).unwrap();
+        let render = json!({"mode": "rendered", "quality": "low", "resolution": 300});
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"depth": 50, "render": render}})).unwrap();
+        app.ui.status.clear();
+        app
+    };
+    let too_large = vectorcraft_effects::rendered::TOO_LARGE;
+    for back in [false, true] {
+        let mut app = fresh();
+        let before = begin(&mut app, GESTURE);
+        update(&mut app, GESTURE, &[("depth", json!(2000.0))]);
+        assert_eq!(app.ui.status, too_large);
+        if back {
+            update(&mut app, GESTURE, &[("depth", json!(50.0))]);
+        } else {
+            pass(&mut app, &before, EditEvent::cancel(GESTURE, CancelReason::Escape, None));
+        }
+        assert_eq!(effect(&app).1["depth"], 50.0);
+        assert_eq!(app.ui.status, "", "dragged back: {back}");
+    }
+    let mut app = fresh();
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(2000.0))]);
+    app.status("Something else");
+    pass(&mut app, &before, EditEvent::cancel(GESTURE, CancelReason::Escape, None));
+    assert_eq!(app.ui.status, "Something else");
+
+    // A warning an earlier edit of other objects showed stays when a drag that showed none is canceled.
+    let mut app = fresh();
+    let square = app.session.active().unwrap().selection.objects[0].0;
+    let a = app.run("shape.rectangle", json!({"x": 600, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 750, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run(
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [
+            {"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}
+        ]}}),
+    )
+    .unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    super::set_render(&mut app, "rendered", Some("low"));
+    app.ui.status.clear();
+    send(&mut app, Map::from_iter([("depth".into(), json!(40))]), Live::Released);
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+    app.run("select.set", json!({"ids": [square]})).unwrap();
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(60.0))]);
+    pass(&mut app, &before, EditEvent::cancel(GESTURE, CancelReason::Escape, None));
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+}
+
 /// Raster Settings OK shows why a rendered image falls back to shaded faces at a higher resolution.
 #[test]
 fn raster_settings_rendered_warning_reaches_the_status_bar() {

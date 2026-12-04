@@ -798,8 +798,9 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   Inflate's puffed front and back only ([Graphics](#graphics)).
 - The bevel shapes and their names are our own. Custom bevels come from VectorCraft's own bevels file
   ([Custom bevels](#custom-bevels)) and are cut into straight lines.
-- Visibility is a painter's algorithm: faces of a closed solid turned away are left out, and the rest are drawn
-  back to front, with a flat cap or flat back turned toward the viewer drawn after all of them. Concave solids
+- Shaded vector faces are drawn with a painter's algorithm. This covers Rendered too when it falls back to shaded
+  faces; a Rendered image is drawn with a depth buffer. Faces of a closed solid turned away are left out, and the
+  rest are drawn back to front, with a flat cap or flat back turned toward the viewer drawn after all of them. Concave solids
   seen at steep angles can overlap wrongly; open (hollow) solids show both sides. Twisted walls and bevels are
   drawn in pieces about as long as a wall slice is wide (fewer near the limit of 32,768 facets). The piece drawn
   on top can still lie a few points behind another nearby piece.

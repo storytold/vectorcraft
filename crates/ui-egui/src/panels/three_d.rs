@@ -67,6 +67,8 @@ pub(crate) struct Model {
     graphic: usize,
     /// The settings as they were when the gesture began.
     before: Value,
+    /// [`crate::state::UiState::status_sets`] when the gesture began: a live warning shown after it is the gesture's own.
+    began_sets: u64,
 }
 
 /// The selection's 3D effect: the appearance item whose effects hold it (`None`: the object's
@@ -159,8 +161,23 @@ fn rollback(app: &mut VectorcraftApp) {
     m.before = Value::Null;
     if previewed {
         app.session.cancel_interaction().ok();
-        app.sync_views();
+        restored(app);
     }
+}
+
+/// After a preview was rolled back: clears the warning the gesture's preview put in the status bar
+/// while the status line still holds it, shows the restored selection's own rendered warning, and
+/// redraws. A warning shown before the gesture began is kept.
+fn restored(app: &mut VectorcraftApp) {
+    if let Some((cmd, sets, text)) = app.ui.live_warning.take() {
+        if sets <= app.three_d.began_sets {
+            app.ui.live_warning = Some((cmd, sets, text));
+        } else if app.ui.status_sets == sets && app.ui.status == text {
+            app.ui.status.clear();
+            show_rendered_warning(app);
+        }
+    }
+    app.sync_views();
 }
 
 /// What a change goes to, taken when it starts (before any preview): the selected objects' ids,
@@ -282,6 +299,7 @@ pub(crate) fn apply(app: &mut VectorcraftApp, params: &[Param], input: &DialogFi
                 // A gesture still running (its selection changed under it) ends with what it previewed.
                 finish(app);
                 app.three_d.gesture = Some(*id);
+                app.three_d.began_sets = app.ui.status_sets;
                 app.three_d.before = settings(input);
                 app.three_d.plan = Some(plan(app));
             }
@@ -292,7 +310,7 @@ pub(crate) fn apply(app: &mut VectorcraftApp, params: &[Param], input: &DialogFi
                     // gesture goes on.
                     app.three_d.pending.clear();
                     app.session.cancel_interaction().ok();
-                    app.sync_views();
+                    restored(app);
                 } else {
                     let changed = returned(app, changed);
                     send(app, changed, Live::Dragging);
