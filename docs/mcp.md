@@ -32,7 +32,7 @@ A release `vectorcraft-cli` on `PATH` can lag the checkout. Prefer `cargo instal
 
 ## Missing-link canvas markers
 
-Use `run_command` (or its `command_run` alias) with these engine commands:
+Use `run_command` with these engine commands (the `command_run` alias takes the same calls with `id` in place of `command`):
 
 ```json
 {"command":"view.showMissingLinks","params":{"on":true}}
