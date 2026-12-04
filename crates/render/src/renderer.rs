@@ -377,7 +377,7 @@ impl Renderer {
             self.contexts.remove(0);
         }
         let Some(pm) = pm else { return Vec::new() };
-        let mut pixels = pm.data_as_u8_slice().to_vec();
+        let mut pixels = group::into_bytes(pm);
         if let Some(bg) = opts.background {
             over_background(&mut pixels, f.ink.fixed8(screen_under_art(f, bg)));
         }
@@ -504,7 +504,7 @@ impl Renderer {
         let pm = self.finish(&mut ctx, self.raster);
         self.end_frame();
         self.raster = raster;
-        pm.data_as_u8_slice().to_vec()
+        group::into_bytes(pm)
     }
 
     /// Render any node (also one outside the tree, e.g. opacity-mask art) fitted into
