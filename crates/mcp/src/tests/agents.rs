@@ -132,6 +132,21 @@ fn a_window_that_cannot_prove_the_token_gets_nothing() {
     assert_eq!(served.load(Ordering::SeqCst), 0);
 }
 
+// A tool that needs the window reports why the window could not be reached, not that it is closed.
+#[test]
+fn a_ui_tool_reports_why_the_window_could_not_be_reached() {
+    let dir = TempFolder::new("agents-ui-bad-token");
+    let (port, served) = fake_window("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+    publish(&dir, port);
+    let mut b = live(&dir, || true, settings_headless, dir.file("Agents"));
+    let r = crate::tools::call_tool(&mut b, "inspect_ui", &json!({}));
+    assert!(r.is_error);
+    let text = r.content[0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("could not prove"), "{text}");
+    assert!(!text.contains(crate::agents::NEEDS_WINDOW), "{text}");
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn a_connection_file_with_nothing_listening_follows_the_closed_app_choice() {
     let dir = TempFolder::new("agents-stale");

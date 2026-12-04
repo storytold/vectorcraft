@@ -25,7 +25,8 @@ pub(super) fn exec(b: &mut dyn Backend, cmd: &str, params: Value) -> Result<Valu
 }
 
 pub(super) fn need_ui(b: &dyn Backend, tool: &str) -> Result<(), String> {
-    if b.has_ui() { Ok(()) } else { Err(format!("`{tool}` {}", crate::agents::NEEDS_WINDOW)) }
+    // A window that could not be reached says why, rather than that it isn't open.
+    if b.ui()? { Ok(()) } else { Err(format!("`{tool}` {}", crate::agents::NEEDS_WINDOW)) }
 }
 
 /// Paint argument → `paint.setFill` / `paint.setStroke` params.
