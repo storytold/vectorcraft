@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Node;
+use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
 use crate::*;
 
@@ -180,4 +181,241 @@ fn warps_keep_the_map_their_version_names() {
         assert!(s.execute("effect.setParams", &json!({"index": 0, "params": {"version": bad}})).is_err(), "{bad}");
     }
     assert_eq!(node(&s, id).appearance.effects.len(), 2);
+}
+
+#[test]
+fn rendered_warning_is_in_effect_command_results() {
+    let (mut s, _) = session_with_rect();
+    run(
+        &mut s,
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [
+            {"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}
+        ]}}),
+    );
+    let warning = vectorcraft_render::effects::rendered::OPAQUE_ONLY;
+    let applied = run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"render": {"mode": "rendered"}}}));
+    assert_eq!(applied["warning"], warning);
+    let shaded = run(&mut s, "effect.setParams", json!({"index": 0, "item": null, "params": {"render": {"mode": "shaded"}}}));
+    assert!(shaded.get("warning").is_none());
+    let params = json!({"index": 0, "item": null, "params": {"render": {"mode": "rendered"}}});
+    assert_eq!(run(&mut s, "effect.setParams", params.clone())["warning"], warning);
+    assert_eq!(run(&mut s, "effect.setParams", params)["warning"], warning, "unchanged settings still report the fallback");
+    run(&mut s, "paint.setFill", json!({"color": "#338ad6"}));
+    let plain = run(&mut s, "effect.setParams", json!({"index": 0, "item": null, "params": {"render": {"mode": "rendered", "quality": "low"}}}));
+    assert!(plain.get("warning").is_none());
+}
+
+/// The color space of each color image (not a soft mask) in PDF `bytes`, in order.
+fn image_spaces(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = vec![];
+    for (at, _) in text.match_indices("/Subtype/Image") {
+        let start = text[..at].rfind(" obj").unwrap_or(0);
+        let end = text[at..].find("stream").map_or(text.len(), |e| at + e);
+        let dict = &text[start..end];
+        let Some(cs) = dict.find("/ColorSpace") else { continue };
+        let name = dict[cs + "/ColorSpace".len()..].trim_start_matches(['[', ' ', '/']);
+        let space: String = name.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        if space != "DeviceGray" {
+            out.push(space);
+        }
+    }
+    out
+}
+
+/// In a CMYK document, PDF export writes a rendered 3D object as it writes a raster effect: one
+/// image in the color space a drop shadow's image takes, kept in RGB by default and converted to
+/// CMYK by Press Quality.
+#[test]
+fn a_rendered_3d_object_in_a_cmyk_pdf_is_written_as_raster_effects_are() {
+    let spaces = |effect: &str, params: Value, preset: Option<&str>| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 300, "colorMode": "cmyk"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "paint.setFill", json!({"color": "#338ad6"}));
+        run(&mut s, "effect.apply", json!({"effect": effect, "item": null, "params": params}));
+        let v = s.execute("document.exportPdf", &preset.map_or(json!({}), |name| json!({"preset": name}))).unwrap();
+        image_spaces(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap())
+    };
+    let rendered = json!({"render": {"mode": "rendered", "quality": "low"}});
+    let shadow = json!({"x": 6.0, "y": 6.0, "blur": 3.0, "opacity": 75.0});
+    for preset in [None, Some("Press Quality")] {
+        let three_d = spaces("threeD.extrude", rendered.clone(), preset);
+        let dropped = spaces("stylize.dropShadow", shadow.clone(), preset);
+        assert_eq!(three_d.len(), 1, "{preset:?}: one image of the rendered object: {three_d:?}");
+        assert_eq!(dropped.len(), 1, "{preset:?}: {dropped:?}");
+        assert_eq!(three_d, dropped, "{preset:?}: the rendered image takes the drop shadow's color space");
+    }
+    assert_eq!(spaces("threeD.extrude", rendered, Some("Press Quality")), vec!["DeviceCMYK".to_string()]);
+}
+
+/// A selected 100 pt square filled blue with no stroke, rendered by Extrude at Low quality, and
+/// `after` (effect, params) applied after it.
+fn rendered_square(after: &[(&str, Value)]) -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "paint.setFill", json!({"color": "#338ad6"}));
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"render": {"mode": "rendered", "quality": "low"}}}));
+    for (effect, params) in after {
+        run(&mut s, "effect.apply", json!({"effect": effect, "item": null, "params": params}));
+    }
+    s
+}
+
+/// The `/Width` of each color image (not a soft mask) in PDF `bytes`.
+fn image_widths(bytes: &[u8]) -> Vec<u32> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = vec![];
+    for (at, _) in text.match_indices("/Subtype/Image") {
+        let start = text[..at].rfind(" obj").unwrap_or(0);
+        let end = text[at..].find("stream").map_or(text.len(), |e| at + e);
+        let dict = &text[start..end];
+        if dict.contains("/DeviceGray") {
+            continue;
+        }
+        if let Some(w) = dict.find("/Width") {
+            out.push(dict[w + "/Width".len()..].trim_start().chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap());
+        }
+    }
+    out
+}
+
+/// PDF and SVG export write one image for a rendered 3D object, and Expand Appearance leaves one
+/// embedded image of the same size in pixels that covers the object.
+#[test]
+fn export_and_expand_write_one_image_of_a_rendered_3d_object() {
+    let mut s = rendered_square(&[]);
+    let pdf = s.execute("document.exportPdf", &json!({})).unwrap();
+    let widths = image_widths(&vectorcraft_format::base64_decode(pdf["dataBase64"].as_str().unwrap()).unwrap());
+    assert_eq!(widths.len(), 1, "{widths:?}");
+    let svg = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+    let svg = String::from_utf8(vectorcraft_format::base64_decode(svg["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(svg.matches("<image").count(), 1, "{svg}");
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let mut found = vec![];
+    for l in &s.doc().unwrap().doc.layers {
+        l.walk(&mut |n| {
+            if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+                found.push((**im).clone());
+            }
+        });
+    }
+    assert_eq!(found.len(), 1, "{found:?}");
+    let im = &found[0];
+    assert!(s.doc().unwrap().doc.images.contains_key(&im.key), "the image is embedded");
+    assert_eq!(im.width, widths[0], "the PDF's image and the expanded image have the same pixels");
+    let c = im.xf.as_coeffs();
+    let (x0, x1) = (c[4], c[4] + f64::from(im.width) * c[0]);
+    assert!(x0 <= 100.0 + 1e-6 && x1 >= 200.0 - 1e-6, "the image spans {x0} to {x1}");
+}
+
+/// PNG export draws a rendered 3D object as the canvas draws it at export quality. The rendered image takes as many
+/// pixels as the shaded faces' bounds times the resolution over 72, rounded up to whole pixels as a
+/// raster effect's image is (`effect_region` in `crates/engine/src/cmd/rasterfx.rs`), at the
+/// effect's own resolution and at the document's raster effects resolution.
+#[test]
+fn png_export_matches_the_canvas_and_the_image_takes_the_raster_effect_size() {
+    for (doc_ppi, resolution) in [(72.0, Some(150.0)), (150.0, None), (300.0, Some(37.0))] {
+        let what = format!("document {doc_ppi} ppi, effect {resolution:?}");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 300, "rasterEffectsPpi": doc_ppi})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "paint.setFill", json!({"color": "#338ad6"}));
+        let render = json!({"mode": "rendered", "quality": "low", "resolution": resolution});
+        run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"render": render}}));
+        let png = s.execute("document.export", &json!({"format": "png", "background": "transparent"})).unwrap();
+        let png = image::load_from_memory(&vectorcraft_format::base64_decode(png["dataBase64"].as_str().unwrap()).unwrap()).unwrap().to_rgba8();
+        let doc = &s.doc().unwrap().doc;
+        // The canvas drawn at export quality (precise, supersampled and with templates left out) and
+        // at the resolution PNG export takes by default, the document's raster resolution.
+        let quality = RasterExportOptions::default().render_options(RasterFormat::Png);
+        let canvas = vectorcraft_render::Renderer::new().render_region_with(doc, doc.artboards[0].rect, doc_ppi / 72.0, &quality);
+        assert_eq!((png.width(), png.height()), (canvas.width, canvas.height), "{what}");
+        let changed = png.as_raw().chunks(4).zip(canvas.to_straight().chunks(4)).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 0, "{what}: pixels of the PNG export that differ from the canvas");
+        let drawn = |s: &Session| {
+            let doc = &s.doc().unwrap().doc;
+            let mut object = None;
+            for layer in &doc.layers {
+                layer.walk(&mut |n| {
+                    if n.appearance.effects.iter().any(|e| e.id == "threeD.extrude") {
+                        object = Some(n.clone());
+                    }
+                });
+            }
+            vectorcraft_render::effects::solid_art_drawn_in(Some(doc), &object.unwrap()).unwrap()
+        };
+        let mut images = vec![];
+        drawn(&s).walk(&mut |n| {
+            if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+                images.push((**im).clone());
+            }
+        });
+        assert_eq!(images.len(), 1, "{what}");
+        run(&mut s, "effect.setParams", json!({"index": 0, "item": null, "params": {"render": {"mode": "shaded"}}}));
+        let mut faces: Option<vectorcraft_geom::Rect> = None;
+        drawn(&s).walk(&mut |n| {
+            if let Some(b) = n.path_data().and_then(vectorcraft_geom::PathData::bounds) {
+                faces = Some(faces.map_or(b, |f| f.union(b)));
+            }
+        });
+        let faces = faces.unwrap();
+        let scale = resolution.unwrap_or(doc_ppi) / 72.0;
+        let expected = ((faces.width() * scale).ceil().max(1.0) as u32, (faces.height() * scale).ceil().max(1.0) as u32);
+        assert_eq!((images[0].width, images[0].height), expected, "{what}: the image's pixels for faces {faces:?}");
+    }
+}
+
+/// The page bounds, in whole points, of the pixels the canvas covers in session `s`.
+fn covered(s: &Session) -> (Vec<u8>, [u32; 4]) {
+    let img =
+        vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, vectorcraft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), 1.0, false);
+    let mut b = [u32::MAX, u32::MAX, 0, 0];
+    for (i, p) in img.pixels.chunks(4).enumerate() {
+        if p[3] > 8 {
+            let (x, y) = (i as u32 % img.width, i as u32 / img.width);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+    }
+    (img.pixels, b)
+}
+
+/// Gaussian Blur spreads a rendered 3D image past its edges and Transform moves it. Roughen
+/// draws the shaded faces instead and reports why.
+#[test]
+fn effects_after_a_rendered_3d_effect_keep_the_image_or_reshape_the_faces() {
+    let (_, at) = covered(&rendered_square(&[]));
+    let (_, blurred) = covered(&rendered_square(&[("blur.gaussian", json!({"radius": 5.0}))]));
+    assert!(blurred[0] + 2 <= at[0] && blurred[2] >= at[2] + 2, "blurred {blurred:?} against {at:?}");
+    let (_, moved) = covered(&rendered_square(&[("distort.transform", json!({"moveH": 50.0}))]));
+    assert_eq!([moved[0], moved[2]], [at[0] + 50, at[2] + 50], "moved {moved:?} against {at:?}");
+    let rough = rendered_square(&[("distort.roughen", json!({"size": 5.0}))]);
+    let doc = &rough.doc().unwrap().doc;
+    let mut object = None;
+    for layer in &doc.layers {
+        layer.walk(&mut |n| {
+            if n.appearance.effects.iter().any(|e| e.id == "threeD.extrude") {
+                object = Some(n.clone());
+            }
+        });
+    }
+    let object = object.unwrap();
+    let art = vectorcraft_render::effects::solid_art_drawn_in(Some(doc), &object).unwrap();
+    let mut has_image = false;
+    let mut has_faces = false;
+    art.walk(&mut |n| {
+        has_image |= matches!(n.kind, vectorcraft_doc::NodeKind::Image(_));
+        has_faces |= n.path_data().is_some();
+    });
+    assert!(!has_image);
+    assert!(has_faces);
+    assert_eq!(
+        vectorcraft_render::effects::rendered_warning(doc, &object).as_deref(),
+        Some("A later effect reshapes the 3D object's paths; showing the shaded faces instead")
+    );
 }

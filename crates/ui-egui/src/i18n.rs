@@ -69,20 +69,38 @@ static EMBEDDED: &Embedded = &[
     ("fi", "", include_str!("i18n/fi.tsv")),
     ("tr", "", include_str!("i18n/tr.tsv")),
     ("ca", "", include_str!("i18n/ca.tsv")),
+    ("ar", "", include_str!("i18n/ar.tsv")),
 ];
 
 /// The codes of [`EMBEDDED`] the interface offers. Browsers cannot use the native installed-font
 /// fallback, so on the web a language whose text would be missing-glyph boxes (Gujarati without a
-/// bundled Gujarati face) is not offered, including when restoring a preference.
+/// Gujarati face, see [`has_gujarati_face`]) is not offered, including when restoring a preference.
+/// Arabic is kept unavailable to users until the shared catalog in `storytold/craft-i18n` is consumed.
 fn offered_codes(web: bool, gujarati_font: bool) -> Vec<&'static str> {
-    EMBEDDED.iter().map(|(code, ..)| *code).filter(|code| *code != "gu" || !web || gujarati_font).collect()
+    EMBEDDED.iter().map(|(code, ..)| *code).filter(|code| *code != "ar" && (*code != "gu" || !web || gujarati_font)).collect()
+}
+
+/// Whether the interface has a Gujarati face: an embedded craft-fonts face, or on the web a face
+/// the interface font stack serves (`SERVED_FONTS`, the `startup` and `demand` lines of
+/// `crates/text/web-fonts.txt`) and fetches when Gujarati text needs it.
+fn has_gujarati_face() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    let served = vectorcraft_text::SERVED_FONTS.iter().map(|f| f.scripts);
+    #[cfg(not(target_arch = "wasm32"))]
+    let served = std::iter::empty();
+    has_gujarati_face_in(vectorcraft_text::CRAFT_FONTS, served)
+}
+
+/// [`has_gujarati_face`] for the given embedded faces and the scripts of each served face.
+fn has_gujarati_face_in<'a>(embedded: &[vectorcraft_text::EmbeddedFace], mut served: impl Iterator<Item = &'a [&'a str]>) -> bool {
+    embedded.iter().any(|f| f.has_script("Gujr")) || served.any(|scripts| scripts.contains(&"Gujr"))
 }
 
 /// The one catalog set of the process, built on first use.
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let offered = offered_codes(cfg!(target_arch = "wasm32"), vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Gujr")));
+        let offered = offered_codes(cfg!(target_arch = "wasm32"), has_gujarati_face());
         let (i18n, problems) = I18n::new(EMBEDDED, &offered);
         for problem in problems {
             log::warn!("vectorcraft: interface language catalog: {problem}");
@@ -141,7 +159,7 @@ impl LangExt for Lang {
     }
 
     fn complete_menus(self) -> bool {
-        self != Lang::EN
+        self != Lang::EN && self.code() != "ar"
     }
 
     fn from_code(code: &str) -> Option<Lang> {

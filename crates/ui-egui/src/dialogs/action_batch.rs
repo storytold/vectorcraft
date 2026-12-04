@@ -5,7 +5,9 @@
 //! `datasets`), `datasetFileNaming`, `folder`, `includeSubdirs`, `destination` (`none`,
 //! `saveAndClose` or `folder`), `destinationFolder`, `overrideOpen`, `overrideSave`,
 //! `overrideExport` and `stopOnError`. OK plays the action; a source or destination folder left
-//! empty, or Data Sets without a document, is an error and the dialog stays open.
+//! empty, or Data Sets without a document, is an error and the dialog stays open. After the batch
+//! the status bar gives the counts, and when a file or data set failed, a message lists each one
+//! with its error.
 
 use std::hash::Hash;
 use std::sync::Arc;
@@ -293,14 +295,63 @@ impl ActionDialog for BatchDialog {
             return Err("open a document with data sets".into());
         }
         let result = app.replay("action.batch", params(&fields, &a.name, commands))?;
-        let count = result["count"].as_u64().unwrap_or(0);
-        let failed = result["failed"].as_u64().unwrap_or(0);
-        if failed > 0 {
-            app.status(format!("Batch: {count} processed, {failed} failed"));
-        } else {
-            app.status(format!("Batch: {count} processed"));
-        }
+        report(app, &result);
         Ok(())
+    }
+}
+
+/// How many failed files or data sets the message after a batch lists; the rest are counted.
+const LISTED_FAILURES: usize = 10;
+
+/// How many characters of a failed file's or data set's error the message shows; a longer error
+/// ends in "…".
+const ERROR_CHARS: usize = 300;
+
+/// Says in the status bar how many files or data sets the batch `result` processed and how many
+/// failed. When any failed, a message lists each failed one with its error ([`failure_lines`]).
+fn report(app: &mut VectorcraftApp, result: &Value) {
+    let count = result["count"].as_u64().unwrap_or(0);
+    let failed = result["failed"].as_u64().unwrap_or(0);
+    if failed == 0 {
+        app.status(format!("Batch: {count} processed"));
+        return;
+    }
+    let summary = format!("Batch: {count} processed, {failed} failed");
+    app.status(summary.clone());
+    super::confirm::tell(app, &crate::i18n::msg(&summary), &failure_lines(result).join("\n"));
+}
+
+/// One line for each failed file or data set of the batch `result`, in the order the batch ran
+/// them: its path or data set name, as it is, and its error in the interface language. The first
+/// [`LISTED_FAILURES`] are listed and a line counts the rest; a line says when Stop on Errors
+/// ended the batch.
+fn failure_lines(result: &Value) -> Vec<String> {
+    let failures: Vec<(&str, &str)> = result["processed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let error = row["error"].as_str()?;
+            Some((row["path"].as_str().or_else(|| row["dataset"].as_str()).unwrap_or_default(), error))
+        })
+        .collect();
+    let mut lines: Vec<String> =
+        failures.iter().take(LISTED_FAILURES).map(|(source, error)| format!("{source}: {}", shortened(&crate::i18n::msg(error)))).collect();
+    let more = failures.len().saturating_sub(LISTED_FAILURES);
+    if more > 0 {
+        lines.push(crate::i18n::tn(more as u64, "and {n} more", "and {n} more"));
+    }
+    if result["stopped"] == true {
+        lines.push(crate::i18n::t("Stop on Errors ended the batch at this error.").to_owned());
+    }
+    lines
+}
+
+/// `text` cut to [`ERROR_CHARS`] characters, with "…" at the end when it was cut.
+fn shortened(text: &str) -> String {
+    match text.char_indices().nth(ERROR_CHARS) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_owned(),
     }
 }
 
@@ -533,6 +584,116 @@ mod tests {
         let app = panel.app();
         assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), 1);
         assert!(!app.session.replaying());
+    }
+
+    /// Runs the action "Draw" as a batch from the dialog with `fields`, pressing OK in a panel, and
+    /// gives the panel after the frames that close the dialog and show what follows it.
+    fn batch_in_panel(app: VectorcraftApp, fields: &[(&str, Value)]) -> Panel {
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        open(&mut panel.app(), 0, 0).unwrap();
+        set_fields(&panel.app(), fields);
+        panel.frame();
+        panel.click("OK");
+        for _ in 0..4 {
+            panel.frame();
+        }
+        assert!(!panel.app().dialogs().unwrap().with(|host| host.is_open::<BatchDialog>()));
+        panel
+    }
+
+    /// The message the batch left: its text and its lines, one for each failed source.
+    fn told(panel: &Panel) -> Option<(String, Vec<String>)> {
+        panel.app().told.0.last().map(|(message, detail)| (message.clone(), detail.lines().map(str::to_owned).collect()))
+    }
+
+    /// An app holding the action "Draw" with `steps` and a document with the data sets `names`.
+    fn with_data_sets(steps: Vec<ActionStep>, names: &[String]) -> VectorcraftApp {
+        let mut app = app_with(steps);
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        for name in names {
+            app.run("dataset.new", json!({"name": name})).unwrap();
+        }
+        app
+    }
+
+    /// A step that fails on every document: Align with nothing selected.
+    fn failing_align() -> ActionStep {
+        ActionStep::new("object.align", json!({}))
+    }
+
+    #[test]
+    fn a_file_that_fails_is_listed_with_its_error() {
+        let folder = std::env::temp_dir().join(format!("vc-ui-batch-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect x="10" y="10" width="40" height="30"/></svg>"#;
+        std::fs::write(folder.join("a.svg"), svg).unwrap();
+        std::fs::write(folder.join("b.svg"), "not an svg").unwrap();
+        let app = app_with(vec![ActionStep::new("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))]);
+        let fields = [("folder", json!(folder.to_string_lossy())), ("destination", json!("none")), ("stopOnError", json!(false))];
+        let panel = batch_in_panel(app, &fields);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(panel.app().ui.status, "Batch: 2 processed, 1 failed");
+        let (message, lines) = told(&panel).expect("a message lists the failed file");
+        assert_eq!(message, "Batch: 2 processed, 1 failed");
+        let bad = folder.join("b.svg").to_string_lossy().into_owned();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let error = lines[0].strip_prefix(&format!("{bad}: ")).unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(!error.is_empty() && !error.contains("action step"), "the open's own error: {lines:?}");
+        assert!(panel.texts().iter().any(|(text, _)| text.contains(&lines[0])), "the message shows the line");
+    }
+
+    #[test]
+    fn a_data_set_that_fails_is_listed_with_its_step_error() {
+        let names = ["Alpha".to_string(), "Beta".to_string()];
+        for (stop, listed) in [(false, vec!["Alpha", "Beta"]), (true, vec!["Alpha"])] {
+            let app = with_data_sets(vec![failing_align()], &names);
+            let panel = batch_in_panel(app, &[("source", json!("datasets")), ("destination", json!("none")), ("stopOnError", json!(stop))]);
+            let (message, lines) = told(&panel).expect("a message lists the failed data sets");
+            assert_eq!(message, format!("Batch: {} processed, {} failed", listed.len(), listed.len()));
+            for (line, name) in lines.iter().zip(&listed) {
+                assert!(line.starts_with(&format!("{name}: action step 1 (`object.align`) failed: ")), "{lines:?}");
+            }
+            let stopped = lines.last().is_some_and(|line| line == "Stop on Errors ended the batch at this error.");
+            assert_eq!(lines.len(), listed.len() + usize::from(stop), "{lines:?}");
+            assert_eq!(stopped, stop, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn many_failures_list_the_first_and_count_the_rest() {
+        let names: Vec<String> = (1..=25).map(|n| format!("Set {n}")).collect();
+        let app = with_data_sets(vec![failing_align()], &names);
+        let panel = batch_in_panel(app, &[("source", json!("datasets")), ("destination", json!("none")), ("stopOnError", json!(false))]);
+        let (message, lines) = told(&panel).expect("a message lists the failed data sets");
+        assert_eq!(message, "Batch: 25 processed, 25 failed");
+        assert_eq!(lines.len(), LISTED_FAILURES + 1, "{lines:?}");
+        for (line, name) in lines[..LISTED_FAILURES].iter().zip(&names) {
+            assert!(line.starts_with(&format!("{name}: action step 1")), "{lines:?}");
+        }
+        assert_eq!(lines[LISTED_FAILURES], "and 15 more");
+    }
+
+    #[test]
+    fn a_batch_without_failures_shows_only_the_counts() {
+        let step = ActionStep::new("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+        let app = with_data_sets(vec![step], &["Alpha".to_string()]);
+        let panel = batch_in_panel(app, &[("source", json!("datasets")), ("destination", json!("none"))]);
+        assert_eq!(panel.app().ui.status, "Batch: 1 processed");
+        assert!(told(&panel).is_none());
+        assert!(!panel.app().any_dialog_open());
+    }
+
+    #[test]
+    fn a_long_error_is_cut_short() {
+        let long = "é".repeat(ERROR_CHARS + 50);
+        let result = json!({
+            "processed": [{"path": "/in/a.svg", "error": long}, {"path": "/in/b.svg"}, {"dataset": "Alpha", "error": "short"}],
+            "count": 3, "failed": 2, "stopped": false,
+        });
+        let lines = failure_lines(&result);
+        assert_eq!(lines, [format!("/in/a.svg: {}…", "é".repeat(ERROR_CHARS)), "Alpha: short".to_string()]);
+        assert_eq!(shortened(&"é".repeat(ERROR_CHARS)), "é".repeat(ERROR_CHARS), "an error of the length is kept whole");
     }
 
     #[test]

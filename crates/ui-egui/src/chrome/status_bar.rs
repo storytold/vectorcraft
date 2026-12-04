@@ -771,6 +771,20 @@ fn date_time_now() -> (String, u64) {
 /// it are translated.
 pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     let status = app.ui.status.as_str();
+    if let Some((original, notice)) = &app.ui.status_plugin_event
+        && original == status
+    {
+        use vectorcraft_engine::plugin_events::Failure;
+        let text = match &notice.failure {
+            Some(Failure::Handler { error }) => crate::i18n::fmt(&crate::i18n::msg(Failure::HANDLER), &[("event", notice.event), ("error", error)]),
+            Some(Failure::EventsOff { count }) => {
+                let template = if *count == 1 { Failure::EVENTS_OFF_ONE } else { Failure::EVENTS_OFF_OTHER };
+                crate::i18n::fmt(&crate::i18n::msg(template), &[("n", &count.to_string())])
+            }
+            None => notice.text.clone(),
+        };
+        return format!("{}: {text}", notice.name);
+    }
     let is = |before: &str, kept: &str, after: &str| status.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) == Some(kept);
     if let Some((before, kept, after)) = app.session.script_authored_failure()
         && is(&before, kept, &after)

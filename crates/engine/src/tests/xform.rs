@@ -1367,6 +1367,7 @@ fn distort_refuses_corners_type_and_symbol_instances_cannot_follow() {
         let want = [(0.4, 0.0), (0.6, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| Point::new(b.x0 + u * b.width(), b.y0 + v * b.height()));
         s.execute("object.distort", &json!({ "corners": want.map(|p| [p.x, p.y]) })).unwrap();
         let got = drawn_corners(&s, id);
+        assert_eq!(got.len(), 4, "{got:?}");
         assert!(got.iter().zip(want).all(|(g, w)| g.distance(w) < 1e-3), "{got:?} against {want:?}");
     }
 }

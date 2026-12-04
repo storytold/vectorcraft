@@ -464,9 +464,10 @@ impl Gradient {
         self.repeats.clamp(1, MAX_REPEATS)
     }
     /// Does it paint something other than its end colors past the ends of its stops, or run its
-    /// stops more than once: a linear, radial, conic or diamond gradient that repeats or reflects?
+    /// stops more than once: a linear, radial, conic or diamond gradient with stops that repeats or
+    /// reflects? One without stops paints as one that pads.
     pub fn is_spread(&self) -> bool {
-        !self.spread.is_pad() && self.kind != GradientKind::Freeform
+        !self.spread.is_pad() && self.kind != GradientKind::Freeform && !self.stops.is_empty()
     }
     /// The spread and count as the gradient paints them: Pad and 1 for one that pads (whatever
     /// count it keeps) and for a freeform one, else its spread and [`Self::repeat_count`]. Equal

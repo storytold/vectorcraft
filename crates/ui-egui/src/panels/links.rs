@@ -1073,6 +1073,12 @@ fn groups(app: &VectorcraftApp) -> [Vec<(CommandRef, CommandState)>; 6] {
     let f = Facts::of(&cache.list, &selected);
     let o = &app.ui.links.options;
     let e = |id: &str, params: Value, a: Act, label: &str| entry(app, &f, id, params, a, label);
+    // View › Show Missing Links, also here: checked while the canvas marks them.
+    let marking = app.session.active().map(|st| st.show_missing_links);
+    let show_missing = (
+        CommandRef::with_params("view.showMissingLinks", json!({ "on": marking != Some(true) })),
+        CommandState::new().enabled(marking.is_some()).checked(marking == Some(true)).title(tl!("Show Missing Links")),
+    );
     [
         vec![
             e("ui.relinkDialog", json!({ "ids": f.all() }), Act::Relink, "Relink…"),
@@ -1097,6 +1103,7 @@ fn groups(app: &VectorcraftApp) -> [Vec<(CommandRef, CommandState)>; 6] {
             .chain([
                 option_entry("ui.links.linkInfo", Value::Null, o.info, "Show Link Info"),
                 option_entry("ui.links.dcs", Value::Null, o.dcs, "Show DCS Transparency Interactions"),
+                show_missing,
             ])
             .collect(),
     ]

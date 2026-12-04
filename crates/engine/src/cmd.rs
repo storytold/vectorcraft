@@ -448,6 +448,12 @@ pub(crate) fn index_by_id(specs: &[CommandSpec]) -> std::collections::HashMap<&'
 /// Runs command `spec`'s implementation with `p`. A plug-in command's runs the plug-in
 /// ([`plugin::run_command`]), which needs the command's id.
 pub(crate) fn run_spec(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result<Value> {
+    if matches!(spec.id, "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "path.create") {
+        return create::on_layer(s, p, spec.id, |s| (spec.run)(s, p));
+    }
+    if matches!(spec.id, "paint.setFill" | "paint.setStroke" | "stroke.set") {
+        return paint::object_only(s, p, spec.id, |s| (spec.run)(s, p));
+    }
     if plugin::is_command_id(spec.id) { plugin::run_command(s, spec.id, p) } else { (spec.run)(s, p) }
 }
 
@@ -679,8 +685,24 @@ pub fn matrix_param(p: &Value, key: &str) -> Option<Affine> {
 }
 /// A colour from `"#rrggbb"`, a colour key (`"cmyk 0 100 100 0"`, `"lab 55 60 40"`), `[r,g,b]` (0..1),
 /// `{"c":..,"m":..,"y":..,"k":..}` (percent when any component is above 1, else 0..1), `{"gray":..}` or `{"l":..,"a":..,"b":..}` (CIE Lab: L 0..100, a and b about
-/// −128..127). `None` for a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without the `#`).
+/// −128..127). `None` for a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without the `#`),
+/// and for a color with a component too large to store ([`color_is_finite`]).
 pub fn color_value(v: &Value) -> Option<Color> {
+    given_color(v).filter(color_is_finite)
+}
+
+/// Is every component of `c` finite? A number past `f32::MAX`, such as `{"c": 1e300}`, is stored
+/// as an infinity.
+pub fn color_is_finite(c: &Color) -> bool {
+    match *c {
+        Color::Rgb { r, g, b } | Color::Lab { l: r, a: g, b } => [r, g, b].iter().all(|x| x.is_finite()),
+        Color::Cmyk { c, m, y, k } => [c, m, y, k].iter().all(|x| x.is_finite()),
+        Color::Gray { k } => k.is_finite(),
+    }
+}
+
+/// The color `v` gives, as [`color_value`] reads it, with its components unchecked.
+fn given_color(v: &Value) -> Option<Color> {
     match v {
         Value::String(s) if hex_with_alpha(s) => None,
         // A hex, or a colour key ("cmyk 0 100 100 0", as Recolor Artwork lists colours).
@@ -948,6 +970,10 @@ pub use retype::{RetypeFound, RetypeRun, RetypeSearch};
 /// The saved Image Trace presets' revision and latest changes ([`crate::Session`] keeps them).
 pub(crate) use buildcmds::TracePresetChanges;
 
+/// Whether an object is an Image Trace object, the source image of one, or the seam fills group in
+/// one.
+pub(crate) use buildcmds::{TRACE_NAME, is_seam_fills, is_trace_group, is_trace_source};
+
 /// The shapes a group selected alone gives the Pathfinder panel.
 pub use pathops::shape_count;
 
@@ -986,7 +1012,8 @@ pub use variablecmds::{VariableSort, VariableSortKey, variable_order};
 
 /// Command ids kept only so older scripts keep working: `(alias, the command it duplicates)`.
 /// They run as before but the command palette leaves them out (it lists the command once).
-pub const ALIASES: &[(&str, &str)] = &[("object.convertDocumentColorMode", "file.documentColorMode")];
+pub const ALIASES: &[(&str, &str)] =
+    &[("object.convertDocumentColorMode", "file.documentColorMode"), ("addon.pathtools.bridge", "addon.pathtools.commonTangents")];
 
 /// Is `id` an [`ALIASES`] entry?
 pub fn is_alias(id: &str) -> bool {

@@ -14,15 +14,19 @@
 //! clipping) is approximated or left out, and each such loss comes back as a warning.
 //!
 //! [`import()`] reads a DXF drawing (ASCII or binary, any version) into a document: see [`import`].
+//! It reads a DWG drawing too, converted to DXF by [`dwg`].
 //! [`hpgl::import`] reads an HP-GL plotter file, and [`hpgl::export`] writes one: see [`hpgl`].
 //!
 //! - `aci`: the 256-colour index palette and the nearest index of a colour.
 //! - The ASCII file around those entities is written by `craft_dxf::drawing`.
 //! - `scene`: the document walk that turns objects into entities.
 //! - `import`: the reader, entities to art, blocks to symbols.
+//! - `dwg`: DWG drawings converted to DXF by craft-dwg, in a child process on desktop builds.
 //! - `hpgl`: the HP-GL reader, the pen's moves to paths, and the writer, paths to pen moves.
+#![doc(test(attr(deny(unsafe_code))))]
 
 mod aci;
+pub mod dwg;
 #[cfg(test)]
 mod expansion_test;
 pub mod hpgl;
@@ -33,6 +37,7 @@ use vectorcraft_doc::{Document, Unit};
 use vectorcraft_geom::Rect;
 
 pub use aci::{aci_rgb, nearest_aci};
+pub use dwg::is_dwg;
 pub use import::{DxfInfo, ImportOptions, Imported, import, info, is_dxf};
 
 /// How deep symbols, blocks and brush art may nest in one another (deeper art is left out).
