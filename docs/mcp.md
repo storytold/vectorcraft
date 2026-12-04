@@ -11809,7 +11809,8 @@ Placement first reuses an equal composite font with the same name (in any case) 
 Otherwise, a composite font whose name the document already uses (for a different composite font, a part of one, or a family its
 type or styles name) or that an installed font has, joins under a free name such as "Name 2", unless the document
 already has an equal definition under another name, which the placed art then uses; the placed art is renamed to
-match. Before either document changes, the placement fails and changes nothing with one of these errors: "a document
+match. When the placed art uses a composite font that its file defines, these checks run before either document
+changes, and the placement fails and changes nothing with one of these errors: "a document
 keeps at most 256 composite fonts" (when the placed art uses more than 256, the document has more than 256, or more
 than 256 remain after equal definitions are shared); "two incoming composite fonts are named `<name>`"; "`<name>` is
 the name of an installed font"; "the composite fonts in the placed art and document cannot stand together"; "no free
