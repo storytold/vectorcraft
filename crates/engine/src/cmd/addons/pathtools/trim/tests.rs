@@ -824,3 +824,261 @@ fn a_line_ending_on_a_curve_that_was_cut_still_divides_it_there() {
         }
     }
 }
+
+// Joining after a trim, preferring selected paths and selecting what is left.
+
+/// A + of two lines crossing at (100, 100): `h` across from x = 0 to 200, `v` down from y = 0 to 200.
+fn plus(s: &mut Session) -> (NodeId, NodeId) {
+    let h = line(s, &[(0.0, 100.0), (200.0, 100.0)], false);
+    let v = line(s, &[(100.0, 0.0), (100.0, 200.0)], false);
+    (h, v)
+}
+
+fn anchors(s: &Session, id: NodeId) -> Vec<Point> {
+    path(s, id).subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect()
+}
+
+/// Whether the path's only subpath is open and runs through the points, one way or the other.
+fn runs_through(s: &Session, id: NodeId, pts: &[(f64, f64)]) -> bool {
+    let p = path(s, id);
+    if p.subpaths.len() != 1 || p.subpaths[0].closed {
+        return false;
+    }
+    let got = anchors(s, id);
+    let fits = |order: &mut dyn Iterator<Item = &(f64, f64)>| got.len() == pts.len() && got.iter().zip(order).all(|(g, (x, y))| near(*g, *x, *y));
+    fits(&mut pts.iter()) || fits(&mut pts.iter().rev())
+}
+
+#[test]
+fn a_new_end_joins_an_end_already_there_and_that_path_keeps_its_place() {
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    // The right arm goes: h now ends at the crossing, where v runs on, so nothing joins.
+    let r = s.execute(TRIM, &json!({"at": [150, 100], "join": true})).unwrap();
+    assert_eq!(r["joined"], json!(0), "{r}");
+    // The top arm goes: v's new end lies on h's end, so they become one corner path, h's.
+    let n = steps(&s);
+    let r = s.execute(TRIM, &json!({"at": [100, 50], "join": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    assert!(exists(&s, h) && !exists(&s, v), "the path that was there keeps its id");
+    assert!(runs_through(&s, h, &[(0.0, 100.0), (100.0, 100.0), (100.0, 200.0)]), "{:?}", anchors(&s, h));
+    assert_eq!(ids(&r), vec![h]);
+    assert_eq!(steps(&s), n + 1, "the trim and the join are one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(exists(&s, h) && exists(&s, v));
+}
+
+#[test]
+fn without_join_the_ends_stay_apart() {
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+    let r = s.execute(TRIM, &json!({"at": [100, 50]})).unwrap();
+    assert!(r.get("joined").is_none(), "{r}");
+    assert!(exists(&s, h) && exists(&s, v));
+}
+
+#[test]
+fn one_pick_that_takes_two_arms_joins_the_two_that_are_left() {
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    // A line across the right arm and the top arm, missing the crossing.
+    let r = s.execute(TRIM, &json!({"points": [[150, 120], [150, 80], [120, 50], [80, 50]], "join": true})).unwrap();
+    assert_eq!(r["removed"], json!(2), "{r}");
+    assert_eq!(r["joined"], json!(1), "{r}");
+    let left: Vec<NodeId> = [h, v].into_iter().filter(|i| exists(&s, *i)).collect();
+    assert_eq!(left.len(), 1, "two new ends joined into one path");
+    assert!(runs_through(&s, left[0], &[(0.0, 100.0), (100.0, 100.0), (100.0, 200.0)]), "{:?}", anchors(&s, left[0]));
+    assert_eq!(left[0], h, "of two new ends, the lower path keeps its look");
+}
+
+#[test]
+fn same_layer_and_same_style_keep_ends_apart() {
+    // On different layers: no join by default, a join with sameLayer off.
+    for same_layer in [true, false] {
+        let mut s = session();
+        let h = line(&mut s, &[(0.0, 100.0), (200.0, 100.0)], false);
+        s.execute("layer.new", &json!({})).unwrap();
+        let v = line(&mut s, &[(100.0, 0.0), (100.0, 200.0)], false);
+        {
+            let d = &s.doc().unwrap().doc;
+            assert_ne!(d.layer_of(h), d.layer_of(v), "the test needs two layers");
+        }
+        s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+        let r = s.execute(TRIM, &json!({"at": [100, 50], "join": {"sameLayer": same_layer}})).unwrap();
+        assert_eq!(r["joined"], json!(if same_layer { 0 } else { 1 }), "sameLayer {same_layer}: {r}");
+    }
+    // Looking different: a join unless sameStyle is on.
+    for same_style in [true, false] {
+        let mut s = session();
+        let (h, v) = plus(&mut s);
+        s.edit("look", |d, _| {
+            d.node_mut(v).unwrap().opacity = 0.5;
+            Ok(())
+        })
+        .unwrap();
+        s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+        let r = s.execute(TRIM, &json!({"at": [100, 50], "join": {"sameStyle": same_style}})).unwrap();
+        assert_eq!(r["joined"], json!(if same_style { 0 } else { 1 }), "sameStyle {same_style}: {r}");
+        assert!(exists(&s, h));
+    }
+}
+
+#[test]
+fn the_two_ends_of_one_path_close_it() {
+    let mut s = session();
+    // A bow-tie crossing itself at (100, 100): a left loop and a right loop.
+    let p = line(&mut s, &[(0.0, 0.0), (200.0, 200.0), (200.0, 0.0), (0.0, 200.0)], true);
+    let r = s.execute(TRIM, &json!({"at": [200, 100], "join": true})).unwrap();
+    assert_eq!(r["removed"], json!(1), "{r}");
+    assert_eq!(r["joined"], json!(1), "{r}");
+    // The left loop is left, its two ends at the crossing joined: closed again.
+    let pd = path(&s, p);
+    assert_eq!(pd.subpaths.len(), 1, "{pd:?}");
+    assert!(pd.subpaths[0].closed, "{pd:?}");
+    assert!(anchors(&s, p).iter().all(|q| q.x <= 100.0 + 1e-6), "only the left loop is left: {:?}", anchors(&s, p));
+}
+
+#[test]
+fn prefer_selected_trims_only_the_selected_paths_the_pick_reaches() {
+    let mut s = session();
+    let a = line(&mut s, &[(0.0, 100.0), (300.0, 100.0)], false);
+    let b = line(&mut s, &[(0.0, 200.0), (300.0, 200.0)], false);
+    let _u1 = line(&mut s, &[(100.0, 0.0), (100.0, 300.0)], false);
+    let _u2 = line(&mut s, &[(200.0, 0.0), (200.0, 300.0)], false);
+    s.edit("select", |_, sel| {
+        sel.set([a]);
+        Ok(())
+    })
+    .unwrap();
+    // A line down through the middle stretches of both a and b.
+    let pick = json!({"points": [[150, 50], [150, 250]], "preferSelected": true});
+    let r = s.execute(TRIM, &pick).unwrap();
+    assert_eq!(r["removed"], json!(1), "only the selected path is trimmed: {r}");
+    assert_eq!(path(&s, b).subpaths[0].anchors.len(), 2, "b is untouched");
+    assert!(!runs_through(&s, a, &[(0.0, 100.0), (300.0, 100.0)]), "a lost its middle");
+    // With nothing selected both are trimmed.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let r = s.execute(TRIM, &pick).unwrap();
+    assert_eq!(r["removed"], json!(2), "{r}");
+}
+
+#[test]
+fn select_result_selects_what_is_left() {
+    let mut s = session();
+    let (h, v1, _v2) = across_and_uprights(&mut s);
+    s.edit("select", |_, sel| {
+        sel.set([v1]);
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(TRIM, &json!({"at": [150, 100], "selectResult": true})).unwrap();
+    let made = ids(&r);
+    let sel: Vec<NodeId> = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(sel, made, "the pieces replace what was selected");
+    assert!(sel.contains(&h) && !sel.contains(&v1));
+}
+
+/// The width profile of the path's first stroke.
+fn profile(s: &Session, id: NodeId) -> vectorcraft_doc::WidthProfile {
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    n.appearance
+        .items
+        .iter()
+        .find_map(|i| match i {
+            vectorcraft_doc::AppearanceItem::Stroke(st) => st.profile.clone(),
+            vectorcraft_doc::AppearanceItem::Fill(_) => None,
+        })
+        .expect("a stroke with a profile")
+}
+
+fn with_profile(s: &mut Session, id: NodeId, name: &str) {
+    s.execute("stroke.set", &json!({"id": id.0, "profile": name})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+}
+
+#[test]
+fn split_profiles_give_each_piece_the_widths_it_had_there() {
+    let widths_at_the_cut = |split: bool| {
+        let mut s = session();
+        let (h, ..) = across_and_uprights(&mut s);
+        // Full width at x = 0, none at x = 300.
+        with_profile(&mut s, h, "taperEnd");
+        let r = s.execute(TRIM, &json!({"at": [150, 100], "splitProfiles": split})).unwrap();
+        let [left, right] = ids(&r)[..] else { panic!("{r}") };
+        let (left, right) = if ends(&s, left).0.x < ends(&s, right).0.x { (left, right) } else { (right, left) };
+        (profile(&s, left).at(1.0).0, profile(&s, right).at(0.0).0)
+    };
+    let (fitted, _) = widths_at_the_cut(false);
+    let (left, right) = widths_at_the_cut(true);
+    assert!(fitted < 0.1, "without splitting the left piece tapers to nothing: {fitted}");
+    assert!(left > 0.5 && right < left && right > 0.2, "split: as wide as the path was at x = 100 and x = 200: {left} {right}");
+}
+
+#[test]
+fn welded_profiles_run_one_after_the_other() {
+    let widths = |weld: bool| {
+        let mut s = session();
+        let (h, _) = plus(&mut s);
+        // None at x = 0, full width at the crossing once the right arm is gone; the upright is plain.
+        with_profile(&mut s, h, "taperStart");
+        s.execute(TRIM, &json!({"at": [150, 100], "splitProfiles": true})).unwrap();
+        let r = s.execute(TRIM, &json!({"at": [100, 50], "join": true, "weldProfiles": weld})).unwrap();
+        assert_eq!(r["joined"], json!(1), "{r}");
+        let p = profile(&s, h);
+        // The joined path runs from x = 0 to the crossing, then down: halves of equal length.
+        let from_start = ends(&s, h).0.x < 1.0;
+        let at = |u: f64| p.at(if from_start { u } else { 1.0 - u }).0;
+        (at(0.25), at(0.75))
+    };
+    let (_, stretched) = widths(false);
+    let (first, second) = widths(true);
+    assert!(stretched < 0.9, "one profile stretched over both: still tapering past the corner: {stretched}");
+    assert!(first < 0.7 && second > 0.95, "welded: the taper, then the upright's plain width: {first} {second}");
+}
+
+/// A pick that leaves only a middle stretch whose two new ends each lie on the end of another path:
+/// both join, though the first join carries the second new end onto the path it joined.
+#[test]
+fn both_new_ends_of_a_piece_join_the_paths_at_them() {
+    let mut s = session();
+    let h = line(&mut s, &[(0.0, 100.0), (300.0, 100.0)], false);
+    let left = line(&mut s, &[(100.0, 0.0), (100.0, 100.0)], false);
+    let right = line(&mut s, &[(200.0, 0.0), (200.0, 100.0)], false);
+    let r = s.execute(TRIM, &json!({"points": [[50, 80], [50, 120], [250, 120], [250, 80]], "join": true})).unwrap();
+    assert_eq!(r["joined"], json!(2), "{r}");
+    let kept: Vec<NodeId> = [h, left, right].into_iter().filter(|id| exists(&s, *id)).collect();
+    let [one] = kept.as_slice() else { panic!("one path left: {kept:?}") };
+    assert!(runs_through(&s, *one, &[(100.0, 0.0), (100.0, 100.0), (200.0, 100.0), (200.0, 0.0)]), "{:?}", anchors(&s, *one));
+}
+
+/// A selected path's piece joined into a path that wasn't selected: the joined path is selected.
+#[test]
+fn a_path_that_takes_in_a_selected_piece_is_selected() {
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+    s.execute("select.set", &json!({"ids": [v.0]})).unwrap();
+    let r = s.execute(TRIM, &json!({"at": [100, 50], "join": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    assert!(exists(&s, h) && !exists(&s, v));
+    assert_eq!(s.doc().unwrap().selection.objects, [h]);
+}
+
+/// Welding profiles into a path without one: the joined path takes a profile, plain on its side
+/// and the piece's own on the piece's.
+#[test]
+fn a_profile_welded_into_a_plain_path_carries_on() {
+    let mut s = session();
+    let (h, v) = plus(&mut s);
+    with_profile(&mut s, v, "taperEnd");
+    s.execute(TRIM, &json!({"at": [150, 100]})).unwrap();
+    let r = s.execute(TRIM, &json!({"at": [100, 50], "join": true, "weldProfiles": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    let p = profile(&s, h);
+    // From x = 0 along h, then down the upright to its tapered end.
+    let from_start = ends(&s, h).0.x < 1.0;
+    let at = |u: f64| p.at(if from_start { u } else { 1.0 - u }).0;
+    assert!(at(0.25) > 0.95 && at(1.0) < at(0.25), "plain, then the taper: {} {}", at(0.25), at(1.0));
+}

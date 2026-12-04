@@ -83,6 +83,7 @@ pub const TOOL_GROUPS: &[&[ToolInfo]] = &[
         // Path Precision Tools' Trim at Crossings Tool, kept out of `addons::PATH_TOOLS` so that
         // `all_tools` lists it once.
         t(crate::addons::trim::ID, "Trim at Crossings Tool", None, "dc-pf-trim"),
+        t(crate::addons::swipe_trim::ID, "Trim Tool", Some("Shift+2"), "dc-swipe-trim"),
         t("mirrorCut", "Mirror & Cut Tool", None, "tool-mirror-cut"),
         t("lineCut", "Line Cut Tool", None, "tool-line-cut"),
         t("rectCut", "Rectangle Cut Tool", None, "tool-rect-cut"),

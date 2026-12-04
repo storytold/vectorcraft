@@ -32,7 +32,7 @@ use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_geom::Point;
 use vectorcraft_tools::addons::tangent_circle as tangent_circle_tool;
-use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, parametric_shape, slide_anchor, trim};
+use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, parametric_shape, slide_anchor, swipe_trim, trim};
 
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::open_held;
@@ -135,6 +135,7 @@ pub fn menu() -> Vec<Node> {
         cp("Shared Edge Merge Tool", shared_edge::COMMAND, json!({})),
         tool("Tangent Circle Tool", tangent_circle_tool::ID),
         tool("Trim at Crossings Tool", trim::ID),
+        tool("Trim Tool", swipe_trim::ID),
         Sep,
         cp("Anchor Inspector", "window.panel", json!({ "panel": ID })),
         cp("Parametric Shape", "window.panel", json!({ "panel": shape::ID })),
@@ -295,7 +296,7 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Tools whose options the dialog edits.
 pub fn has_options(tool: &str) -> bool {
-    [anchor_eraser::ID, extend_path::ID, tangent_circle_tool::ID].contains(&tool)
+    [anchor_eraser::ID, extend_path::ID, tangent_circle_tool::ID, swipe_trim::ID].contains(&tool)
 }
 
 /// The dialog's values from a tool's options object.
@@ -321,6 +322,23 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
     if tool == extend_path::ID {
         let modes = EXTEND_MODES.iter().map(|(value, label)| ((*value).to_owned(), tl!(*label).into())).collect();
         return vec![Param::new("mode", tl!("Mode"), ParamKind::choice(modes, Some("straight".into())))];
+    }
+    if tool == swipe_trim::ID {
+        let colors = swipe_trim::COLOURS.iter().zip(TRIM_TRAIL_COLORS).map(|((id, _), label)| ((*id).to_owned(), tl!(label).into())).collect();
+        let joining = || [FieldValue::Bool(true)];
+        return vec![
+            Param::new("color", tl!("Trail Color"), ParamKind::choice(colors, Some(swipe_trim::COLOURS[0].0.into()))),
+            Param::new("preferSelected", tl!("If the Drag Hits Selected Paths, Trim Only Those"), ParamKind::bool(true)),
+            Param::new("join", tl!("Join Cut Ends to Touching Ends"), ParamKind::bool(true)),
+            Param::new("sameLayer", tl!("Only Paths on the Same Layer"), ParamKind::bool(true)).under_row("join").enabled_when_in("join", joining()),
+            Param::new("sameStyle", tl!("Only Paths with the Same Style"), ParamKind::bool(false))
+                .under_row("join")
+                .enabled_when_in("join", joining()),
+            Param::new("splitProfiles", tl!("Split Width Profiles Between Pieces"), ParamKind::bool(true)),
+            Param::new("weldProfiles", tl!("Joined Paths Keep Both Width Profiles"), ParamKind::bool(true))
+                .under_row("join")
+                .enabled_when_in("join", joining()),
+        ];
     }
     if tool == tangent_circle_tool::ID {
         let (lo, hi) = tangent_circle_tool::RADIUS_RANGE;
@@ -348,6 +366,9 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
         Param::new("pressure", tl!("Pressure"), ParamKind::bool(false)),
     ]
 }
+
+/// The labels of the Trim Tool's trail colors ([`swipe_trim::COLOURS`]), in its order.
+const TRIM_TRAIL_COLORS: [&str; 6] = ["Blue", "Red", "Magenta", "Green", "Cyan", "Black"];
 
 /// The labels of the Tangent Circle tool's colors ([`tangent_circle_tool::COLORS`]), in its order.
 const TANGENT_CIRCLE_COLORS: [&str; 6] = ["Red", "Blue", "Magenta", "Green", "Black", "Gray"];
