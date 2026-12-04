@@ -1700,6 +1700,36 @@ fn every_number_and_length_field_is_named() {
     }
 }
 
+/// Opens the dialog of `command` and checks its params text against the last dialog `ui.inspect` lists: the text says
+/// the dialog's key is null, and names `fields`, each of which the dialog lists.
+fn assert_params_text_matches_ui_inspect(command: &str, fields: &[&str]) {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == command).expect("registered").3;
+    let (mut app, _) = app();
+    app.run(command, json!({})).unwrap();
+    pump(&mut app);
+    let ui = crate::control::inspect(&app, &ctx(&app));
+    let entry = ui["dialogs"].as_array().and_then(|d| d.last()).cloned().expect("a dialog");
+    assert_eq!(entry.get("key"), Some(&Value::Null), "{command}: {entry}");
+    assert!(doc.contains("with key null"), "{command} opens a dialog with key null, which its params text does not say");
+    for field in fields {
+        assert!(entry["fields"].get(field).is_some(), "{command}: ui.inspect does not list `{field}`");
+        assert!(doc.contains(&format!("`{field}`")), "{command}: its params text does not name `{field}`");
+    }
+}
+
+/// `file.print` opens the Print dialog, which `ui.inspect` lists with key null and the fields its params text names.
+#[test]
+fn print_params_text_matches_what_ui_inspect_lists() {
+    assert_params_text_matches_ui_inspect("file.print", &["preset", "printer", "section", "sheet"]);
+}
+
+/// `ui.printPresetDialog` opens the preset editor, which `ui.inspect` lists with key null and the fields its params
+/// text names.
+#[test]
+fn preset_editor_params_text_matches_what_ui_inspect_lists() {
+    assert_params_text_matches_ui_inspect("ui.printPresetDialog", &["name"]);
+}
+
 /// Leaving an ink's Frequency or Angle on text that is not a number cancels the typing, and the ink goes back to the
 /// value it had before it.
 #[test]
