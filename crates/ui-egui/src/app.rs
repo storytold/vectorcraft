@@ -806,8 +806,8 @@ impl VectorcraftApp {
                 crate::place::window_files(app, ui);
             });
         // The shell shows the window's dialogs under these words. Temporary: removed once the craft-libs pin includes
-        // storytold/craft-libs#4891 (`dialogs::print::title_words`).
-        let words = dialogs::print::title_words(self).map(WordsOverride::Overlay);
+        // storytold/craft-libs#4891 and #5291 (`dialogs::shell_words`).
+        let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {

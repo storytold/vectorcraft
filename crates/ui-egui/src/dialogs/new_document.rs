@@ -35,7 +35,7 @@ use craft::ui::patterns::form_dialogs::{
 use craft::ui::patterns::presets::{GroupPath, NamedPresetEvent, PresetLibrary};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
-use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind};
+use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind, WordRows};
 use craft::ui::sections::Section;
 use craft::ui::style::TypeRole;
 use craft::ui::text::{LinkMode, LinkedWords, NumberField, follow_equal, link_toggle};
@@ -704,6 +704,14 @@ fn offered(app: &VectorcraftApp) -> VcNewDocument {
         turn: None,
         entry_units: None,
     })
+}
+
+/// The words that name New Document's name field "Document Name" while the dialog is open, for the window's shell to
+/// show its dialogs under. The framework names the field "Name". Temporary: this is removed once the craft-libs pin
+/// includes storytold/craft-libs#5291, which names the field and gives Save Document Preset its save icon.
+pub(crate) fn name_words(app: &VectorcraftApp) -> Option<WordRows> {
+    let open = app.dialogs()?.with(|host| host.is_open::<HostedNewDocument<VcNewDocument>>());
+    open.then(|| WordRows::new().row(craft::i18n::Word::keyed("newDocument.name", "Name"), tl!("Document Name")))
 }
 
 /// Open New Document on the most recent settings (or Letter), named after the next untitled
@@ -1748,6 +1756,16 @@ mod tests {
     /// The bounds of the node named `name` in `role`.
     fn node(nodes: &[(egui::accesskit::Role, String, egui::accesskit::Rect)], name: &str, role: egui::accesskit::Role) -> egui::accesskit::Rect {
         nodes.iter().find(|(r, n, _)| *r == role && n == name).map(|(_, _, b)| *b).unwrap_or_else(|| panic!("no {role:?} {name}"))
+    }
+
+    /// The name field is named Document Name; before, screen readers read it as plain Name.
+    #[test]
+    fn new_document_names_its_name_field_document_name() {
+        use egui::accesskit::Role;
+        let nodes = dialog_nodes(1280.0, 900.0);
+        let field = |name: &str| nodes.iter().any(|(role, label, _)| *role == Role::TextInput && label == name);
+        assert!(field("Document Name"), "a text field named Document Name");
+        assert!(!field("Name"), "no text field named plain Name");
     }
 
     /// Every Preset Details label stands above its field, at the field's left edge; before, Width, Height,
