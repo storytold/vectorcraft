@@ -97,6 +97,9 @@ impl VectorcraftApp {
             crate::plugin_runs::show_notice(self, id, r);
         }
         placing::settle_swatch_paste(self);
+        for (uid, from, to) in self.session.take_swatch_renames() {
+            dialogs::gradient_stop::follow_swatch_rename(self, uid, &from, &to);
+        }
         result
     }
 

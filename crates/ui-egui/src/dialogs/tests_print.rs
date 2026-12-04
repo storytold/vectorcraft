@@ -143,6 +143,42 @@ fn pages(pdf: &[u8]) -> usize {
     vectorcraft_pdf::info(pdf, None).unwrap().pages.len()
 }
 
+/// The texts the whole window paints, with where each is drawn, once the open dialog has faded in (each frame is a
+/// quarter second on).
+fn window_texts(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
+    let ctx = ctx(app);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+    let mut texts = vec![];
+    for k in 0..4 {
+        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(k) * 0.25), ..Default::default() };
+        let out = crate::testing::app_frame(app, &ctx, raw);
+        texts = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.galley.rect.translate(t.pos.to_vec2())))
+            .collect();
+    }
+    texts
+}
+
+#[test]
+fn the_print_dialog_is_titled_print_and_the_preset_editor_keeps_its_title() {
+    let (mut printing, _) = app();
+    printing.run("file.print", json!({})).unwrap();
+    let texts = window_texts(&mut printing);
+    let painted = |texts: &[(String, egui::Rect)], text: &str| texts.iter().filter(|(t, _)| t == text).map(|(_, r)| *r).collect::<Vec<_>>();
+    assert!(painted(&texts, "Print Settings").is_empty(), "the Print dialog is not titled Print Settings: {texts:?}");
+    let preset_row = painted(&texts, "Print Preset");
+    let preset_row = preset_row.first().expect("the Print Preset row is shown");
+    // The title sits above the dialog's first row; the Print button sits below it.
+    assert!(painted(&texts, "Print").iter().any(|title| title.bottom() <= preset_row.top()), "the dialog is titled Print: {texts:?}");
+
+    // The preset editor keeps the framework's title.
+    let (mut editing, _) = app();
+    editing.run("ui.printPresetDialog", json!({"preset": vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET})).unwrap();
+    let texts = window_texts(&mut editing);
+    assert!(!painted(&texts, "Print Settings").is_empty(), "the preset editor is titled Print Settings: {texts:?}");
+}
+
 #[test]
 fn print_sends_every_page_to_the_chosen_printer_and_keeps_the_settings() {
     let (mut app, jobs) = app();
@@ -814,7 +850,7 @@ fn the_job_asks_the_queue_for_the_driver_paper_chosen() {
     // Without the dialog, the keyword is given as `paper`, and anything else is refused before printing.
     app.run("file.print", json!({"printer": "Card", "paper": "iso_a4_210x297mm"})).unwrap();
     assert_eq!(sent.borrow().last().cloned().flatten().as_deref(), Some("iso_a4_210x297mm"));
-    for bad in [json!("US Letter"), json!(""), json!("a=b"), json!("Letter,Tray1"), json!("Let'ter"), json!("Let\\ter"), json!(4)] {
+    for bad in [json!("US Letter"), json!(""), json!("a=b"), json!("Letter,Tray1"), json!("Let'ter"), json!("Let\\ter"), json!(4), json!(null)] {
         assert!(app.run("file.print", json!({"printer": "Card", "paper": bad})).is_err(), "{bad}");
     }
     assert!(app.run("file.print", json!({"toFile": true, "paper": "Letter"})).is_err());
@@ -941,6 +977,70 @@ fn windows_forms_stay_selected_when_queue_enumeration_order_changes() {
             assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(paper.width), Some(paper.height)), "{f}");
         }
     }
+}
+
+/// Single lists one paper named Custom; Double lists Custom at that size and at another.
+struct SharedNameForms;
+
+impl PrintService for SharedNameForms {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Single").is_default(true), Printer::new("Double"), Printer::new("Sideways")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(Jobs::default()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        let out = if printer == "Double" {
+            "256\tCustom\t400\t600\n256\tCustom\t500\t700\n1\tLetter\t850\t1100\n1\tLetter\t1100\t850\n"
+        } else if printer == "Sideways" {
+            "1\tLetter\t1100\t850\n"
+        } else {
+            "256\tCustom\t400\t600\n1\tLetter\t850\t1100\n"
+        };
+        Papers::Ready(crate::print::windows_papers(out))
+    }
+}
+
+#[test]
+fn a_windows_paper_stays_chosen_when_another_printer_lists_its_name_at_more_sizes() {
+    let services = Services { print: Some(Box::new(SharedNameForms)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Custom"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:Custom\t400x600", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(288.0), Some(432.0)), "{f}");
+    set(&mut app, "printer", json!("Single"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:Custom", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(288.0), Some(432.0)), "{f}");
+    // Double's upright Letter is Single's only Letter, which the Size list offers as the built-in Letter.
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Letter\t850x1100"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Single"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "letter", "{f}");
+    // Sideways lists the same sideways Letter under a different key. It becomes custom at 792 x 612 points.
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Letter\t1100x850"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Sideways"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "custom", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(792.0), Some(612.0)), "{f}");
 }
 
 #[test]
@@ -1571,6 +1671,47 @@ fn every_number_and_length_field_is_named() {
         for name in expected {
             assert!(names.iter().any(|n| n == name), "{section}: {name} in {names:?}");
         }
+    }
+}
+
+/// Leaving an ink's Frequency or Angle on text that is not a number cancels the typing, and the ink goes back to the
+/// value it had before it.
+#[test]
+fn a_canceled_ink_frequency_or_angle_restores_the_ink() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, _) = app();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1600.0, 1200.0));
+    panel.app().run("swatch.new", json!({"name": "Gold", "color": {"model": "cmyk", "c": 0, "m": 0.2, "y": 0.8, "k": 0.1}, "spot": true})).unwrap();
+    panel.app().run("file.print", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "section", json!("Output"));
+    set(&mut panel.app(), "output.mode", json!("separations"));
+    panel.frame();
+    let inks = |panel: &Panel| fields(&panel.app())["output"]["inks"].clone();
+    for (name, typed) in [("Frequency Gold", "60"), ("Angle Gold", "45")] {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(typed);
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+    }
+    let before = inks(&panel);
+    assert_eq!((before[0]["frequency"].as_f64(), before[0]["angle"].as_f64()), (Some(60.0), Some(45.0)));
+    for name in ["Frequency Gold", "Angle Gold"] {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+        assert_ne!(inks(&panel), before, "typing into {name} proposes a value");
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(inks(&panel), before, "leaving {name} on text that is not a number restores the ink");
     }
 }
 

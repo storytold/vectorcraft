@@ -1138,6 +1138,34 @@ fn a_copy_goes_beside_its_source() {
     assert!(e.contains("into itself"), "{e}");
 }
 
+/// A clipping group's clipping path stays at the bottom of the group, so an object cannot go
+/// below it; above it is the bottom of the clipped art.
+#[test]
+fn nothing_goes_below_a_clipping_path() {
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
+    s.execute("object.setProps", &json!({"ids": [b.0], "name": "mask"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [c.0], "name": "loose"})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let children = |s: &Session| -> Vec<NodeId> { s.active().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect() };
+    assert_eq!(children(&s)[0], b, "the clipping path is the group's first child");
+    let before = format!("{:?}", s.active().unwrap().doc.layers);
+    let steps = undo_steps(&s);
+    for source in [
+        "var p = app.activeDocument.pageItems; p.getByName('loose').move(p.getByName('mask'), ElementPlacement.PLACEAFTER);",
+        "var p = app.activeDocument.pageItems; p.getByName('loose').duplicate(p.getByName('mask'), ElementPlacement.PLACEAFTER);",
+    ] {
+        let e = failure(&mut s, source);
+        assert!(e.contains("an object cannot go below a clipping mask"), "{source}: {e}");
+    }
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before, "a refused move changes nothing");
+    assert_eq!(undo_steps(&s), steps);
+    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('loose').move(p.getByName('mask'), ElementPlacement.PLACEBEFORE);");
+    assert_eq!(children(&s), [b, c, a]);
+}
+
 #[test]
 fn a_copy_that_cannot_be_placed_is_deleted() {
     let mut s = Session::new();
@@ -2202,6 +2230,63 @@ fn add_document_takes_only_a_document_preset() {
     assert!(s.documents().is_empty(), "a refused preset makes no document");
     let out = log(&mut s, "var p = new DocumentPreset(); p.width = 500; vc.log(app.documents.addDocument('Print', p).width);");
     assert_eq!(out, vec![json!(500)]);
+}
+
+#[test]
+fn document_preset_settings_are_limited_in_bytes() {
+    use crate::script::TEST_ENGINE_HEAP;
+    TEST_ENGINE_HEAP.with(|h| h.set(Some(2 << 20)));
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        "#targetengine presets\nvar title = 'a'; while (title.length < 4092) title += 'a';\
+         var presets = [];\
+         for (var k = 0; k < 1000; k++) { var p = new DocumentPreset(); p.title = 'old'; presets.push(p); }\
+         var message = '';\
+         try { for (var k = 0; k < presets.length; k++) presets[k].title = title; }\
+         catch (e) { message = e.name + ': ' + e.message; }\
+         vc.log(message); vc.log(k > 0 && k < presets.length); vc.log(presets[k].title);\
+         presets[0].title = 'x'; presets[k].title = title;\
+         vc.log(presets[0].title); vc.log(presets[k].title === title);",
+    );
+    TEST_ENGINE_HEAP.with(|h| h.set(None));
+    assert_eq!(
+        out,
+        vec![
+            json!(format!("RangeError: the DocumentPreset settings would hold more than {} bytes", 2 << 20)),
+            json!(true),
+            json!("old"),
+            json!("x"),
+            json!(true),
+        ]
+    );
+}
+
+#[test]
+fn a_new_document_preset_is_refused_past_the_byte_limit() {
+    use crate::script::TEST_ENGINE_HEAP;
+    let preset_bytes = 6 * std::mem::size_of::<vectorcraft_js::Data>() + "DocumentArtboardLayout.GridByRow".len();
+    TEST_ENGINE_HEAP.with(|h| h.set(Some(2 << 20)));
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        &format!(
+            "#targetengine presets\nvar title = 'a'; while (title.length < 4092) title += 'a';\
+             var first = new DocumentPreset(); first.title = title;\
+             try {{ for (var k = 0; k < 2000; k++) {{ var p = new DocumentPreset(); p.title = title; }} }} catch (e) {{}}\
+             var message = '';\
+             try {{ for (var k = 0; k < 10000; k++) new DocumentPreset(); }}\
+             catch (e) {{ message = e.name + ': ' + e.message; }}\
+             vc.log(message); vc.log(k < 10000);\
+             first.title = title.substring({preset_bytes});\
+             vc.log((new DocumentPreset()).width);\
+             var again = ''; try {{ new DocumentPreset(); }} catch (e) {{ again = e.name + ': ' + e.message; }}\
+             vc.log(again);"
+        ),
+    );
+    TEST_ENGINE_HEAP.with(|h| h.set(None));
+    let message = json!(format!("RangeError: the DocumentPreset settings would hold more than {} bytes", 2 << 20));
+    assert_eq!(out, vec![message.clone(), json!(true), json!(612), message]);
 }
 
 #[test]
@@ -3522,6 +3607,35 @@ fn clipped_setter_refuses_locked_artboards_layers_and_groups() {
 }
 
 #[test]
+fn clipped_setter_refuses_a_hidden_or_locked_topmost_object() {
+    for hidden in [false, true] {
+        let (mut s, a, b) = doc();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.edit("Protect", |d, _| {
+            let n = d.node_mut(b).unwrap();
+            if hidden {
+                n.visible = false;
+            } else {
+                n.locked = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = format!("{:?}", s.active().unwrap().doc.node(b).unwrap().appearance);
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            "var g = app.activeDocument.groupItems[0]; try { g.clipped = true; vc.log('changed'); } catch (e) { vc.log(e.message); } vc.log(g.clipped);",
+        );
+        assert!(out[0].as_str().unwrap().contains("hidden or locked"), "hidden {hidden}: {out:?}");
+        assert_eq!(out[1], json!(false));
+        assert_eq!(format!("{:?}", s.active().unwrap().doc.node(b).unwrap().appearance), before);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+#[test]
 fn scoped_collections_convert_to_strings() {
     let (mut s, ..) = doc();
     let out = log(
@@ -3568,6 +3682,377 @@ fn scoped_remove_all_refuses_a_clipping_compound_path() {
     assert!(err.contains("clipping"), "{err}");
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
     assert_eq!(undo_steps(&s), steps);
+}
+
+/// Runs the document's `pathItems.removeAll()`, then logs its error message and the number of paths.
+const CAUGHT_PATHS_REMOVE_ALL: &str = "var p = app.activeDocument.pathItems, m = '';\
+                                       try { p.removeAll(); } catch (e) { m = e.message; }\
+                                       vc.log(m); vc.log(p.length);";
+
+/// The document's `pathItems.removeAll()` refuses to delete the path that clips a group while the
+/// group keeps other art, and deletes nothing, as the scoped collections do.
+#[test]
+fn document_path_items_remove_all_refuses_a_clipping_path() {
+    let (mut s, a, b) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, t.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    run(&mut s, "app.activeDocument.groupItems[0].clipped = true;").unwrap();
+    let d = &s.active().unwrap().doc;
+    assert_eq!(d.parent_of(a).and_then(|g| d.node(g)).and_then(|g| g.children()).map(|k| k[0].id), Some(a));
+    let before = s.active().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    // The script catches the error and counts the paths before the run ends, so the run's own
+    // rollback cannot hide a deletion.
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    let e = out[0].as_str().unwrap_or_default();
+    assert!(e.contains("cannot delete a clipping path"), "{out:?}");
+    assert!(e.contains(&a.0.to_string()), "{out:?}");
+    assert!(!e.contains(&b.0.to_string()), "{out:?}");
+    assert_eq!(out[1], json!(2));
+    assert_eq!(s.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+/// The document's `pathItems.removeAll()` would empty a compound path that clips a group keeping
+/// other art, so it throws and deletes nothing.
+#[test]
+fn document_path_items_remove_all_refuses_to_empty_a_clipping_compound_path() {
+    let (mut s, a, b) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let compound = s.active().unwrap().doc.parent_of(a).unwrap();
+    s.execute("select.set", &json!({"ids": [compound.0, t.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [compound.0]})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    run(&mut s, "app.activeDocument.groupItems[0].clipped = true;").unwrap();
+    let d = &s.active().unwrap().doc;
+    assert_eq!(d.parent_of(compound).and_then(|g| d.node(g)).and_then(|g| g.children()).map(|k| k[0].id), Some(compound));
+    let before = s.active().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    let e = out[0].as_str().unwrap_or_default();
+    assert!(e.contains("cannot delete a clipping path"), "{out:?}");
+    assert!(e.contains(&compound.0.to_string()), "{out:?}");
+    assert_eq!(out[1], json!(2));
+    assert_eq!(s.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+/// A clipping mask made of a group of paths, as an imported SVG mask with several shapes is, would
+/// be left empty by the document's `pathItems.removeAll()`, so it throws and deletes nothing.
+#[test]
+fn document_path_items_remove_all_refuses_to_empty_a_clipping_group_of_paths() {
+    let (mut s, a, b) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0, t.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(outer).unwrap().clips());
+    assert_eq!(d.node(outer).and_then(|g| g.children()).map(|k| k[0].id), Some(mask));
+    let before = s.active().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    let e = out[0].as_str().unwrap_or_default();
+    assert!(e.contains("cannot delete a clipping path"), "{out:?}");
+    assert!(e.contains(&mask.0.to_string()), "{out:?}");
+    assert_eq!(out[1], json!(2));
+    assert_eq!(s.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+/// Type clips by its glyph outlines, so a clipping group that keeps type after its paths go still
+/// clips, and the document's `pathItems.removeAll()` deletes every path.
+#[test]
+fn document_path_items_remove_all_keeps_a_clipping_group_that_holds_type() {
+    let (mut s, a, b) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    let u = NodeId(s.execute("text.create", &json!({"x": 10, "y": 300, "text": "yo"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, t.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0, u.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(outer).unwrap().clips());
+    assert_eq!(d.node(outer).and_then(|g| g.children()).map(|k| k[0].id), Some(mask));
+    let steps = undo_steps(&s);
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    assert_eq!(out[0], json!(""), "{out:?}");
+    assert_eq!(out[1], json!(0));
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(a).is_none() && d.node(b).is_none());
+    assert!(d.node(t).is_some() && d.node(u).is_some());
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
+/// Type with no characters to draw gives no clip outline, so a clipping group whose paths would
+/// leave only such type makes the document's `pathItems.removeAll()` throw and delete nothing.
+#[test]
+fn document_path_items_remove_all_refuses_when_only_blank_type_would_clip() {
+    let (mut s, a, _) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    let u = NodeId(s.execute("text.create", &json!({"x": 10, "y": 300, "text": "yo"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, t.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0, u.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Text(tx)) = d.node_mut(t).map(|n| &mut n.kind) {
+            tx.runs.iter_mut().for_each(|r| r.text = " ".into());
+        }
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    let e = out[0].as_str().unwrap_or_default();
+    assert!(e.contains("cannot delete a clipping path"), "{out:?}");
+    assert!(e.contains(&mask.0.to_string()), "{out:?}");
+    assert_eq!(out[1], json!(2));
+    assert_eq!(s.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+/// A clipping group nested in a clipping mask clips by its first member only, so type it clips does
+/// not keep the outer mask's outline, and the document's `pathItems.removeAll()` names the outer
+/// mask too.
+#[test]
+fn document_path_items_remove_all_ignores_type_clipped_inside_a_nested_mask() {
+    let (mut s, a, b) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    let u = NodeId(s.execute("text.create", &json!({"x": 10, "y": 300, "text": "yo"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [b.0, t.0]})).unwrap();
+    let nested = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, nested.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0, u.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        for (g, first) in [(nested, b), (outer, mask)] {
+            if let Some(NodeKind::Group { children, clip }) = d.node_mut(g).map(|n| &mut n.kind) {
+                children.sort_by_key(|c| c.id != first);
+                *clip = true;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    let e = out[0].as_str().unwrap_or_default();
+    assert!(e.contains("cannot delete a clipping path"), "{out:?}");
+    assert!(e.split(": ").last().unwrap_or_default().split(", ").any(|id| id == mask.0.to_string()), "{out:?}");
+    assert_eq!(out[1], json!(2));
+    assert_eq!(s.active().unwrap().doc, before);
+}
+
+/// A numbered paragraph whose text is a single space still draws its number, which clips, so the
+/// document's `pathItems.removeAll()` deletes the paths of a clipping group that keeps it.
+#[test]
+fn document_path_items_remove_all_keeps_a_clipping_group_whose_type_draws_only_a_list_number() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList};
+    let (mut s, a, b) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    let u = NodeId(s.execute("text.create", &json!({"x": 10, "y": 300, "text": "yo"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, t.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0, u.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Text(tx)) = d.node_mut(t).map(|n| &mut n.kind) {
+            tx.runs.iter_mut().for_each(|r| r.text = " ".into());
+            let mut styles = tx.paragraph_styles();
+            styles.iter_mut().for_each(|p| p.list = Some(ParaList::numbered(NumberStyle::Arabic)));
+            tx.set_paragraph_styles(styles);
+        }
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    if let Some(NodeKind::Text(tx)) = s.active().unwrap().doc.node(t).map(|n| &n.kind) {
+        assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx).to_bezpath().elements().is_empty());
+    }
+    let steps = undo_steps(&s);
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    assert_eq!(out[0], json!(""), "{out:?}");
+    assert_eq!(out[1], json!(0));
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(a).is_none() && d.node(b).is_none());
+    assert!(d.node(t).is_some() && d.node(u).is_some());
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
+/// Area type too short for its first line lays out no glyphs and gives no clip outline, so a
+/// clipping group whose paths would leave only such type makes the document's
+/// `pathItems.removeAll()` throw and delete nothing.
+#[test]
+fn document_path_items_remove_all_refuses_when_only_overset_type_would_clip() {
+    let (mut s, a, _) = doc();
+    let t = NodeId(
+        s.execute("text.create", &json!({"x": 10, "y": 250, "size": 12, "area": {"width": 100, "height": 1}, "text": "hi"})).unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let u = NodeId(s.execute("text.create", &json!({"x": 10, "y": 300, "text": "yo"})).unwrap()["id"].as_u64().unwrap());
+    if let Some(NodeKind::Text(tx)) = s.active().unwrap().doc.node(t).map(|n| &n.kind) {
+        assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx).to_bezpath().elements().is_empty());
+    }
+    s.execute("select.set", &json!({"ids": [a.0, t.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0, u.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    let e = out[0].as_str().unwrap_or_default();
+    assert!(e.contains("cannot delete a clipping path"), "{out:?}");
+    assert!(e.contains(&mask.0.to_string()), "{out:?}");
+    assert_eq!(out[1], json!(2));
+    assert_eq!(s.active().unwrap().doc, before);
+}
+
+/// Hidden type does not clip, so a clipping group whose paths would leave only hidden type makes
+/// the document's `pathItems.removeAll()` throw and delete nothing.
+#[test]
+fn document_path_items_remove_all_refuses_when_only_hidden_type_would_clip() {
+    let (mut s, a, _) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    let u = NodeId(s.execute("text.create", &json!({"x": 10, "y": 300, "text": "yo"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, t.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0, u.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(n) = d.node_mut(t) {
+            n.visible = false;
+        }
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    let e = out[0].as_str().unwrap_or_default();
+    assert!(e.contains("cannot delete a clipping path"), "{out:?}");
+    assert!(e.contains(&mask.0.to_string()), "{out:?}");
+    assert_eq!(out[1], json!(2));
+    assert_eq!(s.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn document_path_items_remove_all_refuses_to_empty_a_clipping_group_with_an_empty_subgroup() {
+    let (mut s, a, b) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let empty = NodeId(s.execute("object.newGroup", &json!({"parent": mask.0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0, t.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(outer).unwrap().clips());
+    assert_eq!(d.node(outer).and_then(|g| g.children()).map(|k| k[0].id), Some(mask));
+    assert!(d.node(empty).unwrap().children().unwrap().is_empty());
+    let before = d.clone();
+    let steps = undo_steps(&s);
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    assert_eq!(
+        out[0],
+        json!(format!("cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {}", mask.0))
+    );
+    assert_eq!(out[1], json!(2));
+    assert_eq!(s.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn document_path_items_remove_all_keeps_empty_groups_but_removes_empty_compounds() {
+    for compound in [false, true] {
+        let (mut s, a, b) = doc();
+        let c = rect(&mut s, 200.0, 100.0, 20.0, 20.0);
+        s.execute("select.set", &json!({"ids": [b.0, c.0]})).unwrap();
+        s.execute(if compound { "object.compoundPath.make" } else { "object.group" }, &json!({})).unwrap();
+        let sibling = s.active().unwrap().doc.parent_of(b).unwrap();
+        let layer = s.active().unwrap().doc.parent_of(a).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+        s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+        let d = &s.active().unwrap().doc;
+        assert!(d.node(layer).unwrap().clips());
+        assert_eq!(d.node(layer).and_then(|n| n.children()).map(|k| k[0].id), Some(a));
+        let before = d.clone();
+        let steps = undo_steps(&s);
+        let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+        if compound {
+            assert_eq!(out, [json!(""), json!(0)]);
+            let d = &s.active().unwrap().doc;
+            assert!(d.node(sibling).is_none());
+            assert!(!d.node(layer).unwrap().clips());
+            assert_eq!(undo_steps(&s), steps + 1);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.active().unwrap().doc, before);
+        } else {
+            assert_eq!(
+                out[0],
+                json!(format!(
+                    "cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {}",
+                    a.0
+                ))
+            );
+            assert_eq!(out[1], json!(3));
+            assert_eq!(s.active().unwrap().doc, before);
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
 }
 
 /// A path that leaves a compound path for a layer is drawn as it was: it takes the compound
@@ -4160,6 +4645,62 @@ fn has_selected_artwork_charges_the_walk_when_nothing_is_added() {
     deselect(1).unwrap();
     let error = deselect(200).unwrap_err().to_string();
     assert!(error.contains("passed more data"), "{error}");
+}
+
+/// Reading `hasSelectedArtwork` is charged for every selected object it looks at.
+#[test]
+fn has_selected_artwork_charges_the_selection_it_reads() {
+    let repeated = |n: usize| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let ids: Vec<u64> = (0..n).map(|i| rect(&mut s, i as f64, 0.0, 1.0, 1.0).0).collect();
+        s.execute("layer.new", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 13)));
+        let r = run(&mut s, "var l = app.activeDocument.layers[0]; for (var i = 0; i < 50; i++) l.hasSelectedArtwork;");
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        r
+    };
+    repeated(1).unwrap();
+    let error = repeated(200).unwrap_err().to_string();
+    assert!(error.contains("passed more data"), "{error}");
+}
+
+/// While a group is isolated, `hasSelectedArtwork = true` selects the art inside the group, as
+/// Select All does.
+#[test]
+fn has_selected_artwork_selects_inside_an_isolated_group() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let out = log(&mut s, "var l = app.activeDocument.layers[0]; l.hasSelectedArtwork = true; vc.log(l.hasSelectedArtwork);");
+    assert_eq!(out, [json!(true)]);
+    let sel = &s.active().unwrap().selection.objects;
+    assert!(sel.contains(&a) && sel.contains(&b), "{sel:?}");
+}
+
+/// While Lock Guides is on, a path made into a guide is not counted as art to add, so a selection
+/// at the limit does not refuse a layer that holds only such a path.
+#[test]
+fn has_selected_artwork_skips_locked_guide_paths() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("view.guides.make", &json!({})).unwrap();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    s.execute("layer.new", &json!({})).unwrap();
+    let other = rect(&mut s, 220.0, 30.0, 10.0, 10.0);
+    s.active_mut().unwrap().selection.objects = vec![other; 10_000];
+    run(&mut s, "app.activeDocument.layers.getByName('Layer 1').hasSelectedArtwork = true;").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(s.active().unwrap().selection.objects.len(), 10_000);
+    s.execute("select.none", &json!({})).unwrap();
+    let steps = undo_steps(&s);
+    run(&mut s, "app.activeDocument.layers.getByName('Layer 1').hasSelectedArtwork = true;").unwrap();
+    assert_eq!(undo_steps(&s), steps);
+    assert!(s.active().unwrap().selection.objects.is_empty());
 }
 
 #[test]

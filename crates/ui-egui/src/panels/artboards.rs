@@ -65,12 +65,20 @@ fn icon_button(ui: &mut Ui, icon: &'static str, label: &'static str, enabled: bo
     IconButton::new(IconId::new(icon)).label(label).enabled(enabled).show(ui).response().clicked()
 }
 
-/// The Control bar's Name field showing `name` → the name typed, trimmed, when it is new. An empty field
-/// keeps the old name, as in the Properties panel; names are never translated.
-fn name_field(ui: &mut Ui, name: &str) -> Option<String> {
+/// The edit target of the Name field of artboard `i` with id `id`, in the Control bar and Properties: the active
+/// document and its reverts, and the artboard. A name typed and not yet entered is dropped when this changes, so
+/// it does not rename another artboard, even one with the same name.
+pub(crate) fn name_target(app: &VectorcraftApp, i: usize, id: u32) -> egui::IdSalt {
+    egui::IdSalt::new((app.session.active().map(|st| (st.uid, st.reverts)), i, id))
+}
+
+/// The Control bar's Name field showing `name`, for edit target `target` ([`name_target`]) → the name typed,
+/// trimmed, when it is new. An empty field keeps the old name, as in the Properties panel; names are never
+/// translated.
+fn name_field(ui: &mut Ui, name: &str, target: egui::IdSalt) -> Option<String> {
     let mut typed = None;
     Field::new(tl!("Name:")).id_salt("ab-name").show(ui, |ui, _| {
-        typed = TextField::new(tl!("Name:"), Bind::given(name.to_owned())).show(ui).events.committed().cloned();
+        typed = TextField::new(tl!("Name:"), Bind::given(name.to_owned())).edit_target(target).show(ui).events.committed().cloned();
     });
     typed.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty() && n != name)
 }
@@ -100,7 +108,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui, options: bool, 
             if icon_button(ui, "trash-2", tl!("Delete Artboard"), n > 1) {
                 delete_selected(app);
             }
-            if let Some(name) = name_field(ui, &ab.name) {
+            if let Some(name) = name_field(ui, &ab.name, name_target(app, i, ab.id)) {
                 app.run("artboard.setProps", json!({"index": i, "name": name})).ok();
             }
         });

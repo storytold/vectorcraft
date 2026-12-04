@@ -411,11 +411,11 @@ fn send_each(submit: &mut dyn FnMut(&PrintJob<'_>) -> Result<String, String>, jo
     Ok(notes)
 }
 
-/// `file.print`'s `paper`: the printer driver's keyword for the paper (absent or null: none). Anything but printable
-/// ASCII without spaces, `,`, `/`, `:`, `=`, `"`, `'` or `\`, up to 64 characters, is an error.
+/// `file.print`'s `paper`: the printer driver's keyword for the paper (absent: none). Anything but printable
+/// ASCII without spaces, `,`, `/`, `:`, `=`, `"`, `'` or `\`, up to 64 characters, null included, is an error.
 fn paper_param(p: &Value) -> Result<Option<String>, String> {
     match p.get("paper") {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(k)) if is_paper_keyword(k) => Ok(Some(k.clone())),
         Some(v) => Err(format!("paper must be a printer driver's paper keyword, such as `Letter` or `CR80`, not {v}")),
     }

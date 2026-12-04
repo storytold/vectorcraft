@@ -11,7 +11,7 @@ use craft::ui::docking::IconGroupSeparator;
 use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
-use craft::ui::runtime::env::{RootEnv, Scale, ScrubDrags, WindowKey};
+use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::runtime::windows::WindowHost;
@@ -74,6 +74,7 @@ impl VectorcraftApp {
     pub fn new(mut session: Session, mut services: Services) -> Self {
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::icons::register();
+        craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
         // The font menus and the first file opened need the installed fonts: catalog them now.
         vectorcraft_text::FontDb::global().scan_in_background();
@@ -148,6 +149,7 @@ impl VectorcraftApp {
                 spelling: Default::default(),
                 text_nodes: Default::default(),
                 momentary: None,
+                momentary_keys: vec![],
                 hand: None,
                 zoom_tool: None,
                 selection_box: None,
@@ -167,6 +169,8 @@ impl VectorcraftApp {
                 carry_target: None,
                 last_drag: None,
                 escaped_press: false,
+                pressed_at: None,
+                keys_at: None,
                 host_caps_lock: None,
                 committed_preview: false,
                 panes: Default::default(),
@@ -467,6 +471,9 @@ impl VectorcraftApp {
         let lang = self.ui_language();
         if self.host.lang() != lang {
             self.host = Arc::new(self.host.with_lang(lang));
+            if let Some(ctx) = &self.ui_ctx {
+                crate::ui_fonts::follow_language(ctx, lang);
+            }
         }
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
@@ -583,15 +590,23 @@ impl VectorcraftApp {
         // A panel's, a dialog's or the text input's commit journaled in the frame before.
         crate::panels::actions::after_journaled_edit(self);
         crate::scripts_menu::poll(self, ctx);
+        // A palette event whose run starts on the next frame. While a run goes on, the block below
+        // asks for its frames, and a run that waits for the person goes on at their next input. An
+        // event that waits for an open undo group asks for no frame; the pass that ends the group
+        // asks for the next one (`ui_frame`).
+        if crate::script_palettes::can_start(self) {
+            ctx.request_repaint();
+        }
         if self.session.script_running()
             && !crate::script_runs::waiting_for_print(self)
             && !self.session.script_waiting()
             && self.session.script_dialog().is_none()
+            && self.session.script_window().is_none()
             && self.session.script_picker().is_none()
         {
             // A script in `$.sleep` goes on when its time is up; until then the app can idle. A
             // script at a file dialog goes on when the dialog answers, and `file_asks::poll` looks
-            // for that.
+            // for that. A script at its ScriptUI dialog goes on when the dialog gives it an event.
             match self.session.script_sleep_left() {
                 Some(left) => ctx.request_repaint_after(left),
                 None => ctx.request_repaint(),
@@ -759,7 +774,7 @@ impl VectorcraftApp {
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
-        let shown = AppShell::new(WindowKey::main())
+        let shell = AppShell::new(WindowKey::main())
             .title_bar_if(true, |_| None, chrome::app_bar)
             .options_bar(
                 self.ui.control_bar,
@@ -789,8 +804,11 @@ impl VectorcraftApp {
             .body(|ui, cx, app: &mut VectorcraftApp| {
                 panel_docking::show(app, ui, cx.shell().is_some_and(|shell| shell.panels_hidden()));
                 crate::place::window_files(app, ui);
-            })
-            .show(ui, self);
+            });
+        // The shell shows the window's dialogs under these words. Temporary: removed once the craft-libs pin includes
+        // storytold/craft-libs#4891 (`dialogs::print::title_words`).
+        let words = dialogs::print::title_words(self).map(WordsOverride::Overlay);
+        let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
@@ -798,6 +816,7 @@ impl VectorcraftApp {
         panels::learn::locate::tidy(self, &ctx);
         crate::doc_windows::show(self, ui);
         export_progress::show(self, ui);
+        crate::script_palettes::show(self, &ctx);
         // After every window this pass may open, and before the palette's field takes the keyboard.
         panel_docking::close_overlays_for_modal(self, &ctx);
         let drawn_document = self.session.active().map(|st| (st.uid, st.revision));
@@ -818,6 +837,10 @@ impl VectorcraftApp {
             toast::post(&ctx, &WindowKey::main(), Toast::new(t.message).tone(tone(t.level)).timeout(Some(t.seconds as f32)));
         }
         menus::native::sync(self, &ctx);
+        // A palette event that waited for an undo group this pass ended starts its run next frame.
+        if crate::script_palettes::can_start(self) {
+            ctx.request_repaint();
+        }
         // Only a field's commit in the pass of the press is the one it made.
         self.canvas.committed_preview = false;
         self.drop_formats_after_egui_copy(&ctx);
@@ -916,6 +939,11 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.escape_leaves_fields = true;
     // A held key repeats its command (Cmd+= keeps zooming in).
     root.shortcuts_repeat = true;
+    // On Windows and Linux only the keypad digits type an Alt code, and Alt with a top-row digit stays a key press for
+    // the shortcuts (macOS has no Alt codes). A keypad digit types its code also when the Type tool claims Alt with that
+    // digit. On Windows the system composes keypad codes, and the app takes their digits out of the frame (the app's
+    // `windows_alt_codes`).
+    root.alt_code_keys = AltCodeKeys::Keypad;
     // The wheel steps a focused number field only while the pointer is over it; elsewhere it scrolls what is under the
     // pointer.
     root.pointer_scoped_field_wheel = true;

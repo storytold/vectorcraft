@@ -131,6 +131,69 @@ fn resize_scales_about_the_center_and_line_widths_follow_their_argument() {
 }
 
 #[test]
+fn a_line_width_of_the_scale_itself_keeps_a_path_stroke_within_1000_points() {
+    let (mut s, _, _) = doc();
+    log(&mut s, "app.activeDocument.pageItems[0].strokeWidth = 600;");
+    let before = s.active().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    for call in ["resize(200, 200, true, true, true, true, 200)", "transform(app.getScaleMatrix(200), true, true, true, true, 200)"] {
+        let e = failure(&mut s, &format!("app.activeDocument.pageItems[0].{call};"));
+        assert!(e.contains("more than 1000 points"), "{call}: {e}");
+    }
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(*s.active().unwrap().doc, *before);
+    // A scale that keeps the weight within the limit still scales it.
+    let out = log(&mut s, "var i = app.activeDocument.pageItems[0]; i.resize(150, 150, true, true, true, true, 150); vc.log(i.strokeWidth);");
+    assert!(close(&numbers(&out[0]), &[900.0]), "{out:?}");
+
+    // The lower stroke must stay within the limit too.
+    let (mut s, a, _) = doc();
+    s.execute("stroke.set", &json!({"id": a.0, "weight": 600})).unwrap();
+    s.execute("appearance.addStroke", &json!({"id": a.0})).unwrap();
+    log(&mut s, "app.activeDocument.pageItems[0].strokeWidth = 1;");
+    let before = s.active().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    let e = failure(&mut s, "app.activeDocument.pageItems[0].resize(200, 200, true, true, true, true, 200);");
+    assert!(e.contains("more than 1000 points"), "{e}");
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(*s.active().unwrap().doc, *before);
+
+    // A nonfinite scale must not turn a zero-width stroke into NaN.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    log(&mut s, "var n = app.activeDocument.pathItems.add(); n.strokeWidth = 0;");
+    let before = s.active().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    let e = failure(&mut s, "app.activeDocument.pathItems[0].resize(1e202, 1e202, true, true, true, true, 1e202);");
+    assert!(e.contains("more than 1000 points"), "{e}");
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(*s.active().unwrap().doc, *before);
+}
+
+#[test]
+fn an_empty_path_takes_any_transformation_about_any_point() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems.add();");
+    let out = log(
+        &mut s,
+        "var n = app.activeDocument.pathItems[0]; n.rotate(30); n.rotate(30, true, true, true, true, Transformation.TOPLEFT);\
+         n.resize(50, 200); n.resize(50, 50, true, true, true, true, 100, Transformation.BOTTOM);\
+         n.transform(app.getRotationMatrix(45)); n.rotate(30, true, true, true, true, Transformation.DOCUMENTORIGIN);\
+         vc.log(n.pathPoints.length);",
+    );
+    assert_eq!(out, vec![json!(0)]);
+    // Its stroke weight still scales with the transformation.
+    let out = log(
+        &mut s,
+        "var n = app.activeDocument.pathItems[0]; n.strokeWidth = 10; n.resize(200, 200, true, true, true, true, 200); vc.log(n.strokeWidth);",
+    );
+    assert!(close(&numbers(&out[0]), &[20.0]), "{out:?}");
+    let e = failure(&mut s, "app.activeDocument.pathItems[0].rotate(30, true, true, true, true, 'x');");
+    assert!(e.contains("Transformation value"), "{e}");
+}
+
+#[test]
 fn transform_applies_a_matrix_record_about_the_center() {
     let (mut s, _, _) = doc();
     let steps = undo_steps(&s);

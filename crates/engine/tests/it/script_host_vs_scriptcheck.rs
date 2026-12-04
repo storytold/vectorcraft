@@ -47,6 +47,7 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
     ("ExternalObject", "var lib = new ExternalObject(n);", "nativeCode"),
     ("Document.prototype.saveAs", "app.activeDocument.saveAs(f);", "filesWritten"),
     ("Document.prototype.exportFile", "app.activeDocument.exportFile(f, ExportType.PNG24);", "filesWritten"),
+    ("Document.prototype.imageCapture", "app.activeDocument.imageCapture(f);", "filesWritten"),
     ("SaveOptions.SAVECHANGES", "app.activeDocument.close(SaveOptions.SAVECHANGES);", "filesWritten"),
 ];
 
@@ -61,9 +62,10 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// fill VectorCraft's clipboard, which the desktop app offers to other apps after the run as Edit ›
 /// Copy does.
 const INSIDE: &[(&str, &str)] = &[
-    ("", "$ File Folder UnitValue Window alert confirm localize prompt toSource"),
-    ("Window.", "alert confirm length prompt prototype"),
-    ("Window.prototype.", "add addEventListener center close constructor findElement hide remove removeEventListener show"),
+    ("", "$ %vcPaletteEvent File Folder UnitValue Window alert confirm localize prompt toSource"),
+    ("Window.", "__vcPaletteEvent alert confirm length prompt prototype"),
+    ("%vcPaletteEvent.", "length"),
+    ("Window.prototype.", "add addEventListener center close constructor findElement hide remove removeEventListener show update"),
     ("Object.prototype.", "reflect toSource"),
     ("UnitValue.", "baseUnit baseUnit= length prototype"),
     ("UnitValue.prototype.", "as baseUnit baseUnit= constructor convert toString type type= value value="),
@@ -332,6 +334,11 @@ const INSIDE: &[(&str, &str)] = &[
     ("PDFOverprint.", "DISCARDPDFOVERPRINT PRESERVEPDFOVERPRINT"),
     ("SaveOptions.", "DONOTSAVECHANGES PROMPTTOSAVECHANGES"),
     ("UserInteractionLevel.", "DISPLAYALERTS DONTDISPLAYALERTS"),
+    // The enumerations of rasterizing and the document's rasterize and window capture methods.
+    ("", "AntiAliasingMethod RasterizationColorModel"),
+    ("Document.prototype.", "rasterize windowCapture windowCapture="),
+    ("AntiAliasingMethod.", "ARTOPTIMIZED None TYPEOPTIMIZED"),
+    ("RasterizationColorModel.", "BITMAP DEFAULTCOLORMODEL GRAYSCALE"),
     // The enumerations of placed and raster items.
     ("", "ImageColorSpace RasterLinkState"),
     ("ImageColorSpace.", "CMYK DeviceN Grayscale Indexed LAB RGB Separation"),
@@ -559,10 +566,12 @@ const INSIDE: &[(&str, &str)] = &[
 ];
 
 /// The classes the host adds with nothing but a prototype and its constructor: the page item types
-/// that have no members of their own, the color classes, and the save and export option classes.
+/// that have no members of their own, the color classes, and the save, export, rasterize and image
+/// capture option classes.
 const BARE_CLASSES: &str = "BlendItem CMYKColor EnvelopeItem GradientColor GraphItem GrayColor IntertwineItem LabColor \
      MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor SymbolItem cmykColor \
-     EPSSaveOptions ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions";
+     EPSSaveOptions ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions \
+     ImageCaptureOptions RasterizeOptions";
 
 /// The name the checker does not read, which also stands for its members: `vc` is VectorCraft's
 /// own API, and what `vc.run` does depends on the command it runs.

@@ -835,3 +835,65 @@ pub(in crate::canvas) fn live_paint_gap_overlays(app: &mut VectorcraftApp) -> Ve
     };
     gaps.to_vec()
 }
+
+/// Teeth View → Show Curvature Comb draws on each segment.
+const COMB_SAMPLES: usize = 16;
+/// The comb's length at zoom 1, in screen points squared: a curve that bends with a radius of
+/// 100 screen points has teeth 20 screen points long at any zoom. VectorCraft's own value.
+const COMB_SCALE: f64 = 2000.0;
+
+/// View → Show Curvature Comb: on each selected path, and each path of a selected compound path, a
+/// tooth along the normal at evenly spaced points of every segment, as long as the curvature there,
+/// and a line through the teeth's tips, in the path's layer color. At most
+/// [`vectorcraft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
+/// number of segments, so a large selection gets fewer teeth everywhere.
+pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64) -> Vec<Overlay> {
+    use vectorcraft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
+    let Some(st) = app.session.active() else { return vec![] };
+    if !(zoom.is_finite() && zoom > 0.0) {
+        return vec![];
+    }
+    let scale = COMB_SCALE / (zoom * zoom);
+    let mut paths = vec![];
+    for &id in &st.selection.objects {
+        let Some(n) = st.doc.node(id).filter(|n| !n.is_guide()) else { continue };
+        let color = st.doc.layer_color(id);
+        match &n.kind {
+            NodeKind::Compound { children, .. } => paths.extend(children.iter().filter_map(|c| c.path_data()).map(|pd| (pd, color))),
+            _ => paths.extend(n.path_data().map(|pd| (pd, color))),
+        }
+    }
+    let all: Vec<_> =
+        paths.iter().flat_map(|(pd, color)| pd.subpaths.iter().map(move |sp| (sp, *color))).filter(|(sp, _)| sp.segment_count() > 0).collect();
+    // With more subpaths than the teeth allow 2 each, every k-th subpath gets a comb.
+    let stride = (all.len() * 2).div_ceil(MAX_COMB_TEETH).max(1);
+    let chosen: Vec<_> = all.into_iter().step_by(stride).collect();
+    // Each chosen subpath has 2 teeth set aside; the rest are shared by number of segments.
+    let total: usize = chosen.iter().map(|(sp, _)| sp.segment_count()).sum();
+    let spare = MAX_COMB_TEETH.saturating_sub(2 * chosen.len());
+    let mut o = vec![];
+    for (sp, color) in chosen {
+        let extra = (spare as u128) * (sp.segment_count() as u128) / (total.max(1) as u128);
+        let share = 2usize.saturating_add(usize::try_from(extra).unwrap_or(usize::MAX));
+        let teeth = curvature_comb(sp, COMB_SAMPLES, scale, share);
+        let mut envelope = BezPath::new();
+        for t in &teeth {
+            o.push(Overlay::Line { a: t.at, b: t.tip, color, dashed: false });
+            if t.start {
+                envelope.move_to(t.tip);
+            } else {
+                envelope.line_to(t.tip);
+            }
+        }
+        // A closed subpath combed all the way round ends where it starts: the line closes there.
+        if let Some(first) = teeth.first()
+            && comb_closes(sp, &teeth)
+        {
+            envelope.line_to(first.tip);
+        }
+        if teeth.len() > 1 {
+            o.push(Overlay::Path { path: envelope, color, width: 1.0, dashed: false });
+        }
+    }
+    o
+}

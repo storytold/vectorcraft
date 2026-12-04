@@ -195,7 +195,9 @@ mod script_folder;
 mod script_include;
 mod script_io;
 mod script_modules;
+mod script_palettes;
 mod script_print;
+mod script_raster_capture;
 mod script_run;
 mod script_save_open;
 mod script_scriptui;
@@ -5186,6 +5188,39 @@ fn malformed_anchor_selection_never_replaces_or_partially_changes_selection() {
     s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 0]]}]})).unwrap();
     assert!(s.doc().unwrap().selection.contains(a));
     assert!(!s.doc().unwrap().selection.contains(b));
+}
+
+/// The selection commands and Curvature edits refuse a mode or op they do not know, and leave the
+/// selection, the document and the undo history as they were.
+#[test]
+fn an_unknown_selection_mode_or_curvature_op_is_refused_without_changes() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 30.0, 20.0);
+    let b = rect(&mut s, 50.0, 10.0, 30.0, 20.0);
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let objects = s.doc().unwrap().selection.objects.clone();
+    let anchors = s.doc().unwrap().selection.anchors.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let mut wrong = vec![];
+    for (cmd, p, says) in [
+        ("select.segments", json!({"id": a.0, "segments": [[0, 0]], "mode": "bogus"}), "unknown mode"),
+        ("select.anchorsMany", json!({"items": [{"id": a.0, "anchors": [[0, 0]]}], "mode": "bogus"}), "unknown mode"),
+        ("select.magicWand", json!({"id": a.0, "mode": "bogus"}), "unknown mode"),
+        ("path.curvatureEdit", json!({"id": a.0, "op": "bogus", "anchor": 0, "x": 0, "y": 0}), "unknown op"),
+    ] {
+        match s.execute(cmd, &p) {
+            Err(e) if e.to_string().contains(says) => {}
+            other => wrong.push(format!("{cmd}: {other:?}")),
+        }
+        let st = s.doc().unwrap();
+        let changed = st.selection.objects != objects || st.selection.anchors != anchors || st.doc != doc || st.history.undo.len() != undo;
+        if changed {
+            wrong.push(format!("{cmd} changed the selection, the document or the undo history"));
+            s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// #1232: through the session, Direct Selection's corner widgets pick corners across paths. With

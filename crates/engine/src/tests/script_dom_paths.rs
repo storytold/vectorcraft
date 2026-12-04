@@ -1089,6 +1089,42 @@ fn editing_one_point_on_each_of_many_paths_looks_at_each_path_a_few_times() {
     assert!(looks < 3000, "{looks} looks at paths for 300 one-point edits");
 }
 
+/// After a run reads a path's points, each command makes the run look through the document's
+/// changed layers for paths whose points it read, and that look is charged by the objects it
+/// looks at: a loop of commands on a large layer ends at the limit on data passed to commands.
+#[test]
+fn looking_for_changed_points_after_each_command_is_charged() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let mut last = NodeId(0);
+    for i in 0..2000 {
+        last = rect(&mut s, f64::from(i % 40) * 10.0, f64::from(i / 40) * 5.0, 4.0, 4.0);
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let source = format!(
+        "vc.log(app.activeDocument.pathItems[0].pathPoints[0].anchor.length);\
+         for (var i = 0; i < 100; i++) vc.run('object.move', {{ids: [{}], dx: 1, dy: 0}});",
+        last.0
+    );
+    let r = run(&mut s, &source).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(r["log"], json!([2]));
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let e = run(&mut s, &source).map(|r| r.to_string());
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let e = e.map(|r| panic!("100 commands, each followed by a look at 2,000 objects, ran: {r}")).unwrap_err();
+    assert!(e.to_string().ends_with("(limit)"), "{e}");
+    // Once the path whose points the run read is gone, later commands look for nothing.
+    let source = format!(
+        "var p = app.activeDocument.pathItems[1]; vc.log(p.pathPoints[0].anchor.length); p.remove();\
+         for (var i = 0; i < 100; i++) vc.run('object.move', {{ids: [{}], dx: 1, dy: 0}});",
+        last.0
+    );
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let r = run(&mut s, &source);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e}"))["log"], json!([2]));
+}
+
 #[test]
 fn point_edits_are_written_before_the_next_other_member_reads() {
     let (mut s, a, _) = doc();
@@ -1582,6 +1618,71 @@ fn a_point_outside_an_inner_objects_on_path_group_is_stale_after_its_path_change
         "var P = app.activeDocument.pathItems, p = P.getByName('drive'), m = P.getByName('m');\
          var mp = m.pathPoints[0]; mp.anchor;\
          var q = p.pathPoints[0]; q.anchor = [q.anchor[0] - 50, q.anchor[1]]; app.undo();\
+         mp.anchor;",
+    );
+    assert!(e.contains("Stale path point"), "{e}");
+    assert_eq!(art(&s), before);
+}
+
+/// Global Edit gives an edit of one member to the others, so a point read of another member before
+/// the edit is stale afterwards, even when an undo puts the member back.
+#[test]
+fn a_point_of_another_global_edit_member_is_stale_after_an_edit_and_undo() {
+    let (mut s, a, _) = doc();
+    let c = rect(&mut s, 200.0, 100.0, 30.0, 40.0);
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "edit"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [c.0], "name": "m"})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let r = s.execute("select.globalEdit", &json!({})).unwrap();
+    assert_eq!(r["count"], json!(2), "{r}");
+    let before = art(&s);
+    let out = log(
+        &mut s,
+        "var P = app.activeDocument.pathItems, p = P.getByName('edit'), m = P.getByName('m');\
+         vc.log(m.pathPoints[0].anchor);\
+         var q = p.pathPoints[0]; q.anchor = [q.anchor[0] - 10, q.anchor[1]];\
+         vc.log(P.getByName('m').pathPoints[0].anchor); app.undo();",
+    );
+    assert_ne!(out[0], out[1], "the other member took the edit");
+    assert_eq!(art(&s), before);
+    let e = failure(
+        &mut s,
+        "var P = app.activeDocument.pathItems, p = P.getByName('edit'), m = P.getByName('m');\
+         var mp = m.pathPoints[0]; mp.anchor;\
+         var q = p.pathPoints[0]; q.anchor = [q.anchor[0] - 10, q.anchor[1]]; app.undo();\
+         mp.anchor;",
+    );
+    assert!(e.contains("Stale path point"), "{e}");
+    assert_eq!(art(&s), before);
+}
+
+/// Moving a group that holds the selected Global Edit member moves the other members too, so a
+/// point read of another member before the move is stale afterwards.
+#[test]
+fn a_point_of_another_global_edit_member_is_stale_after_its_group_moves_and_undoes() {
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 200.0, 100.0, 30.0, 40.0);
+    s.execute("object.setProps", &json!({"ids": [c.0], "name": "m"})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let r = s.execute("select.globalEdit", &json!({})).unwrap();
+    assert_eq!(r["count"], json!(2), "{r}");
+    let before = art(&s);
+    let out = log(
+        &mut s,
+        "var P = app.activeDocument.pathItems, m = P.getByName('m');\
+         vc.log(m.pathPoints[0].anchor);\
+         app.activeDocument.groupItems[0].translate(10, 0);\
+         vc.log(P.getByName('m').pathPoints[0].anchor); app.undo();",
+    );
+    assert_ne!(out[0], out[1], "the other member took the move");
+    assert_eq!(art(&s), before);
+    let e = failure(
+        &mut s,
+        "var P = app.activeDocument.pathItems, m = P.getByName('m');\
+         var mp = m.pathPoints[0]; mp.anchor;\
+         app.activeDocument.groupItems[0].translate(10, 0); app.undo();\
          mp.anchor;",
     );
     assert!(e.contains("Stale path point"), "{e}");
