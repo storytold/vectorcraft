@@ -401,6 +401,7 @@ mod tests {
 
     const CONTROL_DONT_SAVE: &str = r#"`ui.dialog.set {field: "choice", value: "dontSave"}` then confirm"#;
     const CONTROL_APPLY_TO_ALL: &str = r#"`ui.dialog.set {field: "applyToAll", value: true}` before confirm"#;
+    const CONTROL_ONE_REQUEST: &str = r#"`ui.dialog.set {fields: [{field: "choice", value: "dontSave"}], action: "confirm"}`"#;
     const MCP_DONT_SAVE: &str = r#"`{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}`"#;
     const MCP_APPLY_TO_ALL: &str = r#"adding `{field: "applyToAll", value: true}` to `set`"#;
 
@@ -410,8 +411,12 @@ mod tests {
     #[test]
     fn the_documented_dont_save_answer_closes_without_saving() {
         for (name, text, snippets) in [
-            ("docs/control-protocol.md", include_str!("../../../docs/control-protocol.md"), [CONTROL_DONT_SAVE, CONTROL_APPLY_TO_ALL]),
-            ("docs/mcp.md", include_str!("../../../docs/mcp.md"), [MCP_DONT_SAVE, MCP_APPLY_TO_ALL]),
+            (
+                "docs/control-protocol.md",
+                include_str!("../../../docs/control-protocol.md"),
+                &[CONTROL_DONT_SAVE, CONTROL_APPLY_TO_ALL, CONTROL_ONE_REQUEST][..],
+            ),
+            ("docs/mcp.md", include_str!("../../../docs/mcp.md"), &[MCP_DONT_SAVE, MCP_APPLY_TO_ALL][..]),
         ] {
             // Check the requests on every line describing the pending Save Changes reply.
             let lines: Vec<_> = text.lines().filter(|line| line.contains(r#"{"pending": "saveChanges"}"#)).collect();
@@ -443,6 +448,19 @@ mod tests {
                     ("ui.dialog.set", json!({ "field": "applyToAll", "value": true })),
                     ("ui.dialog.confirm", json!({})),
                 ],
+            ),
+            (
+                "control protocol one request",
+                false,
+                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }], "action": "confirm" }))],
+            ),
+            (
+                "control protocol one request applyToAll",
+                true,
+                vec![(
+                    "ui.dialog.set",
+                    json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }], "action": "confirm" }),
+                )],
             ),
             (
                 "MCP Don't Save",
