@@ -62,6 +62,35 @@ fn document_open_reads_a_dwg_drawing_as_its_dxf() {
     assert!(open(&mut s, "plan.dwg", &plan_dwg(), json!({"dxf": {"layout": "Sheet 9"}})).is_err());
 }
 
+/// A DWG drawing copied in a file manager pastes the objects its DXF pastes; a DXF given as DWG is
+/// refused.
+#[test]
+fn a_copied_dwg_drawing_pastes_as_its_dxf_does() {
+    use crate::cmd::clipboard::{DWG, PASTE_ORDER, file_flavour};
+    let dwg = plan_dwg();
+    assert_eq!(file_flavour("plan.dwg", &dwg, &PASTE_ORDER), Some(DWG));
+    let pasted = |data: &[u8], format: &str| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        s.execute("clipboard.importCad", &json!({"dataBase64": b64(data), "format": format})).unwrap();
+        s.execute("edit.paste", &json!({"center": [300, 200]})).unwrap();
+        leaves(&s).iter().map(|n| n.geometric_bounds()).collect::<Vec<_>>()
+    };
+    let (from_dwg, from_dxf) = (pasted(&dwg, "dwg"), pasted(&plan(), "dxf"));
+    assert!(!from_dwg.is_empty());
+    assert_eq!(from_dwg.len(), from_dxf.len());
+    for (a, b) in from_dwg.iter().zip(&from_dxf) {
+        let close = match (a, b) {
+            (Some(a), Some(b)) => [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-3),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        assert!(close, "{a:?} {b:?}");
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    assert!(s.execute("clipboard.importCad", &json!({"dataBase64": b64(&plan()), "format": "dwg"})).is_err());
+}
+
 #[test]
 fn a_dwg_opened_is_never_written_back_as_dwg() {
     let dir = std::env::temp_dir().join(format!("vc-dwg-save-{}", std::process::id()));
