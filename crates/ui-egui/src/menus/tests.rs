@@ -181,6 +181,7 @@ fn type_menu_offers_only_conversions_that_apply_to_selected_text() {
     app.run("file.new", json!({})).unwrap();
     let point = app.run("text.create", json!({"x": 20, "y": 40, "text": "Point type"})).unwrap()["id"].clone();
     let area = app.run("text.create", json!({"x": 20, "y": 100, "text": "Area type", "area": {"width": 120, "height": 60}})).unwrap()["id"].clone();
+    let rectangle = app.run("shape.rectangle", json!({"x": 160, "y": 40, "width": 40, "height": 40})).unwrap()["id"].clone();
 
     app.run("select.set", json!({"ids": [point.clone()]})).unwrap();
     let mut menu = Panel::new(app, draw);
@@ -197,7 +198,7 @@ fn type_menu_offers_only_conversions_that_apply_to_selected_text() {
     assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
     menu.click("Type");
 
-    menu.app().run("select.set", json!({"ids": [point, area]})).unwrap();
+    menu.app().run("select.set", json!({"ids": [point.clone(), area]})).unwrap();
     menu.click("Type");
     assert!(menu.menu_item_enabled(TO_AREA));
     assert!(menu.menu_item_enabled(TO_POINT));
@@ -206,6 +207,20 @@ fn type_menu_offers_only_conversions_that_apply_to_selected_text() {
     menu.app().run("select.set", json!({"ids": []})).unwrap();
     menu.click("Type");
     assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [rectangle.clone()]})).unwrap();
+    menu.click("Type");
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [rectangle, point]})).unwrap();
+    let group = menu.app().run("object.group", json!({})).unwrap()["id"].clone();
+    menu.app().run("select.set", json!({"ids": [group]})).unwrap();
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
     assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
 }
 
