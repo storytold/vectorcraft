@@ -155,13 +155,17 @@ pub(crate) fn corner_radius_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node)
 }
 
 /// The Corner select of a live rectangle whose corners share one radius field: the kind of all
-/// four corners, also while some of them are Direct-Selected, blank when they differ. A pick sets
-/// it on every corner of each selected live rectangle ([`set_rectangle_kinds`]).
+/// four corners, also while some of them are Direct-Selected, blank when they differ. It is one
+/// number cell wide, as the Corner Radius field above it is. A pick sets it on every corner of each
+/// selected live rectangle ([`set_rectangle_kinds`]).
 fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     let Some(lc) = LiveCorners::of(n) else { return };
     let entries = corner_entries();
-    let current = lc.style(&lc.all()).1;
-    let picked = Field::new(tl!("Corner")).show(ui, |ui, _| corner_select(ui, tl!("Corner"), current, &entries)).inner.flatten();
+    let current = lc.style(&lc.all()).1.map_or(Mixed::Mixed, Mixed::Same);
+    let picked = Field::new(tl!("Corner"))
+        .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(current), &entries).number_cell().show(ui).events.committed().copied())
+        .inner
+        .flatten();
     if let Some(kind) = picked {
         set_rectangle_kinds(app, kind, None);
     }
@@ -274,11 +278,11 @@ pub(crate) fn corner_radius_field(app: &mut VectorcraftApp, ui: &mut Ui, n: &Nod
 /// The icon the command catalog gives command `id`: the Align panel's distribute and Align To
 /// buttons' (its align buttons' as the Control bar draws them, [`align::bar_glyph`]) and the
 /// Pathfinder panel's, so a bar or menu row of the command shows the panel's glyph, and each
-/// tool's, which the tool rail and its flyouts show. `None` for every other command.
-pub(crate) fn command_icon(id: &str) -> Option<&'static str> {
+/// tool's in the set `tools` (Tool Icons), which the tool rail and its flyouts show. `None` for every other command.
+pub(crate) fn command_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&'static str> {
     use align::{AlignTo, Button};
     if let Some(tool) = id.strip_prefix("tool:") {
-        return vectorcraft_tools::tool_info(tool).map(|t| crate::icons::tool_icon(t.icon));
+        return vectorcraft_tools::tool_info(tool).map(|t| tools.tool_icon(t.icon));
     }
     if let Some(op) = id.strip_prefix("object.pathfinder.") {
         return pathfinder::SHAPE_MODES.iter().chain(&pathfinder::PATHFINDERS).find(|(_, _, o)| *o == op).map(|(icon, _, _)| *icon);
@@ -763,6 +767,29 @@ pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMo
     Some(picked.unwrap_or((n.opacity, n.blend)))
 }
 
+/// The objects a selection field edits, as a field's edit target: the document, the selected objects (or the
+/// object targeted in the Layers panel) and the selected symbol part. A field with an unfinished value drops it when
+/// these change.
+pub(crate) type SelectionTarget = (Option<u64>, Vec<NodeId>, Option<(NodeId, Vec<u32>)>);
+
+/// The [`SelectionTarget`] of the active document.
+pub(crate) fn selection_target(app: &VectorcraftApp) -> SelectionTarget {
+    let Some(st) = app.session.active() else { return (None, vec![], None) };
+    let part = st.selection.symbol_part.as_ref().map(|p| (p.instance, p.path.clone()));
+    (Some(st.uid), st.selection.subjects().to_vec(), part)
+}
+
+/// What the Transparency panel's and the Control bar's Opacity fields edit, as their edit target: the
+/// [`SelectionTarget`], the masked object while its mask is edited, the Appearance panel's active item and the picked
+/// gradient mesh points (see [`current_transparency`]).
+pub(crate) type TransparencyTarget = (SelectionTarget, Option<NodeId>, Option<usize>, Option<Vec<(NodeId, Vec<usize>)>>);
+
+/// The [`TransparencyTarget`] of the active document.
+pub(crate) fn transparency_target(app: &VectorcraftApp) -> TransparencyTarget {
+    let masked = app.session.active().and_then(|st| st.doc.mask_edit.as_ref()).map(|m| m.object);
+    (selection_target(app), masked, app.session.appearance_item(), app.session.mesh_points_picked())
+}
+
 /// Is the active proxy "?" (the selected objects' paints differ)?
 pub(crate) fn active_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
     let (f, s) = mixed_paints(app, ctx);
@@ -1031,9 +1058,8 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui) -> Option<Color> 
         .spacing(SwatchSpacing::Spaced)
         .drag_payload(move |drag: &ListDrag<usize>| dragged.get(drag.grabbed).map(|c| PanelDrag::paint(Paint::solid(*c))))
         .show(ui);
-    // The palette reports the cell's sRGB; the stored colour keeps its own model.
-    let rgba = out.edit?.value()?.to_rgba();
-    stored.into_iter().zip(&cells).find(|(_, (_, cell))| cell.to_rgba() == rgba).map(|(c, _)| c)
+    // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
+    out.picked_swatch.and_then(|i| stored.get(i).copied())
 }
 
 /// A colour as command JSON, keeping its model.

@@ -204,7 +204,8 @@ struct Reading {
     path: Vec<Step>,
     function: Rc<str>,
     /// Objects of host classes are read as [`crate::host_ref`] gives them, a `File` as its path under
-    /// [`crate::FILE_REF_KEY`], and a plain object that has either key is refused.
+    /// [`crate::FILE_REF_KEY`], and a plain object that has one of the keys, or
+    /// [`crate::FOLDER_REF_KEY`], is refused.
     hosted: bool,
 }
 
@@ -293,6 +294,9 @@ impl Interp {
                 }
                 Shape::Plain(o.props.iter().filter(|(_, p)| p.enumerable()).map(|(k, p)| (k.clone(), p.clone())).collect())
             }
+            // A host reads plain data without running script, so a proxy, whose traps are script,
+            // is refused, as is any other object that is not plain data.
+            Class::Proxy(_) => return Err(self.data_error(r, ErrorType::Type, "is a proxy, not plain data")),
             other => {
                 let what = format!("is a {}, not plain data", other.name());
                 return Err(self.data_error(r, ErrorType::Type, &what));

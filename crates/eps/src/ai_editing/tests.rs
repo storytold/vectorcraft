@@ -16261,6 +16261,281 @@ fn dynamic_symbols_and_their_instance_changes_survive_a_round_trip() {
     assert!(got[2].is_empty());
 }
 
+/// A document with one instance of dynamic symbol "Leaf", whose art is `art`, with changes `overrides`.
+fn dynamic_instance_doc(art: impl FnOnce(&mut Document) -> Node, overrides: Vec<vectorcraft_doc::SymbolOverride>) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    let art = art(&mut doc);
+    doc.symbols.push(Symbol { dynamic: true, name: "Leaf".into(), art: Arc::new(art) });
+    let layer = doc.layers[0].id;
+    let mut i = instance(&mut doc, "Leaf", Affine::translate((10.0, 10.0)));
+    i.extras_mut().symbol_overrides = overrides;
+    doc.insert(Some(layer), usize::MAX, i).unwrap();
+    doc
+}
+
+/// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and
+/// returns the fills of the paths it reads back as and the opacities of all its objects.
+fn dynamic_instance_as_art(doc: &Document) -> (Vec<Paint>, Vec<f32>) {
+    let out = export_ai_editing(doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::SYMBOL_CHANGES), "{:?}", out.warnings);
+    let back = read_back(doc);
+    let kids = back.layers[0].children().unwrap();
+    assert!(!kids.iter().any(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })), "the instance stays live");
+    let (mut fills, mut opacities) = (vec![], vec![]);
+    for k in kids {
+        vectorcraft_doc::swatches::walk_with_masks(k, &mut |n| {
+            opacities.push(n.opacity);
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                fills.extend(n.appearance.items.iter().filter_map(|i| match i {
+                    AppearanceItem::Fill(f) => Some(f.paint.clone()),
+                    _ => None,
+                }));
+            }
+        });
+    }
+    (fills, opacities)
+}
+
+#[test]
+fn a_dynamic_instance_whose_changed_part_follows_an_empty_path_is_written_as_its_art() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+            let sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            Node::group(doc.alloc_id(), vec![Arc::new(empty), Arc::new(sq)])
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![1], fill: Some(solid(red)), ..Default::default() }],
+    );
+    let (fills, _) = dynamic_instance_as_art(&doc);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+}
+
+#[test]
+fn a_dynamic_instance_whose_art_loses_an_empty_path_after_the_changed_part_is_written_as_its_art() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+            Node::group(doc.alloc_id(), vec![Arc::new(sq), Arc::new(empty)])
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(solid(red)), ..Default::default() }],
+    );
+    let (fills, _) = dynamic_instance_as_art(&doc);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+}
+
+#[test]
+fn a_dynamic_instance_stays_live_when_an_empty_path_after_its_changed_part_moves_nothing() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let a = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            let b = square(doc, Rect::new(20.0, 0.0, 30.0, 10.0), LEAF);
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+            Node::group(doc.alloc_id(), vec![Arc::new(a), Arc::new(b), Arc::new(empty)])
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(solid(red)), ..Default::default() }],
+    );
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::SYMBOL_CHANGES]);
+    let back = read_back(&doc);
+    let kids = back.layers[0].children().unwrap();
+    assert!(matches!(kids[0].kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(kids[0].extras().symbol_overrides, doc.layers[0].children().unwrap()[0].extras().symbol_overrides);
+}
+
+#[test]
+fn a_dynamic_instance_with_a_named_or_transparent_root_and_one_kept_child_is_written_as_its_art() {
+    for named in [true, false] {
+        let doc = dynamic_instance_doc(
+            |doc| {
+                let sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+                let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+                let mut root = Node::group(doc.alloc_id(), vec![Arc::new(sq), Arc::new(empty)]);
+                if named {
+                    root.name = Some("Branch".into());
+                } else {
+                    root.opacity = 0.5;
+                }
+                root
+            },
+            vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+        );
+        let (fills, opacities) = dynamic_instance_as_art(&doc);
+        assert_eq!(fills.len(), 1, "{fills:?}");
+        assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+        if !named {
+            assert!(opacities.iter().any(|o| (o - 0.5).abs() < 1e-3), "{opacities:?}");
+        }
+    }
+}
+
+#[test]
+fn a_dynamic_instance_with_a_root_override_and_one_kept_child_is_written_as_its_art() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
+            let mut sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            sq.opacity = 0.5;
+            Node::group(doc.alloc_id(), vec![Arc::new(empty), Arc::new(sq)])
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![], opacity: Some(0.5), ..Default::default() }],
+    );
+    dynamic_instance_as_art(&doc);
+    let back = read_back(&doc);
+    fn path_opacities(n: &Node, parent: f32, out: &mut Vec<f32>) {
+        let opacity = parent * n.opacity;
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            out.push(opacity);
+        }
+        for child in n.children().into_iter().flatten() {
+            path_opacities(child, opacity, out);
+        }
+    }
+    let mut opacities = vec![];
+    for child in back.layers[0].children().unwrap() {
+        path_opacities(child, 1.0, &mut opacities);
+    }
+    assert_eq!(opacities.len(), 1, "{opacities:?}");
+    assert!((opacities[0] - 0.25).abs() < 1e-3, "{opacities:?}");
+}
+
+#[test]
+fn a_dynamic_instance_whose_override_targets_an_omitted_child_is_written_as_its_art() {
+    for nested in [false, true] {
+        let doc = dynamic_instance_doc(
+            |doc| {
+                let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
+                let a = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+                let b = square(doc, Rect::new(20.0, 0.0, 30.0, 10.0), LEAF);
+                let root = Node::group(doc.alloc_id(), vec![Arc::new(empty), Arc::new(a), Arc::new(b)]);
+                if nested { Node::group(doc.alloc_id(), vec![Arc::new(root)]) } else { root }
+            },
+            vec![vectorcraft_doc::SymbolOverride {
+                path: if nested { vec![0, 0] } else { vec![0] },
+                fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))),
+                ..Default::default()
+            }],
+        );
+        let (fills, _) = dynamic_instance_as_art(&doc);
+        assert_eq!(fills.len(), 2, "{fills:?}");
+        assert!(fills.iter().all(|f| *f == solid(LEAF)), "the squares keep their original fills: {fills:?}");
+    }
+}
+
+#[test]
+fn a_dynamic_instance_with_a_root_note_and_one_kept_child_is_written_as_its_art() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
+            let mut root = Node::group(doc.alloc_id(), vec![Arc::new(sq), Arc::new(empty)]);
+            root.extras_mut().attrs = Some(Box::new(vectorcraft_doc::ObjectAttributes { note: "Branch note".into(), ..Default::default() }));
+            root
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+    );
+    let (fills, _) = dynamic_instance_as_art(&doc);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+}
+
+#[test]
+fn dynamic_instances_on_a_large_canvas_or_in_clipped_art_do_not_serialize_overrides() {
+    for clipped in [false, true] {
+        let o = vectorcraft_doc::SymbolOverride { fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() };
+        let mut doc = dynamic_instance_doc(|doc| square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF), vec![o; 40_000]);
+        if clipped {
+            let layer = doc.layers[0].id;
+            let id = doc.layers[0].children().unwrap()[0].id;
+            let art = doc.remove(id).unwrap();
+            let outline = square(&mut doc, Rect::new(0.0, 0.0, 15.0, 15.0), LEAF);
+            let clip = group(&mut doc, vec![outline], false);
+            let g = group(&mut doc, vec![clip, (*art).clone()], true);
+            doc.insert(Some(layer), usize::MAX, g).unwrap();
+        } else {
+            doc = on_large_canvas(doc);
+        }
+        writer::OVERRIDE_SERIALIZATIONS.with(|count| count.set(0));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        writer::OVERRIDE_SERIALIZATIONS.with(|count| assert_eq!(count.get(), 0));
+        assert!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART), "{:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::SYMBOL_CHANGES), "{:?}", out.warnings);
+    }
+}
+
+#[test]
+fn a_live_dynamic_instance_serializes_its_overrides_once() {
+    let doc = dynamic_instance_doc(
+        |doc| square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF),
+        vec![vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() }],
+    );
+    writer::OVERRIDE_SERIALIZATIONS.with(|count| count.set(0));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    writer::OVERRIDE_SERIALIZATIONS.with(|count| assert_eq!(count.get(), 1));
+    assert_eq!(out.warnings, [writer::SYMBOL_CHANGES]);
+    let back = read_back(&doc);
+    let got = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(got.kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(got.extras().symbol_overrides, doc.layers[0].children().unwrap()[0].extras().symbol_overrides);
+}
+
+#[test]
+fn a_dynamic_instance_stays_live_with_an_out_of_range_override_after_an_empty_path() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let a = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            let b = square(doc, Rect::new(20.0, 0.0, 30.0, 10.0), LEAF);
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+            Node::group(doc.alloc_id(), vec![Arc::new(a), Arc::new(b), Arc::new(empty)])
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![5], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+    );
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::SYMBOL_CHANGES]);
+    let back = read_back(&doc);
+    let got = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(got.kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(got.extras().symbol_overrides, doc.layers[0].children().unwrap()[0].extras().symbol_overrides);
+    assert!(vectorcraft_doc::symbol_overrides::part(&doc.symbols[0].art, &[5]).is_none());
+    assert!(vectorcraft_doc::symbol_overrides::part(&back.symbols[0].art, &[5]).is_none());
+}
+
+#[test]
+fn a_dynamic_instance_whose_changed_part_follows_an_empty_compound_path_is_written_as_its_art() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+            let compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![Arc::new(empty)], rule: FillRule::EvenOdd });
+            let sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            let mut root = Node::group(doc.alloc_id(), vec![Arc::new(compound), Arc::new(sq)]);
+            root.name = Some("Branch".into());
+            root
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![1], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+    );
+    let (fills, _) = dynamic_instance_as_art(&doc);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+}
+
+#[test]
+fn a_dynamic_instance_whose_changes_pass_the_size_limit_is_written_as_its_art() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let o = vectorcraft_doc::SymbolOverride { fill: Some(solid(red)), opacity: Some(0.5), ..Default::default() };
+    let doc = dynamic_instance_doc(|doc| square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF), vec![o; 40_000]);
+    assert!(serde_json::to_vec(&doc.layers[0].children().unwrap()[0].extras().symbol_overrides).unwrap().len() > 1 << 20);
+    let (fills, opacities) = dynamic_instance_as_art(&doc);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+    assert!(opacities.iter().any(|o| (o - 0.5).abs() < 1e-3), "{opacities:?}");
+}
+
 #[test]
 fn static_symbols_write_no_dynamic_entries() {
     let mut doc = dynamic_doc();

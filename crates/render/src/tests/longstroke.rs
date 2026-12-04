@@ -275,12 +275,19 @@ fn short_dashed_strokes_are_outlined_whole() {
     let one = BezPath::from_vec(vec![kurbo::PathEl::MoveTo(Point::new(100.0, 100.0))]);
     let mut dot = one.clone();
     dot.line_to((100.0, 100.0));
-    for (what, bp) in
-        [("empty", BezPath::new()), ("one anchor", one), ("one anchor, closed on itself", dot), ("a ring of 40 anchors", ring(40, 80.0))]
-    {
+    // The ring is outlined once; the degenerate paths only have to draw what a whole outline draws.
+    for (what, bp, ring_of_40) in [
+        ("empty", BezPath::new(), false),
+        ("one anchor", one, false),
+        ("one anchor, closed on itself", dot, false),
+        ("a ring of 40 anchors", ring(40, 80.0), true),
+    ] {
         let d = doc(&bp, st.clone());
         let mut r = Renderer::new();
         let img = render(&mut r, &d, Point::new(100.0, 100.0));
+        if ring_of_40 {
+            assert_eq!(r.strokes.len(), 1, "{what}: one outline");
+        }
         assert!(r.strokes.values().all(|e| e.crop.is_none()), "{what}: outlined whole");
         assert!(img.pixels == whole(&d, Point::new(100.0, 100.0)).pixels, "{what}: the same pixels");
     }
@@ -393,6 +400,7 @@ fn a_stroke_a_wide_stroke_crosses_over_stays_whole() {
     let at = Point::new(20_000.0, 2.0);
     let mut r = Renderer::new();
     let img = render(&mut r, &d, at);
+    assert_eq!(r.strokes.len(), 1, "one outline");
     assert!(r.strokes.values().all(|e| e.crop.is_none()));
     assert!(img.pixels == whole(&d, at).pixels);
 }

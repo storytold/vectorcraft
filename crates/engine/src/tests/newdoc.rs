@@ -138,6 +138,45 @@ fn a_preset_starts_the_document_and_params_change_it() {
 }
 
 #[test]
+fn a_bad_preset_or_preset_category_is_an_error() {
+    let s = new_doc(json!({"preset": "A4", "presetCategory": "print"}));
+    assert!((s.doc().unwrap().doc.artboards[0].rect.height() - 841.89).abs() < 0.01);
+    for p in [
+        json!({"preset": "A4", "presetCategory": "Napkins"}),
+        json!({"preset": "A4", "presetCategory": 5}),
+        json!({"preset": "A4", "presetCategory": ""}),
+        json!({"preset": "A4", "presetCategory": " Print "}),
+        json!({"presetCategory": "Print"}),
+        json!({"presetCategory": "Napkins"}),
+        json!({"preset": 5}),
+        json!({"preset": true, "presetCategory": "Print"}),
+    ] {
+        assert!(Session::new().execute("file.new", &p).is_err(), "file.new {p}");
+        let mut save = p.clone();
+        save["name"] = json!("Mine");
+        assert!(Session::new().execute("file.newPresets.save", &save).is_err(), "file.newPresets.save {save}");
+    }
+    let e = Session::new().execute("file.new", &json!({"preset": "A4", "presetCategory": "Napkins"})).unwrap_err().to_string();
+    assert!(e.contains("unknown category `Napkins`"), "{e}");
+    // Null leaves a param out.
+    Session::new().execute("file.new", &json!({"preset": null, "presetCategory": null})).unwrap();
+    // A step this version took replays, and one an earlier version took still plays as it did then.
+    let recorded = new_doc(json!({"preset": "A4", "presetCategory": "print"}));
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
+    let mut recorded = new_doc(json!({}));
+    recorded.journal.last_mut().unwrap().1["presetCategory"] = json!("Print");
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
+}
+
+#[test]
 fn ppi_overprint_preview_and_bad_params() {
     // Overprint Preview is process-wide.
     let _view = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -219,6 +258,8 @@ fn replayed_counts_keep_their_rounding_and_range_rules() {
         ("rows", 2.4, 2),
         ("rows", 0.6, 1),
         ("rows", 1000.4, 1000),
+        ("rows", 1000.6, 1000),
+        ("rows", 5000.0, 1000),
     ] {
         let mut p = json!({"width": 10, "height": 10, "artboards": 4,
             "artboardLayout": {"layout": "gridByColumn", "spacing": 0}});
@@ -236,8 +277,11 @@ fn replayed_counts_keep_their_rounding_and_range_rules() {
             p["artboardLayout"][key] = json!(expected);
         }
         assert_eq!(boards(&s), boards(&new_doc(p)));
+        if key == "rows" {
+            assert_eq!(presets(&mut s, "Recent")[0]["artboardLayout"]["rows"], json!(expected), "{value}");
+        }
     }
-    for layout in [json!({"columns": 0.6}), json!({"rows": 0.4}), json!({"rows": 1000.6})] {
+    for layout in [json!({"columns": 0.6}), json!({"rows": 0.4})] {
         let mut p = json!({"artboardLayout": layout});
         p["artboardLayout"]["layout"] = json!("gridByColumn");
         let mut s = Session::new();
@@ -343,6 +387,25 @@ fn a_saved_preset_with_values_out_of_range_reads_in_range() {
     let custom = presets(&mut s, "Recent").into_iter().find(|p| p["name"] == "Custom").unwrap();
     s.execute("file.new", &custom).unwrap();
     assert_eq!(boards(&s).iter().map(|r| r.x0).collect::<Vec<_>>(), [0.0, 100.0, 200.0], "side by side, not overlapping");
+}
+
+/// A saved preset whose rows the preferences hold above the most `file.new` takes reads as that
+/// most, so `file.new` takes the preset as `file.newPresets` lists it; no rows stay no rows.
+#[test]
+fn a_saved_preset_with_too_many_rows_reads_in_range() {
+    let mut s = Session::new();
+    let prefs = json!({
+        "newDocPresets": [
+            {"name": "Tall", "width": 10, "height": 10, "artboards": 4, "layout": "gridByColumn", "rows": 1001},
+            {"name": "Plain", "width": 10, "height": 10, "artboards": 4, "layout": "gridByColumn", "rows": 0},
+        ],
+    });
+    s.apply_prefs(serde_json::from_value(prefs).unwrap());
+    let saved = presets(&mut s, "Saved");
+    assert_eq!(saved[0]["artboardLayout"]["rows"], json!(1000), "{}", saved[0]);
+    assert_eq!(saved[1]["artboardLayout"].get("rows"), None, "{}", saved[1]);
+    s.execute("file.new", &saved[0]).unwrap();
+    assert_eq!(boards(&s).len(), 4);
 }
 
 /// `file.new` and `artboard.new` take the same largest artboard side (the canvas less the largest

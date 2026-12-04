@@ -2220,7 +2220,10 @@ fn brushes_without_modes_vary_randomly_as_before() {
         serde_json::to_value(Variation::ALL).unwrap(),
         serde_json::json!(["fixed", "random", "pressure", "tilt", "bearing", "rotation", "stylusWheel"])
     );
-    assert!(Variation::ALL.iter().all(|v| Variation::parse(v.id()) == Some(*v) && serde_json::to_value(v).unwrap() == v.id()));
+    let ids: Vec<&str> = Variation::ALL.iter().map(|v| v.id()).collect();
+    assert_eq!(serde_json::to_value(Variation::ALL).unwrap(), serde_json::json!(ids), "saved names are the ids");
+    assert_eq!(Variation::parse("stylusWheel"), Some(Variation::StylusWheel));
+    assert_eq!(Variation::parse("wheel"), None);
     assert!(!Variation::offered(false).contains(&Variation::StylusWheel) && Variation::offered(true).contains(&Variation::StylusWheel));
 }
 
@@ -2228,6 +2231,7 @@ fn brushes_without_modes_vary_randomly_as_before() {
 #[test]
 fn junk_pressure_brushes_draw_finite_art() {
     let bp = preview_path(120.0, 24.0);
+    let mut drawn = 0;
     for (size, var) in [(1e308, 1e308), (-1e308, 1e308), (0.0, -1e308), (f64::MAX, f64::MAX)] {
         for profile in [vec![], vec![(0.0, 2.0), (0.0, -1.0), (5.0, 0.5)], vec![(1.0, 1.0), (0.0, 0.0)]] {
             let out = stroke_pieces(&Document::new(1.0, 1.0), &pressure_calli(size, var), &bp, &pressed(profile));
@@ -2236,8 +2240,10 @@ fn junk_pressure_brushes_draw_finite_art() {
                 all_points(n, &mut pts);
             }
             assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()), "{size} {var}");
+            drawn += usize::from(!pts.is_empty());
         }
     }
+    assert_eq!(drawn, 12, "brushes that draw");
 }
 
 /// A scatter brush of 10 × 4 pt rectangles whose size goes from `lo` % to `hi` % as `mode` says.
