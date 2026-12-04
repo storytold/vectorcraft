@@ -49,8 +49,6 @@ jobs:
           save-if: false
       - name: Apply RC version
         run: cargo xtask version set "$RC_VERSION"
-      - name: Test shared print library
-        run: cargo test --locked -p craft-print --lib
       - name: Build universal package with ad-hoc signature
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
@@ -69,3 +67,17 @@ jobs:
           name: vectorcraft-0.26.0-print-rc.2-macos-universal-adhoc
           path: dist/release/*
           if-no-files-found: error
+  print-library:
+    name: Shared printing tests on macOS
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/craft-libs
+          ref: ${{ env.CRAFT_PRINT_REV }}
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CRAFT_PRINT_REV"
+          cargo test --locked -p craft-print --lib
