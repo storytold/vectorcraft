@@ -6980,5 +6980,6 @@ fn the_worker_s_frame_reaches_its_texture_image_in_the_buffer_it_was_rendered_in
     // A raster whose pixels don't match its size gives an empty image of that size.
     let short = vectorcraft_render::Rendered { width: 3, height: 2, pixels: vec![u32::MAX; 5] };
     let empty = color_image_owned(short);
+    assert_eq!(empty.pixels.len(), 6, "the empty image has one pixel per position of its size");
     assert!(empty.size == [3, 2] && empty.pixels.iter().all(|c| *c == Color32::TRANSPARENT), "a raster of the wrong length is not shown");
 }
