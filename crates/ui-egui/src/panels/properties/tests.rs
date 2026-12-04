@@ -1027,6 +1027,34 @@ fn unfinished_opacity_does_not_reach_the_next_selected_object() {
     assert_eq!((opacity(&panel, &a), opacity(&panel, &b)), (0.5, 0.01), "the typing gives the new object 1%, not 20+1");
 }
 
+/// File › Revert drops an unfinished Opacity expression, though the reverted document has the same object, with the
+/// same opacity, selected again before the next frame.
+#[test]
+fn unfinished_opacity_is_dropped_by_file_revert() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+    app.run("transparency.set", json!({"ids": [a], "opacity": 50})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("properties-opacity-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Opacity.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the rectangle as saved.
+    rect(&mut app, 200.0, 20.0, 40.0, 40.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0)).frame();
+    panel.click_role("Opacity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("20+");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let opacity = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a.as_u64().unwrap())).unwrap().opacity;
+    assert_eq!(opacity, 0.01, "Revert drops the unfinished value: 1%, not 20+1");
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
