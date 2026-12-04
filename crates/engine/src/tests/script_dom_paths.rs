@@ -680,6 +680,68 @@ fn document_path_creators_use_the_active_layer_during_isolation() {
     }
 }
 
+/// A locked or hidden active layer does not take a script's new path: the path goes on the
+/// topmost shown, unlocked layer, where the app's own creation commands put new art.
+#[test]
+fn document_path_creators_skip_a_locked_or_hidden_active_layer() {
+    for (prop, value) in [("locked", true), ("visible", false)] {
+        for create in ["add()", "rectangle(100, 10, 20, 30)", "roundedRectangle(100, 10, 20, 30)", "ellipse()", "polygon()", "star()"] {
+            let (mut s, _, _) = doc();
+            let editable = s.active().unwrap().active_layer.unwrap();
+            let top = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+            assert_eq!(s.active().unwrap().active_layer, Some(top));
+            s.execute("layer.setProps", &json!({"id": top.0, prop: value})).unwrap();
+            let before = node(&s, editable).children().unwrap().len();
+            log(&mut s, &format!("app.activeDocument.pathItems.{create};"));
+            let st = s.active().unwrap();
+            assert!(st.doc.node(top).unwrap().children().unwrap().is_empty(), "{prop} {create}");
+            let children = st.doc.node(editable).unwrap().children().unwrap();
+            assert_eq!(children.len(), before + 1, "{prop} {create}");
+            let made = children.last().unwrap();
+            assert!(matches!(made.kind, NodeKind::Path { .. }), "{prop} {create}");
+        }
+    }
+}
+
+/// While an opacity mask is being edited, a locked mask layer refuses a script's new path instead
+/// of the path going on an ordinary layer outside the mask.
+#[test]
+fn document_path_creators_refuse_a_locked_mask_editing_layer() {
+    let (mut s, a, _) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    let layer = s.active().unwrap().doc.mask_edit.unwrap().layer;
+    assert_eq!(s.active().unwrap().active_layer, Some(layer));
+    s.execute("layer.setProps", &json!({"id": layer.0, "locked": true})).unwrap();
+    let before = art(&s);
+    let e = failure(&mut s, "app.activeDocument.pathItems.add();");
+    assert!(e.contains("onLayer must name an editable layer"), "{e}");
+    assert_eq!(art(&s), before);
+}
+
+#[test]
+fn document_path_creators_use_the_mask_editing_layer_after_the_active_layer_changes() {
+    let (mut s, a, _) = doc();
+    let ordinary = s.active().unwrap().active_layer.unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    let layer = s.active().unwrap().doc.mask_edit.unwrap().layer;
+    s.execute("layer.setCurrent", &json!({"id": ordinary.0})).unwrap();
+    s.execute("layer.setProps", &json!({"id": ordinary.0, "locked": true})).unwrap();
+    assert_eq!(s.active().unwrap().active_layer, Some(ordinary));
+    let before = node(&s, layer).children().unwrap().len();
+    let ordinary_before = node(&s, ordinary).children().unwrap().len();
+    log(&mut s, "app.activeDocument.pathItems.add();");
+    let st = s.active().unwrap();
+    assert_eq!(st.doc.mask_edit.unwrap().layer, layer);
+    let children = st.doc.node(layer).unwrap().children().unwrap();
+    assert_eq!(children.len(), before + 1);
+    assert!(matches!(children.last().unwrap().kind, NodeKind::Path { .. }));
+    // The mask's art is stored on its object, which stays on the ordinary layer; that layer gains
+    // no path of its own.
+    assert_eq!(node(&s, ordinary).children().unwrap().len(), ordinary_before);
+}
+
 #[test]
 fn paint_writes_refuse_generated_graph_design_paths() {
     for (kind, command) in [("column", "graph.column"), ("line", "graph.marker")] {
@@ -1914,6 +1976,71 @@ fn a_point_outside_an_inner_objects_on_path_group_is_stale_after_its_path_change
         "var P = app.activeDocument.pathItems, p = P.getByName('drive'), m = P.getByName('m');\
          var mp = m.pathPoints[0]; mp.anchor;\
          var q = p.pathPoints[0]; q.anchor = [q.anchor[0] - 50, q.anchor[1]]; app.undo();\
+         mp.anchor;",
+    );
+    assert!(e.contains("Stale path point"), "{e}");
+    assert_eq!(art(&s), before);
+}
+
+/// Global Edit gives an edit of one member to the others, so a point read of another member before
+/// the edit is stale afterwards, even when an undo puts the member back.
+#[test]
+fn a_point_of_another_global_edit_member_is_stale_after_an_edit_and_undo() {
+    let (mut s, a, _) = doc();
+    let c = rect(&mut s, 200.0, 100.0, 30.0, 40.0);
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "edit"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [c.0], "name": "m"})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let r = s.execute("select.globalEdit", &json!({})).unwrap();
+    assert_eq!(r["count"], json!(2), "{r}");
+    let before = art(&s);
+    let out = log(
+        &mut s,
+        "var P = app.activeDocument.pathItems, p = P.getByName('edit'), m = P.getByName('m');\
+         vc.log(m.pathPoints[0].anchor);\
+         var q = p.pathPoints[0]; q.anchor = [q.anchor[0] - 10, q.anchor[1]];\
+         vc.log(P.getByName('m').pathPoints[0].anchor); app.undo();",
+    );
+    assert_ne!(out[0], out[1], "the other member took the edit");
+    assert_eq!(art(&s), before);
+    let e = failure(
+        &mut s,
+        "var P = app.activeDocument.pathItems, p = P.getByName('edit'), m = P.getByName('m');\
+         var mp = m.pathPoints[0]; mp.anchor;\
+         var q = p.pathPoints[0]; q.anchor = [q.anchor[0] - 10, q.anchor[1]]; app.undo();\
+         mp.anchor;",
+    );
+    assert!(e.contains("Stale path point"), "{e}");
+    assert_eq!(art(&s), before);
+}
+
+/// Moving a group that holds the selected Global Edit member moves the other members too, so a
+/// point read of another member before the move is stale afterwards.
+#[test]
+fn a_point_of_another_global_edit_member_is_stale_after_its_group_moves_and_undoes() {
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 200.0, 100.0, 30.0, 40.0);
+    s.execute("object.setProps", &json!({"ids": [c.0], "name": "m"})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let r = s.execute("select.globalEdit", &json!({})).unwrap();
+    assert_eq!(r["count"], json!(2), "{r}");
+    let before = art(&s);
+    let out = log(
+        &mut s,
+        "var P = app.activeDocument.pathItems, m = P.getByName('m');\
+         vc.log(m.pathPoints[0].anchor);\
+         app.activeDocument.groupItems[0].translate(10, 0);\
+         vc.log(P.getByName('m').pathPoints[0].anchor); app.undo();",
+    );
+    assert_ne!(out[0], out[1], "the other member took the move");
+    assert_eq!(art(&s), before);
+    let e = failure(
+        &mut s,
+        "var P = app.activeDocument.pathItems, m = P.getByName('m');\
+         var mp = m.pathPoints[0]; mp.anchor;\
+         app.activeDocument.groupItems[0].translate(10, 0); app.undo();\
          mp.anchor;",
     );
     assert!(e.contains("Stale path point"), "{e}");
