@@ -328,13 +328,13 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
         let joining = || [FieldValue::Bool(true)];
         return vec![
             Param::new("color", tl!("Trail Color"), ParamKind::choice(colors, Some(swipe_trim::COLOURS[0].0.into()))),
-            Param::new("preferSelected", tl!("Trim Only the Selected Paths a Drag Reaches"), ParamKind::bool(true)),
-            Param::new("join", tl!("Join New Ends to Ends They Touch"), ParamKind::bool(true)),
-            Param::new("sameLayer", tl!("Only on the Same Layer"), ParamKind::bool(true)).under_row("join").enabled_when_in("join", joining()),
-            Param::new("sameStyle", tl!("Only Between Paths of the Same Style"), ParamKind::bool(false))
+            Param::new("preferSelected", tl!("If the Drag Hits Selected Paths, Trim Only Those"), ParamKind::bool(true)),
+            Param::new("join", tl!("Join Cut Ends to Touching Ends"), ParamKind::bool(true)),
+            Param::new("sameLayer", tl!("Only Paths on the Same Layer"), ParamKind::bool(true)).under_row("join").enabled_when_in("join", joining()),
+            Param::new("sameStyle", tl!("Only Paths with the Same Style"), ParamKind::bool(false))
                 .under_row("join")
                 .enabled_when_in("join", joining()),
-            Param::new("splitProfiles", tl!("Pieces Keep Their Part of a Width Profile"), ParamKind::bool(true)),
+            Param::new("splitProfiles", tl!("Split Width Profiles Between Pieces"), ParamKind::bool(true)),
             Param::new("weldProfiles", tl!("Joined Paths Keep Both Width Profiles"), ParamKind::bool(true))
                 .under_row("join")
                 .enabled_when_in("join", joining()),
