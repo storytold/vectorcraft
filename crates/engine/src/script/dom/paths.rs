@@ -170,6 +170,8 @@ fn path_ref(h: &super::Host, item: Item) -> Data {
 
 /// The index of the first point of each subpath of `subs`, followed by the number of points.
 fn starts(subs: &[SubPath]) -> Vec<usize> {
+    #[cfg(test)]
+    crate::script::LAYOUTS_BUILT.with(|n| n.set(n.get() + 1));
     let mut out = Vec::with_capacity(subs.len() + 1);
     let mut n = 0;
     for sp in subs {
@@ -1902,18 +1904,17 @@ fn path_selected_points(h: &super::Host, a: &[Data]) -> Answer {
             .filter_map(|&(s, i)| pd.subpaths.get(s).filter(|sp| !sp.anchors.is_empty()).map(|sp| [(s, i), (s, (i + 1) % sp.anchors.len())]))
             .flatten()
             .collect();
-        let partial = sel.partial(item.id).filter(|_| !held);
-        let mut picked = Vec::new();
-        let mut offset = 0;
-        for (s, sp) in pd.subpaths.iter().enumerate() {
-            for j in 0..sp.anchors.len() {
-                if partial.is_none_or(|a| a.contains(&(s, j)) && !ends.contains(&(s, j))) {
-                    picked.push(offset + j);
-                }
-            }
-            offset += sp.anchors.len();
+        let firsts = starts(&pd.subpaths);
+        match sel.partial(item.id).filter(|_| !held) {
+            // Direct-selected anchors that no selected segment ends at, in subpath and anchor
+            // order, which is the order of `pathPoints`.
+            Some(anchors) => anchors
+                .iter()
+                .filter(|&&(s, j)| pd.subpaths.get(s).is_some_and(|sp| j < sp.anchors.len()) && !ends.contains(&(s, j)))
+                .filter_map(|(s, j)| firsts.get(*s).map(|first| first + j))
+                .collect(),
+            None => (0..firsts.last().copied().unwrap_or(0)).collect(),
         }
-        picked
     })?;
     h.charge_call(picked.len() as u64)?;
     let points = picked.into_iter().map(|i| point_ref(h, item, i)).collect();

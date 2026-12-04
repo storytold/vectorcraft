@@ -1,4 +1,4 @@
-//! Opening and placing DXF drawings: the `dxf` options `document.open` and `file.place` read
+//! Opening and placing DXF and DWG drawings: the `dxf` options `document.open` and `file.place` read
 //! (layout, scale or fit, lineweights, centring, merged layers) and `document.dxfInfo` (layouts,
 //! layers, units) for the DXF Import Options dialog.
 
@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "DXF Info",
         [],
         None,
-        "{path} or {name?, dataBase64} what a DXF drawing holds → {version (2018, R12…), units (its drawing unit: Millimeters, Inches, Unitless…), layouts: [\"Model\", paper layouts…], layers: [name…], unit, scale (the default ratio: 1 unit = scale drawing units, the drawing at 1:1)}; a DWG answers an error saying to save it as DXF",
+        "{path} or {name?, dataBase64} what a DXF or DWG drawing holds → {version (2018, R12…; a DWG's is that of the DXF it converts to), units (its drawing unit: Millimeters, Inches, Unitless…), layouts: [\"Model\", paper layouts…], layers: [name…], unit, scale (the default ratio: 1 unit = scale drawing units, the drawing at 1:1)}",
         always,
         dxf_info
     )]
@@ -70,7 +70,7 @@ pub(super) fn options(cmd: &str, p: Option<&Value>) -> Result<ImportOptions> {
     })
 }
 
-/// Import a DXF drawing → the document and import notes.
+/// Import a DXF or DWG drawing → the document and import notes.
 pub(super) fn import(bytes: &[u8], o: &ImportOptions) -> Result<(Document, Vec<String>)> {
     let r = vectorcraft_cad::import(bytes, o).map_err(err)?;
     Ok((r.document, r.warnings))

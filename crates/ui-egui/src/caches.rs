@@ -308,6 +308,13 @@ pub struct SymbolInstances {
     /// One of them has a scale, rotation or shear that Reset Transformation would change; measured
     /// on the first read.
     pub transformed: Option<bool>,
+    /// The names of the symbols they are instances of, each once and sorted; found on the first
+    /// read.
+    pub names: Option<Vec<String>>,
+    /// The symbol the selected objects share when every one is a symbol instance, blank when they
+    /// are instances of different symbols, and `None` inside when nothing is selected or one is not
+    /// an instance; found on the first read.
+    pub shared: Option<Option<String>>,
 }
 
 /// [`CanvasCache::print_tiling`]: the print tiling of (document uid, revision).

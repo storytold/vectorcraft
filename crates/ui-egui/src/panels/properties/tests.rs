@@ -1027,6 +1027,34 @@ fn unfinished_opacity_does_not_reach_the_next_selected_object() {
     assert_eq!((opacity(&panel, &a), opacity(&panel, &b)), (0.5, 0.01), "the typing gives the new object 1%, not 20+1");
 }
 
+/// File › Revert drops an unfinished Opacity expression, though the reverted document has the same object, with the
+/// same opacity, selected again before the next frame.
+#[test]
+fn unfinished_opacity_is_dropped_by_file_revert() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+    app.run("transparency.set", json!({"ids": [a], "opacity": 50})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("properties-opacity-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Opacity.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the rectangle as saved.
+    rect(&mut app, 200.0, 20.0, 40.0, 40.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0)).frame();
+    panel.click_role("Opacity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("20+");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let opacity = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a.as_u64().unwrap())).unwrap().opacity;
+    assert_eq!(opacity, 0.01, "Revert drops the unfinished value: 1%, not 20+1");
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -1848,6 +1876,107 @@ fn objects_on_path_options_set_pivot_and_rotate_in_one_undo_step() {
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step for both groups");
 }
 
+/// Clicks Rotate, selects its text and types `3+`, leaving the value unfinished.
+fn unfinished_rotate(panel: &mut Panel) {
+    use craft::ui::contract::Role;
+    panel.click_role("Rotate", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("3+");
+}
+
+/// Types `1` into the focused field and presses Enter.
+fn finish_with_one(panel: &mut Panel) {
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+}
+
+/// A Rotate value typed for one Objects on Path group and not yet entered stays with that group:
+/// with the selection unchanged, `3+` then `1` and Enter gives 4°. After another group with the
+/// same Rotate is selected, the field shows that group's value and `1` and Enter gives it 1°. The
+/// same groups selected in another order keep the value.
+#[test]
+fn an_unfinished_rotate_value_does_not_reach_another_group() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let a = objects_on_path(&mut app, 150.0, 0.0);
+    let b = objects_on_path(&mut app, 250.0, 0.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, objects_on_path_options);
+    let rotates = |panel: &Panel| {
+        let app = panel.app();
+        (pivot_rotate(&app, &a).1, pivot_rotate(&app, &b).1)
+    };
+    unfinished_rotate(&mut panel);
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(rotates(&panel), (4.0, 0.0), "an unchanged target keeps the typed value");
+    panel.app().run("object.objectsOnPath.options", json!({"ids": [a], "rotate": 0})).unwrap();
+    panel.frame();
+
+    unfinished_rotate(&mut panel);
+    panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+    panel.frame();
+    assert_ne!(panel.value_role("Rotate", Role::SPIN_BUTTON).as_deref(), Some("3+"), "the field drops the value typed for a");
+    finish_with_one(&mut panel);
+    assert_eq!(rotates(&panel), (0.0, 1.0), "b takes 1°, not 3+1");
+
+    // The same groups selected in another order keep the value typed so far.
+    panel.app().run("object.objectsOnPath.options", json!({"ids": [b], "rotate": 0})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    unfinished_rotate(&mut panel);
+    panel.app().run("select.set", json!({"ids": [b, a]})).unwrap();
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(rotates(&panel), (4.0, 4.0), "the same groups in another order keep the typed value");
+}
+
+/// A Rotate value typed and not yet entered is dropped when another document becomes active, even
+/// where its group has the same id and Rotate.
+#[test]
+fn an_unfinished_rotate_value_is_dropped_by_another_document() {
+    let mut app = new_app();
+    let first = objects_on_path(&mut app, 150.0, 0.0);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let second = objects_on_path(&mut app, 150.0, 0.0);
+    assert_eq!(first, second, "both documents' groups have the same id");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let mut panel = Panel::new(app, objects_on_path_options);
+    let rotate = |panel: &mut Panel, index: u64| {
+        panel.app().run("document.activate", json!({"index": index})).unwrap();
+        pivot_rotate(&panel.app(), &first).1
+    };
+
+    unfinished_rotate(&mut panel);
+    panel.app().run("document.activate", json!({"index": 1})).unwrap();
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!((rotate(&mut panel, 0), rotate(&mut panel, 1)), (0.0, 1.0), "the other document takes 1°");
+}
+
+/// A Rotate value typed and not yet entered is dropped when File › Revert replaces the document's
+/// content, even where the restored group, selected again, has the same id and Rotate.
+#[test]
+fn an_unfinished_rotate_value_is_dropped_by_file_revert() {
+    let mut app = new_app();
+    let group = objects_on_path(&mut app, 150.0, 0.0);
+    let dir = vectorcraft_testkit::TempDir::new("objects-on-path-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Objects on Path.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the group as saved.
+    rect(&mut app, 300.0, 20.0, 20.0, 20.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    let mut panel = Panel::new(app, objects_on_path_options);
+    unfinished_rotate(&mut panel);
+
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [group]})).unwrap();
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(pivot_rotate(&panel.app(), &group).1, 1.0, "Revert drops the unfinished value");
+}
+
 /// The objects of the Objects on Path group `id`, in their order along the path.
 fn on_path(app: &VectorcraftApp, id: &Value) -> Vec<u64> {
     let d = &app.session.active().unwrap().doc;
@@ -1982,6 +2111,156 @@ fn dynamic_text_rows_follow_the_selected_area_type() {
     // A threaded frame turns the checkbox off.
     panel.app().run("text.thread.create", json!({})).unwrap();
     assert_eq!(dynamic_text::shown(&panel.app()).map(|s| (s.on, s.enabled)), Some((Some(false), false)));
+}
+
+/// Two area type frames at `x` 10 and 200 with Dynamic Text on, Word Gap 100% and Line Gap 2 pt, in a new document →
+/// their ids.
+fn dynamic_text_frames(app: &mut VectorcraftApp) -> (u64, u64) {
+    app.run("file.new", json!({"width": 500, "height": 400})).unwrap();
+    let mut make = |x: f64| {
+        let id = app.run("text.create", json!({"x": x, "y": 10, "text": "Panel\ntext", "area": {"width": 100, "height": 120}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("type.dynamicText", json!({"ids": [id], "on": true, "lineGap": 2})).unwrap();
+        id
+    };
+    (make(10.0), make(200.0))
+}
+
+/// The Word Gap and Line Gap of area type `id` in the active document.
+fn block_gaps(app: &VectorcraftApp, id: u64) -> (f64, f64) {
+    match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.area.block_gaps(),
+        _ => panic!("object {id} is not type"),
+    }
+}
+
+/// Selects all of the field `name`'s value and types `3+`, leaving it unfinished.
+fn type_unfinished(panel: &mut Panel, name: &str) {
+    use craft::ui::contract::Role;
+    panel.click_role(name, Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("3+");
+}
+
+/// A Word Gap or Line Gap typed for one frame and not yet entered is dropped when another frame with the same gap is
+/// selected, so it does not reach that frame. With the selection unchanged, the value typed so far is kept.
+#[test]
+fn dynamic_text_gaps_drop_an_unfinished_value_when_the_selection_changes() {
+    use craft::ui::contract::Role;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, b) = dynamic_text_frames(&mut app);
+    let mut panel = Panel::new(app, type_sections);
+    for (name, gap) in [("Word Gap", 0), ("Line Gap", 1)] {
+        let at = |panel: &Panel, id| {
+            let gaps = block_gaps(&panel.app(), id);
+            [gaps.0, gaps.1][gap]
+        };
+        let before = (at(&panel, a), at(&panel, b));
+        panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+        panel.frame();
+        type_unfinished(&mut panel, name);
+        panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+        panel.frame();
+        assert_ne!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some("3+"), "{name} drops the value typed for a");
+        panel.type_text("1");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((at(&panel, a), at(&panel, b)), (before.0, 1.0), "{name}: a keeps its gap, b takes 1, not 3+1");
+
+        // With the selection unchanged, 3+ then 1 gives 4.
+        type_unfinished(&mut panel, name);
+        panel.frame();
+        panel.type_text("1");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(at(&panel, b), 4.0, "{name}: an unchanged selection keeps the typed value");
+        panel.app().run("type.dynamicText", json!({"ids": [b], "wordGap": 100, "lineGap": 2})).unwrap();
+    }
+}
+
+/// The gap fields' unfinished value follows the area type frames Dynamic Text changes, not the selected objects: a
+/// rectangle added to the selection keeps it, and a frame moved into a selected group drops it.
+#[test]
+fn dynamic_text_gaps_keep_an_unfinished_value_while_the_frames_stay_the_same() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, b) = dynamic_text_frames(&mut app);
+    let square = app.run("shape.rectangle", json!({"x": 10, "y": 300, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, type_sections);
+    type_unfinished(&mut panel, "Word Gap");
+    panel.app().run("select.set", json!({"ids": [a, square]})).unwrap();
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(block_gaps(&panel.app(), a).0, 4.0, "the same frame keeps the typed value: 3+1");
+
+    // b and a group holding a, selected; a third frame moved into the group while a value is typed.
+    let c = {
+        let mut app = panel.app();
+        app.run("type.dynamicText", json!({"ids": [a], "wordGap": 100})).unwrap();
+        let c = app.run("text.create", json!({"x": 10, "y": 150, "text": "Panel\ntext", "area": {"width": 100, "height": 120}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("type.dynamicText", json!({"ids": [c], "on": true, "lineGap": 2})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let group = app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [b, group]})).unwrap();
+        c
+    };
+    panel.frame();
+    type_unfinished(&mut panel, "Word Gap");
+    let selected = panel.app().session.active().unwrap().selection.objects.clone();
+    let group = selected[1].0;
+    panel.app().run("layer.move", json!({"id": c, "target": group, "place": "inside"})).unwrap();
+    assert_eq!(panel.app().session.active().unwrap().selection.objects, selected, "b and the group stay selected");
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let gaps = [a, b, c].map(|id| block_gaps(&panel.app(), id).0);
+    assert_eq!(gaps, [1.0; 3], "all three frames take 1%, not 3+1");
+}
+
+/// A Word Gap typed in one document and not yet entered is dropped when another document whose frame has the same id
+/// and the same gap becomes active, and when File › Revert restores the frame.
+#[test]
+fn dynamic_text_gaps_drop_an_unfinished_value_in_another_document_or_after_revert() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, _) = dynamic_text_frames(&mut app);
+    let (other, _) = dynamic_text_frames(&mut app);
+    assert_eq!(other, a, "both documents' first frames have the same id");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, type_sections);
+    type_unfinished(&mut panel, "Word Gap");
+    panel.app().run("document.activate", json!({"index": 1})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let word_gap = |panel: &mut Panel, index: u64| {
+        panel.app().run("document.activate", json!({"index": index})).unwrap();
+        block_gaps(&panel.app(), a).0
+    };
+    assert_eq!((word_gap(&mut panel, 0), word_gap(&mut panel, 1)), (100.0, 1.0), "the other document's frame takes 1%, not 3+1");
+
+    // The second document, saved, then changed so that Revert has something to undo.
+    let dir = vectorcraft_testkit::TempDir::new("dynamic-text-revert");
+    {
+        let mut app = panel.app();
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("type.dynamicText", json!({"ids": [a], "wordGap": 100})).unwrap();
+        app.run("file.saveAs", json!({"path": dir.join("Dynamic Text.vectorcraft")})).unwrap();
+        app.run("shape.rectangle", json!({"x": 100, "y": 300, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+    }
+    panel.frame();
+    type_unfinished(&mut panel, "Word Gap");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(block_gaps(&panel.app(), a).0, 1.0, "Revert drops the unfinished value");
 }
 
 /// A document with a graph of `kind` and three series, selected → the graph's id.
