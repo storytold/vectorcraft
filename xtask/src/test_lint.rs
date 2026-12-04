@@ -1286,22 +1286,106 @@ fn workflow_scalar(line: &str) -> Option<String> {
 }
 
 /// Whether the text at `from` is an argument of an `echo` or `printf` command, and that command's
-/// pipeline does not write to `$GITHUB_ENV` ([`writes_env_file`]).
+/// output does not reach a `$GITHUB_ENV` writer ([`env_file_receives`]).
 fn printed(line: &str, from: usize) -> bool {
     let (start, end) = shell_command(line, from);
-    command_word(&line[start..from]).is_some_and(|w| matches!(w, "echo" | "printf")) && !writes_env_file(&line[start..end])
+    command_word(&line[start..from]).is_some_and(|w| matches!(w, "echo" | "printf")) && !env_file_receives(&line[start..end], from - start)
 }
 
 /// Whether the shell command that holds the word at `word` reads it as an assignment: an `export`,
-/// `env`, `declare`, `local`, `readonly` or `typeset` command, or a pipeline that writes to
-/// `$GITHUB_ENV` ([`writes_env_file`]). The setter has to be the command itself, not one of its
-/// arguments (`cargo test -- env "N=x"`). A path-qualified program (`/usr/bin/env`) is named by its
-/// last segment.
+/// `env`, `declare`, `local`, `readonly` or `typeset` command, or a pipeline whose `$GITHUB_ENV`
+/// writer receives the word's output ([`env_file_receives`]). The setter has to be the command
+/// itself, not one of its arguments (`cargo test -- env "N=x"`). A path-qualified program
+/// (`/usr/bin/env`) is named by its last segment. `env` reads assignments only up to its child
+/// command (`env printf '%s' "N=x"` passes the word to `printf`).
 fn assigned_by_command(line: &str, word: usize) -> bool {
     let (start, end) = shell_command(line, word);
-    command_word(&line[start..word])
-        .is_some_and(|w| ["export", "env", "declare", "local", "readonly", "typeset"].contains(&w.rsplit('/').next().unwrap_or(w)))
-        || writes_env_file(&line[start..end])
+    let text = &line[start..word];
+    let setter = command_word(text).is_some_and(|w| {
+        let name = w.rsplit('/').next().unwrap_or(w);
+        // `w` is a slice of `text`, so this is where it ends there.
+        let after = w.as_ptr() as usize - text.as_ptr() as usize + w.len();
+        ["export", "env", "declare", "local", "readonly", "typeset"].contains(&name) && (name != "env" || env_operands(&text[after..]))
+    });
+    setter || env_file_receives(&line[start..end], word - start)
+}
+
+/// Whether every word of `text`, the arguments of an `env` command before a word, is an option or an
+/// assignment, so `env` has not reached its child command yet. `-u` and `-C` take the next word.
+fn env_operands(text: &str) -> bool {
+    let mut words = shell_words(text).into_iter();
+    while let Some(w) = words.next() {
+        let bare = w.trim_matches(['"', '\'']);
+        if matches!(bare, "-u" | "--unset" | "-C" | "--chdir") {
+            words.next();
+        } else if !(bare.starts_with('-') || shell_assignment(bare)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `command` writes `$GITHUB_ENV` ([`writes_env_file`]) and the pipeline command that holds
+/// offset `word` sends its output there: it is the writer itself, or it leaves its standard output
+/// on the pipe. A redirection of standard output (`echo "N=x" > /dev/null |& tee -a
+/// "$GITHUB_ENV"`) sends it elsewhere; with `|&`, Bash joins standard error to the pipe after the
+/// command's own redirections.
+fn env_file_receives(command: &str, word: usize) -> bool {
+    if !writes_env_file(command) {
+        return false;
+    }
+    let pipes: Vec<usize> = shell_separators(command).into_iter().filter(|s| s.pipe).map(|s| s.end).collect();
+    let start = pipes.iter().copied().rfind(|&e| e <= word).unwrap_or(0);
+    let end = pipes.iter().copied().find(|&e| e > word).map_or(command.len(), |e| e - if command[..e].ends_with("|&") { 2 } else { 1 });
+    let element = &command[start..end];
+    writes_env_file(element) || !redirects_stdout(element)
+}
+
+/// Whether a pipeline command redirects its own standard output (`> file`, `1>> file`, `&> file`,
+/// `>&2`), outside quotes and outside the `( … )` and `{ … }` groups it holds.
+fn redirects_stdout(element: &str) -> bool {
+    let b = element.as_bytes();
+    let (mut quote, mut escaped, mut depth) = (None, false, 0usize);
+    for (i, &c) in b.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == b'\\' && quote != Some(b'\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == c {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => quote = Some(c),
+            b'(' | b'{' => depth += 1,
+            b')' | b'}' => depth = depth.saturating_sub(1),
+            b'>' if depth == 0 && (i == 0 || !matches!(b[i - 1], b'>' | b'<')) => {
+                // A descriptor number counts only when it is a whole word (`2>`, not `a2>`).
+                let digits = b[..i].iter().rev().take_while(|d| d.is_ascii_digit()).count();
+                let from = i - digits;
+                let fd = if from == 0 || b[from - 1].is_ascii_whitespace() { &element[from..i] } else { "" };
+                if fd.is_empty() || fd == "1" {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a line break after `before` continues a pipeline: the text before it ends with `|` or
+/// `|&` outside quotes, not with `||`.
+fn ends_with_pipe(before: &[u8]) -> bool {
+    let t = before.trim_ascii_end();
+    let t = t.strip_suffix(b"&").filter(|t| t.ends_with(b"|")).unwrap_or(t);
+    t.ends_with(b"|") && !t.ends_with(b"||") && !t.ends_with(b"\\|")
 }
 
 /// A shell control operator outside quotes: where it ends, and whether it is a pipe (`|`) rather
@@ -1312,7 +1396,7 @@ struct ShellSeparator {
 }
 
 /// The control operators of a shell script outside quotes, in order. A line break counts as a list
-/// separator unless a backslash continues it.
+/// separator unless a backslash continues it or it follows a pipe.
 fn shell_separators(script: &str) -> Vec<ShellSeparator> {
     let bytes = script.as_bytes();
     let (mut out, mut quote, mut escaped, mut i) = (vec![], None, false, 0);
@@ -1340,6 +1424,8 @@ fn shell_separators(script: &str) -> Vec<ShellSeparator> {
                     i += 1;
                 }
                 b'|' => out.push(ShellSeparator { end: i + 1, pipe: true }),
+                // A line break after a pipe continues the pipeline.
+                b'\n' if ends_with_pipe(&bytes[..i]) => {}
                 b';' | b'&' | b'\n' => out.push(ShellSeparator { end: i + 1, pipe: false }),
                 _ => {}
             }
@@ -1353,8 +1439,9 @@ fn shell_separators(script: &str) -> Vec<ShellSeparator> {
 /// `;`, `&`, `|` or line break before `at` outside quotes. Its pipeline ends at the next `;`, `&`,
 /// `||` or line break outside quotes, since `|` and Bash's `|&` pass its output on. A command
 /// inside a `{ … }` or `( … )` group runs on to the group's redirection
-/// (`{ echo A=1; } >> "$GITHUB_ENV"`). A backslash before a line break continues the command, and
-/// `&` in a redirection (`>&2`) does not end it.
+/// (`{ echo A=1; } >> "$GITHUB_ENV"`). A backslash before a line break continues the command, so
+/// does a pipe before one (`echo A=1 |` and `tee` on the next line), and `&` in a redirection
+/// (`>&2`) does not end it.
 fn shell_command(line: &str, at: usize) -> (usize, usize) {
     let b = line.as_bytes();
     let (mut quote, mut escaped) = (None, false);
@@ -1386,8 +1473,9 @@ fn shell_command(line: &str, at: usize) -> (usize, usize) {
         let redirect = c == b'&' && (i.checked_sub(1).is_some_and(|p| matches!(b[p], b'>' | b'<')) || b.get(i + 1) == Some(&b'>'));
         // The `&` of a `|&` pipe belongs to the pipe.
         let pipe = c == b'&' && i.checked_sub(1).is_some_and(|p| b[p] == b'|') && i.checked_sub(2).is_none_or(|p| b[p] != b'|');
-        let separator =
-            (matches!(c, b';' | b'&' | b'\n') && !redirect && !(pipe && i >= at)) || (c == b'|' && (i < at || b.get(i + 1) == Some(&b'|')));
+        let continued = c == b'\n' && ends_with_pipe(&b[..i]);
+        let separator = (matches!(c, b';' | b'&' | b'\n') && !redirect && !(pipe && i >= at) && !continued)
+            || (c == b'|' && (i < at || b.get(i + 1) == Some(&b'|')));
         if !separator {
             continue;
         }
@@ -1447,12 +1535,16 @@ fn workflow_code(line: &str) -> &str {
 
 /// Removes comment text outside quotes from a shell script that can hold several lines (a decoded
 /// `run` value): each comment ends at its line break, quotes stay open across line breaks, and a
-/// `#` starts a comment only where a word starts (`one#two` and `a\ #b` are one word).
+/// `#` starts a comment only where a word starts (`one#two` and `a\ #b` are one word). A line
+/// continuation outside single quotes is removed, so `MY_\` and `SAMPLES=x` on the next line give
+/// `MY_SAMPLES=x`.
 fn shell_code(script: &str) -> String {
     let (mut out, mut quote, mut escaped, mut comment) = (String::with_capacity(script.len()), None, false, false);
     // Whether the previous character ended a word: an unescaped space or control operator, or the
     // start of the script.
     let mut word_ended = true;
+    // An escaping backslash not yet written: it is dropped when a line break follows it.
+    let mut backslash = false;
     for c in script.chars() {
         let literal = escaped && !comment;
         let mut escape_start = false;
@@ -1472,14 +1564,24 @@ fn shell_code(script: &str) -> String {
                 _ => {}
             }
         }
-        if !comment {
-            out.push(c);
+        if escape_start {
+            backslash = true;
+        } else if !comment {
+            if std::mem::take(&mut backslash) && !(literal && c == '\n') {
+                out.push('\\');
+            }
+            if !(literal && c == '\n') {
+                out.push(c);
+            }
         }
         // A backslash and the line break after it (a line continuation) are removed and leave the
         // word state as it was; an escaped space or other character is part of the word.
         if !(escape_start || (literal && c == '\n')) {
             word_ended = !literal && (c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>'));
         }
+    }
+    if backslash {
+        out.push('\\');
     }
     out
 }
@@ -1646,8 +1748,10 @@ fn utf8_from(b: &[u8], at: usize) -> &str {
 }
 
 /// Where the name that starts at `at` (after any whitespace, Unicode whitespace included) starts
-/// and ends: letters, digits and `_`, non-ASCII ones included (`vérifier`). The whitespace can be
-/// longer than one [`utf8_from`] window, as where a long comment has been masked.
+/// and ends: letters, digits and `_`, and every other non-ASCII character that is not whitespace
+/// (`vérifier`, a combining accent), since masked code holds non-ASCII text only in names. The
+/// whitespace and the name can each be longer than one [`utf8_from`] window, as where a long
+/// comment has been masked.
 fn name_at(b: &[u8], at: usize) -> (usize, usize) {
     let mut start = at;
     loop {
@@ -1658,9 +1762,16 @@ fn name_at(b: &[u8], at: usize) -> (usize, usize) {
         }
         start += blank;
     }
-    let s = utf8_from(b, start);
-    let len = s.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(s.len());
-    (start, start + len)
+    let mut end = start;
+    loop {
+        let s = utf8_from(b, end);
+        let len = s.find(|c: char| !(c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace()))).unwrap_or(s.len());
+        end += len;
+        if len == 0 || len < s.len() {
+            break;
+        }
+    }
+    (start, end)
 }
 
 /// Every start of `word` in `b[from..to]` with no identifier character on either side.
@@ -1785,7 +1896,16 @@ fn norm_values(b: &[u8]) -> String {
     };
     while let Some(word) = cast_at(&text, from) {
         let at = if text[word - 1] == b' ' { word - 1 } else { word };
-        let start = receiver_start(&text, at);
+        let mut start = receiver_start(&text, at);
+        // A unary `-` or `!` binds tighter than `as`, so it is part of the operand (`-Kind::A as i8`
+        // runs `Neg` on `Kind::A`); one after an operand is a binary operator (`a - b as i8`).
+        while start > 0
+            && start < at
+            && matches!(text[start - 1], b'-' | b'!')
+            && !text[..start - 1].last().is_some_and(|&p| is_ident(p) || p >= 0x80 || matches!(p, b')' | b']' | b'}' | b'"' | b'\''))
+        {
+            start -= 1;
+        }
         let ty = word + 3;
         let end = ty + text[ty..].iter().take_while(|&&c| is_ident(c)).count();
         if start < at && PRIMITIVES.contains(&&text[ty..end]) {
@@ -2354,11 +2474,14 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
                 blank(&mut out, at, close + 1);
             }
         }
-        // Only a `let` statement, not the pattern of an `if let` or `while let`.
-        let statements = words(m, b"let", t.open, t.close)
+        // Only a `let` statement, not the pattern of an `if let` or `while let`. Statements are
+        // judged last first, and mentions are looked up in the code kept so far, so a call made
+        // only inside a closure that never runs (`let _ = || run();`) does not keep `run`.
+        let statements: Vec<usize> = words(m, b"let", t.open, t.close)
             .into_iter()
-            .filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')));
-        for at in statements {
+            .filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')))
+            .collect();
+        for at in statements.into_iter().rev() {
             // Non-ASCII letters (`_vérifier`) are part of the name, and Unicode whitespace is not.
             let (name, name_end) = name_at(m, at + 3);
             let name_end = name_end.min(t.close);
@@ -2399,8 +2522,8 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
             // Calling an async closure only makes a future, so one whose futures are all dropped
             // never runs either.
             let dropped = wild
-                || words(m, &m[name..name_end], end, t.close).is_empty()
-                || (is_async && closure && futures_dropped(m, &m[name..name_end], end, t.close));
+                || words(&out, &m[name..name_end], end, t.close).is_empty()
+                || (is_async && closure && futures_dropped(&out, &m[name..name_end], end, t.close));
             if unrun && dropped && end < t.close {
                 blank(&mut out, at, end + 1);
             }
@@ -2410,16 +2533,25 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
 }
 
 /// Whether every mention of the async closure `name` in `m[from..to]` calls it and drops the
-/// future: a statement `name();`, `let _ = name();`, or a `let` of a name the rest never mentions.
+/// future: a statement `name();`, `let _ = name();`, `drop(name());` (`std::mem::drop` included),
+/// or a `let` of a name the rest never mentions.
 fn futures_dropped(m: &[u8], name: &[u8], from: usize, to: usize) -> bool {
     words(m, name, from, to).into_iter().all(|p| {
         let open = skip_ws(m, p + name.len());
         let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() else { return false };
+        let before = m[..p].trim_ascii_end();
+        // `drop` takes the future and drops it unpolled; a wrapper such as `block_on` may run it.
+        if let Some(callee) = before.strip_suffix(b"(").map(<[u8]>::trim_ascii_end)
+            && let Some(path) = callee.strip_suffix(b"drop")
+            && !path.last().is_some_and(|&c| is_ident(c) || c == b'.')
+        {
+            let after = skip_ws(m, close + 1);
+            return m.get(after) == Some(&b')') && m.get(skip_ws(m, after + 1)) == Some(&b';');
+        }
         let semi = skip_ws(m, close + 1);
         if m.get(semi) != Some(&b';') {
             return false;
         }
-        let before = m[..p].trim_ascii_end();
         if before.last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')) {
             return true;
         }
@@ -2801,7 +2933,17 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                     let closes = source.len() - source.trim_end_matches(')').len();
                     let inner = &source[..source.len() - closes];
                     let ident = inner.bytes().rposition(|c| !is_ident(c)).map_or(0, |p| p + 1);
-                    let grouped = closes > 0 && ident >= closes && inner[..ident].ends_with(&"(".repeat(closes));
+                    // The parentheses of a call (`fallback(xs)`, `vec!(xs)`) hold an argument, not a
+                    // grouped receiver; a `!` without a name before it negates (`!(xs).is_empty()`).
+                    let called = |s: &[u8]| match s.last() {
+                        Some(&c) if is_ident(c) || c >= 0x80 || matches!(c, b')' | b']') => true,
+                        Some(b'!') => s.len() >= 2 && (is_ident(s[s.len() - 2]) || s[s.len() - 2] >= 0x80),
+                        _ => false,
+                    };
+                    let grouped = closes > 0
+                        && ident >= closes
+                        && inner[..ident].ends_with(&"(".repeat(closes))
+                        && !called(&inner.as_bytes()[..ident - closes]);
                     let (source, closes) = if grouped || closes == 0 { (inner, closes) } else { (source, 0) };
                     let start = if grouped { ident } else { source.bytes().rposition(|c| !is_ident(c)).map_or(0, |p| p + 1) };
                     let receiver = &source[start..];
@@ -2816,13 +2958,21 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                         .filter(|&p| norm(&body[p..to]).starts_with(&read))
                         .find(|&p| !may_shrink(&body[..to], receiver.as_bytes(), p + receiver.len()));
                     if let (true, Some(read_at)) = (plain, kept) {
-                        let count = compared_count(a, &body, v.t.open, (&text[..start], &text[i + g.len()..]), &read);
+                        // The comparison reads the whole grouped expression (`(xs).len() == 2`).
+                        let whole = format!("{}{g}", &head[outer..]);
+                        let count = compared_count(a, &body, v.t.open, (&text[..outer], &text[i + g.len()..]), &whole, false);
                         direct.push((receiver.to_owned(), to, read_at, count));
                     }
                     !plain
                 })
             });
-            other || reads_counted_local(&body, &locals, from, to)
+            // A saved count (`let n = xs.len(); assert_eq!(n, 2);`) guards `xs` like a direct check.
+            for (source, name, p) in counted_locals(&body, &locals, from, to) {
+                let around = (norm(&body[from..p]), norm(&body[p + name.len()..to]));
+                let count = compared_count(a, &body, v.t.open, (&around.0, &around.1), &name, true);
+                direct.push((source, to, p, count));
+            }
+            other
         })
     });
     let sizes = Sizes { file: &v.file.m, consts: OnceCell::new(), src: v.file.src, open: v.t.open, cond: RefCell::default() };
@@ -2868,8 +3018,9 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
             // check inside it, or after it, while nothing between the read and the `.all(…)` changes
             // its item count at all (`xs.push(1)` included).
             let guards = |root: Option<&str>, need: usize, call: usize| {
-                // An item read by a numeric index or a first-item unwrap shows that its own local has one.
-                if root.is_some_and(|r| item_roots.iter().any(|n| n == r)) {
+                // An item read by a numeric index or a first-item unwrap shows that its own local has
+                // that many items (`xs[1]` shows two, enough for `.windows(2)`).
+                if root.is_some_and(|r| item_roots.iter().any(|(n, items)| n == r && *items >= need)) {
                     return true;
                 }
                 direct.iter().any(|(name, to, read_at, count)| {
@@ -2972,10 +3123,10 @@ fn chain_root(text: &str) -> Option<&str> {
 /// The count that the size check `read` (`xs.len()`) is compared with in a guard operand of `a`,
 /// given the operand's text `around` the read: the other operand of an equality assertion whose
 /// operand is the read alone, or the name or number right of `==`, `>=` or `>` (left of `==`, `<=`
-/// or `<`). Only `.len()` and `.count()` give a count. The flag is true for a strict bound (`>`,
+/// or `<`). Only `.len()` and `.count()` give a count, or a `saved` local that holds one. The flag is true for a strict bound (`>`,
 /// `<`), where the collection holds at least one item more than the count.
-fn compared_count(a: &MacroCall, body: &[u8], open: usize, around: (&str, &str), read: &str) -> Option<(String, bool)> {
-    if !(read.ends_with(".len()") || read.ends_with(".count()")) {
+fn compared_count(a: &MacroCall, body: &[u8], open: usize, around: (&str, &str), read: &str, saved: bool) -> Option<(String, bool)> {
+    if !(saved || read.ends_with(".len()") || read.ends_with(".count()")) {
         return None;
     }
     let (before, after) = around;
@@ -4418,15 +4569,15 @@ fn strip_all_predicates(body: &mut [u8]) {
 /// Where test code accesses an item in a way that fails on an empty collection: a first item, or an
 /// index written as a number, for the assertion at `until` in `body`. The flag is true for an access
 /// whose collection is not a plain local (`rows()[0]`), which counts for every collection; the list
-/// names the plain locals that such accesses read (`expected` of `expected[1]`), each of which then
-/// has an item.
-fn first_item_guard(body: &[u8], sizes: &Sizes, until: usize) -> (bool, Vec<String>) {
+/// names the plain locals that such accesses read (`expected` of `expected[1]`), each with the
+/// number of items the access shows it has (`expected[1]` shows two).
+fn first_item_guard(body: &[u8], sizes: &Sizes, until: usize) -> (bool, Vec<(String, usize)>) {
     let compact = norm(body);
     // Where each byte of `compact` sits in `body`.
     let spots: Vec<usize> = body.iter().enumerate().filter(|(_, c)| !c.is_ascii_whitespace()).map(|(i, _)| i).collect();
     let (mut any, mut roots) = (false, vec![]);
-    let mut add = |head: &str| match chain_root(head) {
-        Some(root) => roots.push(root.to_owned()),
+    let mut add = |head: &str, items: usize| match chain_root(head) {
+        Some(root) => roots.push((root.to_owned(), items)),
         None => any = true,
     };
     let unwrapped = [".first().unwrap()", ".first().expect(", ".next().unwrap()", ".next().expect("];
@@ -4472,11 +4623,26 @@ fn first_item_guard(body: &[u8], sizes: &Sizes, until: usize) -> (bool, Vec<Stri
         // masked text, where `let xs` and `&mut xs` keep their spaces.
         let receiver = &b[receiver_start(b, at)..at];
         let after_access = spots.get(chain).copied().unwrap_or(body.len());
-        let shrunk = std::str::from_utf8(receiver).is_ok_and(plain_local) && may_shrink(&body[..until.max(after_access)], receiver, after_access);
-        !all_over_item && !shrunk && array_literal_len(&compact[..=end], sizes).is_none_or(|n| n == 0)
+        let local = std::str::from_utf8(receiver).is_ok_and(plain_local);
+        let shrunk = local && may_shrink(&body[..until.max(after_access)], receiver, after_access);
+        // An access after the assertion shows items only while nothing between them changes the
+        // count (`assert!(xs.iter().all(…)); xs.push(1); let _ = xs[0];`).
+        let access = spots.get(at).copied().unwrap_or(body.len());
+        let changed = local && access > until && may_change(&body[..access], receiver, until, false);
+        !all_over_item && !shrunk && !changed && array_literal_len(&compact[..=end], sizes).is_none_or(|n| n == 0)
     });
-    for (at, _) in indexed.chain(unwrapped.iter().flat_map(|g| compact.match_indices(g))) {
-        add(&compact[..at]);
+    for (at, matched) in indexed.chain(unwrapped.iter().flat_map(|g| compact.match_indices(g))) {
+        // `xs[k]` shows `k + 1` items; a first-item unwrap shows one.
+        let items = if matched == "[" {
+            compact[at + 1..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .fold(0usize, |n, d| n.saturating_mul(10).saturating_add(usize::from(d - b'0')))
+                .saturating_add(1)
+        } else {
+            1
+        };
+        add(&compact[..at], items);
     }
     (any || panicking_first_binding(body), roots)
 }
@@ -4741,7 +4907,7 @@ fn selector_touched(body: &[u8], name: &str, from: usize) -> bool {
 
 /// The plain locals an expression passes as call arguments or indexes after its root
 /// (`active` in `r.items(active)`, `i` in `rows[i]`): not method or field names, path segments,
-/// called names, closure parameters or `true` and `false`.
+/// called names, closure parameters, turbofish arguments or `true` and `false`.
 fn selector_locals(expr: &str) -> Vec<&str> {
     let b = expr.as_bytes();
     let mut out = vec![];
@@ -4758,8 +4924,15 @@ fn selector_locals(expr: &str) -> Vec<&str> {
             let close = i + 1 + close;
             let mut depth = 0usize;
             let mut body_end = b.len();
-            for (k, &c) in b.iter().enumerate().skip(close + 1) {
-                match c {
+            let mut k = close + 1;
+            while k < b.len() {
+                // A comma between turbofish arguments (`pick::<u8, u16>(i)`) does not end the body.
+                let past = skip_turbofish(b, k);
+                if past > k {
+                    k = past;
+                    continue;
+                }
+                match b[k] {
                     b'(' | b'[' | b'{' => depth += 1,
                     b')' | b']' | b'}' if depth == 0 => {
                         body_end = k;
@@ -4772,6 +4945,7 @@ fn selector_locals(expr: &str) -> Vec<&str> {
                     }
                     _ => {}
                 }
+                k += 1;
             }
             params.push((i, close, body_end));
             i = close + 1;
@@ -4781,6 +4955,12 @@ fn selector_locals(expr: &str) -> Vec<&str> {
     }
     let mut at = b.iter().take_while(|&&c| name_byte(c)).count();
     while at < b.len() {
+        // Turbofish arguments (`pick::<u8, u16>`) name types, not locals.
+        let past = skip_turbofish(b, at);
+        if past > at {
+            at = past;
+            continue;
+        }
         if !name_byte(b[at]) {
             at += 1;
             continue;
@@ -5861,6 +6041,7 @@ fn bindings(body: &[u8]) -> Vec<Binding> {
             let stop = statement_end(body, end);
             let stmt = norm(&body[end..stop]);
             let init = stmt.split_once('=').map_or("", |(_, init)| init);
+            let init_text = init;
             let counts = SIZE_CHECKS.iter().any(|g| init.contains(g));
             // Grouping parentheses are skipped: `(xs.len())` and `((xs).len())` read `xs`.
             let grouped = init.trim_start_matches('(');
@@ -5907,31 +6088,40 @@ fn bindings(body: &[u8]) -> Vec<Binding> {
                 .iter()
                 .any(|d| m == d.as_bytes())
             });
-            let counts = counts && !drains;
+            // A count through `by_ref()` (`xs.by_ref().count()`) consumes the source iterator; a
+            // length read through it (`xs.by_ref().len()`) does not.
+            let init_text = init_text.trim_end_matches(';');
+            let consumes = first_method.is_some_and(|m| m == b"by_ref") && !(init_text.ends_with(".len()") || init_text.ends_with(".is_empty()"));
+            let counts = counts && !drains && !consumes;
             Some(Binding { name: body[start..end].to_vec(), end: stop, counts, source, scope_end, init })
         })
         .collect()
 }
 
-/// Whether `body[from..to]` (an assertion operand) reads a local whose binding reaching that
+/// The reads in `body[from..to]` (an assertion operand) of a local whose binding reaching that
 /// point checks a size and was not assigned since, of a collection that no later code may shrink
-/// or replace.
-fn reads_counted_local(body: &[u8], all: &[Binding], from: usize, to: usize) -> bool {
-    all.iter().filter(|b| b.counts && b.name != b"_").any(|b| {
-        words(body, &b.name, from, to).into_iter().any(|p| {
+/// or replace: the collection's name, the local's name and where it is read. The count guards only
+/// that collection, not every `.all(…)` of the test.
+fn counted_locals(body: &[u8], all: &[Binding], from: usize, to: usize) -> Vec<(String, String, usize)> {
+    let mut out = vec![];
+    for b in all.iter().filter(|b| b.counts && b.name != b"_") {
+        for p in words(body, &b.name, from, to) {
             let prefix = body[..p].trim_ascii_end();
             if field_or_path(prefix) {
-                return false;
+                continue;
             }
             let reaching = all.iter().rfind(|o| o.name == b.name && o.end <= p && p < o.scope_end);
-            reaching
-                // A count whose collection is unknown (`let n = { let n = xs.len(); xs.clear(); n };`)
-                // cannot be shown to still hold.
-                .is_some_and(|r| {
-                    r.counts && !may_shrink(&body[..p], &r.name, r.end) && r.source.as_ref().is_some_and(|s| !may_shrink(body, s, r.init))
-                })
-        })
-    })
+            // A count whose collection is unknown (`let n = { let n = xs.len(); xs.clear(); n };`)
+            // cannot be shown to still hold.
+            let source = reaching
+                .filter(|r| r.counts && !may_shrink(&body[..p], &r.name, r.end))
+                .and_then(|r| r.source.as_ref().filter(|s| !may_shrink(body, s, r.init)).map(|s| String::from_utf8_lossy(s).into_owned()));
+            if let Some(source) = source {
+                out.push((source, String::from_utf8_lossy(&b.name).into_owned(), p));
+            }
+        }
+    }
+    out
 }
 
 /// Whether an assertion's (masked, whitespace-free) condition only says that there is a value.
@@ -6028,14 +6218,27 @@ fn status_condition(c: &str, depth: usize) -> bool {
         parts.push(&s[start..]);
         parts
     }
+    // A name, a path or a literal (`expected`, `true`, `Some(0)`, `-1`), which reads no other result.
+    fn plain(s: &str) -> bool {
+        let s = s.trim_start_matches(['&', '-']);
+        let s = s.strip_prefix("Some(").and_then(|r| r.strip_suffix(')')).unwrap_or(s).trim_start_matches(['&', '-']);
+        !s.is_empty() && s.bytes().all(|c| is_ident(c) || c >= 0x80 || c == b':')
+    }
     let c = unparenthesized(c);
     split(c, "||").into_iter().any(|alternative| {
         split(alternative, "&&").into_iter().all(|operand| {
             if operand.starts_with('(') && matching(operand.as_bytes(), 0) == Some(operand.len() - 1) {
-                status_condition(operand, depth + 1)
-            } else {
-                operand.contains(".success()") || operand.contains(".code()")
+                return status_condition(operand, depth + 1);
             }
+            // A comparison is a status check when one side is and the other is plain or a status
+            // too: `status.code() == Some(0)`, but not `(status.success() && dest.exists()) == true`.
+            let compared = top_level_at(operand, "==").into_iter().chain(top_level_at(operand, "!=")).min();
+            if let Some(at) = compared {
+                let (left, right) = (&operand[..at], &operand[at + 2..]);
+                let status = |s: &str| !plain(s) && status_condition(s, depth + 1);
+                return (status(left) && (plain(right) || status(right))) || (plain(left) && status(right));
+            }
+            operand.contains(".success()") || operand.contains(".code()")
         })
     })
 }
@@ -7448,8 +7651,15 @@ fn generic_depth(op: &[u8]) -> usize {
             continue;
         }
         match op[i] {
+            // A bracketed group inside the arguments, a const block included (`N::<{ 1 << 2 }>`),
+            // is skipped whole, as [`angle_end`] skips it; one still open at the end holds the
+            // operand.
+            b'(' | b'[' | b'{' if depth > 0 => match matching(op, i) {
+                Some(close) => i = close,
+                None => return depth,
+            },
             b'<' if depth > 0 => depth += 1,
-            b'>' if depth > 0 => depth -= 1,
+            b'>' if depth > 0 && op[i - 1] != b'-' => depth -= 1,
             _ => {}
         }
         i += 1;
@@ -7593,8 +7803,9 @@ fn field_value(base: &str, field: &str, pos: usize, local: &LocalAt) -> Option<(
         return field_value(&init, field, at, local);
     } else if base.starts_with('(') && matching(base.as_bytes(), 0) == Some(base.len() - 1) && top_level_at(&base[1..base.len() - 1], ",").is_empty()
     {
-        // Without a top-level comma the parentheses only group the value inside them: `(Pair(5))`.
-        (base[1..base.len() - 1].to_owned(), pos)
+        // Without a top-level comma the parentheses only group the value inside them: `(Pair(5))`,
+        // and each further layer is unwrapped the same way (`((Pair(5)))`).
+        return field_value(&base[1..base.len() - 1], field, pos, local);
     } else {
         (base.to_owned(), pos)
     };
@@ -7885,7 +8096,10 @@ fn loop_body(body: &[u8], iter: usize) -> Option<(usize, usize)> {
         let part = &body[from..open];
         // Only a keyword outside the expression's own delimiters (not the `if` inside a closure
         // passed to `filter(…)`) opens a block that belongs to the iterator.
-        let opens = OPENERS.iter().any(|k| words(part, k, 0, part.len()).into_iter().any(|at| bracket_depth(&part[..at]) == 0));
+        // A raw identifier (`r#loop()`) is a name, not the keyword.
+        let opens = OPENERS
+            .iter()
+            .any(|k| words(part, k, 0, part.len()).into_iter().any(|at| bracket_depth(&part[..at]) == 0 && !part[..at].ends_with(b"r#")));
         if !opens {
             return Some((open, close));
         }
@@ -14271,5 +14485,160 @@ mod tests {
         let body = b"for n in <Producer as Make<{ 1 + 1 }>>::items() { use_it(n) }";
         let before = body.windows(6).position(|w| w == b"use_it").unwrap_or(0);
         assert_eq!(for_binding(body, "n", before), Some(0));
+    }
+
+    #[test]
+    fn a_redirected_command_does_not_reach_the_environment_file_writer() {
+        let none = Vec::<String>::new();
+        let redirected = "  echo \"MY_SAMPLES=fixtures\" >/dev/null |& tee -a \"$GITHUB_ENV\"";
+        assert_eq!(upper_words(redirected).collect::<Vec<_>>(), none);
+        assert_eq!(upper_words(&redirected.replace('"', "")).collect::<Vec<_>>(), none, "an unquoted assignment");
+        assert_eq!(upper_words(&redirected.replace(">/dev/null ", "")).collect::<Vec<_>>(), ["MY_SAMPLES"]);
+        assert_eq!(upper_words(&redirected.replace(">/dev/null", "2>/dev/null")).collect::<Vec<_>>(), ["MY_SAMPLES"], "standard error only");
+    }
+
+    #[test]
+    fn env_reads_assignments_only_before_its_child_command() {
+        let child = "run: /usr/bin/env printf '%s\\n' \"MY_SAMPLES=fixtures\"";
+        assert_eq!(upper_words(child).collect::<Vec<_>>(), Vec::<String>::new());
+        let options = "run: env -u HOME \"MY_SAMPLES=fixtures\" cargo test";
+        assert_eq!(upper_words(options).collect::<Vec<_>>(), ["MY_SAMPLES"]);
+    }
+
+    #[test]
+    fn a_pipe_at_the_end_of_a_line_continues_the_pipeline() {
+        let block = "run: |\n  echo \"MY_SAMPLES=fixtures\" |&\n  tee -a \"$GITHUB_ENV\"\n";
+        assert_eq!(upper_words(block).collect::<Vec<_>>(), ["MY_SAMPLES"]);
+        assert_eq!(upper_words(&block.replace("|&", "|")).collect::<Vec<_>>(), ["MY_SAMPLES"], "a plain pipe");
+        assert_eq!(upper_words(&block.replace(" |&", "")).collect::<Vec<_>>(), Vec::<String>::new(), "two separate commands");
+    }
+
+    #[test]
+    fn a_line_continuation_inside_a_name_is_removed() {
+        assert_eq!(upper_words("run: \"export MY_\\\\\\nSAMPLES=x\"").collect::<Vec<_>>(), ["MY_SAMPLES"]);
+        assert_eq!(shell_code("export MY_\\\nSAMPLES=x"), "export MY_SAMPLES=x");
+        assert_eq!(shell_code("echo 'MY_\\\nSAMPLES=x'"), "echo 'MY_\\\nSAMPLES=x'", "inside single quotes");
+        assert_eq!(shell_code("echo a\\ b"), "echo a\\ b", "an escaped space");
+    }
+
+    #[test]
+    fn a_closure_name_is_read_whole() {
+        let src = "#[test]\nfn t() {\n    let NAME = || assert_eq!(compute(), 1);\n}\n";
+        for name in [format!("_{}", "e".repeat(1100)), "_e\u{301}".to_owned()] {
+            let unused = src.replace("NAME", &name);
+            assert_eq!(hits(&unused), [(2, "no-assertion")], "{}", name.len());
+            assert_eq!(hits(&unused.replace(";\n}", &format!(";\n    {name}();\n}}"))), [], "a called closure");
+        }
+    }
+
+    #[test]
+    fn a_unary_operator_belongs_to_the_cast_operand() {
+        assert_eq!(norm_values(b"-Kind::A as i8"), "[-Kind::A][0]");
+        assert_eq!(norm_values(b"!Flag::On as u8"), "[!Flag::On][0]");
+        assert_eq!(norm_values(b"-(Kind::A as i8)"), "-([Kind::A][0])");
+        assert_eq!(norm_values(b"a - Kind::A as i8"), "a-[Kind::A][0]");
+    }
+
+    #[test]
+    fn a_call_inside_a_discarded_closure_does_not_run_a_closure() {
+        let src = "#[test]\nfn t() {\n    let run = || assert_eq!(compute(), 1);\n    let _ = || run();\n}\n";
+        assert_eq!(hits(src), [(2, "no-assertion")]);
+        assert_eq!(hits(&src.replace("let _ = || run();", "run();")), [], "a call from the test");
+        assert_eq!(hits(&src.replace("let _ = || run();", "let _ = wrap(|| run());")), [], "a closure passed on");
+    }
+
+    #[test]
+    fn a_future_passed_to_drop_runs_no_assertion() {
+        let made = "#[test]\nfn t() {\n    let run = async || { assert_eq!(f(), 1); };\n    std::mem::drop(run());\n}\n";
+        assert_eq!(hits(made), [(2, "no-assertion")]);
+        assert_eq!(hits(&made.replace("std::mem::drop", "drop")), [(2, "no-assertion")]);
+        assert_eq!(hits(&made.replace("std::mem::drop", "block_on")), [], "a wrapper that can run it");
+        assert_eq!(hits(&made.replace("std::mem::drop", "x.drop")), [], "a method named drop");
+    }
+
+    #[test]
+    fn a_size_check_of_a_call_result_is_not_a_check_of_its_argument() {
+        let src = "#[test]\nfn t() {\n    let mut xs = f();\n    assert_eq!(fallback(xs).len(), 1);\n    xs.clear();\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(hits(src), hits(&src.replace("fallback(xs)", "fallback()")), "read like a call without the local");
+        let negated =
+            "#[test]\nfn t() {\n    let mut xs = f();\n    assert!(!(xs).is_empty());\n    xs.clear();\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(hits(negated), [(6, "all-unguarded")], "a negated grouped receiver");
+    }
+
+    #[test]
+    fn a_grouped_length_check_keeps_its_bound() {
+        let src = "#[test]\nfn t() {\n    let xs = f();\n    assert_eq!((xs).len(), 2);\n    assert!(xs.windows(2).all(|w| w[0] < w[1]));\n}\n";
+        assert_eq!(hits(src), []);
+        assert_eq!(hits(&src.replace("len(), 2", "len(), 1")), [(5, "all-unguarded")], "one item gives no window");
+    }
+
+    #[test]
+    fn an_index_shows_only_as_many_items_as_it_reads() {
+        let src = "#[test]\nfn t() {\n    let xs = f();\n    let _ = xs[0];\n    assert!(xs.windows(2).all(|w| w[0] < w[1]));\n}\n";
+        assert_eq!(hits(src), [(5, "all-unguarded")]);
+        assert_eq!(hits(&src.replace("xs[0]", "xs[1]")), [], "a second item");
+    }
+
+    #[test]
+    fn a_later_index_after_growth_guards_nothing() {
+        let src = "#[test]\nfn t() {\n    let mut xs = f();\n    assert!(xs.iter().all(|v| *v > 0));\n    xs.push(1);\n    let _ = xs[0];\n}\n";
+        assert_eq!(hits(src), [(4, "all-unguarded")]);
+        assert_eq!(hits(&src.replace("    xs.push(1);\n", "")), [], "an unchanged collection");
+    }
+
+    #[test]
+    fn a_turbofish_comma_does_not_end_a_selector_closure() {
+        assert_eq!(selector_locals("r.items(|i| pick::<u8, u16>(i))"), Vec::<&str>::new());
+        assert_eq!(selector_locals("r.items(|i| pick::<u8, u16>(i), j)"), ["j"]);
+    }
+
+    #[test]
+    fn a_count_through_by_ref_consumes_its_source() {
+        let src =
+            "#[test]\nfn t() {\n    let mut xs = f();\n    let n = xs.by_ref().count();\n    assert_eq!(n, 1);\n    assert!(xs.all(|x| x > 0));\n}\n";
+        assert_eq!(hits(src), [(6, "all-unguarded")]);
+        assert_eq!(hits(&src.replace("by_ref().count()", "by_ref().len()")), [], "a length read");
+    }
+
+    #[test]
+    fn a_saved_count_guards_only_its_own_collection() {
+        let src = "#[test]\nfn t() {\n    let xs = f();\n    let ys = g();\n    let n = xs.len();\n    assert_eq!(n, 1);\n    assert!(ys.iter().all(|y| *y > 0));\n}\n";
+        assert_eq!(hits(src), [(7, "all-unguarded")]);
+        assert_eq!(hits(&src.replace("ys.iter()", "xs.iter()")), [], "the counted collection");
+        let windows = src.replace("ys.iter().all(|y| *y > 0)", "xs.windows(2).all(|w| w[0] < w[1])");
+        assert_eq!(hits(&windows), [(7, "all-unguarded")], "one item gives no window");
+        assert_eq!(hits(&windows.replace("(n, 1)", "(n, 2)")), [], "two items");
+    }
+
+    #[test]
+    fn a_compound_check_compared_with_true_is_not_status_only() {
+        let src = "#[test]\nfn t() {\n    let status = Command::new(\"cp\").arg(src).arg(&destination).status().unwrap();\n    assert!((status.success() && destination.exists()) == true);\n}\n";
+        assert_eq!(hits(src), []);
+        let alternative = src.replace("status.success() && destination", "status.success() || destination");
+        assert_eq!(hits(&alternative), [(2, "exit-status-only")]);
+        assert_eq!(hits(&src.replace("(status.success() && destination.exists())", "status.success()")), [(2, "exit-status-only")]);
+    }
+
+    #[test]
+    fn a_shift_inside_a_const_argument_leaves_no_generic_list_open() {
+        assert_eq!(generic_depth(b"N::<{1<<2}>::VALUE"), 0);
+        assert_eq!(generic_depth(b"None::<Vec<Amount>"), 1);
+    }
+
+    #[test]
+    fn every_grouping_layer_is_unwrapped_before_a_field() {
+        let src = "#[test]\nfn t() {\n    let pair = ((Pair(Input { n: 5 })));\n    assert_eq!(pair.0.clone().n, 6);\n}\n";
+        assert_eq!(only("fixture-only", src), []);
+        let primitive = "#[test]\nfn t() {\n    let pair = ((Pair(5)));\n    assert_eq!(pair.0.to_string(), \"5\");\n}\n";
+        assert_eq!(only("fixture-only", primitive), [(2, "fixture-only")]);
+    }
+
+    #[test]
+    fn a_raw_identifier_is_not_a_block_keyword() {
+        let body = b"for n in r#loop() { use_it(n) }";
+        let before = body.windows(6).position(|w| w == b"use_it").unwrap_or(0);
+        assert_eq!(for_binding(body, "n", before), Some(0));
+        let src = "#[test]\nfn t() {\n    let n = 0;\n    for n in r#loop() {\n        assert_eq!(n, 1);\n    }\n}\n";
+        assert_eq!(only("fixture-only", src), []);
     }
 }
