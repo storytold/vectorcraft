@@ -561,6 +561,39 @@ fn revert_confirmation_never_discards_another_drawings_changes() {
     assert_eq!(result, (count, true), "the second drawing must retain its unsaved edits");
 }
 
+/// File › Revert's question never throws the changes away on a key press alone: Cancel has the focus when it opens and
+/// Enter answers Cancel, so the changes stay; Revert has to be chosen.
+#[test]
+fn enter_on_the_revert_question_keeps_the_changes() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let d = dir("revert-enter");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    rect(&mut app);
+    let changed = objects(&app);
+    let mut panel = Panel::new(app, picks::dialogs);
+    panel.room(egui::vec2(800.0, 600.0));
+    panel.app().run("file.revert", json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("Revert") && panel.shows("Cancel"), "the question asks Revert or Cancel");
+    assert!(panel.focused("Cancel") && !panel.focused("Revert"), "Cancel has the focus first");
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    let (open, count, dirty) = {
+        let app = panel.app();
+        (confirm::open_question(&app).is_some(), objects(&app), app.session.active().unwrap().is_dirty())
+    };
+    let _ = std::fs::remove_dir_all(d);
+    assert!(!open, "Enter answers the question");
+    assert_eq!((count, dirty), (changed, true), "Enter keeps the changes");
+}
+
 #[test]
 fn acknowledging_import_loss_does_not_overwrite_the_source_with_another_drawing() {
     let d = dir("lossy-drawing-switch");
