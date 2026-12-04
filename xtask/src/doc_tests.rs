@@ -50,17 +50,85 @@ fn check_root(name: &str, root: &Path, path: &Path) -> Result<Option<String>, St
 /// strictly as the library does.
 fn problem(src: &str) -> Option<&'static str> {
     let attrs = inner_attributes(src);
-    let forbids = attrs.iter().any(|a| a.strip_prefix("forbid(").and_then(|rest| rest.strip_suffix(')')).is_some_and(names_unsafe_code));
-    let doc_test = |level: &str| attrs.iter().any(|a| a.starts_with("doc(test(") && calls(a, level).into_iter().any(names_unsafe_code));
-    if doc_test("forbid") {
-        None
-    } else if forbids {
-        Some("forbids unsafe code but its doc tests do not: add #![doc(test(attr(forbid(unsafe_code))))]")
-    } else if doc_test("deny") {
-        None
-    } else {
-        Some("its doc tests allow unsafe code: add #![doc(test(attr(deny(unsafe_code))))]")
+    let forbids = attrs.iter().any(|a| args(a, "forbid").is_some_and(names_unsafe_code));
+    match doc_test_level(&attrs) {
+        Some(Level::Forbid) => None,
+        _ if forbids => Some("forbids unsafe code but its doc tests do not: add #![doc(test(attr(forbid(unsafe_code))))]"),
+        Some(Level::Deny) => None,
+        _ => Some("its doc tests allow unsafe code: add #![doc(test(attr(deny(unsafe_code))))]"),
     }
+}
+
+/// A lint level that rustdoc can add to every doc test.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Level {
+    Allow,
+    Deny,
+    Forbid,
+}
+
+/// The lint attributes that set a level, and the level each one sets for this check.
+const LEVELS: [(&str, Level); 5] =
+    [("forbid", Level::Forbid), ("deny", Level::Deny), ("allow", Level::Allow), ("warn", Level::Allow), ("expect", Level::Allow)];
+
+/// The `unsafe_code` level that the `#![doc(test(attr(...)))]` attributes leave in force, read in
+/// order. Only lint attributes that are direct members of `attr(...)` count, so one inside
+/// `cfg_attr(...)` is ignored. A later `allow`, `warn` or `expect` lowers an earlier `deny`, and
+/// nothing lowers a `forbid`.
+fn doc_test_level(attrs: &[String]) -> Option<Level> {
+    let mut level = None;
+    for doc in attrs.iter().filter_map(|a| args(a, "doc")) {
+        for test in items(doc).into_iter().filter_map(|i| args(i, "test")) {
+            for attr in items(test).into_iter().filter_map(|i| args(i, "attr")) {
+                for lint in items(attr) {
+                    let next = LEVELS.into_iter().find_map(|(name, l)| args(lint, name).is_some_and(names_unsafe_code).then_some(l));
+                    if let Some(next) = next
+                        && level != Some(Level::Forbid)
+                    {
+                        level = Some(next);
+                    }
+                }
+            }
+        }
+    }
+    level
+}
+
+/// The argument list of `item` when it is exactly `name(...)`.
+fn args<'a>(item: &'a str, name: &str) -> Option<&'a str> {
+    let rest = item.strip_prefix(name)?.strip_prefix('(')?.strip_suffix(')')?;
+    let mut depth = 0usize;
+    for ch in rest.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth == 0 => return None,
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(rest)
+}
+
+/// The comma-separated items of a list such as `deny(warnings),forbid(unsafe_code)`, split only
+/// at the top level.
+fn items(list: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut item_start = 0;
+    for (k, ch) in list.char_indices().chain(std::iter::once((list.len(), ','))) {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if k > item_start {
+                    out.push(&list[item_start..k]);
+                }
+                item_start = k + 1;
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The body of every crate-level `#![...]` attribute in `src`, without whitespace, read across
@@ -188,51 +256,9 @@ fn raw_string_hashes(c: &[char], i: usize) -> Option<(usize, usize)> {
     (c.get(j + hashes) == Some(&'"')).then_some((j + hashes, hashes))
 }
 
-/// The argument lists of every `name(...)` in `attr` that starts a list item.
-fn calls<'a>(attr: &'a str, name: &str) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let pat = format!("{name}(");
-    for (at, _) in attr.match_indices(&pat) {
-        if at > 0 && !matches!(attr.as_bytes()[at - 1], b'(' | b',') {
-            continue;
-        }
-        let start = at + pat.len();
-        let mut depth = 1usize;
-        for (k, ch) in attr[start..].char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        out.push(&attr[start..start + k]);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    out
-}
-
 /// Whether a lint list such as `unsafe_code,unused_must_use` names `unsafe_code`.
 fn names_unsafe_code(list: &str) -> bool {
-    let mut depth = 0usize;
-    let mut item_start = 0;
-    for (k, ch) in list.char_indices().chain(std::iter::once((list.len(), ','))) {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                if &list[item_start..k] == "unsafe_code" {
-                    return true;
-                }
-                item_start = k + 1;
-            }
-            _ => {}
-        }
-    }
-    false
+    items(list).contains(&"unsafe_code")
 }
 
 #[cfg(test)]
@@ -302,5 +328,20 @@ mod tests {
         assert_eq!(problem(&format!("{grouped}#![doc(test(attr(forbid(unused_must_use, unsafe_code))))]\n")), None);
         assert_eq!(problem("#![forbid(unsafe_code_extra)]\n#![doc(test(attr(deny(unsafe_code))))]\n"), None);
         assert_eq!(problem("#![doc(test(attr(deny(not_unsafe_code))))]\n"), NEEDS_DENY);
+    }
+
+    #[test]
+    fn a_lint_inside_cfg_attr_does_not_count() {
+        assert_eq!(problem("#![doc(test(attr(cfg_attr(any(), deny(unsafe_code)))))]\n"), NEEDS_DENY);
+        assert_eq!(problem("#![forbid(unsafe_code)]\n#![doc(test(attr(cfg_attr(any(), forbid(unsafe_code)))))]\n"), NEEDS_FORBID);
+        assert_eq!(problem("#![doc(test(no_crate_inject, attr(deny(unsafe_code))))]\n"), None);
+    }
+
+    #[test]
+    fn a_later_allow_lowers_deny_but_not_forbid() {
+        assert_eq!(problem("#![doc(test(attr(deny(unsafe_code), allow(unsafe_code))))]\n"), NEEDS_DENY);
+        assert_eq!(problem("#![doc(test(attr(deny(unsafe_code))))]\n#![doc(test(attr(warn(unsafe_code))))]\n"), NEEDS_DENY);
+        assert_eq!(problem("#![doc(test(attr(allow(unsafe_code), deny(unsafe_code))))]\n"), None);
+        assert_eq!(problem("#![forbid(unsafe_code)]\n#![doc(test(attr(forbid(unsafe_code), allow(unsafe_code))))]\n"), None);
     }
 }
