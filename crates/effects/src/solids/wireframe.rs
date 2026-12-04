@@ -12,8 +12,8 @@ use vectorcraft_three_d::Facet;
 
 use super::{
     CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, Profile, ROTATE, built_solids, facets, geometry, has_solid, is_container, is_plane,
-    is_three_d, label_of, members, object_profile, region, reshape_members, resolve, resolve_for, solid, solid_paint_sources, solid_parts,
-    union_bounds,
+    is_three_d, label_of, members, object_face_limit, object_profile, region, reshape_members, resolve, resolve_for, solid, solid_paint_sources,
+    solid_parts, union_bounds,
 };
 use crate::{GeomContext, is_geometry};
 
@@ -243,7 +243,11 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node) -> Result<FacesAndShadow, 
 pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFace>, String> {
     let label = label_of(&fx.id);
     let b = union_bounds(shapes).ok_or_else(|| format!("{label} requires a shape with at least two anchors"))?;
-    let p = crate::merged_params(&fx.id, &fx.params);
+    let mut p = crate::merged_params(&fx.id, &fx.params);
+    // The edges are those of the faces the default material builds, whatever the effect's material.
+    if let Some(material) = p.get_mut(super::MATERIAL) {
+        *material = Value::Object(serde_json::Map::new());
+    }
     let classic = fx.id == CLASSIC_EXTRUDE || fx.id == CLASSIC_ROTATE;
     let face = |f: &Facet| WireFace { path: f.path(), stroke: if classic { super::classic::stroke_width(f, &p) } else { super::seam_width(f) } };
     let mut out = vec![];
@@ -258,7 +262,7 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFac
     }
     let (parts, bounds) = solid_parts(shapes, b);
     // The solids the art draws, each past the limits of the object's solids together as it is.
-    for f in built_solids(&fx.id, &p, &parts, bounds, vectorcraft_three_d::MAX_OBJECT_FACES) {
+    for f in built_solids(&fx.id, &p, &parts, bounds, object_face_limit()) {
         out.extend(f?.iter().flatten().map(face));
     }
     Ok(out)

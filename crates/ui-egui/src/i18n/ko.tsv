@@ -5753,7 +5753,7 @@ variable-list-end	{0}, {1}	{0} 및 {1}
 	Do not show this warning again	이 경고를 다시 표시하지 않음
 	Stop the script and undo what it did? Then quit again.	스크립트를 중지하고 변경 내용을 취소할까요? 그런 다음 다시 종료하세요.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	이 스크립트가 매우 많은 개체를 추가했습니다. 계속할까요, 아니면 중지하고 변경 내용을 취소할까요?
-@msg	Choose a .js or .jsx script	.js 또는 .jsx 스크립트를 선택하세요
+@msg	Choose a .js, .mjs or .jsx script	.js, .mjs 또는 .jsx 스크립트를 선택하세요
 @msg	Ran {name}	{name} 실행됨
 @msg	The script was stopped and its changes were undone	스크립트를 중지하고 변경 내용을 취소했습니다
 @msg	a script is running: stop it or wait for it to finish	스크립트 실행 중: 중지하거나 끝날 때까지 기다리세요
@@ -5763,6 +5763,7 @@ variable-list-end	{0}, {1}	{0} 및 {1}
 @msg	a drag or an undo group is open; finish it before running a script	드래그 또는 실행 취소 그룹이 열려 있습니다. 스크립트를 실행하기 전에 완료하세요
 @msg	the script left a document that cannot be kept	스크립트가 유지할 수 없는 문서를 남겼습니다
 @msg	the script is no longer in the Scripts folder	스크립트가 더 이상 Scripts 폴더에 없습니다
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	스크립트가 파일 › 스크립트 › 다른 스크립트…로 선택한 스크립트를 실행하기 전에 표시되는 경고를 끄려고 합니다. 그러면 이후에 선택한 스크립트는 경고 없이 실행됩니다. 경고를 끌까요?
 	Some scripts were not listed	일부 스크립트가 나열되지 않았습니다
 	The Scripts folder cannot be read	Scripts 폴더를 읽을 수 없습니다
 	Loading scripts…	스크립트 불러오는 중…
@@ -5900,7 +5901,7 @@ liquify-list-end	{0}, {1}	{0} 및 {1}
 @msg	`args` is larger than 1 MiB	`args`이(가) 1 MiB보다 큽니다
 @msg	`path` is empty	`path`이(가) 비어 있습니다
 @msg	`installed` takes a `path`, not a `source`	`installed`에는 `source`가 아니라 `path`를 지정하세요
-@msg	`path` must name a .js or .jsx file	`path`은(는) .js 또는 .jsx 파일을 가리켜야 합니다
+@msg	`path` must name a .js, .mjs or .jsx file	`path`은(는) .js, .mjs 또는 .jsx 파일을 가리켜야 합니다
 @msg	give exactly one of `path` and `source`	`path`, `source` 중 정확히 하나를 지정하세요
 @msg	Running a script	스크립트 실행 중
 @msg	Copied the script report	스크립트 보고서를 복사했습니다
@@ -7109,6 +7110,7 @@ axis	Y Axis	Y축
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	이 권한을 요청하는 “{name}”을(를) 설치하시겠습니까?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	매니페스트의 이름: {name}
 	Version: {version}	버전: {version}
 	Install “{name}” in place of the plug-in with the same ID?	같은 ID의 플러그인 대신 “{name}”을(를) 설치하시겠습니까?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	이 파일은 이전에 이 ID로 설치된 플러그인이 아닙니다. 이 ID에 보관된 설정과 캐시를 받습니다.
@@ -7222,6 +7224,11 @@ axis	Y Axis	Y축
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	“{name}”에 출력에 필요한 `{p}` 권한이 부여되지 않았습니다. 아무것도 변경되지 않았습니다
 @msg	a heavy filter runs in the background, so it can't declare `commands`	무거운 필터는 백그라운드에서 실행되므로 `commands`를 선언할 수 없습니다
 @msg	at most {MAX_COMMANDS} `commands`	`commands`는 최대 {MAX_COMMANDS}개입니다
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations`에는 언어를 최대 {MAX_LANGUAGES}개까지 지정할 수 있습니다
+@msg	{at} gives two options the same label	{at}에서 두 옵션에 같은 레이블을 지정했습니다
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at}은(는) `de`나 `pt-BR` 같은 언어 코드가 아니거나 앞에서 지정한 코드를 반복합니다
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at}은(는) 방향 문자나 줄 구분 문자 없이 인쇄 가능한 문자 1-{max}자여야 합니다
+@msg	{at} names or translates something the manifest doesn't declare	{at}은(는) 매니페스트가 선언하지 않은 항목을 지정하거나 번역합니다
 @msg	command {name} is declared twice	명령 {name}이(가) 두 번 선언되었습니다
 @msg	command {name}: `label` must be 1-64 printable characters	명령 {name}: `label`은 인쇄 가능한 문자 1-64자여야 합니다
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	명령 {name}: a-z 0-9 _로 이루어지고 문자로 시작하는 1-{MAX_COMMAND_ID}자 ID를 사용하세요
@@ -8777,6 +8784,8 @@ breakText	Glyphs	글리프
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors`에는 앵커 인덱스(0, 1, 2…)를 나열해야 합니다: {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	이 {kind} 대화 상자의 `answer`은(는) 다음 중 하나여야 합니다: {_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers`에 응답이 {MAX_ANSWERS}개보다 많습니다
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	스크립트 팔레트 이벤트가 이미 {MAX_WAITING}개 대기 중이므로 이 이벤트는 보관되지 않았습니다
+@msg	The list's items changed before the choice was taken	선택이 적용되기 전에 목록의 항목이 변경되었습니다
 @msg	`answers` is larger than 1 MiB	`answers`이(가) 1 MiB보다 큽니다
 @msg	`answers` must be a list of answers	`answers`은(는) 응답 목록이어야 합니다
 @msg	`artboard` must be the index of an artboard of the document	`artboard`은(는) 문서에 있는 아트보드의 인덱스여야 합니다

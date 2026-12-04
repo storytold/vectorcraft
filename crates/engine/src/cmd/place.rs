@@ -841,6 +841,15 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
         Some(read) => read,
         None => prepare(s, p)?.read()?,
     };
+    let image = match read.loaded.art {
+        Art::Image(..) => read.loaded.link.is_some(),
+        Art::Dcs(_) => true,
+        _ => false,
+    };
+    if s.image_only.get().is_some() && !image {
+        s.image_only.set(Some(false));
+        return Err(bad(PLACE, "the file is not an image"));
+    }
     apply(s, read)
 }
 
@@ -1231,12 +1240,24 @@ fn queue(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- queries ----------
 
-/// The colour mode an image file stores its pixels in.
-fn color_mode(bytes: &[u8]) -> &'static str {
-    match craft_image_codecs::decode(bytes).ok().map(|img| img.layout()) {
-        Some(craft_image_codecs::ChannelLayout::Gray | craft_image_codecs::ChannelLayout::GrayA) => "Grayscale",
-        Some(craft_image_codecs::ChannelLayout::Cmyk | craft_image_codecs::ChannelLayout::CmykA) => "CMYK",
-        _ => "RGB",
+/// The colour mode an image file stores its pixels in. A PNG, JPEG, TIFF, PSD, GIF or BMP file's
+/// header says it and a WebP file is always RGB, so their pixels are not decoded; the Control bar
+/// and the Properties panel ask `image.info` again after every change, each step of a drag
+/// included. A file in another format is decoded.
+pub(crate) fn color_mode(bytes: &[u8]) -> &'static str {
+    use craft_image_codecs::{ChannelLayout as L, RasterColorType as T};
+    match craft_image_codecs::inspect_raster(bytes) {
+        Ok(Some(i)) => match i.color_type {
+            T::Bitmap | T::Gray | T::GrayAlpha => "Grayscale",
+            T::Cmyk | T::CmykAlpha => "CMYK",
+            _ => "RGB",
+        },
+        _ if craft_image_codecs::detect(bytes) == Some(craft_image_codecs::Format::WebP) => "RGB",
+        _ => match craft_image_codecs::decode(bytes).ok().map(|img| img.layout()) {
+            Some(L::Gray | L::GrayA) => "Grayscale",
+            Some(L::Cmyk | L::CmykA) => "CMYK",
+            _ => "RGB",
+        },
     }
 }
 

@@ -50,6 +50,11 @@ fn marks(app: &VectorcraftApp) -> Anchors {
     anchors(app, app.session.active().unwrap(), app.session.tool_id(), false)
 }
 
+/// Every path whose anchors show, with handles or without.
+fn shown_paths(anchors: &Anchors) -> Vec<&EditPath> {
+    anchors.paths.iter().chain(&anchors.plain).collect()
+}
+
 fn all_selected(selection: &PathSelection) -> usize {
     selection.anchors.len() + selection.others.iter().map(|(_, knots)| knots.len()).sum::<usize>()
 }
@@ -215,7 +220,7 @@ fn a_clip_group_over_a_huge_path_shows_its_clipping_path() {
         vec![vectorcraft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)],
         "the square's outline, not the bounds of the huge art"
     );
-    assert_eq!(marks(&app).paths.iter().map(|p| p.anchor_count()).sum::<usize>(), 4, "and its four anchors");
+    assert_eq!(shown_paths(&marks(&app)).iter().map(|p| p.anchor_count()).sum::<usize>(), 4, "and its four anchors");
 }
 
 #[test]
@@ -228,13 +233,13 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     assert_eq!((huge.len(), huge[0].0, huge[0].1.len()), (1, color, 1), "one bounds path in the layer colour");
     let st = app.session.active().unwrap();
     assert!(outlines(&app, st)[0].paths[0].elements().len() < 10, "a rectangle, not the outline");
-    assert!(marks(&app).paths.is_empty(), "no anchors either");
+    assert!(shown_paths(&marks(&app)).is_empty(), "no anchors either");
     assert!(dots(&app, st).origins.is_empty());
     app.run("edit.undo", json!({})).unwrap();
     app.run("path.create", json!({"d": format!("M20 20 {} Z", points(200))})).unwrap();
     let st = app.session.active().unwrap();
     assert!(outlines(&app, st)[0].paths[0].elements().len() > 200, "a path of few points is outlined whole");
-    assert_eq!(marks(&app).paths.len(), 1);
+    assert_eq!(shown_paths(&marks(&app)).len(), 1);
 }
 
 #[test]
@@ -389,7 +394,7 @@ fn a_selected_group_leaves_its_hidden_members_unmarked() {
         app.run("select.set", json!({"ids": [group.0]})).unwrap();
         let st = app.session.active().unwrap();
         let outlined: Vec<Vec<PathEl>> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.elements().to_vec()).collect();
-        let anchored = marks(app).paths.iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
+        let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
         let hovered = outline_of(st, group, ViewHides::of(app)).map(|h| h.path.elements().to_vec());
         (outlined, anchored, hovered)
     };
@@ -422,7 +427,7 @@ fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
         app.run("select.set", json!({"ids": [group.0]})).unwrap();
         let st = app.session.active().unwrap();
         let outlined: Vec<vectorcraft_geom::Rect> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.bounding_box()).collect();
-        let anchored = marks(app).paths.iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
+        let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
         let hovered = outline_of(st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
         (outlined, anchored, hovered)
     };
@@ -554,9 +559,64 @@ fn the_anchors_of_a_container_selected_whole_draw_selected() {
     app.select_tool("directSelection");
     app.run("select.set", json!({"ids": [group.0]})).unwrap();
     let shown = marks(&app);
-    // The ellipse's four anchors and the square's four.
-    assert_eq!(all_selected(&shown.selection), 8);
-    assert_eq!(shown.paths.len(), 2);
+    // The ellipse's four anchors and the square's four, drawn without handles: the tools drag only the handles of a
+    // path selected itself.
+    assert_eq!(all_selected(&shown.plain_selection), 8);
+    assert_eq!(shown.plain.len(), 2);
+    assert!(shown.paths.is_empty() && all_selected(&shown.selection) == 0, "no member's handles show");
+}
+
+/// The Selection tool shows a path selected whole with every anchor selected and no direction handles; Direct
+/// Selection shows the same path's handles, and a partial selection's anchors keep theirs under either tool.
+#[test]
+fn the_selection_tool_shows_a_whole_paths_anchors_without_handles() {
+    let (mut app, curve) = scene();
+    let count = {
+        let NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(curve).unwrap().kind else { panic!("a path") };
+        path.anchor_count()
+    };
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let shown = marks(&app);
+    assert!(shown.paths.is_empty(), "no path of the Selection tool's marks shows handles");
+    assert_eq!(shown.plain.iter().map(|p| p.key).collect::<Vec<_>>(), vec![curve.0]);
+    assert_eq!(all_selected(&shown.plain_selection), count, "every anchor draws selected");
+
+    app.select_tool("directSelection");
+    let direct = marks(&app);
+    assert!(direct.plain.is_empty(), "Direct Selection draws the path with its handles");
+    assert_eq!((direct.selection.path, direct.selection.anchors.len()), (Some(curve.0), count));
+
+    app.select_tool("selection");
+    app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    let partial = marks(&app);
+    assert!(partial.plain.is_empty(), "a partial selection keeps its anchor's handles");
+    assert_eq!(partial.selection.anchors, vec![KnotRef::new(0, 2)]);
+}
+
+/// A lone anchor selected whole under the Selection tool is drawn with its handles retracted, since the overlay shows
+/// handles while one anchor is selected.
+#[test]
+fn a_lone_anchor_selected_whole_shows_no_handles() {
+    let mut app = blank();
+    let point = id_of(&app.run("path.create", json!({"d": "M40 40"})).unwrap());
+    app.run("path.setHandle", json!({"id": point.0, "anchor": 0, "which": "out", "x": 60, "y": 10, "independent": true})).unwrap();
+    let NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(point).unwrap().kind else { panic!("a path") };
+    assert_eq!((path.anchor_count(), path.subpaths[0].anchors[0].h_out), (1, Point::new(60.0, 10.0)), "one anchor with a handle");
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [point.0]})).unwrap();
+    let shown = marks(&app);
+    assert_eq!(all_selected(&shown.plain_selection), 1);
+    let knots: Vec<_> = shown.plain.iter().flat_map(|p| &p.subpaths).flat_map(|sp| &sp.knots).collect();
+    assert_eq!(knots.len(), 1);
+    assert!(knots.iter().all(|k| k.in_ctrl == k.anchor && k.out_ctrl == k.anchor), "the lone anchor's handles are retracted");
+
+    // Two anchors keep their handles in the marks: the overlay shows none while more than one is selected.
+    let curve = id_of(&app.run("path.create", json!({"d": "M40 140 C60 110 90 110 110 140"})).unwrap());
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let two = marks(&app);
+    assert_eq!(all_selected(&two.plain_selection), 2);
+    assert!(two.plain.iter().flat_map(|p| &p.subpaths).flat_map(|sp| &sp.knots).any(|k| k.out_ctrl != k.anchor), "the curve keeps its shape");
 }
 
 #[test]
@@ -844,9 +904,9 @@ fn the_outline_revision_follows_what_is_drawn() {
 #[test]
 fn an_empty_selection_has_no_marks() {
     let (mut app, _) = scene();
-    assert!(!seen(&app).is_empty() && !marks(&app).paths.is_empty());
+    assert!(!seen(&app).is_empty() && !shown_paths(&marks(&app)).is_empty());
     app.run("select.none", json!({})).unwrap();
-    assert!(seen(&app).is_empty() && marks(&app).paths.is_empty());
+    assert!(seen(&app).is_empty() && shown_paths(&marks(&app)).is_empty());
     let st = app.session.active().unwrap();
     assert_eq!(dots(&app, st).centers.len() + dots(&app, st).origins.len(), 0);
 }
@@ -883,6 +943,217 @@ fn grouping_selected_anchors_by_path_compares_each_path_a_bounded_number_of_time
 }
 
 thread_local! {
+    /// Whether `show` draws the anchor marks with `BezierOverlay`, as it did before [`AnchorMarks`].
+    pub(super) static OVERLAY_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`AnchorMarks`] paints its shapes one by one instead of as a mesh.
+    pub(in crate::canvas) static RAW_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many meshes [`AnchorMarks`] tessellated.
+    pub(super) static MESHES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The anchor marks as `show` drew them before [`AnchorMarks`]: two `BezierOverlay`s under `BezierTool::Anchors`.
+pub(super) fn paint_with_overlay(ui: &mut egui::Ui, rect: Rect, anchors: &Anchors) {
+    use craft::draw::ui::{BezierOverlay, BezierTool};
+    use craft::ui::contract::Bind;
+    if !anchors.paths.is_empty() {
+        let mut paths = anchors.paths.clone();
+        let _ = BezierOverlay::new("Anchors", Bind::bound(&mut paths), &anchors.selection)
+            .tool(BezierTool::Anchors)
+            .handles(anchors.handles)
+            .anchors(anchors.shown)
+            .segment_mark(anchors.segment_mark)
+            .path_options(&anchors.options)
+            .show_at(ui, rect);
+    }
+    if !anchors.plain.is_empty() {
+        let mut paths = anchors.plain.clone();
+        let _ = BezierOverlay::new("Selected anchors", Bind::bound(&mut paths), &anchors.plain_selection)
+            .tool(BezierTool::Anchors)
+            .handles(HandlesShown::OneAnchor)
+            .anchors(anchors.shown)
+            .path_options(&anchors.options)
+            .show_at(ui, rect);
+    }
+}
+
+/// One frame of the canvas alone with `events`.
+fn canvas_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| super::super::show(app, ui));
+    out.textures_delta.clear();
+    out
+}
+
+/// The shapes a canvas frame paints, with the anchor marks drawn by `BezierOverlay` (`overlay`) or by
+/// [`AnchorMarks`] one shape at a time.
+fn canvas_shapes(app: &mut VectorcraftApp, ctx: &egui::Context, overlay: bool) -> Vec<egui::Shape> {
+    OVERLAY_MARKS.with(|on| on.set(overlay));
+    RAW_MARKS.with(|on| on.set(!overlay));
+    canvas_frame(app, ctx, vec![]);
+    let out = canvas_frame(app, ctx, vec![]);
+    OVERLAY_MARKS.with(|on| on.set(false));
+    RAW_MARKS.with(|on| on.set(false));
+    crate::tests::labels::flat_painted_shapes(&out.shapes)
+}
+
+/// A canvas app with one curve, the task bar off and every frame drawn on this thread.
+fn canvas_app() -> (VectorcraftApp, NodeId) {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    let curve = id_of(&app.run("path.create", json!({"d": "M40 40 C60 10 90 10 110 40 S160 70 180 40 L180 90"})).unwrap());
+    (app, curve)
+}
+
+// The anchor marks paint the shapes `BezierOverlay` paints for the same marks: under the Selection tool, Direct
+// Selection with a partial selection, a selected segment and the Curvature tool, with handles shown for one anchor or
+// for every selected anchor, each handle style, and the Path Options color and thickness on paths without a color.
+#[test]
+fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
+    let (mut app, curve) = scene();
+    let ctx = crate::testing::ui_context();
+    let compare = |app: &mut VectorcraftApp, case: &str, change: &dyn Fn(&mut Anchors)| {
+        canvas_frame(app, &ctx, vec![]);
+        if let Some(marks) = app.canvas.selection_marks.as_mut() {
+            change(&mut marks.anchors);
+        }
+        let overlay = canvas_shapes(app, &ctx, true);
+        let marks = canvas_shapes(app, &ctx, false);
+        assert!(overlay.len() > 20, "{case}: the overlay painted the marks ({} shapes)", overlay.len());
+        let differs = overlay.iter().zip(&marks).position(|(a, b)| a != b);
+        assert!(
+            overlay == marks,
+            "{case}: {} shapes from the overlay, {} from the marks, first difference at {differs:?}",
+            overlay.len(),
+            marks.len()
+        );
+    };
+    let same = |_: &mut Anchors| {};
+    app.select_tool("selection");
+    compare(&mut app, "the Selection tool", &same);
+    for (multiple, style) in [(true, "solid"), (false, "hollow"), (true, "large")] {
+        app.session.prefs.show_handles_multiple_anchors = multiple;
+        app.session.prefs.handle_style = style.into();
+        app.session.prefs.anchor_size = 5;
+        app.select_tool("directSelection");
+        app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1], [0, 2]], "mode": "set"})).unwrap();
+        compare(&mut app, &format!("Direct Selection, multiple {multiple}, {style}"), &same);
+        app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+        compare(&mut app, &format!("one anchor, multiple {multiple}, {style}"), &same);
+    }
+    // A segment selected in place keeps the revision, so the kept marks are dropped to build them again.
+    let pick_segment = |app: &mut VectorcraftApp| {
+        app.session.active_mut().unwrap().selection.segments.insert(curve, [(0, 1)].into_iter().collect());
+        app.canvas.selection_marks = None;
+    };
+    pick_segment(&mut app);
+    compare(&mut app, "a selected segment", &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
+    app.session.active_mut().unwrap().selection.segments.clear();
+    app.run("select.all", json!({})).unwrap();
+    compare(&mut app, "every handle", &|anchors| anchors.handles = HandlesShown::All);
+    let options = |anchors: &mut Anchors| {
+        anchors.options.color = Some([10, 200, 30]);
+        anchors.options.thickness = Some(3.0);
+        for path in anchors.paths.iter_mut().chain(&mut anchors.plain) {
+            path.color = None;
+        }
+    };
+    compare(&mut app, "the Path Options color and thickness", &options);
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    app.select_tool("directSelection");
+    pick_segment(&mut app);
+    compare(&mut app, "a selected segment with a thickness", &options);
+    compare(&mut app, "paths without a color", &|anchors| {
+        for path in anchors.paths.iter_mut().chain(&mut anchors.plain) {
+            path.color = None;
+        }
+    });
+    app.session.active_mut().unwrap().selection.segments.clear();
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    app.select_tool("curvature");
+    compare(&mut app, "the Curvature tool", &same);
+}
+
+// The canvas tessellates the anchor marks once and paints the kept mesh while nothing they show changes: frames that
+// change nothing tessellate none, and a new selection, a scroll of the view and a new zoom each tessellate them once.
+#[test]
+fn an_idle_frame_tessellates_no_anchor_marks() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MESHES_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            canvas_frame(app, &ctx, vec![]);
+        }
+        MESHES_BUILT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(frames(&mut app, 3), 1, "the first frame tessellates the marks");
+    assert_eq!(frames(&mut app, 10), 0, "frames that change nothing");
+    app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    assert_eq!(frames(&mut app, 5), 1, "a new selection");
+    app.view_mut().unwrap().center.x += 40.0;
+    assert_eq!(frames(&mut app, 5), 1, "a scroll");
+    app.view_mut().unwrap().zoom *= 2.0;
+    assert_eq!(frames(&mut app, 5), 1, "a new zoom");
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(frames(&mut app, 5), 0, "nothing selected, nothing to tessellate");
+}
+
+/// What a press-drag and Tab presses did: the curve's bounds, its selected anchors, and the focused accessibility node
+/// after each Tab.
+type Reached = (vectorcraft_geom::Rect, Vec<(usize, usize)>, Vec<Option<String>>);
+
+/// What the canvas does with a press-drag from the curve's third anchor under `tool`, then Tab presses.
+fn press_and_tab(tool: &str, overlay: bool) -> Reached {
+    OVERLAY_MARKS.with(|on| on.set(overlay));
+    let (mut app, curve) = canvas_app();
+    app.select_tool(tool);
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let xf = app.canvas_view().unwrap();
+    // The curve's third anchor, and a drag away from it.
+    let (from, to) = (xf.to_screen(Point::new(110.0, 40.0)), xf.to_screen(Point::new(130.0, 60.0)));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    canvas_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+    canvas_frame(&mut app, &ctx, vec![button(from, true)]);
+    for i in 1..=5 {
+        canvas_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 5.0))]);
+    }
+    canvas_frame(&mut app, &ctx, vec![button(to, false)]);
+    let tab = egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let focused = (0..4)
+        .map(|_| {
+            let out = canvas_frame(&mut app, &ctx, vec![tab.clone()]);
+            let update = out.platform_output.accesskit_update.as_ref().expect("an accessibility tree");
+            update.nodes.iter().find(|(id, _)| *id == update.focus).and_then(|(_, node)| node.label().map(str::to_owned))
+        })
+        .collect();
+    OVERLAY_MARKS.with(|on| on.set(false));
+    let st = app.session.active().unwrap();
+    let bounds = st.doc.bounds_of(&[curve], false).unwrap();
+    let mut chosen: Vec<(usize, usize)> = st.selection.partial(curve).map(|set| set.iter().copied().collect()).unwrap_or_default();
+    chosen.sort_unstable();
+    (bounds, chosen, focused)
+}
+
+// A press on a shown anchor reaches the tool and Tab from the canvas goes where it went with `BezierOverlay`: the
+// Selection tool drags the whole path, Direct Selection drags the anchor, and Tab keeps the focus on the canvas.
+#[test]
+fn a_press_on_an_anchor_and_tab_reach_what_they_reached_with_the_overlay() {
+    for tool in ["selection", "directSelection"] {
+        let overlay = press_and_tab(tool, true);
+        let marks = press_and_tab(tool, false);
+        assert_eq!(marks, overlay, "{tool}");
+        let (bounds, ..) = &marks;
+        assert!((bounds.x0 - 40.0).abs() > 1.0 || (bounds.x1 - 180.0).abs() > 1.0, "{tool}: the drag edited the curve: {bounds:?}");
+    }
+}
+
+thread_local! {
     /// How many times the canvas built the selection's marks ([`SelectionMarks::build`]).
     pub(super) static MARKS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -891,7 +1162,7 @@ thread_local! {
 fn kept(app: &VectorcraftApp) -> (Vec<Vec<vectorcraft_geom::Rect>>, usize) {
     let marks = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
     let boxes = marks.outlines.iter().map(|o| o.paths.iter().map(|p| p.bounding_box()).collect()).collect();
-    (boxes, all_selected(&marks.anchors.selection))
+    (boxes, all_selected(&marks.anchors.selection) + all_selected(&marks.anchors.plain_selection))
 }
 
 // Whole-app frames build the selection's marks once for each change: none in frames that change nothing, one after
@@ -914,7 +1185,80 @@ fn the_canvas_builds_the_selection_marks_once_per_change() {
     assert_eq!(frames(&mut app, 5), 1, "a new selection builds its marks once");
     let st = app.session.active().unwrap();
     let boxes = outlines(&app, st).iter().map(|o| o.paths.iter().map(|p| p.bounding_box()).collect()).collect::<Vec<_>>();
-    assert_eq!(kept(&app), (boxes, all_selected(&marks(&app).selection)));
+    let shown = marks(&app);
+    assert_eq!(kept(&app), (boxes, all_selected(&shown.selection) + all_selected(&shown.plain_selection)));
     app.select_tool("directSelection");
     assert_eq!(frames(&mut app, 5), 1, "another tool builds the marks once");
+}
+
+/// Every point of the outlines, the anchors and their handles, and the dots, in order.
+fn points_of(outlines: &[Outlined], anchors: &Anchors, dots: &Dots) -> Vec<Point> {
+    let mut out = vec![];
+    for path in outlines.iter().flat_map(|o| o.paths.iter().chain(&o.key)) {
+        for el in path.elements() {
+            match *el {
+                PathEl::MoveTo(a) | PathEl::LineTo(a) => out.push(a),
+                PathEl::QuadTo(a, b) => out.extend([a, b]),
+                PathEl::CurveTo(a, b, c) => out.extend([a, b, c]),
+                PathEl::ClosePath => {}
+            }
+        }
+    }
+    for knot in anchors.paths.iter().chain(&anchors.plain).flat_map(|p| &p.subpaths).flat_map(|sp| &sp.knots) {
+        out.extend([knot.anchor, knot.in_ctrl, knot.out_ctrl]);
+    }
+    out.extend(dots.origins.iter().chain(&dots.centers).chain(&dots.key_anchor).map(|(at, _)| *at));
+    out
+}
+
+/// Whether the marks the canvas keeps are, to rounding, the ones the builders give for the state now.
+fn kept_marks_are_current(app: &VectorcraftApp) -> bool {
+    let kept = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
+    let st = app.session.active().unwrap();
+    let now = points_of(&outlines(app, st), &anchors(app, st, app.session.tool_id(), false), &dots(app, st));
+    let was = points_of(&kept.outlines, &kept.anchors, &kept.dots);
+    now.len() == was.len() && now.iter().zip(&was).all(|(a, b)| (*a - *b).hypot() < 1e-9)
+}
+
+// Whole-app frames keep the selection's marks through a new revision of the same document and selection, and move
+// them with a move of the selection instead of building them: a move command, each step of a drag, and the drag's end
+// build nothing and keep the marks of the state now. A scale and an undo still build them once.
+#[test]
+fn a_move_of_the_selection_moves_its_marks_without_building_them() {
+    let (mut app, _) = scene();
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MARKS_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+            crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+        }
+        MARKS_BUILT.with(std::cell::Cell::get) - before
+    };
+    frames(&mut app, 3);
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    let revision = app.session.active().unwrap().revision;
+    app.run("layer.setCurrent", json!({"id": layer.0})).unwrap();
+    assert_ne!(app.session.active().unwrap().revision, revision, "a new revision");
+    assert_eq!(frames(&mut app, 3), 0, "a new revision of the same document and selection");
+    app.run("object.move", json!({"dx": 12.25, "dy": -5})).unwrap();
+    assert_eq!(frames(&mut app, 3), 0, "a move command");
+    assert!(kept_marks_are_current(&app), "after a move command");
+
+    app.session.begin_interaction("Move").unwrap();
+    for dx in [3.0, 7.5, -2.0] {
+        app.session.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, dx, 4], "copy": false})).unwrap();
+        assert_eq!(frames(&mut app, 2), 0, "a drag's step by {dx}");
+        assert!(kept_marks_are_current(&app), "after a drag's step by {dx}");
+    }
+    app.session.commit_interaction().unwrap();
+    assert_eq!(frames(&mut app, 2), 0, "the drag's end");
+    assert!(kept_marks_are_current(&app), "after the drag");
+
+    app.run("object.transform", json!({"matrix": [2, 0, 0, 1, 0, 0]})).unwrap();
+    assert_eq!(frames(&mut app, 3), 1, "a scale");
+    assert!(kept_marks_are_current(&app), "after a scale");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(frames(&mut app, 3), 1, "an undo");
+    assert!(kept_marks_are_current(&app), "after an undo");
 }

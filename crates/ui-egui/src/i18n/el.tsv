@@ -2656,7 +2656,7 @@ axis	Both	Και τα δύο
 	Do not show this warning again	Να μην εμφανιστεί ξανά αυτή η προειδοποίηση
 	Stop the script and undo what it did? Then quit again.	Διακοπή του σεναρίου και αναίρεση όσων έκανε; Έπειτα κάντε ξανά έξοδο.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Αυτό το σενάριο πρόσθεσε πάρα πολλά αντικείμενα. Συνέχεια, ή διακοπή και αναίρεση όσων έκανε;
-@msg	Choose a .js or .jsx script	Επιλέξτε ένα σενάριο .js ή .jsx
+@msg	Choose a .js, .mjs or .jsx script	Επιλέξτε ένα σενάριο .js, .mjs ή .jsx
 @msg	Ran {name}	Εκτελέστηκε: {name}
 @msg	The script was stopped and its changes were undone	Το σενάριο διακόπηκε και οι αλλαγές του αναιρέθηκαν
 @msg	a script is running: stop it or wait for it to finish	εκτελείται ένα σενάριο: διακόψτε το ή περιμένετε να τελειώσει
@@ -2666,6 +2666,7 @@ axis	Both	Και τα δύο
 @msg	a drag or an undo group is open; finish it before running a script	είναι ανοιχτή μια μεταφορά ή ομάδα αναίρεσης· ολοκληρώστε την πριν εκτελέσετε σενάριο
 @msg	the script left a document that cannot be kept	το σενάριο άφησε ένα έγγραφο που δεν μπορεί να διατηρηθεί
 @msg	the script is no longer in the Scripts folder	το σενάριο δεν βρίσκεται πλέον στον φάκελο Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Το σενάριο ζητά να απενεργοποιηθεί η προειδοποίηση που εμφανίζεται πριν εκτελεστεί ένα σενάριο που επιλέχθηκε με Αρχείο › Δέσμες ενεργειών › Άλλο σενάριο… Τα σενάρια που θα επιλεγούν αργότερα θα εκτελούνται τότε χωρίς αυτήν. Να απενεργοποιηθεί η προειδοποίηση;
 	Some scripts were not listed	Ορισμένα σενάρια δεν εμφανίζονται στη λίστα
 	The Scripts folder cannot be read	Δεν είναι δυνατή η ανάγνωση του φακέλου Scripts
 	Loading scripts…	Φόρτωση σεναρίων…
@@ -2811,6 +2812,8 @@ liquify-list-end	{0}, {1}	{0} και {1}
 @msg	there is no script engine named {name}	δεν υπάρχει μηχανή σεναρίων με όνομα {name}
 @msg	`answers` must be a list of answers	το `answers` πρέπει να είναι λίστα απαντήσεων
 @msg	`answers` has more than {MAX_ANSWERS} answers	το `answers` έχει περισσότερες από {MAX_ANSWERS} απαντήσεις
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	ήδη περιμένουν {MAX_WAITING} συμβάντα παλετών σεναρίων· αυτό δεν κρατήθηκε
+@msg	The list's items changed before the choice was taken	Τα στοιχεία της λίστας άλλαξαν πριν ληφθεί η επιλογή
 @msg	`answers` is larger than 1 MiB	το `answers` είναι μεγαλύτερο από 1 MiB
 @msg	`answers[{i}]` {e}	το `answers[{i}]` {e}
 @msg	must be an object with `kind` and `value`	πρέπει να είναι αντικείμενο με `kind` και `value`
@@ -2829,7 +2832,7 @@ liquify-list-end	{0}, {1}	{0} και {1}
 @msg	`args` is larger than 1 MiB	το `args` είναι μεγαλύτερο από 1 MiB
 @msg	`path` is empty	το `path` είναι κενό
 @msg	`installed` takes a `path`, not a `source`	το `installed` δέχεται `path`, όχι `source`
-@msg	`path` must name a .js or .jsx file	το `path` πρέπει να ορίζει αρχείο .js ή .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	το `path` πρέπει να ορίζει αρχείο .js, .mjs ή .jsx
 @msg	give exactly one of `path` and `source`	δώστε ακριβώς ένα από τα `path` και `source`
 @msg	Running a script	Εκτελείται σενάριο
 @msg	Copied the script report	Η αναφορά του σεναρίου αντιγράφηκε
@@ -7509,6 +7512,7 @@ axis	Y Axis	Άξονας Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Να εγκατασταθεί το «{name}», που ζητά αυτά τα δικαιώματα;
 	ID: {id}	Αναγνωριστικό: {id}
+	Manifest name: {name}	Όνομα στο manifest: {name}
 	Version: {version}	Έκδοση: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Να εγκατασταθεί το «{name}» στη θέση του πρόσθετου με το ίδιο αναγνωριστικό;
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Αυτό το αρχείο δεν είναι το πρόσθετο που ήταν εγκατεστημένο πριν με αυτό το αναγνωριστικό. Παίρνει τις ρυθμίσεις και την κρυφή μνήμη που διατηρούνται για αυτό το αναγνωριστικό.
@@ -7622,6 +7626,11 @@ axis	Y Axis	Άξονας Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	στο «{name}» δεν παραχωρήθηκε το `{p}`, που χρειάζεται η έξοδός του: δεν άλλαξε τίποτα
 @msg	a heavy filter runs in the background, so it can't declare `commands`	ένα βαρύ φίλτρο εκτελείται στο παρασκήνιο, οπότε δεν μπορεί να δηλώνει `commands`
 @msg	at most {MAX_COMMANDS} `commands`	το πολύ {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	το `translations` δίνει το πολύ {MAX_LANGUAGES} γλώσσες
+@msg	{at} gives two options the same label	το {at} δίνει την ίδια ετικέτα σε δύο επιλογές
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	το {at} δεν είναι κωδικός γλώσσας όπως `de` ή `pt-BR`, ή επαναλαμβάνει έναν που δόθηκε πριν
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	το {at} πρέπει να έχει 1-{max} εκτυπώσιμους χαρακτήρες, χωρίς χαρακτήρες κατεύθυνσης ή διαχωρισμού γραμμών
+@msg	{at} names or translates something the manifest doesn't declare	το {at} ονομάζει ή μεταφράζει κάτι που το manifest δεν δηλώνει
 @msg	command {name} is declared twice	η εντολή {name} δηλώνεται δύο φορές
 @msg	command {name}: `label` must be 1-64 printable characters	εντολή {name}: το `label` πρέπει να έχει 1-64 εκτυπώσιμους χαρακτήρες
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	εντολή {name}: χρησιμοποιήστε αναγνωριστικό 1-{MAX_COMMAND_ID} χαρακτήρων από a-z 0-9 _ που αρχίζει με γράμμα

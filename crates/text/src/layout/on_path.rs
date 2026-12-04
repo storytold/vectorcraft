@@ -793,7 +793,77 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
 
 #[cfg(test)]
 mod tests {
-    use super::longest_start_tried;
+    use super::{Affine, ArcPath, BezPath, GlyphBend, PathEl, Point, bend_outline, longest_start_tried};
+    use vectorcraft_geom::{Rect, shapes};
+
+    /// A glyph-sized rectangle in pen space, `w` wide and `h` tall, standing on the baseline.
+    fn block(w: f64, h: f64) -> BezPath {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((w, 0.0));
+        p.line_to((w, h));
+        p.line_to((0.0, h));
+        p.close_path();
+        p
+    }
+
+    fn end_points(path: &BezPath) -> Vec<Point> {
+        path.elements()
+            .iter()
+            .filter_map(|el| match *el {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => Some(p),
+                PathEl::ClosePath => None,
+            })
+            .collect()
+    }
+
+    /// Bent along a circle, a rectangle's baseline edge follows the circle and its other edge
+    /// follows a circle `h` farther along the path's normal; its corners stay at the ends of its
+    /// step along the path. Moving it off the path (`rise`) moves both edges by the same amount.
+    #[test]
+    fn an_outline_bent_along_a_circle_follows_it() {
+        let (center, r) = (Point::new(100.0, 100.0), 100.0);
+        let ap = ArcPath::new(&shapes::ellipse(Rect::new(0.0, 0.0, 200.0, 200.0)));
+        let (w, h, s) = (40.0, 20.0, 30.0);
+        let (p0, d0) = ap.at(s);
+        let (p1, _) = ap.at(s + w);
+        // Which way the path's normal points: away from the center (+1) or towards it (-1).
+        let side = (kurbo::Vec2::new(-d0.y, d0.x).dot(p0 - center)).signum();
+        let at_radius = |p: Point, radius: f64| center + (p - center) * (radius / r);
+        for rise in [0.0, 5.0] {
+            let bend = GlyphBend { s, step: w, advance: w, rise };
+            let bent = bend_outline(&block(w, h), Affine::IDENTITY, &ap, &bend).expect("a turning path bends the outline");
+            let points = end_points(&bent);
+            let (base, top) = (r + side * rise, r + side * (rise + h));
+            let corners = [at_radius(p0, base), at_radius(p1, base), at_radius(p1, top), at_radius(p0, top)];
+            for c in corners {
+                assert!(points.iter().any(|p| p.distance(c) < 0.1), "rise {rise}: no point near the corner {c:?} in {points:?}");
+            }
+            // The edges are cut into pieces that stay between the two circles; a straight chord
+            // between the corners would pass inside the inner one.
+            assert!(points.len() > 8, "rise {rise}: {} points", points.len());
+            let (inner, outer) = (base.min(top), base.max(top));
+            for p in &points {
+                let d = p.distance(center);
+                assert!(d > inner - 0.1 && d < outer + 0.1, "rise {rise}: {p:?} lies {d} from the center, outside {inner}..{outer}");
+            }
+            let on_base = points.iter().filter(|p| (p.distance(center) - base).abs() < 0.1).count();
+            assert!(on_base > 2, "rise {rise}: only {on_base} points on the baseline circle");
+        }
+    }
+
+    /// A path that does not turn under the glyph, and a glyph with no advance, leave the outline
+    /// as it is.
+    #[test]
+    fn an_outline_on_a_straight_path_is_not_bent() {
+        let line = ArcPath::new(&shapes::line(Point::new(0.0, 0.0), Point::new(300.0, 0.0)));
+        let bend = GlyphBend { s: 30.0, step: 40.0, advance: 40.0, rise: 0.0 };
+        assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &line, &bend).is_none());
+        let circle = ArcPath::new(&shapes::ellipse(Rect::new(0.0, 0.0, 200.0, 200.0)));
+        assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &circle, &bend).is_some());
+        let no_advance = GlyphBend { advance: 0.0, ..bend };
+        assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &circle, &no_advance).is_none());
+    }
 
     /// The longest start that fits is found among the ones tried; past the tries, a binary search
     /// finds one that fits, with as many more tries as halvings of the rest.

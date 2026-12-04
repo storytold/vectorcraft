@@ -347,6 +347,8 @@ fn ui_color_wheel_sets_the_keys_given_and_refuses_bad_values() {
         (json!({"contrastFor": 3}), "`contrastFor` must be one of normalText, largeText, graphics"),
         (json!({"contrastBackground": "nope"}), "`contrastBackground` must be a color or null"),
         (json!({"contrast": false, "contrastBackground": 5}), "`contrastBackground` must be a color or null"),
+        (json!({"contrastBackground": {"model": "rgb", "r": 1e300, "g": 0, "b": 0}}), "`contrastBackground` must be a color or null"),
+        (json!({"contrastBackground": {"c": 0, "m": 0, "y": 0, "k": 1e300}}), "`contrastBackground` must be a color or null"),
     ] {
         assert_eq!(app.run("ui.colorWheel", p.clone()).unwrap_err(), e, "{p}");
     }

@@ -5794,7 +5794,7 @@ imageTrace	Outline	Körvonal
 	Do not show this warning again	Ne jelenjen meg többé ez a figyelmeztetés
 	Stop the script and undo what it did? Then quit again.	Leállítja a parancsfájlt, és visszavonja a módosításait? Ezután lépjen ki újra.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Ez a parancsfájl nagyon sok objektumot adott hozzá. Folytatja, vagy leállítja és visszavonja a módosításait?
-@msg	Choose a .js or .jsx script	Válasszon .js vagy .jsx parancsfájlt
+@msg	Choose a .js, .mjs or .jsx script	Válasszon .js, .mjs vagy .jsx parancsfájlt
 @msg	Ran {name}	Lefutott: {name}
 @msg	The script was stopped and its changes were undone	A parancsfájl leállt, a módosításai visszavonva
 @msg	a script is running: stop it or wait for it to finish	egy parancsfájl fut: állítsa le, vagy várja meg, hogy befejeződjön
@@ -5804,6 +5804,7 @@ imageTrace	Outline	Körvonal
 @msg	a drag or an undo group is open; finish it before running a script	húzás vagy visszavonási csoport van folyamatban; fejezze be a parancsfájl futtatása előtt
 @msg	the script left a document that cannot be kept	a parancsfájl olyan dokumentumot hagyott hátra, amely nem tartható meg
 @msg	the script is no longer in the Scripts folder	a parancsfájl már nincs a Scripts mappában
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	A parancsfájl ki szeretné kapcsolni azt a figyelmeztetést, amely a Fájl › Szkriptek › Másik szkript… paranccsal kiválasztott parancsfájl futása előtt jelenik meg. A később kiválasztott parancsfájlok ezután nélküle futnának. Kikapcsolja a figyelmeztetést?
 	Some scripts were not listed	Néhány szkript nem szerepel a listában
 	The Scripts folder cannot be read	A Scripts mappa nem olvasható
 	Loading scripts…	Szkriptek betöltése…
@@ -5942,7 +5943,7 @@ liquify-list-end	{0}, {1}	{0} és {1}
 @msg	`args` is larger than 1 MiB	`args`: nagyobb 1 MiB-nál
 @msg	`path` is empty	a `path` üres
 @msg	`installed` takes a `path`, not a `source`	az `installed` `path` értéket vár, nem `source` értéket
-@msg	`path` must name a .js or .jsx file	a `path` értékének .js vagy .jsx fájlt kell megadnia
+@msg	`path` must name a .js, .mjs or .jsx file	a `path` értékének .js, .mjs vagy .jsx fájlt kell megadnia
 @msg	give exactly one of `path` and `source`	pontosan egyet adj meg ezek közül: `path`, `source`
 @msg	Running a script	Parancsfájl futtatása
 @msg	Copied the script report	Szkriptjelentés másolva
@@ -7502,6 +7503,7 @@ axis	Y Axis	Y tengely
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Telepíted a(z) „{name}” bővítményt, amely ezeket az engedélyeket kéri?
 	ID: {id}	Azonosító: {id}
+	Manifest name: {name}	Név a manifestben: {name}
 	Version: {version}	Verzió: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Telepíted a(z) „{name}” bővítményt az azonos azonosítójú bővítmény helyére?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Ez a fájl nem az a bővítmény, amely korábban ezzel az azonosítóval volt telepítve. Megkapja az ehhez az azonosítóhoz tárolt beállításokat és gyorsítótárat.
@@ -7615,6 +7617,11 @@ axis	Y Axis	Y tengely
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	a(z) „{name}” nem kapta meg a(z) `{p}` engedélyt, amelyre a kimenetének szüksége van: semmi sem változott
 @msg	a heavy filter runs in the background, so it can't declare `commands`	a nehéz szűrő a háttérben fut, ezért nem deklarálhat `commands` értéket
 @msg	at most {MAX_COMMANDS} `commands`	legfeljebb {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	a `translations` legfeljebb {MAX_LANGUAGES} nyelvet adhat meg
+@msg	{at} gives two options the same label	{at} két lehetőségnek ugyanazt a címkét adja
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} nem olyan nyelvkód, mint a `de` vagy a `pt-BR`, vagy egy korábban megadottat ismétel
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} 1-{max} nyomtatható karakter lehet, irány- és sorelválasztó karakterek nélkül
+@msg	{at} names or translates something the manifest doesn't declare	{at} olyasmit nevez meg vagy fordít, amit a manifest nem deklarál
 @msg	command {name} is declared twice	a(z) {name} parancs kétszer van deklarálva
 @msg	command {name}: `label` must be 1-64 printable characters	{name} parancs: a `label` 1-64 nyomtatható karakter legyen
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	{name} parancs: használj 1-{MAX_COMMAND_ID} karakteres, a-z 0-9 _ karakterekből álló, betűvel kezdődő azonosítót
@@ -9011,6 +9018,8 @@ breakText	Glyphs	Glifák
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors`: horgonypont-indexek listája kell (0, 1, 2…), ez nem az: {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	`answer`: ennél a párbeszédablaknál ({kind}) ezek egyike kell: {_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers`: több mint {MAX_ANSWERS} választ tartalmaz
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	már {MAX_WAITING} parancsfájlpaletta-esemény várakozik; ez nem lett megtartva
+@msg	The list's items changed before the choice was taken	A lista elemei megváltoztak, mielőtt a választás érvénybe lépett
 @msg	`answers` is larger than 1 MiB	`answers`: nagyobb 1 MiB-nál
 @msg	`answers` must be a list of answers	`answers`: válaszok listája kell
 @msg	`artboard` must be the index of an artboard of the document	`artboard`: a dokumentum egyik rajztáblájának indexe kell

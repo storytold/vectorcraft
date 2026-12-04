@@ -2821,7 +2821,7 @@ file-filter	Templates	範本
 	Do not show this warning again	不再顯示此警告
 	Stop the script and undo what it did? Then quit again.	要停止指令碼並還原其變更嗎？然後請再次結束。
 	This script has added a great many objects. Continue, or stop it and undo what it did?	此指令碼已新增大量物件。要繼續，還是停止並還原其變更？
-@msg	Choose a .js or .jsx script	請選擇 .js 或 .jsx 指令碼
+@msg	Choose a .js, .mjs or .jsx script	請選擇 .js、.mjs 或 .jsx 指令碼
 @msg	Ran {name}	已執行 {name}
 @msg	The script was stopped and its changes were undone	指令碼已停止，其變更已還原
 @msg	a script is running: stop it or wait for it to finish	指令碼正在執行：請停止它或等待其完成
@@ -2831,6 +2831,7 @@ file-filter	Templates	範本
 @msg	a drag or an undo group is open; finish it before running a script	拖曳或還原群組尚未結束；請在執行指令碼前完成
 @msg	the script left a document that cannot be kept	指令碼留下了無法保留的文件
 @msg	the script is no longer in the Scripts folder	指令碼已不在 Scripts 資料夾中
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	指令碼要求關閉在執行透過 檔案 › 指令碼 › 其他指令碼… 選擇的指令碼前顯示的警告。關閉後，之後選擇的指令碼將在沒有警告的情況下執行。要關閉警告嗎？
 	Some scripts were not listed	部分指令碼未列出
 	The Scripts folder cannot be read	無法讀取 Scripts 資料夾
 	Loading scripts…	正在載入指令碼…
@@ -2968,7 +2969,7 @@ liquify-list-end	{0}, {1}	{0}和{1}
 @msg	`args` is larger than 1 MiB	`args` 大於 1 MiB
 @msg	`path` is empty	`path` 為空
 @msg	`installed` takes a `path`, not a `source`	`installed` 需要 `path`，而不是 `source`
-@msg	`path` must name a .js or .jsx file	`path` 必須指向 .js 或 .jsx 檔案
+@msg	`path` must name a .js, .mjs or .jsx file	`path` 必須指向 .js、.mjs 或 .jsx 檔案
 @msg	give exactly one of `path` and `source`	`path` 和 `source` 請只提供其中一個
 @msg	Running a script	正在執行指令碼
 @msg	Copied the script report	已複製指令碼報告
@@ -7168,6 +7169,7 @@ axis	Y Axis	Y 軸
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	要安裝需要這些權限的「{name}」嗎？
 	ID: {id}	ID：{id}
+	Manifest name: {name}	資訊清單中的名稱：{name}
 	Version: {version}	版本：{version}
 	Install “{name}” in place of the plug-in with the same ID?	要安裝「{name}」來取代具有相同 ID 的增效模組嗎？
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	此檔案不是先前以此 ID 安裝的增效模組。它會取得為該 ID 保存的設定和快取。
@@ -7281,6 +7283,11 @@ axis	Y Axis	Y 軸
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	「{name}」未獲授予其輸出所需的 `{p}`：未做任何變更
 @msg	a heavy filter runs in the background, so it can't declare `commands`	重型濾鏡在背景執行，因此不能宣告 `commands`
 @msg	at most {MAX_COMMANDS} `commands`	最多 {MAX_COMMANDS} 個 `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` 最多提供 {MAX_LANGUAGES} 種語言
+@msg	{at} gives two options the same label	{at} 為兩個選項提供了相同的標籤
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} 不是 `de` 或 `pt-BR` 這類語言代碼，或重複了前面提供的代碼
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} 必須為 1-{max} 個可列印字元，且不含方向字元或行分隔字元
+@msg	{at} names or translates something the manifest doesn't declare	{at} 指定或翻譯了資訊清單未宣告的內容
 @msg	command {name} is declared twice	指令 {name} 宣告了兩次
 @msg	command {name}: `label` must be 1-64 printable characters	指令 {name}：`label` 必須是 1-64 個可列印字元
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	指令 {name}：請使用由 a-z 0-9 _ 組成、以字母開頭的 1-{MAX_COMMAND_ID} 個字元的 ID
@@ -8773,6 +8780,8 @@ breakText	Glyphs	字符
 @msg	`align` must be a string	`align` 必須是字串
 @msg	`answer` for this {kind} dialog must be one of: {_1}	此 {kind} 對話框的 `answer` 必須是下列其中之一：{_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` 的答案超過 {MAX_ANSWERS} 個
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	已有 {MAX_WAITING} 個指令碼面板事件在等待；此事件未保留
+@msg	The list's items changed before the choice was taken	在採用選擇之前，清單的項目已變更
 @msg	`answers` is larger than 1 MiB	`answers` 大於 1 MiB
 @msg	`answers` must be a list of answers	`answers` 必須是答案清單
 @msg	`artboard` must be the index of an artboard of the document	`artboard` 必須是文件中某個工作區域的索引

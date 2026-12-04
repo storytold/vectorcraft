@@ -4832,7 +4832,7 @@ axis	Both	Båda
 	Do not show this warning again	Visa inte den här varningen igen
 	Stop the script and undo what it did? Then quit again.	Stoppa skriptet och ångra det det gjort? Avsluta sedan igen.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Det här skriptet har lagt till väldigt många objekt. Fortsätta, eller stoppa det och ångra det det gjort?
-@msg	Choose a .js or .jsx script	Välj ett .js- eller .jsx-skript
+@msg	Choose a .js, .mjs or .jsx script	Välj ett .js-, .mjs- eller .jsx-skript
 @msg	Ran {name}	Körde {name}
 @msg	The script was stopped and its changes were undone	Skriptet stoppades och dess ändringar ångrades
 @msg	a script is running: stop it or wait for it to finish	ett skript körs: stoppa det eller vänta tills det är klart
@@ -4842,6 +4842,7 @@ axis	Both	Båda
 @msg	a drag or an undo group is open; finish it before running a script	en dragning eller ångragrupp är öppen; avsluta den innan du kör ett skript
 @msg	the script left a document that cannot be kept	skriptet lämnade ett dokument som inte kan behållas
 @msg	the script is no longer in the Scripts folder	skriptet finns inte längre i mappen Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Skriptet vill stänga av varningen som visas innan ett skript som valts med Fil › Skript › Annat skript… körs. Skript som väljs senare skulle då köras utan den. Stänga av varningen?
 	Some scripts were not listed	Vissa skript visas inte i listan
 	The Scripts folder cannot be read	Mappen Scripts kan inte läsas
 	Loading scripts…	Läser in skript…
@@ -4987,6 +4988,8 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	there is no script engine named {name}	det finns ingen skriptmotor med namnet {name}
 @msg	`answers` must be a list of answers	`answers` måste vara en lista med svar
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` har fler än {MAX_ANSWERS} svar
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} händelser från skriptpaletter väntar redan; den här sparades inte
+@msg	The list's items changed before the choice was taken	Listans objekt ändrades innan valet togs emot
 @msg	`answers` is larger than 1 MiB	`answers` är större än 1 MiB
 @msg	`answers[{i}]` {e}	`answers[{i}]` {e}
 @msg	must be an object with `kind` and `value`	måste vara ett objekt med `kind` och `value`
@@ -5005,7 +5008,7 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	`args` is larger than 1 MiB	`args` är större än 1 MiB
 @msg	`path` is empty	`path` är tomt
 @msg	`installed` takes a `path`, not a `source`	`installed` tar en `path`, inte en `source`
-@msg	`path` must name a .js or .jsx file	`path` måste ange en .js- eller .jsx-fil
+@msg	`path` must name a .js, .mjs or .jsx file	`path` måste ange en .js-, .mjs- eller .jsx-fil
 @msg	give exactly one of `path` and `source`	ange exakt en av `path` och `source`
 @msg	Running a script	Kör ett skript
 @msg	Copied the script report	Kopierade skriptrapporten
@@ -7519,6 +7522,7 @@ axis	Y Axis	Y-axel
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Installera ”{name}”, som begär dessa behörigheter?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Namn i manifestet: {name}
 	Version: {version}	Version: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Installera ”{name}” i stället för det plugin som har samma id?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Den här filen är inte det plugin som tidigare installerades med detta id. Den får de inställningar och den cache som sparats för detta id.
@@ -7613,6 +7617,11 @@ axis	Y Axis	Y-axel
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	”{name}” beviljades inte `{p}`, som dess utdata behöver: ingenting ändrades
 @msg	a heavy filter runs in the background, so it can't declare `commands`	ett tungt filter körs i bakgrunden, så det kan inte deklarera `commands`
 @msg	at most {MAX_COMMANDS} `commands`	högst {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` anger högst {MAX_LANGUAGES} språk
+@msg	{at} gives two options the same label	{at} ger två alternativ samma etikett
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} är inte en språkkod som `de` eller `pt-BR`, eller upprepar en som angetts tidigare
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} måste vara 1-{max} utskrivbara tecken, utan riktnings- eller radavgränsartecken
+@msg	{at} names or translates something the manifest doesn't declare	{at} namnger eller översätter något som manifestet inte deklarerar
 @msg	command {name} is declared twice	kommandot {name} deklareras två gånger
 @msg	command {name}: `label` must be 1-64 printable characters	kommando {name}: `label` måste ha 1-64 utskrivbara tecken
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	kommando {name}: använd ett id med 1-{MAX_COMMAND_ID} tecken av a-z 0-9 _ som börjar med en bokstav

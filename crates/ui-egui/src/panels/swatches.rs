@@ -81,7 +81,7 @@ impl View {
 }
 
 /// Swatch-kind filter (Show Swatch Kinds menu).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Kind {
     #[default]
     All,
@@ -210,6 +210,44 @@ impl Model {
         s.items = s.items.iter().filter_map(moved).collect();
         s.lead = s.lead.as_ref().and_then(moved);
         s.anchor = s.anchor.as_ref().and_then(moved);
+    }
+}
+
+/// The browser settings and selection shared with the paint chip popover, without its document caches.
+#[derive(MemoProps)]
+pub(crate) struct BodyInputs {
+    view: PresetView,
+    zoom: f64,
+    toggled: Vec<(bool, String)>,
+    filter: String,
+    selected: Vec<SwatchKey>,
+    lead: Option<SwatchKey>,
+    anchor: Option<SwatchKey>,
+    rename: Option<SwatchKey>,
+    #[memo_props(hash = "the Show Swatch Kinds filter")]
+    kind: Kind,
+    show_find: bool,
+}
+
+impl BodyInputs {
+    pub(crate) fn of(app: &VectorcraftApp) -> Self {
+        let model = &app.ui.swatches_panel;
+        let state = &model.state;
+        let browser = &state.browser;
+        let mut toggled: Vec<_> = browser.toggled.iter().map(|key| (matches!(key, SwatchKey::Group(_)), name_of(key).to_owned())).collect();
+        toggled.sort_unstable();
+        Self {
+            view: browser.view,
+            zoom: browser.zoom,
+            toggled,
+            filter: browser.filter.clone(),
+            selected: state.selection.items.clone(),
+            lead: state.selection.lead.clone(),
+            anchor: state.selection.anchor.clone(),
+            rename: state.rename.clone(),
+            kind: model.kind,
+            show_find: model.show_find,
+        }
     }
 }
 
@@ -421,6 +459,9 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     let lit: Vec<String> = highlighted(&st.doc, &base).into_iter().map(str::to_string).collect();
     let doc = Arc::clone(&st.doc);
     let start = dnd::DragStart::of(st);
+    // The row menu, the drop rules and the drag payload read the document, its reverts and the drag start alone, so
+    // the browser's rows replay while this version holds.
+    let host = start.version(st.revision);
     let document = st.uid;
     let reverts = st.reverts;
     let foot = Footer::of(app, &model, held);
@@ -429,7 +470,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     let state = &mut model.state;
     // The browser fills the room the footer leaves, so the footer stays in view under the swatches. The body can run
     // more than once in a pass, so each run builds its own browser. A list drag is keyed by its browser ID. Each
-    // document has its own browser.
+    // document's contents have their own browser, so rows held across File › Revert are not this list's.
     let mut footed = None;
     let out = Stack::new()
         .label(tl!("Swatches"))
@@ -448,11 +489,12 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .row_items(|key| row_items(shown_app, key))
                 .takes_drop::<PanelDrag>(DropPlace::Between, |drag, _| dnd::accepts(drag, document, reverts))
                 .takes_drop::<PanelDrag>(DropPlace::Onto, |drag, _| dnd::accepts(drag, document, reverts))
+                .host_version(host)
                 .select(SelectMode::Multi)
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
                 .footer(None);
-            ui.push_id(("swatch-rows", document), |ui| browser.show(ui)).inner
+            ui.push_id(("swatch-rows", document, reverts), |ui| browser.show(ui)).inner
         })
         .inner;
     app.ui.swatches_panel = model;
@@ -806,7 +848,8 @@ struct Footer {
     opts: Option<String>,
     group: Option<String>,
     libraries_open: bool,
-    document: Option<u64>,
+    /// The uid and revert count of the document the panel shows.
+    document: Option<(u64, u64)>,
     /// Whether a drag from the list still has rows the document holds unchanged ([`dnd::follow`]).
     held: bool,
 }
@@ -822,7 +865,7 @@ impl Footer {
         Footer {
             kind: model.kind,
             libraries_open: library_panel::any_open::<SwatchLibraries>(&app.ui),
-            document: app.session.active().map(|state| state.uid),
+            document: app.session.active().map(|state| (state.uid, state.reverts)),
             held,
             sel,
             del,
@@ -836,7 +879,8 @@ impl Footer {
         let icon = |id: &'static str| IconSpec::svg(IconId::new(id));
         let document = self.document;
         let held = self.held;
-        let rows_drag = move |d: &PanelDrag| held && matches!(d, PanelDrag::Paint { rows: Some(rows), .. } if Some(rows.document) == document);
+        let rows_drag =
+            move |d: &PanelDrag| held && matches!(d, PanelDrag::Paint { rows: Some(rows), .. } if Some((rows.document, rows.reverts)) == document);
         let edit = if self.group.is_some() {
             FooterAction::new(icon("palette"), tl!("Edit or Apply Color Group"))
         } else {

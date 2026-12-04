@@ -64,6 +64,10 @@
 //! The view, the channel, the slider rows, Show Out-of-Gamut Colors, Show Harmony, Harmony Rule,
 //! Show Opacity, Show Hex Field, the contrast settings, Show Color Vision Preview and Show Document
 //! Colors are kept with the preferences (`ui.colorWheel`).
+//!
+//! Panel menu › Copy Color As puts the color on the clipboard as plain text (`color.format`): Hex,
+//! Hex with Alpha, CSS rgb(), CSS hsl(), CSS oklch() or CMYK Values. Its items are gray without a
+//! solid color, and CSS oklch() also while the active document's RGB space is not sRGB.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -330,9 +334,11 @@ fn deserialize_category<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Catego
 }
 
 /// A pinned background as saved (`{model, …}`) or as `ui.colorWheel` takes it (any color the
-/// paint commands take); anything else reads as no pin.
+/// paint commands take); anything else, a color with a component too large to store included,
+/// reads as no pin.
 fn background_value(v: &Value) -> Option<Color> {
-    serde_json::from_value(v.clone()).ok().or_else(|| vectorcraft_engine::cmd::color_value(v))
+    let saved = serde_json::from_value(v.clone()).ok().filter(vectorcraft_engine::cmd::color_is_finite);
+    saved.or_else(|| vectorcraft_engine::cmd::color_value(v))
 }
 
 fn deserialize_background<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Color>, D::Error> {
@@ -565,10 +571,23 @@ fn items(set: &Settings, srgb: bool, current: Option<Color>) -> Vec<Item> {
     out
 }
 
+/// The items of Copy Color As: the `color.format` notation, which also names the row
+/// (`ui.colorWheel.copy.<notation>`), and the label.
+fn copy_notations() -> [(&'static str, &'static str); 6] {
+    [
+        ("hex", tl!("Hex")),
+        ("hexAlpha", tl!("Hex with Alpha")),
+        ("rgb", tl!("CSS rgb()")),
+        ("hsl", tl!("CSS hsl()")),
+        ("oklch", tl!("CSS oklch()")),
+        ("cmyk", tl!("CMYK Values")),
+    ]
+}
+
 /// The panel menu: Wheel View and Box View, and Box Channel while the box shows; Show Out-of-Gamut
 /// Colors; HSL Sliders and OKLCH Sliders; Show Harmony and Harmony Rule while the wheel shows; Show
 /// Opacity and Show Hex Field; Show Contrast, Contrast For and Contrast Background; Show Color
-/// Vision Preview; and Show Document Colors.
+/// Vision Preview; Show Document Colors; and Copy Color As.
 pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
     let command = |row: String| PanelRow::Command(CommandRef::new(row_id(&row)));
     let mut rows = vec![command("view.wheel".into()), command("view.box".into())];
@@ -589,23 +608,73 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
         vec![command("contrastBackground.below".into()), command("contrastBackground.current".into())],
     ));
     rows.extend(["vision", "documentColors"].map(|row| command(row.into())));
+    rows.push(PanelRow::Separator);
+    rows.push(PanelRow::Submenu(
+        Label::from(tl!("Copy Color As").to_string()),
+        copy_notations().into_iter().map(|(notation, _)| command(format!("copy.{notation}"))).collect(),
+    ));
     rows
 }
 
-/// The labels, checks and enabled states of [`menu_rows`].
+/// The labels, checks and enabled states of [`menu_rows`]. The items of Copy Color As are gray
+/// without a solid color, and CSS oklch() also while the active document's RGB space is not sRGB.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    for item in items(&app.ui.color_wheel, cms::active().rgb_is_srgb(), target_now(app).color()) {
+    let srgb = cms::active().rgb_is_srgb();
+    let color = target_now(app).color();
+    for item in items(&app.ui.color_wheel, srgb, color) {
         let mut state = CommandState::new().title(item.label).enabled(item.enabled).checked(item.checked);
         if let Some(hint) = item.hint {
             state = state.hint(hint);
         }
         states.set(CommandRef::new(row_id(&item.id)), state);
     }
+    let has_color = color.is_some();
+    for (notation, label) in copy_notations() {
+        let oklch = notation == "oklch";
+        let mut state = CommandState::new().title(label.to_string()).enabled(has_color && (srgb || !oklch));
+        if oklch {
+            state = state.hint(tl!("OKLCH needs sRGB as the working RGB space").to_string());
+        }
+        states.set(CommandRef::new(row_id(&format!("copy.{notation}"))), state);
+    }
+}
+
+/// Copy Color As: put `color.format`'s text in `notation` of the color the panel shows on the
+/// clipboard, with the opacity of what the row of Show Opacity edits when it has one, and say in
+/// the status bar what was copied. Without a solid color nothing is copied and the answer is
+/// null; an error of `color.format` goes to the status bar. Without a window to copy through,
+/// nothing is copied and the status bar stays as it was, and the answer still holds the text.
+/// → `{text}`.
+pub(crate) fn copy_color_as(app: &mut VectorcraftApp, notation: &str) -> Result<Value, String> {
+    let tgt = target_now(app);
+    let Some(color) = tgt.color() else { return Ok(Value::Null) };
+    let (o, live) = shown_opacity(app, &tgt);
+    let mut p = json!({ "color": color_json(&color), "notation": notation });
+    if live {
+        p["opacity"] = json!(f64::from(o.clamp(0.0, 1.0)) * 100.0);
+    }
+    match app.run("color.format", p) {
+        Ok(r) => {
+            let text = r["text"].as_str().unwrap_or_default().to_string();
+            let Some(ctx) = &app.ui_ctx else { return Ok(json!({ "text": text })) };
+            ctx.copy_text(text.clone());
+            app.status(format!("Copied the color as {text}"));
+            Ok(json!({ "text": text }))
+        }
+        Err(e) => {
+            app.status(e.clone());
+            Err(e)
+        }
+    }
 }
 
 /// Run the menu row `id` (`ui.colorWheel.<row>`); `None` when it is not one of this panel's.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
     let row = id.strip_prefix("ui.colorWheel.")?;
+    if let Some(notation) = row.strip_prefix("copy.") {
+        let (notation, _) = copy_notations().into_iter().find(|(n, _)| *n == notation)?;
+        return Some(copy_color_as(app, notation));
+    }
     let current = target_now(app).color();
     if row == "contrastBackground.current" && current.is_none() {
         return Some(Err("Current Color needs a solid color in the active proxy".to_string()));

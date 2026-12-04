@@ -54,7 +54,7 @@
 @msg	it decompresses to more than {_1} MB	den udpakkes til mere end {_1} MB
 @msg	its editing data is for a different page	dens redigeringsdata er til en anden side
 @msg	`fontHeightReference` must be "emBox", "capHeight", "xHeight" or "icfBox"	`fontHeightReference` skal være "emBox", "capHeight", "xHeight" eller "icfBox"
-@msg	Choose a .js or .jsx script	Vælg et .js- eller .jsx-script
+@msg	Choose a .js, .mjs or .jsx script	Vælg et .js-, .mjs- eller .jsx-script
 @msg	Ran {name}	Kørte {name}
 @msg	The script was stopped and its changes were undone	Scriptet blev stoppet, og dets ændringer blev fortrudt
 @msg	a script is running: stop it or wait for it to finish	et script kører: stop det, eller vent, til det er færdigt
@@ -64,6 +64,7 @@
 @msg	a drag or an undo group is open; finish it before running a script	en trækning eller en fortrydelsesgruppe er åben; afslut den, før du kører et script
 @msg	the script left a document that cannot be kept	scriptet efterlod et dokument, der ikke kan beholdes
 @msg	the script is no longer in the Scripts folder	scriptet ligger ikke længere i mappen Scripter
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Scriptet beder om at slå advarslen fra, som vises, før et script, der er valgt med Filer › Scripter › Andet script…, køres. Scripter, der vælges senere, ville så køre uden den. Vil du slå advarslen fra?
 @msg	the script's run is no longer available	scriptets kørsel er ikke længere tilgængelig
 @msg	a failed command changed undo steps that could not be put back, so the script was stopped	en mislykket kommando ændrede fortrydelsestrin, der ikke kunne genskabes, så scriptet blev stoppet
 @msg	a recovery copy could not be written, so the script was not run	en gendannelseskopi kunne ikke skrives, så scriptet blev ikke kørt
@@ -227,6 +228,8 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	there is no script engine named {name}	der findes ingen scriptmotor med navnet {name}
 @msg	`answers` must be a list of answers	`answers` skal være en liste med svar
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` har flere end {MAX_ANSWERS} svar
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} hændelser fra scriptpaletter venter allerede; denne blev ikke gemt
+@msg	The list's items changed before the choice was taken	Listens elementer blev ændret, før valget blev modtaget
 @msg	`answers` is larger than 1 MiB	`answers` er større end 1 MiB
 @msg	`answers[{i}]` {e}	`answers[{i}]` {e}
 @msg	must be an object with `kind` and `value`	skal være et objekt med `kind` og `value`
@@ -245,7 +248,7 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	`args` is larger than 1 MiB	`args` er større end 1 MiB
 @msg	`path` is empty	`path` er tom
 @msg	`installed` takes a `path`, not a `source`	`installed` tager en `path`, ikke en `source`
-@msg	`path` must name a .js or .jsx file	`path` skal angive en .js- eller .jsx-fil
+@msg	`path` must name a .js, .mjs or .jsx file	`path` skal angive en .js-, .mjs- eller .jsx-fil
 @msg	give exactly one of `path` and `source`	angiv præcis én af `path` og `source`
 @msg	Running a script	Kører et script
 @msg	Data Recovery can't keep copies in {path}: {e}	Datagendannelse kan ikke opbevare kopier i {path}: {e}
@@ -797,6 +800,11 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	»{name}« fik ikke tildelt `{p}`, som dets output kræver: intet blev ændret
 @msg	a heavy filter runs in the background, so it can't declare `commands`	et tungt filter kører i baggrunden, så det kan ikke angive `commands`
 @msg	at most {MAX_COMMANDS} `commands`	højst {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` angiver højst {MAX_LANGUAGES} sprog
+@msg	{at} gives two options the same label	{at} giver to valgmuligheder samme etiket
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} er ikke en sprogkode som `de` eller `pt-BR`, eller gentager en, der er angivet før
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} skal være 1-{max} tegn, der kan udskrives, uden retnings- eller linjeskilletegn
+@msg	{at} names or translates something the manifest doesn't declare	{at} navngiver eller oversætter noget, som manifestet ikke erklærer
 @msg	command {name} is declared twice	kommandoen {name} er erklæret to gange
 @msg	command {name}: `label` must be 1-64 printable characters	kommandoen {name}: `label` skal være 1-64 tegn, der kan udskrives
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	kommandoen {name}: brug et id på 1-{MAX_COMMAND_ID} tegn fra a-z 0-9 _, der starter med et bogstav
@@ -9745,6 +9753,7 @@ axis	Y Axis	Y-akse
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Installér »{name}«, som beder om disse rettigheder?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Navn i manifestet: {name}
 	Version: {version}	Version: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Installér »{name}« i stedet for det plug-in, der har samme id?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Denne fil er ikke det plug-in, der før var installeret med dette id. Den får de indstillinger og den cache, der er gemt for dette id.
