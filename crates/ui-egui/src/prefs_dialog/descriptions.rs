@@ -140,6 +140,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("objectSelectionByPathOnly", "A click selects a filled object only on its path, not inside its fill."),
     (
+        "selectInsideUnfilledShapes",
+        "A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.",
+    ),
+    (
         "snapToPointTolerance",
         "How near, in pixels, a point must come to an anchor or ruler guide for Snap to Point to snap it; with Smart Guides on, Smart Guides' Snapping Tolerance applies instead.",
     ),

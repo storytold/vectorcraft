@@ -267,10 +267,12 @@ fn the_shown_tool_follows_the_pointer_in_the_frame_it_moves() {
 }
 
 /// One headless canvas frame with `events` → the points it paints: the centres of circles and rectangles and the
-/// points of lines and paths.
+/// points of lines and paths. The selection's anchor marks paint as the shapes their mesh is made of.
 fn painted_points(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Pos2> {
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+    super::selection::tests::RAW_MARKS.with(|on| on.set(true));
     let mut out = ctx.run_ui(raw, |ui| show(app, ui));
+    super::selection::tests::RAW_MARKS.with(|on| on.set(false));
     out.textures_delta.clear();
     let mut points = vec![];
     for shape in flat_shapes(out.shapes) {
@@ -2084,8 +2086,9 @@ fn dragging_with_raster_effects() {
 }
 
 /// A tool's drag on the canvas renders with `dragging` (#2558). At 3200% a rectangle with
-/// Texturizer covers more than the raster budget, so no raster is kept for it, and each frame
-/// of a Selection tool drag draws its filtered content at the drag's lower resolution. The
+/// Texturizer covers more than the raster budget, so its raster is cropped to the view: the first
+/// frame of a Selection tool drag filters its content at the drag's lower resolution, and the
+/// next moves that raster with the rectangle. The
 /// frame after the drag draws what a fresh renderer draws. A dialog's preview, an interaction
 /// without a drag, renders without `dragging` and draws the same.
 #[test]
@@ -2137,7 +2140,9 @@ fn a_drag_at_a_lower_resolution(fits_frame: bool) {
     for step in [1.0, 2.0] {
         let drawn = run(&mut app, vec![egui::Event::PointerMoved(at + vec2(13.0, 7.0) * step)]).expect("each frame of the drag renders");
         assert!(app.canvas.key.as_ref().is_some_and(|k| k.interacting && k.dragging), "step {step}");
-        assert_eq!(app.canvas.renderer.stats.previewed, 1, "the filtered content, step {step}");
+        // Cropped to the view, the first frame's raster moves with the rectangle on the second.
+        let filtered = usize::from(fits_frame || step == 1.0);
+        assert_eq!(app.canvas.renderer.stats.previewed, filtered, "the filtered content, step {step}");
         if fits_frame {
             assert_eq!(app.canvas.renderer.stats.view_sized, 0, "only the drag budget reduced the raster");
             assert!(app.canvas.whole_frames, "a whole drag preview cannot accept a full-resolution patch");

@@ -302,6 +302,15 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     if offered {
         return Ok(Value::Null);
     }
+    // A DWG drawing the user places is converted off the UI thread before its import options open.
+    if builtin
+        && ask
+        && matches!(read, Read::ForUser { .. })
+        && crate::placing::available(app)
+        && crate::dialogs::dxf_import::convert_place_in_background(app, &p)
+    {
+        return Ok(Value::Null);
+    }
     // A DXF drawing asks for its import options.
     if builtin && ask && crate::dialogs::dxf_import::offer_place(app, &p) {
         return Ok(json!({ "dialog": crate::dialogs::dxf_import::KIND }));
@@ -726,7 +735,7 @@ fn set_aside_import_options(p: &mut Value) {
     let ext = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension).unwrap_or_default();
     let keys: &[&str] = match ext.as_str() {
         "pdf" | "ai" | "ait" => &["page", "crop"],
-        "dxf" => &["dxf"],
+        "dxf" | "dwg" => &["dxf"],
         "psd" | "pdd" | "psb" => &["layers", "hiddenLayers", "importSlices"],
         _ if crate::dialogs::text_import::is_text(p) => &["text"],
         _ => &[],
@@ -758,7 +767,7 @@ fn source_index(p: &Value) -> Option<usize> {
     usize::try_from(p.get(vectorcraft_tools::place::SOURCE_INDEX)?.as_u64()?).ok()
 }
 
-/// The params of a cursor click (`rect` at the file's queued size) on a PDF or DXF file, whose
+/// The params of a cursor click (`rect` at the file's queued size) on a PDF, DXF or DWG file, whose
 /// import options may change its size (another page, another scale): placed as its options place
 /// it at the click (`at`, the center of the box the click gave), as File › Place of that one file
 /// places it, instead of fitted into the box of the first page or the default scale. The cursor
@@ -769,7 +778,7 @@ fn clicked_at_full_size(app: &VectorcraftApp, p: &Value) -> Value {
         return p;
     }
     let Some(name) = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::file_name) else { return p };
-    if !matches!(fileio::extension(&name).as_str(), "pdf" | "ai" | "ait" | "dxf") {
+    if !matches!(fileio::extension(&name).as_str(), "pdf" | "ai" | "ait" | "dxf" | "dwg") {
         return p;
     }
     let r: Vec<f64> = p.get("rect").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
