@@ -14,3 +14,6 @@ mod documents;
 mod edit;
 mod execute;
 mod undo;
+
+#[cfg(test)]
+pub(crate) use edit::previews_run;
