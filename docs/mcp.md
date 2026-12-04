@@ -9253,7 +9253,8 @@ rectangle or polygon becomes a path with live corners. The delta is measured fro
 move that anchor again: a grabbed arc end can finish away from a snap target, and `path.moveAnchor` can leave the drawn
 anchor away from `(x, y)`. When the recut changes the anchor layout, all selected anchors of that path are remapped
 through their uncut outline anchors and its selected segments are cleared. An unchanged layout keeps the selection.
-Anchor edits instead make the shape a plain path when it has no rounded corner, when a live rectangle is sheared or
+A corner that a move straightens draws no arc but keeps its radius, so a later move that bends it again rounds it again.
+Anchor edits instead make the shape a plain path when no corner has a radius, when a live rectangle is sheared or
 unevenly scaled, when an arrow-key nudge's selected curved segments bend or hold their anchors, or when a transform of
 direct-selected anchors is other than a move. A nudge that changes nothing, including one that the pixel-grid snap of a
 pixel-aligned path takes back (objects selected whole beside the anchors included), records no undo step and leaves Live Corners as they are: a live rectangle stays a live

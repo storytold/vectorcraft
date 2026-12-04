@@ -292,7 +292,7 @@ pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corne
 /// [`LiveShape::Path`] with that outline. [`LiveCorners::sources`] before and after the edit map
 /// the anchors as drawn to the corners they come from.
 /// Returns `None`, leaving the path unchanged, when the path has no live shape or
-/// no cut corner, or is a rectangle sheared or scaled unevenly.
+/// no corner with a radius, or is a rectangle sheared or scaled unevenly.
 pub fn edit_corner_anchors(
     path: &mut PathData,
     live: &mut Option<Box<LiveShape>>,
@@ -309,7 +309,9 @@ pub fn edit_corner_anchors(
     }
     let (mut base, moved, radii, kinds, relative) = {
         let lc = LiveCorners::new(path, live.as_deref())?;
-        if !lc.drawn.iter().any(|r| *r > 0.0) {
+        // The stored radii decide, not the drawn ones: a corner the edit straightened draws no
+        // arc but keeps its radius, and rounds again when a later edit bends it.
+        if !lc.radii.iter().any(|r| *r > 0.0) {
             return None;
         }
         let moved: BTreeSet<usize> = anchors.iter().filter_map(|(si, ai)| lc.sources.get(*si)?.get(*ai).copied()).collect();
@@ -421,6 +423,36 @@ mod tests {
         assert!(p.transform(Affine::scale_non_uniform(4.0, 1.0)));
         assert!(matches!(&p, LiveShape::Polygon { radii, .. } if (radii[0] - 16.0).abs() < 1e-9));
         assert!(!p.transform(Affine::translate((5.0, 0.0))), "a move needs no new cuts");
+    }
+
+    /// Moving the anchor of the only rounded corner into a straight line and back keeps its
+    /// stored radius, so the corner is rounded again.
+    #[test]
+    fn a_straightened_corner_rounds_again_when_it_bends_back() {
+        let pen = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 80.0)], false));
+        let (mut path, mut live) = (pen.clone(), None);
+        set_corners(&mut path, &mut live, &set(&[1]), Some(10.0), None);
+        let corner = LiveCorners::new(&path, live.as_deref()).unwrap().anchors_of(&set(&[1]));
+        let move_corner = |path: &mut PathData, live: &mut Option<Box<LiveShape>>, to: Point| {
+            let sel = LiveCorners::new(path, live.as_deref()).unwrap().anchors_of(&set(&[1]));
+            let sel = if sel.is_empty() { anchors(&[1]) } else { sel };
+            edit_corner_anchors(path, live, &sel, |base, on_base| {
+                for &(si, ai) in on_base {
+                    if let Some(a) = base.anchor_mut(si, ai) {
+                        (a.p, a.h_in, a.h_out) = (to, to, to);
+                    }
+                }
+            })
+        };
+        assert_eq!(corner.len(), 2, "the corner is cut");
+        // Straight: the corner has nothing to cut.
+        assert!(move_corner(&mut path, &mut live, Point::new(50.0, 40.0)).is_some());
+        assert!(matches!(live.as_deref(), Some(LiveShape::Path { radii, .. }) if radii.get(1) == Some(&10.0)));
+        assert_eq!(LiveCorners::new(&path, live.as_deref()).unwrap().drawn_radius(1), 0.0, "the straight corner draws no arc");
+        // Bent again: the stored radius cuts it again.
+        assert!(move_corner(&mut path, &mut live, Point::new(100.0, 0.0)).is_some(), "the straightened corner stays live");
+        let c = LiveCorners::new(&path, live.as_deref()).unwrap();
+        assert!(c.drawn_radius(1) > 0.0, "the corner is rounded again: {live:?}");
     }
 
     #[test]
