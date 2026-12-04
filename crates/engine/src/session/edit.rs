@@ -240,8 +240,22 @@ impl Session {
 
     fn select_unwatched(&mut self, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
         self.active_appearance_item = None;
+        let uid = self.doc()?.uid;
+        self.select_document_unwatched(uid, f)
+    }
+
+    /// Change the selection in an open document without switching the active document.
+    pub fn select_in_document(&mut self, uid: u64, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
+        if self.active().is_some_and(|st| st.uid == uid) {
+            return self.select(f);
+        }
+        self.select_document_unwatched(uid, f)
+    }
+
+    /// Apply the selection filters and update the editing state of document `uid`.
+    fn select_document_unwatched(&mut self, uid: u64, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
         let menu = self.menu.clone();
-        let st = self.doc_mut()?;
+        let st = self.document_mut(uid).ok_or(EngineError::NoDocument)?;
         let before = st.selection.objects.clone();
         let new_art = st.selection.new_art.clone();
         let record = if st.selection_record().is_some() { st.selection_record.take() } else { None };

@@ -184,6 +184,19 @@ pub struct Pending {
     pub(crate) started: f64,
     /// What stays alive until this entry is removed ([`Placing::keep_next`]).
     _keep: Option<Box<dyn std::any::Any + Send>>,
+    /// The selection its document gets back when the file is not placed ([`Placing::select_on_failure`]).
+    select_on_failure: Option<Reselect>,
+}
+
+/// The user's selection, which a Replace swapped for the object it replaces ([`Placing::select_on_failure`]).
+#[derive(Clone)]
+pub(crate) struct Reselect {
+    /// The document whose selection Replace changed.
+    pub(crate) doc: u64,
+    /// The document's revision after Replace selected its object.
+    pub(crate) revision: u64,
+    /// The user's selection before it.
+    pub(crate) user: vectorcraft_doc::Selection,
 }
 
 #[cfg(test)]
@@ -202,6 +215,10 @@ pub struct Placing {
     /// dropped: the conversion of a DWG drawing placed through its import options, which the read
     /// then finds without converting the drawing again.
     pub(crate) keep_next: Option<Box<dyn std::any::Any + Send>>,
+    /// The selection the next read started ([`spawn_labeled`]) gives its document back when its
+    /// file is not placed: the user's selection before a DWG drawing's Replace selected the object
+    /// it swaps again.
+    pub(crate) select_on_failure: Option<Reselect>,
     /// A deferred paste awaiting its own Swatch Conflict dialog.
     swatch_paste: Option<PendingSwatch>,
     /// Set by unit tests whose app reads the files the user places off the UI thread.
@@ -432,6 +449,7 @@ fn spawn_labeled(
     app.placing.lane.push(&*jobs, "vectorcraft-place", job);
     let started = crate::export_progress::now(app);
     let keep = app.placing.keep_next.take();
+    let select_on_failure = app.placing.select_on_failure.take();
     app.placing.pending.push(Pending {
         name,
         label: label.clone(),
@@ -446,6 +464,7 @@ fn spawn_labeled(
         hidden: false,
         started,
         _keep: keep,
+        select_on_failure,
     });
     let status = format!("{label}…");
     app.status(status.clone());
@@ -559,12 +578,43 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
         Ok(Read::Paste(paste)) => return finish_paste(app, *paste),
         Err(e) => Err(e),
     };
+    if r.is_err()
+        && let Some(back) = &p.select_on_failure
+    {
+        reselect(app, back);
+    }
     app.sync_views();
     let name = &p.name;
     match r {
         Err(e) if p.dropped => app.status(format!("Couldn't place {name}: {e}")),
         Err(e) => app.status(e),
         Ok(()) => {}
+    }
+}
+
+/// Restore the user's selection while the document's revision is unchanged and its objects still exist.
+/// The selection filters apply, and the current layer and active document stay current.
+pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
+    let Some(st) = app.session.documents().iter().find(|st| st.uid == back.doc) else { return };
+    if st.revision != back.revision || !back.user.objects.iter().all(|id| st.doc.node(*id).is_some()) {
+        return;
+    }
+    let layer = st.active_layer;
+    let r = if app.session.active().is_some_and(|st| st.uid == back.doc) {
+        let ids: Vec<u64> = back.user.objects.iter().map(|id| id.0).collect();
+        app.session.execute("select.set", &json!({ "ids": ids })).map(|_| ())
+    } else {
+        app.session.select_in_document(back.doc, |_, sel| sel.set(back.user.objects.iter().copied()))
+    };
+    if let Err(e) = r {
+        app.status(e.to_string());
+        return;
+    }
+    if let Some(st) = app.session.document_mut(back.doc) {
+        if st.selection.objects == back.user.objects {
+            st.selection = back.user.clone();
+        }
+        st.active_layer = layer;
     }
 }
 
@@ -846,6 +896,11 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
         if !app.placing.pending[i].paste {
             let p = app.placing.pending.remove(i);
             p.token.cancel();
+            if let Some(back) = &p.select_on_failure
+                && app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts)
+            {
+                reselect(app, back);
+            }
             if app.ui.status == format!("{}…", p.label) {
                 app.ui.status.clear();
             }
