@@ -81,6 +81,9 @@ pub struct CanvasCache {
     /// The Hand, Zoom and Rotate View tools the Space key and its chords lend the canvas, between
     /// passes; the tool adapter takes it out for its call and puts it back.
     pub momentary: Option<craft::ui::canvas::Momentary>,
+    /// The keys down when the held momentary command started; empty while none is held or when none started it.
+    /// Temporary, with `tool_adapter::end_missed_momentary` (craft-libs#5056).
+    pub momentary_keys: Vec<craft::keymap::Key>,
     pub hand: Option<craft::ui::canvas::HandTool>,
     /// The selected Zoom tool keeps its press and drag rectangle between canvas passes.
     pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
