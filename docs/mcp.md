@@ -47,7 +47,11 @@ only the folders given on its command line, as before.
 Preferences › AI Integrations shows the switch's state, the port agents connect on, Control Port (0: any free
 port), the two folders and the closed-app choice. Without the `AI-MCP` flag it only says that agents use
 VectorCraft without a window. The same settings are the UI command `prefs.agents {controlPort?, readRoot?,
-writeRoot?, whenAppClosed?}`, which agents' own requests can read but not change. Started with `--control`,
+writeRoot?, whenAppClosed?}`, which agents' own requests can read but not change. Once input injected through
+the control channel has reached the open Preferences window, OK and Apply in that window put the agent
+settings back as they were read and save none of them; the person changes them in a Preferences window
+they open again. An OK or Apply sent by a control request is refused when it would change an agent setting,
+and leaves the window's draft as it is. Started with `--control`,
 the window serves that channel for the whole run instead, and the page says so.
 
 ### Command catalogue (headless vs remote)
@@ -7375,7 +7379,8 @@ takes fewer, and an image past that limit at one sample a pixel draws the shaded
 drawn for a scene past the renderer's limits on triangles, vertices, lights or work, for a mesh point at or behind
 the eye, for Revolve on a group or on a fill or stroke, for solids painted with a gradient, a pattern, graphics, an
 opacity below 100% or a blending mode other than Normal, and for a later geometry effect that reshapes paths but
-leaves images unchanged. The status bar and
+leaves images unchanged. Extrude & Bevel and Inflate check the top fill and the strokes they build solids from; Rotate
+checks every fill and stroke, since it draws a plane for each. The status bar and
 the command result's `warning` field report when the shaded faces are drawn instead. A `render` that is not an
 object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic)
 are refused before the document changes. In wireframe mode the graphics' art is not checked against the graphics
@@ -12700,10 +12705,13 @@ artboard's bottom-left corner; `mergeLayers` puts all art on one layer. Each DXF
 (off and frozen layers hidden, locked ones locked, non-plotting ones non-printing). Lines, polylines (arc segments from
 bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their size), solids and hatches become paths (solid
 hatches filled, pattern hatches as their boundaries), text and multiline text point type, named blocks symbols
-(one per look when their art takes colour "by block"), anonymous blocks such as dimensions groups. Indexed colours
+(one per look when their art takes colour "by block"), anonymous blocks such as dimensions groups. 3D faces, polyface
+meshes and polygon meshes are seen from above, their height dropped: a 3D face or a polyface mesh's face becomes the
+lines of its visible edges (closed when every edge is visible), and a polygon mesh one path of its M and N lines
+(smoothed meshes draw their surface's vertices). Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
-transparency resolve through layers and blocks. What is left out (viewports, images, meshes, unknown entities) is
-listed in `warnings`. ASCII and binary DXF files are read.
+transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
+vertices are missing, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
 
 DWG drawings (by content or the `.dwg` extension) open, place and answer `document.dxfInfo` the same way, with the
 same `dxf` options: craft-dwg converts the drawing to DXF (acadrust 0.6.6, MPL-2.0) and the DXF reader reads that.
