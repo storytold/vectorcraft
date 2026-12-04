@@ -19,14 +19,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, vec2};
+use craft::behavior::Mixed;
+use craft::ui::buttons::Button;
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::{Divider, Picture, PictureSize, Progress, Shade, Text};
+use craft::ui::form::{Field, SliderField, SliderFieldLayout};
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::list::{ThumbAspect, ThumbSize};
+use craft::ui::text::TextField;
+use egui::{Color32, Pos2, Rect, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::cancel::CancelToken;
 use vectorcraft_engine::cmd::conceptvector::{ConceptRun, PartRun, provider_error};
 use vectorcraft_engine::concept_vector::{MAX_STYLES, ProviderError, Variation, offline};
 
 use crate::VectorcraftApp;
-use crate::widgets::{self, dim_label};
 
 pub const ID: &str = "conceptVector";
 
@@ -53,6 +61,10 @@ const PREVIEW_SCALE: f32 = 2.0;
 
 /// The thinnest a preview draws a stroke, in points, so that thin lines still show.
 const MIN_STROKE: f32 = 0.5;
+
+/// The color a preview paints its paths over: the paper of the image's box, which the variations'
+/// own colors are drawn on.
+const PAPER: Color32 = Color32::WHITE;
 
 /// What a run's thread hands back.
 type Done = (ConceptRun, Result<Vec<Variation>, ProviderError>);
@@ -83,8 +95,8 @@ struct Preview {
     label: String,
     aspect: f32,
     image: egui::ColorImage,
-    /// `image`, once drawn.
-    texture: Option<egui::TextureHandle>,
+    /// The key the panel's picture stores `image` under: one for each job and style.
+    key: u64,
     warnings: Vec<String>,
     /// Part of the variation is left out of `image` ([`PREVIEW_POINTS`]).
     cut: bool,
@@ -264,7 +276,7 @@ pub fn cancel_run(app: &mut VectorcraftApp) -> Value {
 /// results as a job and shows it. Not while a dialog or an interaction is open, as
 /// [`crate::trace_runs::poll`].
 pub fn poll(app: &mut VectorcraftApp) {
-    if app.ui.dialog.is_some() || app.session.in_interaction() {
+    if app.asking_dialog_open() || app.session.in_interaction() {
         return;
     }
     // A run waiting for a canceled run's thread starts once that thread has ended.
@@ -346,11 +358,19 @@ fn show_job(app: &mut VectorcraftApp, job: &Value) {
         .iter()
         .map(|v| {
             let label = label_of(&v.style).map_or_else(|| v.style.clone(), str::to_string);
-            preview(v, label, (w, h))
+            Preview { key: preview_key(id, &v.style), ..preview(v, label, (w, h)) }
         })
         .collect();
     let picked = previews.iter().map(|p| p.style.clone()).collect();
     app.concept_runs.shown = Some(Shown { job: id, doc, previews, picked });
+}
+
+/// The key a preview of `style` in job `job` is stored under as a picture.
+fn preview_key(job: u64, style: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("concept-vector", job, style).hash(&mut h);
+    h.finish()
 }
 
 /// A preview's width in points, `height` high, for an image `aspect` wide per unit high.
@@ -512,7 +532,7 @@ fn element_count(path: &vectorcraft_geom::PathData) -> usize {
 fn preview(v: &Variation, label: String, size: (u32, u32)) -> Preview {
     let (w, h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
     let aspect = (w / h) as f32;
-    let mut image = egui::ColorImage::filled(image_size(aspect), Color32::WHITE);
+    let mut image = egui::ColorImage::filled(image_size(aspect), PAPER);
     let left = std::cell::Cell::new(PREVIEW_POINTS);
     let at = |q: vectorcraft_geom::Point| Pos2::new((q.x / w) as f32, (q.y / h) as f32);
     let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
@@ -573,7 +593,7 @@ fn preview(v: &Variation, label: String, size: (u32, u32)) -> Preview {
             stroke_rings(&mut image, &rings, px, rgb(c), p.square_caps);
         }
     }
-    Preview { style: v.style.clone(), label, aspect, image, texture: None, warnings: v.warnings.clone(), cut: cut.get() }
+    Preview { style: v.style.clone(), label, aspect, image, key: 0, warnings: v.warnings.clone(), cut: cut.get() }
 }
 
 /// Insert Selected: the ticked variations go to the right of the image, as one undo step.
@@ -589,59 +609,63 @@ fn style_name(label: &str) -> &str {
     crate::i18n::tr_ctx(crate::i18n::current(), "imageTrace", label)
 }
 
-/// Draws preview `p`, `height` points high.
-fn draw_preview(ui: &mut Ui, p: &mut Preview, height: f32) {
-    let t = crate::theme::Tokens::get(ui.ctx());
-    let ctx = ui.ctx().clone();
-    let width = preview_width(p.aspect, height);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    ui.painter().rect_filled(rect, 3.0, Color32::WHITE);
-    let inner = art_rect(rect.shrink(4.0), p.aspect);
-    let texture =
-        p.texture.get_or_insert_with(|| ctx.load_texture(format!("concept-vector-{}", p.style), p.image.clone(), egui::TextureOptions::LINEAR));
-    ui.painter().image(texture.id(), inner, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-    ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+/// Draws preview `p` as a large thumbnail at the image's proportions, named for a screen reader by
+/// its style.
+fn draw_preview(ui: &mut Ui, p: &Preview) {
+    let image = || p.image.clone();
+    Picture::new(style_name(&p.label).to_string(), p.key, &image)
+        .aspect(ThumbAspect::from_ratio(p.aspect))
+        .extent(PictureSize::Thumb(ThumbSize::Large))
+        .show(ui);
 }
 
+/// The panel: the provider's note, a check box for each style (at most [`MAX_STYLES`] ticked),
+/// Detail, the prompt field the built-in provider leaves disabled, then Generate (`ui.conceptVector.generate`)
+/// or, while styles are made, their progress and Cancel (`ui.conceptVector.cancel`), and the results.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    dim_label(ui, tl!("Offline Image Trace styles, made on this computer"));
-    ui.add_space(4.0);
+    Text::new(tl!("Offline Image Trace styles, made on this computer")).shade(Shade::Muted).show(ui);
     let ready = eligible(app);
-    // The styles, at most eight of them.
     let count = app.concept_runs.styles.len();
-    ui.horizontal(|ui| {
-        dim_label(ui, tl!("Styles"));
-        ui.label(format!("{count} / {MAX_STYLES}"));
+    Field::new(tl!("Styles")).show(ui, |ui, _| {
+        Text::new(format!("{count} / {MAX_STYLES}")).show(ui);
     });
+    let mut toggled = None;
     for s in &offline::STYLES {
-        let mut on = app.concept_runs.styles.iter().any(|id| id == s.id);
+        let on = app.concept_runs.styles.iter().any(|id| id == s.id);
         let allowed = on || count < MAX_STYLES;
-        if ui.add_enabled(allowed, egui::Checkbox::new(&mut on, style_name(s.label))).changed() {
-            let styles = &mut app.concept_runs.styles;
-            styles.retain(|id| id != s.id);
-            if on {
-                styles.push(s.id.to_string());
-                // In the provider's order.
-                styles.sort_by_key(|id| offline::STYLES.iter().position(|st| st.id == id));
-            }
+        let picked = Checkbox::new(Bind::given(on)).label(style_name(s.label)).id_salt(("concept-style", s.id)).enabled(allowed).show(ui);
+        if let Some(next) = picked.value().copied().filter(|next| *next != on) {
+            toggled = Some((s.id, next));
         }
     }
-    ui.add_space(4.0);
-    let mut detail = app.concept_runs.detail;
-    ui.horizontal(|ui| {
-        dim_label(ui, tl!("Detail"));
-        if widgets::slider(ui, egui::Slider::new(&mut detail, 0..=100)).changed() {
-            app.concept_runs.detail = detail;
+    if let Some((id, on)) = toggled {
+        let styles = &mut app.concept_runs.styles;
+        styles.retain(|s| s != id);
+        if on {
+            styles.push(id.to_string());
+            // In the provider's order.
+            styles.sort_by_key(|s| offline::STYLES.iter().position(|st| st.id == s));
         }
-    });
-    let mut no_prompt = String::new();
-    ui.add_enabled(false, egui::TextEdit::singleline(&mut no_prompt).hint_text(tl!("Offline styles do not use prompts")));
-    ui.add_space(6.0);
+    }
+    let detail = f64::from(app.concept_runs.detail);
+    let edited = Field::new(tl!("Detail"))
+        .show(ui, |ui, _| {
+            SliderField::new(tl!("Detail"), Bind::given(detail), 0.0..=100.0).layout(SliderFieldLayout::Inline).step(1.0).show(ui).value().copied()
+        })
+        .inner
+        .flatten();
+    if let Some(v) = edited.filter(|v| *v != detail) {
+        app.concept_runs.detail = v.round().clamp(0.0, 100.0) as u8;
+    }
+    TextField::new(tl!("Offline styles do not use prompts"), Bind::given(Mixed::Same(String::new())))
+        .placeholder(tl!("Offline styles do not use prompts"))
+        .enabled(false)
+        .show(ui);
     if let Some(r) = &app.concept_runs.running {
         let (done, total) = (r.steps[0].load(Ordering::Relaxed), r.steps[1].load(Ordering::Relaxed));
         let frac = if total > 0 { done.min(total) as f32 / total as f32 } else { 0.0 };
-        ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
-        if widgets::flat_button(ui, "Cancel", 80.0).clicked()
+        Progress::new(frac).label(tl!("Making the Concept to Vector styles")).show(ui);
+        if Button::new(tl!("Cancel")).show(ui).clicked()
             && let Err(e) = app.run(CANCEL, json!({}))
         {
             app.status(e);
@@ -649,15 +673,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     } else {
         let can = ready.is_ok() && count > 0;
-        let resp = ui.add_enabled_ui(can, |ui| widgets::flat_button_fit(ui, "Generate", 90.0)).inner;
-        if resp.clicked()
+        if Button::new(tl!("Generate")).enabled(can).show(ui).clicked()
             && let Err(e) = app.run(GENERATE, json!({}))
         {
             app.status(e);
         }
     }
     if let Err(why) = &ready {
-        ui.label(egui::RichText::new(crate::i18n::msg(why)).small());
+        Text::new(crate::i18n::msg(why).to_string()).shade(Shade::Muted).show(ui);
     }
     show_results(app, ui);
 }
@@ -674,36 +697,37 @@ fn show_results(app: &mut VectorcraftApp, ui: &mut Ui) {
     if active != Some(*doc) {
         return;
     }
-    ui.separator();
-    egui::ScrollArea::horizontal().id_salt("concept-vector-strip").show(ui, |ui| {
-        ui.horizontal_top(|ui| {
-            for p in previews.iter_mut() {
-                ui.vertical(|ui| {
-                    draw_preview(ui, p, PREVIEW_H);
-                    let mut on = picked.contains(&p.style);
-                    if ui.checkbox(&mut on, style_name(&p.label)).changed() {
-                        picked.retain(|s| *s != p.style);
-                        if on {
-                            picked.push(p.style.clone());
-                        }
-                    }
-                    if p.cut {
-                        ui.label(egui::RichText::new(tl!("The preview leaves out part of this style")).small());
-                    }
-                    for w in &p.warnings {
-                        ui.label(egui::RichText::new(w).small());
-                    }
-                });
-            }
-        });
-    });
-    let any = !picked.is_empty();
-    let resp = ui.add_enabled_ui(any, |ui| widgets::flat_button_fit(ui, "Insert Selected", 110.0)).inner;
-    if resp.clicked() {
-        match insert(app) {
-            Ok(_) => {}
-            Err(e) => app.status(e),
+    Divider::horizontal().show(ui);
+    let mut toggled = None;
+    Row::new().wrap(true).show(ui, |ui, _| {
+        for p in previews.iter() {
+            Stack::new().id_salt(("concept-result", &p.style)).show(ui, |ui, _| {
+                draw_preview(ui, p);
+                let on = picked.contains(&p.style);
+                let out = Checkbox::new(Bind::given(on)).label(style_name(&p.label).to_string()).id_salt(("concept-pick", &p.style)).show(ui);
+                if let Some(next) = out.value().copied().filter(|next| *next != on) {
+                    toggled = Some((p.style.clone(), next));
+                }
+                if p.cut {
+                    Text::new(tl!("The preview leaves out part of this style")).shade(Shade::Muted).show(ui);
+                }
+                for w in &p.warnings {
+                    Text::new(w.clone()).shade(Shade::Muted).show(ui);
+                }
+            });
         }
+    });
+    if let Some((style, on)) = toggled {
+        picked.retain(|s| *s != style);
+        if on {
+            picked.push(style);
+        }
+    }
+    let any = !picked.is_empty();
+    if Button::new(tl!("Insert Selected")).enabled(any).show(ui).clicked()
+        && let Err(e) = insert(app)
+    {
+        app.status(e);
     }
 }
 

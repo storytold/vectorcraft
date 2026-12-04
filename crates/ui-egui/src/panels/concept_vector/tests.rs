@@ -72,7 +72,8 @@ fn root_count(app: &VectorcraftApp) -> usize {
 fn the_panel_is_registered_with_a_bundled_icon_and_opens_from_window() {
     let row = crate::state::ICON_PANELS.iter().find(|(id, ..)| *id == ID).expect("registered");
     assert_eq!(row.1, "Concept to Vector");
-    assert!(crate::icons::exists(row.2), "{}", row.2);
+    crate::icons::register();
+    assert!(craft::ui::primitives::has_icon(&craft::behavior::IconId::new(row.2)), "{}", row.2);
     let mut app = app();
     let item = menus::menu_entries(&app).into_iter().find(|e| e.path == ["Window"] && e.label == "Concept to Vector").expect("Window item");
     let (id, p) = menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
@@ -115,8 +116,7 @@ fn object_and_context_menus_open_it_for_one_image_only() {
 fn properties_and_the_control_bar_offer_it() {
     let mut app = app();
     assert!(has(&properties_frame(&mut app, 280.0), "Concept to Vector"));
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
+    let ctx = crate::testing::ui_context();
     let bar = control_frame(&mut app, &ctx, vec![]);
     click_control(&mut app, &ctx, at(&bar, "Concept to Vector"));
     assert!(crate::panel_docking::showing(&app.ui, ID), "{}", app.ui.status);
