@@ -2113,6 +2113,156 @@ fn dynamic_text_rows_follow_the_selected_area_type() {
     assert_eq!(dynamic_text::shown(&panel.app()).map(|s| (s.on, s.enabled)), Some((Some(false), false)));
 }
 
+/// Two area type frames at `x` 10 and 200 with Dynamic Text on, Word Gap 100% and Line Gap 2 pt, in a new document →
+/// their ids.
+fn dynamic_text_frames(app: &mut VectorcraftApp) -> (u64, u64) {
+    app.run("file.new", json!({"width": 500, "height": 400})).unwrap();
+    let mut make = |x: f64| {
+        let id = app.run("text.create", json!({"x": x, "y": 10, "text": "Panel\ntext", "area": {"width": 100, "height": 120}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("type.dynamicText", json!({"ids": [id], "on": true, "lineGap": 2})).unwrap();
+        id
+    };
+    (make(10.0), make(200.0))
+}
+
+/// The Word Gap and Line Gap of area type `id` in the active document.
+fn block_gaps(app: &VectorcraftApp, id: u64) -> (f64, f64) {
+    match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.area.block_gaps(),
+        _ => panic!("object {id} is not type"),
+    }
+}
+
+/// Selects all of the field `name`'s value and types `3+`, leaving it unfinished.
+fn type_unfinished(panel: &mut Panel, name: &str) {
+    use craft::ui::contract::Role;
+    panel.click_role(name, Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("3+");
+}
+
+/// A Word Gap or Line Gap typed for one frame and not yet entered is dropped when another frame with the same gap is
+/// selected, so it does not reach that frame. With the selection unchanged, the value typed so far is kept.
+#[test]
+fn dynamic_text_gaps_drop_an_unfinished_value_when_the_selection_changes() {
+    use craft::ui::contract::Role;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, b) = dynamic_text_frames(&mut app);
+    let mut panel = Panel::new(app, type_sections);
+    for (name, gap) in [("Word Gap", 0), ("Line Gap", 1)] {
+        let at = |panel: &Panel, id| {
+            let gaps = block_gaps(&panel.app(), id);
+            [gaps.0, gaps.1][gap]
+        };
+        let before = (at(&panel, a), at(&panel, b));
+        panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+        panel.frame();
+        type_unfinished(&mut panel, name);
+        panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+        panel.frame();
+        assert_ne!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some("3+"), "{name} drops the value typed for a");
+        panel.type_text("1");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((at(&panel, a), at(&panel, b)), (before.0, 1.0), "{name}: a keeps its gap, b takes 1, not 3+1");
+
+        // With the selection unchanged, 3+ then 1 gives 4.
+        type_unfinished(&mut panel, name);
+        panel.frame();
+        panel.type_text("1");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(at(&panel, b), 4.0, "{name}: an unchanged selection keeps the typed value");
+        panel.app().run("type.dynamicText", json!({"ids": [b], "wordGap": 100, "lineGap": 2})).unwrap();
+    }
+}
+
+/// The gap fields' unfinished value follows the area type frames Dynamic Text changes, not the selected objects: a
+/// rectangle added to the selection keeps it, and a frame moved into a selected group drops it.
+#[test]
+fn dynamic_text_gaps_keep_an_unfinished_value_while_the_frames_stay_the_same() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, b) = dynamic_text_frames(&mut app);
+    let square = app.run("shape.rectangle", json!({"x": 10, "y": 300, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, type_sections);
+    type_unfinished(&mut panel, "Word Gap");
+    panel.app().run("select.set", json!({"ids": [a, square]})).unwrap();
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(block_gaps(&panel.app(), a).0, 4.0, "the same frame keeps the typed value: 3+1");
+
+    // b and a group holding a, selected; a third frame moved into the group while a value is typed.
+    let c = {
+        let mut app = panel.app();
+        app.run("type.dynamicText", json!({"ids": [a], "wordGap": 100})).unwrap();
+        let c = app.run("text.create", json!({"x": 10, "y": 150, "text": "Panel\ntext", "area": {"width": 100, "height": 120}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("type.dynamicText", json!({"ids": [c], "on": true, "lineGap": 2})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let group = app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [b, group]})).unwrap();
+        c
+    };
+    panel.frame();
+    type_unfinished(&mut panel, "Word Gap");
+    let selected = panel.app().session.active().unwrap().selection.objects.clone();
+    let group = selected[1].0;
+    panel.app().run("layer.move", json!({"id": c, "target": group, "place": "inside"})).unwrap();
+    assert_eq!(panel.app().session.active().unwrap().selection.objects, selected, "b and the group stay selected");
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let gaps = [a, b, c].map(|id| block_gaps(&panel.app(), id).0);
+    assert_eq!(gaps, [1.0; 3], "all three frames take 1%, not 3+1");
+}
+
+/// A Word Gap typed in one document and not yet entered is dropped when another document whose frame has the same id
+/// and the same gap becomes active, and when File › Revert restores the frame.
+#[test]
+fn dynamic_text_gaps_drop_an_unfinished_value_in_another_document_or_after_revert() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, _) = dynamic_text_frames(&mut app);
+    let (other, _) = dynamic_text_frames(&mut app);
+    assert_eq!(other, a, "both documents' first frames have the same id");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, type_sections);
+    type_unfinished(&mut panel, "Word Gap");
+    panel.app().run("document.activate", json!({"index": 1})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let word_gap = |panel: &mut Panel, index: u64| {
+        panel.app().run("document.activate", json!({"index": index})).unwrap();
+        block_gaps(&panel.app(), a).0
+    };
+    assert_eq!((word_gap(&mut panel, 0), word_gap(&mut panel, 1)), (100.0, 1.0), "the other document's frame takes 1%, not 3+1");
+
+    // The second document, saved, then changed so that Revert has something to undo.
+    let dir = vectorcraft_testkit::TempDir::new("dynamic-text-revert");
+    {
+        let mut app = panel.app();
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("type.dynamicText", json!({"ids": [a], "wordGap": 100})).unwrap();
+        app.run("file.saveAs", json!({"path": dir.join("Dynamic Text.vectorcraft")})).unwrap();
+        app.run("shape.rectangle", json!({"x": 100, "y": 300, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+    }
+    panel.frame();
+    type_unfinished(&mut panel, "Word Gap");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(block_gaps(&panel.app(), a).0, 1.0, "Revert drops the unfinished value");
+}
+
 /// A document with a graph of `kind` and three series, selected → the graph's id.
 fn graph_doc(app: &mut VectorcraftApp, kind: &str, x: f64) -> u64 {
     if app.session.active().is_none() {
