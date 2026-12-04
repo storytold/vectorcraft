@@ -346,9 +346,10 @@ pub struct VectorcraftApp {
     /// (`--automation-read-root`, `--automation-write-root`); `None`: anywhere. See
     /// [`Self::with_automation_roots`].
     automation_roots: Option<Arc<AutomationRoots>>,
-    /// The last root frame of a drop of files the OS made in a pass that carried injected input: the drag session
-    /// delivers that drop in the next frame, which [`Self::ui`] confines to the automation roots as well.
-    confined_drop: Option<u64>,
+    /// The files the OS dropped in a pass that carried injected input, while the drag session holds them: every pass
+    /// until the session lets them go, the one that delivers them included, is confined to the automation roots as well
+    /// ([`Self::ui`]).
+    confined_drop: Option<Arc<craft::ui::runtime::drag::OsFiles>>,
     /// The agents link while the ArtCraft Launcher's switch may let agents in ([`Self::with_agents`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) agents: Option<Box<agents::Agents>>,
