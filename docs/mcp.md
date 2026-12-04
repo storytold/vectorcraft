@@ -12705,10 +12705,13 @@ artboard's bottom-left corner; `mergeLayers` puts all art on one layer. Each DXF
 (off and frozen layers hidden, locked ones locked, non-plotting ones non-printing). Lines, polylines (arc segments from
 bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their size), solids and hatches become paths (solid
 hatches filled, pattern hatches as their boundaries), text and multiline text point type, named blocks symbols
-(one per look when their art takes colour "by block"), anonymous blocks such as dimensions groups. Indexed colours
+(one per look when their art takes colour "by block"), anonymous blocks such as dimensions groups. 3D faces, polyface
+meshes and polygon meshes are seen from above, their height dropped: a 3D face or a polyface mesh's face becomes the
+lines of its visible edges (closed when every edge is visible), and a polygon mesh one path of its M and N lines
+(smoothed meshes draw their surface's vertices). Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
-transparency resolve through layers and blocks. What is left out (viewports, images, meshes, unknown entities) is
-listed in `warnings`. ASCII and binary DXF files are read.
+transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
+vertices are missing, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
 
 DWG drawings (by content or the `.dwg` extension) open, place and answer `document.dxfInfo` the same way, with the
 same `dxf` options: craft-dwg converts the drawing to DXF (acadrust 0.6.6, MPL-2.0) and the DXF reader reads that.
