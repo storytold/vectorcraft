@@ -409,11 +409,14 @@ impl Session {
     /// The selection tool a press at `p` with `mods` borrows ([`Self::lent_tool`]): none when
     /// the Selection tool keeps a Cmd press on a selected object to select the object behind it
     /// (Selection & Anchor Display › Command Click to Select Objects Behind), which an earlier Cmd
-    /// press armed ([`Self::behind_armed`]).
+    /// press armed ([`Self::behind_armed`]); none either when the active tool keeps the press
+    /// ([`vectorcraft_tools::Tool::keeps_cmd_press`]), as Direct Selection keeps one on a shown
+    /// direction handle to mirror the opposite handle.
     fn lent_tool_at(&mut self, p: Point, mods: &Mods, view: ViewInfo) -> Option<&'static str> {
         let id = self.lent_tool(self.tool.id(), mods)?;
         let behind = self.tool.id() == "selection" && self.with_tool_cx(view, |_, cx| vectorcraft_tools::select::selects_behind_at(cx, p));
-        (!behind).then_some(id)
+        let kept = !behind && self.with_tool_cx(view, |t, cx| t.keeps_cmd_press(cx, p, *mods));
+        (!behind && !kept).then_some(id)
     }
 
     /// Is the press `ev` lent a selection tool ([`Self::lend_selection_tool`])? The frontend asks

@@ -1589,3 +1589,54 @@ fn reset_all_warning_dialogs_turns_a_dismissed_warning_back_on() {
     click_reset_warnings(&mut a);
     assert!(!a.prefs.as_ref().unwrap().touched.contains("showExternalScriptWarning"), "a dimmed button changes nothing");
 }
+
+/// Preferences › AI Integrations (desktop): the page is there while the window has an agents link, it opens by
+/// name, and OK saves an edited agent setting through `prefs.agents` instead of `prefs.set`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ai_integrations_page_saves_the_agent_settings_on_ok() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some("ai integrations"));
+    assert_eq!(page(&a), Some(crate::agents::PAGE_TITLE));
+    assert!(with_pages(&mut a, |pages| pages.iter().any(|p| p.id == crate::agents::PAGE_TITLE && p.custom)));
+    a.prefs.as_mut().unwrap().draft.set("integrations.whenAppClosed", &"error");
+    confirm(&mut a).unwrap();
+    let saved = saved.lock().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].when_app_closed, craft::automation::agents::WhenAppClosed::Error);
+}
+
+/// OK sends only the agent settings changed in the window: one changed through `prefs.agents` while Preferences is
+/// open keeps its new value.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.run("prefs.agents", json!({"readRoot": "/elsewhere"})).unwrap();
+    a.prefs.as_mut().unwrap().draft.set("integrations.whenAppClosed", &"error");
+    confirm(&mut a).unwrap();
+    let last = saved.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.read_root, "/elsewhere", "the window did not send back the folder it opened with");
+    assert_eq!(last.when_app_closed, craft::automation::agents::WhenAppClosed::Error);
+}
