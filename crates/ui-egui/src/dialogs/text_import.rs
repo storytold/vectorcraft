@@ -23,7 +23,7 @@ use crate::VectorcraftApp;
 pub const KIND: &str = "textImport";
 
 /// The Character Set choices: `file.place`'s `text.characterSet` value and the menu label.
-const CHARACTER_SETS: [(&str, &str); 11] = [
+const CHARACTER_SETS: [(&str, &str); 12] = [
     ("unicode", "Unicode"),
     ("ansi", "ANSI"),
     ("shiftJis", "Shift JIS"),
@@ -35,6 +35,7 @@ const CHARACTER_SETS: [(&str, &str); 11] = [
     ("turkish", "Turkish"),
     ("baltic", "Baltic"),
     ("centralEuropean", "Central European"),
+    ("thai", "Thai"),
 ];
 
 /// The platforms a file can come from: `file.place`'s `text.platform` value and the menu label.
