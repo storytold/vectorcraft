@@ -1195,8 +1195,9 @@ fn plugin_menus_show_the_plugins_names_in_the_ui_language() {
     let effect_manifest = format!(
         r#"{{"id":"{effect}","name":"Wobble artwork","kind":"effect","params":{{"on":{{"type":"bool"}}}},"translations":{{"de":{{"name":"Wackeln"}}}}}}"#
     );
-    let importer_manifest =
-        format!(r#"{{"id":"{importer}","name":"Plot artwork","kind":"importer","extensions":["tpx"],"translations":{{"de":{{"name":"Zeichner"}}}}}}"#);
+    let importer_manifest = format!(
+        r#"{{"id":"{importer}","name":"Plot artwork","kind":"importer","extensions":["tpx"],"translations":{{"de":{{"name":"Zeichner"}}}}}}"#
+    );
     for manifest in [filter_manifest, effect_manifest, importer_manifest] {
         let module = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
         app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap();
