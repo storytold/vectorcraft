@@ -432,6 +432,12 @@ fn opens_through_xwayland(pref: Option<&str>) -> bool {
     true
 }
 
+/// The docking runtime needs the backend the desktop window is opened on.
+fn desktop_shell_info(detected: Backend, forced_to_x11: bool) -> ShellInfo {
+    let backend = if forced_to_x11 { Backend::X11 } else { detected };
+    ShellInfo::current().backend(backend)
+}
+
 /// The nightly channel this build is, as a string for the log.
 fn channel_name() -> &'static str {
     match build_flavor::COMPILED {
@@ -718,10 +724,10 @@ fn main() -> std::process::ExitCode {
     // A window forced onto XWayland runs on X11, whose window manager draws the frame: the
     // framework decides the frame for that backend, from the platform, `VECTORCRAFT_TITLEBAR` and
     // Preferences › User Interface › System Title Bar.
-    let shell_info = if forced_to_x11 { ShellInfo::current().backend(Backend::X11) } else { ShellInfo::current() };
+    let shell_info = desktop_shell_info(Backend::from_env(), forced_to_x11);
     // On Wayland with no cursor theme, the system pointer stays and no tool cursor is painted
     // beside it (#2450, #5311).
-    let wayland = !forced_to_x11 && Backend::from_env() == Backend::Wayland;
+    let wayland = shell_info.backend == Backend::Wayland;
     let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing);
     let shell_info = shell_info.caps(caps);
     let titlebar_pref =
@@ -981,14 +987,22 @@ fn main() -> std::process::ExitCode {
                     .map(|_| (format!("{:?}", requested_surface.present_mode), requested_surface.desired_maximum_frame_latency));
                 #[cfg(not(feature = "wgpu"))]
                 let surface = None;
+                let facts = hang_watch::Facts::new(
+                    |name| std::env::var(name).ok(),
+                    std::path::Path::new("/.flatpak-info").exists(),
+                    hang_watch::window_system(winit_window.as_deref()),
+                    app.graphics_adapter.clone(),
+                    hang_watch::surface(surface),
+                );
+                #[cfg(feature = "wgpu")]
+                let facts = if let Some(rs) = &cc.wgpu_render_state {
+                    let info = rs.adapter.get_info();
+                    facts.with_graphics_driver(&info.driver, &info.driver_info)
+                } else {
+                    facts
+                };
                 let hang = std::sync::Arc::new(hang_watch::Shared {
-                    facts: hang_watch::Facts::new(
-                        |name| std::env::var(name).ok(),
-                        std::path::Path::new("/.flatpak-info").exists(),
-                        hang_watch::window_system(winit_window.as_deref()),
-                        app.graphics_adapter.clone(),
-                        hang_watch::surface(surface),
-                    ),
+                    facts,
                     started: std::time::Instant::now(),
                     last: std::sync::Mutex::new(None),
                     previous: previous_hang.clone(),

@@ -131,7 +131,7 @@ fn pens_pick_colors_and_widths() {
     let i = plot("IN;SP1;PW1;PD0,0,10,0;PU;PW2,2;SP2;PD0,10,10,10;PU;SP1;PD0,20,10,20;PU;IN;SP1;PD0,30,10,30;");
     let widths: Vec<f64> = leaves(&i.document).iter().map(|n| stroke(n).width).collect();
     let want = [MM, 2.0 * MM, MM, 0.35 * MM];
-    assert!(widths.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{widths:?}");
+    assert!(widths.len() == want.len() && widths.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{widths:?}");
 }
 
 #[test]

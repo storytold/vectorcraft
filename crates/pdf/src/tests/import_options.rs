@@ -272,7 +272,8 @@ fn a_page_without_area_gets_the_size_viewers_give_it() {
     let bytes = pdf(&[PdfPage { media: [0.0, 0.0, 0.0, 0.0], ..PdfPage::new(0.0, 0.0, "") }], None);
     let i = info(&bytes, None).unwrap();
     let (w, h) = (i.pages[0].width, i.pages[0].height);
-    assert!(w > 0.0 && h > 0.0);
+    // US Letter, 8.5 × 11 in.
+    assert_eq!((w, h), (612.0, 792.0));
     for crop in [CropTo::Crop, CropTo::Media, CropTo::Art] {
         let ab = open(&bytes, ImportOptions { crop, ..Default::default() }).artboards[0].rect;
         assert_eq!((ab.width(), ab.height()), (w, h), "{crop:?}");

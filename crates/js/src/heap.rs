@@ -215,8 +215,20 @@ pub(crate) struct ArgMap {
 #[derive(Clone, Debug)]
 pub(crate) struct ForIn {
     pub(crate) keys: Vec<Key>,
+    /// Each proxy on the chain maps to the positions in `keys` of the names its `ownKeys` trap returned.
+    pub(crate) listed: HashMap<ObjId, Listed>,
     pub(crate) pos: usize,
     pub(crate) object: Option<ObjId>,
+}
+
+/// A proxy on a `for-in` loop's chain and the positions, in ascending order, of the listed names
+/// its `ownKeys` trap returned. The loop asks the proxy for a name's descriptor only when the
+/// name's position is here.
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    /// The proxy returned by this proxy's prototype lookup, if any.
+    pub(crate) prototype: Option<ObjId>,
+    pub(crate) positions: Vec<u32>,
 }
 
 /// What kind of object it is, with the internal state that kind has.
@@ -268,6 +280,9 @@ pub(crate) enum Class {
     },
     /// A `.( )` filter in progress.
     XmlFilter(Box<XmlFilterState>),
+    /// A proxy (ECMA-262 2020 section 9.5), made by `Proxy` in a realm with
+    /// [`crate::Options::es2015`].
+    Proxy(Box<ProxyData>),
     /// An `XMPMeta` object and its metadata ([`crate::xmp_classes`]).
     Xmp(Box<crate::xmp::Meta>),
     /// An object the `XMPFile` constructor made ([`crate::xmp_classes`]).
@@ -286,6 +301,8 @@ pub(crate) enum Class {
     Promise(Box<crate::builtins::promise::PromiseData>),
     /// The state that the functions a promise operation makes share; scripts never see it.
     PromiseRecord(Box<crate::builtins::promise::Record>),
+    /// An async function's frame waiting at `await`, until it is resumed; scripts never see it.
+    Activation(Option<Box<crate::interp::async_function::Activation>>),
     /// A `Map` (ECMA-262 6.0 section 23.1): its entries in the order they were added.
     Map(Box<Coll>),
     /// A `Set` (section 23.2): its values in the order they were added, each with `undefined`.
@@ -523,6 +540,16 @@ pub(crate) struct View {
     pub(crate) elem: Elem,
 }
 
+/// A proxy's target and handler, `None` once it is revoked, and whether it can be called and
+/// constructed, which its target decided when it was made.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProxyData {
+    pub(crate) target: Option<ObjId>,
+    pub(crate) handler: Option<ObjId>,
+    pub(crate) callable: bool,
+    pub(crate) constructor: bool,
+}
+
 /// What an XML value is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum XmlKind {
@@ -584,7 +611,7 @@ impl Class {
             Class::XmlList(_) => "XMLList",
             Class::Namespace(_) => "Namespace",
             Class::QName { .. } => "QName",
-            Class::XmlFilter(_) | Class::Xmp(_) | Class::XmpFile(_) | Class::PromiseRecord(_) => "Object",
+            Class::XmlFilter(_) | Class::Xmp(_) | Class::XmpFile(_) | Class::PromiseRecord(_) | Class::Activation(_) => "Object",
             Class::Promise(_) => "Promise",
             Class::Math => "Math",
             Class::Json => "JSON",
@@ -605,6 +632,8 @@ impl Class {
             Class::String(_) => "String",
             Class::RegExp(_) => "RegExp",
             Class::Date(_) => "Date",
+            Class::Proxy(p) if p.callable => "Function",
+            Class::Proxy(_) => "Object",
             // The value of a namespace object's @@toStringTag (ECMA-262 2015 section 26.3.1).
             Class::ModuleNamespace(_) => "Module",
             Class::UnitValue(_) => "UnitValue",
@@ -749,6 +778,8 @@ pub(crate) const XML_LIST_BYTES: usize = 96;
 pub(crate) const XML_REF_BYTES: usize = 8;
 /// The estimated bytes of a namespace an XML node holds.
 pub(crate) const XML_NS_BYTES: usize = 48;
+/// The estimated bytes of a proxy's target, handler and flags.
+pub(crate) const PROXY_BYTES: usize = 32;
 /// The estimated bytes of a Symbol without its description.
 pub(crate) const SYMBOL_BYTES: usize = 48;
 /// The estimated bytes of the measurement a `UnitValue` object holds.
@@ -776,8 +807,8 @@ pub(crate) struct Heap {
     /// How many collections have run.
     pub(crate) collections: usize,
     /// Counts the properties whose names start with a digit (the array indices among them) added
-    /// to any object, so an operation that lists the indices an object has can tell whether a
-    /// script added one since.
+    /// to any object, and the prototypes changed, so an operation that lists the indices an object
+    /// and its prototypes have can tell whether a script added one since.
     pub(crate) index_epoch: u64,
 }
 
@@ -1076,6 +1107,7 @@ fn mark_code(code: &Code, strings: &mut StringSizes) {
             + code.params.len()
             + code.pattern_names.len()
             + code.vars.len()
+            + code.annex_vars.len()
             + 2 * code.fun_decls.len()
             + code.templates.iter().map(|t| 2 + t.cooked.len() + t.raw.len()).sum::<usize>();
         let tables = code.finally_tables.iter().map(|t| 24 + 4 * t.len()).sum::<usize>();
@@ -1099,7 +1131,14 @@ fn mark_code(code: &Code, strings: &mut StringSizes) {
             strings.add(pattern);
             strings.add(flags);
         }
-        let keys = code.names.iter().chain(&code.params).chain(&code.pattern_names).chain(&code.vars).chain(code.fun_decls.iter().map(|(k, _)| k));
+        let keys = code
+            .names
+            .iter()
+            .chain(&code.params)
+            .chain(&code.pattern_names)
+            .chain(&code.vars)
+            .chain(&code.annex_vars)
+            .chain(code.fun_decls.iter().map(|(k, _)| k));
         for k in keys.chain(&code.self_name).chain(&code.decl_name).chain(&code.rest) {
             strings.add_key(k);
         }
@@ -1162,7 +1201,10 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
         }
         Class::ForIn(state) => {
             work.extend(state.object.iter().map(|o| o.0));
+            work.extend(state.listed.keys().map(|o| o.0));
+            work.extend(state.listed.values().filter_map(|l| l.prototype.map(|o| o.0)));
             strings.bytes += state.keys.iter().map(|k| string_bytes(k.len())).sum::<usize>();
+            strings.bytes += crate::interp::listed_bytes(&state.listed);
         }
         Class::Symbol(s) => strings.add_symbol(s),
         Class::IterRecord(r) => {
@@ -1220,6 +1262,10 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             work.extend(state.input.iter().chain(&state.kept).map(|o| o.0));
             extra = XML_LIST_BYTES + XML_REF_BYTES * (state.input.len() + state.kept.len());
         }
+        Class::Proxy(p) => {
+            work.extend(p.target.iter().chain(&p.handler).map(|o| o.0));
+            extra = PROXY_BYTES;
+        }
         Class::Map(c) | Class::Set(c) => {
             for v in c.values() {
                 mark_value(v, work, strings);
@@ -1261,6 +1307,16 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
                 mark_value(&v, work, strings);
             }
             extra = crate::builtins::promise::RECORD_BYTES;
+        }
+        Class::Activation(Some(a)) => {
+            for v in a.values() {
+                mark_value(v, work, strings);
+            }
+            work.extend(a.ids());
+            for code in a.codes() {
+                mark_code(code, strings);
+            }
+            extra = a.bytes();
         }
         _ => {}
     }

@@ -529,7 +529,8 @@ fn manual_kerning_moves_a_right_to_left_ligature_stop_with_the_glyph() {
 fn a_letter_and_its_mark_has_no_inner_stop() {
     let db = FontDb::with_font_dirs(vec![]);
     let l = layout(&db, &point("e\u{0301}", "Source Sans 3"));
-    assert!(l.glyphs.iter().all(|g| g.carets.is_empty()), "{:?}", l.glyphs);
+    assert!(!l.glyphs.is_empty());
+    assert!(l.glyphs.iter().all(|g| (g.byte, g.len) == (0, 3) && g.carets.is_empty()), "{:?}", l.glyphs);
 }
 
 /// On a path, a click on either half of the ligature goes to its nearer stop, and the selection of
