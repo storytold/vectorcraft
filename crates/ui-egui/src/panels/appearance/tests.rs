@@ -353,6 +353,8 @@ fn drops_pick_the_command() {
         (mv(&[item(1)], 3, false, None), None),
         (mv(&[item(1)], 3, false, Some(ItemEffect(1, 0))), None),
         (mv(&[ItemEffect(1, 0)], 5, false, None), effects(json!({"from": 0, "fromItem": 1, "to": 1, "toItem": 1, "copy": false}))),
+        (mv(&[ItemEffect(1, 1)], 4, false, Some(item(1))), effects(json!({"from": 1, "fromItem": 1, "to": 0, "toItem": 1, "copy": false}))),
+        (mv(&[ItemEffect(1, 0)], 3, false, Some(item(1))), effects(json!({"from": 0, "fromItem": 1, "to": 1, "toItem": 1, "copy": false}))),
         (mv(&[ItemEffect(1, 0)], 4, false, None), None),
         (mv(&[ItemEffect(1, 1)], 5, true, Some(item(0))), effects(json!({"from": 1, "fromItem": 1, "to": 0, "toItem": 0, "copy": true}))),
         (mv(&[ItemEffect(1, 1)], 7, false, None), effects(json!({"from": 1, "fromItem": 1, "to": 1, "toItem": null, "copy": false}))),
@@ -362,8 +364,8 @@ fn drops_pick_the_command() {
         assert_eq!(reorder_command(&path, &order, &moved), want, "{moved:?}");
     }
     let drag = |keys: &[RowKey]| ListDrag::new(egui::Id::NULL, keys.to_vec(), keys[0]);
-    assert!(accepts(&path, &order, &drag(&[effect(0)]), Some(&item(0)), 2, false), "into a fill's row");
-    assert!(!accepts(&path, &order, &drag(&[effect(0)]), Some(&Object), 1, false), "where it is");
+    assert!(accepts(&path, &order, None, &drag(&[effect(0)]), Some(&item(0)), 2, false), "into a fill's row");
+    assert!(!accepts(&path, &order, None, &drag(&[effect(0)]), Some(&Object), 1, false), "where it is");
 
     // A group listed top-down S3, FA*, Contents, S1*, F0 (paint order F0 S1 FA S3, Contents above
     // two), FA and S1 dragged together.
@@ -419,7 +421,7 @@ fn drops_pick_the_command() {
     ] {
         assert_eq!(reorder_command(&group, &order, &moved), want, "{moved:?}");
     }
-    assert!(!accepts(&group, &order, &drag(&[Contents]), Some(&Contents), 3, false), "where it is");
+    assert!(!accepts(&group, &order, None, &drag(&[Contents]), Some(&Contents), 3, false), "where it is");
 }
 
 #[test]
@@ -602,6 +604,74 @@ fn a_mixed_selection_lists_what_its_objects_share() {
     }
     panel.frame();
     assert!(panel.shows("Mixed Objects"));
+}
+
+#[test]
+fn a_mixed_selection_reorders_its_identical_object_effect_lists() {
+    let mut app = app_with_a_selected_rectangle();
+    let a = node(&app).id;
+    let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [b], "color": "#ff0000"})).unwrap();
+    app.run("select.set", json!({"ids": [a.0, b]})).unwrap();
+    for effect in ["distort.twist", "distort.roughen"] {
+        app.run("effect.apply", json!({"effect": effect, "item": null})).unwrap();
+    }
+    let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+    let order = |app: &VectorcraftApp| {
+        [a, NodeId(b)]
+            .map(|id| app.session.active().unwrap().doc.node(id).unwrap().appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>())
+    };
+    let before = order(&app);
+    let undo = steps(&app);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Mixed Appearances"));
+    let drag = |panel: &mut Panel| {
+        let from = crate::panels::tests_appearance::row_spot(panel, &effect_row_label("distort.roughen"));
+        let above = panel.rect(&effect_row_label("distort.twist"));
+        panel.drag_between(from, egui::pos2(from.x, above.top() + 1.0), egui::Modifiers::NONE);
+    };
+    drag(&mut panel);
+    {
+        let mut app = panel.app();
+        assert_eq!(order(&app), [vec!["distort.roughen", "distort.twist"], vec!["distort.roughen", "distort.twist"]]);
+        assert_eq!(steps(&app), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(order(&app), before);
+        app.run("effect.apply", json!({"ids": [b], "effect": "stylize.feather", "item": null})).unwrap();
+    }
+    let before = order(&panel.app());
+    drag(&mut panel);
+    assert_eq!(order(&panel.app()), before, "a common prefix does not make both lists reorderable");
+}
+
+#[test]
+fn a_mixed_selection_reorders_shared_stroke_effects_at_different_item_indices() {
+    let mut app = app_with_a_selected_rectangle();
+    let a = node(&app).id;
+    let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.run("appearance.addFill", json!({})).unwrap();
+    app.run("appearance.moveItem", json!({"from": 2, "to": 0})).unwrap();
+    app.run("appearance.setItem", json!({"index": 0, "color": "#ff0000"})).unwrap();
+    for (id, item) in [(a.0, 1), (b, 2)] {
+        for effect in ["distort.twist", "distort.roughen"] {
+            app.run("effect.apply", json!({"ids": [id], "item": item, "effect": effect})).unwrap();
+        }
+    }
+    app.run("select.set", json!({"ids": [b, a.0]})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Item(2));
+
+    let mut panel = Panel::new(app, show);
+    let from = crate::panels::tests_appearance::row_spot(&mut panel, &effect_row_label("distort.roughen"));
+    let above = panel.rect(&effect_row_label("distort.twist"));
+    panel.drag_between(from, egui::pos2(from.x, above.top() + 1.0), egui::Modifiers::NONE);
+    let app = panel.app();
+    let doc = &app.session.active().unwrap().doc;
+    for (id, item) in [(a, 1), (NodeId(b), 2)] {
+        let effects = doc.node(id).unwrap().appearance.effects_at(Some(item)).unwrap();
+        assert_eq!(effects.iter().map(|effect| effect.id.as_str()).collect::<Vec<_>>(), ["distort.roughen", "distort.twist"]);
+    }
+    assert_eq!(app.ui.appearance_panel.selection.lead, Some(RowKey::ItemEffect(2, 0)));
 }
 
 /// The [`summary`] the canvas cache holds for the active document, checked field by field against

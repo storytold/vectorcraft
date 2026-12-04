@@ -37,6 +37,7 @@
 //! already; [`save_with`] writes a version 1 document with them negated back for an older file
 //! version ([`vectorcraft_doc::twist`]).
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 #[cfg(not(target_arch = "wasm32"))]
 mod atomic;

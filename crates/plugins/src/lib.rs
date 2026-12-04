@@ -42,6 +42,7 @@
 //! `"runtime": "js"` and names a `.js` file, which runs in a fresh `vectorcraft-js` realm for each
 //! run, with the same input, output, permissions and budgets.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod deferred;
 pub mod dialog;

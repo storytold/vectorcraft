@@ -11,7 +11,7 @@ use craft::ui::docking::IconGroupSeparator;
 use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
-use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey};
+use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::runtime::windows::WindowHost;
@@ -771,7 +771,7 @@ impl VectorcraftApp {
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
-        let shown = AppShell::new(WindowKey::main())
+        let shell = AppShell::new(WindowKey::main())
             .title_bar_if(true, |_| None, chrome::app_bar)
             .options_bar(
                 self.ui.control_bar,
@@ -801,8 +801,11 @@ impl VectorcraftApp {
             .body(|ui, cx, app: &mut VectorcraftApp| {
                 panel_docking::show(app, ui, cx.shell().is_some_and(|shell| shell.panels_hidden()));
                 crate::place::window_files(app, ui);
-            })
-            .show(ui, self);
+            });
+        // The shell shows the window's dialogs under these words. Temporary: removed once the craft-libs pin includes
+        // storytold/craft-libs#4891 (`dialogs::print::title_words`).
+        let words = dialogs::print::title_words(self).map(WordsOverride::Overlay);
+        let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
