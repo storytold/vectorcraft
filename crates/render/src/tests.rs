@@ -18,6 +18,7 @@ mod container;
 mod curvedstrokeedges;
 mod dither;
 pub(super) mod fontchange;
+mod framebuffer;
 mod freeform;
 mod fxzoom;
 mod isolation;

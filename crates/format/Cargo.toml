@@ -22,7 +22,7 @@ flate2 = { workspace = true }
 # file's access ACL on Linux (`keep_permissions`). Already in Cargo.lock (tempfile), so this adds
 # no new crate.
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["std", "fs"] }
+rustix = { workspace = true, features = ["std", "fs", "process"] }
 
 [dev-dependencies]
 vectorcraft-testkit = { workspace = true }

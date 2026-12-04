@@ -640,6 +640,7 @@ impl VectorcraftApp {
         crate::addons::select::link_status::refresh(self, now);
         if !self.background.jobs.is_empty()
             || !self.opening.pending.is_empty()
+            || !self.opening.converting.is_empty()
             || plugin_runs::any_pending(self)
             || !self.placing.pending.is_empty()
             || !self.trace_runs.running.is_empty()
@@ -862,6 +863,8 @@ impl VectorcraftApp {
             toast::post(&ctx, &WindowKey::main(), Toast::new(t.message).tone(tone(t.level)).timeout(Some(t.seconds as f32)));
         }
         menus::native::sync(self, &ctx);
+        // A palette event whose start failed tries again after this pass's input.
+        crate::script_palettes::clear_failed_start(self, &ctx);
         // A palette event that waited for an undo group this pass ended starts its run next frame.
         if crate::script_palettes::can_start(self) {
             ctx.request_repaint();
