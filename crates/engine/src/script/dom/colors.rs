@@ -14,9 +14,12 @@
 //! and `new SpotColor()` starts with a `tint` of 100;
 //! `new cmykColor()` is the same as `new CMYKColor()`; `LabColor.l` is 0 to 100 and `a` and `b`
 //! are -128 to 128. `GrayColor.gray` runs from 0 (black) to 100 (white), as the GrayColor page
-//! says. A `SpotColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/SpotColor/>) can be
-//! assigned to a path's `fillColor` and `strokeColor`, not to a swatch's `color`. `GradientColor`
-//! and `PatternColor` can be read from an object but not assigned yet.
+//! says. A color read from an object gives that object the same color when it is assigned back.
+//! A gray within about 1e-14 % of white reads as 100, since one number cannot hold it; assigning it
+//! to a fill or stroke whose gray also reads as 100 leaves that paint as it is, and assigning it to
+//! any other paint gives white. A `SpotColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/SpotColor/>)
+//! can be assigned to a path's `fillColor` and `strokeColor`, not to a swatch's `color`.
+//! `GradientColor` and `PatternColor` can be read from an object but not assigned yet.
 
 use std::rc::Rc;
 
@@ -69,7 +72,7 @@ fn shown(v: f32, scale: f64) -> f64 {
 }
 
 /// The color object for a solid color.
-fn of_color(c: &Color) -> Data {
+pub(in crate::script) fn of_color(c: &Color) -> Data {
     match *c {
         Color::Rgb { r, g, b } => color_object("RGBColor", &[("red", shown(r, 255.0)), ("green", shown(g, 255.0)), ("blue", shown(b, 255.0))]),
         Color::Cmyk { c, m, y, k } => color_object(
@@ -162,6 +165,18 @@ pub(super) fn assigned(d: &Data, what: &str) -> std::result::Result<Option<Color
         l if LATER.contains(&l) => return Err(HostError::Error(format!("assigning a {l} is not available yet"))),
         _ => return Err(HostError::Type(format!("{what} must be a color object"))),
     }))
+}
+
+/// The solid color a script gave `what`, checked as [`assigned`] checks it: a `NoColor`, a
+/// `GradientColor`, a `SpotColor` or a `PatternColor` throws a `TypeError`.
+pub(super) fn solid(d: &Data, what: &str) -> std::result::Result<Color, HostError> {
+    let not_solid = || HostError::Type(format!("{what} must be an RGBColor, CMYKColor, GrayColor or LabColor"));
+    match assigned(d, what) {
+        Ok(Some(c)) => Ok(c),
+        // A NoColor, or one of the LATER classes, which `assigned` refuses with a plain error.
+        Ok(None) | Err(HostError::Error(_)) => Err(not_solid()),
+        Err(e) => Err(e),
+    }
 }
 
 /// `color` as `paint.setFill` and `paint.setStroke` take it.

@@ -1377,6 +1377,7 @@ mod tests {
         let names_of_two = names(&docs[1].doc, Kind::Swatch).len() as u64;
         assert_eq!(t.forget(&docs), 1 + names_of_two, "only the changed document's slot and names are compared");
         assert_eq!(t.name(other, two, Kind::Swatch), Some(held[0].as_str()));
+        assert_eq!(slots.len(), held.len());
         assert!(slots.iter().zip(&held).all(|(s, n)| t.name(*s, one, Kind::Swatch) == Some(n.as_str())));
         docs.remove(0);
         assert_eq!(t.forget(&docs), held.len() as u64, "a closed document's slots are compared once");

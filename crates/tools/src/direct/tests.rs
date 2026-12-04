@@ -1869,9 +1869,10 @@ fn the_centre_point_selects_and_moves_the_object_whole() {
     assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
     t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 140.0));
     assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(_))));
-    // Without it, a press inside the unfilled square selects it (#9175).
+    // Without it and with Select Inside Unfilled Shapes on, a press inside the unfilled square
+    // selects it (#9175).
     let mut t = DirectSelectionTool::new(false);
-    let c = cx(&d, &none, &p);
+    let c = ToolContext { unfilled_interiors: true, ..cx(&d, &none, &p) };
     assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)), vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
 }
 

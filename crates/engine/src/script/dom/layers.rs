@@ -839,7 +839,8 @@ fn art_index(h: &Host, a: &[Data], kind: Kind) -> Answer {
 /// `removeAll()`: deletes every object the collection lists (those inside another listed one go
 /// with it) in one command. A hidden or locked one, one in a hidden or locked layer or group, or
 /// one on a locked artboard stops it before anything is deleted, as the document's
-/// `pageItems.removeAll()` is stopped.
+/// `pageItems.removeAll()` is stopped, and so does an image the deletion would leave first in an
+/// ordinary group named as a tracing.
 fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
     let (doc, c) = art_scope(h, arg(a, 0), kind.class())?;
     let (ids, refused, on_locked, masks) = with_doc(h, doc, |_, st| {
