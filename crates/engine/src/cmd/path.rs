@@ -2430,8 +2430,9 @@ fn stretch_weights(anchors: &Anchors, closed: bool, roles: &[Stretch]) -> Vec<[f
     shares
 }
 
-/// After an anchor is added at `(si, added)` of path `id`, number the direct-selected anchors and
-/// selected segments after it on that subpath one higher, so the selection keeps the same points.
+/// After an anchor is added at `(si, added)` of path `id`, number the direct-selected anchors,
+/// selected segments and key anchor after it on that subpath one higher, so the selection keeps
+/// the same points.
 /// A selected segment that the new anchor splits stays selected as its two halves, and the new
 /// anchor joins its ends in the anchors that move with it.
 fn renumber_after_insert(sel: &mut Selection, id: NodeId, si: usize, added: usize) {
@@ -2439,6 +2440,14 @@ fn renumber_after_insert(sel: &mut Selection, id: NodeId, si: usize, added: usiz
         // A selected anchor index can name no anchor (`select.anchors` takes any index), so the
         // renumbering saturates instead of overflowing.
         *set = set.iter().map(|&(s, a)| if s == si && a >= added { (s, a.saturating_add(1)) } else { (s, a) }).collect();
+    }
+    // The key anchor moves along with the anchors after the new one.
+    if let Some((key, (s, a))) = sel.key_anchor
+        && key == id
+        && s == si
+        && a >= added
+    {
+        sel.key_anchor = Some((id, (s, a.saturating_add(1))));
     }
     let split = added.checked_sub(1);
     if sel.segments.get(&id).is_some_and(|set| split.is_some_and(|g| set.contains(&(si, g)))) {

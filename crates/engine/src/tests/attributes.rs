@@ -251,6 +251,36 @@ fn reverse_path_direction_keeps_the_same_anchors_and_segments_direct_selected() 
 }
 
 #[test]
+fn reverse_path_direction_of_one_subpath_leaves_the_others_selection_as_it_is() {
+    let mut s = session();
+    let id = NodeId(run(&mut s, "path.create", json!({"d": "M0 0 L40 0 L100 0 M0 200 L40 200 L100 200"}))["id"].as_u64().unwrap());
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": id.0, "anchors": [[0, 0], [1, 0]]}]}));
+    run(&mut s, "select.key", json!({"id": id.0, "anchor": [0, 0]}));
+    let before = picked_points(&s, id);
+    assert_eq!((before.anchors.clone(), before.key), (vec![(0, 0), (0, 200)], Some((0, 0))));
+    assert_eq!(run(&mut s, "path.reverse", json!({"subpath": 1}))["changed"], 1);
+    let first = |s: &Session, si: usize| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[si].anchors[0].p;
+    assert_eq!((first(&s, 0).x, first(&s, 1).x), (0.0, 100.0), "only the second subpath turned");
+    assert_eq!(picked_points(&s, id), before, "the same points stay direct-selected on both subpaths");
+}
+
+#[test]
+fn add_anchor_point_keeps_the_key_anchor_on_its_point() {
+    let mut s = session();
+    let anchors = json!([{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}, {"x": 10, "y": 90}]);
+    let id = NodeId(run(&mut s, "path.create", json!({"anchors": anchors, "closed": true}))["id"].as_u64().unwrap());
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": id.0, "anchors": [[0, 1], [0, 2]]}]}));
+    run(&mut s, "select.key", json!({"id": id.0, "anchor": [0, 2]}));
+    let before = picked_points(&s, id);
+    assert_eq!((before.anchors.clone(), before.key), (vec![(90, 10), (90, 90)], Some((90, 90))));
+    run(&mut s, "path.insertAnchor", json!({"id": id.0, "segment": 0}));
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 5);
+    assert_eq!(picked_points(&s, id), before, "the key anchor and the selected anchors stay on their points after Add Anchor Point");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(picked_points(&s, id), before, "undo");
+}
+
+#[test]
 fn reverse_path_direction_turns_the_width_profile_and_pen_records_with_the_path() {
     use vectorcraft_doc::{AngleProfile, PressureProfile, WidthProfile};
     let mut s = session();
