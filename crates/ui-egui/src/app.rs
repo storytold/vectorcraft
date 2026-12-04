@@ -149,6 +149,7 @@ impl VectorcraftApp {
                 spelling: Default::default(),
                 text_nodes: Default::default(),
                 momentary: None,
+                momentary_keys: vec![],
                 hand: None,
                 zoom_tool: None,
                 selection_box: None,
