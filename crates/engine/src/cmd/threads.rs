@@ -509,6 +509,17 @@ impl<'a> ThreadIndex<'a> {
     pub(crate) fn threaded(&self, id: NodeId) -> bool {
         self.first.get(&id).and_then(|i| self.live.get(*i)).is_some_and(|n| *n >= 2) && text_of(self.doc, id).is_some()
     }
+
+    /// The index in the document's threads of the first thread that lists `id`.
+    pub(crate) fn first_thread_index(&self, id: NodeId) -> Option<usize> {
+        self.first.get(&id).copied()
+    }
+
+    /// [`story_of`] for `id`, its thread found through the index.
+    pub(crate) fn story(&self, id: NodeId) -> Vec<NodeId> {
+        let Some(thread) = self.first.get(&id).and_then(|i| self.doc.text_threads.get(*i)) else { return vec![] };
+        story_in(self.doc, thread, id)
+    }
 }
 
 /// `ids` followed by the other frames of the threads they are in, each once, in thread order.

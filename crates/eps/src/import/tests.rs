@@ -7,9 +7,9 @@ use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, LineCap, LineJoin, Node, NodeKind};
 use vectorcraft_geom::{Point, Rect};
 
-use crate::import::data::measured;
+use crate::import::data::{max_data, measured, with_data_limit};
 use crate::import::graphics::{GState, Out, tilings_compared};
-use crate::import::interp::Interp;
+use crate::import::interp::{Interp, max_ops, with_ops_limit};
 use crate::import::obj::Obj;
 use crate::import::{Dsc, import};
 use crate::{EpsOptions, Level, Preview, Raster};
@@ -1061,6 +1061,20 @@ fn clipsave_and_cliprestore_bring_the_clip_back() {
     assert!(matches!(o[0].kind, NodeKind::Path { .. }), "{:?}", o[0].kind);
 }
 
+/// `clipsave` and `gsave` each keep up to 1,000 saved states. One more is a limit error: the
+/// square drawn before it stays, and the one after it is left out.
+#[test]
+fn clipsave_and_gsave_stop_at_a_thousand_saved_states() {
+    for (op, why) in [("clipsave", "too many saved clips"), ("gsave", "too many saved graphics states")] {
+        let r = read(&format!("0 0 10 10 rectfill 1000 {{ {op} }} repeat 20 20 10 10 rectfill"));
+        assert_eq!(objects(&r.document).len(), 2, "{op}: {:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w.contains(why)), "{op}: {:?}", r.warnings);
+        let r = read(&format!("0 0 10 10 rectfill 1001 {{ {op} }} repeat 20 20 10 10 rectfill"));
+        assert_eq!(objects(&r.document).len(), 1, "{op}: {:?}", r.warnings);
+        assert!(r.warnings.first().is_some_and(|w| w.contains(why)), "{op}: {:?}", r.warnings);
+    }
+}
+
 #[test]
 fn languagelevel_is_an_integer_and_runs() {
     // #234.
@@ -1097,6 +1111,25 @@ fn intervals_share_their_arrays_and_strings() {
         "/stk 10 array def /lev 3 array def 1 2 3 count dup lev exch 0 exch put stk exch 0 exch getinterval astore pop \
          clear stk 0 lev 0 get getinterval aload pop add add 6 eq",
     );
+}
+
+/// `cvs` writes the text of each kind of object (PLRM 3rd ed., `cvs`): a real keeps a decimal
+/// point, booleans, names and operators their names, other objects `--nostringval--`. `cvrs`
+/// writes a number in a radix from 2 to 36 with uppercase digits, a negative one as its 32-bit
+/// two's complement, and refuses any other radix.
+#[test]
+fn cvs_and_cvrs_write_the_text_of_each_kind() {
+    check("/s 16 string def 3.0 s cvs (3.0) eq");
+    check("/s 16 string def 2.5 s cvs (2.5) eq");
+    check("/s 16 string def true s cvs (true) eq");
+    check("/s 16 string def /abc s cvs (abc) eq");
+    check("/s 16 string def /add load s cvs (add) eq");
+    check("/s 16 string def [1] s cvs (--nostringval--) eq");
+    check("/s 16 string def 255 16 s cvrs (FF) eq");
+    check("/s 16 string def 10 2 s cvrs (1010) eq");
+    check("/s 16 string def 0 2 s cvrs (0) eq");
+    check("/s 16 string def -1 16 s cvrs (FFFFFFFF) eq");
+    check("/s 16 string def { 10 1 s cvrs } stopped { 10 37 s cvrs } stopped and");
 }
 
 #[test]
@@ -1249,11 +1282,16 @@ fn read_counting_tilings(body: &str) -> (crate::Imported, u64) {
 }
 
 /// [`read_within`], with how many patterns the tiling pattern lookups compared while reading, and
-/// how many decoded bytes the measuring of images' data left out decoded.
+/// how many decoded bytes the measuring of images' data left out decoded. The reading thread
+/// reads with this thread's data and operation limits ([`with_data_limit`], [`with_ops_limit`]).
 fn read_counting(body: &str, secs: u64) -> (crate::Imported, u64, u64) {
     let (tx, rx) = std::sync::mpsc::channel();
     let ps = eps(body);
-    std::thread::spawn(move || tx.send((import(&ps), tilings_compared(), measured())).ok());
+    let (data, ops) = (max_data(), max_ops());
+    std::thread::spawn(move || {
+        let read = with_ops_limit(ops, || with_data_limit(data, || import(&ps)));
+        tx.send((read, tilings_compared(), measured())).ok()
+    });
     let (read, compared, measured) =
         rx.recv_timeout(std::time::Duration::from_secs(secs)).unwrap_or_else(|_| panic!("reading {body} did not finish"));
     (read.unwrap(), compared, measured)

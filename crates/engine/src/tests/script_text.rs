@@ -235,6 +235,10 @@ fn bad_attribute_values_are_refused_without_a_change() {
         ("r.size = NaN;", "not a finite number"),
         ("r.leading = 0;", "leading must be from 0.1"),
         ("r.characterAttributes.tracking = 1e9;", "tracking"),
+        ("r.baselineShift = -1297;", "baselineShift must be from -1296 to 1296"),
+        ("r.horizontalScale = 0.9;", "horizontalScale must be from 1 to 10000"),
+        ("r.characterAttributes.verticalScale = 10001;", "verticalScale must be from 1 to 10000"),
+        ("r.rotation = 361;", "rotation must be from -360 to 360"),
         ("r.underline = 1;", "underline must be true or false"),
         ("r.textFont = 'Arial';", "textFont must be a TextFont"),
         ("r.paragraphAttributes.justification = 'LEFT';", "Justification value"),
@@ -300,6 +304,39 @@ fn character_attributes_paint_only_their_own_characters() {
     assert_eq!(undo_steps(&s), steps, "setting the paint a range has records no undo step");
     log(&mut s, "app.activeDocument.textFrames[0].textRange.characters[1].strokeColor = new NoColor();");
     assert!(paints(&s, id).iter().all(|r| r.2 == Paint::None), "a NoColor takes the stroke away");
+}
+
+#[test]
+fn an_rgb_paint_a_cmyk_document_already_stores_records_no_undo_step() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    s.execute("text.create", &json!({"x": 20, "y": 100, "text": "abc", "size": 12})).unwrap();
+    let out = log(
+        &mut s,
+        "var r = app.activeDocument.textFrames[0].textRange, red = new RGBColor(); red.red = 255; r.fillColor = red; vc.log(r.fillColor.typename);",
+    );
+    assert_eq!(out[0], json!("CMYKColor"), "the document stores the color as CMYK");
+    let steps = undo_steps(&s);
+    log(&mut s, "var r = app.activeDocument.textFrames[0].textRange, red = new RGBColor(); red.red = 255; r.fillColor = red;");
+    assert_eq!(undo_steps(&s), steps, "assigning the color the text already stores records no undo step");
+}
+
+#[test]
+fn an_rgb_paint_on_text_in_a_background_rgb_document_is_kept_as_rgb() {
+    let (mut s, id) = doc_with("abc");
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    s.execute("text.create", &json!({"x": 20, "y": 100, "text": "abc", "size": 12})).unwrap();
+    let out = log(
+        &mut s,
+        "var front = app.activeDocument, back = app.documents[0] === front ? app.documents[1] : app.documents[0];\
+         var red = new RGBColor(); red.red = 255;\
+         var f = front.textFrames[0].textRange, b = back.textFrames[0].textRange;\
+         f.fillColor = red; b.fillColor = f.fillColor; b.fillColor = red; vc.log(b.fillColor.typename);",
+    );
+    assert_eq!(out[0], json!("RGBColor"), "the RGB document keeps the RGB color it is given: {out:?}");
+    let rgb = s.documents().iter().find(|d| d.doc.color_mode == vectorcraft_doc::ColorMode::Rgb).expect("the RGB document");
+    let NodeKind::Text(t) = &rgb.doc.node(id).expect("the RGB document's text").kind else { panic!("not text") };
+    assert!(t.runs.iter().all(|r| r.style.fill == Paint::solid(Color::rgb(1.0, 0.0, 0.0))), "{:?}", t.runs);
 }
 
 #[test]
@@ -467,8 +504,13 @@ fn auto_leading_reads_the_paragraph_of_the_range_inside_one_run() {
 fn a_font_that_missing_glyph_protection_keeps_off_some_characters_throws() {
     let (from, to, c) = ("Source Sans 3", "JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
-    let covers = |f: &str| db.face(f, "Regular").is_some_and(|face| face.covers(c));
-    if !covers(from) || covers(to) {
+    // Both faces ship in assets/fonts: with the bundled fonts the test fails when either one is
+    // missing, and without them it is skipped. A lookup that falls back to another face counts
+    // as missing.
+    let regular = |family: &str| db.face(family, "Regular").filter(|f| f.family == family && f.style == "Regular");
+    let faces = regular(from).zip(regular(to));
+    assert!(faces.is_some() || !cfg!(feature = "bundled-fonts"), "{from} Regular or {to} Regular is not available");
+    if !faces.is_some_and(|(source, dest)| source.covers(c) && !dest.covers(c)) {
         return; // Installed fonts of these names cover other characters.
     }
     let mut s = Session::new();
@@ -694,6 +736,11 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
         ("t.words.add('x', t.words[0], ElementPlacement.INSIDE)", "insertionLocation must be"),
         ("t.words.add('x', app.activeDocument.textFrames[1])", "same text frame"),
         ("t.words.add('x', 5)", "relativeObject must be a TextRange or a TextFrame"),
+        // A range of a frame that is gone stays stale rather than of the wrong type.
+        (
+            "var o = app.activeDocument.textFrames[1].characters[0]; app.activeDocument.textFrames[1].remove(); t.words.add('x', o)",
+            "Stale text range",
+        ),
     ] {
         let e = failure(&mut s, &format!("var t = app.activeDocument.textFrames[0]; {call};"));
         assert!(e.contains(want), "{call}: {e}");
@@ -755,6 +802,20 @@ fn text_frames_remove_all_refuses_type_on_a_locked_artboard() {
     lock(&mut s, false);
     log(&mut s, "app.activeDocument.textFrames.removeAll();");
     assert_eq!(log(&mut s, "vc.log(app.activeDocument.textFrames.length);"), vec![json!(0)]);
+}
+
+/// Text added after a range that ends inside a character goes after the whole character, and the
+/// range returned holds the added text.
+#[test]
+fn text_added_after_half_a_character_goes_after_it() {
+    let (mut s, id) = doc_with("a\u{1F600}b");
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], r = t.characters[0]; r.length = 2;\
+         var x = t.characters.add('X', r, ElementPlacement.PLACEAFTER); vc.log([x.start, x.contents]);",
+    );
+    assert_eq!(out, vec![json!([3, "X"])]);
+    assert_eq!(plain(&s, id), "a\u{1F600}Xb");
 }
 
 #[test]
@@ -829,6 +890,120 @@ fn type_made_with_a_large_id_is_the_new_type() {
     );
     assert_eq!(out, vec![json!([false, "", "GroupItem"])]);
     assert_eq!(plain(&s, NodeId(big)), "");
+}
+
+/// A script that builds a layer `base` holding type `back`, a group `g` (type `g-text` and a
+/// group `gg` holding type `gg-text`) and type `front`, a sublayer `sub` of it holding type
+/// `sub-text`, and a layer `other` holding type `other-text`, which it leaves current.
+const NESTED_TYPE: &str = "var d = app.activeDocument, L0 = d.layers[0]; L0.name = 'base';\
+     function put(c, name, y) { var t = c.textFrames.pointText([20, y]); t.contents = name; t.name = name; return t; }\
+     put(L0, 'back', 20); var g = L0.groupItems.add(); g.name = 'g'; put(g, 'g-text', 40);\
+     var gg = g.groupItems.add(); gg.name = 'gg'; put(gg, 'gg-text', 60); put(L0, 'front', 80);\
+     var sub = L0.layers.add(); sub.name = 'sub'; put(sub, 'sub-text', 100);\
+     var L1 = d.layers.add(); L1.name = 'other'; put(L1, 'other-text', 120); d.activeLayer = L1;\
+     function names(c) { var a = []; for (var i = 0; i < c.length; i++) a.push(c[i].name); return a.join(','); }";
+
+#[test]
+fn a_layers_and_a_groups_text_frames_list_only_their_own_type() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let out = log(
+        &mut s,
+        &format!(
+            "{NESTED_TYPE} vc.log([names(L0.textFrames), names(g.textFrames), names(sub.textFrames), names(L1.textFrames)]);\
+             vc.log([L0.textFrames.typename, L0.textFrames.parent.name, g.textFrames.parent.typename, g.textFrames.parent.name]);\
+             vc.log([L0.textFrames.getByName('front').name, L0.textFrames.index(1).name, L0.textFrames[2] === undefined]);\
+             vc.log(d.textFrames.length);"
+        ),
+    );
+    assert_eq!(out[0], json!(["front,back", "g-text", "sub-text", "other-text"]));
+    assert_eq!(out[1], json!(["TextFrames", "base", "GroupItem", "g"]));
+    assert_eq!(out[2], json!(["front", "back", true]));
+    assert_eq!(out[3], json!(6));
+    // Type inside the layer's group or sublayer is not the layer's own.
+    let e = failure(&mut s, &format!("{NESTED_TYPE} L0.textFrames.getByName('gg-text');"));
+    assert!(e.contains("Not found"), "{e}");
+}
+
+#[test]
+fn text_frames_of_a_layer_or_group_put_new_type_in_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 100, "height": 50})).unwrap();
+    let before = undo_steps(&s);
+    // The rectangle is in the first layer, which becomes `base`; `other` is current while the
+    // collections of `base` and `g` add type.
+    let out = log(
+        &mut s,
+        &format!(
+            "var rect = app.activeDocument.pageItems[0]; {NESTED_TYPE}\
+             var t = L0.textFrames.add(); t.name = 'added';\
+             vc.log([t.layer.name, L0.pageItems[0].name, t.kind, d.activeLayer.name]);\
+             var gt = g.textFrames.add(); gt.name = 'g-added'; vc.log([gt.parent.name, g.pageItems[0].name]);\
+             var at = g.textFrames.areaText(rect); at.name = 'area'; vc.log([at.parent.name, g.pageItems[0].name, at.kind]);\
+             g.textFrames.removeAll(); vc.log([names(g.pageItems), names(L0.textFrames)]);"
+        ),
+    );
+    assert_eq!(out[0], json!(["base", "added", "TextType.POINTTEXT", "other"]));
+    assert_eq!(out[1], json!(["g", "g-added"]));
+    assert_eq!(out[2], json!(["g", "area", "TextType.AREATEXT"]));
+    // removeAll takes the group's own type and leaves the type inside its group.
+    assert_eq!(out[3], json!(["gg", "added,front,back"]));
+    assert_eq!(undo_steps(&s), before + 1);
+    // A locked layer and a hidden group take no new type, and the run changes nothing.
+    let before = undo_steps(&s);
+    let e = failure(&mut s, &format!("{NESTED_TYPE} L0.locked = true; L0.textFrames.add();"));
+    assert!(e.contains("hidden or locked"), "{e}");
+    let e = failure(&mut s, &format!("{NESTED_TYPE} g.hidden = true; g.textFrames.pointText([5, 5]);"));
+    assert!(e.contains("hidden or locked"), "{e}");
+    assert_eq!(undo_steps(&s), before);
+}
+
+/// `textFrames.removeAll()` on type that clips a group releases the mask, so the object above the
+/// type stays an ordinary member and is not made the clipping path.
+#[test]
+fn text_frames_remove_all_releases_a_mask_the_type_clips() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let t = s.execute("text.create", &json!({"x": 20, "y": 100, "text": "clip", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b, t]})).unwrap();
+    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let first = |s: &Session| s.active().unwrap().doc.node(g).unwrap().children().unwrap().first().map(|c| c.id);
+    assert_eq!(first(&s), Some(NodeId(t)), "the type is the clipping path");
+    let steps = undo_steps(&s);
+    let out = log(&mut s, "app.activeDocument.textFrames.removeAll(); vc.log(app.activeDocument.groupItems[0].clipped);");
+    assert_eq!(out, [json!(false)]);
+    let st = s.active().unwrap();
+    assert!(!st.doc.node(g).unwrap().clips());
+    assert_eq!(st.doc.node(g).unwrap().children().unwrap().len(), 2);
+    // The run is one undo step, and undoing it puts back both the type and its mask.
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.active().unwrap().doc.node(g).unwrap().clips());
+    assert_eq!(first(&s), Some(NodeId(t)));
+}
+
+#[test]
+fn text_create_puts_type_in_the_layer_or_group_it_names() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let group = s.execute("object.newGroup", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    // A new layer is current, and a locked one takes no type.
+    let locked = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().map(NodeId).unwrap();
+    s.execute("layer.setProps", &json!({"id": locked.0, "locked": true})).unwrap();
+    let before = undo_steps(&s);
+    for bad in [json!("1"), json!(rect), json!(9999), json!(locked.0)] {
+        assert!(s.execute("text.create", &json!({"x": 5, "y": 5, "text": "a", "parent": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(undo_steps(&s), before);
+    let id = s.execute("text.create", &json!({"x": 5, "y": 5, "text": "a", "parent": group})).unwrap()["id"].as_u64().unwrap();
+    let d = &s.active().unwrap().doc;
+    assert_eq!(d.parent_of(NodeId(id)), Some(NodeId(group)));
+    assert_eq!(undo_steps(&s), before + 1);
 }
 
 #[test]

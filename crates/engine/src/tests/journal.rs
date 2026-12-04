@@ -966,6 +966,45 @@ fn canceling_an_undo_group_keeps_a_batchs_steps_in_other_documents() {
     assert_eq!(r.active_index(), s.active_index());
 }
 
+/// A batch step in the canceled group that leaves another document in front (switching to the
+/// grouped document measures its type again in its own composite font) is dropped from the batch's
+/// journal entry and replaced by that switch, so the edit made after the group replays in the
+/// document it was made in.
+#[test]
+fn canceling_an_undo_group_keeps_the_switch_of_a_dropped_batch_step() {
+    let mut s = Session::new();
+    let fonts = |size: i32| {
+        let parts = json!({"kanji": {"font": "Source Sans 3"}, "roman": {"font": "JetBrains Mono", "size": size}});
+        json!({"fonts": [{"name": "CF Undo Group", "parts": parts}]})
+    };
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("type.compositeFonts.set", &fonts(50)).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "CF Undo Group"})).unwrap();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("type.compositeFonts.set", &fonts(75)).unwrap();
+    let objects = |s: &Session| s.documents().iter().map(|d| d.doc.node_count()).collect::<Vec<_>>();
+    let before = objects(&s);
+    let activate = |index: usize| json!({"command": "document.activate", "params": {"index": index}});
+    let steps = json!([rect_step(10), activate(0)]);
+    for (id, p) in [
+        ("document.activate", json!({"index": 0})),
+        ("edit.undoGroup.begin", json!({})),
+        ("shape.rectangle", rect_step(50)["params"].clone()),
+        ("document.activate", json!({"index": 1})),
+        ("command.batch", json!({ "commands": steps })),
+        ("edit.undoGroup.end", json!({"cancel": true})),
+        ("shape.rectangle", rect_step(30)["params"].clone()),
+    ] {
+        s.execute(id, &p).unwrap();
+    }
+    assert_eq!(objects(&s), vec![before[0] + 1, before[1] + 1]);
+    let (_, batch) = s.journal.iter().find(|(id, _)| id == "command.batch").unwrap();
+    assert_eq!(batch["commands"], json!([steps[0], activate(0)]));
+    let r = replayed(&s);
+    assert_eq!(documents(&r), documents(&s));
+    assert_eq!(r.active_index(), s.active_index());
+}
+
 /// The edits made in an undo group (a scrubbed numeric field, #400) are one undo step, journaled
 /// one by one; a cancelled group undoes them and leaves the journal as it was.
 #[test]
@@ -1072,6 +1111,25 @@ fn an_undo_group_begun_by_command_opens_in_each_document_created_before_its_end(
     assert!(s.execute("command.batch", &json!({ "commands": steps })).is_err());
     s.execute("file.new", &new).unwrap();
     assert!(s.doc().unwrap().undo_group.is_none());
+}
+
+/// Between `edit.undoGroup.begin` and `edit.undoGroup.end`, a document added outside a command (a
+/// template the app opens itself) opens an undo group with the begun group's name too: its edits are
+/// one undo step there.
+#[test]
+fn an_undo_group_begun_by_command_opens_in_a_document_added_outside_a_command() {
+    let mut s = Session::new();
+    let rect = json!({"x": 10, "y": 10, "width": 100, "height": 50});
+    let labels = |s: &Session| s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+    let objects = |s: &Session| s.doc().unwrap().doc.layers[0].children().map_or(0, |c| c.len());
+    s.execute("edit.undoGroup.begin", &json!({"label": "Job"})).unwrap();
+    s.add_document(vectorcraft_doc::Document::new(400.0, 300.0), None);
+    s.execute("shape.rectangle", &rect).unwrap();
+    s.execute("shape.ellipse", &rect).unwrap();
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    assert_eq!(labels(&s), ["Job"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(objects(&s), 0, "one undo takes back both edits");
 }
 
 /// Between `edit.undoGroup.begin` and `edit.undoGroup.end`, a command that creates a document and
