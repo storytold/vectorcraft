@@ -229,10 +229,12 @@ fn initialize_negotiates_version() {
 #[test]
 fn tool_schemas_are_valid() {
     let tools = tool_definitions();
+    assert!(!tools.is_empty(), "no tools defined");
     let mut names = std::collections::HashSet::new();
     for t in &tools {
         let name = t["name"].as_str().expect("name");
-        assert!(!name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{name}");
+        assert!(!name.is_empty(), "empty tool name");
+        assert!(name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{name}");
         assert!(names.insert(name), "duplicate tool {name}");
         assert!(t["description"].as_str().is_some_and(|d| d.len() > 10), "{name} description");
         let schema = &t["inputSchema"];
@@ -1957,10 +1959,11 @@ fn selection_preferences_apply_to_pointer_gestures() {
     assert_eq!(click(&mut s, 7, 250.0, json!({})), json!([front]), "the path does");
 }
 
-/// A Selection tool click inside a closed shape with no fill selects it (#9175), and with Object
-/// Selection by Path Only on it selects nothing.
+/// A Selection tool click inside a closed shape with no fill selects nothing by default; with
+/// Select Inside Unfilled Shapes on it selects the shape (#9175), unless Object Selection by Path
+/// Only is on too.
 #[test]
-fn a_click_inside_an_unfilled_shape_selects_it_unless_by_path_only() {
+fn a_click_inside_an_unfilled_shape_selects_it_only_with_the_preference() {
     let mut s = server();
     let r = call(
         &mut s,
@@ -1977,10 +1980,13 @@ fn a_click_inside_an_unfilled_shape_selects_it_unless_by_path_only() {
         assert_eq!(r["isError"], false, "{r}");
         serde_json::from_str::<Value>(&text_of(&r)).unwrap()["selection"].clone()
     };
-    assert_eq!(click(&mut s, 2), json!([id]));
-    let r = call(&mut s, 4, "run_command", json!({"command": "prefs.set", "params": {"key": "objectSelectionByPathOnly", "value": true}}));
+    assert_eq!(click(&mut s, 2), json!([]), "off by default");
+    let r = call(&mut s, 4, "run_command", json!({"command": "prefs.set", "params": {"key": "selectInsideUnfilledShapes", "value": true}}));
     assert_eq!(r["isError"], false, "{r}");
-    assert_eq!(click(&mut s, 5), json!([]), "path only");
+    assert_eq!(click(&mut s, 5), json!([id]));
+    let r = call(&mut s, 7, "run_command", json!({"command": "prefs.set", "params": {"key": "objectSelectionByPathOnly", "value": true}}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(click(&mut s, 8), json!([]), "path only");
 }
 
 #[test]
