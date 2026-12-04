@@ -2967,9 +2967,9 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                 })
             });
             // A saved count (`let n = xs.len(); assert_eq!(n, 2);`) guards `xs` like a direct check.
-            for (source, name, p) in counted_locals(&body, &locals, from, to) {
+            for (source, name, p, exact) in counted_locals(&body, &locals, from, to) {
                 let around = (norm(&body[from..p]), norm(&body[p + name.len()..to]));
-                let count = compared_count(a, &body, v.t.open, (&around.0, &around.1), &name, true);
+                let count = compared_count(a, &body, v.t.open, (&around.0, &around.1), &name, exact);
                 direct.push((source, to, p, count));
             }
             other
@@ -6016,6 +6016,9 @@ struct Binding {
     name: Vec<u8>,
     end: usize,
     counts: bool,
+    /// Whether the value is the count itself (`xs.len()`, `xs.iter().count()`), so a comparison
+    /// with it gives a number of items, rather than an item or a flag (`xs.first()`).
+    exact: bool,
     /// The local whose method the initializer calls (`xs` in `let n = xs.len()`).
     source: Option<Vec<u8>>,
     /// Where the block that holds the `let` closes, after which the name no longer refers to it.
@@ -6093,16 +6096,18 @@ fn bindings(body: &[u8]) -> Vec<Binding> {
             let init_text = init_text.trim_end_matches(';');
             let consumes = first_method.is_some_and(|m| m == b"by_ref") && !(init_text.ends_with(".len()") || init_text.ends_with(".is_empty()"));
             let counts = counts && !drains && !consumes;
-            Some(Binding { name: body[start..end].to_vec(), end: stop, counts, source, scope_end, init })
+            let exact = init_text.ends_with(".len()") || init_text.ends_with(".count()");
+            Some(Binding { name: body[start..end].to_vec(), end: stop, counts, exact, source, scope_end, init })
         })
         .collect()
 }
 
 /// The reads in `body[from..to]` (an assertion operand) of a local whose binding reaching that
 /// point checks a size and was not assigned since, of a collection that no later code may shrink
-/// or replace: the collection's name, the local's name and where it is read. The count guards only
-/// that collection, not every `.all(…)` of the test.
-fn counted_locals(body: &[u8], all: &[Binding], from: usize, to: usize) -> Vec<(String, String, usize)> {
+/// or replace: the collection's name, the local's name, where it is read, and whether the local
+/// holds the count itself ([`Binding::exact`]). The count guards only that collection, not every
+/// `.all(…)` of the test.
+fn counted_locals(body: &[u8], all: &[Binding], from: usize, to: usize) -> Vec<(String, String, usize, bool)> {
     let mut out = vec![];
     for b in all.iter().filter(|b| b.counts && b.name != b"_") {
         for p in words(body, &b.name, from, to) {
@@ -6115,9 +6120,9 @@ fn counted_locals(body: &[u8], all: &[Binding], from: usize, to: usize) -> Vec<(
             // cannot be shown to still hold.
             let source = reaching
                 .filter(|r| r.counts && !may_shrink(&body[..p], &r.name, r.end))
-                .and_then(|r| r.source.as_ref().filter(|s| !may_shrink(body, s, r.init)).map(|s| String::from_utf8_lossy(s).into_owned()));
-            if let Some(source) = source {
-                out.push((source, String::from_utf8_lossy(&b.name).into_owned(), p));
+                .and_then(|r| r.source.as_ref().filter(|s| !may_shrink(body, s, r.init)).map(|s| (String::from_utf8_lossy(s).into_owned(), r.exact)));
+            if let Some((source, exact)) = source {
+                out.push((source, String::from_utf8_lossy(&b.name).into_owned(), p, exact));
             }
         }
     }
@@ -14608,6 +14613,8 @@ mod tests {
         let windows = src.replace("ys.iter().all(|y| *y > 0)", "xs.windows(2).all(|w| w[0] < w[1])");
         assert_eq!(hits(&windows), [(7, "all-unguarded")], "one item gives no window");
         assert_eq!(hits(&windows.replace("(n, 1)", "(n, 2)")), [], "two items");
+        let item = windows.replace("xs.len()", "xs.first().copied().unwrap_or(0)").replace("(n, 1)", "(n, 2)");
+        assert_eq!(hits(&item), [(7, "all-unguarded")], "an item compared with 2 is not a count of 2");
     }
 
     #[test]
