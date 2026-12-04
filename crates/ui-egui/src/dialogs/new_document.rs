@@ -21,10 +21,14 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
 use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
-use craft::behavior::{ColumnWidth, IconId};
+use craft::behavior::{ColumnWidth, CursorIcon, IconId, Input, Metrics, PartKey, Sense};
+use craft::theme::Srgba;
 use craft::ui::buttons::Button;
-use craft::ui::choice::{Checkbox, Segmented};
-use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, clicked};
+use craft::ui::choice::{Checkbox, Segmented, SwatchMetrics};
+use craft::ui::contract::{
+    Access, Bind, Common, Component, Cx, Entry, FieldLayout, Gap, MeasureCx, PaintUi, PartsCx, Props as _, Role, Show as _, ShowContainer as _,
+    SideLabel, Sizing, clicked,
+};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout::CellAlign;
@@ -35,10 +39,12 @@ use craft::ui::patterns::form_dialogs::{
 use craft::ui::patterns::presets::{GroupPath, NamedPresetEvent, PresetLibrary};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
+use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind, WordRows};
 use craft::ui::sections::Section;
-use craft::ui::style::TypeRole;
+use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole};
 use craft::ui::text::{LinkMode, LinkedWords, NumberField, follow_equal, link_toggle};
+use egui::{Color32, Rect, Response, Vec2};
 
 use super::host::open_held;
 use crate::VectorcraftApp;
@@ -356,12 +362,16 @@ impl DocumentSettings for VcNewDocument {
         let bleed = text(tl!("Bleed"));
         Field::new(bleed.clone()).layout(FieldLayout::Above).id_salt("bleed").show(ui, |ui, _| bleed_row(ui, s, &mut memory, lengths, compact));
 
+        // The list with a chip after it: white, or No Color's slash for transparent.
         Field::new(background.clone()).layout(FieldLayout::Above).id_salt("background").show(ui, |ui, _| {
-            let entries: Vec<Entry<Background>> = BACKGROUNDS.iter().map(|(b, name)| Entry::new(*b, text(tl!(name)))).collect();
-            let select = Select::new(background.clone(), Bind::given(s.background), &entries).sizing(Sizing::FillWidth);
-            if let Some(b) = select.show(ui).events.committed().copied() {
-                s.background = b;
-            }
+            Row::new().show(ui, |ui, _| {
+                let entries: Vec<Entry<Background>> = BACKGROUNDS.iter().map(|(b, name)| Entry::new(*b, text(tl!(name)))).collect();
+                let select = Select::new(background.clone(), Bind::given(s.background), &entries).sizing(Sizing::FillWidth);
+                if let Some(b) = select.show(ui).events.committed().copied() {
+                    s.background = b;
+                }
+                background_chip(ui, s.background);
+            });
         });
 
         Section::new(text(tl!("Advanced Options"))).initially_open(false).show(ui, |ui, _| advanced(ui, s));
@@ -418,6 +428,127 @@ fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Opti
     let line = s.size_label();
     let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None, entry_units: None };
     DocumentCard::new(text(preset_name(&preset.name)), line, value, CardSource::preset(None))
+}
+
+/// The chip after Background Contents: the paper white, or No Color for transparent. It shows the choice and opens
+/// nothing. It is display-only: it is not a Tab stop, offers no click and draws in full color.
+fn background_chip(ui: &mut egui::Ui, background: Background) {
+    let name = crate::i18n::fmt(tl!("{row} swatch"), &[("row", tl!("Background Contents"))]);
+    BackgroundChip::new(name, background).show(ui);
+}
+
+// TEMPORARY: craft-libs on the pinned rev has no display-only PaintChip, so this chip draws the swatch-size well
+// itself. Replace it with `PaintChip::chip_size(PaintChipSize::Swatch).display_only()` once storytold/craft-libs#4953
+// merges and the pin moves past it.
+
+/// The No Color diagonal stops this many well heights short of the chip's edges, as PaintChip's does.
+const NO_COLOR_INSET: f32 = 0.15;
+/// A one-column rail's cell holds this many swatch chips to a row, as PaintChip's swatch size does.
+const SWATCHES_PER_RAIL_BUTTON: f32 = 3.0;
+/// The chip's well, which keeps the arrow cursor: the chip opens nothing.
+const BACKGROUND_WELL: PartKey = PartKey::new("well");
+
+/// The style of a [`BackgroundChip`].
+#[derive(Clone, Debug, PartialEq, ComponentStyle)]
+pub(crate) struct BackgroundChipStyle {
+    #[style(metrics)]
+    metrics: Metrics,
+    /// The well's side.
+    side: f32,
+    /// The well's corners.
+    radius: egui::CornerRadius,
+    /// The ring on the well's outline.
+    edge: StyleColor,
+    /// The fill of No Color.
+    none_fill: StyleColor,
+    /// The No Color diagonal.
+    none_mark: StyleColor,
+}
+
+/// A swatch-size color well that shows the Background Contents choice: white, or No Color for transparent.
+///
+/// - Pointer and keys: none; it is not a Tab stop and draws as an enabled chip.
+/// - AccessKit: a color well named by the label, its value the hex or "No Color".
+#[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
+#[component(sample = background_chip_sample)]
+pub(crate) struct BackgroundChip {
+    #[common]
+    common: Common,
+    background: Background,
+}
+
+impl BackgroundChip {
+    /// A chip named `label` that shows `background`.
+    fn new(label: impl Into<Label>, background: Background) -> Self {
+        BackgroundChip { common: Common::new(), background }.label(label).read_only(true)
+    }
+}
+
+/// A white chip, for the suite.
+fn background_chip_sample() -> BackgroundChip {
+    BackgroundChip::new("Background Contents swatch", Background::White)
+}
+
+impl Component for BackgroundChip {
+    const ROLE: Role = Role::COLOR_WELL;
+    const STOPS: bool = false;
+    const INPUT: Input = Input::Display;
+    const SHOWS_LABEL: bool = false;
+    const OVERLAYS: bool = false;
+    type Style = BackgroundChipStyle;
+    type Output = Response;
+
+    fn style(cx: &StyleCx<'_>, _: BackgroundChipStyleKey) -> BackgroundChipStyle {
+        let colors = &cx.tokens.color;
+        let gap = cx.tokens.space.gap.tight;
+        BackgroundChipStyle {
+            metrics: Metrics::new(),
+            side: ((cx.tokens.size.rail.button - (SWATCHES_PER_RAIL_BUTTON * gap)) / SWATCHES_PER_RAIL_BUTTON).max(1.0),
+            radius: SwatchMetrics::of(cx).radius,
+            edge: cx.color(colors.line.control_edge),
+            none_fill: cx.color(colors.surface.sunken),
+            none_mark: cx.color(colors.status.bad.solid),
+        }
+    }
+
+    fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
+        Vec2::splat(cx.style.side)
+    }
+
+    fn sense(&self) -> Sense {
+        Sense::empty()
+    }
+
+    fn parts(&mut self, rect: Rect, cx: &mut PartsCx<'_, Self>) {
+        let _ = cx.part(BACKGROUND_WELL, rect).cursor(CursorIcon::Default);
+    }
+
+    fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
+        access.value(match self.background {
+            Background::White => Srgba::WHITE.to_hex(),
+            Background::Transparent => tl!("No Color").to_owned(),
+        });
+    }
+
+    fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
+        let well = Rect::from_center_size(cx.rect.center(), Vec2::splat(cx.style.side));
+        let shape = PaintShape::Rect(well, cx.style.radius);
+        match self.background {
+            Background::White => ui.draw().data_fill(&shape, DataColor::new(Color32::WHITE)),
+            Background::Transparent => {
+                let draw = ui.draw();
+                draw.fill(&shape, cx.style.none_fill);
+                let inner = well.shrink(cx.style.side * NO_COLOR_INSET);
+                let (from, to) = if cx.flow.is_rtl() { (inner.right_bottom(), inner.left_top()) } else { (inner.left_bottom(), inner.right_top()) };
+                draw.stroke(&PaintShape::Path(vec![from, to]), StrokeWidth::Medium, cx.style.none_mark);
+            }
+        }
+        ui.draw().stroke(&shape, StrokeWidth::Thin, cx.style.edge);
+    }
+
+    fn finish(self, cx: Cx<'_, Self>) -> Response {
+        cx.response.clone()
+    }
 }
 
 /// A label with the text `s`, already translated.
@@ -1135,6 +1266,22 @@ mod tests {
         })
     }
 
+    /// The dialog reads rows as `file.new` does: a whole number from 1 to the artboard limit,
+    /// `4.0` included, and a fractional, zero or larger count is refused with nothing changed.
+    #[test]
+    fn the_dialog_reads_rows_as_file_new_does() {
+        let mut app = app();
+        open(&mut app);
+        set(&app, "artboards", json!(5)).unwrap();
+        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 4.0})).unwrap();
+        assert_eq!(fields(&app)["artboardLayout"]["rows"], json!(4));
+        for rows in [json!(3.5), json!(0.4), json!(MAX_ARTBOARDS + 1), json!(0)] {
+            let e = set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": rows})).unwrap_err();
+            assert!(e.contains("can't take"), "{rows}: {e}");
+            assert_eq!(fields(&app)["artboardLayout"]["rows"], json!(4), "{rows}");
+        }
+    }
+
     /// Press Create: the dialog files its answer and the pump runs `file.new` with it.
     fn create(app: &mut VectorcraftApp) {
         let ctx = ctx(app);
@@ -1794,6 +1941,44 @@ mod tests {
         assert!(sides.windows(2).all(|w| w[0].y0 == w[1].y0 && w[0].x1 <= w[1].x0), "one row, in order: {sides:?}");
         let link = node(&nodes, "Make all settings the same", Role::Button);
         assert!(sides[3].x1 <= link.x0, "the link button {link:?} ends the Bleed row {sides:?}");
+    }
+
+    /// A chip follows Background Contents in its row: No Color while the list says Transparent, white once it says
+    /// White. Before, the list stood alone.
+    #[test]
+    fn new_document_background_contents_shows_its_chip() {
+        use egui::accesskit::{Action, Role};
+        let chip_name = "Background Contents swatch";
+        let mut app = app();
+        open(&mut app);
+        let look = |app: &mut VectorcraftApp| {
+            let out = laid_out_in(app, egui::vec2(1280.0, 900.0));
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            let find = |name: &str, role: Role| {
+                nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == role && n.label() == Some(name))
+                    .map(|(_, n)| (n.bounds().expect("laid out"), n.value().map(str::to_owned)))
+                    .unwrap_or_else(|| panic!("no {role:?} {name}"))
+            };
+            let (list, _) = find("Background Contents", Role::ComboBox);
+            let (chip, value) = find(chip_name, Role::ColorWell);
+            let node = nodes.iter().find(|(_, n)| n.role() == Role::ColorWell && n.label() == Some(chip_name)).map(|(_, n)| n).expect("the chip");
+            assert!(!node.supports_action(Action::Click), "the chip opens nothing, so it offers no click");
+            assert!(!node.supports_action(Action::Focus), "the chip is not a Tab stop");
+            assert!(!node.is_disabled(), "the chip is not disabled, so it draws in full color");
+            assert!(node.is_read_only(), "the chip shows the choice; the list changes it");
+            let dialog = nodes.iter().find(|(_, n)| n.role() == Role::Dialog).and_then(|(_, n)| n.bounds()).expect("the dialog");
+            assert!(list.x1 <= chip.x0, "the chip {chip:?} follows the list {list:?}");
+            assert!(chip.y0 < list.y1 && list.y0 < chip.y1, "the chip {chip:?} shares the list's row {list:?}");
+            assert!(chip.x1 <= dialog.x1, "the chip {chip:?} ends inside the dialog {dialog:?}");
+            value.expect("the chip names its paint")
+        };
+        let transparent = look(&mut app);
+        set(&app, "backgroundContents", json!("white")).unwrap();
+        let white = look(&mut app);
+        assert_eq!(transparent, "No Color", "Transparent shows No Color");
+        assert_ne!(white, transparent, "White shows a color, not No Color");
     }
 
     /// Turning the Bleed link on sets every side to Top's bleed; unlinking keeps the four values.
