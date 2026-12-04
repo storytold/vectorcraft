@@ -14777,7 +14777,10 @@ wrong type runs no action and returns the error.
 For other command dialogs, `params.__doc` can supply a document uid. The dialog previews and confirms only while
 that document is active. Confirming after a document switch closes the dialog without running its command.
 Canceling or replacing that dialog does not cancel an interaction in another document. A supplied `__doc` must be
-an unsigned integer; omitting it preserves the command dialog's existing behavior.
+an unsigned integer; omitting it preserves the command dialog's existing behavior. `ui.paramDialog` with a missing,
+empty, non-string or unknown `command`, a `label` that is neither a string nor null, or `params` that are neither an
+object nor null is an error, and no dialog opens. A null `label` or `params` is treated as omitted. A plug-in
+command that is not installed yet waits for the plug-ins still loading before it is checked.
 
 
 ## Justification options
@@ -16743,7 +16746,7 @@ are also the ones an Alt smoothing drag with the Pencil, Paintbrush or Blob Brus
 in points.
 
 `tool.options {tool}` opens what double-clicking the tool's button opens (its params doc lists every tool), in the
-desktop app. The Flare tool's are its Flare Tool Options (dialog `flareOptions`): `diameter` and `pathLength` (pt),
+desktop app. A missing or null `tool` is an error, and so is a `tool` that is not a string. The Flare tool's are its Flare Tool Options (dialog `flareOptions`): `diameter` and `pathLength` (pt),
 `opacity`, `brightness`, `growth`, `fuzziness`, `longest`, `rayFuzziness` and `largest` (%), `rays`, `rings`,
 `direction` (°), and `raysOn` and `ringsOn` (the Rays and Rings checkboxes; off, the flare has none). While Alt
 (Option on macOS) is held, the dialog's Cancel button reads Reset. Reset puts every option back to the tool's default,
