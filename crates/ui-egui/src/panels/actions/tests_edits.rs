@@ -1344,3 +1344,17 @@ fn insert_select_object_refuses_bad_params_and_changes_nothing() {
     }
     assert!(app.run(INSERT_SELECT_OBJECT, place(json!({"note": "x".repeat(1024)}))).is_ok(), "1,024 bytes goes in");
 }
+
+/// The panel menu's Reset Actions asks in the dialog whose `key` the params text of [`RESET`] names, as `ui.inspect`
+/// lists it.
+#[test]
+fn reset_params_text_names_the_question_key_ui_inspect_lists() {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == RESET).expect("registered").3;
+    let mut app = new_app();
+    edits::ask_reset(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let ui = crate::control::inspect(&app, &ctx);
+    let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+    assert_eq!(key, "actionsQuestion");
+    assert!(doc.contains(&format!("dialog `{key}`")), "Reset Actions opens `{key}`, which the params text of {RESET} does not name");
+}

@@ -1098,7 +1098,7 @@ impl<'p> Builder<'p> {
                 a.data,
             )
             .ok()?;
-            let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
+            let png = super::state::png(&raw)?;
             let blob = ImageBlob::new("image/png", png);
             let k = blob.content_key();
             self.images.insert(k.clone(), blob);
