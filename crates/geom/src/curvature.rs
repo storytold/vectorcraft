@@ -350,8 +350,10 @@ pub fn comb_closes(sp: &SubPath, teeth: &[CombTooth]) -> bool {
     match ((0..n).rev().find(|&i| !no_length(i)), (0..n).find(|&i| !no_length(i))) {
         (Some(into), Some(out)) => {
             let (a, b) = (sp.segment(into), sp.segment(out));
-            let a = if sp.segment_is_line(into) { a.p3 - a.p0 } else { end_direction(a) };
-            let b = if sp.segment_is_line(out) { b.p3 - b.p0 } else { start_direction(b) };
+            // A straight segment's chord, as `curvature_comb` uses it, when the chord has a length.
+            let chord = |i: usize, c: CubicBez| Some(c.p3 - c.p0).filter(|v| sp.segment_is_line(i) && v.hypot() > 0.0);
+            let a = chord(into, a).unwrap_or_else(|| end_direction(a));
+            let b = chord(out, b).unwrap_or_else(|| start_direction(b));
             !turns_back(a, b)
         }
         _ => false,
@@ -486,6 +488,21 @@ mod tests {
             sp.reverse();
             sp.anchors.rotate_right(1);
         }
+    }
+
+    /// A segment whose anchors sit on one point and whose handle is too short to count still has
+    /// a direction at the seam, so a reversal there keeps the comb open.
+    #[test]
+    fn the_comb_stays_open_at_a_seam_segment_with_coincident_anchors() {
+        let a0 = Anchor::corner(Point::ORIGIN);
+        let a1 = Anchor::corner(Point::new(100.0, 0.0));
+        let a2 = Anchor { h_out: Point::new(1e-12, 0.0), ..Anchor::corner(Point::ORIGIN) };
+        let sp = SubPath::new(vec![a0, a1, a2], true);
+        assert!(sp.segment_is_line(2));
+        let teeth = curvature_comb(&sp, 3, 1000.0, MAX_COMB_TEETH);
+        let (first, last) = (teeth.first().map(|t| t.at), teeth.last().map(|t| t.at));
+        assert!(first.zip(last).is_some_and(|(f, l)| f.distance(l) < 1e-9), "the teeth meet at the seam: {teeth:?}");
+        assert!(!comb_closes(&sp, &teeth), "the closing segment heads back against the first one");
     }
 
     /// Large finite line directions still break the comb at a reversal inside the path and at its seam.
