@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchors",
             [],
             None,
-            "{dx, dy (a move by 0 changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints)} move direct-selected anchors (whole paths if fully selected); with rounded Live Corners, each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target; refused while an object of a symbol instance's art is selected",
+            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints)} move direct-selected anchors (whole paths if fully selected); with rounded Live Corners, each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target; refused while an object of a symbol instance's art is selected",
             has_selection,
             move_anchors
         ),
@@ -414,9 +414,9 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
         }
         Ok(())
     };
-    // Anchors that the pixel-grid snap puts back where they were change nothing, and record no
-    // undo step.
-    if sel.whole().is_empty() && sel.guides.is_empty() && snap_undoes(s, sel.anchors.keys().copied(), apply)? {
+    // Anchors and objects selected whole that the pixel-grid snap puts back where they were change
+    // nothing, and record no undo step.
+    if sel.guides.is_empty() && snap_undoes(s, sel.anchors.keys().copied().chain(sel.whole()), apply)? {
         return ok();
     }
     s.edit(if bends.is_empty() { "Move" } else { "Reshape" }, apply)?;

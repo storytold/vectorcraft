@@ -1470,3 +1470,29 @@ fn a_nudge_the_pixel_grid_takes_back_keeps_a_live_rectangle() {
         assert_eq!(s.doc().unwrap().doc, doc, "x = {x}");
     }
 }
+
+/// The same nudge with a second pixel-aligned rectangle selected whole, which the snap also takes
+/// back, records no undo step and leaves the rounded rectangle a live rectangle.
+#[test]
+fn a_nudge_the_pixel_grid_takes_back_with_an_object_selected_whole_records_no_undo_step() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.setPixelAligned", &json!({"ids": [id.0]})).unwrap();
+    run(&mut s, json!({"radius": 10}));
+    let whole = NodeId(s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.setPixelAligned", &json!({"ids": [whole.0]})).unwrap();
+    let left: Vec<[usize; 2]> = {
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        lc.anchors_of(&BTreeSet::from([0, 3])).into_iter().map(|(si, ai)| [si, ai]).collect()
+    };
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": left, "mode": "set"})).unwrap();
+    s.execute("select.add", &json!({"ids": [whole.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.whole(), vec![whole]);
+    let doc = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.moveAnchors", &json!({"dx": 0.2, "dy": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().live_shape(), Some(LiveShape::Rectangle { .. })));
+    assert_eq!(s.doc().unwrap().doc, doc);
+}
