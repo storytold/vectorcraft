@@ -1363,17 +1363,12 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit("Clear", |d, sel| {
         let clipped = clipped_ancestors(d, ids.iter().copied());
-        let parents: Vec<_> = if keep_empty {
-            Vec::new()
-        } else {
-            ids.iter().filter_map(|id| d.parent_of(*id).filter(|p| matches!(d.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. })))).collect()
-        };
+        let emptied = if keep_empty { Vec::new() } else { emptied_compounds(d, &ids) };
+        // A compound path inside another emptied one leaves with it.
+        let outer: Vec<NodeId> =
+            emptied.iter().copied().filter(|p| !d.ancestry(*p).unwrap_or_default().iter().rev().skip(1).any(|a| emptied.binary_search(a).is_ok())).collect();
         d.remove_many(&ids)?;
-        for p in parents {
-            if d.node(p).is_some_and(|n| n.children().is_some_and(|c| c.is_empty())) {
-                d.remove(p)?;
-            }
-        }
+        d.remove_many(&outer)?;
         if with_guides {
             let gone = sel.guides.clone();
             d.retain_guides(sel, |g| !g.id.is_some_and(|id| gone.contains(&id)));
@@ -1388,6 +1383,27 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+/// The compound paths that deleting the objects `ids` together leaves with no members, sorted by
+/// id: a compound path counts when each of its members is deleted or is such a compound path, so
+/// a compound path holding only an emptied inner one is emptied too.
+pub(crate) fn emptied_compounds(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let mut gone: BTreeSet<NodeId> = ids.iter().copied().collect();
+    let mut emptied = BTreeSet::new();
+    loop {
+        let parents: BTreeSet<NodeId> = gone.iter().filter_map(|i| d.parent_of(*i)).filter(|p| !gone.contains(p)).collect();
+        let found: BTreeSet<NodeId> = parents
+            .into_iter()
+            .filter(|p| d.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })))
+            .filter(|p| d.children(Some(*p)).is_some_and(|k| k.iter().all(|n| gone.contains(&n.id))))
+            .collect();
+        if found.is_empty() {
+            return emptied.into_iter().collect();
+        }
+        gone.extend(found.iter().copied());
+        emptied.extend(found);
+    }
 }
 
 /// Does Clear remove direct-selected anchors without opening their paths (`keepJoined` param, else

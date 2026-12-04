@@ -3055,16 +3055,10 @@ fn makes_tracing(d: &Document, parent: NodeId, id: NodeId, at: Option<usize>) ->
 
 /// Whether deleting the objects `ids` together would leave an image first in an ordinary group
 /// named as a tracing, which would make that group one. `edit.clear` also deletes a compound path
-/// it leaves empty, so such a compound path counts as deleted.
+/// it leaves empty, nested ones included, so such a compound path counts as deleted.
 pub(super) fn clearing_makes_tracing(d: &Document, ids: &[NodeId]) -> bool {
     let mut gone: HashSet<NodeId> = ids.iter().copied().collect();
-    let compounds: HashSet<NodeId> =
-        ids.iter().filter_map(|i| d.parent_of(*i)).filter(|p| matches!(d.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. }))).collect();
-    for c in compounds {
-        if d.children(Some(c)).is_some_and(|k| k.iter().all(|n| gone.contains(&n.id))) {
-            gone.insert(c);
-        }
-    }
+    gone.extend(crate::cmd::emptied_compounds(d, ids));
     let parents: HashSet<NodeId> = gone.iter().filter_map(|i| d.parent_of(*i)).filter(|p| !gone.contains(p)).collect();
     parents.into_iter().filter(|p| named_as_tracing(d, *p)).any(|p| {
         d.children(Some(p)).and_then(|c| c.iter().find(|n| !gone.contains(&n.id)).map(|n| matches!(n.kind, NodeKind::Image(_)))).unwrap_or(false)
