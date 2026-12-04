@@ -110,6 +110,8 @@ struct HandlePress {
     moved: bool,
     /// The picked handles when the press began.
     picked: PickedHandles,
+    /// A mirroring Cmd/Ctrl press on one of several picked handles: they stay picked after its drag.
+    keeps_picks: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1114,13 +1116,16 @@ impl Tool for DirectSelectionTool {
         self.mesh.cancel();
         // The frame anchors or handles a cancelled drag held stay selected.
         let frame = matches!(self.state, State::TypeArea { .. }) && !self.frame.is_empty();
-        let handles = matches!(self.state, State::Handles { .. });
+        let kept = self.handle_press.take().filter(|press| press.keeps_picks && matches!(self.state, State::Handle { .. }));
+        let handles = matches!(self.state, State::Handles { .. }) || kept.is_some();
+        if let Some(press) = kept {
+            self.handles = press.picked;
+        }
         self.state = State::Idle;
         self.guides.clear();
         (self.anchor_snap, self.copy_snap, self.move_snap) = (None, None, None);
         self.last_location = None;
         (self.click, self.click_segment, self.click_group, self.frame_click) = (None, None, None, None);
-        self.handle_press = None;
         match (frame, handles) {
             (true, _) => vec![Action::Cancel, Action::Notify(FRAME_PICKED.into())],
             (_, true) => vec![Action::Cancel, Action::Notify(HANDLES_PICKED.into())],
@@ -1926,7 +1931,8 @@ impl DirectSelectionTool {
     /// A press on the end of the direction handle `(id, si, ai, out)`. Without Shift or a mirroring
     /// Cmd/Ctrl ([`Self::mirrors`]) on one of two or more picked handles (`picks`, as they were
     /// before the press), a drag moves them all; any other press drags that handle alone, as before
-    /// handles could be picked, so a Cmd/Ctrl drag mirrors its opposite handle.
+    /// handles could be picked, so a Cmd/Ctrl drag mirrors its opposite handle. The picked handles
+    /// stay picked after such a Cmd/Ctrl drag of one of them.
     fn press_handle(
         &mut self,
         cx: &ToolContext,
@@ -1959,8 +1965,9 @@ impl DirectSelectionTool {
         };
         let handle = (id, (si, ai, out));
         let on = picks.get(&id).is_some_and(|set| set.contains(&handle.1));
-        let several = on && !ev.mods.shift && !self.mirrors(ev) && picks.values().map(BTreeSet::len).sum::<usize>() > 1;
-        let begin = if several {
+        let among_several = on && !ev.mods.shift && picks.values().map(BTreeSet::len).sum::<usize>() > 1;
+        let keeps_picks = among_several && self.mirrors(ev);
+        let begin = if among_several && !keeps_picks {
             let items = picks.iter().flat_map(|(id, set)| set.iter().map(|h| (*id, *h))).collect();
             self.state = State::Handles { handle, from, start: p, items, began: false };
             self.handles = picks.clone();
@@ -1970,7 +1977,7 @@ impl DirectSelectionTool {
             self.state = State::Handle { id, si, ai, out, drag };
             vec![Action::Begin("Reshape".into())]
         };
-        self.handle_press = Some(HandlePress { handle, at: p, shift: ev.mods.shift, moved: false, picked: picks });
+        self.handle_press = Some(HandlePress { handle, at: p, shift: ev.mods.shift, moved: false, picked: picks, keeps_picks });
         begin
     }
     /// The release of a press on one of several picked handles: a drag commits, and the picked
@@ -1985,10 +1992,18 @@ impl DirectSelectionTool {
         self.handles = BTreeMap::from([(handle.0, BTreeSet::from([handle.1]))]);
         vec![Action::Notify(HANDLES_PICKED.into())]
     }
-    /// After the release of a press on a handle that did not drag: a click picks the handle alone,
-    /// and a Shift-click adds it to the picked handles or takes it away.
+    /// After the release of a press on a handle: a click picks the handle alone, and a Shift-click
+    /// adds it to the picked handles or takes it away. A mirroring drag of one of several picked
+    /// handles leaves them all picked.
     fn pick_clicked_handle(&mut self) -> Option<Action> {
-        let press = self.handle_press.take().filter(|press| !press.moved)?;
+        let press = self.handle_press.take()?;
+        if press.moved {
+            if !press.keeps_picks {
+                return None;
+            }
+            self.handles = press.picked;
+            return Some(Action::Notify(HANDLES_PICKED.into()));
+        }
         let (id, h) = press.handle;
         let mut picked = if press.shift { press.picked } else { BTreeMap::new() };
         let set = picked.entry(id).or_default();

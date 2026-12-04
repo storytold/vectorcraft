@@ -136,6 +136,38 @@ fn a_cmd_drag_of_one_of_two_picked_handles_mirrors_its_opposite_handle() {
     near(anchor(&s, id, 2).h_in, Point::new(300.0, 140.0));
 }
 
+/// Both handles stay picked after a Cmd/Ctrl drag of one of them: a drag of the other without
+/// Cmd/Ctrl then moves both.
+#[test]
+fn picked_handles_stay_picked_after_a_cmd_drag_of_one_of_them() {
+    let (mut s, id) = session();
+    click(&mut s, Point::new(180.0, 100.0), Mods::default());
+    click(&mut s, Point::new(300.0, 140.0), shift());
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    drag(&mut s, Point::new(180.0, 100.0), Point::new(180.0, 160.0), cmd);
+    drag(&mut s, Point::new(300.0, 140.0), Point::new(310.0, 140.0), Mods::default());
+    near(anchor(&s, id, 1).h_out, Point::new(190.0, 160.0));
+    near(anchor(&s, id, 2).h_in, Point::new(310.0, 140.0));
+}
+
+/// Escape during a Cmd/Ctrl drag of one of two picked handles puts the handle back and leaves both
+/// picked.
+#[test]
+fn escape_during_a_cmd_drag_of_a_picked_handle_keeps_both_picked() {
+    let (mut s, id) = session();
+    click(&mut s, Point::new(180.0, 100.0), Mods::default());
+    click(&mut s, Point::new(300.0, 140.0), shift());
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    pointer(&mut s, PointerKind::Down, Point::new(180.0, 100.0), cmd);
+    pointer(&mut s, PointerKind::Drag, Point::new(180.0, 160.0), cmd);
+    s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+    pointer(&mut s, PointerKind::Up, Point::new(180.0, 160.0), cmd);
+    near(anchor(&s, id, 1).h_out, Point::new(180.0, 100.0));
+    drag(&mut s, Point::new(300.0, 140.0), Point::new(310.0, 140.0), Mods::default());
+    near(anchor(&s, id, 1).h_out, Point::new(190.0, 100.0));
+    near(anchor(&s, id, 2).h_in, Point::new(310.0, 140.0));
+}
+
 /// A Shift-click on a picked handle takes it away, and Escape lets every picked handle go: a drag
 /// then moves only the handle pressed.
 #[test]
