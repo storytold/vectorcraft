@@ -128,6 +128,34 @@ pub(crate) enum TypeEditorCommand {
     ResetHorizontalScale,
     #[command(label = "Create Outlines")]
     CreateOutlines,
+    /// Step the type with the Left arrow: the editor's key table reads Option+Left and Option+Right as word moves on
+    /// macOS and gives Alt+Up and Alt+Down no move, so the Alt+arrow chords are commands and reach the tool with Alt.
+    #[command(
+        label = "Step Type Spacing Left",
+        default = "Alt+Left",
+        default = "Alt+Shift+Left",
+        default = "Cmd+Alt+Left",
+        default = "Cmd+Alt+Shift+Left"
+    )]
+    StepLeft,
+    #[command(
+        label = "Step Type Spacing Right",
+        default = "Alt+Right",
+        default = "Alt+Shift+Right",
+        default = "Cmd+Alt+Right",
+        default = "Cmd+Alt+Shift+Right"
+    )]
+    StepRight,
+    #[command(label = "Step Type Spacing Up", default = "Alt+Up", default = "Alt+Shift+Up", default = "Cmd+Alt+Up", default = "Cmd+Alt+Shift+Up")]
+    StepUp,
+    #[command(
+        label = "Step Type Spacing Down",
+        default = "Alt+Down",
+        default = "Alt+Shift+Down",
+        default = "Cmd+Alt+Down",
+        default = "Cmd+Alt+Shift+Down"
+    )]
+    StepDown,
 }
 
 /// The app command each of the Type tool's commands in [`TypeEditorCommand`] runs: production ran their chords while
@@ -178,6 +206,18 @@ pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'sta
 pub(crate) const TYPE_EDITOR_SCOPE: craft::ui::runtime::commands::CommandScope = <TypeEditorCommand as CommandSet>::SCOPE;
 
 impl TypeEditorCommand {
+    /// The arrow key of a command that steps the type (kerning or tracking, leading, baseline shift), which the tool
+    /// reads with Alt held; `None` for the other commands.
+    fn step_key(self) -> Option<ToolKey> {
+        Some(match self {
+            Self::StepLeft => ToolKey::Left,
+            Self::StepRight => ToolKey::Right,
+            Self::StepUp => ToolKey::Up,
+            Self::StepDown => ToolKey::Down,
+            _ => return None,
+        })
+    }
+
     /// The character the command types, with the text its key types without Alt; `None` for the other commands.
     fn character(self) -> Option<(char, &'static str)> {
         Some(match self {
@@ -462,7 +502,14 @@ impl Component for TypeEditor<'_> {
                         fired.command = CommandRef::new(id);
                         crate::shortcuts::run_fired(self.app, &self.ctx, &fired);
                     }
-                    None => self.run(command, view),
+                    None => match command.step_key() {
+                        // The chord's Shift and command modifier go with it: the tool reads which attribute and how far.
+                        Some(key) if self.app.session.tool_wants_text() => {
+                            text_key(self.app, key, Mods { alt: true, shift: fired.mods.shift, cmd: fired.mods.cmd, ..Mods::default() });
+                        }
+                        Some(_) => {}
+                        None => self.run(command, view),
+                    },
                 },
                 _ => {}
             }
