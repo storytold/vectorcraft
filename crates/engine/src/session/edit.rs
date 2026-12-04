@@ -252,6 +252,16 @@ impl Session {
         self.select_document_unwatched(uid, f)
     }
 
+    /// Give document `uid` back a selection it had, new art included, through the selection
+    /// filters as they are now: guides locked since, hidden or locked slices and art on a locked
+    /// artboard that is not new art are left out.
+    pub fn restore_selection(&mut self, uid: u64, selection: Selection) -> Result<()> {
+        let st = self.document_mut(uid).ok_or(EngineError::NoDocument)?;
+        st.selection_record = None;
+        st.selection = selection;
+        self.select_in_document(uid, |_, _| {})
+    }
+
     /// Apply the selection filters and update the editing state of document `uid`.
     fn select_document_unwatched(&mut self, uid: u64, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
         let menu = self.menu.clone();

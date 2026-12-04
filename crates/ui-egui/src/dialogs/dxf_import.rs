@@ -1036,9 +1036,9 @@ mod tests {
             finish_conversions(&mut app);
             set(&app, "layout", json!("No such layout"));
             let _ = host::confirm(&mut app, KIND);
-            app.run("select.set", json!({ "ids": [replaced.0] })).unwrap();
+            app.run("select.set", json!({ "ids": [selected_since.0] })).unwrap();
             placed(&mut app);
-            assert_eq!(app.session.doc().unwrap().selection.objects, vec![replaced], "the selection made since OK is kept");
+            assert_eq!(app.session.doc().unwrap().selection.objects, vec![selected_since], "the selection made since OK is kept");
             host::cancel(&app, KIND);
             // Selecting the replacement target again after OK keeps that selection on failure.
             crate::place::run_for_user(&mut app, &json!({ "path": plan, "replace": true })).unwrap();

@@ -2060,3 +2060,40 @@ fn cancelling_a_place_places_nothing() {
     assert_eq!(names(&app), initial_names, "no document nodes mutated or added");
     assert_eq!(app.session.doc().unwrap().history.undo.len(), 0, "no undo step added");
 }
+
+/// The selection a failed Replace gives back, after the object it swaps was selected in its place.
+fn swapped_out(app: &mut VectorcraftApp, other: NodeId) -> Reselect {
+    let user = app.session.doc().unwrap().selection.clone();
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    let st = app.session.doc().unwrap();
+    Reselect { doc: st.uid, revision: st.revision, user }
+}
+
+#[test]
+fn a_restored_selection_leaves_out_guides_locked_since() {
+    let mut app = app(false);
+    let other = NodeId(app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.guides.len(), 1, "the ruler guide is selected");
+    let mut back = swapped_out(&mut app, other);
+    app.run("view.guides.lock", json!({"locked": true})).unwrap();
+    back.revision = app.session.doc().unwrap().revision;
+    reselect(&mut app, &back);
+    assert!(app.session.doc().unwrap().selection.guides.is_empty(), "the locked guide is not selected again");
+}
+
+#[test]
+fn a_restored_selection_keeps_new_art_on_a_locked_artboard() {
+    let mut app = app(false);
+    app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
+    let mut rect = |x| NodeId(app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let (other, drawn) = (rect(60.0), rect(10.0));
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![drawn], "new art is selected");
+    let back = swapped_out(&mut app, other);
+    reselect(&mut app, &back);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects, vec![drawn], "the new art is selected again");
+    assert!(st.selection.new_art.contains(&drawn), "it is still new art");
+}

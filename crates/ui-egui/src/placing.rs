@@ -593,27 +593,19 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
 }
 
 /// Restore the user's selection while the document's revision is unchanged and its objects still exist.
-/// The selection filters apply, and the current layer and active document stay current.
+/// The whole selection, guides, slices and new art included, goes through the selection filters as
+/// they are now, and the current layer and active document stay current.
 pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
     let Some(st) = app.session.documents().iter().find(|st| st.uid == back.doc) else { return };
     if st.revision != back.revision || !back.user.objects.iter().all(|id| st.doc.node(*id).is_some()) {
         return;
     }
     let layer = st.active_layer;
-    let r = if app.session.active().is_some_and(|st| st.uid == back.doc) {
-        let ids: Vec<u64> = back.user.objects.iter().map(|id| id.0).collect();
-        app.session.execute("select.set", &json!({ "ids": ids })).map(|_| ())
-    } else {
-        app.session.select_in_document(back.doc, |_, sel| sel.set(back.user.objects.iter().copied()))
-    };
-    if let Err(e) = r {
+    if let Err(e) = app.session.restore_selection(back.doc, back.user.clone()) {
         app.status(e.to_string());
         return;
     }
     if let Some(st) = app.session.document_mut(back.doc) {
-        if st.selection.objects == back.user.objects {
-            st.selection = back.user.clone();
-        }
         st.active_layer = layer;
     }
 }
