@@ -9639,7 +9639,8 @@ origin), when `t` is not from 0 to 1, when `id` is a guide, and when the path, s
 `view.curvatureComb` (View › Show Curvature Comb, or Hide Curvature Comb while it is on) turns on the curvature comb
 of the selected paths, and of each path in a selected compound path, while edges show. Each segment gets 16 evenly
 spaced teeth along the normal, on the outer side of the bend, each as long as the curvature at that point, and a line
-joins the teeth's tips, in the path's layer color. A straight segment has teeth of no length, and a point of a curve
+joins the teeth's tips, in the path's layer color. The line starts again where the path turns back on itself at a
+cusp, a straight segment included. A straight segment has teeth of no length, and a point of a curve
 where it has no direction (a handle on its anchor) has no tooth. The length is VectorCraft's own value: a bend with a
 radius of 100 screen points draws 20-point teeth at any zoom. The comb draws about 20,000 teeth at most, shared among
 the selected paths by their number of segments: a larger selection gets 2 teeth per segment, then teeth on every k-th
