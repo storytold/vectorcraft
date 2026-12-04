@@ -404,7 +404,7 @@ impl Writer<'_> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible);
         }
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint {
+        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
             return None;
         }
         let ops = self.color_ops(&st.paint, true);
@@ -1077,6 +1077,16 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
         let below = ap.items.iter().take(ci).filter(|i| !i.paint().is_none()).count();
         ap.items.retain(|i| !i.paint().is_none());
         ap.contents_index = (below > 0).then_some(below);
+        // The writer shortens repeated dash lists without changing their painted period.
+        // Compare those representations equally so a linked style can stay live.
+        for i in &mut ap.items {
+            if let AppearanceItem::Stroke(st) = i
+                && let Some(d) = st.dash.as_mut().filter(|d| d.is_dashed())
+                && let Some(pattern) = ai_ops::dash_pattern(&d.pattern)
+            {
+                d.pattern = pattern.to_vec();
+            }
+        }
         for e in ap.effects.iter_mut().chain(ap.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut())) {
             e.params = normalized_params(e);
         }

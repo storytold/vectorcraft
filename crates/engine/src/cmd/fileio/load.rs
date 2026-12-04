@@ -47,12 +47,12 @@ impl Loaded {
     /// PDF, an EPS or `.ai` without ruler units, a raster image, a metafile, an Affinity file or
     /// what an importer plug-in reads, as the reference app opens such files (#5820). A native
     /// document (also one that an SVG, PDF, `.ai` or EPS file carries, `restored`), an SVG (the
-    /// units of its root's size, pixels when it gives none), a DXF drawing (the unit it was read
-    /// in) and a `.ai` or EPS with ruler units keep theirs. Only the units the document shows
+    /// units of its root's size, pixels when it gives none), a DXF or DWG drawing (the unit it was
+    /// read in) and a `.ai` or EPS with ruler units keep theirs. Only the units the document shows
     /// change, not its art.
     pub(crate) fn with_unit_prefs(mut self, prefs: &Prefs) -> Self {
         let records_units =
-            self.restored || self.doc.units_from_file || matches!(self.format.id, "vectorcraft" | "template" | "svg" | "svgz" | "dxf");
+            self.restored || self.doc.units_from_file || matches!(self.format.id, "vectorcraft" | "template" | "svg" | "svgz" | "dxf" | "dwg");
         if !records_units {
             self.doc.units = crate::units::pref_unit(&prefs.units_general);
         }
@@ -124,6 +124,9 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     }
     if vectorcraft_cad::is_dxf(bytes) {
         return format("dxf");
+    }
+    if vectorcraft_cad::is_dwg(bytes) {
+        return format("dwg");
     }
     if let Some(kind) = vectorcraft_metafile::sniff(bytes) {
         return format(kind.id());
@@ -560,7 +563,8 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             }
             read
         }
-        "dxf" => {
+        // A DWG drawing is read as the DXF craft-dwg converts it to.
+        "dxf" | "dwg" => {
             let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf)?;
             (doc, warnings, false)
         }
@@ -1060,7 +1064,8 @@ fn open_loaded(
     st.import_losses = losses;
     st.links_from = read_from;
     let opened = &s.documents()[index];
-    let (title, file_info_title) = (opened.title(), opened.doc.info_title().to_string());
+    let (title, file_info_title, uid) = (opened.title(), opened.doc.info_title().to_string(), opened.uid);
+    s.note_plugin_event(vectorcraft_plugins::Event::DocumentOpened, uid);
     Ok(super::merge(
         json!({ "index": index, "title": title, "fileInfoTitle": file_info_title, "format": format.id, "warnings": warnings, "restored": restored }),
         links.to_json(),
@@ -1157,6 +1162,20 @@ pub(crate) fn size_note(bytes: &[u8]) -> Option<String> {
     let Some(drawn) = vectorcraft_render::reduced_size(bytes) else { return Some(note) };
     let (w, h) = vectorcraft_doc::header_size(bytes)?;
     (drawn != (w, h)).then(|| format!("an image of {w} × {h} pixels is shown at reduced size"))
+}
+
+/// Whether `bytes` start as a file in a format [`raster_image`] reads, whether or not the rest of
+/// it can be decoded.
+pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
+    super::pcraftread::is_pcraft(bytes)
+        || psdread::is_psd(bytes)
+        || jxlread::is_jxl(bytes)
+        || super::jp2read::is_jpeg2000(bytes)
+        || super::heifread::is_heif(bytes)
+        || super::pxrread::is_pxr(bytes)
+        || craft_image_codecs::detect(bytes).is_some()
+        || super::tgaread::is_targa(bytes)
+        || super::pcxread::is_pcx(bytes)
 }
 
 /// Decode an image's header (and, for formats stored as PNG, its pixels). CMYK TIFFs are kept as
@@ -1335,6 +1354,18 @@ pub(super) fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, 
         None => png,
     };
     stored(png, "image/png", size, ppi)
+}
+
+/// Decoded pixels `img` stored as a PNG, without a resolution or an ICC profile. An image whose
+/// pixels as RGBA need more than [`MAX_RASTER_ALLOC`] is refused as too large to draw.
+pub(crate) fn pixels_png(img: &image::DynamicImage) -> Result<RasterImage> {
+    let (w, h) = (img.width(), img.height());
+    if u64::from(w) * u64::from(h) * 4 > MAX_RASTER_ALLOC {
+        return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
+    }
+    let mut png = Vec::new();
+    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).map_err(err)?;
+    stored(png, "image/png", (w, h), None)
 }
 
 /// Effect › Distort › Glass › Load Texture…: encoded image `bytes`, in any format [`raster_image`]

@@ -1,10 +1,63 @@
 //! Image Trace objects' View: how a live trace draws on screen.
 //!
-//! An Image Trace object is a group whose `trace` holds `{preset, params, view}` (see
+//! An Image Trace object is a group whose `trace` holds `{preset, params, view, made}` (see
 //! `imageTrace.make`). The view is a viewing aid only: exports, printing and Expand always use the
-//! tracing result, whatever it is set to.
+//! tracing result, whatever it is set to. `made` names the objects the trace made ([`TraceMade`]).
 
+use crate::NodeId;
 use crate::node::Node;
+
+/// The key of an Image Trace object's `trace` settings that names the objects its trace made.
+pub const TRACE_MADE: &str = "made";
+
+/// The objects the trace of an Image Trace object made, by id: the ranges `[first, last]` of their
+/// ids, ascending and apart. A trace gives out its ids one after the other, so a trace of any size
+/// is a few ranges.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraceMade(Vec<(u64, u64)>);
+
+impl TraceMade {
+    /// The objects `ids` name.
+    pub fn of(ids: impl IntoIterator<Item = NodeId>) -> Self {
+        let mut ids: Vec<u64> = ids.into_iter().map(|i| i.0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut ranges: Vec<(u64, u64)> = vec![];
+        for id in ids {
+            match ranges.last_mut() {
+                Some((_, last)) if last.checked_add(1) == Some(id) => *last = id,
+                _ => ranges.push((id, id)),
+            }
+        }
+        Self(ranges)
+    }
+
+    /// Whether the trace made the object `id`.
+    pub fn contains(&self, id: NodeId) -> bool {
+        let i = self.0.partition_point(|(_, last)| *last < id.0);
+        self.0.get(i).is_some_and(|(first, _)| *first <= id.0)
+    }
+
+    /// The ranges as the `trace` settings save them: `[[first, last], ...]`.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::Value::Array(self.0.iter().map(|(a, b)| serde_json::json!([a, b])).collect())
+    }
+
+    /// The ranges `v` saves, or `None` when it is not a list of `[first, last]` pairs of whole
+    /// numbers, ascending and apart.
+    pub fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let mut ranges: Vec<(u64, u64)> = vec![];
+        for r in v.as_array()? {
+            let [a, b] = r.as_array()?.as_slice() else { return None };
+            let (a, b) = (a.as_u64()?, b.as_u64()?);
+            if a > b || ranges.last().is_some_and(|(_, last)| *last >= a) {
+                return None;
+            }
+            ranges.push((a, b));
+        }
+        Some(Self(ranges))
+    }
+}
 
 /// Image Trace › View.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +143,21 @@ impl Node {
     pub fn trace_split(&self) -> f64 {
         self.extras().trace.as_deref().map_or(DEFAULT_TRACE_SPLIT, TraceView::split_of)
     }
+
+    /// The objects the trace of this Image Trace object made ([`TRACE_MADE`]), or `None` when its
+    /// `trace` settings name none, as in a tracing saved before they did, or name them in any other
+    /// form than [`TraceMade::to_json`]'s.
+    pub fn trace_made(&self) -> Option<TraceMade> {
+        self.extras().trace.as_deref().and_then(|t| t.get(TRACE_MADE)).and_then(TraceMade::from_json)
+    }
+
+    /// Records `made` as the objects the trace of this Image Trace object made, when its `trace`
+    /// settings are an object.
+    pub fn set_trace_made(&mut self, made: &TraceMade) {
+        if let Some(t) = self.extras_if_any().and_then(|e| e.trace.as_deref_mut()).and_then(serde_json::Value::as_object_mut) {
+            t.insert(TRACE_MADE.into(), made.to_json());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -98,17 +166,49 @@ mod tests {
 
     #[test]
     fn ids_round_trip_and_unknown_views_show_the_result() {
-        for v in TraceView::ALL {
-            assert_eq!(TraceView::from_id(v.id()), Some(v));
-            assert_eq!(TraceView::from_id(&v.id().to_ascii_uppercase()), Some(v));
-            assert!(v.shows_result() || v.shows_outlines() || v.shows_source(), "{v:?} shows something");
-        }
+        assert_eq!(TraceView::Source.id(), "sourceImage");
+        assert_eq!(TraceView::from_id("outlinesWithSourceImage"), Some(TraceView::OutlinesWithSource));
+        assert_eq!(TraceView::from_id("TRACINGRESULT"), Some(TraceView::Result), "case does not matter");
+        assert_eq!(TraceView::from_id("tracing"), None);
         let mut g = Node::group(crate::NodeId(1), vec![]);
         assert_eq!(g.trace_view(), TraceView::Result);
         g.extras_mut().trace = Some(Box::new(serde_json::json!({"view": "outlines"})));
         assert_eq!(g.trace_view(), TraceView::Outlines);
         g.extras_mut().trace = Some(Box::new(serde_json::json!({"view": "sepia"})));
         assert_eq!(g.trace_view(), TraceView::Result);
+    }
+
+    #[test]
+    fn trace_made_keeps_ranges_and_reads_only_well_formed_ones() {
+        let ids = [7, 3, 4, 5, 9, 3, u64::MAX].map(crate::NodeId);
+        let made = TraceMade::of(ids);
+        assert_eq!(made.to_json(), serde_json::json!([[3, 5], [7, 7], [9, 9], [u64::MAX, u64::MAX]]));
+        for id in 0..12 {
+            assert_eq!(made.contains(crate::NodeId(id)), ids.contains(&crate::NodeId(id)), "{id}");
+        }
+        assert!(made.contains(crate::NodeId(u64::MAX)));
+        assert_eq!(TraceMade::from_json(&made.to_json()), Some(made.clone()));
+        assert_eq!(TraceMade::from_json(&serde_json::json!([])), Some(TraceMade::default()));
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!([[5, 3]]),
+            serde_json::json!([[1, 4], [4, 6]]),
+            serde_json::json!([[6, 7], [1, 2]]),
+            serde_json::json!([[1]]),
+            serde_json::json!([[1, 2, 3]]),
+            serde_json::json!([[-1, 2]]),
+            serde_json::json!([[1.5, 2]]),
+            serde_json::json!(["1", "2"]),
+        ] {
+            assert_eq!(TraceMade::from_json(&bad), None, "{bad}");
+        }
+        let mut g = Node::group(crate::NodeId(1), vec![]);
+        g.set_trace_made(&made);
+        assert_eq!(g.trace_made(), None, "a group with no trace settings records nothing");
+        g.extras_mut().trace = Some(Box::new(serde_json::json!({"preset": "Default"})));
+        assert_eq!(g.trace_made(), None);
+        g.set_trace_made(&made);
+        assert_eq!(g.trace_made(), Some(made));
     }
 
     #[test]

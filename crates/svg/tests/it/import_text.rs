@@ -226,7 +226,10 @@ fn a_use_of_a_text_passes_its_properties_on_to_the_text() {
 #[test]
 fn a_use_inside_the_text_it_shows_opens() {
     let d = open(r##"<text id="t" y="50" font-size="20">HI<use href="#t" font-size="100"/><tspan><use href="#t"/></tspan></text>"##);
-    assert!(texts(&d).iter().all(|t| close(t.first_style().size, 20.0, 1e-9)), "{:?}", texts(&d));
+    let t = texts(&d);
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert_eq!(t[0].plain_text(), "HI");
+    assert!(close(t[0].first_style().size, 20.0, 1e-9), "{t:?}");
 }
 
 /// Past 1 MiB of text built for `<use>` elements, the rest show their text with its own properties.
@@ -1123,6 +1126,25 @@ fn weights_spacing_and_decoration() {
     assert_eq!(style('a').kerning, None);
 }
 
+/// Font-size keywords scale `medium` (12), `larger` and `smaller` scale the parent's size by 1.2,
+/// and `bolder` and `lighter` step from the parent's weight as CSS's relative-weight table says.
+#[test]
+fn font_size_keywords_and_relative_weights_follow_the_parent() {
+    let d = open(
+        r#"<text y="20">a<tspan font-size="x-large">b</tspan><tspan font-size="10">c<tspan font-size="larger">d</tspan><tspan font-size="smaller">e</tspan></tspan><tspan font-weight="500">f<tspan font-weight="bolder">g</tspan></tspan><tspan font-weight="600">h<tspan font-weight="bolder">i</tspan></tspan><tspan font-weight="700">j<tspan font-weight="lighter">k</tspan></tspan><tspan font-weight="900">l<tspan font-weight="lighter">m</tspan></tspan></text>"#,
+    );
+    let t = only_text(&d);
+    let style = |c: char| t.runs.iter().find(|r| r.text.contains(c)).unwrap().style.clone();
+    let size = |c: char| style(c).size;
+    assert!(close(size('b'), 18.0, 1e-9), "x-large is 3/2 of medium: {}", size('b'));
+    assert!(close(size('d'), 12.0, 1e-9), "larger than 10: {}", size('d'));
+    assert!(close(size('e'), 10.0 / 1.2, 1e-9), "smaller than 10: {}", size('e'));
+    assert_eq!(style('g').font_style, "Bold", "bolder than 500 is 700");
+    assert_eq!(style('i').font_style, "Black", "bolder than 600 is 900");
+    assert_eq!(style('k').font_style, "Regular", "lighter than 700 is 400");
+    assert_eq!(style('m').font_style, "Bold", "lighter than 900 is 700");
+}
+
 /// `font-variation-settings` becomes the characters' Variable Font settings, inherited as CSS
 /// inherits it; `normal` and `initial` set none, and `unset` and a value CSS ignores leave the
 /// inherited settings.
@@ -1232,6 +1254,7 @@ fn vertical_writing_mode_runs_down_a_path() {
     let b = path.bounds().unwrap();
     assert!(close(b.x0, b.x1, 1e-9) && close(b.y0, 20.0, 1e-9) && b.height() > 20.0, "{b:?}");
     let o = glyph_origins(t);
+    assert_eq!(o.len(), 4, "{o:?}");
     assert!(o.windows(2).all(|w| w[1].y > w[0].y), "glyphs step down: {o:?}");
     // The em box is centred on the column.
     let lay = layout(FontDb::global(), t);
