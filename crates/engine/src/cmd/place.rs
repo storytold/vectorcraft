@@ -841,6 +841,15 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
         Some(read) => read,
         None => prepare(s, p)?.read()?,
     };
+    let image = match read.loaded.art {
+        Art::Image(..) => read.loaded.link.is_some(),
+        Art::Dcs(_) => true,
+        _ => false,
+    };
+    if s.image_only.get().is_some() && !image {
+        s.image_only.set(Some(false));
+        return Err(bad(PLACE, "the file is not an image"));
+    }
     apply(s, read)
 }
 

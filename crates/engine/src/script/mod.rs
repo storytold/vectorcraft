@@ -48,6 +48,11 @@
 //! that holds the run's host only while the run goes on. An error, a limit or a stop puts the
 //! documents back and keeps the engine's globals; an internal error drops the engine.
 //!
+//! A run in a named engine can show ScriptUI palettes ([`palettes`]), which stay open after it and
+//! whose events run as runs of their own in that engine, one at a time once no run is going. A run
+//! of that engine whose own code calls `update()` handles the waiting events inside the run
+//! instead. A palette closes with its engine.
+//!
 //! `Document.print` to a printer prepares its job in memory; the session holds the jobs of a run
 //! only after the run's changes are kept, for the frontend to send once the person approves them
 //! ([`printing`]).
@@ -58,10 +63,12 @@ pub mod dialogs;
 pub mod dollar;
 pub mod dom;
 pub mod include;
+pub mod palettes;
 pub mod printing;
 pub mod scriptui;
 
 pub use dialogs::{DialogAnswer, DialogKind, ScriptDialog};
+pub use palettes::{ScriptPalette, Waiting};
 pub use scriptui::{ScriptUiDialog, UiEvent, UiKind, UiValue};
 
 use std::cell::{Cell, RefCell};
@@ -111,6 +118,9 @@ pub const MAX_LOG_LINES: usize = 10_000;
 pub const MAX_LOG_BYTES: usize = 4 << 20;
 /// The most bytes of `args` given to one run, as JSON.
 pub const MAX_ARGS_BYTES: usize = 1 << 20;
+/// The shortest run time between two ScriptUI `update()` calls that each end the slice, so the app
+/// draws the window (VectorCraft's own value, about one frame).
+const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 /// The `vc.run` calls one slice makes before the interface draws again.
 const SLICE_HOST_CALLS: u32 = 256;
 /// The bytes that may cross between a script and the host in one run.
@@ -848,6 +858,8 @@ struct Host {
     started: Option<std::time::Instant>,
     /// The time since [`Host::started`] at which a `$.sleep` ends.
     wake_at: Cell<Option<std::time::Duration>>,
+    /// The time since [`Host::started`] at which a ScriptUI `update()` last ended the slice.
+    drawn_at: Cell<Option<std::time::Duration>>,
     /// Set while a host function runs where the run can stop at the call ([`Realm::wait_flag`]).
     can_wait: Rc<Cell<bool>>,
     /// What the last `#strict` line of the file `$.evalFile` last gave set (`None` without one).
@@ -856,10 +868,24 @@ struct Host {
     dollar: dollar::RunState,
     /// The run's `args`, which `vc.args` gives, and their size as `vc.args` charges it.
     args: RefCell<(Data, u64)>,
+    /// The named engine the run is in; `None` for a new realm.
+    engine: Option<String>,
+    /// The script file the run was read from; `None` for a script given as text.
+    file: Option<String>,
+    /// For the run of a palette's handler, the palette's id and the event, until the palette takes
+    /// it ([`palettes`]).
+    palette_event: RefCell<Option<palettes::Queued>>,
     /// The run's state of the script object model (`app`).
     dom: dom::State,
+    /// While a slice runs: the documents the interface has open ([`World::docs`] of the run's
+    /// job), which a capture must not write over either. Empty between slices.
+    interface_docs: RefCell<Vec<DocState>>,
     /// The actions `app.doScript` can play.
     actions: Vec<actions::Playable>,
+    /// While a palette's `update()` gives a waiting event to its palette, the actions of the run
+    /// that showed that palette, which `app.doScript` plays in place of [`Host::actions`]. A
+    /// palette's `paletteTake` sets them and its `palettePending` clears them.
+    palette_actions: RefCell<Option<Vec<actions::Playable>>>,
     /// The index of each open document's active artboard as the run starts, by document uid. The
     /// view keeps that index while the run goes on, so the steps `app.doScript` plays act on it.
     active_artboards: Vec<(u64, usize)>,
@@ -1093,6 +1119,24 @@ impl Host {
             self.pause.set(true);
         }
         Ok(())
+    }
+
+    /// A palette's `update()` in the script's own code: in the app, ends the slice so the palette is
+    /// drawn as the script left it, at most once per [`UPDATE_INTERVAL`] of the run's time. →
+    /// whether it does, and the palette's controls are to be given now. Without a clock (the web
+    /// build), and in a run with nobody to draw for, the palette is drawn when the slice or the run
+    /// ends for another reason.
+    fn update_drawn(&self) -> bool {
+        if !self.framed {
+            return false;
+        }
+        let Some(now) = self.elapsed() else { return false };
+        if self.drawn_at.get().is_some_and(|t| now.saturating_sub(t) < UPDATE_INTERVAL) {
+            return false;
+        }
+        self.drawn_at.set(Some(now));
+        self.pause.set(true);
+        true
     }
 
     /// The time left of a `$.sleep`, or none when the run is not asleep.
@@ -1374,7 +1418,10 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
     // the open documents; it also reads the files the documents open when the run began link to, as the
     // person left them. A document a script's command opened gives it no file.
     let documents = s.docs.iter().filter_map(|d| d.as_person_left().and_then(|(_, path, _)| path.map(str::to_string))).collect();
-    let gate = host.disk.borrow().gate(documents, host.linked());
+    // The linked files are fixed at the run's first step, also when that step is an exact open that gets none.
+    let linked = host.linked();
+    let linked = if id == "document.open" && host.disk.borrow().exact { Default::default() } else { linked };
+    let gate = host.disk.borrow().gate(documents, linked);
     let was: Vec<(u64, RunDoc)> = s.docs.iter().map(|d| (d.uid, (d.doc.clone(), d.path.clone(), d.links_from.clone()))).collect();
     let r = crate::file_access::with_script_gate(gate, || s.execute(id, params));
     // What the command opened, changed or gave another file is not as the person left it.
@@ -1513,8 +1560,10 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     dom::after_command(host, before);
     // Style objects follow only a command that is kept.
     if crossed.is_ok() {
-        dom::see_points(host);
+        // The command stays kept when the look at its changes passes a limit, which ends the run.
+        let seen = dom::see_points(host);
         dom::after_kept_command(host);
+        seen?;
     } else {
         session.borrow_mut().script_style_trail = StyleTrail::default();
     }
@@ -1969,6 +2018,7 @@ impl Session {
         match gone {
             Some(engine) => {
                 drop(engine);
+                self.keep_engines_palettes();
                 Ok(())
             }
             None => Err(EngineError::Other(format!("there is no script engine named {name:?}"))),
@@ -2256,6 +2306,7 @@ impl Session {
             lost
         });
         drop(lost);
+        self.keep_engines_palettes();
         // The job's working copy went with it, with the documents the run opened.
         self.plugin_events_script_ended(false);
         raise_ids(self);
@@ -2277,6 +2328,10 @@ impl Session {
     /// A script can't start while a document holds a drag in progress or an undo group, which its
     /// one undo step could not take in.
     fn settle_for_script(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if SETTLE_FAILS.with(Cell::get) {
+            return Err(EngineError::Other("the open edit could not be settled".into()));
+        }
         self.finish_tool_edit_later()?;
         if self.active().is_some() {
             cmd::settle_interaction(self)?;
@@ -2289,6 +2344,7 @@ impl Session {
 
     /// Begins a run of `request`. → the run's name.
     pub(crate) fn script_start(&mut self, request: Request) -> Result<String> {
+        let palette_event = self.script_palettes.starting.take();
         self.settle_for_script()?;
         // In a build where a fault ends the program, every unsaved document has a copy first.
         if self.script_copy_first && self.docs.iter().any(DocState::is_dirty) && cmd::recovery::save_copies(self).is_err() {
@@ -2410,6 +2466,7 @@ impl Session {
                     script: request.file.clone(),
                     // The text with its included files, so a changed included file asks again.
                     source: expanded.as_ref().map_or_else(|_| request.source.clone(), |e| e.source.clone()),
+                    own: palette_event.as_ref().and_then(|q| q.grants.clone()),
                     data_dir: self.script_data_dir.clone(),
                     engine_code: kept_maps.as_ref().map_or_else(Default::default, |m| {
                         let m = m.borrow();
@@ -2427,12 +2484,18 @@ impl Session {
             kept_maps,
             started: clock(),
             wake_at: Cell::new(None),
+            drawn_at: Cell::new(None),
             can_wait: realm.wait_flag(),
             eval_strict: Cell::new(None),
             dollar: dollar::RunState::new(&request.locale),
             args: RefCell::new((Data::Undefined, 0)),
+            engine: engine.clone(),
+            file: request.file.clone(),
+            palette_event: RefCell::new(palette_event),
             dom: dom::State::new(self.documents(), heap_bytes),
+            interface_docs: RefCell::new(Vec::new()),
             actions: request.actions,
+            palette_actions: RefCell::new(None),
             active_artboards: self.docs.iter().map(|d| (d.uid, dom::active_artboard(d))).collect(),
             artboard_picks,
             run_docs: RefCell::new(
@@ -2509,6 +2572,7 @@ impl Session {
             // error drops a kept one.
             let keep = !fresh && e.kind != RunErrorKind::Internal;
             self.return_engine(engine.as_deref(), &link, keep.then_some(realm));
+            self.keep_engines_palettes();
             let mut report = failure_report(&name, &e, file.as_deref(), &host, 0, 0);
             close_run(self, &host, &mut report, ending(&e.kind));
             let message = failure_text(&report);
@@ -2657,6 +2721,7 @@ impl Session {
         let mut report = failure_report(&job.name, &e, file.as_deref(), &job.host, fuel_left, job.realm.limits().fuel.saturating_sub(fuel_left));
         close_run(self, &job.host, &mut report, ending(&e.kind));
         self.end_job(job, e.kind == RunErrorKind::Internal);
+        self.keep_engines_palettes();
         self.plugin_events_script_ended(false);
         raise_ids(self);
         self.script_stop.clear();
@@ -2803,7 +2868,7 @@ impl Session {
     }
 }
 
-const OPEN_EDIT: &str = "a drag or an undo group is open; finish it before running a script";
+pub(crate) const OPEN_EDIT: &str = "a drag or an undo group is open; finish it before running a script";
 const INVALID_RESULT: &str = "the script left a document that cannot be kept";
 const UNWRITTEN_FILES: &str = "Error: the script left open files that could not be written";
 const JOB_GONE: &str = "the script's run is no longer available";
@@ -2988,6 +3053,8 @@ fn failure_frame(report: &Value) -> (String, String) {
 fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result::Result<Progress, RunError>, String> {
     let depth = std::mem::replace(&mut s.depth, 0);
     job.world.swap(s);
+    // The interface's documents are the host's to read during the slice, and the job's again after.
+    std::mem::swap(&mut job.world.docs, &mut *job.host.interface_docs.borrow_mut());
     // The run's front document draws and converts through its own profiles, and the interface's
     // again after the slice.
     s.sync_front_profiles();
@@ -2996,6 +3063,7 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     std::mem::swap(s, &mut *cell.borrow_mut());
     let scope = job.scope.clone();
     let realm = &mut job.realm;
+    let named = job.engine.is_some();
     let host = &job.host;
     let started = clock();
     let r = scope.run(|| {
@@ -3006,12 +3074,34 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
             }
             // Point changes that still wait in the object model are written when the script ends. Between
             // slices the run's documents are put aside, so they can wait across slices.
-            realm.advance(SLICE_FUEL).and_then(|progress| {
+            let progress = realm.advance(SLICE_FUEL).and_then(|progress| {
                 if matches!(progress, Progress::Done(_)) {
                     dom::flush(host).map_err(end_flush_error)?;
                 }
                 Ok(progress)
-            })
+            });
+            // A limit that ends a palette's handler which `update()` took leaves the handler's
+            // actions in place of the run's: once the run ends, the refresh's getters play the
+            // run's own.
+            if !matches!(progress, Ok(Progress::Paused)) {
+                *host.palette_actions.borrow_mut() = None;
+            }
+            match progress {
+                // The palettes of a named engine show the controls as the run left them. A getter
+                // the refresh reads may change points, which are written before the run ends.
+                Ok(Progress::Done(v)) if named => realm.refresh_script_ui().and_then(|()| {
+                    dom::flush(host).map_err(end_flush_error)?;
+                    Ok(Progress::Done(v))
+                }),
+                // A failed run keeps its globals, so its palettes show what it left too; a refresh
+                // that fails as well (the fuel is spent, a stop) leaves them as they were, and the
+                // run's error keeps its place.
+                Err(e) if named && e.kind != RunErrorKind::Internal => {
+                    realm.refresh_script_ui_after_error();
+                    Err(e)
+                }
+                r => r,
+            }
         })
     });
     if let Some(started) = started {
@@ -3021,6 +3111,7 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     s.script_in_run = false;
     // A panic in a member that opened the fence for one command skips its own reset.
     s.script_unfenced = None;
+    std::mem::swap(&mut job.world.docs, &mut *job.host.interface_docs.borrow_mut());
     job.world.swap(s);
     s.depth = depth;
     s.sync_front_profiles();
@@ -3087,6 +3178,8 @@ thread_local! {
     pub(crate) static TEST_RESULT_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: makes the next slice panic.
     pub(crate) static PANIC_IN_SLICE: Cell<bool> = const { Cell::new(false) };
+    /// Tests: makes settling the open edits before a run fail.
+    pub(crate) static SETTLE_FAILS: Cell<bool> = const { Cell::new(false) };
     /// Tests: makes the next command a member runs past the script fence panic before it runs.
     pub(crate) static PANIC_WHILE_UNFENCED: Cell<bool> = const { Cell::new(false) };
     /// Tests: the objects a run may add in place of [`GROWTH_OBJECTS`].

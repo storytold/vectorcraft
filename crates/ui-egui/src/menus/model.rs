@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use super::labels::holds_plugin_commands;
 use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state_with, why_off};
 use crate::i18n::LangExt as _;
+use crate::icons::ToolIcons;
 use crate::{UiState, VectorcraftApp};
 
 /// The application's name in the application menu and in the layout's own rows.
@@ -91,9 +92,11 @@ pub(crate) fn translate_label(english: &'static str) -> String {
 /// What the menus' rows depend on, cheaply (no allocation): commands run, the active document,
 /// its revision (edits, selection and view changes), history and clipboard, the filter plug-in that ran last, the language,
 /// shortcuts, plug-ins, the Scripts folder's listing, an open file dialog and the fonts (Type › Font lists the loaded fonts
-/// until the installed ones are scanned, then all of them, #5483). `input`, the pass of the last frame with a pointer
-/// button pressed or released or a key pressed ([`last_press`]), changes once for each, which covers what the hash
-/// doesn't list (panels shown, a tool picked). While an
+/// until the installed ones are scanned, then all of them, #5483), the tool, whether the panels show, the open panel
+/// flyout, the dock workspace's identity and revision, the current window and whether a dialog is open or a shortcut
+/// is being recorded. `input`, the pass of the last frame with a click away from the canvas or a key a field or a dialog
+/// took ([`last_press`]), changes once for each, which covers what the hash
+/// doesn't list (a panel's own state, a dialog's fields). While an
 /// interaction is open (for example a move, scale or shape drag, a dialog's or the font menu's
 /// preview, or a typing session), the hash takes the revision the interaction began from in place of the current one,
 /// which each of its previews changes, and changes as it ends. The hash stays the same as a tool's drag begins. An
@@ -125,6 +128,14 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     // Apply Last Filter and Last Filter… are named after the filter that ran last.
     app.last_filters.last_id().hash(&mut h);
     app.file_dialog_open().hash(&mut h);
+    // What a click on the canvas or a key no field takes changes without a command: the tool (a tool's key, a held
+    // Space), the panels shown (Tab), the open panel flyout and the dock workspace's identity and revision (panels
+    // shown, hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard
+    // (a selection tool's press on one), and a dialog opened or closed (Escape, Enter).
+    (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
+    (&app.ui.open_panel, std::sync::Arc::as_ptr(&app.ui.dock_workspace).addr(), app.ui.dock_workspace.revision()).hash(&mut h);
+    app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
+    (app.any_dialog_open(), recording_shortcut(app)).hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
     hash_listed_names(&app.ui, &mut h);
     let fonts = vectorcraft_text::FontDb::global();
@@ -133,7 +144,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let (prefs, v) = (&s.prefs, &app.ui.view);
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
-    (v.live_paint_gaps, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
+    (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
     // The Align To choice: Object › Align's checks and the Distribute buttons with the Artboard tool.
     app.ui.align_to.hash(&mut h);
@@ -215,20 +226,33 @@ fn lay_out(app: &mut VectorcraftApp, target: Target) {
     }
 }
 
-/// The pass number of the last frame with a pointer button pressed or released or a key pressed, the frame `ctx` read
-/// last included: the `input` of [`state_key`]. It stays the same over the frames after that one, so each of them
-/// changes the key once.
+/// The pass number of the last frame with a press that [`pressed_pass`] counts, the frame `ctx` read last included: the
+/// `input` of [`state_key`]. It stays the same over the frames after that one, so each of them changes the key once.
 pub(crate) fn last_press(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
-    if let Some(pass) = pressed_pass(ctx) {
+    if let Some(pass) = pressed_pass(app, ctx) {
         app.menus.pressed = Some(pass);
     }
     app.menus.pressed
 }
 
-/// The frame's pass number when it has a pointer button pressed or released (a click ends at the release) or a key
-/// pressed.
-fn pressed_pass(ctx: &egui::Context) -> Option<u64> {
-    let pressed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::Key { pressed: true, .. })));
+/// The frame's pass number when it has a pointer button pressed or released (a click ends at the release) away from
+/// the canvas, or a key pressed while a text field, a dialog or a panel's control has the keys. A click on the canvas
+/// changes the rows only through the document, the tool or a command, and a key the canvas or the app's shortcuts take
+/// only through those, the panels shown (Tab) or a dialog it opens or closes, which [`rows_key`] reads. While the tool
+/// edits text, a click or a key on the canvas counts too: it moves the caret or the selected range, which the type rows
+/// read.
+fn pressed_pass(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    let editing = app.session.tool_wants_text();
+    let typing = editing || WindowHost::of(ctx).typing() || app.any_dialog_open();
+    let pressed = ctx.input(|i| {
+        let on_canvas = !editing && app.canvas.pressed_at == Some(i.time);
+        let canvas_keys = !typing && app.canvas.keys_at == Some(i.time);
+        i.events.iter().any(|e| match e {
+            egui::Event::PointerButton { .. } => !on_canvas,
+            egui::Event::Key { pressed: true, .. } => !canvas_keys,
+            _ => false,
+        })
+    });
     pressed.then(|| ctx.cumulative_pass_nr())
 }
 
@@ -282,11 +306,12 @@ fn role(title: &str) -> MenuRole {
 }
 
 /// The hash of what the catalog's rows depend on, which moves its generation: `plays` are the
-/// actions' function keys, a row each, and `type_keys` the chords the Type tool's commands take.
-fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_keys: &[(&str, Vec<Binding>)]) -> u64 {
+/// actions' function keys, a row each, `type_keys` the chords the Type tool's commands take and `tools` the set the
+/// tool rows' icons come from.
+fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_keys: &[(&str, Vec<Binding>)], tools: ToolIcons) -> u64 {
     let mut h = DefaultHasher::new();
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), vectorcraft_text::FontDb::global().generation()).hash(&mut h);
-    (listed, plays, type_keys).hash(&mut h);
+    (listed, plays, type_keys, tools).hash(&mut h);
     h.finish()
 }
 
@@ -349,7 +374,8 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
         plays: crate::panels::actions::function_keys(&app.ui.actions),
         refs,
         overrides: app.shortcut_overrides.clone(),
-        generation: generation(&listed, &[], &[]),
+        tools: ToolIcons::of(&app.session.prefs),
+        generation: generation(&listed, &[], &[], ToolIcons::of(&app.session.prefs)),
     };
     let rows = match app.menus.rows.take().filter(|rows| rows.accepted && rows.inputs == inputs) {
         Some(rows) => rows,
@@ -373,13 +399,15 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
 }
 
 /// What the catalog's rows are made from: the editor's entries, the platform, the actions' function keys, the menu
-/// references with their labels, the user's shortcuts, and the language, plug-ins, scripts, fonts and listed names.
+/// references with their labels, the user's shortcuts, the tool icon set, and the language, plug-ins, scripts, fonts
+/// and listed names.
 struct CatalogInputs {
     snapshot: std::sync::Arc<crate::shortcut_editor::Snapshot>,
     platform: craft::keymap::Platform,
     plays: Vec<(String, craft::keymap::Chord)>,
     refs: Vec<(CommandRef, String, bool)>,
     overrides: std::sync::Arc<craft::keymap::Overrides>,
+    tools: ToolIcons,
     generation: u64,
 }
 
@@ -387,7 +415,7 @@ impl PartialEq for CatalogInputs {
     fn eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.snapshot, &other.snapshot)
             && std::sync::Arc::ptr_eq(&self.overrides, &other.overrides)
-            && (self.platform, self.generation) == (other.platform, other.generation)
+            && (self.platform, self.tools, self.generation) == (other.platform, other.tools, other.generation)
             && self.plays == other.plays
             && self.refs == other.refs
     }
@@ -422,9 +450,11 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
         CommandDef::new(play, name.clone(), Scope::app()).with_default(Binding::new(*chord))
     });
     let mut defs: Vec<CommandDef> = plays
-        .chain(crate::keymap::catalog_defs(inputs.platform, &inputs.snapshot).into_iter().map(|d| match crate::panels::command_icon(&d.command.id) {
-            Some(icon) => d.with_icon(icon),
-            None => d,
+        .chain(crate::keymap::catalog_defs(inputs.platform, &inputs.snapshot).into_iter().map(|d| {
+            match crate::panels::command_icon(&d.command.id, inputs.tools) {
+                Some(icon) => d.with_icon(icon),
+                None => d,
+            }
         }))
         .collect();
     let mut known: HashSet<String> = defs.iter().map(|d| d.command.key()).collect();
@@ -443,7 +473,7 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
 fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft::keymap::Chord)], defs: Vec<CommandDef>) -> Option<AppCatalog> {
     let type_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
     let (defs, linked_keys) = without_linked(defs);
-    match AppCatalog::new(defs, generation(listed, plays, &type_keys)) {
+    match AppCatalog::new(defs, generation(listed, plays, &type_keys, ToolIcons::of(&app.session.prefs))) {
         Ok(catalog) => {
             // While a text field has the keys no shortcut runs, as in production; the text-editing chords still edit it,
             // and the Type tool's commands run while it types.
@@ -715,6 +745,30 @@ mod tests {
         let ctx = crate::testing::ui_context();
         refresh(&mut app, &ctx);
         (app, ctx)
+    }
+
+    /// User Interface › Tool Icons switches the icon each tool's row gives the tool rail, its flyouts and the command
+    /// palette: the next refresh makes the rows again with the other set's icons, under a new catalog generation, which
+    /// the palette builds its entries again for.
+    #[test]
+    fn the_tool_icons_preference_switches_the_tool_rows_icons() {
+        let (mut app, ctx) = app_with_document();
+        let icon = |app: &VectorcraftApp, tool: &str| -> Option<String> {
+            let catalog = app.menus.catalog.as_ref().expect("the menus' catalog");
+            catalog.defs().iter().find(|d| d.command.id == format!("tool:{tool}")).and_then(|d| d.icon.as_deref().map(str::to_owned))
+        };
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("tornado"), "Classic is the default");
+        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"));
+        assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"), "a tool whose icon did not change keeps it");
+        let classic = app.menus.catalog_generation();
+        app.run("prefs.set", json!({"key": "uiToolIcons", "value": "current"})).unwrap();
+        refresh(&mut app, &ctx);
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
+        assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"));
+        assert_ne!(app.menus.catalog_generation(), classic, "the catalog's generation moves with the set");
+        app.run("prefs.set", json!({"key": "uiToolIcons", "value": "classic"})).unwrap();
+        refresh(&mut app, &ctx);
+        assert_eq!(icon(&app, "spiral").as_deref(), Some("tornado"));
     }
 
     /// Edits and selection changes give the rows new states and leave the catalog's rows as they were made.

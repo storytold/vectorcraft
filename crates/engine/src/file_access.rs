@@ -151,6 +151,13 @@ impl AutomationRoots {
         Arc::new(Self { read: both(&self.read, &other.read), write: both(&self.write, &other.write) })
     }
 
+    /// Whether these roots grant everything `other` grants: each root of `other` lies inside one of
+    /// these roots of the same kind.
+    pub(crate) fn contains(&self, other: &Self) -> bool {
+        let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
+        within(&self.read, &other.read) && within(&self.write, &other.write)
+    }
+
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
     pub fn describe(&self) -> String {
         let list = |roots: &[Root]| {
@@ -281,6 +288,42 @@ impl ScopeHandle {
     pub fn capture_now() -> Self {
         let scope = resolved(SCOPE.with(|s| s.borrow().clone()), PROCESS.get());
         Self(Some(scope), GATE.with(|g| g.borrow().clone()), GATE_READS_EXEMPT.with(std::cell::Cell::get))
+    }
+
+    /// Whether this scope allows everything `other` allows: its roots are none, or each root of
+    /// `other` lies inside one of its roots of the same kind, and its script gate is none or the
+    /// same gate.
+    fn covers(&self, other: &Self) -> bool {
+        let gate = match (&self.1, &other.1) {
+            (None, _) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(_), None) => false,
+        };
+        gate && self.roots_cover(other)
+    }
+
+    /// Whether this scope's roots are none, or each root of `other` lies inside one of its roots
+    /// of the same kind.
+    fn roots_cover(&self, other: &Self) -> bool {
+        match (self.roots(), other.roots()) {
+            (None, _) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b) || a.contains(&b),
+            (Some(_), None) => false,
+        }
+    }
+
+    /// Whether this scope allows everything the calling thread's scope allows
+    /// ([`ScopeHandle::covers`]) and the calling thread's roots cover this scope's roots too, so
+    /// work run in the calling thread's scope reaches the same files this scope reaches.
+    pub(crate) fn matches_current(&self) -> bool {
+        let current = Self::capture();
+        self.covers(&current) && current.roots_cover(self)
+    }
+
+    /// Whether this scope and `other` allow the same: each covers the other, and reads are exempt
+    /// from the gate in both or in neither.
+    pub fn same(&self, other: &Self) -> bool {
+        self.2 == other.2 && self.covers(other) && other.covers(self)
     }
 
     /// Run `f` in the captured scope.
@@ -510,11 +553,43 @@ pub fn check_write(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A check every write on this thread must pass as well, given the path as written or, at the
+/// moment a checked write commits on Unix, the opened folder's real path with the file's name
+/// ([`with_write_guard`]).
+pub(crate) type WriteGuard = std::rc::Rc<dyn Fn(&Path) -> Result<(), String>>;
+
+thread_local! {
+    static WRITE_GUARD: RefCell<Option<WriteGuard>> = const { RefCell::new(None) };
+}
+
+/// Puts the write guard it replaced back when dropped (also when `f` panics).
+struct RestoreWriteGuard(Option<WriteGuard>);
+
+impl Drop for RestoreWriteGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        WRITE_GUARD.with(|g| *g.borrow_mut() = previous);
+    }
+}
+
+/// Runs `f` with `guard` checked on every write it makes on this thread, again at the moment each
+/// checked write commits, so a destination that is changed after an earlier check is checked as it
+/// is then.
+pub(crate) fn with_write_guard<T>(guard: WriteGuard, f: impl FnOnce() -> T) -> T {
+    let _restore = RestoreWriteGuard(WRITE_GUARD.with(|g| g.replace(Some(guard))));
+    f()
+}
+
+fn check_write_guard(path: &Path) -> Result<(), String> {
+    WRITE_GUARD.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g(path))
+}
+
 /// [`check_write`] without adding `path` to the files a script run reports as written, for a
 /// check made before anything is written.
 pub(crate) fn check_write_unrecorded(path: &str) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
-    check_gate(path, Access::Write)
+    check_gate(path, Access::Write)?;
+    check_write_guard(Path::new(path))
 }
 
 /// [`check_write_unrecorded`] for `real`, the path of a file in a folder whose links have been
@@ -523,12 +598,14 @@ pub(crate) fn check_write_unrecorded(path: &str) -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn check_write_real(real: &Path) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check_real(real, Access::Write))?;
-    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.check_real(real, Access::Write))
+    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.check_real(real, Access::Write))?;
+    check_write_guard(real)
 }
 
-/// Whether a write here is checked: roots are in force, or a script's command runs.
+/// Whether a write here is checked: roots are in force, a script's command runs, or a write guard
+/// is in force ([`with_write_guard`]).
 pub(crate) fn writes_checked() -> bool {
-    current().is_some() || in_script_command()
+    current().is_some() || in_script_command() || WRITE_GUARD.with(|g| g.borrow().is_some())
 }
 
 /// A file's modification time and length; `None` when there is no file at `path`.
@@ -1570,6 +1647,33 @@ mod tests {
         let e = roots.check(&s(base.join("out").join("x.svg:evil")), Access::Write).unwrap_err();
         assert!(e.contains("alternate data streams"), "{e}");
         assert_eq!(roots.check(&s(base.join("out/x.svg")), Access::Write), Ok(()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A checked write to a real path passes a script gate only inside the gate's write folder, and
+    /// only when every gate chained to it passes the path too.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_to_a_real_path_passes_every_chained_gate() {
+        let (base, _) = folders("check-real");
+        let base = std::fs::canonicalize(&base).unwrap();
+        let gate = |dir: &str| ScriptGate {
+            read: ScriptScope::default(),
+            write: ScriptScope::of_folder(&base.join(dir)),
+            documents: vec![],
+            held: vec![],
+            linked: LinkedFiles::default(),
+            also: None,
+        };
+        let (inside, outside) = (base.join("out/new.svg"), base.join("outside/new.svg"));
+        let denied = |p: &Path| Err(format!("Script file access denied: {}", p.display()));
+        assert_eq!(gate("out").check_real(&inside, Access::Write), Ok(()));
+        assert_eq!(gate("out").check_real(&outside, Access::Write), denied(&outside));
+        assert_eq!(with_script_gate(gate("out"), || check_write_real(&inside)), Ok(()), "the running command's gate passes it");
+        assert_eq!(with_script_gate(gate("out"), || check_write_real(&outside)), denied(&outside), "the running command's gate refuses it");
+        let chained = gate("out").followed_by(Arc::new(gate("outside")));
+        assert_eq!(chained.check_real(&inside, Access::Write), denied(&inside), "the chained gate refuses it");
+        assert_eq!(chained.check_real(&outside, Access::Write), denied(&outside), "the first gate refuses it");
         let _ = std::fs::remove_dir_all(base);
     }
 }

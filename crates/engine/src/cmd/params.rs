@@ -525,7 +525,20 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     check_effect_color(id, effect, params)?;
     check_effect_channel(id, effect, params)?;
     check_effect_center(id, effect, params)?;
+    check_effect_halftone_style(id, effect, params)?;
     check_effect_pathfinder(id, effect, params)
+}
+
+/// The `style` in `params` of Vector Halftone (`effect`), as command `id` was given it: a parameter
+/// error unless it names Custom or one of the named styles, in any letter case. `effect.apply` and
+/// `effect.setParams` run this themselves before they edit, as they run [`check_effect_channel`].
+pub(crate) fn check_effect_halftone_style(id: &str, effect: &str, params: &Value) -> Result<()> {
+    use vectorcraft_render::effects::addons::halftone::{HALFTONE, style};
+    let Some(v) = params.get("style") else { return Ok(()) };
+    if effect != HALFTONE || v.as_str().and_then(style).is_some() {
+        return Ok(());
+    }
+    Err(bad(id, "`style` must be one of custom, grid, gridAngle, gridDots, gridDotsAngle"))
 }
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
@@ -1089,6 +1102,9 @@ pub fn check_params(id: &str, params: &Value) -> Result<()> {
 /// `command.batch` or `action.batch` step aren't checked (running it reports that), however deep they go.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else { return Ok(()) };
+    if id == "addon.document.floodFillArtboards" && !params.is_null() && !params.is_object() {
+        return Err(bad(id, "params must be an object or null"));
+    }
     if let ("effect.apply" | "appearance.addEffect", Some(effect), Some(given)) =
         (id, super::effectcmd::requested_effect(params), params.get("params"))
     {
