@@ -204,6 +204,19 @@ fn a_block_function_whose_variable_cannot_be_declared_stays_in_its_block() {
 }
 
 #[test]
+fn block_function_variables_look_up_each_top_level_function_name_once() {
+    // 1,000 top-level functions and 1,000 block functions: each block function's variable is
+    // decided with one lookup in the names gathered once, not by comparing it with every
+    // top-level function.
+    let top = (0..1_000).map(|i| format!("function t{i}() {{ return {i}; }}")).collect::<String>();
+    let blocks = (0..1_000).map(|i| format!("{{ function b{i}() {{ return {i}; }} }}")).collect::<String>();
+    crate::compiler::FUN_DECL_CHECKS.with(|c| c.set(0));
+    assert_eq!(run(&format!("{top}{blocks}t999() + b999()")), JsValue::Number(1_998.0));
+    let checks = crate::compiler::FUN_DECL_CHECKS.with(std::cell::Cell::get);
+    assert_eq!(checks, 2_000, "top-level function names gathered and looked up for 1,000 block functions");
+}
+
+#[test]
 fn a_block_function_in_eval_in_a_default_parameter_leaves_a_parameter_of_its_name_alone() {
     // A parameter between the eval code and its variable environment has the name, so the block
     // function gets no variable (Annex B.3.2.3) and the parameter keeps its value.

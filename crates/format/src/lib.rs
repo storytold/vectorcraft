@@ -275,6 +275,10 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
         d.halftone_radii_to_points();
         d.store_legacy_twist_angles();
     }
+    // Older apps don't know live stars: they get the outline a star draws as a plain path.
+    if version < VERSION {
+        d.live_stars_to_paths();
+    }
     let v1 = if version == 1 {
         let mut v = serde_json::to_value(&d).map_err(encode_err)?;
         legacy::anchors_to_v1(&mut v);
