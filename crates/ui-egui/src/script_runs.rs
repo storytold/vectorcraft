@@ -198,13 +198,23 @@ fn end_round(app: &mut VectorcraftApp) {
         return;
     }
     let mut notes = std::mem::take(&mut app.ui.startup_notes);
+    let mut failures = Vec::new();
     match app.ui.status_notes.take() {
-        Some((status, more)) if status == app.ui.status && more == notes => {}
-        Some((status, more)) if status == app.ui.status && !more.is_empty() => notes.extend(more),
+        Some((status, more)) if status == app.ui.status && more == notes => {
+            failures = std::mem::take(&mut app.ui.script_print_failure_notes);
+        }
+        Some((status, more)) if status == app.ui.status && !more.is_empty() => {
+            failures = std::mem::take(&mut app.ui.script_print_failure_notes);
+            for (_, i) in &mut failures {
+                *i += notes.len();
+            }
+            notes.extend(more);
+        }
         _ if app.ui.status.is_empty() || notes.contains(&app.ui.status) => {}
         _ => notes.push(app.ui.status.clone()),
     }
     show_notes(app, notes);
+    app.ui.script_print_failure_notes = failures;
 }
 
 /// Shows the first of `notes` in the status bar, and keeps them all for its hover, which lists

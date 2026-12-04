@@ -334,7 +334,7 @@ fn corners_of_a_non_square_rectangle_are_alike_circles() {
     assert_spans(&s, id, [8.0; 4]);
 }
 
-/// A selected five-pointed star at (200, 200) of radii 60 and 30: a plain path.
+/// A selected five-pointed live star at (200, 200) of radii 60 and 30.
 fn star(s: &mut Session) -> NodeId {
     NodeId(s.execute("shape.star", &json!({"cx": 200, "cy": 200, "radius1": 60, "radius2": 30})).unwrap()["id"].as_u64().unwrap())
 }
@@ -357,8 +357,8 @@ fn radii<const N: usize>(s: &Session, id: NodeId) -> [f64; N] {
     std::array::from_fn(|k| c.radius(k))
 }
 
-/// #511: a star (a plain path) rounds all ten corners as one step, keeps them editable (a new
-/// radius cuts the outline again rather than the cut path), and is the plain star again at 0.
+/// #511: a live star rounds all ten corners as one step, keeps them editable (a new radius cuts
+/// the outline again rather than the cut path), and is the sharp star again at 0.
 #[test]
 fn a_star_rounds_its_corners_and_keeps_them_live() {
     let (mut s, _) = session();
@@ -370,15 +370,100 @@ fn a_star_rounds_its_corners_and_keeps_them_live() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
     let (path, live) = node_path(&s, id);
     assert_eq!(path.anchor_count(), 20);
-    assert!(matches!(&live, Some(LiveShape::Path { base, .. }) if *base == sharp), "{live:?}");
+    assert!(matches!(&live, Some(l @ LiveShape::Star { points: 5, .. }) if l.polygon_outline() == sharp), "{live:?}");
     assert_eq!(style(&s, id), (Some(4.0), Some(CornerKind::Round), 10));
-    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().kind_label(), "Path");
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().kind_label(), "Star");
     run(&mut s, json!({"radius": 6, "kind": "chamfer"}));
     assert_eq!((node_path(&s, id).0.anchor_count(), style(&s, id)), (20, (Some(6.0), Some(CornerKind::Chamfer), 10)));
     run(&mut s, json!({"radius": 0, "kind": "round"}));
-    assert_eq!(node_path(&s, id), (sharp, None));
+    let (path, live) = node_path(&s, id);
+    assert_eq!(path, sharp);
+    assert!(matches!(&live, Some(LiveShape::Star { radii, kinds, .. }) if radii.is_empty() && kinds.is_empty()), "{live:?}");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(style(&s, id).0, Some(6.0));
+}
+
+/// #4339: a live star takes a new point count and ratio from `object.setLiveShape` in one undo
+/// step each, keeps the corner radius its corners shared, and records nothing when the values
+/// are the ones it has. A count or ratio out of range is an error that changes nothing.
+#[test]
+fn a_live_star_takes_a_new_point_count_and_ratio() {
+    let (mut s, _) = session();
+    let id = star(&mut s);
+    assert_eq!(node_path(&s, id).0.anchor_count(), 10);
+    let undo = s.doc().unwrap().history.undo.len();
+    run(&mut s, json!({"points": 8}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let (path, live) = node_path(&s, id);
+    assert_eq!(path.anchor_count(), 16);
+    assert_eq!(live.as_ref().and_then(LiveShape::star_points), Some(8));
+    // The same count again: no undo step.
+    run(&mut s, json!({"points": 8}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    run(&mut s, json!({"ratio": 0.25}));
+    let (_, live) = node_path(&s, id);
+    assert!(matches!(live, Some(LiveShape::Star { r1, r2, .. }) if r1 == 60.0 && (r2 - 15.0).abs() < 1e-9));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 2);
+    // The shared corner radius spreads to the new corners.
+    run(&mut s, json!({"radius": 3}));
+    run(&mut s, json!({"points": 6}));
+    assert_eq!(style(&s, id), (Some(3.0), Some(CornerKind::Round), 12));
+    for bad in [
+        json!({"points": 1}),
+        json!({"points": 1001}),
+        json!({"points": 5.5}),
+        json!({"ratio": 1.5}),
+        json!({"ratio": -0.1}),
+        json!({"ratio": 0}),
+        json!({"points": 7, "radius": 2}),
+    ] {
+        let before = node_path(&s, id);
+        assert!(s.execute("object.setLiveShape", &bad).is_err(), "{bad}");
+        assert_eq!(node_path(&s, id), before, "{bad}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (path, live) = node_path(&s, id);
+    assert_eq!(path.anchor_count(), 10);
+    assert_eq!(live.as_ref().and_then(LiveShape::star_points), Some(5));
+    // Anchors selected on the old layout are dropped with a new point count.
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 8]], "mode": "set"})).unwrap();
+    run(&mut s, json!({"id": id.0, "points": 3}));
+    assert_eq!(selected_anchors(&s, id), None);
+    // A star whose outer radius is 0 has no ratio to set.
+    let flat = NodeId(s.execute("shape.star", &json!({"cx": 50, "cy": 50, "radius1": 0, "radius2": 10})).unwrap()["id"].as_u64().unwrap());
+    let before = node_path(&s, flat);
+    assert!(s.execute("object.setLiveShape", &json!({"id": flat.0, "ratio": 0.5})).is_err());
+    assert_eq!(node_path(&s, flat), before);
+}
+
+/// A ratio that changes how many anchors a rounded star draws can't come with a radius: the
+/// corners selected before it would no longer name the same corners. A ratio alone still drops
+/// the stale anchor selection.
+#[test]
+fn a_ratio_that_relays_a_rounded_star_is_not_set_with_a_radius() {
+    let (mut s, _) = session();
+    // At this ratio the inner points lie on the lines between the outer ones.
+    let flat = 36f64.to_radians().cos();
+    let id = star(&mut s);
+    run(&mut s, json!({"id": id.0, "radius": 4}));
+    let rounded = node_path(&s, id).0.anchor_count();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    let before = (node_path(&s, id), selected_anchors(&s, id));
+    let err = s.execute("object.setLiveShape", &json!({"id": id.0, "ratio": flat, "radius": 6})).unwrap_err();
+    assert!(err.to_string().contains("`ratio`"), "{err}");
+    assert_eq!((node_path(&s, id), selected_anchors(&s, id)), before);
+    // The same ratio alone lays the anchors out again and drops the selection.
+    run(&mut s, json!({"id": id.0, "ratio": flat}));
+    assert_ne!(node_path(&s, id).0.anchor_count(), rounded);
+    assert_eq!(selected_anchors(&s, id), None);
+    // A ratio that keeps the anchors still goes with a radius.
+    let other = star(&mut s);
+    run(&mut s, json!({"id": other.0, "radius": 4}));
+    run(&mut s, json!({"id": other.0, "ratio": 0.4, "radius": 5}));
+    assert_eq!(style(&s, other).0, Some(5.0));
 }
 
 /// Each corner stops at its own limit: its cut reaches halfway along its shorter side, so a
@@ -389,7 +474,8 @@ fn star_corners_stop_at_their_own_limit() {
     let id = star(&mut s);
     run(&mut s, json!({"radius": 1000}));
     let (path, live) = node_path(&s, id);
-    let Some(LiveShape::Path { base, .. }) = live else { panic!("live corners") };
+    let Some(l @ LiveShape::Star { .. }) = live else { panic!("live corners") };
+    let base = l.polygon_outline();
     // Every cut ends at the middle of a side: each side's two cuts meet there.
     let sp = &base.subpaths[0];
     for (i, a) in sp.anchors.iter().enumerate() {

@@ -29,7 +29,7 @@ pub(super) const KIND: &str = "exportAs";
 /// The built-in formats Export As writes (the native format and `.ai` are Save As's).
 static BUILT_IN: LazyLock<Vec<&'static Format>> =
     LazyLock::new(|| fileio::FORMATS.iter().filter(|f| f.write && !matches!(f.id, "vectorcraft" | "ai")).collect());
-/// Formats listed after them that can't be written (`fileio::unsupported` ids), greyed out.
+/// Formats listed after them that can't be written (`fileio::write_hint` ids), greyed out.
 const UNAVAILABLE: [(&str, &str); 1] = [("dwg", "DWG (use DXF)")];
 
 /// The formats Export As writes: the built-in ones, then those of the installed exporter plug-ins.
@@ -46,7 +46,7 @@ fn from_plugin(f: &Format) -> bool {
 fn unavailable(fields: &DialogFields) -> Option<(&'static str, &'static str)> {
     let id = fields.text("format")?;
     let (_, label) = UNAVAILABLE.iter().find(|u| u.0 == id)?;
-    Some((label, fileio::unsupported(id)?.hint))
+    Some((label, fileio::write_hint(id)?))
 }
 
 /// The chosen format (PNG when the field names none Export As writes).
