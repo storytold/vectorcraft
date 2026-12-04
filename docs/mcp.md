@@ -4245,6 +4245,49 @@ change anything outside the documents: `script.*` except `script.check`, `plugin
 an error. With Data Recovery off for complex documents, a run in the web build does not start while a complex document
 has unsaved changes.
 
+#### Create a numbered grid
+
+Open the drawing, save the code below as `Number Grid.jsx`, then run it with **File › Scripts › Other Script…**.
+Change the first number, count, columns and spacing before running it. Positions and spacing are in document
+points. `left` and `top` set the baseline origin of the first label, and numbers advance across each row.
+Every label stays editable with the Type tool. One Undo removes the entire grid.
+
+```javascript
+var firstNumber = 1;
+var count = 31;
+var columns = 7;
+var left = 36;
+var top = 54;
+var columnSpacing = 42;
+var rowSpacing = 32;
+var size = 16;
+
+if (count < 1 || count > 1000 || count !== Math.floor(count)) {
+    throw new Error("Count must be a whole number from 1 to 1000.");
+}
+if (!isFinite(columns) || columns < 1 || columns !== Math.floor(columns)) {
+    throw new Error("Columns must be a positive whole number.");
+}
+var maxInteger = 9007199254740991;
+var lastNumber = firstNumber + (count - 1);
+if (firstNumber !== Math.floor(firstNumber) ||
+    Math.abs(firstNumber) > maxInteger || Math.abs(lastNumber) > maxInteger) {
+    throw new Error("The first and last label number must be safe integers.");
+}
+
+for (var i = 0; i < count; i++) {
+    vc.run("text.create", {
+        x: left + (i % columns) * columnSpacing,
+        y: top + Math.floor(i / columns) * rowSpacing,
+        text: String(firstNumber + i),
+        size: size
+    });
+}
+```
+
+This example creates up to 1,000 labels in one run. Make more room between larger labels by increasing
+`columnSpacing`.
+
 ### Script engines
 
 A named engine (`#targetengine`) keeps its globals and functions between the runs that name it, until it is dropped
