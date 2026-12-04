@@ -433,13 +433,15 @@ fn a_dwg_worker_with_a_time_limit_exits_when_the_time_is_up() {
         let mut worker = Command::new(crate::bin())
             .args(["--dwg-worker", "--dwg-worker-until", &millis])
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         // Its input stays open, so the worker never gets the whole request.
         let input = worker.stdin.take();
-        let status = worker.wait().unwrap();
+        let out = worker.wait_with_output().unwrap();
         drop(input);
-        assert_eq!(status.code(), Some(1), "{status:?}");
+        assert_eq!(out.status.code(), Some(1), "{:?}", out.status);
+        // It stops without answering, so no partial drawing reaches the caller.
+        assert!(out.stdout.is_empty(), "{} bytes written", out.stdout.len());
     }
 }
