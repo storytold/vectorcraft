@@ -63,6 +63,55 @@ fn a_hovered_pass_looks_up_names_in_proportion_to_the_swatch_count() {
     assert!(large <= 2 * small, "app name lookup work in one pass: {small} with 200 swatches, {large} with 400");
 }
 
+/// The app's name lookup work in one check of a drag of every swatch of [`crowded`]`(n)` from the list, after an edit
+/// of the art: the drag's rows are checked against the new undo step's state and the current one.
+fn lookups_in_a_drag_check(n: usize) -> usize {
+    let mut app = crowded(n);
+    let names: Vec<String> = doc(&app).swatches_iter().map(|s| s.name.clone()).collect();
+    let rows: Vec<&str> = names.iter().map(String::as_str).collect();
+    index_of(&app);
+    index::counts::take();
+    let drag = rows_drag(&app, rows[0], &rows);
+    assert_eq!(index::counts::take().1, 0, "starting a drag builds no index when the panel's index exists");
+    let PanelDrag::Paint { rows: Some(held), .. } = &drag else { panic!("a rows drag") };
+    assert_eq!(dnd::follow(&mut app, held), names, "the drag holds every swatch");
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    index::counts::take();
+    let scans = vectorcraft_doc::swatches::swatch_scans();
+    let kept = dnd::follow(&mut app, held);
+    let (lookups, builds) = index::counts::take();
+    let work = lookups + vectorcraft_doc::swatches::swatch_scans() - scans;
+    assert_eq!(builds, 0, "an edit of the art alone builds no index during the drag check");
+    assert_eq!(kept, names, "an edit of the art keeps every row");
+    work
+}
+
+/// Checking a drag of every swatch from the list, as the panel does on every pass and after every command, does name
+/// lookup work in proportion to the swatch count: twice the swatches, at most twice the work.
+#[test]
+fn a_drag_check_looks_up_names_in_proportion_to_the_swatch_count() {
+    let small = lookups_in_a_drag_check(200);
+    let large = lookups_in_a_drag_check(400);
+    assert!(small > 0, "the check looks names up");
+    assert!(large <= 2 * small, "name lookup work in one drag check: {small} with 200 swatches, {large} with 400");
+}
+
+/// Highlighting a selection looks each selected name up once in the index, however many color groups the document
+/// holds, and lights every selected name.
+#[test]
+fn highlighting_looks_each_selected_name_up_once() {
+    for n in [200, 400] {
+        let app = crowded(n);
+        let sel = selected(&app);
+        let st = app.session.active().unwrap();
+        let index = index_of(&app);
+        index::counts::take();
+        let lit = highlighted(&st.doc, &index, &sel);
+        assert_eq!(index::counts::take().0, sel.len(), "index lookups to highlight {} selected names", sel.len());
+        assert_eq!(lit.len(), sel.len(), "every selected name is lit");
+    }
+}
+
 /// Passes at one revision of the document build no index; after a swatch edit the panel builds one that finds the new
 /// swatch, the passes that follow build none, and an edit of the art alone builds none.
 #[test]

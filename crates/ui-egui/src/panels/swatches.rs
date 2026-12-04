@@ -488,7 +488,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     let revision = (st.uid, st.revision);
     let lit = highlighted(&st.doc, &index, &base);
     let doc = Arc::clone(&st.doc);
-    let start = dnd::DragStart::of(st);
+    let start = dnd::DragStart::of(st, Arc::clone(&index));
     // The row menu, the drop rules and the drag payload read the document, its reverts and the drag start alone, so
     // the browser's rows replay while this version holds.
     let host = start.version(st.revision);

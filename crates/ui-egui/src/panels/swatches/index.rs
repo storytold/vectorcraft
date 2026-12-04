@@ -42,7 +42,7 @@ impl SwatchIndex {
     }
 
     /// Whether the index holds the names of `d`: `d` has the swatch lists the index was built from.
-    fn of(&self, d: &Document) -> bool {
+    pub(super) fn of(&self, d: &Document) -> bool {
         std::ptr::eq(Weak::as_ptr(&self.listed), &*d.swatches) && std::ptr::eq(Weak::as_ptr(&self.grouped), &*d.swatch_groups)
     }
 
