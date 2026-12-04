@@ -19,6 +19,7 @@ use craft::ui::form::{Field, FieldGroup};
 use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::pickers::Select;
+use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::text::NumberField;
 use egui::Ui;
 use serde_json::{Value, json};
@@ -83,7 +84,7 @@ fn spacing_params(mode: &str, steps: f64, distance: f64) -> Value {
 /// The Ramp or Shift slider: `key` of `object.blend.options` as a percentage over `range`. A drag
 /// previews the selected blends and its release records one undo step; a change without a drag,
 /// from the keyboard, records one at once. A value typed into its field and not yet committed is
-/// dropped when the [`EditTarget`] changes.
+/// dropped when the [`EditTarget`] changes, and an enabled field keeps the focus.
 fn percent_slider(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
@@ -96,13 +97,81 @@ fn percent_slider(
     let target = edit_target(app);
     Field::new(label).enabled(on).show(ui, |ui, _| {
         let shown = value.unwrap_or(0.0).clamp(*range.start(), *range.end());
+        // Until the craft-libs pin includes storytold/craft-libs#5024 (`SliderField::edit_target`),
+        // which then replaces this: when the edit target changes, the slider field gets a new id salt
+        // only if its number field held focus in the last pass or holds it now, so an unfinished
+        // value is dropped and never committed to the new target. Otherwise its id stays the same,
+        // including during a drag. When the id changes, the focus moves to the new track if the old
+        // track holds it now, or to the new number field if the old number field holds it now.
+        // Other focus moves keep their destination.
+        let held = ui.scope_id().with(("blend-percent-target", key));
+        let mut kept = ui.ctx().data(|d| d.get_temp::<PercentField>(held)).unwrap_or_default();
+        let previous_round = kept.round;
+        if kept.target != target {
+            kept.target = target.clone();
+            let ctx = ui.ctx();
+            let track_focused = kept.track.is_some_and(|id| focus::has(ctx, id));
+            let typed_focused = kept.typed.is_some_and(|id| focus::has(ctx, id));
+            if kept.typed_focused || typed_focused {
+                kept.round = kept.round.wrapping_add(1);
+                kept.hand_off = if track_focused {
+                    Some("slider")
+                } else if typed_focused {
+                    Some("field")
+                } else {
+                    None
+                };
+            }
+        }
         let out = SliderField::new(label, Bind::given(shown), range.clone())
             .layout(SliderFieldLayout::Inline)
             .unit("%")
             .step(1.0)
             .enabled(on)
-            .edit_target(&target)
+            .id_salt(("blend-percent", key, kept.round))
             .show(ui);
+        // The slider field's children are keyed "slider" (the track) and "field" (the number field
+        // that takes typing). A measuring pass moves no focus, so the hand-off waits for a pass that
+        // does.
+        let typed = out.edit.response.id.with("field");
+        // Disabled children have no focus stop. A request for one can outlive this target.
+        if !on {
+            kept.hand_off = None;
+        } else if ui.input(|i| i.pointer.any_pressed()) {
+            // Pointer focus moves settle at the end of the pass against the old ids. When these
+            // children are replaced, a primary press on the visible part of the row, on this layer,
+            // focuses the new child under it, even if released in this frame. Other button presses
+            // cancel the hand-off. SliderField exposes only the whole response; response_of supplies
+            // its child rects. A track press gets focus, but its drag cannot start on the replacement
+            // this frame.
+            let pressed = ui.input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+                    _ => None,
+                })
+            });
+            kept.hand_off = if previous_round != kept.round || kept.hand_off.is_some() {
+                let on_row = |at: &egui::Pos2| {
+                    out.edit.response.rect.contains(*at) && ui.clip_rect().contains(*at) && ui.ctx().layer_id_at(*at) == Some(ui.layer_id())
+                };
+                pressed.filter(on_row).and_then(|at| {
+                    ["field", "slider"].into_iter().find(|child| {
+                        craft::ui::contract::response_of(ui, out.edit.response.id.with(child)).is_some_and(|response| response.rect.contains(at))
+                    })
+                })
+            } else {
+                None
+            };
+        }
+        if let Some(child) = kept.hand_off
+            && focus::request(ui.ctx(), FocusTarget::Id(out.edit.response.id.with(child)))
+        {
+            kept.hand_off = None;
+        }
+        kept.typed_focused = focus::has(ui.ctx(), typed);
+        kept.typed = Some(typed);
+        kept.track = Some(out.edit.response.id.with("slider"));
+        ui.ctx().data_mut(|d| d.insert_temp(held, kept));
         apply_edits(app, &out.edit, EditPath::Preview, |app, v, phase| {
             crate::panels::live_run(app, "Blend Options", "object.blend.options", json!({ key: *v }), phase);
         });
@@ -113,6 +182,19 @@ fn percent_slider(
 /// its content, and the selected objects, whose blends `object.blend.info` and `object.blend.options` read and change. A
 /// field drops an unfinished value when this changes, even where the new blend has the same value.
 type EditTarget = Option<(u64, u64, Vec<NodeId>)>;
+
+/// What the Ramp or Shift slider field keeps between passes: the [`EditTarget`] it last showed, the
+/// round its id salt is on, the ids of its number field and its track, whether its number field
+/// held focus in the last pass, and the child that still needs focus in a new round.
+#[derive(Clone, Default)]
+struct PercentField {
+    target: EditTarget,
+    round: u64,
+    typed: Option<egui::Id>,
+    track: Option<egui::Id>,
+    typed_focused: bool,
+    hand_off: Option<&'static str>,
+}
 
 /// The [`EditTarget`] of the active document.
 fn edit_target(app: &VectorcraftApp) -> EditTarget {

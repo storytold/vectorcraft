@@ -326,6 +326,257 @@ fn an_unfinished_ramp_or_shift_value_does_not_reach_another_blend() {
 }
 
 #[test]
+fn a_disabled_ramp_drops_its_draft_and_does_not_take_focus_when_enabled_again() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, a, b) = two_blends(json!({"smooth": true, "createSpine": "never"}));
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    app.run("object.blend.options", json!({"ramp": 30})).unwrap();
+    let (before_a, before_b, depth) = (spec(&app, a), spec(&app, b), undo_depth(&app));
+    let mut p = Panel::new(app, show);
+    p.click_role("Ramp:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("12");
+    p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    p.frame();
+    assert!(!p.enabled("Ramp:"), "the blend without a spine disables Ramp");
+    assert_eq!(spec(&p.app(), a), before_a, "disabling Ramp leaves a's draft uncommitted");
+    assert_eq!(spec(&p.app(), b), before_b, "disabling Ramp leaves b unchanged");
+    p.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+    p.frame();
+    p.frame();
+    assert!(p.enabled("Ramp:"), "the blend with a spine enables Ramp again");
+    assert!(!p.focused_role("Ramp:", Role::SPIN_BUTTON), "enabling Ramp does not return focus to its number field");
+    assert!(!p.focused_role("Ramp:", Role::SLIDER), "enabling Ramp does not return focus to its track");
+    p.type_text("7");
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(spec(&p.app(), a), before_a, "a keeps 30 without an explicit focus move to Ramp");
+    assert_eq!(spec(&p.app(), b), before_b, "the draft never changes b");
+    assert_eq!(undo_depth(&p.app()), depth, "dropping the draft adds no undo step");
+}
+
+#[test]
+fn an_unfinished_ramp_or_shift_value_is_gone_when_its_blend_is_selected_again() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    // `3+` typed for `a`, `b` selected, then `a` selected again: the field shows a's value, and `1` and Enter give 1.
+    let (mut app, a, b) = two_blends(json!({"smooth": true, "orientation": "path"}));
+    app.run("object.blend.options", json!({"ramp": 30, "colorShift": 30})).unwrap();
+    let mut p = Panel::new(app, show);
+    for name in ["Ramp:", "Shift:"] {
+        let value = |s: &BlendSpec| if name == "Ramp:" { s.ease.ramp * 100.0 } else { s.color_shift };
+        p.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+        p.frame();
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("3+");
+        p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+        p.frame();
+        p.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+        p.frame();
+        assert_ne!(p.value_role(name, Role::SPIN_BUTTON).as_deref(), Some("3+"), "{name} drops the value typed for a before b was selected");
+        p.type_text("1");
+        p.key(Key::Enter, Modifiers::NONE);
+        let (at_a, at_b) = {
+            let app = p.app();
+            (value(&spec(&app, a)), value(&spec(&app, b)))
+        };
+        assert!((at_a - 1.0).abs() < 1e-9 && (at_b - 30.0).abs() < 1e-9, "{name} a takes 1, not 3+1, and b keeps 30: {at_a} {at_b}");
+    }
+}
+
+#[test]
+fn a_tab_in_the_frame_that_selects_another_blend_drops_the_unfinished_value_and_moves_the_focus_on() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    // `12` typed into Ramp for `a` and not committed; `b` is selected and Tab pressed in the same frame. Neither blend
+    // takes 12, and the focus leaves Ramp, so the next digits and Enter do not change b's Ramp either.
+    let (mut app, a, b) = two_blends(json!({"smooth": true, "orientation": "path"}));
+    app.run("object.blend.options", json!({"ramp": 30, "colorShift": 30})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let mut p = Panel::new(app, show);
+    p.click_role("Ramp:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("12");
+    p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    p.key(Key::Tab, Modifiers::NONE);
+    p.frame();
+    let ramps = |p: &Panel| {
+        let app = p.app();
+        (spec(&app, a).ease.ramp, spec(&app, b).ease.ramp)
+    };
+    let (at_a, at_b) = ramps(&p);
+    assert!((at_a - 0.3).abs() < 1e-9 && (at_b - 0.3).abs() < 1e-9, "the Tab commits 12 to neither blend: {at_a} {at_b}");
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("7");
+    p.key(Key::Enter, Modifiers::NONE);
+    let (at_a, at_b) = ramps(&p);
+    assert!((at_a - 0.3).abs() < 1e-9 && (at_b - 0.3).abs() < 1e-9, "Ramp keeps 30 on a and b after the Tab: {at_a} {at_b}");
+}
+
+#[test]
+fn a_shift_tab_to_the_track_while_selecting_another_blend_drops_the_number_draft() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for name in ["Ramp:", "Shift:"] {
+        let (mut app, a, b) = two_blends(json!({"smooth": true, "orientation": "path"}));
+        app.run("object.blend.options", json!({"ramp": 30, "colorShift": 30})).unwrap();
+        app.run("select.set", json!({"ids": [a.0]})).unwrap();
+        let mut p = Panel::new(app, show);
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("12");
+        let (before_a, before_b, depth) = {
+            let app = p.app();
+            (spec(&app, a), spec(&app, b), undo_depth(&app))
+        };
+        p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+        p.key(Key::Tab, Modifiers::SHIFT);
+        assert_eq!(spec(&p.app(), a), before_a, "{name} leaves a unchanged");
+        assert_eq!(spec(&p.app(), b), before_b, "{name} drops the draft instead of committing it to b on Shift+Tab");
+        assert_eq!(undo_depth(&p.app()), depth, "{name} drops the draft without an undo step");
+        assert!(p.focused_role(name, Role::SLIDER), "{name} keeps focus on its track");
+        p.key(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(spec(&p.app(), a), before_a, "{name} leaves a unchanged after the arrow key");
+        assert_ne!(spec(&p.app(), b), before_b, "{name} moves b with the focused track's arrow key");
+    }
+}
+
+#[test]
+fn a_click_in_the_frame_that_selects_another_blend_keeps_the_focus_it_gives() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    // `12` typed into Ramp for `a` and not committed; `b` is selected and Shift's number field clicked in the same
+    // frame. Ramp keeps 30 on both blends, and the typing that follows goes to b's Shift.
+    let (mut app, a, b) = two_blends(json!({"smooth": true, "orientation": "path"}));
+    app.run("object.blend.options", json!({"ramp": 30, "colorShift": 30})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let mut p = Panel::new(app, show);
+    p.click_role("Ramp:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("12");
+    let shift = p.rect_role("Shift:", Role::SPIN_BUTTON).center();
+    p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    p.press_at_next_frame(shift);
+    p.release();
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("7");
+    p.key(Key::Enter, Modifiers::NONE);
+    let app = p.app();
+    let (ramp_a, ramp_b, shift_b) = (spec(&app, a).ease.ramp, spec(&app, b).ease.ramp, spec(&app, b).color_shift);
+    assert!((ramp_a - 0.3).abs() < 1e-9 && (ramp_b - 0.3).abs() < 1e-9, "Ramp keeps 30 on a and b: {ramp_a} {ramp_b}");
+    assert!((shift_b - 7.0).abs() < 1e-9, "the click gives the focus to Shift, which takes 7 on b: {shift_b}");
+}
+
+#[test]
+fn a_click_on_ramp_while_selecting_another_blend_focuses_its_replacement_number_field() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, a, b) = two_blends(json!({"smooth": true, "orientation": "path"}));
+    app.run("object.blend.options", json!({"ramp": 30})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let mut p = Panel::new(app, show);
+    p.click_role("Ramp:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("12");
+    let ramp = p.rect_role("Ramp:", Role::SPIN_BUTTON).center();
+    p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    p.press_at_next_frame(ramp);
+    p.release();
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("7");
+    p.key(Key::Enter, Modifiers::NONE);
+    let app = p.app();
+    let (at_a, at_b) = (spec(&app, a).ease.ramp, spec(&app, b).ease.ramp);
+    assert!((at_a - 0.3).abs() < 1e-9, "a keeps 30 after the draft is dropped: {at_a}");
+    assert!((at_b - 0.07).abs() < 1e-9, "the same-row click focuses b's Ramp, which takes 7: {at_b}");
+}
+
+#[test]
+fn a_same_frame_click_on_ramp_while_selecting_another_blend_focuses_its_replacement_number_field() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, a, b) = two_blends(json!({"smooth": true, "orientation": "path"}));
+    app.run("object.blend.options", json!({"ramp": 30})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let mut p = Panel::new(app, show);
+    p.click_role("Ramp:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("12");
+    let ramp = p.rect_role("Ramp:", Role::SPIN_BUTTON).center();
+    p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    p.click_at_next_frame(ramp);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("7");
+    p.key(Key::Enter, Modifiers::NONE);
+    let app = p.app();
+    let (at_a, at_b) = (spec(&app, a).ease.ramp, spec(&app, b).ease.ramp);
+    assert!((at_a - 0.3).abs() < 1e-9, "a keeps 30 after the draft is dropped: {at_a}");
+    assert!((at_b - 0.07).abs() < 1e-9, "the same-frame click focuses b's Ramp, which takes 7: {at_b}");
+}
+
+#[test]
+fn a_secondary_press_on_ramp_while_selecting_another_blend_drops_its_draft_without_taking_focus() {
+    use craft::ui::contract::Role;
+    use egui::{Event, Key, Modifiers, PointerButton};
+    let (mut app, a, b) = two_blends(json!({"smooth": true, "orientation": "path"}));
+    app.run("object.blend.options", json!({"ramp": 30})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let mut p = Panel::new(app, show);
+    p.click_role("Ramp:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("12");
+    let ramp = p.rect_role("Ramp:", Role::SLIDER).center();
+    let (before_a, before_b, depth) = {
+        let app = p.app();
+        (spec(&app, a), spec(&app, b), undo_depth(&app))
+    };
+    p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    p.frame_with(vec![
+        Event::PointerMoved(ramp),
+        Event::PointerButton { pos: ramp, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    assert!(!p.focused_role("Ramp:", Role::SPIN_BUTTON), "a secondary press does not focus Ramp's number field");
+    assert!(!p.focused_role("Ramp:", Role::SLIDER), "a secondary press does not focus Ramp's track");
+    p.frame_with(vec![Event::PointerButton { pos: ramp, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(spec(&p.app(), a), before_a, "the secondary press leaves a unchanged");
+    assert_eq!(spec(&p.app(), b), before_b, "the secondary press drops the draft without committing it to b");
+    assert_eq!(undo_depth(&p.app()), depth, "dropping the draft adds no undo step");
+}
+
+#[test]
+fn a_ramp_drag_ends_and_the_track_keeps_the_focus_across_a_selection_change() {
+    use egui::{Key, Modifiers};
+    // A Ramp drag on `a`, `b` selected before the release: by the release the drag has ended as one undo step on `a`,
+    // with no interaction left open. The track keeps the focus, so an arrow key then changes `b`.
+    let (mut app, a, b) = two_blends(json!({"smooth": true, "orientation": "path"}));
+    app.run("object.blend.options", json!({"ramp": 30})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let depth = undo_depth(&app);
+    let mut p = Panel::new(app, show);
+    p.drag_hold_role("Ramp:", craft::ui::contract::Role::SLIDER, egui::vec2(60.0, 0.0));
+    assert!(p.app().session.in_interaction(), "the drag is in progress");
+    p.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    p.frame();
+    p.release();
+    assert!(!p.app().session.in_interaction(), "the drag has ended by the release");
+    let (dragged, before_b) = {
+        let app = p.app();
+        (spec(&app, a).ease.ramp, spec(&app, b).ease.ramp)
+    };
+    assert!(dragged > 0.3, "the drag changed a: {dragged}");
+    assert!((before_b - 0.3).abs() < 1e-9, "the drag left b alone: {before_b}");
+    assert_eq!(undo_depth(&p.app()), depth + 1, "the drag is one undo step");
+    p.key(Key::ArrowRight, Modifiers::NONE);
+    let (at_a, at_b) = {
+        let app = p.app();
+        (spec(&app, a).ease.ramp, spec(&app, b).ease.ramp)
+    };
+    assert!((at_a - dragged).abs() < 1e-9 && at_b > before_b, "the arrow key changes b, not a: {at_a} {at_b}");
+}
+
+#[test]
 fn an_unfinished_steps_value_stays_with_its_blend_and_document() {
     use craft::ui::contract::Role;
     use egui::{Key, Modifiers};
