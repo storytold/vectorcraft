@@ -4,6 +4,7 @@
 //! (view/window) here and everything else to the engine. The same entry point serves menus,
 //! shortcuts, the command palette ([`palette`], Help › Search Commands…) and the control channel ([`control`]).
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 /// VectorCraft as craft-update knows it, with its 128 px icon and accent colour: the update
 /// prompt shows both, and an AppImage's menu entry gets the icon.
@@ -74,6 +75,7 @@ pub mod recovery;
 pub mod render_worker;
 pub mod retype_runs;
 pub mod screen_color;
+pub mod script_palettes;
 pub mod script_runs;
 pub mod scripts_menu;
 mod settings;
