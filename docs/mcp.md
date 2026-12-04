@@ -3362,8 +3362,10 @@ through `$`:
   change in `activeArtboards` (`[{document, artboard}]`, both indexes, with each document's active artboard as the
   run leaves it). The report also lists a document whose active artboard has another index when the run ends because
   artboards were inserted, removed or reordered before it, and a document the run opened in which an artboard was
-  chosen. The chosen artboard stays active when another is inserted before it, even if it was already the active
-  one. An index outside the list throws a
+  chosen, or whose active artboard ends at another index after artboards were added, inserted or removed before it.
+  The chosen artboard stays active when another is inserted before it, even if it was already the active
+  one. When the script adds, inserts or removes an artboard without having chosen one, the artboard active before
+  the change stays active. An index outside the list throws a
   `RangeError`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
   `Stale artboard`. `Layer.pathItems`, `blendingMode`, `artworkKnockout` and `sliced`, `GroupItem.pathItems` and
   `GroupItems.createFromFile` throw an error that says they are not available yet. `GroupItems.createFromFile` on a

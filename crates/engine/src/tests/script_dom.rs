@@ -4577,6 +4577,38 @@ fn a_new_documents_chosen_artboard_is_reported_after_an_insert_before_it() {
     assert!(list.iter().any(|e| e["artboard"] == json!(1)), "{r}");
 }
 
+/// Without a chosen artboard, an artboard inserted before the default active one moves it to the
+/// next index, in an open document and in one the run makes, and the report gives that index.
+#[test]
+fn inserting_before_the_default_active_artboard_keeps_it() {
+    let (mut s, _, _) = doc();
+    let first = s.active().unwrap().doc.artboards[0].id;
+    let r = run(&mut s, "var A = app.activeDocument.artboards; A.insert([800, 300, 900, 100], 0); vc.log(A.getActiveArtboardIndex());").unwrap();
+    assert_eq!(r["log"], json!([1]));
+    assert_eq!(r["activeArtboards"], json!([{"document": 0, "artboard": 1}]));
+    assert_eq!(s.active().unwrap().active_artboard, Some(first));
+    let r = run(&mut s, "var d = app.documents.add(); var A = d.artboards; A.insert([800, 300, 900, 100], 0); vc.log(A.getActiveArtboardIndex());")
+        .unwrap();
+    assert_eq!(r["log"], json!([1]));
+    let list = r["activeArtboards"].as_array().cloned().unwrap_or_default();
+    assert!(list.iter().any(|e| e["artboard"] == json!(1)), "{r}");
+}
+
+/// After the chosen artboard is removed, the artboard active in its place stays active when one is
+/// inserted before it.
+#[test]
+fn inserting_before_the_fallback_after_the_chosen_artboard_is_removed_keeps_it() {
+    let (mut s, _, _) = doc();
+    let r = run(
+        &mut s,
+        "var A = app.activeDocument.artboards; A.add([800, 300, 900, 100]); A.setActiveArtboardIndex(1); A.remove(1);\
+         var was = A[A.getActiveArtboardIndex()].name; A.insert([1000, 300, 1100, 100], 0);\
+         vc.log(A[A.getActiveArtboardIndex()].name == was);",
+    )
+    .unwrap();
+    assert_eq!(r["log"], json!([true]), "{r}");
+}
+
 /// `artboards.insert` gives nothing back; `artboards.add` gives the new artboard.
 #[test]
 fn artboards_insert_returns_nothing() {

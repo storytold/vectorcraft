@@ -1365,7 +1365,9 @@ fn board_set_safe_areas(h: &Host, a: &[Data]) -> Answer {
 
 fn board_remove(h: &Host, a: &[Data]) -> Answer {
     let (b, i) = this_board(h, a)?;
+    let active = active_board_id(h, b.doc);
     on_doc(h, b.doc.uid, true, |h| command(h, "artboard.delete", &json!({"index": i})))?;
+    keep_active_board(h, b.doc.uid, active);
     follow_active_board(h, b.doc.uid);
     Ok(Data::Undefined)
 }
@@ -1467,6 +1469,7 @@ fn add_board(h: &Host, a: &[Data], at: Option<&Data>) -> Answer {
     if len >= max {
         return Err(HostError::Range(format!("a document has at most {max} artboards")));
     }
+    let active = active_board_id(h, doc);
     let id = super::atomically(h, |h| {
         on_doc(h, doc.uid, true, |h| {
             let (_, made) = command_value(h, "artboard.new", &json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height(), "name": name}))?;
@@ -1483,6 +1486,7 @@ fn add_board(h: &Host, a: &[Data], at: Option<&Data>) -> Answer {
             st.doc.artboards.get(to.unwrap_or(index)).map(|ab| ab.id).ok_or_else(|| HostError::Error("the artboard was not made".into()))
         })
     })?;
+    keep_active_board(h, doc.uid, active);
     follow_active_board(h, doc.uid);
     Ok(board_ref(h, doc.uid, id))
 }
@@ -1505,9 +1509,43 @@ fn boards_remove(h: &Host, a: &[Data]) -> Answer {
     let doc = boards_doc(h, a)?;
     let len = with_doc(h, doc, |_, st| st.doc.artboards.len());
     let i = board_index_arg(arg(a, 1), len, "index")?;
+    let active = active_board_id(h, doc);
     on_doc(h, doc.uid, true, |h| command(h, "artboard.delete", &json!({"index": i})))?;
+    keep_active_board(h, doc.uid, active);
     follow_active_board(h, doc.uid);
     Ok(Data::Undefined)
+}
+
+/// The id and index of the artboard that is active in `doc` now, chosen or only the fallback.
+fn active_board_id(h: &Host, doc: Doc) -> Option<(u32, usize)> {
+    with_doc(h, doc, |_, st| {
+        let i = active_artboard(st);
+        st.doc.artboards.get(i).map(|ab| (ab.id, i))
+    })
+}
+
+/// Keeps artboard `id` active in document `uid` by its id when it is still there, as
+/// `setActiveArtboardIndex` does, so an artboard added or removed before it moves its index
+/// instead of making another artboard the active one.
+/// A stored id of an artboard that is gone is replaced as well. In a document made during the run,
+/// the index the artboard had before the change is recorded for the run's report, as the first
+/// `setActiveArtboardIndex` records it.
+fn keep_active_board(h: &Host, uid: u64, active: Option<(u32, usize)>) {
+    let Some((id, index)) = active else { return };
+    {
+        let mut s = h.session.borrow_mut();
+        let Some(st) = s.document_mut(uid) else { return };
+        if !st.doc.artboards.iter().any(|ab| ab.id == id) {
+            return;
+        }
+        st.active_artboard = Some(id);
+    }
+    if !h.dom.boards_at_start.iter().any(|(u, _)| *u == uid) {
+        let mut made = h.dom.boards_chosen_in_new.borrow_mut();
+        if !made.iter().any(|(u, _)| *u == uid) {
+            made.push((uid, index));
+        }
+    }
 }
 
 /// After the script adds or removes an artboard in document `uid`, the steps `app.doScript` plays

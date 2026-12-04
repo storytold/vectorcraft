@@ -340,7 +340,8 @@ fn steps_discard_the_chosen_artboard_after_revert() {
 
 /// An artboard the script removes or inserts moves the active artboard's index; its played steps act
 /// on the active artboard at the index `getActiveArtboardIndex()` gives, as the run's report does,
-/// also after an undo puts the artboards back.
+/// also after an undo puts the artboards back. The artboard that was active stays active, also when
+/// none was chosen before the run.
 #[test]
 fn steps_follow_the_active_artboard_after_the_script_removes_or_inserts_one_before_it() {
     let setup = |active: Option<usize>| {
@@ -365,12 +366,14 @@ fn steps_follow_the_active_artboard_after_the_script_removes_or_inserts_one_befo
     ];
     for (active, edit) in cases {
         let (mut s, id) = setup(active);
+        let was = s.active().unwrap().doc.artboards[active.unwrap_or(0)].rect;
         let source = format!("var A = app.activeDocument.artboards; {edit} vc.log(A.getActiveArtboardIndex()); app.doScript('Align', 'Set');");
         let out = log_with(&mut s, &source, &actions);
         let index = out[0].as_u64().unwrap() as usize;
         let board = s.active().unwrap().doc.artboards[index].rect;
         let left = s.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id)], false).unwrap().x0;
         assert_eq!(left, board.x0, "{active:?} {edit}");
+        assert_eq!(board, was, "the artboard active before the edit stays active: {active:?} {edit}");
     }
 }
 
