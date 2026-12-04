@@ -179,7 +179,28 @@ pub(crate) fn window_samples(samples: &[u8], w: u32, channels: usize, [x0, y0, x
     out
 }
 
-/// The stroke's width, cap, join, miter limit and dashes: `w J j M d`.
+/// The shortest equivalent dash list the AI reader can hold. Odd lists repeat twice before
+/// dash/gap parity repeats. Keep at most six effective lengths: longer lists can make the
+/// reader reject the entire file (#10476). Compare exactly, so no dash or gap changes length.
+pub(crate) fn dash_pattern(pattern: &[f64]) -> Option<&[f64]> {
+    (1..=pattern.len().min(6))
+        .filter(|n| n % 2 == 0 || *n <= 3)
+        .find(|n| pattern.len().is_multiple_of(*n) && pattern.iter().enumerate().all(|(i, v)| *v == pattern[i % n]))
+        .map(|n| &pattern[..n])
+}
+
+/// Invalid or empty dashes already draw solid; valid dashes need an exact short representation.
+pub(crate) fn dash_fits(st: &StrokeLayer) -> bool {
+    st.dash.as_ref().filter(|d| d.is_dashed()).is_none_or(|d| dash_pattern(&d.pattern).is_some())
+}
+
+/// A plain AI stroke, including the reader's dash-list limit. Other strokes use filled outlines.
+pub(crate) fn plain_stroke(st: &StrokeLayer) -> bool {
+    vectorcraft_effects::stroke::is_plain(st) && dash_fits(st)
+}
+
+/// The stroke's width, cap, join, miter limit and dashes: `w J j M d`. Callers check
+/// [`dash_fits`] first; irreducible longer patterns belong in their outline fallback.
 pub(crate) fn line_style(s: &mut String, st: &StrokeLayer) {
     let cap = match st.cap {
         LineCap::Butt => ps::LineCap::Butt,
@@ -191,6 +212,6 @@ pub(crate) fn line_style(s: &mut String, st: &StrokeLayer) {
         LineJoin::Round => ps::LineJoin::Round,
         LineJoin::Bevel => ps::LineJoin::Bevel,
     };
-    let dash = st.dash.as_ref().filter(|d| d.is_dashed()).map(|d| (d.pattern.as_slice(), d.offset));
+    let dash = st.dash.as_ref().filter(|d| d.is_dashed()).and_then(|d| dash_pattern(&d.pattern).map(|p| (p, d.offset)));
     ps::push_line_style(s, st.width, cap, join, st.miter_limit, dash);
 }
