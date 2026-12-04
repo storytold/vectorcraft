@@ -9,7 +9,7 @@
 //! `ui.dialog.cancel`. [`pump`] reads the answer each frame.
 
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
-use craft::ui::dialog::UnsavedChangesDialog;
+use craft::ui::dialog::{HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::SaveMode;
 
@@ -137,7 +137,7 @@ fn show_question(app: &mut VectorcraftApp, guard: &CloseGuard<u64>, uid: u64) ->
     // PLAN: assumed `VectorcraftApp::dialogs() -> Option<handle>` whose `with(|host: &mut DialogHost| ..)` runs on the host (wg.S1).
     let dialogs = app.dialogs().ok_or("no window")?;
     dialogs.with(|h| {
-        h.open(UnsavedChangesDialog::new(scope, name).remaining(remaining));
+        h.open(HostedUnsavedChangesDialog::new(UnsavedChangesDialog::new(scope, name).remaining(remaining)));
     });
     Ok(())
 }
@@ -190,7 +190,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ctx.request_repaint();
         return;
     }
-    let Some(result) = app.dialogs().and_then(|d| d.with(|h| h.take::<UnsavedChangesDialog>())) else { return };
+    let Some(result) = app.dialogs().and_then(|d| d.with(|h| h.take::<HostedUnsavedChangesDialog>())) else { return };
     let Some(mut closing) = app.closing.take() else { return };
     // Closed from outside: the same as Cancel.
     let (answer, all) = result.ok().map_or((CloseAnswer::Cancel, false), |a| (a.answer, a.apply_to_all));
