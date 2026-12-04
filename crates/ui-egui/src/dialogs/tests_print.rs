@@ -758,6 +758,32 @@ fn the_ipp_lookup_uses_ipp_port_for_a_server_without_a_port() {
     assert_eq!(ipp_queue_uri(Some("print.example.com"), ipp_port(Some("x")), "Lab").as_deref(), Some("ipp://print.example.com/printers/Lab"));
 }
 
+#[test]
+fn a_bare_ipv6_server_gets_brackets_in_the_queue_uri() {
+    use crate::print::ipp_queue_uri;
+    assert_eq!(ipp_queue_uri(Some("2001:db8::beef"), None, "Lab").as_deref(), Some("ipp://[2001:db8::beef]/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("2001:db8::beef"), Some(8631), "Lab").as_deref(), Some("ipp://[2001:db8::beef]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fd00::cafe/version=1.1"), None, "Lab").as_deref(), Some("ipp://[fd00::cafe]/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fd00::cafe:8631"), None, "Lab").as_deref(), Some("ipp://[fd00::cafe]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fd00::cafe:8631"), Some(631), "Lab").as_deref(), Some("ipp://[fd00::cafe]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fe80::abcd%eth0"), None, "Lab").as_deref(), Some("ipp://[fe80::abcd%25eth0]/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("print.example.com:8631"), Some(631), "Lab").as_deref(), Some("ipp://print.example.com:8631/printers/Lab"));
+}
+
+#[test]
+fn ipp_port_completes_a_server_named_without_a_port() {
+    use crate::print::server_with_ipp_port;
+    assert_eq!(server_with_ipp_port("localhost", Some(8631)), "localhost:8631");
+    assert_eq!(server_with_ipp_port("localhost/version=1.1", Some(8631)), "localhost:8631/version=1.1");
+    assert_eq!(server_with_ipp_port("fd00::cafe", Some(8631)), "[fd00::cafe]:8631");
+    assert_eq!(server_with_ipp_port("2001:db8::1", Some(8631)), "2001:db8::1", "CUPS reads a last group of digits as the port");
+    assert_eq!(server_with_ipp_port("[::1]", Some(8631)), "[::1]:8631");
+    assert_eq!(server_with_ipp_port("localhost:631", Some(8631)), "localhost:631", "a port in the server name wins");
+    assert_eq!(server_with_ipp_port("[::1]:631", Some(8631)), "[::1]:631");
+    assert_eq!(server_with_ipp_port("/run/cups/cups.sock", Some(8631)), "/run/cups/cups.sock", "a domain socket has no port");
+    assert_eq!(server_with_ipp_port("localhost", None), "localhost");
+}
+
 /// What the paper-keyword service was asked to print on: each job's paper.
 type SentPapers = Rc<RefCell<Vec<Option<String>>>>;
 

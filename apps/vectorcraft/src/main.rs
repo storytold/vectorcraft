@@ -27,6 +27,7 @@
 //! how the window's frames reach the display (`presentation`).
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent_settings;
 mod automation_args;
 #[cfg(test)]
 mod build_channel;
@@ -516,6 +517,30 @@ fn launch_arguments(nightly: bool, arguments: &[std::ffi::OsString]) -> Vec<Stri
     if nightly { arguments.iter().map(|a| a.to_string_lossy().into_owned()).collect() } else { std::env::args().skip(1).collect() }
 }
 
+/// Agents in the open window (`vectorcraft_ui_egui::agents`): while the ArtCraft Launcher's switch
+/// names VectorCraft, the window serves agents on loopback and publishes the connection in its
+/// settings folder, where `vectorcraft-cli mcp` finds it. A connection file a crashed run left is
+/// removed first. With `--control` (`control_port`, served by `launched`) that channel serves the
+/// whole run and the link stays off. A nightly and a run without preferences have no link.
+fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<&Listening>) -> Option<vectorcraft_ui_egui::agents::Agents> {
+    use craft::automation::agents::{AgentSwitch, remove_stale_connection};
+    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, SaveFn};
+    let dir = prefs_dir::prefs_dir()?;
+    remove_stale_connection(&dir);
+    let switch = AgentSwitch::watch(LAUNCHER_APP_ID, {
+        let ctx = ctx.clone();
+        move || ctx.request_repaint()
+    });
+    let save_dir = dir.clone();
+    let save: SaveFn = Box::new(move |settings| {
+        agent_settings::write_settings(&save_dir, settings).map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
+    });
+    let version = format!("VectorCraft {}", env!("VECTORCRAFT_BUILT_VERSION"));
+    let agents = Agents::new(Some(dir.clone()), version, switch, agent_settings::read_settings(&dir), save);
+    // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
+    Some(if control_port.is_some() { agents.launched_with_control(launched.map(|l| l.addr.port())) } else { agents })
+}
+
 /// The control channel's port, and the token's notice with the token itself.
 type ControlChannel = (Option<u16>, Option<(String, String)>);
 
@@ -573,10 +598,17 @@ fn finish_pending_update(nightly: bool) {
 }
 
 fn main() -> std::process::ExitCode {
+    // A copy of this program started with `--dwg-worker` alone converts one DWG drawing and exits,
+    // before the launch profile, the logger or any window.
+    if let Some(code) = vectorcraft_engine::dwg::serve_if_asked() {
+        std::process::exit(code);
+    }
     // The launch profile first: a nightly build self-isolates or uses the Launcher's profile here,
     // before the update helper, the logger, fonts or any saved state, and `--version` is answered
     // here too.
     let Some(arguments) = prepare_launch() else { return std::process::ExitCode::SUCCESS };
+    // DWG drawings open through that copy, so a damaged file can't end this process.
+    vectorcraft_engine::dwg::use_own_worker();
     let nightly = launch_profile::current().is_nightly();
     #[cfg(windows)]
     finish_pending_update(nightly);
@@ -857,8 +889,6 @@ fn main() -> std::process::ExitCode {
                     Some(pen) => spec.pen(pen),
                     None => spec,
                 };
-                embed::install(ctx, spec, &vectorcraft_ui_egui::ui_fonts()).map_err(|e| e.to_string())?;
-                egui_extras::install_image_loaders(ctx);
                 let folders = settings.lock().get().ui.last_folders.clone();
                 let wake = {
                     let ctx = ctx.clone();
@@ -875,7 +905,6 @@ fn main() -> std::process::ExitCode {
                 .settings(Arc::new(settings.clone()))
                 .files(files.clone())
                 .build();
-                host.clone().install(ctx);
                 let mut session = Session::new();
                 // The profiles loaded before come back before the preferences name any of them.
                 prefs_dir::attach_profile_store(&mut session);
@@ -900,12 +929,16 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_proof_setups(&mut session);
                 prefs_dir::attach_script_data(&mut session);
                 let mut app = VectorcraftApp::new(session, services(winit_window.clone()));
+                load_prefs(&mut app, &settings);
+                let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
+                embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
+                egui_extras::install_image_loaders(ctx);
+                host.clone().install(ctx);
                 app.host = Arc::new(host);
                 app.adopt_context(&cc.egui_ctx);
                 // A nightly is updated by the Launcher: it never checks for a stable release, which
                 // would install this program's own updater over the nightly build.
                 app.set_startup_update_check(!nightly);
-                load_prefs(&mut app, &settings);
                 safe_mode::after_start(&mut app, stopped);
                 // Loads started later (a preference change, the end of Safe Mode) are waited for,
                 // after the launch's own.
@@ -1047,6 +1080,12 @@ fn main() -> std::process::ExitCode {
                             eprintln!("vectorcraft: can't listen on port {port}: {e}");
                         }
                     }
+                }
+                if !nightly
+                    && prefs_enabled()
+                    && let Some(agents) = agents_link(&cc.egui_ctx, control_port, control_server.as_ref())
+                {
+                    app = app.with_agents(agents);
                 }
                 #[cfg(target_os = "macos")]
                 {

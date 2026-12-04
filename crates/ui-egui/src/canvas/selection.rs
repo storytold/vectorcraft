@@ -30,8 +30,11 @@ use super::outline::{ViewHides, c32, linked_crosses, node_outline, selection_hit
 use super::{BodyKind, VectorcraftApp, Win};
 // PLAN: `anchors` takes `tool_points` because the Curvature tool's own points come from `session.overlays`, which only `show` may call (`&mut app`).
 
-/// The anchor square's side at Selection & Anchor Display › Size 3, the default, in points.
+/// The anchor square's side at Selection & Anchor Display › Size 3, the default, in points, under a tool that edits
+/// anchors ([`vectorcraft_tools::catalog::edits_anchors`]).
 const ANCHOR_AT_DEFAULT_SIZE: f32 = 5.0;
+/// How many points smaller the anchor squares are under a tool that does not edit anchors, such as the Selection tool.
+const SELECTING_ANCHOR_SHRINK: f32 = 1.0;
 /// The default of Selection & Anchor Display › Size.
 const DEFAULT_SIZE: u32 = 3;
 /// How many points bigger than the other selected anchors the key anchor's square is drawn.
@@ -129,12 +132,14 @@ pub(super) fn outline_revision(paths: &[BezPath], key: Option<&BezPath>, extra: 
     hasher.finish()
 }
 
-/// The Path Options the anchors layer draws with: Selection & Anchor Display › Size (1–7, one point per step) and
-/// Handles. One builder, so every overlay reads the preference the same way.
+/// The Path Options the anchors layer draws with under `tool`: Selection & Anchor Display › Size (1–7, one point per
+/// step) and Handles. Anchors are [`SELECTING_ANCHOR_SHRINK`] smaller under a tool that does not edit anchors. One
+/// builder, so every overlay reads the preference the same way.
 #[allow(clippy::field_reassign_with_default)] // `PathOptionsSettings` is non-exhaustive: no struct literal outside its crate
-pub(super) fn path_options(prefs: &Prefs) -> PathOptionsSettings {
+pub(super) fn path_options(prefs: &Prefs, tool: &str) -> PathOptionsSettings {
     let mut options = PathOptionsSettings::default();
-    options.anchor_size = Some(ANCHOR_AT_DEFAULT_SIZE + grow(prefs));
+    let shrink = if vectorcraft_tools::catalog::edits_anchors(tool) { 0.0 } else { SELECTING_ANCHOR_SHRINK };
+    options.anchor_size = Some(ANCHOR_AT_DEFAULT_SIZE - shrink + grow(prefs));
     options.handles = match prefs.handle_style.as_str() {
         "hollow" => HandleStyle::Hollow,
         "large" => HandleStyle::Large,
@@ -282,7 +287,7 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
         shown: if curvature { AnchorsShown::Curvature } else { AnchorsShown::All },
         handles: if prefs.show_handles_multiple_anchors { HandlesShown::Selected } else { HandlesShown::OneAnchor },
         segment_mark: SegmentMark::Line,
-        options: path_options(prefs),
+        options: path_options(prefs, tool),
     };
     if hidden(app) || too_big(app, st) || (curvature && tool_points) {
         return out;

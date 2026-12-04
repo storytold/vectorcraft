@@ -543,11 +543,12 @@ fn cmd_click_on_the_gradient_fill_box_resets_only_the_selected_characters() {
 }
 
 // PLAN: assumed color-w10's Swatches panel: each swatch tile is named by its swatch's name and drags a `PanelDrag::Paint` with `params {swatch}` (wg.S7).
-/// The Swatches panel over the Gradient panel: a swatch tile dragged onto the slider is a real drop.
+/// The Gradient panel over the Swatches panel, which fills the room under it: a swatch tile dragged onto the slider is
+/// a real drop.
 fn with_swatches(app: &mut VectorcraftApp, ui: &mut Ui) {
     Stack::new().show(ui, |ui, _| {
-        super::super::swatches::show(app, ui);
         show(app, ui);
+        super::super::swatches::show(app, ui);
     });
 }
 

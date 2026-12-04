@@ -839,7 +839,8 @@ fn art_index(h: &Host, a: &[Data], kind: Kind) -> Answer {
 /// `removeAll()`: deletes every object the collection lists (those inside another listed one go
 /// with it) in one command. A hidden or locked one, one in a hidden or locked layer or group, or
 /// one on a locked artboard stops it before anything is deleted, as the document's
-/// `pageItems.removeAll()` is stopped.
+/// `pageItems.removeAll()` is stopped, and so does an image the deletion would leave first in an
+/// ordinary group named as a tracing.
 fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
     let (doc, c) = art_scope(h, arg(a, 0), kind.class())?;
     let (ids, refused, on_locked, masks) = with_doc(h, doc, |_, st| {
@@ -853,9 +854,24 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
         let locks = d.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
         // A clipping path whose group or layer keeps other art would leave the next object clipping it.
-        let going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        // Deleting every path of a compound path would leave it empty, so a compound path that
+        // clips counts as deleted too.
+        let mut going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut emptied: Vec<NodeId> = Vec::new();
+        for p in ids.iter().filter_map(|i| d.parent_of(*i)) {
+            if going.contains(&p) || !seen.insert(p) {
+                continue;
+            }
+            let all_go = |n: &crate::doc::Node| n.children().is_some_and(|k| k.iter().all(|k| going.contains(&k.id)));
+            if d.node(p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && all_go(n)) {
+                emptied.push(p);
+            }
+        }
+        going.extend(emptied.iter().copied());
         let masks: Vec<u64> = ids
             .iter()
+            .chain(&emptied)
             .filter(|i| {
                 d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
                     let kids = p.children().map_or(&[][..], Vec::as_slice);

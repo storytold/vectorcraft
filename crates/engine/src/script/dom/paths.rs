@@ -170,6 +170,8 @@ fn path_ref(h: &super::Host, item: Item) -> Data {
 
 /// The index of the first point of each subpath of `subs`, followed by the number of points.
 fn starts(subs: &[SubPath]) -> Vec<usize> {
+    #[cfg(test)]
+    crate::script::LAYOUTS_BUILT.with(|n| n.set(n.get() + 1));
     let mut out = Vec::with_capacity(subs.len() + 1);
     let mut n = 0;
     for sp in subs {
@@ -392,6 +394,19 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
 /// when it is a member of one, since the paint commands paint that owner in its place.
 fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) -> &'a crate::doc::Node {
     d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }) || p.is_compound_shape()).unwrap_or(n)
+}
+
+/// A script's new path goes on the active layer while it is shown and unlocked, or the topmost
+/// shown, unlocked layer otherwise. While an opacity mask, pattern or symbol is being edited,
+/// the path goes on the layer recorded by that edit mode. `create::on_layer` validates the layer.
+fn new_path_layer(st: &crate::DocState) -> Option<NodeId> {
+    let d = &st.doc;
+    if let Some(layer) =
+        d.mask_edit.map(|e| e.layer).or_else(|| d.pattern_edit.as_ref().map(|e| e.layer)).or_else(|| d.symbol_edit.as_ref().map(|e| e.layer))
+    {
+        return Some(layer);
+    }
+    st.current_layer().filter(|l| d.is_editable(*l)).or_else(|| d.default_layer())
 }
 
 /// Runs a path creation command with its layer placement recorded.
@@ -679,7 +694,7 @@ fn made_id(r: &(Data, Value)) -> std::result::Result<NodeId, HostError> {
 fn make(h: &super::Host, doc: Doc, id: &str, params: &Value, reversed: bool) -> Answer {
     let made = keeping_paint(h, || {
         on_doc(h, doc.uid, true, |h| {
-            let parent = with_doc(h, doc, |_, st| st.current_layer().or_else(|| st.doc.default_layer()));
+            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
             let id = made_id(&drawing_normally(h, parent, id, params)?)?;
             if reversed {
                 command(h, "path.reverse", &json!({"ids": [id.0]}))?;
@@ -845,7 +860,7 @@ fn items_add(h: &super::Host, a: &[Data]) -> Answer {
                 let ap = h.session.borrow().new_art();
                 ap.fill_paint().is_none() && ap.stroke_paint().is_none()
             };
-            let parent = with_doc(h, doc, |_, st| st.current_layer().or_else(|| st.doc.default_layer()));
+            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
             let id = made_id(&drawing_normally(h, parent, "path.create", &json!({"d": ""}))?)?;
             if unpainted {
                 command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0], "objectOnly": true}))?;
@@ -1889,18 +1904,17 @@ fn path_selected_points(h: &super::Host, a: &[Data]) -> Answer {
             .filter_map(|&(s, i)| pd.subpaths.get(s).filter(|sp| !sp.anchors.is_empty()).map(|sp| [(s, i), (s, (i + 1) % sp.anchors.len())]))
             .flatten()
             .collect();
-        let partial = sel.partial(item.id).filter(|_| !held);
-        let mut picked = Vec::new();
-        let mut offset = 0;
-        for (s, sp) in pd.subpaths.iter().enumerate() {
-            for j in 0..sp.anchors.len() {
-                if partial.is_none_or(|a| a.contains(&(s, j)) && !ends.contains(&(s, j))) {
-                    picked.push(offset + j);
-                }
-            }
-            offset += sp.anchors.len();
+        let firsts = starts(&pd.subpaths);
+        match sel.partial(item.id).filter(|_| !held) {
+            // Direct-selected anchors that no selected segment ends at, in subpath and anchor
+            // order, which is the order of `pathPoints`.
+            Some(anchors) => anchors
+                .iter()
+                .filter(|&&(s, j)| pd.subpaths.get(s).is_some_and(|sp| j < sp.anchors.len()) && !ends.contains(&(s, j)))
+                .filter_map(|(s, j)| firsts.get(*s).map(|first| first + j))
+                .collect(),
+            None => (0..firsts.last().copied().unwrap_or(0)).collect(),
         }
-        picked
     })?;
     h.charge_call(picked.len() as u64)?;
     let points = picked.into_iter().map(|i| point_ref(h, item, i)).collect();

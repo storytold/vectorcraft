@@ -61,6 +61,13 @@ impl Default for Shadow {
 }
 
 impl Shadow {
+    /// The blur radius in points for a solid whose largest size is `size`.
+    fn blur(self, size: f64) -> f64 {
+        let s = self.sanitized();
+        let blur = (s.softness * size * (BLUR_NEAR + BLUR_PER_DISTANCE * s.distance)).min(MAX_SHADOW_BLUR);
+        if blur.is_finite() { blur } else { 0.0 }
+    }
+
     fn sanitized(self) -> Self {
         Self {
             distance: finite(self.distance, 0.0, 0.0, 1.0),
@@ -147,6 +154,20 @@ impl ShadowPlane {
     pub fn blur(&self) -> f64 {
         self.blur
     }
+}
+
+/// Where a shadow's plane lies ([`ShadowCaster::placement`]): its unit normal toward the object and
+/// two unit axes along it, its level along the normal, the foot of the object's center on it, half
+/// the side of the square it ends at, and the object's largest size.
+#[derive(Clone, Copy, Debug)]
+struct Placement {
+    n: V3,
+    u: V3,
+    w: V3,
+    level: f64,
+    foot: V3,
+    half: f64,
+    size: f64,
 }
 
 /// The faces of one object's solids, gathered to cast one shadow. The solids of one object share
@@ -261,6 +282,19 @@ impl ShadowCaster {
         let p = self.projection?;
         let light = p.light()?;
         let s = shadow.sanitized();
+        let Placement { n, u, w, level, foot, half, size } = self.placement(s, faces)?;
+        let reach = n.dot(light);
+        if !reach.is_finite() || reach < MIN_LIGHT {
+            return None;
+        }
+        let blur = s.blur(size);
+        Some(ShadowPlane { projection: p, light, reach, n, u, w, level, foot, half, blur })
+    }
+
+    /// Where the plane of sanitized settings `s` lies for the faces in the ranges `faces`, whatever
+    /// lights it: `None` when there are none.
+    fn placement(&self, s: Shadow, faces: &[Range<usize>]) -> Option<Placement> {
+        let p = self.projection?;
         let corners = || self.within(faces).flat_map(|face| face.contours.iter().flatten());
         let first = *corners().next()?;
         let (lo, hi) = corners()
@@ -274,17 +308,55 @@ impl ShadowCaster {
                 (r(V3(0.0, -1.0, 0.0)), r(V3(1.0, 0.0, 0.0)), r(V3(0.0, 0.0, 1.0)))
             }
         };
-        let reach = n.dot(light);
-        if !reach.is_finite() || reach < MIN_LIGHT {
-            return None;
-        }
         // The plane: every corner at least `distance` × size in front of it.
         let level = corners().map(|v| n.dot(*v)).fold(f64::INFINITY, f64::min) - s.distance * size;
         let centre = V3((lo.0 + hi.0) / 2.0, (lo.1 + hi.1) / 2.0, (lo.2 + hi.2) / 2.0);
         let foot = add(centre, scale(n, level - n.dot(centre)));
-        let blur = (s.softness * size * (BLUR_NEAR + BLUR_PER_DISTANCE * s.distance)).min(MAX_SHADOW_BLUR);
-        let blur = if blur.is_finite() { blur } else { 0.0 };
-        Some(ShadowPlane { projection: p, light, reach, n, u, w, level, foot, half: 2.0 * s.bounds * size, blur })
+        Some(Placement { n, u, w, level, foot, half: 2.0 * s.bounds * size, size })
+    }
+
+    /// The blur radius in points for `shadow` and the faces in the ranges `faces`, regardless of
+    /// the light direction; `None` when there are no faces.
+    pub fn shadow_blur(&self, shadow: Shadow, faces: &[Range<usize>]) -> Option<f64> {
+        Some(shadow.blur(self.placement(shadow.sanitized(), faces)?.size))
+    }
+
+    /// The rectangle of the plane `shadow` falls on that holds the shadows the faces in the ranges
+    /// `faces` cast toward each of the lights in `toward` (directions toward a light, in view space,
+    /// with y down), widened on each side by the blur radius plus `margin` times the faces' largest
+    /// size and cut where the plane ends: its four corners in view space, in order round it. Every light counts, not only the
+    /// first. `None` when there are no faces, when no light reaches the plane, or when no shadow falls
+    /// within it.
+    pub fn receiver(&self, shadow: Shadow, faces: &[Range<usize>], toward: &[[f64; 3]], margin: f64) -> Option<[[f64; 3]; 4]> {
+        let Placement { n, u, w, level, foot, half, size } = self.placement(shadow.sanitized(), faces)?;
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for t in toward {
+            let light = V3(t[0], t[1], t[2]).unit();
+            let reach = n.dot(light);
+            if !reach.is_finite() || reach < MIN_LIGHT {
+                continue;
+            }
+            for v in self.within(faces).flat_map(|face| face.contours.iter().flatten()) {
+                let d = add(*v, scale(light, -(n.dot(*v) - level) / reach)).sub(foot);
+                let q = [u.dot(d), w.dot(d)];
+                for k in 0..2 {
+                    lo[k] = lo[k].min(q[k]);
+                    hi[k] = hi[k].max(q[k]);
+                }
+            }
+        }
+        let m = shadow.blur(size) + if margin.is_finite() { margin.max(0.0) * size } else { 0.0 };
+        let [a0, b0] = [0, 1].map(|k| (lo[k] - m).clamp(-half, half));
+        let [a1, b1] = [0, 1].map(|k| (hi[k] + m).clamp(-half, half));
+        if !(a1 > a0 && b1 > b0) {
+            return None;
+        }
+        let at = |a: f64, b: f64| {
+            let p = add(foot, add(scale(u, a), scale(w, b)));
+            [p.0, p.1, p.2]
+        };
+        let corners = [at(a0, b0), at(a1, b0), at(a1, b1), at(a0, b1)];
+        corners.iter().flatten().all(|v| v.is_finite()).then_some(corners)
     }
 
     /// The shadow the faces in the ranges `faces` cast on `plane`, on the page, filled with the
