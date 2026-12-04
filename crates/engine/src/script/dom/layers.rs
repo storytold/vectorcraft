@@ -857,9 +857,24 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
 
 /// The ids (at most 20) among `ids` that are the clipping path of a group or layer that keeps other
 /// objects once `ids` are deleted. Deleting one would leave the next object clipping the rest.
+/// Deleting every path of a compound path would leave it empty, so a compound path that clips
+/// counts as deleted too.
 pub(super) fn kept_clipping_paths(d: &Document, ids: &[NodeId]) -> Vec<u64> {
-    let going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+    let mut going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut emptied: Vec<NodeId> = Vec::new();
+    for p in ids.iter().filter_map(|i| d.parent_of(*i)) {
+        if going.contains(&p) || !seen.insert(p) {
+            continue;
+        }
+        let all_go = |n: &crate::doc::Node| n.children().is_some_and(|k| k.iter().all(|k| going.contains(&k.id)));
+        if d.node(p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && all_go(n)) {
+            emptied.push(p);
+        }
+    }
+    going.extend(emptied.iter().copied());
     ids.iter()
+        .chain(&emptied)
         .filter(|i| {
             d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
                 let kids = p.children().map_or(&[][..], Vec::as_slice);
