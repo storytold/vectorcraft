@@ -202,6 +202,33 @@ fn a_short_corner_list_keeps_its_missing_corners_sharp() {
     assert!(matches!(&polygon, LiveShape::Polygon { radii, .. } if *radii == want), "{polygon:?}");
 }
 
+/// A corner list longer than the corners drops its entries past the old last corner, so the
+/// corners a new point count adds are sharp and keep the default kind.
+#[test]
+fn a_long_corner_list_drops_its_entries_past_the_corners() {
+    let mut radii = vec![0.0; 12];
+    radii[0] = 2.0;
+    radii[10] = 7.0;
+    radii[11] = 7.0;
+    let mut kinds = vec![CornerKind::Round; 12];
+    kinds[0] = CornerKind::Chamfer;
+    kinds[10] = CornerKind::Chamfer;
+    kinds[11] = CornerKind::Chamfer;
+    let mut star = LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf: Affine::IDENTITY, radii, kinds, radii_relative: false };
+    star.set_points(6);
+    let mut want_radii = vec![0.0; 12];
+    want_radii[0] = 2.0;
+    let mut want_kinds = vec![CornerKind::Round; 12];
+    want_kinds[0] = CornerKind::Chamfer;
+    assert!(matches!(&star, LiveShape::Star { radii, .. } if *radii == want_radii), "{star:?}");
+    assert!(matches!(&star, LiveShape::Star { kinds, .. } if *kinds == want_kinds), "{star:?}");
+    // A complete list that all corners share still fills the new corners.
+    let mut star =
+        LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf: Affine::IDENTITY, radii: vec![3.0; 10], kinds: vec![], radii_relative: false };
+    star.set_points(6);
+    assert!(matches!(&star, LiveShape::Star { radii, .. } if *radii == vec![3.0; 12]), "{star:?}");
+}
+
 #[test]
 fn a_polygon_reports_and_takes_its_radius_angle_and_equal_sides() {
     let close = |a: f64, b: f64| (a - b).abs() < 1e-9;

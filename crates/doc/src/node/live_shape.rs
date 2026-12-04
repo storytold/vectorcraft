@@ -415,8 +415,10 @@ fn de_points<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
 /// Give a corner list for `old` corners `n` entries: one value all `old` corners shared fills it;
 /// otherwise entries past its end are the default (sharp, round) and entries past `n` go. A list
 /// shorter than `old` holds the default for its missing corners, so it is shared only when that
-/// default is. An empty list stays empty.
+/// default is; entries of a longer list past `old` name no corner and go first. An empty list
+/// stays empty.
 fn spread<T: Copy + PartialEq + Default>(v: &mut Vec<T>, old: usize, n: usize) {
+    v.truncate(old);
     if !v.is_empty() && v.len() < old {
         v.resize(old, T::default());
     }

@@ -201,22 +201,8 @@ impl CustomShape {
                 })
             }
             CustomShape::Polygon {
-                radius,
-                sides,
-                xf,
-                radii,
-                kinds,
-                radii_relative,
-                spoke_ratio: Some(ratio),
-                rounded,
-                randomized,
-                pie,
-                arc_mode,
-            } if (0.0..=1.0).contains(ratio) && rounded.abs() < 1e-9 && randomized.abs() < 1e-9 && *arc_mode == EllipseMode::Whole && {
-                let span = (pie.1 - pie.0).rem_euclid(360.0);
-                span < 1e-9 || 360.0 - span < 1e-9
-            } =>
-            {
+                radius, sides, xf, radii, kinds, radii_relative, spoke_ratio: Some(ratio), rounded, randomized, arc_mode, ..
+            } if (0.0..=1.0).contains(ratio) && rounded.abs() < 1e-9 && randomized.abs() < 1e-9 && *arc_mode == EllipseMode::Whole => {
                 Some(LiveShape::Star {
                     r1: *radius,
                     r2: *radius * ratio,
@@ -233,7 +219,13 @@ impl CustomShape {
 
     /// Whether this shape uses extended add-on parameters beyond what `LiveShape` stores on its own.
     pub fn needs_extra_storage(&self) -> bool {
-        self.to_live_shape().is_none()
+        // A whole shape's `LiveShape` keeps no angles, so angles set for a later arc mode are
+        // stored with it.
+        let angles = match self {
+            CustomShape::Rectangle { pie, .. } | CustomShape::Ellipse { pie, .. } | CustomShape::Polygon { pie, .. } => *pie != (0.0, 360.0),
+            _ => false,
+        };
+        self.to_live_shape().is_none() || angles
     }
 
     /// Write this shape's regenerated path, `LiveShape` (if standard) and `vc-shape-tools` attribute
@@ -315,9 +307,14 @@ impl CustomShape {
             LiveShape::Ellipse { w, h, pie, xf } => {
                 let span = (pie.1 - pie.0).rem_euclid(360.0);
                 let default_mode = if span < 1e-9 || 360.0 - span < 1e-9 { EllipseMode::Whole } else { EllipseMode::Slice };
-                let arc_mode = match stored {
-                    Some(CustomShape::Ellipse { arc_mode, .. }) if default_mode != EllipseMode::Slice => arc_mode,
-                    _ => default_mode,
+                let (pie, arc_mode) = match stored {
+                    // A whole ellipse's `LiveShape` draws the full turn; its stored angles wait
+                    // for another arc mode.
+                    Some(CustomShape::Ellipse { arc_mode: EllipseMode::Whole, pie: angles, .. }) if default_mode != EllipseMode::Slice => {
+                        (angles, EllipseMode::Whole)
+                    }
+                    Some(CustomShape::Ellipse { arc_mode, .. }) if default_mode != EllipseMode::Slice => (pie, arc_mode),
+                    _ => (pie, default_mode),
                 };
                 Some(CustomShape::Ellipse { w, h, pie, arc_mode, xf })
             }
@@ -856,5 +853,14 @@ mod tests {
         assert_eq!(sides, 3);
         let Some(LiveShape::Star { points, .. }) = read_back(Some(0.5), 0).to_live_shape() else { panic!("a live star") };
         assert_eq!(points, 2);
+    }
+
+    /// A whole star draws every point whatever its pie angles hold, so it stays live.
+    #[test]
+    fn a_whole_star_with_other_pie_angles_is_live() {
+        let mut star = read_back(Some(0.5), 5);
+        let CustomShape::Polygon { pie, .. } = &mut star else { panic!("a polygon") };
+        *pie = (0.0, 90.0);
+        assert!(matches!(star.to_live_shape(), Some(LiveShape::Star { points: 5, .. })), "{star:?}");
     }
 }
