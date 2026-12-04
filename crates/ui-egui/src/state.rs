@@ -728,6 +728,18 @@ pub struct UiState {
     /// later can tell whether the line it started with is still the latest one. Not saved.
     #[serde(skip)]
     pub status_sets: u64,
+    /// How many batches of a script's print jobs the desktop's worker has failed to send, so that a
+    /// batch sent later can tell a failure from before it was submitted from one since. Not saved.
+    #[serde(skip)]
+    pub script_print_failures: u64,
+    /// The status bar's hover-note indexes for those failures, each with its count in
+    /// `script_print_failures`, while those notes are kept. Not saved.
+    #[serde(skip)]
+    pub script_print_failure_notes: Vec<(u64, usize)>,
+    /// The sent batch's note that heads the status bar's hover notes, so the next sent batch
+    /// replaces it instead of adding another. Not saved.
+    #[serde(skip)]
+    pub script_print_receipt: Option<String>,
     /// The Replace Font request behind the status bar's warning ([`ReplaceFontWarning`]). Not saved.
     #[serde(skip)]
     pub replace_font_warning: Option<ReplaceFontWarning>,
@@ -1542,6 +1554,9 @@ impl Default for UiState {
             touch_drawing_tool: None,
             status: String::new(),
             status_sets: 0,
+            script_print_failures: 0,
+            script_print_failure_notes: Vec::new(),
+            script_print_receipt: None,
             replace_font_warning: None,
             live_warning: None,
             last_find: None,
