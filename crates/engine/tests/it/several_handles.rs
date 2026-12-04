@@ -150,6 +150,29 @@ fn picked_handles_stay_picked_after_a_cmd_drag_of_one_of_them() {
     near(anchor(&s, id, 2).h_in, Point::new(310.0, 140.0));
 }
 
+/// Both handles stay picked after a Cmd/Ctrl+Shift drag of one of them, and after Escape during
+/// one.
+#[test]
+fn picked_handles_stay_picked_after_a_cmd_shift_drag_of_one_of_them() {
+    for escape in [false, true] {
+        let (mut s, id) = session();
+        click(&mut s, Point::new(180.0, 100.0), Mods::default());
+        click(&mut s, Point::new(300.0, 140.0), shift());
+        let cmd_shift = Mods { cmd: true, shift: true, ..Mods::default() };
+        pointer(&mut s, PointerKind::Down, Point::new(180.0, 100.0), cmd_shift);
+        pointer(&mut s, PointerKind::Drag, Point::new(220.0, 100.0), cmd_shift);
+        if escape {
+            s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+        }
+        pointer(&mut s, PointerKind::Up, Point::new(220.0, 100.0), cmd_shift);
+        let x = if escape { 180.0 } else { 220.0 };
+        near(anchor(&s, id, 1).h_out, Point::new(x, 100.0));
+        drag(&mut s, Point::new(300.0, 140.0), Point::new(310.0, 140.0), Mods::default());
+        near(anchor(&s, id, 1).h_out, Point::new(x + 10.0, 100.0));
+        near(anchor(&s, id, 2).h_in, Point::new(310.0, 140.0));
+    }
+}
+
 /// Escape during a Cmd/Ctrl drag of one of two picked handles puts the handle back and leaves both
 /// picked.
 #[test]

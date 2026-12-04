@@ -1932,7 +1932,7 @@ impl DirectSelectionTool {
     /// Cmd/Ctrl ([`Self::mirrors`]) on one of two or more picked handles (`picks`, as they were
     /// before the press), a drag moves them all; any other press drags that handle alone, as before
     /// handles could be picked, so a Cmd/Ctrl drag mirrors its opposite handle. The picked handles
-    /// stay picked after such a Cmd/Ctrl drag of one of them.
+    /// stay picked after such a Cmd/Ctrl or Cmd/Ctrl+Shift drag of one of them.
     fn press_handle(
         &mut self,
         cx: &ToolContext,
@@ -1965,8 +1965,10 @@ impl DirectSelectionTool {
         };
         let handle = (id, (si, ai, out));
         let on = picks.get(&id).is_some_and(|set| set.contains(&handle.1));
-        let among_several = on && !ev.mods.shift && picks.values().map(BTreeSet::len).sum::<usize>() > 1;
-        let keeps_picks = among_several && self.mirrors(ev);
+        let one_of_several = on && picks.values().map(BTreeSet::len).sum::<usize>() > 1;
+        let among_several = one_of_several && !ev.mods.shift;
+        // A mirroring drag keeps the picks with Shift held too.
+        let keeps_picks = one_of_several && self.mirrors(ev);
         let begin = if among_several && !keeps_picks {
             let items = picks.iter().flat_map(|(id, set)| set.iter().map(|h| (*id, *h))).collect();
             self.state = State::Handles { handle, from, start: p, items, began: false };
