@@ -172,6 +172,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     ("app.home", "Home", "", "{} shows the Home screen (new file presets, Open) over the open documents; choosing a document tab returns to it"),
     ("edit.preferences", "Preferences…", "Cmd+K", "{category?} open Preferences (engine: prefs.get / prefs.set / prefs.list)"),
+    (
+        "prefs.agents",
+        "AI Integrations",
+        "",
+        "{controlPort?: 0–65535, readRoot?: string, writeRoot?: string, whenAppClosed?: launch|headless|error} the agent settings of Preferences › AI Integrations (agents in the open window through the ArtCraft Launcher's switch); given keys are saved where vectorcraft-cli mcp reads them, refused from an agent's request → {settings, status: {port, launchFlags, error}, allowed, mcpFlag}; an error in the web build and in a run without preferences",
+    ),
     ("edit.keyboardShortcuts", "Keyboard Shortcuts…", "Cmd+Alt+Shift+K", "{}"),
     (
         "view.refreshMonitorProfile",
@@ -1733,13 +1739,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.cancelOpen",
         "Cancel Opening",
         "",
-        "{} stop opening every file being read in the background (its progress window's Cancel): the files don't open → {cancelled: n}",
+        "{} stop opening every file being read in the background and every DWG drawing being converted (its progress window's Cancel): the files don't open and the drawings don't open or place → {cancelled: n}",
     ),
     (
         "file.openInBackground",
         "Continue in Background",
         "",
-        "{} close the progress window of the files being opened; they go on being read, shown in the status bar → {hidden: n}",
+        "{} close the progress window of the files being opened and the DWG drawings being converted; they go on, shown in the status bar → {hidden: n}",
     ),
     (
         "file.cancelPlace",

@@ -279,6 +279,12 @@ pub trait Tool: Send {
     fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<NodeId> {
         None
     }
+    /// Does a press at `p` with Cmd/Ctrl and `mods` held stay with the tool, instead of going to
+    /// the selection tool the session lends for Cmd/Ctrl? Direct Selection keeps a press on a shown
+    /// direction handle, where Cmd/Ctrl mirrors the opposite handle.
+    fn keeps_cmd_press(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> bool {
+        false
+    }
     /// What the Info panel shows for the tool as it is now: the drag in progress (a move of the
     /// selection, a gradient vector, a handle the Pen pulls out, a Scale, Rotate, Reflect or Shear
     /// tool drag), or the Paintbrush's brush. None for a tool with nothing of its own to show.
@@ -686,6 +692,7 @@ pub(crate) mod testutil {
             selection_tolerance: 3.0,
             anchor_size: 3,
             path_only: false,
+            unfilled_interiors: false,
             type_path_only: false,
             double_click_isolate: true,
             double_click_adds_anchor: false,
