@@ -564,6 +564,32 @@ fn a_waiting_click_on_a_button_a_handler_disabled_is_dropped() {
 }
 
 #[test]
+fn a_line_of_clicks_that_can_no_longer_run_does_not_settle_the_open_edit() {
+    let mut s = one_doc();
+    run_in_app(
+        &mut s,
+        "#targetengine switches\nvar p = new Window('palette'); var off = p.add('button', undefined, 'Off'); \
+         var go = p.add('button', undefined, 'Go'); off.onClick = function () { go.enabled = false; vc.log('off'); }; \
+         go.onClick = function () { vc.log('go'); }; p.show();",
+    );
+    let id = only_palette(&s);
+    assert_eq!(run(&mut s, "confirm('Go?');").unwrap()["running"], true);
+    assert!(pump(&mut s).is_none());
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(2)), Ok(Waiting::Added));
+    assert!(s.script_answer(DialogAnswer::Confirm(true)));
+    pump(&mut s).unwrap().unwrap();
+    assert!(s.script_palette_start().expect("the first click starts its run").is_ok());
+    assert_eq!(pump(&mut s).unwrap().unwrap()["log"], json!(["off"]));
+    // Settling would fail here, so a start that tries to settle gives an error.
+    SETTLE_FAILS.with(|f| f.set(true));
+    let started = s.script_palette_start();
+    SETTLE_FAILS.with(|f| f.set(false));
+    assert!(started.is_none(), "the stale click does not settle the open edit: {:?}", started.map(|r| r.map_err(|e| e.to_string())));
+    assert_eq!(s.script_palette_events_waiting(), 0);
+}
+
+#[test]
 fn a_palette_click_during_another_run_runs_after_it() {
     let mut s = one_doc();
     run_in_app(&mut s, TOOLS);

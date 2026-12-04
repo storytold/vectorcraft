@@ -863,6 +863,8 @@ impl VectorcraftApp {
             toast::post(&ctx, &WindowKey::main(), Toast::new(t.message).tone(tone(t.level)).timeout(Some(t.seconds as f32)));
         }
         menus::native::sync(self, &ctx);
+        // A palette event whose start failed tries again after this pass's input.
+        crate::script_palettes::clear_failed_start(self, &ctx);
         // A palette event that waited for an undo group this pass ended starts its run next frame.
         if crate::script_palettes::can_start(self) {
             ctx.request_repaint();
