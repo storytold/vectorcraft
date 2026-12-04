@@ -71,6 +71,104 @@ fn info(p: &Panel) -> Value {
 }
 
 #[test]
+fn the_edit_target_is_reused_until_the_document_or_selection_changes() {
+    use std::sync::Arc;
+    use vectorcraft_doc::SymbolPart;
+
+    use super::blend::edit_target;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = egui::Context::default();
+    let art = |app: &mut VectorcraftApp| {
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let ids: Vec<NodeId> = (0..3)
+            .map(|i| {
+                let value = app.run("shape.rectangle", json!({"x": i * 80, "y": 0, "width": 20, "height": 20})).unwrap();
+                NodeId(value["id"].as_u64().unwrap())
+            })
+            .collect();
+        app.run("select.set", json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+        let blend = NodeId(app.run("object.blend.make", json!({"spacing": "steps", "steps": 5})).unwrap()["id"].as_u64().unwrap());
+        app.run("select.set", json!({"ids": [ids[0].0, blend.0, ids[1].0]})).unwrap();
+        (ids, blend)
+    };
+    let resolved = |app: &VectorcraftApp| edit_target(app, &ctx).unwrap().2;
+    let (ids, blend) = art(&mut app);
+    let first = resolved(&app);
+    assert_eq!(*first, vec![(ids[0], Some(blend)), (blend, Some(blend)), (ids[1], Some(blend))]);
+    for _ in 0..3 {
+        assert!(Arc::ptr_eq(&first, &resolved(&app)), "unchanged passes reuse the resolved key");
+    }
+
+    // Release, Undo and Redo change the nearest blends while the selected ids stay the same.
+    let selection = app.session.active().unwrap().selection.objects.clone();
+    let mut previous = first.clone();
+    for (cmd, has_blend) in [("object.blend.release", false), ("edit.undo", true), ("edit.redo", false), ("edit.undo", true)] {
+        app.run(cmd, json!({})).unwrap();
+        // Release selects its results; keep the original ids to isolate the document change.
+        app.session.active_mut().unwrap().selection.objects = selection.clone();
+        let next = resolved(&app);
+        assert_ne!(previous, next, "{cmd} changes the nearest blends for the same selected ids");
+        if has_blend {
+            assert_eq!(next, first, "Undo restores the nearest blends");
+        } else {
+            assert_eq!(*next, vec![(ids[0], None), (blend, None), (ids[1], None)], "Release leaves no nearest blends");
+        }
+        assert!(Arc::ptr_eq(&next, &resolved(&app)), "the new revision reuses its resolution");
+        previous = next;
+    }
+
+    // Only the middle selected id changes, at the same revision, length, first and last id.
+    app.session.active_mut().unwrap().selection.objects[1] = ids[2];
+    let changed_selection = resolved(&app);
+    assert_ne!(previous, changed_selection, "a selection change updates the resolved pairs");
+    assert_eq!(changed_selection[1], (ids[2], None), "the unblended rectangle has no nearest blend");
+    assert!(Arc::ptr_eq(&changed_selection, &resolved(&app)), "the new selection reuses its resolution");
+
+    // Symbol parts resolve to no blends, including when the selected object ids stay the same.
+    app.session.active_mut().unwrap().selection.symbol_part = Some(SymbolPart { instance: blend, path: vec![0] });
+    let part = resolved(&app);
+    assert_ne!(changed_selection, part);
+    assert_eq!(
+        *part,
+        vec![(ids[0], None), (ids[2], None), (ids[1], None)],
+        "symbol-part selections keep every selected id and resolve none to a blend"
+    );
+    assert!(Arc::ptr_eq(&part, &resolved(&app)), "the same symbol part reuses its resolution");
+    app.session.active_mut().unwrap().selection.symbol_part.as_mut().unwrap().path = vec![1];
+    let other_part = resolved(&app);
+    assert!(!Arc::ptr_eq(&part, &other_part), "the key is resolved for the new symbol-part selection");
+    app.session.active_mut().unwrap().selection.symbol_part = None;
+    let whole = resolved(&app);
+    assert_ne!(other_part, whole, "leaving symbol-part selection restores the nearest blends");
+    assert_eq!(whole, changed_selection);
+
+    // The revert count invalidates the cache even at the same revision and selection.
+    app.session.active_mut().unwrap().reverts += 1;
+    let reverted = resolved(&app);
+    assert!(!Arc::ptr_eq(&whole, &reverted), "the key is resolved for the new document state after reverting");
+    assert!(Arc::ptr_eq(&reverted, &resolved(&app)));
+
+    // Another document uses the same ids, revision, revert count and selection.
+    let st = app.session.active().unwrap();
+    let (revision, reverts, selection) = (st.revision, st.reverts, st.selection.objects.clone());
+    let (other_ids, other_blend) = art(&mut app);
+    assert_eq!((other_ids, other_blend), (ids, blend));
+    let st = app.session.active_mut().unwrap();
+    st.revision = revision;
+    st.reverts = reverts;
+    st.selection.objects = selection;
+    let other_document = resolved(&app);
+    assert!(!Arc::ptr_eq(&reverted, &other_document), "the key is resolved for the new document state in another document");
+    assert!(Arc::ptr_eq(&other_document, &resolved(&app)));
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let original_document = resolved(&app);
+    assert!(!Arc::ptr_eq(&other_document, &original_document), "the key is resolved for the new document state when returning to the first document");
+    assert_eq!(original_document, reverted);
+    assert!(Arc::ptr_eq(&original_document, &resolved(&app)));
+}
+
+#[test]
 fn the_controls_are_dimmed_until_a_blend_or_two_objects_are_selected() {
     let mut app = app();
     app.run("select.none", json!({})).unwrap();
@@ -654,6 +752,30 @@ fn an_unfinished_steps_value_is_dropped_when_a_targeted_layer_loses_a_blend() {
     p.key(Key::Enter, Modifiers::NONE);
     let app = p.app();
     assert_eq!((spec(&app, a).spacing, spec(&app, b).spacing), (BlendSpacing::Steps(5), BlendSpacing::Steps(1)), "b takes 1 step, not 3+1");
+}
+
+#[test]
+fn an_unfinished_steps_value_is_dropped_when_the_selected_keys_lose_their_blend() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let mut app = app();
+    let keys = app.session.active().unwrap().selection.objects.clone();
+    app.run("object.blend.options", json!({"spacing": "steps", "steps": 5})).unwrap();
+    app.run("object.blend.make", json!({"createSpine": "never"})).unwrap();
+    app.run("select.set", json!({"ids": keys.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    let mut p = Panel::new(app, show);
+    assert_eq!(info(&p)["target"], "blend");
+    p.click_role("Steps:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("3+");
+
+    p.app().run("object.blend.release", json!({})).unwrap();
+    assert_eq!(p.app().session.active().unwrap().selection.objects, keys, "Release keeps the same keys selected");
+    assert_eq!(info(&p)["target"], "defaults");
+    p.frame();
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(info(&p)["steps"], 1, "the new-blend defaults take 1 step, not 3+1");
 }
 
 #[test]
