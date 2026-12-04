@@ -20,6 +20,7 @@ mod copy_direct_selection;
 mod delete_path_pieces;
 mod dimensions;
 mod direct_handle_mirror;
+mod document_patch;
 mod ellipse_drag_anchors;
 mod eraser_open_fill;
 mod eyedropper_sources;
