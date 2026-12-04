@@ -532,9 +532,15 @@ pub(crate) fn asking_to_print(app: &VectorcraftApp) -> bool {
     with_host(app, |host, _| host.is_open::<ScriptPrint>()).unwrap_or(false)
 }
 
-/// Whether a dialog is open or waits to open: a script's dialog opens only over nothing.
+/// Whether a dialog is open or waits to open: a script's dialog opens only over nothing. A
+/// script's palettes ([`crate::script_palettes`]) stay open beside the documents and are not
+/// counted.
 pub(crate) fn busy(app: &VectorcraftApp) -> bool {
-    app.any_dialog_open() || with_host(app, |host, _| !host.is_empty()).unwrap_or(false)
+    let other = |host: &mut DialogHost| {
+        let open = host.open_dialogs();
+        !host.is_empty() && (open.is_empty() || open.iter().any(|d| d.key.as_deref() != Some(crate::script_palettes::KIND)))
+    };
+    app.any_dialog_open() || with_host(app, |host, _| other(host)).unwrap_or(false)
 }
 
 /// Whether the run's question can open now: over nothing, or over the script's ScriptUI dialog
@@ -764,7 +770,8 @@ pub(crate) fn ask_to_close(app: &mut VectorcraftApp) {
             Some(parent) => {
                 host.open_child(close_question(), parent);
             }
-            None if host.is_empty() => {
+            // The script's palettes stay open beside the question.
+            None if host.is_empty() || host.open_dialogs().iter().all(|d| d.key.as_deref() == Some(crate::script_palettes::KIND)) => {
                 host.open(close_question());
             }
             None => {}

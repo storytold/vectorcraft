@@ -31,8 +31,8 @@ use super::super::edit::selected_roots;
 use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
 use super::super::object::{
-    aligned_symbol_transforms, choice, keep_aligned_in_with, keep_symbol_instances_aligned, object_bounds_transform, scaling, transform_node,
-    transform_patterns,
+    aligned_symbol_transforms, choice, keep_aligned_in_with, keep_symbol_instances_aligned, object_bounds_transform, object_bounds_transform_keeping,
+    refit_drawn, scaling, transform_node, transform_patterns,
 };
 use super::super::objects_on_path;
 use super::super::typecmd::refresh_bounds_of;
@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Match Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame, and a size that a target has no width or height to take is refused, as is a stacking match that would move a clipping path; to match places, use object.align {to: \"key\"} → {source, count}",
+            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame after it is turned, with no smallest scale. The side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. A size that a target has no width or height to take, or that a stroke or an effect that does not scale keeps it from reaching, is refused, as is a stacking match that would move a clipping path; to match places, use object.align {to: \"key\"} → {source, count}",
             has_multi,
             match_objects
         ),
@@ -186,14 +186,14 @@ fn place(at: Point, size: Option<(f64, f64)>, strokes: bool, corners: bool) -> V
 
 /// Transform each object of `xfs` by its own transform as undo step `label`, strokes and effects
 /// scaling with Scale Strokes & Effects `strokes`, corners with Scale Corners `corners`, pattern
-/// tiles as Transform Pattern Tiles says. When every transform is (within rounding) the identity,
-/// nothing changes.
-fn transform_each(s: &mut Session, label: &str, strokes: bool, corners: bool, xfs: &[(NodeId, Affine)]) -> Result<()> {
+/// tiles as the command's params `p` or Transform Pattern Tiles say. When every transform is
+/// (within rounding) the identity, nothing changes.
+fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, corners: bool, xfs: &[(NodeId, Affine)]) -> Result<()> {
     let still = |xf: &Affine| xf.as_coeffs().iter().zip(Affine::IDENTITY.as_coeffs()).all(|(a, b)| (a - b).abs() <= 1e-9);
     if xfs.iter().all(|(_, xf)| still(xf)) {
         return Ok(());
     }
-    let p = json!({ "strokes": strokes, "corners": corners });
+    let p = scaling_params(p, strokes, corners);
     let ids: Vec<NodeId> = xfs.iter().map(|(id, _)| *id).collect();
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &ids)?;
@@ -205,6 +205,17 @@ fn transform_each(s: &mut Session, label: &str, strokes: bool, corners: bool, xf
         }
         Ok(())
     })
+}
+
+/// The params [`scaling`] and [`transform_patterns`] read: Scale Strokes & Effects `strokes`, Scale
+/// Corners `corners`, and the `patterns` value of the command's params `p`. That one is absent on a
+/// first run, which takes the preference, and present when its journal entry is replayed.
+fn scaling_params(p: &Value, strokes: bool, corners: bool) -> Value {
+    let mut q = json!({ "strokes": strokes, "corners": corners });
+    if let Some(v) = p.get("patterns").filter(|v| v.is_boolean()) {
+        q["patterns"] = v.clone();
+    }
+    q
 }
 
 /// The `scaleStrokes` param, else the Scale Strokes & Effects preference. The value joins the
@@ -280,7 +291,7 @@ fn grid(s: &mut Session, p: &Value) -> Result<Value> {
         .enumerate()
         .filter_map(|(i, (id, b))| Some((*id, Affine::translate(Point::new(*xs.get(i % cols)?, *ys.get(i / cols)?) - b.center()))))
         .collect();
-    transform_each(s, "Arrange in Grid", false, s.prefs.scale_corners, &xfs)?;
+    transform_each(s, "Arrange in Grid", p, false, s.prefs.scale_corners, &xfs)?;
     Ok(json!({ "count": n }))
 }
 
@@ -317,7 +328,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     if !moves {
         return Ok(json!({ "count": items.len() }));
     }
-    let p = json!({ "strokes": false });
+    let p = scaling_params(p, false, s.prefs.scale_corners);
     let ids: Vec<NodeId> = items.iter().map(|(id, _, _)| *id).collect();
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &ids)?;
@@ -377,7 +388,7 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     let (ba, bb) = (box_of(s, a)?, box_of(s, b)?);
     let to = |o: &OrientedBox| place(o.center(), size.then(|| (o.rect.width(), o.rect.height())), strokes, corners);
     let xfs = [(a, object_bounds_transform(s, &to(&bb), a)?), (b, object_bounds_transform(s, &to(&ba), b)?)];
-    transform_each(s, "Swap Objects", strokes, corners, &xfs)?;
+    transform_each(s, "Swap Objects", p, strokes, corners, &xfs)?;
     Ok(json!({}))
 }
 
@@ -407,7 +418,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         };
         xfs.push((id, object_bounds_transform(s, &place(b.center(), size, strokes, corners), top)?));
     }
-    let p = json!({ "strokes": strokes, "corners": corners });
+    let p = scaling_params(p, strokes, corners);
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &[top])?;
     let ids = s.edit("Replace with Top Object", |d, sel| {
@@ -451,7 +462,7 @@ fn size(s: &mut Session, p: &Value) -> Result<Value> {
             xfs.push((id, object_bounds_transform(s, &q, id)?));
         }
     }
-    transform_each(s, "Set Size of Each", strokes, corners, &xfs)?;
+    transform_each(s, "Set Size of Each", p, strokes, corners, &xfs)?;
     Ok(json!({ "count": xfs.len() }))
 }
 
@@ -532,36 +543,18 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             q["reference"] = json!(reference);
             q["strokes"] = json!(strokes);
             q["corners"] = json!(corners);
-            xf = object_bounds_transform(s, &q, id)?;
+            // Any scale the source's size asks for, however small.
+            xf = object_bounds_transform_keeping(s, &q, id, 0.0)?;
         }
+        // Rotation and the fit below keep the reference point in place.
+        let at = b.to_doc() * vectorcraft_geom::reference_point(b.rect, reference as usize);
+        let turned = Affine::rotate_about(-turn.to_radians(), at);
         if turn.abs() > 1e-9 {
-            // Rotation uses the reference point that sizing keeps in place.
-            let at = b.to_doc() * vectorcraft_geom::reference_point(b.rect, reference as usize);
-            xf = Affine::rotate_about(-turn.to_radians(), at) * xf;
+            xf = turned * xf;
         }
         if wanted.is_some() {
-            let sc = scaling(s, &json!({ "strokes": strokes, "corners": corners }));
-            let d = &s.doc()?.doc;
-            let symbols = d.symbol_boxes();
-            let measure = |xf| {
-                d.node(id).and_then(|n| {
-                    let mut n = n.clone();
-                    transform_node(&mut n, xf, sc, true);
-                    let frame = OrientedBox { angle: n.bbox_angle, rect: Rect::ZERO };
-                    effects::preview::bounds_in_with(&symbols, &n, frame.to_doc().inverse(), s.bounds_measure())
-                })
-            };
-            let misses = |measured: Option<Rect>| {
-                measured.is_none_or(|r| match size {
-                    "width" => (r.width() - w).abs() > 1e-6,
-                    "height" => (r.height() - h).abs() > 1e-6,
-                    _ => (r.width() - w).abs() > 1e-6 || (r.height() - h).abs() > 1e-6,
-                })
-            };
-            // The sized and turned object, measured in its final frame, must have the size asked for.
-            if misses(measure(xf)) {
-                return Err(bad(C, format!("object {} can't take the requested size", id.0)));
-            }
+            let fit = Fit { at, refi: reference as usize, goal: match_goal(size, (w, h), b.rect), strokes, corners };
+            xf = fit_turned(s, id, (xf, turned), fit).ok_or_else(|| bad(C, format!("object {} can't take the requested size", id.0)))?;
         }
         xfs.push((id, xf));
     }
@@ -607,6 +600,88 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(count)
+}
+
+/// The size a target of Match Objects ends with: for `size` "width" ("height") the source's width
+/// `w` (height `h`), the other side following in proportion to the target's box `b`; for "both", the
+/// source's width and height.
+fn match_goal(size: &str, (w, h): (f64, f64), b: Rect) -> [f64; 2] {
+    let follow = |side: f64, from: f64, to: f64| if from > 0.0 { side * to / from } else { side };
+    match size {
+        "width" => [w, follow(b.height(), b.width(), w)],
+        "height" => [follow(b.width(), b.height(), h), h],
+        _ => [w, h],
+    }
+}
+
+/// What [`fit_turned`] fits a target of Match Objects to.
+struct Fit {
+    /// The target's reference point, which stays in place.
+    at: Point,
+    /// That point's index on the 9-point grid.
+    refi: usize,
+    /// The width and height wanted ([`match_goal`]).
+    goal: [f64; 2],
+    /// Scale Strokes & Effects.
+    strokes: bool,
+    /// Scale Corners.
+    corners: bool,
+}
+
+/// `xf`, which sizes and turns object `id`, made to give the object the size `fit.goal` (within
+/// 1e-9 of the larger of 1 and each side) as `object.setBounds` measures it in the frame the object
+/// ends in. When it misses, for example when a stroke or an effect does not turn with the art,
+/// scales in that frame are fitted with [`refit_drawn`] from the object turned by `turned` alone,
+/// and point `fit.refi` of the fitted box goes to `fit.at`. The object is measured before Align to
+/// Pixel Grid snaps it, as every transform snaps it after. `None` when no scale gives the size.
+fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: Fit) -> Option<Affine> {
+    let Fit { at, refi, goal, strokes, corners } = fit;
+    let sc = scaling(s, &json!({ "strokes": strokes, "corners": corners }));
+    let how = s.bounds_measure();
+    let d = &s.doc().ok()?.doc;
+    let symbols = d.symbol_boxes();
+    let n = d.node(id)?;
+    let moved = |xf: Affine| {
+        let mut n = n.clone();
+        n.transform(xf, sc);
+        n
+    };
+    // The angle the object's box ends at after `xf`, as `Node::transform` sets it (a layer keeps its own).
+    let angle_after = |xf: Affine| if n.is_layer() { n.bbox_angle } else { vectorcraft_doc::orient::transformed_angle(n.bbox_angle, xf) };
+    // The frame the turn gives; sizing can leave the art without a width or a height to show it.
+    let frame = OrientedBox { angle: angle_after(turned), rect: Rect::ZERO };
+    let to_local = frame.to_doc().inverse();
+    let measure = |xf: Affine| effects::preview::bounds_in_with(&symbols, &moved(xf), to_local, how);
+    let tolerances = goal.map(|side| 1e-9 * side.max(1.0));
+    let fits = |r: Rect| [r.width(), r.height()].into_iter().zip(goal).zip(tolerances).all(|((v, g), t)| (v - g).abs() <= t);
+    let keeps_angle = |xf: Affine| vectorcraft_geom::normalize_deg(angle_after(xf) - frame.angle).abs() <= 1e-6;
+    let rp = frame.to_local(at);
+    // The object turned by `turned`, then scaled by `sx` and `sy` in the frame about the reference point.
+    let scaled = |sx: f64, sy: f64| {
+        frame.conjugate(Affine::translate(rp.to_vec2()) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-rp.to_vec2())) * turned
+    };
+    // `xf` with point `refi` of the box as measured moved to the reference point's place: a stroke
+    // or an effect that does not turn with the art moves it.
+    let placed = |xf: Affine| -> Option<(Affine, Rect)> {
+        let b = measure(xf)?;
+        let correction = rp - vectorcraft_geom::reference_point(b, refi);
+        if correction.x.abs() <= 1e-12 && correction.y.abs() <= 1e-12 {
+            return Some((xf, b));
+        }
+        let xf = frame.conjugate(Affine::translate(correction)) * xf;
+        Some((xf, measure(xf)?))
+    };
+    let accepts = |xf: Affine, b: Rect| fits(b) && keeps_angle(xf);
+    if let Some((xf, _)) = placed(xf).filter(|(xf, b)| accepts(*xf, *b)) {
+        return Some(xf);
+    }
+    // The sizing above can leave the art without a width or a height that the turned object needs,
+    // so the fit starts again from the object as it is, turned.
+    let now = measure(turned)?;
+    let ratio = |g: f64, v: f64| if v > 1e-9 { g / v } else { 1.0 };
+    let start = (ratio(goal[0], now.width()), ratio(goal[1], now.height()));
+    let (sx, sy, _) = refit_drawn(|sx, sy| measure(scaled(sx, sy)), refi, goal, start, [true, true], Some(tolerances))?;
+    placed(scaled(sx, sy)).filter(|(xf, b)| accepts(*xf, *b)).map(|(xf, _)| xf)
 }
 
 /// The sets of two or more of `items` (each in the order given) whose rects overlap or touch,
@@ -949,6 +1024,6 @@ fn sort(s: &mut Session, p: &Value) -> Result<Value> {
         };
         xfs.push((o.id, object_bounds_transform(s, &q, o.id)?));
     }
-    transform_each(s, "Sort Objects", strokes, corners, &xfs)?;
+    transform_each(s, "Sort Objects", p, strokes, corners, &xfs)?;
     Ok(count)
 }

@@ -252,7 +252,10 @@ fn artboard_items(app: &VectorcraftApp) -> Vec<Node> {
             .collect();
     let unlock: Vec<Node> =
         [entry("Unlock Selected", sel.clone(), false), entry("Unlock All", (0..n).collect(), false)].into_iter().flatten().collect();
-    for (label, items) in [("Lock Artboards", lock), ("Unlock Artboards", unlock)] {
+    for (label, mut items) in [("Lock Artboards", lock), ("Unlock Artboards", unlock)] {
+        // The selected and unselected targets are disjoint. If All matches a narrower row, it
+        // is adjacent to it after empty rows are removed. Keep the narrower row for that command key.
+        items.dedup_by(|a, b| matches!((a, b), (Node::Item(a), Node::Item(b)) if a.command == b.command));
         if !items.is_empty() {
             v.push(sub(label, items));
         }

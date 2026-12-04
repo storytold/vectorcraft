@@ -429,3 +429,36 @@ fn the_wells_show_a_gradient_and_none_as_the_tools_proxy_does() {
         assert!(color.shows_value(well), "the Color panel shows a well that reads as {well:?}");
     }
 }
+
+#[test]
+fn the_color_panel_edits_the_selected_stroke_well_without_changing_fill() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#224466"})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#aa5522"})).unwrap();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let (fill, stroke) = paints_hex(&panel.app());
+    let fill_well = panel.rect("Fill");
+    let stroke_well = panel.rect("Stroke");
+    let stroke_hit = egui::pos2(stroke_well.center().x, (fill_well.bottom() + stroke_well.bottom()) / 2.0);
+    assert!(stroke_well.contains(stroke_hit) && !fill_well.contains(stroke_hit), "click the exposed part of Stroke");
+    panel.click_at(stroke_hit);
+    assert!(!panel.app().session.fill_active, "the Color panel made Stroke active");
+    panel.click("Black");
+    assert_eq!(paints_hex(&panel.app()), (fill.clone(), "#000000".into()));
+    assert_ne!(stroke, "#000000");
+
+    panel.click_with("White", egui::Modifiers::ALT);
+    assert_eq!(paints_hex(&panel.app()), ("#ffffff".into(), "#000000".into()));
+    assert!(!panel.app().session.fill_active, "Alt edits Fill without activating it");
+
+    panel.click("None");
+    assert_eq!(paints_hex(&panel.app()), ("#ffffff".into(), String::new()));
+
+    panel.click("Fill");
+    assert!(panel.app().session.fill_active);
+    panel.click("Black");
+    assert_eq!(paints_hex(&panel.app()), ("#000000".into(), String::new()));
+}

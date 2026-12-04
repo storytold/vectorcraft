@@ -1244,8 +1244,8 @@ fn the_artboard_tools_lock_entries_have_something_to_change() {
         Some(sub) => menu_labels(children_of(sub)),
         None => vec![],
     };
-    assert_eq!(subs("Lock Artboards"), ["Lock All Except Selected", "Lock All"], "the selected artboard is locked already");
-    assert_eq!(subs("Unlock Artboards"), ["Unlock Selected", "Unlock All"]);
+    assert_eq!(subs("Lock Artboards"), ["Lock All Except Selected"], "only the unselected artboard can be locked");
+    assert_eq!(subs("Unlock Artboards"), ["Unlock Selected"], "only the selected artboard can be unlocked");
 }
 
 /// A right-click on an artboard that isn't selected selects it alone; on a selected one the selection

@@ -316,7 +316,7 @@ fn run_format_after_typing(app: &mut VectorcraftApp, mut p: Value, editing: Opti
     app.run("text.setRangeStyle", p)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FormatTarget {
     Objects(Vec<NodeId>, Option<SymbolPart>),
     Story(Vec<NodeId>),
@@ -1262,6 +1262,11 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
 }
 
+/// Whether [`show`] draws only the empty state: no type is selected and the Snap to Glyph options are hidden.
+pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
+    text_style(app).is_none() && !app.ui.snap_to_glyph_options
+}
+
 /// The Character panel: the controls over the selected type (an empty state without any), then the
 /// Snap to Glyph options while they are shown, which need no type.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -1318,9 +1323,66 @@ fn snap_to_glyph(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
+/// What the bars' Font Size field edits, as its edit target: the document, how many times File ›
+/// Revert and Undo or Redo replaced its content (after which a node id can name another object),
+/// and the text `text.setStyle` changes ([`format_target`]): the range or story the Type tool has
+/// selected, all of the edited text at a caret, else the selected stories. The field drops a value
+/// typed and not yet committed when this changes, even where the new text has the same size.
+fn size_target(app: &VectorcraftApp) -> Option<(u64, u64, u64, FormatTarget)> {
+    let st = app.session.active()?;
+    // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
+    // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
+    // the length the text has with it ([`pending_text_len`]). A caret changes the whole text
+    // wherever it is ([`range_style`]); a range over the whole text keys as a caret does.
+    let o = app.session.tool_options();
+    let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
+    let editing = text_editing(app).map(|(id, a, b)| {
+        let unapplied_typing = o.get("typing").and_then(Value::as_bool) == Some(true)
+            && st.interaction.as_ref().is_some_and(|it| it.label == "Typing" && it.preview.is_some() && std::sync::Arc::ptr_eq(&it.doc, &st.doc));
+        let (a, b, len) = if unapplied_typing {
+            let (a, b) = (offset("start"), offset("end"));
+            pending_text_len(st, id).map_or((a, b, None), |len| (a.min(len), b.min(len), Some(len)))
+        } else {
+            let len = st.doc.node(id).and_then(|node| match &node.kind {
+                NodeKind::Text(t) => Some(vectorcraft_text::edit::runs_len(&t.runs)),
+                _ => None,
+            });
+            (a, b, len)
+        };
+        if b > a && !(a == 0 && len.is_some_and(|len| b >= len)) { (id, a, b) } else { (id, 0, 0) }
+    });
+    Some((st.uid, st.reverts, st.history_restores, format_target(app, editing)))
+}
+
+/// The byte length text `id` will have once the typing that Real-time Drawing off leaves unapplied
+/// is applied: the stored text with the `text.editRange` preview's range replaced by its runs.
+/// `None` for a frame of a threaded story, whose text can reflow from other frames, when the
+/// preview is not an edit of `id`, or when its range does not fit the stored text.
+fn pending_text_len(st: &DocState, id: NodeId) -> Option<usize> {
+    if st.doc.story_of(id).len() > 1 {
+        return None;
+    }
+    let (cmd, params) = st.interaction.as_ref()?.preview.as_ref()?;
+    if cmd != "text.editRange" || params.get("id")?.as_u64()? != id.0 {
+        return None;
+    }
+    let NodeKind::Text(text) = &st.doc.node(id)?.kind else { return None };
+    let stored_len = vectorcraft_text::edit::runs_len(&text.runs);
+    let start = usize::try_from(params.get("start")?.as_u64()?).ok()?;
+    let end = usize::try_from(params.get("end")?.as_u64()?).ok()?;
+    if end > stored_len {
+        return None;
+    }
+    let removed_len = end.checked_sub(start)?;
+    let inserted_len = params.get("runs")?.as_array()?.iter().try_fold(0usize, |len, run| len.checked_add(run.get("text")?.as_str()?.len()))?;
+    stored_len.checked_sub(removed_len)?.checked_add(inserted_len)
+}
+
 /// The Font Size field of the bars, named `name`: typed, stepped, scrubbed or picked from the
-/// presets, in the type unit, blank where the selected text's sizes differ.
+/// presets, in the type unit, blank where the selected text's sizes differ. A value typed and not
+/// yet committed stays with the text it was typed for ([`size_target`]).
 fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
+    let target = size_target(app);
     let unit = type_unit(app);
     let scale = unit_scale(unit);
     let units = Env::of(ui).units();
@@ -1332,7 +1394,12 @@ fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
         })
         .collect();
     let mut size = shared_effective(app, |s| s.size).map(|v| v * scale);
-    let out = NumberField::new(name, Bind::bound(&mut size)).unit_kind(unit.kind).range(0.1 * scale..=1296.0 * scale).presets(&presets).show(ui);
+    let out = NumberField::new(name, Bind::bound(&mut size))
+        .unit_kind(unit.kind)
+        .range(0.1 * scale..=1296.0 * scale)
+        .presets(&presets)
+        .edit_target(&target)
+        .show(ui);
     apply_edits(app, &out.edit, EditPath::Scope, |app, value, _| {
         if let Some(v) = value {
             style(app, json!({"size": v / scale}));
