@@ -7544,7 +7544,7 @@ limits, so art too complex for the shaded surface does not refuse the wireframe.
 
 The 3D and Materials panel's Render Settings › Raster Settings dialog sets resolution and background on the objects
 selected when the dialog opened. OK applies the changes in one undo step and records nothing when nothing changes.
-OK keeps the dialog open with the reason while its document is not active, after it was reverted or had an Undo,
+When there are changes to apply, OK keeps the dialog open with the reason while its document is not active, after it was reverted or had an Undo,
 a Redo or a canceled edit that put back an earlier state, if one of those objects was changed, deleted, locked or hidden, or while another edit is in progress.
 
 ## 3D material
