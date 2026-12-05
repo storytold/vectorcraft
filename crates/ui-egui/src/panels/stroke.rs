@@ -56,8 +56,6 @@ pub(crate) struct StrokePanel {
     pub scale_linked: bool,
     /// The cache of [`brush_keeps_size`], keyed by (document uid, revision, active Appearance row).
     pub brushed: Option<(BrushedKey, Option<bool>)>,
-    /// The Stroke popover of the weight's link label is open.
-    pub link_open: bool,
     /// The running gesture of a Stroke panel select.
     pub select_gesture: Option<SelectGesture>,
 }
@@ -458,13 +456,17 @@ fn weight_row(app: &VectorcraftApp, ui: &mut Ui, label: &'static str, side: Side
 /// the label beside the Stroke chip says which paint it is the weight of.
 pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
-    let mut open = app.ui.stroke_panel.link_open;
-    if let Some(out) = weight_row(app, ui, label, side, weight) {
-        apply_weight(app, &out, WeightTarget::Shown);
+    let field = Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight).show(ui));
+    let id = field.output.id.with("stroke-popover");
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    if let Some(out) = &field.inner {
+        apply_weight(app, out, WeightTarget::Shown);
         open ^= out.link;
     }
-    Popover::new(tl!("Stroke"), Bind::bound(&mut open)).show(ui, |ui, _| show(app, ui));
-    app.ui.stroke_panel.link_open = open;
+    Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| show(app, ui));
+    if !ui.ctx().will_discard() {
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
 }
 
 /// The Stroke panel: the weight, the stroke editor (cap, corner, align, dashes), arrowheads, scale, align and the
