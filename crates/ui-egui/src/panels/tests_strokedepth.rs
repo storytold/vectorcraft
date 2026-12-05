@@ -476,11 +476,19 @@ fn dropdown_row_menu_renames_saved_profiles_only() {
     panel.secondary_click("Mine");
     panel.click_menu_item("Rename…");
     panel.key(Key::A, Modifiers::COMMAND);
-    panel.type_text("Wave");
+    panel.type_text("Other");
     panel.key(Key::Enter, Modifiers::NONE);
-    assert_eq!(saved(&panel), ["Other", "Mine"], "a built-in's name is refused");
+    assert_eq!(saved(&panel), ["Other", "Mine"], "a taken name is refused");
     let status = panel.app().ui.status.clone();
-    assert!(status.contains("already called Wave"), "the status bar says why: {status}");
+    assert!(status.contains("already called Other"), "the status bar says why: {status}");
+    // The arrow keys preview the row with that name as before.
+    if !panel.shows("Mine") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    panel.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Other"), "a refused rename leaves the keys alone");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Mine"));
 
     if !panel.shows("Mine") {
         panel.click_role("Profile", Role::COMBO_BOX);

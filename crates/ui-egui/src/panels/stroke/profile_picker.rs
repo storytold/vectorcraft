@@ -197,8 +197,9 @@ struct PickerMemory {
     previewed: bool,
     /// Whether a row of the list drew with its rename field open in this pass.
     renaming: bool,
-    /// The name a rename committed in the last pass that had list events, whose row the lead moves to next.
-    renamed: Option<String>,
+    /// The old and new names of a rename committed in the last pass that had list events: once the rename is applied,
+    /// the lead moves to the new name's row.
+    renamed: Option<(String, String)>,
 }
 
 /// The Profile drop-down: the width profile list, with a footer that adds the stroke's profile, deletes a saved one
@@ -531,7 +532,8 @@ impl ProfileSelect {
         // reaches the list as an activation, and in the pass after a rename the lead moves from the old name to the new
         // one; none of these picks a profile.
         let renaming = cx.memory::<PickerMemory>().renaming || events.iter().any(|event| matches!(event, CollectionEvent::Rename(_)));
-        let renamed = cx.memory::<PickerMemory>().renamed.take();
+        // A refused rename leaves the old name listed, and the lead has no new row to move to.
+        let renamed = cx.memory::<PickerMemory>().renamed.take().filter(|(from, _)| self.option(from).is_none()).map(|(_, to)| to);
         for event in events {
             match event {
                 CollectionEvent::LeadMoved { key: ProfileRowKey::Profile(key), by: LeadSource::Keys }
@@ -555,7 +557,7 @@ impl ProfileSelect {
                     {
                         let to = rename.name.trim();
                         if !to.is_empty() && to != key {
-                            cx.memory::<PickerMemory>().renamed = Some(to.to_owned());
+                            cx.memory::<PickerMemory>().renamed = Some((key.clone(), to.to_owned()));
                             self.action = Some(ProfileAction::Rename { name: key.clone(), to: to.to_owned() });
                         }
                     }
