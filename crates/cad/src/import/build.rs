@@ -255,7 +255,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if def.xref {
             return None;
         }
-        let mut items = self.conv.items(&def.records);
+        let mut items = self.conv.block_items(&def.records, def.regions.clone());
         if let Some(prefix) = &def.prefix {
             rename(&mut items, prefix);
         }

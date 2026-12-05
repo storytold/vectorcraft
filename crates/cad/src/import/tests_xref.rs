@@ -149,6 +149,70 @@ fn an_external_reference_draws_the_drawing_it_names_with_its_own_layers() {
 }
 
 #[test]
+fn referenced_regions_keep_their_drawings_binary_data_when_handles_collide() {
+    const REGION: &[(i32, &str)] = &[(0, "REGION"), (5, "2A"), (8, "0"), (100, "AcDbModelerGeometry"), (290, "0")];
+    let with_region = |blocks: &[(i32, &str)], entities: &[(i32, &str)], size: f64| {
+        let bytes = drawing(&[(9, "$ACADVER"), (1, "AC1027")], &[], blocks, entities);
+        let text = String::from_utf8(bytes).unwrap();
+        let mut text = text.strip_suffix("  0\nEOF\n").unwrap().to_string();
+        text.push_str("  0\nSECTION\n  2\nACDSDATA\n");
+        for (code, value) in super::tests_region::square_acds(0.0, size) {
+            text.push_str(&format!("{code:>3}\n{value}\n"));
+        }
+        text.push_str("  0\nENDSEC\n  0\nEOF\n");
+        text.into_bytes()
+    };
+    let width = |node: &Node| {
+        assert!(matches!(&node.kind, NodeKind::Path { .. }), "{:?}", node.kind);
+        assert!(node.appearance.fill().is_some_and(|f| !f.paint.is_none()), "regions are filled");
+        assert!(node.appearance.stroke().is_none_or(|s| s.paint.is_none()), "regions have no stroke");
+        node.geometric_bounds().unwrap().width()
+    };
+    for nested in [false, true] {
+        // Cover model-space records, symbol blocks, and blocks drawn as grouped art.
+        for block in [None, Some("Shape"), Some("*U1")] {
+            let child = match block {
+                None => with_region(&[], REGION, 10.0),
+                Some(name) => {
+                    let mut blocks = vec![(0, "BLOCK"), (2, name), (70, "0"), (10, "0"), (20, "0")];
+                    blocks.extend_from_slice(REGION);
+                    blocks.push((0, "ENDBLK"));
+                    with_region(&blocks, &insert(name, "0", "0"), 10.0)
+                }
+            };
+            let files = if nested {
+                let plan = drawing(&[], &[], &xref_block("Rooms", "rooms.dxf", "4"), &insert("Rooms", "0", "0"));
+                vec![("plan.dxf", plan), ("rooms.dxf", child)]
+            } else {
+                vec![("plan.dxf", child)]
+            };
+            let mut entities = REGION.to_vec();
+            entities.extend(insert("Plan", "100", "50"));
+            let host = with_region(&xref_block("Plan", "plan.dxf", "4"), &entities, 40.0);
+            let r = Disk::new(&files).import(&host, &points());
+            assert!(r.missing_xrefs.is_empty());
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+            let prefix = if nested { "Plan|Rooms" } else { "Plan" };
+            let name = match block {
+                Some("Shape") => format!("{prefix}|Shape"),
+                _ => prefix.to_string(),
+            };
+            let child_width = width(symbol(&r.document, &name));
+            let mut host_widths = vec![];
+            r.document.walk(|n| {
+                if matches!(&n.kind, NodeKind::Path { .. }) {
+                    host_widths.push(width(n));
+                }
+            });
+            let [host_width] = host_widths[..] else { panic!("{host_widths:?}") };
+            assert!(host_width > child_width * 3.0, "host and {name} must use different data: {host_width}, {child_width}");
+            assert!((child_width - 10.0).abs() < 1e-9, "{name}: {child_width}");
+            assert!((host_width - 40.0).abs() < 1e-9, "host: {host_width}");
+        }
+    }
+}
+
+#[test]
 fn a_reference_not_found_is_listed_and_left_out() {
     let disk = Disk::new(&[]);
     let r = disk.import(&host("4"), &points());

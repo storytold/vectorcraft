@@ -48,6 +48,8 @@ pub(crate) struct BlockDef<'a> {
     pub name: String,
     pub base: Point,
     pub records: Vec<EntityRecord<'a>>,
+    /// Binary region data from the drawing that owns these records, by local handle.
+    pub regions: Rc<HashMap<u64, Vec<u8>>>,
     /// A reference to another drawing whose art isn't in this file (not found, or not read).
     pub xref: bool,
     /// An overlay: a reference that is not followed when the drawing holding it is itself referenced.
@@ -153,6 +155,7 @@ impl<'a> Drawing<'a> {
                 prefix: None,
                 scale: 1.0,
                 records: b.entities,
+                regions: d.regions.clone(),
             };
             d.blocks.insert(b.name.to_uppercase(), def);
         }
@@ -226,6 +229,7 @@ impl<'a> Drawing<'a> {
         }
         if let Some(b) = self.blocks.get_mut(key) {
             b.records = records;
+            b.regions = child.regions;
             b.xref = false;
             b.prefix = Some(name);
             b.scale = scale;

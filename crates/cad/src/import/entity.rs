@@ -225,6 +225,14 @@ impl Converter {
         out
     }
 
+    /// Convert a block with its own drawing's region data, keeping shared limits and warnings.
+    pub fn block_items(&mut self, records: &[EntityRecord<'_>], regions: Rc<HashMap<u64, Vec<u8>>>) -> Vec<Item> {
+        let previous = std::mem::replace(&mut self.regions, regions);
+        let items = self.items(records);
+        self.regions = previous;
+        items
+    }
+
     fn geom(&mut self, e: &EntityRecord<'_>, m: &model::Entity) -> Option<Geom> {
         let g = e.groups();
         let path = |bp: BezPath| Some(Geom::Path { bp, fill: false, width: 0.0 });
