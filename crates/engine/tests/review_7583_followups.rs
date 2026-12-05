@@ -117,6 +117,23 @@ fn font_document(font: &CompositeFont) -> Document {
     document(&session).clone()
 }
 
+/// Native adoption ignores an individually unusable font, so keep both definitions usable
+/// on their own and fail the planner's duplicate-name check for a family the art actually uses.
+fn duplicate_composite_definition(d: &mut Document) -> String {
+    assert_eq!(d.composite_fonts.len(), 1, "CONTROL: one definition before introducing the duplicate");
+    let original = &d.composite_fonts[0];
+    let mut duplicate = original.clone();
+    duplicate.parts.roman.size += 1.0;
+    assert_ne!(duplicate.parts, original.parts, "CONTROL: the two definitions name different font settings");
+    for font in [original, &duplicate] {
+        font.check().expect("CONTROL: the individual font passes the adoption filter");
+        assert!(!FontDb::global().has_installed_family(&font.name), "CONTROL: no installed family shadows the fixture");
+    }
+    let reason = format!("two incoming composite fonts are named `{}`", duplicate.name);
+    d.composite_fonts.push(duplicate);
+    reason
+}
+
 fn placed_family(session: &Session, result: &Value) -> String {
     assert_eq!(result["linked"], false, "CONTROL: this is native adoption, not a linked-file placeholder");
     let id = NodeId(result["ids"][0].as_u64().expect("CONTROL: placement returns one root"));
@@ -216,11 +233,9 @@ fn review7583_thumbnail_queue_skips_one_rejected_native_file_and_continues() {
     write_native(&last, &valid);
     let font = CompositeFont::new("ReviewRejectedLettering", "Source Sans 3", "Regular");
     let mut bad = font_document(&font);
-    bad.composite_fonts[0].parts.roman.size = 9.0;
-    let expected_error = bad.composite_fonts[0].check().expect_err("CONTROL: small out-of-range Roman size is an ordinary typed validation error");
+    let expected_error = duplicate_composite_definition(&mut bad);
     let loaded = write_native(&rejected, &bad);
-    assert_eq!(loaded.composite_fonts[0].parts.roman.size, 9.0, "CONTROL: native reading does not normalize away this validation input");
-    assert_eq!(loaded.composite_fonts[0].check().unwrap_err(), expected_error);
+    assert_eq!(loaded.composite_fonts, bad.composite_fonts, "CONTROL: native reading retains both distinct definitions");
     let mut session = Session::new();
     session.add_document(Document::new(80.0, 60.0), None);
     let info = session
@@ -1137,7 +1152,7 @@ mod review_597585_adoption_mapping {
     const SYMBOL: &str = "Review597585 ignored mapping symbol";
     const FONT: &str = "Review597585 ignored mapping font";
 
-    fn review597585_mapping_source(classic: bool, accepted: bool, valid_font: bool) -> Document {
+    fn review597585_mapping_source(classic: bool, accepted: bool, valid_font: bool) -> (Document, Option<String>) {
         let mut font = CompositeFont::new(FONT, "Source Sans 3", "Regular");
         font.parts.roman.size = 125.0;
         let mut d = font_document(&font);
@@ -1145,11 +1160,7 @@ mod review_597585_adoption_mapping {
         assert!(matches!(text.kind, NodeKind::Text(_)), "CONTROL: the only lettering becomes symbol art");
         assert!(d.layers[0].children().unwrap().is_empty());
         d.symbols.push(Symbol { name: SYMBOL.into(), art: text, dynamic: false });
-        if !valid_font {
-            font.parts.roman.size = 9.0;
-            assert!(font.check().is_err(), "CONTROL: referenced Roman9 is rejected by the normal font contract");
-            d.composite_fonts = vec![font].into();
-        }
+        let expected_error = (!valid_font).then(|| duplicate_composite_definition(&mut d));
         let entry = if classic {
             if accepted { json!({"surface": 1, "symbol": SYMBOL}) } else { json!({"surface": 1, "symbol": SYMBOL, "scaleX": 0}) }
         } else if accepted {
@@ -1166,7 +1177,7 @@ mod review_597585_adoption_mapping {
         carrier.appearance.effects.push(effect);
         assert_eq!(vectorcraft_render::effects::appearance_graphic_symbols(&carrier.appearance).len(), usize::from(accepted));
         put(&mut d, carrier);
-        d
+        (d, expected_error)
     }
 
     fn review597585_mapping_effect(d: &Document) -> Effect {
@@ -1186,7 +1197,7 @@ mod review_597585_adoption_mapping {
         for classic in [false, true] {
             // Both legitimate routes precede the ignored-record regression for this effect kind.
             for (accepted, valid_font) in [(true, true), (true, false), (false, false)] {
-                let native = review597585_mapping_source(classic, accepted, valid_font);
+                let (native, expected_error) = review597585_mapping_source(classic, accepted, valid_font);
                 let path = directory.0.join(format!("ignored-{classic}-{accepted}-{valid_font}.vectorcraft"));
                 let loaded = write_native(&path, &native);
                 let input = review597585_mapping_effect(&loaded);
@@ -1198,13 +1209,8 @@ mod review_597585_adoption_mapping {
                     vectorcraft_render::effects::MappedGraphic::from_value(entry).is_ok()
                 };
                 assert_eq!(parsed, accepted, "CONTROL: native reading preserves the intended typed renderer acceptance");
-                let loaded_font = CompositeFont::named(&loaded.composite_fonts, FONT).unwrap();
-                assert_eq!(
-                    loaded_font.parts.roman.size,
-                    if valid_font { 125.0 } else { 9.0 },
-                    "CONTROL: native reading does not normalize away Roman9"
-                );
-                assert_eq!(loaded_font.check().is_ok(), valid_font);
+                assert_eq!(loaded.composite_fonts, native.composite_fonts, "CONTROL: native reading retains the intended definitions");
+                assert_eq!(CompositeFont::named(&loaded.composite_fonts, FONT).unwrap().parts.roman.size, 125.0);
                 let carrier = loaded.layers[0].children().unwrap().first().unwrap();
                 assert_eq!(
                     vectorcraft_render::effects::appearance_graphic_symbols(&carrier.appearance),
@@ -1223,9 +1229,9 @@ mod review_597585_adoption_mapping {
                 let job = session.prepare_place(&json!({"path": path, "link": false})).expect("CONTROL: normal native placement prepares");
                 let read = job.read().expect("CONTROL: real native metadata/art reading succeeds before adoption");
                 let result = session.place_read(read);
-                if accepted && !valid_font {
-                    let error = result.expect_err("CONTROL: a renderer-accepted reference still validates its font");
-                    assert!(error.to_string().contains("size"), "CONTROL: this is the ordinary part-size validation error: {error}");
+                if let Some(expected_error) = expected_error.filter(|_| accepted) {
+                    let error = result.expect_err("CONTROL: a renderer-accepted reference still validates its fonts");
+                    assert!(error.to_string().contains(&expected_error), "CONTROL: this is the duplicate definition error: {error}");
                     assert_eq!(document(&session), &before, "CONTROL: font rejection preserves the destination");
                     continue;
                 }
@@ -1498,11 +1504,9 @@ fn review_597585_failed_async_replace_keeps_the_pre_completion_selection() {
     let good = write_native(&good_path, document(&maker));
     assert!(good.composite_fonts.is_empty(), "CONTROL: ordinary successful replay has no global-font alias dependency");
     let mut bad = source.clone();
-    bad.composite_fonts[0].parts.roman.size = 9.0;
-    let expected_error = bad.composite_fonts[0].check().unwrap_err();
+    let expected_error = duplicate_composite_definition(&mut bad);
     let loaded = write_native(&bad_path, &bad);
-    assert_eq!(loaded.composite_fonts[0].parts.roman.size, 9.0, "CONTROL: native reading preserves the rejected validation input");
-    assert_eq!(loaded.composite_fonts[0].check().unwrap_err(), expected_error);
+    assert_eq!(loaded.composite_fonts, bad.composite_fonts, "CONTROL: native reading preserves the duplicate definitions");
 
     // Successful completion still replaces captured A, not the newer selection B.
     let (mut success, a, b) = review_597585_replace_destination();
@@ -1542,7 +1546,7 @@ fn review_597585_failed_async_replace_keeps_the_pre_completion_selection() {
     let read = unchanged.prepare_place(&params).unwrap().read().expect("CONTROL: read succeeds before the native adoption error");
     let before = review_597585_replace_snapshot(&unchanged);
     let paint = unchanged.paint.clone();
-    let error = unchanged.place_read(read).expect_err("CONTROL: native placement rejects the invalid composite font");
+    let error = unchanged.place_read(read).expect_err("CONTROL: native placement rejects the duplicate composite definitions");
     assert!(error.to_string().contains(&expected_error), "the chosen adoption error, not a changed/deleted-target guard: {error}");
     assert_eq!(unchanged.doc().unwrap().selection.objects, vec![a]);
     assert_eq!(
@@ -1717,10 +1721,9 @@ fn review_598368_sources(directory: &Path) -> (PathBuf, PathBuf, String) {
     write_native(&good, document(&maker));
     let font = CompositeFont::new("Review598368ReplaceSource", "Source Sans 3", "Regular");
     let mut invalid = font_document(&font);
-    invalid.composite_fonts[0].parts.roman.size = 9.0;
-    let reason = invalid.composite_fonts[0].check().unwrap_err();
+    let reason = duplicate_composite_definition(&mut invalid);
     let loaded = write_native(&bad, &invalid);
-    assert_eq!(loaded.composite_fonts[0].check().unwrap_err(), reason, "CONTROL: native read retains the ordinary adoption error");
+    assert_eq!(loaded.composite_fonts, invalid.composite_fonts, "CONTROL: native reading preserves the duplicate definitions");
     (good, bad, reason)
 }
 
@@ -1815,7 +1818,7 @@ fn review_598368_all_skipped_queue(session: &mut Session, directory: &Path, bad:
     // replacing the already loaded valid cursor. Keep the actual first validation cause.
     let rejected_last = directory.join("rejected-last.vectorcraft");
     let loaded = write_native(&rejected_last, bad);
-    assert_eq!(loaded.composite_fonts[0].check().unwrap_err(), expected_error);
+    assert_eq!(loaded.composite_fonts, bad.composite_fonts, "CONTROL: the second copy retains the same rejected definitions");
     let before = review_597585_replace_snapshot(session);
     let cursor = session.tool_options();
     let loads = session.place_queue_loads();
