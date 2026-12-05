@@ -4469,6 +4469,103 @@ fn document_path_items_remove_all_refuses_to_empty_a_clipping_group_with_an_empt
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// An image's frame clips as a clipping path does, so a clipping group whose clipping path keeps
+/// an image still has an outline after its paths are deleted.
+#[test]
+fn document_path_items_remove_all_keeps_a_clipping_group_whose_clipping_path_keeps_an_image() {
+    for frame in [Frame::Square, Frame::Line, Frame::Far, Frame::Inset, Frame::Mirrored, Frame::Strip] {
+        remove_all_beside_an_image(frame);
+    }
+}
+
+/// The image frame of [`remove_all_beside_an_image`].
+#[derive(Clone, Copy, PartialEq)]
+enum Frame {
+    /// 40 pt square.
+    Square,
+    /// Collapsed to a line.
+    Line,
+    /// 1/64 pt square 3,500,000 pt from the origin.
+    Far,
+    /// 40 pt square with a live Offset Path of -30 pt, which leaves nothing.
+    Inset,
+    /// 40 pt square with a live Transform effect that adds one copy reflected about its center:
+    /// the two outlines run opposite ways over the same area and fill nothing under nonzero.
+    Mirrored,
+    /// 40 pt square with a live Transform effect that scales it to 0.004 pt high, which still
+    /// clips to a thin strip.
+    Strip,
+}
+
+/// A clipping group whose clipping path is a group of one path and an image with `frame`, then the
+/// document's `pathItems.removeAll()`.
+fn remove_all_beside_an_image(frame: Frame) {
+    let flat = matches!(frame, Frame::Line | Frame::Inset | Frame::Mirrored);
+    let (mut s, a, b) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let image = s
+        .edit("Place", |d, _| {
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "pic".into(),
+                width: 4,
+                height: 4,
+                xf: match frame {
+                    Frame::Square | Frame::Inset | Frame::Mirrored | Frame::Strip => kurbo::Affine::scale(10.0),
+                    Frame::Line => kurbo::Affine::scale_non_uniform(10.0, 0.0),
+                    Frame::Far => kurbo::Affine::translate((3_500_000.0, 3_500_000.0)) * kurbo::Affine::scale(1.0 / 256.0),
+                },
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(Some(mask), 0, vectorcraft_doc::Node::new(id, NodeKind::Image(Box::new(im))))?;
+            Ok(id)
+        })
+        .unwrap();
+    if frame == Frame::Inset {
+        s.execute("effect.apply", &json!({"effect": "path.offsetPath", "params": {"offset": -30}, "ids": [image.0], "item": null})).unwrap();
+    }
+    if frame == Frame::Mirrored {
+        s.execute(
+            "effect.apply",
+            &json!({"effect": "distort.transform", "params": {"reflectX": true, "copies": 1, "reference": 4}, "ids": [image.0], "item": null}),
+        )
+        .unwrap();
+    }
+    if frame == Frame::Strip {
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"scaleV": 0.01}, "ids": [image.0], "item": null})).unwrap();
+    }
+    s.execute("select.set", &json!({"ids": [mask.0, t.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    if flat {
+        assert_eq!(
+            out[0],
+            json!(format!("cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {}", mask.0))
+        );
+        assert_eq!(s.active().unwrap().doc, before);
+        return;
+    }
+    assert_eq!(out, [json!(""), json!(0)]);
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(a).is_none() && d.node(b).is_none());
+    assert!(d.node(outer).unwrap().clips());
+    assert_eq!(d.parent_of(image), Some(mask));
+    assert!(d.node(t).is_some());
+}
+
 #[test]
 fn document_path_items_remove_all_keeps_empty_groups_but_removes_empty_compounds() {
     for compound in [false, true] {
