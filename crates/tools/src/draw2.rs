@@ -377,7 +377,18 @@ pub(crate) fn walk_pickable<'a>(cx: &ToolContext<'a>, mut f: impl FnMut(&'a vect
 
 /// Editable path nodes, selected ones first, then the rest top-most first ([`walk_pickable`]).
 pub(crate) fn candidate_paths(cx: &ToolContext) -> Vec<NodeId> {
-    let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(|n| n.path_data().is_some())).collect();
+    candidates(cx, false)
+}
+
+/// [`candidate_paths`], with selected type on a path outside perspective among the selected ones:
+/// the objects whose anchors the Add, Delete and Anchor Point tools edit (#10862).
+pub(crate) fn anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
+    candidates(cx, true)
+}
+
+fn candidates(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
+    let picks = |n: &vectorcraft_doc::Node| n.path_data().is_some() || (path_type && crate::select::is_path_type(n));
+    let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(picks)).collect();
     let mut rest = vec![];
     walk_pickable(cx, |n| {
         if let NodeKind::Path { guide: false, .. } = &n.kind {
@@ -407,9 +418,28 @@ pub(crate) fn editable_paths<'a>(cx: &'a ToolContext) -> impl Iterator<Item = No
         .filter(move |&id| editable(id) && cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. })))
 }
 
+/// [`editable_paths`] with selected type on a path outside perspective: the objects the Pen's Auto
+/// Add/Delete adds anchors to and deletes them from (#10862).
+pub(crate) fn editable_anchor_owners<'a>(cx: &'a ToolContext) -> impl Iterator<Item = NodeId> + 'a {
+    let editable = cx.doc.editable();
+    cx.selection.objects.iter().copied().filter(move |&id| {
+        editable(id) && cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. }) || crate::select::is_path_type(n))
+    })
+}
+
 /// The paths whose anchors show with the Pen: the selected ones, and those inside selected groups
-/// and compound paths (not guides, nor locked or hidden ones). Pen + Alt converts their anchors.
+/// and compound paths (not guides, nor locked or hidden ones).
 pub(crate) fn shown_paths(cx: &ToolContext) -> Vec<NodeId> {
+    shown(cx, false)
+}
+
+/// [`shown_paths`] with selected type on a path outside perspective, as the Anchor Point tool the
+/// Pen lends takes it ([`anchor_owners`]): the objects whose anchors Pen + Alt converts (#10862).
+pub(crate) fn shown_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
+    shown(cx, true)
+}
+
+fn shown(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
     fn inside(n: &vectorcraft_doc::Node, v: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::Path { guide: false, .. } => v.push(n.id),
@@ -424,7 +454,11 @@ pub(crate) fn shown_paths(cx: &ToolContext) -> Vec<NodeId> {
     }
     let mut v = vec![];
     for n in cx.selection.objects.iter().filter_map(|id| cx.doc.node(*id)) {
-        inside(n, &mut v);
+        if path_type && crate::select::is_path_type(n) {
+            v.push(n.id);
+        } else {
+            inside(n, &mut v);
+        }
     }
     let editable = cx.doc.editable();
     v.retain(|id| editable(*id));
@@ -436,11 +470,17 @@ pub(crate) fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId
     anchor_in(cx, candidate_paths(cx), p, tol)
 }
 
-/// Nearest anchor within `tol` on the first of `ids` that has one: (path, subpath, anchor).
+/// [`hit_anchor`] on the [`anchor_owners`], selected type on a path's path included.
+pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
+    anchor_in(cx, anchor_owners(cx), p, tol)
+}
+
+/// Nearest anchor within `tol` on the first of `ids` that has one: (path, subpath, anchor). Type on
+/// a path among `ids` offers its path's anchors ([`vectorcraft_doc::Node::anchor_path`]).
 pub(crate) fn anchor_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     let mut best: Option<((NodeId, usize, usize), f64)> = None;
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
+        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
         for (si, ai, a) in pd.anchors() {
             let d = a.p.distance(p);
             if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) {
@@ -459,11 +499,16 @@ pub(crate) fn hit_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeI
     segment_in(cx, candidate_paths(cx), p, tol)
 }
 
+/// [`hit_segment`] on the [`anchor_owners`], selected type on a path's path included.
+pub(crate) fn hit_owner_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
+    segment_in(cx, anchor_owners(cx), p, tol)
+}
+
 /// Nearest point within `tol` on a segment of the first of `ids` that passes there: (path,
-/// subpath, segment, t).
+/// subpath, segment, t). Type on a path among `ids` offers its path's segments.
 pub(crate) fn segment_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
+        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
         if let Some((si, seg, t, _, d)) = pd.nearest(p)
             && d <= tol
         {
