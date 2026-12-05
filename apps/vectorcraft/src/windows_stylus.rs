@@ -154,10 +154,12 @@ fn contact_update(message: u32, wparam: usize) -> Option<(u32, bool)> {
 /// Notes in `contacts` the pointer that a message with this `wParam` puts in or out of contact
 /// ([`contact_update`]). A mouse message that a mouse made (`from_mouse`) ends every contact, so a
 /// contact whose end went to another window does not hold the primary button for the mouse.
-/// Returns whether the message put a pointer in contact.
-fn follow_contact(contacts: &mut Vec<u32>, message: u32, wparam: usize, from_mouse: impl FnOnce() -> bool) -> bool {
+/// A pointer goes into contact only when `watched` returns true: the thread's hook that sees its
+/// sent leave and capture change is installed. Otherwise a later message of the contact tries
+/// again. Returns whether the message put a pointer in contact.
+fn follow_contact(contacts: &mut Vec<u32>, message: u32, wparam: usize, from_mouse: impl FnOnce() -> bool, watched: impl FnOnce() -> bool) -> bool {
     match contact_update(message, wparam) {
-        Some((id, true)) if !contacts.contains(&id) => {
+        Some((id, true)) if !contacts.contains(&id) && watched() => {
             contacts.push(id);
             return true;
         }
@@ -188,11 +190,10 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
     };
     // SAFETY: `GetMessageExtraInfo` reads the extra information of the thread's last message.
     let from_mouse = || is_mouse(unsafe { GetMessageExtraInfo() }.0 as u32);
-    let touched = follow_contact(&mut CONTACTS.lock().unwrap_or_else(PoisonError::into_inner), msg.message, msg.wParam.0, from_mouse);
-    // The contact's sent leave and capture change come through the thread's hook.
-    if touched {
-        crate::windows_wintab::hook_sent_messages(msg.time);
-    }
+    // The contact's sent leave and capture change come through the thread's hook, so a contact is
+    // noted only once the hook is installed.
+    let watched = || crate::windows_wintab::hook_sent_messages(msg.time);
+    follow_contact(&mut CONTACTS.lock().unwrap_or_else(PoisonError::into_inner), msg.message, msg.wParam.0, from_mouse, watched);
     let Some(pen) = FEED.get() else {
         return false;
     };
@@ -284,7 +285,7 @@ fn sent_forgets_wheel(message: u32, wparam: usize, pen: Option<u32>) -> bool {
 #[cfg(windows)]
 pub fn sent_message(message: u32, wparam: usize) {
     if matches!(message, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED) {
-        follow_contact(&mut CONTACTS.lock().unwrap_or_else(PoisonError::into_inner), message, wparam, || false);
+        follow_contact(&mut CONTACTS.lock().unwrap_or_else(PoisonError::into_inner), message, wparam, || false, || true);
     }
     if sent_forgets_wheel(message, wparam, WHEEL_PEN.get()) {
         crate::windows_wintab::forget();
@@ -438,35 +439,55 @@ mod tests {
         let flags = |f: usize| (f << 16) | 7;
         let touching = flags(POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_INCONTACT);
         let no_mouse = || -> bool { panic!("a pointer message is not a mouse message") };
+        let follow = |contacts: &mut Vec<u32>, message: u32, wparam: usize| follow_contact(contacts, message, wparam, no_mouse, || true);
         let mut contacts = vec![];
-        follow_contact(&mut contacts, WM_POINTERUPDATE, flags(POINTER_MESSAGE_FLAG_INRANGE), no_mouse);
+        follow(&mut contacts, WM_POINTERUPDATE, flags(POINTER_MESSAGE_FLAG_INRANGE));
         assert!(contacts.is_empty(), "a hovering pen is in no contact");
-        assert!(follow_contact(&mut contacts, WM_POINTERDOWN, touching, no_mouse), "the pen goes into contact");
+        assert!(follow(&mut contacts, WM_POINTERDOWN, touching), "the pen goes into contact");
         assert_eq!(contacts, [7], "the pen touches down");
-        assert!(!follow_contact(&mut contacts, WM_POINTERUPDATE, touching, no_mouse), "it is already in contact");
+        assert!(!follow(&mut contacts, WM_POINTERUPDATE, touching), "it is already in contact");
         assert_eq!(contacts, [7], "and stays in contact while it moves");
-        follow_contact(&mut contacts, WM_POINTERDOWN, (POINTER_MESSAGE_FLAG_INCONTACT << 16) | 9, no_mouse);
-        follow_contact(&mut contacts, WM_POINTERUP, flags(POINTER_MESSAGE_FLAG_INRANGE), no_mouse);
+        follow(&mut contacts, WM_POINTERDOWN, (POINTER_MESSAGE_FLAG_INCONTACT << 16) | 9);
+        follow(&mut contacts, WM_POINTERUP, flags(POINTER_MESSAGE_FLAG_INRANGE));
         assert_eq!(contacts, [9], "the pen goes up and a finger stays down");
-        follow_contact(&mut contacts, WM_POINTERUPDATE, ((POINTER_MESSAGE_FLAG_INCONTACT | POINTER_MESSAGE_FLAG_CANCELED) << 16) | 9, no_mouse);
+        follow(&mut contacts, WM_POINTERUPDATE, ((POINTER_MESSAGE_FLAG_INCONTACT | POINTER_MESSAGE_FLAG_CANCELED) << 16) | 9);
         assert!(contacts.is_empty(), "a canceled contact ends");
-        follow_contact(&mut contacts, WM_POINTERDOWN, touching, no_mouse);
-        follow_contact(&mut contacts, WM_POINTERLEAVE, 7, no_mouse);
+        follow(&mut contacts, WM_POINTERDOWN, touching);
+        follow(&mut contacts, WM_POINTERLEAVE, 7);
         assert!(contacts.is_empty(), "a pointer that leaves the window ends its contact");
-        follow_contact(&mut contacts, WM_POINTERDOWN, touching, no_mouse);
-        follow_contact(&mut contacts, WM_POINTERCAPTURECHANGED, 7, no_mouse);
+        follow(&mut contacts, WM_POINTERDOWN, touching);
+        follow(&mut contacts, WM_POINTERCAPTURECHANGED, 7);
         assert!(contacts.is_empty(), "a pointer whose capture another window took ends its contact");
 
         // WM_LBUTTONDOWN.
-        follow_contact(&mut contacts, WM_POINTERDOWN, touching, no_mouse);
-        follow_contact(&mut contacts, 0x0201, 0, || false);
+        follow(&mut contacts, WM_POINTERDOWN, touching);
+        follow_contact(&mut contacts, 0x0201, 0, || false, || true);
         assert_eq!(contacts, [7], "a mouse message Windows made from the pen keeps the contact");
-        follow_contact(&mut contacts, 0x0201, 0, || true);
+        follow_contact(&mut contacts, 0x0201, 0, || true, || true);
         assert!(contacts.is_empty(), "a press of the mouse ends a contact whose end never arrived");
         // WM_KEYDOWN.
-        follow_contact(&mut contacts, WM_POINTERDOWN, touching, no_mouse);
-        follow_contact(&mut contacts, 0x0100, 0, || -> bool { panic!("not a mouse message") });
+        follow(&mut contacts, WM_POINTERDOWN, touching);
+        follow_contact(&mut contacts, 0x0100, 0, || -> bool { panic!("not a mouse message") }, || true);
         assert_eq!(contacts, [7]);
+    }
+
+    #[test]
+    fn a_contact_is_noted_only_while_its_end_can_arrive() {
+        let touching = ((POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_INCONTACT) << 16) | 7;
+        let no_mouse = || -> bool { panic!("a pointer message is not a mouse message") };
+        let mut contacts = vec![];
+        assert!(!follow_contact(&mut contacts, WM_POINTERDOWN, touching, no_mouse, || false), "the hook did not install");
+        assert!(contacts.is_empty(), "a contact whose leave could not arrive is not noted");
+        assert!(follow_contact(&mut contacts, WM_POINTERUPDATE, touching, no_mouse, || true), "the next move tries again");
+        assert_eq!(contacts, [7]);
+        let asked = std::cell::Cell::new(false);
+        follow_contact(&mut contacts, WM_POINTERUPDATE, touching, no_mouse, || {
+            asked.set(true);
+            true
+        });
+        assert!(!asked.get(), "a pointer already in contact does not install the hook again");
+        follow_contact(&mut contacts, WM_POINTERUP, 7, no_mouse, || -> bool { panic!("an up is not a contact") });
+        assert!(contacts.is_empty());
     }
 
     #[test]
