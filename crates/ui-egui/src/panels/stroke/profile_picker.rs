@@ -1,7 +1,7 @@
 //! The Variable Width Profile dropdown (`ProfileSelect`): a combo box whose popup shows the width
-//! profile list with built-in labels and captionless user-added thumbnails, a right-click Rename…
-//! (in place) and Delete Profile on saved rows, and a footer bar with Add to Profiles…, Delete
-//! Profile, and Reset Profiles.
+//! profile list with built-in labels and captionless user-added thumbnails, rows that drag to a new
+//! place below Uniform, a right-click Rename… (in place) and Delete Profile on saved rows, and a
+//! footer bar with Add to Profiles…, Delete Profile, and Reset Profiles.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -9,14 +9,14 @@ use std::collections::HashSet;
 use craft::behavior::nav::{StepResult, ValueAxes, ValueSteps};
 use craft::behavior::overlay::MinWidth;
 use craft::behavior::{
-    CancelReason, ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, HitLevel, HitPriority, IconId, ItemSource, Metrics, NavMove, PartKey, Proposal,
-    Selection, Sense, TypeAhead, WheelPhase, wheel_step,
+    CancelReason, ColumnKey, ColumnWidth, DisplayOrder, EditEvent, GesturePhase, HitLevel, HitPriority, IconId, ItemSource, Metrics, NavMove,
+    PartKey, Proposal, Selection, Sense, TypeAhead, WheelPhase, wheel_step,
 };
 use craft::ui::contract::overlay::OverlayFit;
 use craft::ui::contract::{
     Access, ActivateOn, Bind, BindMut, CollectionEvent, ColumnSpec, Common, Component, Cx, Edit as _, EditResponse, Focus as _, HoverLead, Input,
     LeadOnOpen, LeadSource, MeasureCx, Numeric, Outcome, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Popup, PopupHandle,
-    Props, Role, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _, request_rename,
+    Props, ReorderRule, Role, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _, request_rename,
 };
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize};
@@ -46,6 +46,10 @@ const SAVED_THUMB_INSET: f32 = 2.0;
 const FACE: PartKey = PartKey::new("face");
 const POPUP: &str = "list";
 const LIST_SALT: &str = "items";
+/// The id of the Uniform row, the list's first.
+const UNIFORM_ID: &str = "uniform";
+/// The rows above the first one a drag can move or land before: Uniform and the divider under it.
+const PINNED_ROWS: usize = 2;
 
 /// Row identity in the profile list, keeping the non-interactive divider distinct from any
 /// user-saved profile name (even a literal `"__profile_separator__"`).
@@ -61,6 +65,11 @@ impl ProfileRowKey {
             ProfileRowKey::Profile(id) => Some(id.as_str()),
             ProfileRowKey::Separator => None,
         }
+    }
+
+    /// Every profile row but Uniform's, which stays first, drags to a new place.
+    fn is_reorderable(&self) -> bool {
+        self.profile().is_some_and(|id| id != UNIFORM_ID)
     }
 }
 
@@ -150,13 +159,21 @@ pub(super) struct ProfileActions {
     pub can_reset: bool,
 }
 
-/// A management action requested by the dropdown footer, a saved row's menu or a saved row's rename field.
+/// A management action requested by the dropdown footer, a saved row's menu, a saved row's rename field or a row drag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ProfileAction {
     Add,
     Delete(Option<String>),
-    Rename { name: String, to: String },
+    Rename {
+        name: String,
+        to: String,
+    },
     Reset,
+    /// Move the profile `name` to place `to` among the rows after Uniform (`stroke.widthProfile.move`).
+    Move {
+        name: String,
+        to: usize,
+    },
 }
 
 /// Output of [`ProfileSelect`]: the underlying profile pick/preview edit and any management action.
@@ -562,6 +579,14 @@ impl ProfileSelect {
                         }
                     }
                 }
+                // `to` counts the rows left once the dragged one is out, Uniform and the divider among them.
+                CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) => {
+                    if after.key.is_reorderable()
+                        && let (Some(name), Some(to)) = (after.key.profile(), after.to.checked_sub(PINNED_ROWS))
+                    {
+                        self.action = Some(ProfileAction::Move { name: name.to_owned(), to });
+                    }
+                }
                 _ => {}
             }
         }
@@ -609,6 +634,12 @@ fn show_popup_body(
                 .selection(Bind::given(view.selection.clone()))
                 .rename(true)
                 .can_rename(|key: &ProfileRowKey| key.profile().is_some_and(|id| view.saved.contains(id)));
+            if rows.separator {
+                list = list
+                    .can_drag(|key: &ProfileRowKey| key.is_reorderable())
+                    .reorder(ReorderRule::new())
+                    .accepts(|drag, _, insert| insert >= PINNED_ROWS && drag.keys.iter().all(ProfileRowKey::is_reorderable));
+            }
             if let Some(key) = view.reveal {
                 list = list.reveal(key.clone());
             }

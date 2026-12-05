@@ -720,7 +720,7 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
     Row::new().wrap(true).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             Text::new(tl!("Opacity:")).shade(Shade::Muted).show(ui);
-            let shown = stop.map_or(100.0, |s| super::shown_percent(s.opacity));
+            let shown = stop.map_or(100.0, |s| f64::from(s.opacity) * 100.0);
             let opacity = NumberField::new(tl!("Opacity"), Bind::given(Some(shown)))
                 .range(0.0..=100.0)
                 .unit("%")

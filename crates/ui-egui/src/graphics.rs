@@ -127,14 +127,13 @@ impl VectorcraftApp {
     /// after losing its graphics), everything uploaded to the old one is made again: the fonts and
     /// theme, the canvas, the place cursor's thumbnails and every [`TexCache`]. The host hands it
     /// the window's context when it creates the app, so the first frame's input has the app's
-    /// commands. Each new context draws its text without hinting ([`crate::ui_fonts::hinting_off`]).
+    /// commands.
     pub fn adopt_context(&mut self, ctx: &egui::Context) {
         let tag = context_tag(ctx);
         self.ui_ctx = Some(ctx.clone());
         if self.context == tag {
             return;
         }
-        crate::ui_fonts::hinting_off(ctx);
         if self.context != 0 {
             log::info!("vectorcraft: new graphics context: uploading the UI again");
             forget_textures();
