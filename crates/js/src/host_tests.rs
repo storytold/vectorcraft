@@ -25,6 +25,31 @@ fn non_finite_indexer_keys_reach_the_host_unchanged() {
 }
 
 #[test]
+fn a_host_class_named_like_a_built_in_global_leaves_the_built_in() {
+    let mut r = Realm::with_options(Options { es2015: true, ..Options::default() }, Limits { fuel: 10_000_000, ..Limits::default() });
+    let name: HostFunction = Rc::new(|_| Ok(Data::String("art".into())));
+    let class = HostClass {
+        name: "Symbol".into(),
+        parent: None,
+        members: vec![("name".into(), HostMember::Get(name))],
+        info: Vec::new(),
+        index: None,
+        construct: None,
+    };
+    r.define_host_classes(vec![class], vec![("it".into(), host_ref("Symbol", &[1.0]))]).unwrap();
+    let source = "[typeof Symbol(), typeof Symbol.iterator, it.name, it instanceof Symbol].join('|')";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("symbol|symbol|art|false".into()));
+}
+
+#[test]
+fn a_host_class_replaces_an_existing_global_other_than_symbol() {
+    let mut r = realm(1_000_000);
+    let class = HostClass { name: "Math".into(), parent: None, members: vec![], info: Vec::new(), index: None, construct: None };
+    r.define_host_classes(vec![class], vec![("it".into(), host_ref("Math", &[1.0]))]).unwrap();
+    assert_eq!(r.run("it instanceof Math && it.constructor === Math").unwrap(), JsValue::Bool(true));
+}
+
+#[test]
 fn host_receivers_obey_limits_lowered_after_the_object_was_created() {
     for limits in [DataLimits { depth: 64, bytes: 1_000, entries: 2 }, DataLimits { depth: 64, bytes: 1, entries: 100 }] {
         for expression in ["it[0]", "0 in it", "it.method()", "it.take(it)"] {
@@ -862,6 +887,31 @@ fn with_thing(r: &mut Realm, make: Option<HostFunction>) {
 }
 
 #[test]
+fn host_classes_that_do_not_fit_the_heap_end_with_the_heap_limit() {
+    let mut r = realm(1_000_000);
+    let interp = r.interp();
+    interp.collect_garbage();
+    interp.limits.heap_bytes = interp.heap.bytes;
+    let class = HostClass { name: "Empty".into(), parent: None, members: Vec::new(), info: Vec::new(), index: None, construct: None };
+    let e = r.define_host_classes(vec![class], Vec::new()).unwrap_err();
+    assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Heap));
+}
+
+/// A new object of a host class adds its handle to the heap's total as well as itself, so objects
+/// made one after another count each other's handles before a collection does.
+#[test]
+fn an_object_of_a_host_class_counts_its_handle_toward_the_heap() {
+    let mut r = realm(1_000_000);
+    with_thing(&mut r, None);
+    let interp = r.interp();
+    let handle: Vec<f64> = (0..64).map(f64::from).collect();
+    let before = interp.heap.bytes;
+    interp.write_host_ref(&host_ref("Thing", &handle)).unwrap();
+    let added = interp.heap.bytes - before;
+    assert!(added >= crate::heap::OBJECT_BYTES + crate::host_classes::handle_bytes(handle.len()), "{added}");
+}
+
+#[test]
 fn the_answer_to_a_waiting_member_of_a_host_class_is_an_object_of_its_class() {
     let mut r = realm(1_000_000);
     with_thing(&mut r, None);
@@ -1102,6 +1152,41 @@ fn objects_of_a_host_class_report_its_available_members_as_their_own() {
         finish(&mut r, 1_000_000).0.unwrap(),
         JsValue::String("true,true,true,true,true,true,false,false,false,false,false,true,leaf shape size,false,false".into())
     );
+}
+
+#[test]
+fn a_member_a_class_declares_hides_the_one_its_parent_declares() {
+    let mut r = realm(1_000_000);
+    let value: HostFunction = Rc::new(|_| Ok(Data::Number(1.0)));
+    let missing: HostFunction = Rc::new(|_| Err(HostError::Error("not here yet".into())));
+    let base = HostClass {
+        name: "Base".into(),
+        parent: None,
+        members: vec![
+            ("size".to_string(), HostMember::Get(value.clone())),
+            ("later".to_string(), HostMember::Unavailable(missing.clone())),
+            ("kept".to_string(), HostMember::Get(value.clone())),
+        ],
+        info: Vec::new(),
+        index: None,
+        construct: None,
+    };
+    let leaf = HostClass {
+        name: "Leaf".into(),
+        parent: Some("Base".into()),
+        members: vec![("size".to_string(), HostMember::Unavailable(missing)), ("later".to_string(), HostMember::Get(value))],
+        info: Vec::new(),
+        index: None,
+        construct: None,
+    };
+    r.define_host_classes(vec![base, leaf], vec![("it".into(), host_ref("Leaf", &[1.0]))]).unwrap();
+    r.start(
+        "var read; try { it.size; read = 'read'; } catch (e) { read = 'threw'; }\
+         [it.hasOwnProperty('size'), it.propertyIsEnumerable('size'), read, it.hasOwnProperty('later'),\
+          it.propertyIsEnumerable('later'), it.hasOwnProperty('kept')].join()",
+    )
+    .unwrap();
+    assert_eq!(finish(&mut r, 1_000_000).0.unwrap(), JsValue::String("false,false,threw,true,true,true".into()));
 }
 
 #[test]

@@ -10,6 +10,34 @@ use crate::*;
 
 const DENIED: &str = "Script file access denied";
 
+#[test]
+fn file_wrappers_report_encoder_warnings_without_changing_their_return_values() {
+    for method in ["exportFile", "saveAs", "exportForScreens"] {
+        let base = folder(&format!("encoder-warnings-{method}"));
+        let mut s = session(&base);
+        s.execute("file.new", &json!({"width": 80, "height": 40})).unwrap();
+        crate::tests_menucmds::place_undecodable_png(&mut s);
+        let format = if method == "saveAs" { "pdf" } else { "png" };
+        let expected = s.execute("document.export", &json!({"format": format})).unwrap()["warnings"].clone();
+        let warnings = expected.as_array().unwrap();
+        assert!(!warnings.is_empty(), "the fixture must produce an encoder warning");
+        let dir = data_folder(&mut s, &base);
+        let path = quoted(&dir.join("output.png"));
+        let call = match method {
+            "exportFile" => format!("d.exportFile(new File({path}), ExportType.PNG24)"),
+            "saveAs" => format!("d.saveAs(new File({}))", quoted(&dir.join("output.pdf"))),
+            _ => format!("d.exportForScreens(new Folder({}), ExportForScreensType.SE_PNG24)", quoted(&dir.join("screens"))),
+        };
+        let report =
+            run(&mut s, &base, &format!("Folder.userData; var d = app.activeDocument; var answer = {call}; vc.log(answer === undefined);")).unwrap();
+        assert_eq!(report["log"], json!([true]), "{method}: {report}");
+        let lines = report["console"]["lines"].as_array().unwrap();
+        for warning in warnings.iter().filter_map(Value::as_str) {
+            assert!(lines.iter().filter_map(Value::as_str).any(|line| line.contains(warning)), "{method}: {warning}: {lines:?}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn save_as_uses_the_scripts_extension_before_following_a_link() {
@@ -221,7 +249,6 @@ fn save_as_export_file_and_open_write_and_read_where_the_script_may() {
     assert!(dir.join("e.JPG").is_file() && !dir.join("e.JPG.jpg").exists(), "a name that ends with the extension keeps it");
     assert!(std::fs::read(dir.join("f.svgz")).unwrap().starts_with(&[0x1f, 0x8b]));
     assert_eq!(s.documents().len(), 2);
-    let _ = std::fs::remove_dir_all(base);
 }
 
 #[test]
@@ -380,7 +407,7 @@ fn save_as_uses_the_link_name_extension_for_the_encoder() {
     logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&dir.join("drawing.svg"))));
     assert!(std::fs::read_to_string(&target).unwrap().contains("<svg"));
     assert_eq!(s.active().unwrap().format, "svg");
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[test]
@@ -403,7 +430,7 @@ fn save_as_template_preserves_the_document_file_and_saved_state() {
     assert_eq!(out, json!([[true, true], [true, false]]));
     assert!(dir.join("clean.vctemplate").is_file());
     assert!(dir.join("dirty.vctemplate").is_file());
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[cfg(unix)]
@@ -419,7 +446,7 @@ fn open_uses_the_requested_symlink_filename() {
     let out = logged(&mut s, &base, &format!("Folder.userData; var d = app.open(new File({})); vc.log([d.name, d.fullName.name]);", quoted(&link)));
     assert_eq!(out, json!([["drawing.svg", "drawing.svg"]]));
     assert_eq!(s.active().unwrap().format, "svg");
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 /// Without options, a save or export writes what an untouched new options object of its class gives.
@@ -456,7 +483,6 @@ fn omitted_options_are_a_new_options_objects_defaults() {
         let pdf = std::fs::read(dir.join(name)).unwrap();
         assert!(pdf.starts_with(b"%PDF-1.4"), "{name}: PDFCompatibility.ACROBAT5 is PDF 1.4, {:?}", String::from_utf8_lossy(&pdf[..8]));
     }
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// White, the default `matteColor` of `ExportOptionsPNG24` and `ExportOptionsJPEG`, is accepted, and
@@ -531,7 +557,7 @@ fn script_file_commands_refuse_non_utf8_resolved_paths() {
     let target = dir.join(std::ffi::OsString::from_vec(b"target-\xff.vectorcraft".to_vec()));
     // A file system that refuses such a name has nothing to refuse.
     if std::fs::write(&target, &bytes).is_err() {
-        let _ = std::fs::remove_dir_all(base);
+        drop(base);
         return;
     }
     let link = dir.join("alias.vectorcraft");
@@ -553,7 +579,7 @@ fn script_file_commands_refuse_non_utf8_resolved_paths() {
         assert_eq!(std::fs::read(&target).unwrap(), bytes);
         assert_eq!(std::fs::read(&lossy).unwrap(), bytes);
     }
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 /// Every enumeration an option keeps its default in is defined: the default member is accepted, and
@@ -578,7 +604,6 @@ fn kept_enum_options_accept_their_default_member() {
         ("PDFSaveOptions", "pDFChangesAllowed", "PDFChangesAllowedEnum.CHANGE128ANYCHANGES", "PDFChangesAllowedEnum.CHANGE40NONE"),
         ("PDFSaveOptions", "pDFXStandard", "PDFXStandard.PDFXNONE", "PDFXStandard.PDFX42007"),
         ("PDFSaveOptions", "trimMarkWeight", "PDFTrimMarkWeight.TRIMMARKWEIGHT0125", "PDFTrimMarkWeight.TRIMMARKWEIGHT05"),
-        ("ExportOptionsSVG", "cssProperties", "SVGCSSPropertyLocation.STYLEATTRIBUTES", "SVGCSSPropertyLocation.ENTITIES"),
         ("ExportOptionsSVG", "documentEncoding", "SVGDocumentEncoding.ASCII", "SVGDocumentEncoding.UTF8"),
         ("ExportOptionsSVG", "DTD", "SVGDTDVersion.SVG1_1", "SVGDTDVersion.SVGTINY1_2"),
         ("ExportOptionsSVG", "fontSubsetting", "SVGFontSubsetting.ALLGLYPHS", "SVGFontSubsetting.GLYPHSUSED"),
@@ -597,7 +622,7 @@ fn kept_enum_options_accept_their_default_member() {
         let e = failure(&mut s, &base, &format!("Folder.userData; {}", call(other, format!("no{i}"))));
         assert!(e.contains("is not available yet"), "{class}.{key} = {other}: {e}");
     }
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 /// A raster export at 100% has one pixel per point, whatever the document's raster effects
@@ -624,7 +649,6 @@ fn a_raster_export_at_100_percent_has_a_pixel_per_point() {
         let image = image::open(dir.join(name)).unwrap();
         assert_eq!((image.width(), image.height()), (200, 100), "{name}");
     }
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// The value of the DXF header variable `name` (the group after its name).
@@ -757,7 +781,6 @@ fn a_pdf_preset_keeps_its_settings_unless_an_option_changes() {
         let pdf = std::fs::read(dir.join(name)).unwrap();
         assert!(pdf.starts_with(version), "{name}: {:?}", String::from_utf8_lossy(&pdf[..8]));
     }
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A save that writes several files, such as an EPS with a file per artboard, writes none of them
@@ -792,7 +815,6 @@ fn a_save_writes_nothing_when_one_of_its_files_is_refused() {
     let e = failure(&mut s, &base, &save);
     assert!(e.contains("not a file"), "{e}");
     assert!(!central.exists(), "the central file is not written when a folder is where an artboard's file goes");
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// An export that writes several files writes none of them when a folder is where one of them goes.
@@ -863,7 +885,6 @@ fn a_refused_file_stops_a_save_whose_writer_does_not_check() {
     #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     std::fs::set_permissions(&refused, perms).unwrap();
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// Every path goes through the script's file grants, as a `File` opened for reading or writing.
@@ -897,8 +918,8 @@ fn save_as_export_file_and_open_refuse_paths_outside_the_grants() {
     }
     let e = failure(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({kept}));"));
     assert!(e.contains("Script file is read-only"), "{e}");
-    let e = failure(&mut s, &base, &format!("app.activeDocument.saveAs(new File({}));", quoted(&dir)));
-    assert!(e.contains("Script file") && !e.contains("ran"), "a folder is not saved over: {e}");
+    let e = failure(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&dir)));
+    assert!(e.contains("Script file is not a regular file"), "a folder is not saved over: {e}");
     assert_eq!(std::fs::read_to_string(dir.join("kept.svg")).unwrap(), "kept");
     assert_eq!(std::fs::read_to_string(base.join("settings/Script Grants.json")).unwrap(), "{}");
     assert!(!base.join("outside/x.svg").exists() && !base.join("outside/x.svg.png").exists());
@@ -909,7 +930,6 @@ fn save_as_export_file_and_open_refuse_paths_outside_the_grants() {
     #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     std::fs::set_permissions(dir.join("kept.svg"), perms).unwrap();
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// The file of an open document is not written or read through a script method unless the
@@ -927,7 +947,6 @@ fn an_open_documents_file_is_not_saved_over_without_a_grant() {
     let e = failure(&mut s, &base, &format!("app.activeDocument.exportFile(new File({}), ExportType.SVG);", quoted(&path)));
     assert!(e.contains(DENIED), "{e}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A save or export to a file a `File` object holds open for writing throws, so the object's bytes
@@ -953,7 +972,6 @@ fn a_file_open_for_writing_is_not_saved_over() {
         assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "pending", "{name}: the File's own bytes");
         assert_eq!(s.active().unwrap().path, None, "{name}: the document's file is unchanged");
     }
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A file `open` reads besides the one it names, here an SVG's linked image, is read only where
@@ -994,7 +1012,6 @@ fn open_reads_linked_files_only_where_the_script_may() {
     std::fs::copy(dir.join("page.svg"), dir.join("copy.svg")).unwrap();
     s.execute("document.open", &json!({"path": dir.join("copy.svg").to_string_lossy()})).unwrap();
     assert!(ims(&s).is_empty() && kinds(&s).iter().any(|k| k.starts_with("Path")), "{:?}", kinds(&s));
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A file an open document links to is read by `open` only where the script may read, too.
@@ -1053,7 +1070,6 @@ fn an_svg_export_writes_nothing_when_one_of_its_files_is_refused() {
     #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     std::fs::set_permissions(&image, perms).unwrap();
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// An export does not write a file it writes besides the one named, here an SVG's image, while a
@@ -1085,7 +1101,6 @@ fn an_svg_export_does_not_write_an_image_a_file_holds_open() {
     assert!(log[0].as_str().unwrap().contains(DENIED), "{log}");
     assert!(!svg.exists(), "the SVG is not written when its image may not be");
     assert_eq!(std::fs::read_to_string(&image).unwrap(), "pending", "the File's own bytes");
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A link inside a granted folder that leads out of it is followed and refused.
@@ -1108,7 +1123,6 @@ fn a_link_out_of_the_granted_folder_is_refused() {
     assert!(e.contains(DENIED), "{e}");
     assert!(std::fs::read_dir(base.join("outside")).unwrap().count() == 1, "nothing is written outside");
     assert_eq!(s.documents().len(), 1);
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// Without options, `saveAs` takes the format from the path the script names, not from the file a
@@ -1126,7 +1140,6 @@ fn save_as_takes_the_format_of_the_named_path_through_a_link() {
     let written = std::fs::read(dir.join("target.pdf")).unwrap();
     assert!(!written.starts_with(b"%PDF"), "the named .svg path writes SVG, not PDF");
     assert!(String::from_utf8_lossy(&written).contains("<svg"), "an SVG file");
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// Bad arguments throw before anything is written or opened.
@@ -1252,7 +1265,6 @@ fn bad_arguments_are_refused_with_an_error() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing was written");
     assert_eq!(s.documents().len(), 1);
     assert_eq!(s.active().unwrap().path, None);
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// Only a `File` the `File` class made names a file. An object made from `File.prototype` and a
@@ -1289,7 +1301,6 @@ fn a_forged_file_is_refused() {
     assert!(std::fs::read_dir(base.join("outside")).unwrap().count() == 1);
     assert_eq!(s.documents().len(), 1, "nothing is opened");
     assert_eq!(s.active().unwrap().path, None);
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A document from an earlier run is stale, and saving it throws.
@@ -1303,7 +1314,6 @@ fn a_stale_document_is_not_saved() {
     let e = failure(&mut s, &base, &format!("#targetengine keep\nFolder.userData; held.saveAs(new File({}));", quoted(&dir.join("x.svg"))));
     assert!(e.contains("Stale document"), "{e}");
     assert!(!dir.join("x.svg").exists());
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// `open` applies the page and crop box of its options to a PDF.
@@ -1312,9 +1322,13 @@ fn open_takes_the_page_and_crop_box_of_its_options() {
     let base = folder("pdf");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
-    s.execute("file.new", &json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
+    // Page 2 is 200 × 400 pt with a 180 × 380 pt crop box, unlike page 1's 100 × 100 pt.
+    let mut second = vectorcraft_testkit::pdf::PdfPage::new(200.0, 400.0, "0 0 1 rg 20 30 40 50 re f");
+    second.crop = Some([10.0, 10.0, 190.0, 390.0]);
+    let pages = [vectorcraft_testkit::pdf::PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"), second];
     let pdf = dir.join("two.pdf");
-    s.execute("file.saveAs", &json!({"path": pdf.to_string_lossy(), "format": "pdf"})).unwrap();
+    std::fs::write(&pdf, vectorcraft_testkit::pdf::pdf(&pages, None)).unwrap();
+    let size = |s: &Session| s.active().map(|st| st.doc.artboards.iter().map(|a| (a.rect.width(), a.rect.height())).collect::<Vec<_>>());
     let out = logged(
         &mut s,
         &base,
@@ -1325,6 +1339,9 @@ fn open_takes_the_page_and_crop_box_of_its_options() {
         ),
     );
     assert_eq!(out, json!(["DocumentColorSpace.CMYK"]));
+    assert_eq!(size(&s), Some(vec![(200.0, 400.0)]), "page 2 on its media box");
+    logged(&mut s, &base, &format!("Folder.userData; app.open(new File({}), undefined, {{pageToOpen: 2}});", quoted(&pdf)));
+    assert_eq!(size(&s), Some(vec![(180.0, 380.0)]), "page 2 on its crop box, the default");
     let e = failure(&mut s, &base, &format!("Folder.userData; app.open(new File({}), undefined, {{pageToOpen: 3}});", quoted(&pdf)));
     assert!(!e.is_empty(), "a page the file does not have");
     assert_eq!(s.documents().len(), 2);
@@ -1334,7 +1351,65 @@ fn open_takes_the_page_and_crop_box_of_its_options() {
     logged(&mut s, &base, &undefined);
     assert_eq!(s.documents().len(), 3);
     assert_eq!(s.active().unwrap().doc.artboards.len(), 2, "both pages");
-    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An SVG export to a name that ends with `.svgz` writes a compressed file at that name, without
+/// options and with `compressed` false; a name without the suffix stays a plain SVG. `cssProperties`
+/// picks how the style properties are written.
+#[test]
+fn export_file_keeps_an_svgz_name_compressed_and_applies_css_properties() {
+    let base = folder("svgz");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let d = quoted(&dir);
+    logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var dir = {d}, d = app.documents.add(DocumentColorSpace.RGB, 20, 20);\n\
+             vc.run('shape.rectangle', {{x: 2, y: 2, width: 10, height: 10}});\n\
+             d.exportFile(new File(dir + '/logo.svgz'), ExportType.SVG);\n\
+             var o = new ExportOptionsSVG(); o.compressed = false;\n\
+             d.exportFile(new File(dir + '/plain.SVGZ'), ExportType.SVG, o);\n\
+             d.exportFile(new File(dir + '/page'), ExportType.SVG);\n\
+             var a = new ExportOptionsSVG(); a.cssProperties = SVGCSSPropertyLocation.PRESENTATIONATTRIBUTES;\n\
+             d.exportFile(new File(dir + '/attributes'), ExportType.SVG, a);"
+        ),
+    );
+    for name in ["logo.svgz", "plain.SVGZ"] {
+        assert!(std::fs::read(dir.join(name)).unwrap().starts_with(&[0x1f, 0x8b]), "{name}");
+        assert!(!dir.join(format!("{name}.svg")).exists(), "{name}");
+    }
+    let page = std::fs::read_to_string(dir.join("page.svg")).unwrap();
+    assert!(page.contains("style=\"fill:"), "a new options object's cssProperties is STYLEATTRIBUTES: {page}");
+    let attributes = std::fs::read_to_string(dir.join("attributes.svg")).unwrap();
+    assert!(attributes.contains(" fill=\"") && !attributes.contains("style=\"fill:"), "{attributes}");
+}
+
+/// A path whose real path has no UTF-8 form, through a link to a folder of such a name, is refused
+/// before anything is written there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_real_path_that_is_not_unicode_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = folder("not-unicode");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"odd-\xff"));
+    std::fs::create_dir_all(&odd).unwrap();
+    std::os::unix::fs::symlink(&odd, dir.join("link")).unwrap();
+    let link = quoted(&dir.join("link"));
+    s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 10, "height": 10})).unwrap();
+    for call in [
+        format!("app.activeDocument.exportFile(new File({link} + '/out.png'), ExportType.PNG24)"),
+        format!("app.activeDocument.saveAs(new File({link} + '/out.svg'))"),
+        format!("app.activeDocument.exportForScreens(new Folder({link}), ExportForScreensType.SE_PNG24)"),
+    ] {
+        let e = failure(&mut s, &base, &format!("Folder.userData; {call};"));
+        assert!(e.contains("Script file path is not valid UTF-8"), "{call}: {e}");
+    }
+    assert_eq!(std::fs::read_dir(&odd).unwrap().count(), 0, "nothing is written in the folder");
 }
 
 #[test]
@@ -1356,7 +1431,7 @@ fn crop_only_options_apply_to_an_editable_pdf() {
     logged(&mut s, &base, &format!("Folder.userData; app.open(new File({}), undefined, {{pDFCropToBox: PDFBoxType.PDFMEDIABOX}});", quoted(&pdf)));
     let cropped = s.active().unwrap().doc.artboards[0].rect;
     assert!(cropped.width() > original.width() && cropped.height() > original.height());
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[test]
@@ -1388,7 +1463,7 @@ fn explicit_crop_box_opens_the_bleed_outside_an_editable_files_trim_box() {
         assert_eq!((default.width(), default.height()), (trim.width(), trim.height()), "{extension}");
         assert!(crop.width() > trim.width() && crop.height() > trim.height(), "{extension}");
     }
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[test]
@@ -1404,7 +1479,7 @@ fn script_document_open_rejects_files_over_the_read_limit() {
     let e = failure(&mut s, &base, &format!("Folder.userData; app.open(new File({}));", quoted(&file)));
     assert!(e.contains(crate::cmd::fileio::SCRIPT_OPEN_TOO_LARGE), "{e}");
     assert_eq!(s.documents().len(), count);
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[test]
@@ -1432,7 +1507,7 @@ fn pdf_open_options_reject_other_detected_formats() {
     s.execute("file.saveCopy", &json!({"path": pdf.to_string_lossy(), "format": "pdf"})).unwrap();
     logged(&mut s, &base, &format!("Folder.userData; app.open(new File({}), undefined, {{pageToOpen: 1}});", quoted(&pdf)));
     assert_eq!(s.documents().len(), count + 1);
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[test]
@@ -1451,7 +1526,7 @@ fn script_document_open_treats_null_pdf_options_as_omitted() {
             assert_eq!(s.active().unwrap().doc.artboards.len(), 1);
         }
     }
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[test]
@@ -1484,7 +1559,7 @@ fn explicit_null_options_do_not_save_export_open_or_close() {
     assert_ne!(std::fs::read(&file).unwrap(), original);
     logged(&mut s, &base, "Folder.userData; app.activeDocument.close(undefined);");
     assert!(s.documents().is_empty());
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 /// `fullName` and `path` name the document's file and folder once it has one, `saved` follows its
@@ -1531,7 +1606,6 @@ fn full_name_path_saved_and_close_follow_the_documents_file() {
     assert!(s.documents().is_empty());
     let e = failure(&mut s, &base, "app.documents.add(); app.activeDocument.close('DONOTSAVECHANGES');");
     assert!(e.contains("SaveOptions"), "{e}");
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A document whose file was saved under a relative name is in the working folder the file was
@@ -1599,7 +1673,6 @@ fn a_document_without_unsaved_changes_closes_with_any_save_options() {
         ),
     );
     assert_eq!(out, json!([[true, true, 2], 1, 0]));
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// `close(SaveOptions.SAVECHANGES)` saves in the format the document was last saved in, not the
@@ -1615,9 +1688,13 @@ fn closing_with_save_changes_keeps_the_documents_format() {
         &base,
         &format!(
             "Folder.userData; var d = app.documents.add(DocumentColorSpace.RGB, 200, 100);\n\
-             vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}}); d.saveAs(new File({d} + '/p.svg'), new PDFSaveOptions());\n\
-             vc.run('shape.rectangle', {{x: 20, y: 20, width: 5, height: 5}}); d.close(SaveOptions.SAVECHANGES); vc.log(app.documents.length);"
+             vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}}); d.saveAs(new File({d} + '/p.svg'), new PDFSaveOptions());"
         ),
+    );
+    logged(
+        &mut s,
+        &base,
+        "Folder.userData; var d = app.activeDocument; vc.run('shape.rectangle', {x: 20, y: 20, width: 5, height: 5}); d.close(SaveOptions.SAVECHANGES);",
     );
     let bytes = std::fs::read(dir.join("p.svg")).unwrap_or_default();
     assert!(bytes.starts_with(b"%PDF"), "the save on close keeps the PDF format");
@@ -1630,7 +1707,6 @@ fn closing_with_save_changes_keeps_the_documents_format() {
     assert!(sizes.iter().any(|&s| near(s, (5.0, 5.0))), "the file holds the rectangle drawn after the first save: {sizes:?}");
     assert!(sizes.iter().any(|&s| near(s, (50.0, 20.0))), "and the first one: {sizes:?}");
     assert!(s.documents().is_empty());
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// `close(SaveOptions.SAVECHANGES)` on a document whose last save named some of its artboards
@@ -1661,7 +1737,7 @@ fn closing_with_save_changes_refuses_a_save_of_some_artboards() {
     }
     assert_eq!(drawn, 0, "the file is left as the first save wrote it");
     assert!(s.active().unwrap().is_dirty(), "the change is still unsaved");
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[test]
@@ -1705,7 +1781,7 @@ fn closing_with_save_changes_accepts_a_range_covering_all_current_artboards() {
     assert!(e.contains("some of its artboards"), "{e}");
     assert_eq!(s.documents().len(), 1);
     assert_eq!(std::fs::read(dir.join("grown.pdf")).unwrap(), before);
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 /// The artboard check of `close(SaveOptions.SAVECHANGES)` follows the file the save writes: a PDF
@@ -1741,7 +1817,7 @@ fn closing_with_save_changes_checks_the_artboards_the_file_keeps() {
     );
     assert!(s.documents().is_empty(), "the .ai file keeps every artboard, so it closes");
     assert_ne!(std::fs::read(&ai).unwrap(), before, "and the change is saved");
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 /// A native file and a `.ai` file saved without separate artboard files, and an SVG file that
@@ -1777,7 +1853,7 @@ fn closing_with_save_changes_saves_files_that_keep_every_artboard() {
         s.execute("document.open", &json!({"path": file.to_string_lossy()})).unwrap();
         assert_eq!(s.active().unwrap().doc.artboards.len(), 2, "{name} keeps both artboards");
     }
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[test]
@@ -1814,7 +1890,7 @@ fn closing_with_save_changes_keeps_all_eps_artboards_for_subset_ranges() {
         assert!(s.active().unwrap().doc.node_count() > nodes, "{range}");
         logged(&mut s, &base, "app.activeDocument.close(SaveOptions.DONOTSAVECHANGES);");
     }
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[test]
@@ -1853,7 +1929,7 @@ fn closing_with_save_changes_refuses_svg_artboard_loss_before_writing() {
             logged(&mut s, &base, "Folder.userData; app.activeDocument.close(SaveOptions.DONOTSAVECHANGES);");
         }
     }
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[test]
@@ -1873,7 +1949,7 @@ fn document_path_reflection_describes_folders_and_unsaved_strings() {
         ),
     );
     assert_eq!(out, json!([["Folder|string", true], ["Folder|string", "Folder"], [true, dir.to_string_lossy()]]));
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 /// Setting `Document.saved` records the document's saved state without saving it: `true` lets
@@ -1902,7 +1978,6 @@ fn setting_saved_records_the_saved_state() {
     assert_eq!(out[5][1], json!(1), "a document set as unsaved stays open");
     assert!(out[6].as_str().unwrap().contains("true or false"), "{}", out[6]);
     assert!(s.active().unwrap().is_dirty(), "the state stays after the run");
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// The warnings of a save go to the console after the method's name.
@@ -1915,7 +1990,7 @@ fn save_as_writes_its_warnings_to_the_console() {
     let r = run(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&dir.join("two.svg")))).unwrap();
     let lines = r["console"]["lines"].as_array().cloned().unwrap_or_default();
     assert!(lines.iter().filter_map(Value::as_str).any(|l| l.starts_with("saveAs: ")), "{lines:?}");
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 /// A point change that waits to be written counts as an unsaved change for `saved` and `close`.
@@ -1939,7 +2014,7 @@ fn waiting_point_changes_count_as_unsaved_changes() {
     assert_eq!(out[0], json!(false), "a waiting point change is unsaved");
     assert!(out[1][0].as_str().unwrap().contains("unsaved changes"), "{}", out[1]);
     assert_eq!(out[1][1], json!(1), "close() keeps the document open");
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 #[test]
@@ -1957,7 +2032,7 @@ fn unchanged_saved_assignments_do_not_record_commands() {
     assert_eq!(out, json!([true, false, true]));
     let changes: Vec<_> = s.journal.iter().filter(|(id, _)| id == "document.setSaved").map(|(_, p)| p["saved"].clone()).collect();
     assert_eq!(changes, [json!(false), json!(true)]);
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 /// With automation read roots that leave out the document's file, `fullName` and `path` throw
@@ -1994,7 +2069,6 @@ fn full_name_and_path_leave_out_a_file_outside_the_read_roots() {
     assert!(e.contains(DENIED) && !e.contains("outside"), "SAVECHANGES does not write a file the script may not: {e}");
     assert_eq!(std::fs::read(&file).unwrap(), before, "the file is left as it was");
     assert_eq!(s.documents().len(), 1, "the document stays open");
-    let _ = std::fs::remove_dir_all(base);
 }
 
 #[test]
@@ -2023,7 +2097,7 @@ fn implicit_multifile_save_redacts_preflight_refusals_before_writing() {
     let explicit =
         crate::file_access::confine(Some(&roots), || s.execute("document.save", &json!({"path": path.to_string_lossy()}))).unwrap_err().to_string();
     assert!(explicit.contains(path.to_string_lossy().as_ref()), "{explicit}");
-    let _ = std::fs::remove_dir_all(base);
+    drop(base);
 }
 
 /// A `pDFPreset` in square brackets names the built-in preset of the name inside them, and a name
@@ -2058,7 +2132,6 @@ fn a_bracketed_pdf_preset_names_the_built_in_preset() {
         );
         assert!(e.contains("unknown PDF preset"), "{bad}: {e}");
     }
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A number given as `artboardRange` is read as `String(number)` reads it.
@@ -2081,7 +2154,6 @@ fn a_number_artboard_range_names_that_artboard() {
     assert_eq!(pdf.artboards.len(), 1, "one page");
     let r = pdf.artboards[0].rect;
     assert!((r.width() - 60.0).abs() < 0.01 && (r.height() - 80.0).abs() < 0.01, "the second artboard: {r:?}");
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// With `saveMultipleArtboards`, a `.ai` or EPS save also writes a file for each artboard of
@@ -2143,5 +2215,4 @@ fn save_multiple_artboards_writes_a_file_per_artboard() {
         assert!(e.contains("range"), "{bad}: {e}");
     }
     assert!(!dir.join("aioff/b.ai").exists(), "a bad range writes nothing");
-    let _ = std::fs::remove_dir_all(base);
 }

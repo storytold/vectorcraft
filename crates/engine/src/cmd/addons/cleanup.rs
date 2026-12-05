@@ -1,9 +1,10 @@
 //! Artwork Cleanup (`addon.cleanup.*`), a built-in add-on: Simplify Anchors (Keep Shape), the
-//! Document Health Check (check, show and fix the issues it finds), Deep Ungroup and Rejoin Path
-//! Pieces, and its text tools ([`text`]). Its panel and its submenu, Object › Plug-ins › Artwork
-//! Cleanup, are the UI's.
+//! Document Health Check (check, show and fix the issues it finds), Deep Ungroup, Release All
+//! Containers ([`release`]) and Rejoin Path Pieces, and its text tools ([`text`]). Its panel and
+//! its submenu, Object › Plug-ins › Artwork Cleanup, are the UI's.
 
 mod checks;
+mod release;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -87,6 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             rejoin
         ),
     ];
+    v.extend(release::specs());
     v.extend(text::specs());
     v
 }

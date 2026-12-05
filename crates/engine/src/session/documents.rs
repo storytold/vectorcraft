@@ -165,6 +165,8 @@ impl Session {
             liquify_stroke: None,
             plane_widget_press: false,
             pointer_held: false,
+            holds_previews: false,
+            sampled_preview: None,
             press_options: None,
             press_options_stored: false,
             press_type_selection: None,
