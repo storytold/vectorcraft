@@ -162,8 +162,7 @@ fn import_composites(saved: &mut Document, target: &mut Document) -> Result<()> 
     if saved.composite_fonts.is_empty() {
         return Ok(());
     }
-    let source_families = family_names(saved)?;
-    let plan = plan_import(saved.composite_fonts.to_vec(), source_families, target, "the default palette and profile", "a palette")?;
+    let plan = plan_import(saved, target, "the default palette and profile", "a palette")?;
     each_family(saved, &mut |family| {
         plan.rename(family);
     })?;

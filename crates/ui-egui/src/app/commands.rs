@@ -113,7 +113,10 @@ impl VectorcraftApp {
         let swatch_defaults = changes_swatch_defaults(id, &params);
         // A `prefs.reset` that ran straight on the session applies before this command can switch workspaces.
         crate::prefs_dialog::apply_prefs_resets(self);
+        let guard = crate::addons::dialogs::artboard_deletion_guard(self);
+        let previous_guard = std::mem::replace(&mut self.session.artboard_deletion_guard, guard);
         let result = self.run_now(id, params);
+        self.session.artboard_deletion_guard = previous_guard;
         crate::prefs_dialog::apply_prefs_resets(self);
         if id == "prefs.import" && result.is_ok() {
             crate::prefs_dialog::imported(self, touch_workspace);
@@ -153,10 +156,11 @@ impl VectorcraftApp {
         }
     }
 
-    /// Paste in place, in front and in back (#693), Select › All on Active Artboard (#1006), and Align,
-    /// Distribute Objects and Distribute Spacing with Align to Artboard, and Edit Symbol from the Symbols
-    /// panel act on the active artboard, the view's, which the app adds to command `id`'s `params` as
-    /// `artboard`. A batch passes it on to those steps. While the Artboard tool has several artboards
+    /// Add Artboard Guides (Object › Plug-ins › Arrange Tools), Paste in place, in front and in
+    /// back (#693), Select › All on Active Artboard (#1006), and Align, Distribute Objects and
+    /// Distribute Spacing with Align to Artboard, and Edit Symbol from the Symbols panel act on the
+    /// active artboard, the view's, which the app adds to command `id`'s `params` as `artboard`. A
+    /// batch passes it on to those steps. While the Artboard tool has several artboards
     /// selected, the paste commands get those as `artboards` instead, and paste a copy on each; in a
     /// document without artboards they get neither.
     fn add_active_artboard(&self, id: &str, params: &mut Value) {
@@ -190,7 +194,9 @@ impl VectorcraftApp {
         self.wait_for_tool_edit(id);
         // A `.ai` file a command writes (a save, an export, a timestamped copy, a batch's save) names
         // the view's active artboard.
-        io::remember_active_artboard(self);
+        if !self.addon_dialogs.using_opening_artboard {
+            io::remember_active_artboard(self);
+        }
         let artboards = self.artboard_tool_state();
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             self.ui.recording_base = None;
