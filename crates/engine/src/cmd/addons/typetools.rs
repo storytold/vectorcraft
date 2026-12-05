@@ -5,8 +5,10 @@
 //! (<https://helpx.adobe.com/illustrator/using/formatting-type.html>). Release Type on a Path
 //! splits type on a path into point type holding the same text and the plain path it was set on
 //! (#5532). The reference app has no command for it, so it goes beyond parity and changes no
-//! parity score. Its submenu (Object › Plug-ins › Type Tools) and dialogs are the UI's.
+//! parity score. Create Font Sheet ([`font_sheet`]) sets a line of sample text in every font. Its
+//! submenu (Object › Plug-ins › Type Tools) and dialogs are the UI's.
 
+pub mod font_sheet;
 pub mod numbers;
 #[cfg(test)]
 mod tests;
@@ -76,6 +78,9 @@ pub fn specs() -> Vec<CommandSpec> {
             numbers::make_numbers
         ),
     ]
+    .into_iter()
+    .chain(font_sheet::specs())
+    .collect()
 }
 
 /// Release Type on a Path's command (the id in [`specs`]).

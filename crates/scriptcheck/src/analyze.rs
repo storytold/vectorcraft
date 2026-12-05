@@ -537,7 +537,9 @@ impl Chain {
 
     /// The index that ends the chain is of the member `name`, which a string literal in brackets
     /// named: `[]` becomes `.name` when one of [`catalog::DOM_DOCUMENTS`] reads that member as a
-    /// property (`app['activeDocument']`, `app['documents'][0]`). Any other name keeps the index.
+    /// property (`app['activeDocument']`, `app['documents'][0]`), and when `name` is a member every
+    /// collection inherits or one the collection lists (`app.documents['length']`), so the index is
+    /// not read as a lookup by name. Any other name keeps the index.
     fn name_index(&mut self, name: &str, cap: usize) {
         let Some(base) = self.path.strip_suffix("[]").filter(|_| !self.cut) else { return };
         let property = |d: &&str| {
@@ -546,8 +548,11 @@ impl Chain {
                 .and_then(|m| m.strip_prefix(name))
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
         };
+        let collection = base.rsplit('.').next().unwrap_or(base);
+        let member = catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
+            || catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && members.contains(&name));
         let ident = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
-        if !ident || !catalog::DOM_DOCUMENTS.iter().any(property) {
+        if !ident || !(member || catalog::DOM_DOCUMENTS.iter().any(property)) {
             return;
         }
         self.path.truncate(self.path.len() - 2);

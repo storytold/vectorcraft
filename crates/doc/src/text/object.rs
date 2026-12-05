@@ -487,6 +487,16 @@ impl TextObject {
                 true
             })
     }
+    /// Replace type on a path's path with `path`, given in document space; the brackets keep their
+    /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
+    /// that would not be finite.
+    pub fn set_type_path(&mut self, path: &PathData) -> bool {
+        matches!(self.kind, TextKind::OnPath { .. })
+            && self.reshape_local(|frame, to_text| {
+                *frame = path.transformed(to_text);
+                true
+            })
+    }
     /// Edit a copy of the area frame with `f` (given the document → text space map) and keep it
     /// when `f` succeeds and the result is finite.
     fn reshape_area(&mut self, f: impl FnOnce(&mut PathData, Affine) -> bool) -> bool {
