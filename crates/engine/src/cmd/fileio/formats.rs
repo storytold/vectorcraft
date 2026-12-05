@@ -579,6 +579,7 @@ pub const OPEN_EXTS: &[&str] = &[
     "pns",
     "jpg",
     "jpeg",
+    "jpe",
     "gif",
     "webp",
     "tif",
@@ -630,14 +631,15 @@ pub const OPEN_EXTS: &[&str] = &[
 
 /// Extensions in [`OPEN_EXTS`] the packaging declares no type for: Photoshop documents belong to
 /// raster editors, so Finder and file managers don't offer a vector app for them, and there is no
-/// `.epsf`, `.ps`, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, JPEG XL, `.cdr` or `.cmx` type, nor one for the `.pns`, `.dib` and `.rle` names of
-/// PNG and BMP files (File › Open and Place still read them all). On Linux the desktop entry's EPS
-/// type (shared-mime-info's) also covers `.epsf`, so file managers offer VectorCraft for it.
+/// `.epsf`, `.ps`, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, JPEG XL, `.cdr` or `.cmx` type, nor one for the `.pns`, `.dib`, `.rle` and `.jpe`
+/// names of PNG, BMP and JPEG files (File › Open and Place still read them all). On Linux the desktop
+/// entry's EPS and JPEG types (shared-mime-info's) also cover `.epsf` and `.jpe`, so file managers
+/// offer VectorCraft for them.
 /// The packaging declares no type for HP-GL plot files, PICT pictures, layered raster `.pcraft`
 /// documents or DWG drawings either.
 pub const UNASSOCIATED_EXTS: &[&str] = &[
-    "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx", "jp2", "j2k", "j2c", "jpc",
-    "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "pcraft", "dwg",
+    "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "jpe", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx", "jp2", "j2k", "j2c",
+    "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "pcraft", "dwg",
 ];
 
 /// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
@@ -682,6 +684,7 @@ pub const PLACE_EXTS: &[&str] = &[
     "pns",
     "jpg",
     "jpeg",
+    "jpe",
     "gif",
     "webp",
     "tif",
@@ -735,13 +738,14 @@ pub const PLACE_EXTS: &[&str] = &[
     "doc",
 ];
 
-/// The extensions File › Open and Place read PNG, BMP and Photoshop files by: the format's own,
-/// then the other names its files have (`.pns`, `.dib` and `.rle`, `.pdd`). Exports write only
-/// the format's own extension.
-const READ_ALIASES: &[(&str, &[&str])] = &[("png", &["png", "pns"]), ("bmp", &["bmp", "dib", "rle"]), ("psd", &["psd", "pdd"])];
+/// The extensions File › Open and Place read PNG, JPEG, BMP and Photoshop files by: the format's
+/// own, then the other names its files have (`.pns`, `.jpe`, `.dib` and `.rle`, `.pdd`). Exports
+/// write only the format's own extensions.
+const READ_ALIASES: &[(&str, &[&str])] =
+    &[("png", &["png", "pns"]), ("jpg", &["jpg", "jpeg", "jpe"]), ("bmp", &["bmp", "dib", "rle"]), ("psd", &["psd", "pdd"])];
 
-/// The extensions File › Open and Place read format `f` by: its own, and for PNG, BMP and PSD
-/// those of [`READ_ALIASES`].
+/// The extensions File › Open and Place read format `f` by: its own, and for PNG, JPEG, BMP and
+/// PSD those of [`READ_ALIASES`].
 pub fn read_extensions(f: &Format) -> &'static [&'static str] {
     READ_ALIASES.iter().find(|(id, _)| *id == f.id).map_or(f.extensions, |(_, exts)| *exts)
 }
