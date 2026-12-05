@@ -141,11 +141,6 @@ impl Lettering {
     pub fn buffer(&mut self, text: Vec<u8>) {
         self.buffer = text;
     }
-
-    /// The label BL kept.
-    pub fn buffered(&self) -> Vec<u8> {
-        self.buffer.clone()
-    }
 }
 
 impl Plot<'_> {
@@ -158,6 +153,18 @@ impl Plot<'_> {
         {
             text = rest;
         }
+        self.within_budget(text)
+    }
+
+    /// PB: the label BL kept, charged again each time it is printed.
+    pub(super) fn buffered_text(&mut self) -> Vec<u8> {
+        let kept = std::mem::take(&mut self.lettering.buffer);
+        let text = self.within_budget(&kept);
+        self.lettering.buffer = kept;
+        text
+    }
+
+    fn within_budget(&mut self, mut text: &[u8]) -> Vec<u8> {
         let left = MAX_TEXT.saturating_sub(self.lettering.bytes);
         if text.len() > left {
             self.warn(TOO_MUCH_TEXT);
@@ -242,7 +249,7 @@ impl Plot<'_> {
             let (k, t) = (1.0 / PT_PER_PLU, self.lettering.slant);
             let xf = Affine::new([across.x * k, across.y * k, -(up.x + across.x * t) * k, -(up.y + across.y * t) * k, base.x, base.y]);
             let (height, width) = (h * PT_PER_PLU, width * PT_PER_PLU);
-            let b = xf.transform_rect_bbox(Rect::new(0.0, -height, width, 0.0));
+            let b = (self.rot * xf).transform_rect_bbox(Rect::new(0.0, -height, width, 0.0));
             if ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= LIMIT) {
                 self.warn(FAR_AWAY);
                 continue;

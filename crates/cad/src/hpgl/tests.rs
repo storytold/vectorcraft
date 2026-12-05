@@ -739,6 +739,13 @@ fn what_labels_cannot_show_is_left_out_or_warned_about() {
     assert!(labels(&i.document).is_empty() && i.warnings == [FAR_AWAY], "{:?}", i.warnings);
     let i = plot(&format!("IN;SP1;LB{}\x03", "x".repeat((1 << 12) + 10)));
     assert!(i.warnings == [TOO_MUCH_TEXT] && labels(&i.document)[0].len() == 1 << 12, "{:?}", i.warnings);
+    // What PB prints counts against the same budget, every time.
+    let i = plot(&format!("IN;SP1;LO5;BL{}\x03PB;PB;PB;PB;", "x".repeat(1 << 10)));
+    let printed: usize = labels(&i.document).iter().map(String::len).sum();
+    assert!(i.warnings == [TOO_MUCH_TEXT] && printed < 1 << 12, "{printed} {:?}", i.warnings);
+    // A label the plot rotation carries too far away is left out.
+    let i = plot("IN;RO180;SP1;PA-16777000,0;LBX\x03");
+    assert!(labels(&i.document).is_empty() && i.warnings == [FAR_AWAY], "{:?}", i.warnings);
     // Past the budget for label lines, the rest are left out.
     let i = plot(&format!("IN;SP1;LB{}\x03", "x\r\n".repeat(100)));
     assert!(i.warnings == [TOO_MANY_LINES] && labels(&i.document).len() == 64, "{:?}", i.warnings);

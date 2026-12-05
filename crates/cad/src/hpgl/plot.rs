@@ -1205,7 +1205,8 @@ impl<'a> Plot<'a> {
             b"WD" => lex.label(self.terminator),
             b"PB" => {
                 lex.params();
-                self.label(self.lettering.buffered());
+                let text = self.buffered_text();
+                self.label(text);
             }
             b"SI" | b"SR" | b"DI" | b"DR" | b"SL" | b"LO" | b"ES" => {
                 let n = lex.numbers(&mut v);
