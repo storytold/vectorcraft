@@ -227,8 +227,10 @@ context. It replaces the context's font definitions, so an embedder's own faces 
 - `cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts` checks the
   configuration without them, and `cargo test -p vectorcraft-ui-egui --no-default-features --test
   install_fonts` that the fonts `embed::install` sets up bind the proportional, monospace and
-  semibold families, so an effect dialog draws; the same step lints `vectorcraft-ui-egui` without
-  its default features.
+  semibold families, so an effect dialog draws. `cargo xtask ci` runs these two tests in its
+  `no-bundled-fonts-tests` step, and its `no-bundled-fonts` step also lints `vectorcraft-ui-egui`
+  without its default features. In CI the gate's `build` job runs the tests (`cargo xtask ci
+  after-archive`) and the `lint` leg runs the rest (`cargo xtask ci checks`).
 
 ### Arabic fonts and the web build
 
