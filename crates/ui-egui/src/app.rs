@@ -404,6 +404,7 @@ impl VectorcraftApp {
             plugin_runs::poll(self);
             return false;
         }
+        crate::file_provider_app::tick(self);
         background::poll(self);
         opening::poll(self);
         plugin_runs::poll(self);
@@ -595,7 +596,6 @@ impl VectorcraftApp {
         self.follow_fonts();
         file_asks::poll(self);
         io::save::pump(self, ctx);
-        crate::file_provider_app::tick(self);
         // A Paste the host read before this frame's formats were written must still wait for
         // them, even if the worker below finishes them during this same tick.
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clipboard.pending-at-tick"), self.clipboard_publishing.is_pending()));

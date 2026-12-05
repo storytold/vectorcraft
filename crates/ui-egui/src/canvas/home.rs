@@ -49,12 +49,8 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
     let mut pressed = None;
     let mut provider_choice = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
-    let words = if provider.is_some() {
-        let recent_word = craft::i18n::Word::keyed("startScreen.recent", "Recent");
-        Some(WordRows::new().row(recent_word, tl!("Recent files on this device")))
-    } else {
-        recent_words(app.ui_language())
-    };
+    let recent_heading = if provider.is_some() { "Recent files on this device" } else { "Recent Files" };
+    let words = recent_words(app.ui_language(), recent_heading);
     // Production's community links read in the accent alone, with no underline.
     let page_overrides = |overrides: &mut Overrides| {
         overrides.values.set(LinkLook::Plain);
@@ -115,15 +111,13 @@ fn provider_recents(ui: &mut Ui, provider: &RecentResources, pressed: &mut Optio
     });
 }
 
-/// VectorCraft's heading for the Home screen's recent files, "Recent Files", over the framework's "Recent". Outside
-/// English, a language whose catalog does not translate it keeps the framework's translation.
+/// Override the Home screen's Recent heading only if the editor can localize the chosen label.
 // Workaround for craft-libs#4890: once the craft-libs pin includes it, the start screen's `recent_title` heads the
 // list, and this word row is removed.
-fn recent_words(lang: crate::i18n::Lang) -> Option<WordRows> {
-    const ENGLISH: &str = "Recent Files";
-    let shown = crate::i18n::tr(lang, ENGLISH);
+fn recent_words(lang: crate::i18n::Lang, english: &str) -> Option<WordRows> {
+    let shown = crate::i18n::tr(lang, english);
     let word = ShellWords::word("startScreen.recent")?;
-    (lang == crate::i18n::Lang::EN || shown != ENGLISH).then(|| WordRows::new().row(word, shown))
+    (lang == crate::i18n::Lang::EN || shown != english).then(|| WordRows::new().row(word, shown))
 }
 
 /// What the start screen's user did. A command that fails says why in the status bar (#6160).
@@ -183,5 +177,19 @@ fn learn(ui: &mut Ui, pressed: &mut Option<(&'static str, serde_json::Value)>) {
         *pressed = Some(("learn.skills", json!({})));
     } else if let Some(id) = tutorial {
         *pressed = Some(("learn.show", json!({ "tutorial": id })));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recent_words;
+    use crate::i18n::{Lang, LangExt};
+
+    #[test]
+    fn a_missing_recent_translation_keeps_the_shell_heading() {
+        let english = "A recent files test label absent from the catalogs";
+        let german = Lang::from_code("de").expect("German catalog");
+        assert!(recent_words(Lang::EN, english).is_some());
+        assert!(recent_words(german, english).is_none());
     }
 }

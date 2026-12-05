@@ -490,6 +490,41 @@ mod tests {
         assert!(host.take_events().iter().any(|event| event.metadata["type"] == "openFailed"));
     }
 
+    #[test]
+    fn provider_open_waits_for_the_active_script() {
+        let mut app = app();
+        let active = app.session.active().unwrap().uid;
+        let bytes = vectorcraft_format::save(&app.session.doc().unwrap().doc, true);
+        let host = app.file_providers.clone();
+        let connection = host.snapshot()["connectionId"].as_str().unwrap().to_owned();
+        host.set_resources(
+            &connection,
+            vec![crate::file_providers::Resource { id: "drawing".into(), name: "drawing.vectorcraft".into(), updated_at: String::new() }],
+        )
+        .unwrap();
+        let request = host.request_open("drawing").unwrap();
+        host.take_events();
+
+        app.session.prefs.show_external_script_warning = false;
+        crate::menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "0"})).unwrap().unwrap();
+        assert!(app.session.script_running());
+        host.open(request, "drawing.vectorcraft".into(), bytes).unwrap();
+        app.poll_finished_work();
+        assert_eq!(app.session.documents().len(), 1);
+        assert_eq!(app.session.active().unwrap().uid, active);
+        assert!(host.bound_document("drawing").is_none());
+        assert!(host.take_events().is_empty());
+
+        crate::script_runs::poll(&mut app);
+        assert!(!app.session.script_running());
+        app.poll_finished_work();
+        assert_eq!(app.session.documents().len(), 2);
+        let opened = app.session.active().unwrap().uid;
+        assert_ne!(opened, active);
+        assert_eq!(host.bound_document("drawing"), Some(opened));
+        assert!(host.take_events().iter().any(|event| event.metadata["type"] == "opened"));
+    }
+
     /// The actual Home screen, with the optional host absent and then connected. Setting
     /// CRAFT_PROVIDER_UI_FIXTURES also saves offscreen PNGs through the existing test renderer.
     #[test]
