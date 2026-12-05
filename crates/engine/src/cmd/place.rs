@@ -246,6 +246,10 @@ pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Optio
         return Ok(None);
     }
     let Some((story, format, warnings)) = text_story(name, bytes, p, C)? else { return Ok(None) };
+    // The RTF reader places what it reads of a file cut short; File › Open refuses it as damaged.
+    if format.id == rtf::FORMAT.id && !rtf::is_complete(bytes) {
+        return Err(bad(C, format!("`{}` is damaged: it ends inside an RTF group", fileio::file_name(name))));
+    }
     if story.plain_text().trim().is_empty() {
         return Err(bad(C, format!("`{}` has no text to open", fileio::file_name(name))));
     }

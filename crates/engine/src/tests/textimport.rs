@@ -1167,10 +1167,14 @@ fn place_reads_what_open_reads_and_text_files() {
     // `openExtensions`) leave them out.
     let open: Vec<_> = cmd::fileio::open_filters().collect();
     assert_eq!(open[0].0, "All readable files");
-    assert!(open[0].1.starts_with(PLACE_EXTS), "{:?}", open[0].1);
+    assert!(open[0].1.starts_with(cmd::fileio::place_exts()), "{:?}", open[0].1);
     let text = open.iter().position(|f| f.0 == "Text").expect("File › Open has a Text filter");
     assert_eq!(open.get(text..text + 3), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
-    assert_eq!(open.get(text - 1).map(|f| f.0), cmd::fileio::FORMATS.iter().rfind(|f| f.read).map(|f| f.label), "after the format filters");
+    assert_eq!(
+        open.get(text - 1).map(|f| f.0),
+        cmd::fileio::FORMATS.iter().rfind(|f| cmd::fileio::reads(f)).map(|f| f.label),
+        "after the format filters"
+    );
     assert!(!cmd::fileio::open_extensions().iter().any(|e| ["txt", "rtf", "docx", "doc"].contains(e)));
 }
 
@@ -1240,7 +1244,11 @@ fn text_files_that_cant_be_read_open_no_document() {
     assert!(e.contains("text.characterSet `klingon`"), "{e}");
     assert!(open_text(&mut s, "broken.docx", b"PK\x03\x04 not a package", json!({})).is_err());
     assert!(open_text(&mut s, "plain.rtf", b"Plain words, not RTF", json!({})).is_err(), "an .rtf file that isn't RTF");
+    let e = open_text(&mut s, "broken.rtf", br"{\rtf1 unclosed {\b group", json!({})).unwrap_err().to_string();
+    assert!(e.contains("`broken.rtf` is damaged"), "a truncated RTF file: {e}");
     assert_eq!(s.documents().len(), 0);
+    open_text(&mut s, "escaped.rtf", br"{\rtf1 a \{ brace \} and \\ slash}", json!({})).unwrap();
+    assert_eq!(s.documents().len(), 1, "escaped braces don't count as groups");
 }
 
 /// A file whose content is a format File › Open reads (a PDF file) opens as that format even when

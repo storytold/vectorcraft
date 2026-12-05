@@ -121,16 +121,11 @@ pub struct TextOpen {
     params: Value,
 }
 
-/// Is Text Import Options open?
-fn is_asking(app: &VectorcraftApp) -> bool {
-    app.dialogs().is_some_and(|w| w.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(KIND))))
-}
-
 /// File › Open of the file `name` holding `bytes` (read from `path`) with `document.open`'s params
 /// `p` asks how to read it first (true) when it is a text file that opens as text (not a PDF or
 /// Affinity file named `.txt`) and `p` gives no `text` options and names no importer: OK opens it as a new document with the options and remembers them for the
 /// next text file, and an error keeps the dialog open. The dialog starts from the options
-/// confirmed last. While Text Import Options is open, the file waits its turn ([`open_next`]).
+/// confirmed last. While any dialog is open, the file waits its turn ([`open_next`]).
 pub fn offer_open(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> bool {
     if !is_text_name(name)
         || !vectorcraft_engine::cmd::place::opens_as_text(name, bytes)
@@ -141,16 +136,16 @@ pub fn offer_open(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opti
         return false;
     }
     let file = TextOpen { name: name.to_string(), bytes: bytes.to_vec(), path, params: p.clone() };
-    if is_asking(app) || !app.ui.text_opens.is_empty() {
+    if app.any_dialog_open() || !app.ui.text_opens.is_empty() {
         app.ui.text_opens.push(file);
         return true;
     }
     ask_open(app, file)
 }
 
-/// Asks about the next text file File › Open waits to open, once Text Import Options is closed.
+/// Asks about the next text file File › Open waits to open, once no dialog is open.
 pub(crate) fn open_next(app: &mut VectorcraftApp) {
-    if app.ui.text_opens.is_empty() || is_asking(app) {
+    if app.ui.text_opens.is_empty() || app.any_dialog_open() {
         return;
     }
     let file = app.ui.text_opens.remove(0);
@@ -513,5 +508,24 @@ mod tests {
         crate::io::open_bytes(&mut app, "rich.rtf", rtf, None).unwrap();
         assert!(!host::is_open(&app, KIND));
         assert_eq!((app.session.documents().len(), placed_text(&app).as_deref()), (3, Some("Rich words")));
+    }
+
+    /// A text file opened while another dialog is open waits for that dialog to close before
+    /// Text Import Options asks about it.
+    #[test]
+    fn a_text_file_opened_under_another_dialog_waits_for_it_to_close() {
+        let mut app = host::app();
+        let other = crate::dialogs::circle_options::open(&mut app);
+        let other = other["dialog"].as_str().expect("dialog kind").to_string();
+        assert!(host::is_open(&app, &other));
+        crate::io::open_bytes(&mut app, "notes.txt", b"words", None).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(!host::is_open(&app, KIND), "Text Import Options waits while another dialog is open");
+        host::cancel(&app, &other);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(host::is_open(&app, KIND), "asked once the other dialog closes");
+        host::confirm(&mut app, KIND).unwrap();
+        assert_eq!(placed_text(&app).as_deref(), Some("words"));
     }
 }
