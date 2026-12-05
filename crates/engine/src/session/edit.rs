@@ -266,12 +266,34 @@ impl Session {
 
     /// Give document `uid` back a selection it had, new art included, through the selection
     /// filters as they are now: guides locked since, hidden or locked slices and art on a locked
-    /// artboard that is not new art are left out.
+    /// artboard that is not new art are left out. In the active document, outside a command and an
+    /// interaction, the journal records the selection that comes back, with the current layer kept,
+    /// in the open undo groups too, and the paints for new art load from it as `select.set` loads
+    /// them, so a recorded action replays as it ran.
     pub fn restore_selection(&mut self, uid: u64, selection: Selection) -> Result<()> {
+        let active = self.active().is_some_and(|st| st.uid == uid && st.interaction.is_none()) && self.depth == 0;
         let st = self.document_mut(uid).ok_or(EngineError::NoDocument)?;
+        let (made, layer) = (st.selection.clone(), st.active_layer);
         st.selection_record = None;
         st.selection = selection;
-        self.select_in_document(uid, |_, _| {})
+        self.select_in_document(uid, |_, _| {})?;
+        if !active {
+            return Ok(());
+        }
+        let Some(st) = self.document_mut(uid) else { return Ok(()) };
+        if st.selection == made {
+            return Ok(());
+        }
+        let steps = selection_steps(&st.selection, &made, &st.doc, layer, &st.highlighted_rows());
+        let (from, grouped) = (self.journal.len(), self.undo_group_docs());
+        for step in steps {
+            self.journal.push(step);
+        }
+        self.journal_in_undo_groups(Some(uid), &grouped, from);
+        // As `Session::execute` does after a selection command.
+        self.inherit_new_art();
+        self.load_selection_paints();
+        Ok(())
     }
 
     /// Apply the selection filters and update the editing state of document `uid`.
