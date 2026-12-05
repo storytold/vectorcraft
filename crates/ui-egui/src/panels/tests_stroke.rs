@@ -342,6 +342,7 @@ fn changing_global_edit_members_drops_an_unfinished_weight() {
             assert_ne!(after.width, 8.0, "{change}: the unfinished value reaches no member");
             assert!(after.width == before.width || after.width == 5.0, "{change}: only the fresh weight can be applied");
         }
+        assert_eq!(stroke_of(&p.app(), a).width, 5.0, "{change}: the field still takes a fresh weight");
     }
 }
 
@@ -893,6 +894,7 @@ fn changing_global_edit_members_drops_an_unfinished_appearance_weight() {
             assert_ne!(after.width, 8.0, "{change}: the unfinished value reaches no member");
             assert!(after.width == before.width || after.width == 5.0, "{change}: only the fresh weight can be applied");
         }
+        assert_eq!(stroke_of(&p.app(), a).width, 5.0, "{change}: the field still takes a fresh weight");
     }
 }
 
