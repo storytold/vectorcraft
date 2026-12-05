@@ -343,19 +343,22 @@ impl Session {
     /// it updates Recent Colors and converts or remaps the new-art paints at once, as it does with
     /// no drag in progress.
     ///
-    /// The interaction stays as it is, and the command runs inside it, for an interaction a dialog
-    /// or a panel began (it builds its preview from commands), for typing in progress
+    /// A dialog's live preview ([`crate::Interaction::dialog`]) is set aside the same way, except
+    /// for a command that acts on the drawing on show ([`reads_preview`]). The
+    /// interaction stays as it is, and the command runs inside it, for an interaction a panel or
+    /// another dialog began (it builds its preview from commands), for typing in progress
     /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen (an edit made outside
     /// it ends the path it draws), and for a copy made with `object.transform` during a drag that
     /// copies (it copies the document as the drag's move left it). A command that settles,
     /// commits or cancels the interaction, or that hands the active tool actions to apply, gets it
     /// back first ([`Session::put_back_interaction`]), as it found it.
     pub(crate) fn outside_interaction(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        if cmd::typing_in_progress(self) || self.tool_id() == vectorcraft_tools::quickpen::ID {
+        let dialog = self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog);
+        if cmd::typing_in_progress(self) || (!dialog && self.tool_id() == vectorcraft_tools::quickpen::ID) {
             return f(self);
         }
         let Some(st) = self.active_mut() else { return f(self) };
-        let Some(it) = st.interaction.as_ref().filter(|it| it.tool) else { return f(self) };
+        let Some(it) = st.interaction.as_ref().filter(|it| it.tool || (it.dialog && !reads_preview(id))) else { return f(self) };
         // A drag that copies: its latest preview, applied or held back by Real-time Drawing off, copies.
         let copying = it.preview.as_ref().is_some_and(|(c, p)| c == "object.transform" && p.get("copy").and_then(Value::as_bool) == Some(true));
         if copying && id == "object.transform" && params.get("copy").and_then(Value::as_bool) == Some(true) {
@@ -472,8 +475,17 @@ impl Session {
         }
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         // The drag acts on the objects it began with: a selection the command made (a paste, a
-        // duplicate, Select All) does not change what the drag moves.
-        it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
+        // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
+        // the selection the command left, and its dialog previews again on its next pass, from the
+        // values it shows then, so nothing is applied here.
+        if it.dialog {
+            if st.selection != *it.selection {
+                it.selection = Arc::new(st.selection.clone());
+            }
+            it.preview = None;
+        } else {
+            it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
+        }
         // The journal holds the selection the command left. The drag's own selection is journaled
         // after it, so the drag and the commands after it replay on the objects they act on.
         let reselect = (active && st.selection != *it.selection)
@@ -569,6 +581,7 @@ impl Session {
             revision: st.revision,
             preview: None,
             tool: false,
+            dialog: false,
             tool_joined: false,
             paint,
             used_defaults_only: false,
@@ -942,6 +955,12 @@ fn take_changed_paints(
     if left.inherited != *inherited {
         target.inherited = *inherited;
     }
+}
+
+/// Whether command `id` acts on the drawing as a dialog's preview shows it (a copy, a save, a
+/// revert), so it runs inside that preview rather than as a step of its own.
+fn reads_preview(id: &str) -> bool {
+    id == "edit.copy" || (id.starts_with("file.") && id != "file.documentColorMode")
 }
 
 /// The selection a drag began with, without the objects that a command run during it removed,

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Weak};
 
 use serde_json::Value;
-use vectorcraft_doc::Selection;
+use vectorcraft_doc::{Document, Selection};
 
 use crate::VectorcraftApp;
 
@@ -13,15 +13,22 @@ use crate::VectorcraftApp;
 #[derive(Clone, Default)]
 pub(crate) struct LivePreview {
     previewed: Option<(String, Value)>,
+    /// The last preview ran without an error, so its result is on show.
+    shown: bool,
+    /// The document the last preview ran on: a command from outside the dialog that changes it has the preview run
+    /// again, even one that failed.
+    snapshot: Weak<Document>,
     owner: Option<Owner>,
 }
 
 /// The interaction a preview ran in: its document's `uid` and `reverts`, and the selection snapshot the interaction
-/// began with, which no other interaction shares.
+/// began with, which no other interaction shares. A marked interaction ([`LivePreview::keep_outside_edits`]) is
+/// known by its mark instead, since a command from outside the dialog can give it a new selection.
 #[derive(Clone)]
 struct Owner {
     document: (u64, u64),
     selection: Weak<Selection>,
+    marked: bool,
 }
 
 impl LivePreview {
@@ -30,7 +37,9 @@ impl LivePreview {
         let Some(owner) = &self.owner else { return false };
         app.session.active().is_some_and(|state| {
             (state.uid, state.reverts) == owner.document
-                && state.interaction.as_ref().is_some_and(|interaction| owner.selection.as_ptr() == Arc::as_ptr(&interaction.selection))
+                && state.interaction.as_ref().is_some_and(|interaction| {
+                    owner.selection.as_ptr() == Arc::as_ptr(&interaction.selection) || (owner.marked && interaction.dialog)
+                })
         })
     }
 
@@ -56,8 +65,14 @@ impl LivePreview {
             self.owner = None;
             return None;
         }
+        // A command from outside the dialog took a shown preview off its interaction: it runs again.
+        let taken_off = app
+            .session
+            .active()
+            .and_then(|state| state.interaction.as_ref())
+            .is_some_and(|it| (self.shown && it.preview.is_none()) || self.snapshot.as_ptr() != Arc::as_ptr(&it.doc));
         let same = self.previewed.as_ref().is_some_and(|(c, p)| c == cmd && p == params);
-        if same {
+        if same && !taken_off {
             return None;
         }
         // Another dialog's, a panel's or a tool's edit in progress gets no preview of this one.
@@ -87,9 +102,11 @@ impl LivePreview {
             }
         };
         self.previewed = Some((cmd.to_string(), params.clone()));
+        self.shown = answer.is_ok();
         self.owner = app.session.active().and_then(|state| {
             let interaction = state.interaction.as_ref()?;
-            Some(Owner { document: (state.uid, state.reverts), selection: Arc::downgrade(&interaction.selection) })
+            self.snapshot = Arc::downgrade(&interaction.doc);
+            Some(Owner { document: (state.uid, state.reverts), selection: Arc::downgrade(&interaction.selection), marked: interaction.dialog })
         });
         Some(answer)
     }
@@ -129,6 +146,18 @@ impl LivePreview {
     pub(crate) fn commit_selection(self, app: &mut VectorcraftApp, cmd: &str, params: Value) -> Result<Value, String> {
         self.cancel(app);
         Self::default().commit(app, cmd, params)
+    }
+
+    /// Has a command from outside the dialog (a panel's Delete) run as an undo step of its own while this preview
+    /// shows, so that the next preview, OK and Cancel keep its edit.
+    pub(crate) fn keep_outside_edits(&mut self, app: &mut VectorcraftApp) {
+        if self.owns(app)
+            && let Some(interaction) = app.session.active_mut().and_then(|state| state.interaction.as_mut())
+            && let Some(owner) = &mut self.owner
+        {
+            interaction.dialog = true;
+            owner.marked = true;
+        }
     }
 
     /// Cancel: rolls a shown preview back, and leaves any other edit in progress as it is.

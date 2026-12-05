@@ -19,6 +19,10 @@ pub struct Interaction {
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
     pub(crate) tool: bool,
+    /// A dialog's live preview began it: a command from outside the dialog runs as a step of its
+    /// own under it, as it does under a drag, so the next preview, OK and Cancel keep its edit
+    /// (a `file.*` command still runs inside it).
+    pub dialog: bool,
     /// A tool began or joined this interaction through `Action::Begin`.
     pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.

@@ -319,6 +319,29 @@ fn opening_a_second_add_on_dialog_closes_the_first_and_rolls_back_its_preview() 
 }
 
 #[test]
+fn an_add_on_preview_keeps_an_edit_made_outside_the_dialog() {
+    let mut app = two_rects();
+    open_item(&mut app, "Arrange Tools", "Arrange in Grid…");
+    let id = dialog_id(&app);
+    set(&app, id, "layout", json!("row"));
+    set(&app, id, "preview", json!(true));
+    frame(&mut app);
+    assert_eq!(x0(&app, 1), 30.0, "previewed");
+    let undo = undo_len(&app);
+    app.run("shape.rectangle", json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
+    assert_eq!(undo_len(&app), undo + 1, "the rectangle is a step of its own");
+    set(&app, id, "layout", json!("column"));
+    frame(&mut app);
+    assert_eq!(count(&app), 3, "the next preview keeps the rectangle");
+    cancel(&app, id);
+    frame(&mut app);
+    assert!(!app.session.in_interaction());
+    assert_eq!(count(&app), 3, "Cancel keeps the rectangle");
+    assert_eq!(x0(&app, 1), 100.0, "Cancel rolls the preview back");
+    assert_eq!(undo_len(&app), undo + 1);
+}
+
+#[test]
 fn an_add_on_preview_waits_for_its_opening_drawing() {
     let mut app = two_drawings();
     open_item(&mut app, "Arrange Tools", "Arrange in Grid…");
