@@ -282,6 +282,23 @@ fn a_deleted_profile_leaves_the_order_and_a_new_one_goes_last() {
 }
 
 #[test]
+fn a_renamed_profile_keeps_its_place_in_the_order() {
+    let mut s = session_with_saved();
+    s.execute("stroke.widthProfile.move", &json!({"name": "Beta", "to": 0})).unwrap();
+    s.execute("stroke.widthProfile.move", &json!({"name": "Alpha", "to": 2})).unwrap();
+    s.execute("stroke.widthProfile.rename", &json!({"name": "Beta", "to": "Ribbon"})).unwrap();
+    assert_eq!(listed(&mut s), ["uniform", "Ribbon", "lens", "Alpha", "taperStart", "taperEnd", "pinch", "teardrop", "wave"]);
+    // A change of case alone keeps the place too.
+    s.execute("stroke.widthProfile.rename", &json!({"name": "Ribbon", "to": "RIBBON"})).unwrap();
+    assert_eq!(listed(&mut s)[1], "RIBBON");
+
+    // An order entry for a profile that is no longer saved does not pull a profile renamed to its name there.
+    s.prefs.width_profile_order.insert(0, "Gamma".into());
+    s.execute("stroke.widthProfile.rename", &json!({"name": "Alpha", "to": "Gamma"})).unwrap();
+    assert_eq!(listed(&mut s)[1..4], ["RIBBON", "lens", "Gamma"]);
+}
+
+#[test]
 fn deleting_the_only_moved_profile_clears_the_stored_order() {
     let (mut s, id) = session_with_line();
     set_profile(&mut s, id, custom());

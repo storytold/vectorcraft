@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Profile",
             [],
             None,
-            "{name: a saved profile's name, to: its new name (trimmed; unique, not a built-in's, and not its current name; a change of case alone is allowed)} rename a saved profile in the Profile list (kept with the preferences, no undo step); built-in profiles can't be renamed, and strokes keep their widths → {name}",
+            "{name: a saved profile's name, to: its new name (trimmed; unique, not a built-in's, and not its current name; a change of case alone is allowed)} rename a saved profile in its place in the Profile list (kept with the preferences, no undo step); built-in profiles can't be renamed, and strokes keep their widths → {name}",
             has_saved_profiles,
             profile_rename
         ),
@@ -859,6 +859,12 @@ fn profile_rename(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("a profile is already called {to}")));
     }
     s.prefs.width_profiles[i].name = to.to_string();
+    // The order names saved profiles by name, so the renamed one keeps its place under its new name.
+    let order = &mut s.prefs.width_profile_order;
+    order.retain(|id| id != to);
+    for id in order.iter_mut().filter(|id| *id == name) {
+        *id = to.to_string();
+    }
     Ok(json!({ "name": to }))
 }
 

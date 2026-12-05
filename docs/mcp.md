@@ -9165,8 +9165,8 @@ removes every saved one and puts the built-ins back in their first order. Stroke
 renamed or deleted.
 `stroke.widthProfile.move {name, to}` moves a built-in or saved profile, named by its id or label, to place `to` among
 the rows after Uniform (0 is right after Uniform); Uniform stays first, and a `to` past the last row is refused. The
-order is kept with the preferences, and a profile saved later goes to the end of the list. `stroke.set {profile}`
-takes a built-in id or a saved name.
+order is kept with the preferences, a renamed profile keeps its place, and a profile saved later goes to the end of
+the list. `stroke.set {profile}` takes a built-in id or a saved name.
 In the app, the footer of the Profile drop-down (in the Stroke panel, the Control bar and the Properties panel) runs
 the add, delete and reset commands: Add to Profiles asks for a name first, Delete Profile removes the selected
 stroke's saved profile, and Reset Profiles asks for confirmation. Right-clicking a saved profile's row offers
