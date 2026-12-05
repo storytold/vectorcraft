@@ -350,13 +350,13 @@ fn the_task_bar_holds_its_place_while_a_font_previews() {
     let view = app.view_mut().unwrap();
     view.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
     let before = offered(&mut app).expect("the bar hangs under the selected type").anchor;
-    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     let bounds = app.selection_bounds().unwrap();
     assert_ne!(bounds.x1, before[1].x, "the preview resized the type");
     assert_eq!(offered(&mut app).unwrap().anchor, before, "the bar stays under where the type was");
-    apply_preview(&mut app, owner(), Preview::Shows("Source Sans 3".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Sans 3".into()), None);
     assert_eq!(offered(&mut app).unwrap().anchor, before, "and through the next family's preview");
-    apply_preview(&mut app, owner(), Preview::Ended);
+    apply_preview(&mut app, owner(), Preview::Ended, None);
     assert_eq!(offered(&mut app).unwrap().anchor, before, "the type is back as it was");
     apply_family(&mut app, set("Inter", "Source Serif 4"), None);
     assert_ne!(offered(&mut app).unwrap().anchor, before, "a pick moves the bar with the type");
