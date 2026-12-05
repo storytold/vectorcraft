@@ -2245,3 +2245,31 @@ fn the_bar_is_outlined_in_the_accent_on_its_surface() {
     let surface = outlines.iter().find(|o| o.1 != accent).unwrap_or_else(|| panic!("the surface paints its own border: {outlines:?}"));
     assert_eq!(edged.0, surface.0, "the accent outline lies on the surface's own border");
 }
+
+/// The Contextual Task Bar's Shape Properties popover anchors to its Shape Properties button rather than opening
+/// on the left side of the window.
+#[test]
+fn the_task_bar_shape_properties_popover_anchors_to_its_button() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let rect = id(app.run("shape.rectangle", json!({"x": 240, "y": 120, "width": 120, "height": 80, "radius": 10})).unwrap());
+    select(&mut app, &[rect]);
+    on_canvas(&mut app, |rig| {
+        let button = rig.target("Shape Properties").expect("Shape Properties button");
+        assert!(button.rect.left() > 100.0, "taskbar button {:?} sits past the left edge", button.rect);
+        rig.click("Shape Properties");
+        let headings = rig.painted("Rectangle Properties:");
+        assert_eq!(headings.len(), 1, "Rectangle Properties heading appears once: {headings:?}");
+        let heading = headings[0];
+        assert!(
+            heading.bottom() <= button.rect.top() + 2.0 || heading.top() >= button.rect.bottom() - 2.0,
+            "popover {heading:?} opens above or below {:?}",
+            button.rect
+        );
+        assert!(
+            (heading.center().x - button.rect.center().x).abs() < 200.0 && heading.left() > 40.0,
+            "popover {heading:?} anchors horizontally near {:?}, not on the left side",
+            button.rect
+        );
+    });
+}
