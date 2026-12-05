@@ -186,11 +186,24 @@ pub struct Pending {
     _keep: Option<Box<dyn std::any::Any + Send>>,
 }
 
+/// Drawing and reference conversions kept until a pending Place read finishes.
+pub(crate) struct ConversionHolds {
+    pub(crate) _drawing: Option<vectorcraft_cad::dwg::Held>,
+    pub(crate) _references: Vec<vectorcraft_cad::dwg::Held>,
+}
+
 #[cfg(test)]
 impl Pending {
     /// Does this entry keep a DWG drawing's conversion?
     pub(crate) fn holds_conversion(&self) -> bool {
-        self._keep.as_ref().is_some_and(|keep| keep.is::<vectorcraft_cad::dwg::Held>())
+        self._keep.as_ref().is_some_and(|keep| {
+            keep.is::<vectorcraft_cad::dwg::Held>()
+                || keep.downcast_ref::<ConversionHolds>().is_some_and(|holds| holds._drawing.is_some() || !holds._references.is_empty())
+        })
+    }
+
+    pub(crate) fn held_reference_count(&self) -> usize {
+        self._keep.as_ref().and_then(|keep| keep.downcast_ref::<ConversionHolds>()).map_or(0, |holds| holds._references.len())
     }
 }
 

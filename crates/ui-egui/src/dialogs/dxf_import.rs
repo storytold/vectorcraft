@@ -125,6 +125,8 @@ pub(crate) struct Converted {
     placement: Option<crate::opening::Placement>,
 }
 
+type PreviewImport = Option<(vectorcraft_cad::Imported, Vec<vectorcraft_cad::dwg::Held>)>;
+
 /// The DXF Import Options dialog: the layout preview and what the drawing declares on the left, the
 /// choices on the right. OK files the choices for the app, which imports and answers; an error stays
 /// under the choices until one changes.
@@ -140,7 +142,9 @@ pub struct DxfImportDialog {
     /// The picture of the layout the pump rendered last, with the layout's revision.
     preview: Option<(Revision, Arc<ColorImage>)>,
     /// The layout and reference graph being imported off the UI thread.
-    pending_preview: Option<(Revision, std::sync::mpsc::Receiver<Option<vectorcraft_cad::Imported>>)>,
+    pending_preview: Option<(Revision, std::sync::mpsc::Receiver<PreviewImport>)>,
+    /// Referenced DWG conversions kept until this preview is replaced or the dialog closes.
+    xref_held: Vec<vectorcraft_cad::dwg::Held>,
     held: HeldAnswer<DxfChoices>,
     /// The drawing's path, which its external references are found from.
     path: Option<String>,
@@ -184,6 +188,7 @@ impl DxfImportDialog {
             choices,
             preview: None,
             pending_preview: None,
+            xref_held: Vec::new(),
             held: HeldAnswer::new(),
         }
     }
@@ -635,6 +640,7 @@ fn options(c: &DxfChoices) -> Value {
 
 /// OK: open or place the drawing with the choices; an error keeps the dialog open.
 fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> Result<(), String> {
+    let xref_held = app.dialogs().and_then(|windows| windows.with(|h| h.get::<DxfImportDialog>().map(|d| d.xref_held.clone()))).unwrap_or_default();
     let dxf = options(choices);
     let remembered = Value::Object(REMEMBERED.iter().map(|k| (k.to_string(), dxf[*k].clone())).collect());
     match &source.place {
@@ -666,8 +672,11 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
                 insertion.clone().set(app);
                 insertion
             });
-            if let Some(converted) = &source.converted {
-                app.placing.keep_next = Some(Box::new(converted.held.clone()));
+            if source.converted.is_some() || !xref_held.is_empty() {
+                app.placing.keep_next = Some(Box::new(crate::placing::ConversionHolds {
+                    _drawing: source.converted.as_ref().map(|c| c.held.clone()),
+                    _references: xref_held,
+                }));
             }
             // The drawing placed is the one the dialog showed, not the file as it is on disk now;
             // its link and the journal keep the path.
@@ -705,13 +714,15 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         dialog.pending_preview = None;
         (dialog.wanted_preview() == Some(key)).then_some((key, imported))
     });
-    if let Some((key, imported)) = ready {
+    if let Some((key, result)) = ready {
+        let (imported, held) = result.map_or((None, Vec::new()), |(imported, held)| (Some(imported), held));
         let image = imported.as_ref().and_then(|r| render_preview(app, ctx, &r.document)).unwrap_or_else(empty_preview);
         windows.with(|h| {
             if let Some(dialog) = h.get_mut::<DxfImportDialog>() {
                 if let Some(imported) = &imported {
                     dialog.add_missing_xrefs(&imported.missing_xrefs);
                 }
+                dialog.xref_held = held;
                 dialog.set_preview(key, image);
             }
         });
@@ -738,7 +749,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             "vectorcraft-dxf-preview",
             Box::new(move || {
                 let imported = scope
-                    .run(|| vectorcraft_engine::guard::catch_panic(|| fileio::dxfimport::import_drawing(&file.bytes, &o, path.as_deref())))
+                    .run(|| vectorcraft_engine::guard::catch_panic(|| fileio::dxfimport::import_drawing_held(&file.bytes, &o, path.as_deref())))
                     .ok()
                     .and_then(Result::ok);
                 let _ = sender.send(imported);
@@ -1370,7 +1381,7 @@ mod tests {
 
     /// A drawing referencing `plan.dxf`, which is not beside it, and a drawing of one line moved to
     /// another folder: their paths, in a folder removed with the guard.
-    fn missing_reference(name: &str) -> (String, String, impl Drop) {
+    fn missing_reference(name: &str) -> (String, String, impl Drop + use<>) {
         struct Gone(std::path::PathBuf);
         impl Drop for Gone {
             fn drop(&mut self) {
@@ -1422,7 +1433,7 @@ mod tests {
             let (sender, done) = std::sync::mpsc::channel();
             sender.send(imported.clone()).unwrap();
             *pending = done;
-            imported.map(|r| r.document)
+            imported.map(|(r, _)| r.document)
         })
     }
 
@@ -1458,6 +1469,64 @@ mod tests {
                 assert!(dialog.wanted_preview().is_none());
             });
         });
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn ok_keeps_the_preview_jobs_referenced_conversions() {
+        vectorcraft_engine::dwg::allow_in_process();
+        for (format, held_count) in [("dwg", 1), ("dxf", 0)] {
+            for placing in [false, true] {
+                let mode = if placing { "place" } else { "open" };
+                let (host_path, moved, _gone) = missing_reference(&format!("preview-holds-{format}-{mode}"));
+                if format == "dwg" {
+                    std::fs::write(&moved, craft_dwg::dxf_to_dwg_as(&drawing(), "AC1018").unwrap()).unwrap();
+                }
+                crate::opening::tests::with_threads(|| {
+                    let mut app = host::app();
+                    let jobs = preview_jobs(&mut app);
+                    let ctx = app.ui_ctx.clone().unwrap();
+                    let bytes = std::fs::read(&host_path).unwrap();
+                    if placing {
+                        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+                        crate::place::run(
+                            &mut app,
+                            &json!({"name": "host.dxf", "dataBase64": vectorcraft_format::base64_encode(&bytes), "template": false}),
+                        )
+                        .unwrap();
+                    } else {
+                        io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+                    }
+                    set(&app, "xrefPaths", json!({"Plan": moved}));
+                    pump(&mut app, &ctx);
+                    let preview_jobs = jobs.clone();
+                    std::thread::spawn(move || assert_eq!(preview_jobs.run_all(), 1)).join().unwrap();
+                    assert_eq!(finish_preview(&app).unwrap().symbols.len(), 1);
+                    pump(&mut app, &ctx);
+                    app.dialogs().unwrap().with(|h| {
+                        let dialog = h.get::<DxfImportDialog>().unwrap();
+                        assert_eq!(dialog.xref_held.len(), held_count, "the dialog keeps the preview's {format} conversion");
+                        assert!(dialog.pending_preview.is_none());
+                        assert!(dialog.wanted_preview().is_none());
+                    });
+                    host::confirm(&mut app, KIND).unwrap();
+                    assert!(!host::is_open(&app, KIND));
+                    assert!(app.placing.keep_next.is_none());
+                    if placing {
+                        // The closed dialog's holds stay with the pending read.
+                        assert_eq!(app.placing.pending.len(), 1);
+                        let pending = app.placing.pending.first().unwrap();
+                        assert_eq!(pending.held_reference_count(), held_count, "Place keeps the preview's {format} conversion");
+                        assert_eq!(pending.holds_conversion(), held_count > 0);
+                        assert_eq!(jobs.run_all(), 1);
+                        assert_eq!(app.placing.pending.first().unwrap().held_reference_count(), held_count);
+                        crate::placing::poll(&mut app);
+                        assert!(app.placing.pending.is_empty());
+                    }
+                    assert!(app.session.doc().unwrap().doc.symbols.iter().any(|s| s.name == "Plan"));
+                });
+            }
+        }
     }
 
     #[test]

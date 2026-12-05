@@ -96,6 +96,36 @@ pub fn import_drawing(bytes: &[u8], o: &ImportOptions, path: Option<&str>) -> st
     vectorcraft_cad::import_with(bytes, o, &Xrefs { path: path.as_deref(), read: &read_xref, given: &read_given_xref, identity: &file_identity })
 }
 
+/// Import a preview, keeping referenced DWG conversions for the dialog's later reads.
+pub fn import_drawing_held(
+    bytes: &[u8],
+    o: &ImportOptions,
+    path: Option<&str>,
+) -> std::result::Result<(vectorcraft_cad::Imported, Vec<vectorcraft_cad::dwg::Held>), String> {
+    let held = std::cell::RefCell::new(Vec::new());
+    let keep = |file: XrefFile| {
+        if let XrefFile::Read { bytes, .. } = &file
+            && vectorcraft_cad::dwg::is_dwg(bytes)
+            && let Ok(conversion) = vectorcraft_cad::dwg::hold(bytes)
+        {
+            held.borrow_mut().push(conversion);
+        }
+        file
+    };
+    let path = path.map(super::absolute_path);
+    let imported = vectorcraft_cad::import_with(
+        bytes,
+        o,
+        &Xrefs {
+            path: path.as_deref(),
+            read: &|stored, from, max| keep(read_xref(stored, from, max)),
+            given: &|path, max| keep(read_given_xref(path, max)),
+            identity: &file_identity,
+        },
+    )?;
+    Ok((imported, held.into_inner()))
+}
+
 /// The file at `path` with links and `..` resolved, or `path` when it can't be resolved.
 fn file_identity(path: &str) -> String {
     std::fs::canonicalize(path).ok().and_then(|p| p.into_os_string().into_string().ok()).unwrap_or_else(|| path.to_string())
