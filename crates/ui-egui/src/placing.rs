@@ -193,8 +193,16 @@ pub struct Pending {
 pub(crate) struct Reselect {
     /// The document whose selection Replace changed.
     pub(crate) doc: u64,
-    /// The document's revision after Replace selected its object.
-    pub(crate) revision: u64,
+    /// The selection Replace made: the object it swaps.
+    pub(crate) swapped: vectorcraft_doc::Selection,
+    /// The document's selection count ([`vectorcraft_engine::DocState::selections`]) after it.
+    /// The user's selection comes back only while neither changed, whatever else was edited.
+    pub(crate) selections: u64,
+    /// The art then: the user's selection comes back only while each object it holds is as it
+    /// was, so that its selected anchors and segments still name the same points.
+    pub(crate) art: std::sync::Arc<vectorcraft_doc::Document>,
+    /// The group or layer isolated then: the user's selection comes back only in the same isolation.
+    pub(crate) isolation: Option<vectorcraft_doc::NodeId>,
     /// The user's selection before it.
     pub(crate) user: vectorcraft_doc::Selection,
 }
@@ -592,12 +600,20 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
     }
 }
 
-/// Restore the user's selection while the document's revision is unchanged and its objects still exist.
-/// The whole selection, guides, slices and new art included, goes through the selection filters as
+/// Restore the user's selection while the selection Replace made is unchanged and the user's objects
+/// are still there as they were. The whole selection, guides, slices and new art included, goes through the selection filters as
 /// they are now, and the current layer and active document stay current.
 pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
     let Some(st) = app.session.documents().iter().find(|st| st.uid == back.doc) else { return };
-    if st.revision != back.revision || !back.user.objects.iter().all(|id| st.doc.node(*id).is_some()) {
+    let kept = |id: &vectorcraft_doc::NodeId| st.doc.node(*id).is_some_and(|n| back.art.node(*id) == Some(n));
+    // A symbol part names a child of the symbol's art, which an edit to the symbol can change.
+    let part_kept = back.user.symbol_part.is_none() || std::sync::Arc::ptr_eq(&st.doc, &back.art);
+    if st.selections != back.selections
+        || st.selection != back.swapped
+        || st.isolation != back.isolation
+        || !part_kept
+        || !back.user.objects.iter().all(kept)
+    {
         return;
     }
     let layer = st.active_layer;

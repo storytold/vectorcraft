@@ -306,6 +306,7 @@ impl Session {
             st.layer_rows.clear();
         }
         st.revision += 1;
+        st.selections = st.selections.wrapping_add(1);
         // Puppet Warp pins belong to the art they were placed on: another selection starts afresh.
         if st.doc.puppet.as_ref().is_some_and(|p| p.ids != st.selection.objects) {
             cmd::distortcmds::drop_puppet_pins(st);

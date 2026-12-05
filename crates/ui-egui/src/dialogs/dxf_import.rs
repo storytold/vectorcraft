@@ -516,7 +516,14 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
                     let user = st.selection.clone();
                     app.session.execute("select.set", &json!({ "ids": [old.0] })).map_err(|e| e.to_string())?;
                     let st = app.session.doc().map_err(|e| e.to_string())?;
-                    user_selection = Some(crate::placing::Reselect { doc: st.uid, revision: st.revision, user });
+                    user_selection = Some(crate::placing::Reselect {
+                        doc: st.uid,
+                        swapped: st.selection.clone(),
+                        selections: st.selections,
+                        art: st.doc.clone(),
+                        isolation: st.isolation,
+                        user,
+                    });
                 }
             }
             // It goes where new art went when Place started, and what the user changed since is

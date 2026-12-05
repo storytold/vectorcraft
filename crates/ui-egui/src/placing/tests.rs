@@ -2066,7 +2066,166 @@ fn swapped_out(app: &mut VectorcraftApp, other: NodeId) -> Reselect {
     let user = app.session.doc().unwrap().selection.clone();
     app.run("select.set", json!({"ids": [other.0]})).unwrap();
     let st = app.session.doc().unwrap();
-    Reselect { doc: st.uid, revision: st.revision, user }
+    Reselect { doc: st.uid, swapped: st.selection.clone(), selections: st.selections, art: st.doc.clone(), isolation: st.isolation, user }
+}
+
+/// The objects selected before the swap, with two rectangles drawn: the user's and the swapped one.
+fn two_rectangles(app: &mut VectorcraftApp) -> (NodeId, NodeId) {
+    let mut rect = |x| NodeId(app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let (mine, other) = (rect(10.0), rect(60.0));
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    (mine, other)
+}
+
+#[test]
+fn a_raised_revision_alone_does_not_block_the_restore() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let back = swapped_out(&mut app, other);
+    // The rollback of a failed Replace puts the document back as it was and raises its revision
+    // (`Session::place_read`), which this does alone.
+    let uid = app.session.doc().unwrap().uid;
+    app.session.document_mut(uid).unwrap().revision += 1;
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine], "the user's selection comes back");
+}
+
+#[test]
+fn a_selection_undo_and_redo_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "name": "Front"})).unwrap();
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, other);
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "Redo selects the object again");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the selection Redo gave back is kept");
+}
+
+#[test]
+fn a_selection_isolation_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, group);
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("object.exitIsolation", json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "leaving isolation selects the group again");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "the selection leaving isolation made is kept");
+}
+
+#[test]
+fn a_selection_a_batch_step_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, group);
+    let steps = json!([{"command": "object.isolate", "params": {"id": group.0}}, {"command": "object.exitIsolation"}]);
+    app.run("command.batch", json!({"commands": steps})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "leaving isolation selects the group again");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "the selection the batch made is kept");
+}
+
+#[test]
+fn leaving_isolation_onto_the_swapped_group_keeps_it_selected() {
+    let mut app = app(false);
+    let (_, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    let back = swapped_out(&mut app, group);
+    app.run("object.exitIsolation", json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "leaving isolation selects the group");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "the selection leaving isolation made is kept");
+}
+
+#[test]
+fn a_selection_a_lock_and_unlock_batch_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, other);
+    let steps = json!([{"command": "object.lock"}, {"command": "object.unlockAll"}]);
+    app.run("command.batch", json!({"commands": steps})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "Unlock All selects what it unlocks");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the selection the batch made is kept");
+}
+
+#[test]
+fn a_selection_is_not_restored_into_another_isolation() {
+    let mut app = app(false);
+    let (_, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": []})).unwrap();
+    let mut back = swapped_out(&mut app, group);
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.set", json!({"ids": [group.0]})).unwrap();
+    let st = app.session.doc().unwrap();
+    (back.swapped, back.selections) = (st.selection.clone(), st.selections);
+    let selected = st.selection.objects.clone();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, selected, "the selection made in isolation is kept");
+}
+
+#[test]
+fn a_command_that_fails_and_puts_the_selection_back_does_not_block_the_restore() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let back = swapped_out(&mut app, other);
+    let far = NodeId(app.run("shape.rectangle", json!({"x": 300, "y": 300, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    let mut back = back;
+    let st = app.session.doc().unwrap();
+    (back.swapped, back.selections, back.art) = (st.selection.clone(), st.selections, st.doc.clone());
+    assert!(app.run("object.pathfinder.intersect", json!({"ids": [other.0, far.0]})).is_err(), "disjoint shapes have no intersection");
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the failed command puts the selection back");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine], "the user's selection comes back");
+}
+
+#[test]
+fn a_symbol_part_is_not_restored_after_an_edit() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let mut back = swapped_out(&mut app, other);
+    back.user.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: mine, path: vec![0] });
+    app.run("artboard.setProps", json!({"index": 0, "name": "Front"})).unwrap();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "a part of art that may have changed is not restored");
+}
+
+#[test]
+fn selected_anchors_of_a_reversed_path_are_not_restored() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("select.anchors", json!({"id": mine.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    let back = swapped_out(&mut app, other);
+    app.run("path.reverse", json!({"ids": [mine.0], "reversed": true})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the edit keeps the selection");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "anchor numbers of the edited path are not restored");
+}
+
+#[test]
+fn an_edit_that_keeps_the_selection_still_restores_it() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let back = swapped_out(&mut app, other);
+    let revision = app.session.doc().unwrap().revision;
+    app.run("artboard.setProps", json!({"index": 0, "name": "Front"})).unwrap();
+    assert_ne!(app.session.doc().unwrap().revision, revision, "the edit changes the document");
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the edit keeps the selection");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine], "the user's selection comes back");
 }
 
 #[test]
@@ -2079,7 +2238,8 @@ fn a_restored_selection_leaves_out_guides_locked_since() {
     assert_eq!(app.session.doc().unwrap().selection.guides.len(), 1, "the ruler guide is selected");
     let mut back = swapped_out(&mut app, other);
     app.run("view.guides.lock", json!({"locked": true})).unwrap();
-    back.revision = app.session.doc().unwrap().revision;
+    let st = app.session.doc().unwrap();
+    (back.swapped, back.selections) = (st.selection.clone(), st.selections);
     reselect(&mut app, &back);
     assert!(app.session.doc().unwrap().selection.guides.is_empty(), "the locked guide is not selected again");
 }
