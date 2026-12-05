@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use craft::automation::ControlChannel;
 use craft::automation::agents::{AgentLink, AgentLinkStatus, AgentSettings, AgentSwitch, LinkProblem};
+use craft::control::agents::{AgentFolders, folders_answer};
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
-use vectorcraft_engine::file_access::{self, AutomationRoots};
+use vectorcraft_engine::file_access::{self, Access, AutomationRoots};
 
 use crate::VectorcraftApp;
 
@@ -112,6 +113,30 @@ fn roots_for(settings: &AgentSettings, default: Option<&std::path::Path>) -> Res
     Ok(AutomationRoots::new(&read, &write)?.unwrap_or_else(AutomationRoots::none))
 }
 
+/// `agent.folders`: the folders the request's own automation roots let it open and save in, as the
+/// `agent_folders` tool shows them, with `read_folders` / `write_folders` listing every folder of a
+/// kind that has several (`--automation-read-root` given twice). Roots that grant nothing (a saved
+/// folder the window can't use) list no folder; a request that isn't confined says so.
+pub(crate) fn folders(roots: Option<&AutomationRoots>) -> Value {
+    let Some(roots) = roots else {
+        return json!({"read_folder": null, "write_folder": null, "unrestricted": true});
+    };
+    let (read, write): (Vec<&std::path::Path>, Vec<&std::path::Path>) =
+        (roots.folders(Access::Read).collect(), roots.folders(Access::Write).collect());
+    let mut folders = AgentFolders::default();
+    folders.read = read.first().map(|p| p.to_path_buf());
+    folders.write = write.first().map(|p| p.to_path_buf());
+    let mut answer = folders_answer(&folders);
+    for (key, all) in [("read_folders", &read), ("write_folders", &write)] {
+        if all.len() > 1
+            && let Some(o) = answer.as_object_mut()
+        {
+            o.insert(key.into(), json!(all.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()));
+        }
+    }
+    answer
+}
+
 /// Once per pass: brings the link in line with the launcher's switch and the saved settings. The
 /// control server starts, moves or stops; while it runs, its requests are the app's control channel
 /// and run inside the agent folders ([`VectorcraftApp::run_control`]).
@@ -147,8 +172,10 @@ const KEYS: [&str; 4] = ["controlPort", "readRoot", "writeRoot", "whenAppClosed"
 /// `prefs.agents`: the agent settings of Preferences › AI Integrations, the link's status and the
 /// launcher's switch. `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` changes and saves those
 /// settings first. Agents can't change them: their requests run confined to the agent folders, and
-/// widening those is the person's choice.
+/// widening those is the person's choice. A control client started without automation roots can't
+/// change them either.
 pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let automated = app.automation_is_acting() || file_access::current().is_some();
     let Some(agents) = app.agents.as_mut() else {
         return Err("agents can't use this window: it keeps no preferences (VECTORCRAFT_NO_PREFS), or it is a nightly".into());
     };
@@ -157,7 +184,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
         if let Some(unknown) = given.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return Err(format!("unknown agent setting `{unknown}` ({})", KEYS.join(", ")));
         }
-        if file_access::current().is_some() {
+        if automated {
             return Err("agents can't change the agent settings: the person sets them in Preferences › AI Integrations".into());
         }
         let mut next = serde_json::to_value(agents.settings()).map_err(|e| e.to_string())?;

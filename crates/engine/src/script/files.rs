@@ -108,6 +108,9 @@ pub const MAX_MASK_STEPS: usize = 1 << 24;
 
 pub(crate) const ACCESS_DENIED: &str = "Script file access denied";
 pub(crate) const TOO_LARGE: &str = "Script file exceeds 8 MiB";
+/// The largest document `app.open` reads, checked before the file is read.
+pub(crate) const MAX_OPEN_BYTES: u64 = 256 << 20;
+pub(crate) const OPEN_TOO_LARGE: &str = "Script document exceeds 256 MiB";
 pub(crate) const NOT_OPEN: &str = "Script file is not open";
 pub(crate) const UNDECODABLE: &str = "Script file cannot be decoded";
 pub(crate) const NOT_REGULAR: &str = "Script file is not a regular file";
@@ -127,6 +130,7 @@ pub(crate) const WRITE_FAILED: &str = "Script file could not be written";
 pub(crate) const READ_ONLY: &str = "Script file is read-only";
 pub(crate) const OPEN_FOR_WRITING: &str = "Script file is open for writing";
 pub(crate) const NOT_EMPTY: &str = "Script folder is not empty";
+pub(crate) const NOT_FOLDER: &str = "Script folder is a file";
 pub(crate) const NAME_TAKEN: &str = "Script file name is already in use";
 pub(crate) const BAD_NAME: &str = "Script file name must be a name without a folder";
 #[cfg(not(unix))]
@@ -720,6 +724,24 @@ impl Disk {
         }
     }
 
+    /// The real path of the folder `path` that an export writes its files into, as a `File`
+    /// opened for writing there would reach it ([`Disk::target`]), or why it may not: a file is
+    /// not a folder. A root (`/`, `E:\`) has no name of its own: its real path must be inside a
+    /// folder the script may write to and the automation write roots in force.
+    pub(crate) fn folder_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
+        let p = self.checked(path)?;
+        if p.file_name().is_none() {
+            let real = std::fs::canonicalize(p).map_err(|_| ACCESS_DENIED)?;
+            let writable = crate::file_access::check_write(&crate::cmd::findfiles::plain(real.clone()).to_string_lossy()).is_ok();
+            return if self.writes.allows(&real) && writable { Ok(real) } else { Err(ACCESS_DENIED) };
+        }
+        let real = self.target(path, true)?;
+        match std::fs::metadata(&real) {
+            Ok(m) if !m.is_dir() => Err(NOT_FOLDER),
+            _ => Ok(real),
+        }
+    }
+
     /// The real path of the file `path` that opening it as a document reads, as a `File` reads it
     /// ([`ScriptScope::locate`]), or why it may not: it is not there, it is not a regular file, or
     /// the script may not read it.
@@ -731,7 +753,7 @@ impl Disk {
             Err(ScriptRead::Refused | ScriptRead::TooLarge) => return Err(ACCESS_DENIED),
             Err(ScriptRead::Failed(_)) => return Err(READ_FAILED),
         };
-        if !real.is_file() {
+        if !std::fs::metadata(&real).map_err(|_| READ_FAILED)?.is_file() {
             return Err(NOT_REGULAR);
         }
         Ok(real)

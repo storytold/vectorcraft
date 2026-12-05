@@ -68,17 +68,23 @@ pages describe it.
   off, no light casts a shadow. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own
   values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution.
   **Render Settings › Raster Settings…** sets Use Document Raster Effects Resolution, Resolution (1 to 2400 ppi) and
-  Background (Transparent or White) for every selected object in one undo step, as the Render 3D vector artwork page
-  describes Raster Settings changing the resolution and background. A setting the selected objects hold differently
-  opens blank and is left as each object has it; Rendered and the qualities show unchecked for such a selection.
+  Background (Transparent or White). OK sets the objects selected when the dialog opened in one undo step.
+  When nothing changed, OK closes the dialog and records nothing. When there are changes to apply, OK keeps the
+  dialog open with the reason while its document is not active, after it was reverted or had an Undo,
+  a Redo or a canceled edit that put back an earlier state, if one of those objects was changed, deleted, locked or hidden, or while another edit is in progress.
+  The Render 3D vector artwork page describes Raster Settings changing the resolution and background. A setting
+  the selected objects hold differently opens blank and is left as each object has it; Rendered and the qualities
+  show unchecked for such a selection.
   The selection box, Use Preview Bounds, Align, hit testing and snapping measure the shaded faces, and the image is
   made only when the object is drawn, then reused until an input to it changes. A quality whose samples would pass
   16,777,216 pixels takes fewer; past that limit at one sample a pixel, or when the solid can't be placed in one
   image, the effect draws its shaded faces. The image keeps transparency where no surface is, or is white with
   `background: white`. The image shows opaque solid colors only: a solid painted with a gradient or a pattern, one
-  with graphics, a paint with an opacity below 100% or in a blending mode other than Normal, and a group member whose opacity mask or blending mode
-  applies to its solid draw the shaded faces, as do Revolve on a group, Revolve on a fill or stroke, and a later
-  geometry effect that reshapes paths but leaves images unchanged. The mode
+  with graphics, a paint with an opacity below 100% or in a blending mode other than Normal, a painted group member
+  whose own opacity or the opacity of a nested group holding it is below 100%, and a group member whose opacity mask or blending mode
+  applies to its solid draw the shaded faces, as does a later geometry effect that reshapes paths but leaves images
+  unchanged. Revolve on a group draws every member's surface in one image, and Revolve on a fill or stroke draws an
+  image of that fill's or stroke's surface under the effects after it. The mode
   is saved with the effect. The status bar and the command result's `warning` field report when the shaded faces
   are drawn instead. The lighting follows the same lights as the shaded faces but in linear light, so lit
   areas differ from the shaded faces' colors. Ambient Light keeps its full range from 0 to 200%;

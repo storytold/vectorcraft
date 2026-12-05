@@ -135,6 +135,27 @@ pub(super) fn add_note(notes: &mut Vec<Note>, note: Note) {
     }
 }
 
+/// Whether `\` separates folders in a path: on Windows and on the web, where paths may come from
+/// Windows. On other platforms `\` is a character of a file name.
+const BACKSLASH_SEPARATES: bool = cfg!(any(windows, target_arch = "wasm32"));
+
+/// The length of `path`'s folder part, its last separator included.
+fn dir_len(path: &str, backslash: bool) -> usize {
+    let at = if backslash { path.rfind(['/', '\\']) } else { path.rfind('/') };
+    at.map_or(0, |i| i + 1)
+}
+
+#[cfg(test)]
+mod dir_tests {
+    #[test]
+    fn a_backslash_is_part_of_a_file_name_where_it_does_not_separate_folders() {
+        assert_eq!(super::dir_len("out/a\\b.svg", false), 4, "the file a\\b.svg is in out/");
+        assert_eq!(super::dir_len("a\\b.svg", false), 0);
+        assert_eq!(super::dir_len("out\\a\\b.svg", true), 6);
+        assert_eq!(super::dir_len("b.svg", true), 0);
+    }
+}
+
 impl Encoded {
     pub(super) fn one(bytes: Vec<u8>) -> Self {
         Self { files: vec![(None, bytes)], ..Self::default() }
@@ -180,7 +201,7 @@ impl Encoded {
     /// under their own names, then the image maps as `{image stem}.html` or `.map`.
     pub fn named<'a>(&'a self, doc: &Document, path: &str) -> Vec<(String, Cow<'a, [u8]>)> {
         // Siblings keep the path's own separators (this runs on every platform and on the web).
-        let dir = &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)];
+        let dir = &path[..dir_len(path, BACKSLASH_SEPARATES)];
         let sibling = |name: &str| format!("{dir}{name}");
         let mut out: Vec<(String, Cow<[u8]>)> = match self.files.as_slice() {
             [(_, bytes)] => vec![(path.to_string(), Cow::Borrowed(bytes.as_slice()))],
@@ -352,6 +373,7 @@ impl RasterOptions {
             interlaced: self.interlaced.unwrap_or(false),
             quality: self.quality()?.unwrap_or(90).min(100),
             webp_lossless: self.lossless.unwrap_or(true),
+            webp_embed_icc: embed_icc,
             jpeg: JpegOptions {
                 color_model,
                 method: parse(self.method.as_deref(), jpeg::Method::from_id, "method", "baseline, optimized or progressive")?,
@@ -388,7 +410,10 @@ impl RasterOptions {
                 top_down: self.flip_rows.unwrap_or(false),
                 gray: color_model == jpeg::ColorModel::Gray,
             },
-            tga: tga::TgaOptions { depth: self.depth.unwrap_or(24) },
+            tga: {
+                let gray = color_model == jpeg::ColorModel::Gray;
+                tga::TgaOptions { depth: self.depth.unwrap_or_else(|| tga::TgaOptions::default_depth(gray)), gray }
+            },
             psd: psd::PsdOptions {
                 color_model,
                 layers: self.layers.unwrap_or(true),
@@ -412,12 +437,12 @@ fn bmp_layout(s: &str) -> Option<bool> {
 }
 
 /// Refuse options `format` can't write together: BMP and Targa depths and layouts, and colour
-/// models (BMP is RGB or grey, Targa RGB).
+/// models (BMP and Targa are RGB or grey).
 fn check_options(format: RasterFormat, o: &RasterExportOptions) -> Result<()> {
     let model = o.jpeg.color_model;
     let r = match format {
         RasterFormat::Bmp if model == jpeg::ColorModel::Cmyk => Err("BMP files are RGB or grayscale: colorModel rgb or gray".to_string()),
-        RasterFormat::Tga if model != jpeg::ColorModel::Rgb => Err("Targa files are RGB: colorModel rgb".to_string()),
+        RasterFormat::Tga if model == jpeg::ColorModel::Cmyk => Err("Targa files are RGB or grayscale: colorModel rgb or gray".to_string()),
         RasterFormat::Psd if o.psd.preserve_text && !o.psd.layers => Err("preserveText writes type layers: it needs layers: true".to_string()),
         RasterFormat::Bmp => o.bmp.check(),
         RasterFormat::Tga => o.tga.check(),
@@ -1110,7 +1135,8 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
     let n = doc.artboards.len();
     // SVG reads its own `useArtboards` (an SVG option).
-    let use_artboards = if f.raster || matches!(f.id, "pdf" | "ai" | "dxf" | "emf" | "wmf" | "hpgl" | "cmx") { use_artboards(C, p)? } else { None };
+    let use_artboards =
+        if f.raster || matches!(f.id, "pdf" | "ai" | "dxf" | "dwg" | "emf" | "wmf" | "hpgl" | "cmx") { use_artboards(C, p)? } else { None };
     // `rect`: that area of the page, as if it were the only artboard (the document is not changed).
     if let Some(rect) = page_rect(f, p)? {
         let mut q = super::export::without_artboards(p);
@@ -1150,7 +1176,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
         }
         "txt" => super::text::encode(doc, p)?,
         "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz").map_err(|e| bad(C, e)),
-        "dxf" => return super::dxf::encode(doc, p, use_artboards),
+        "dxf" | "dwg" => return super::dxf::encode(doc, p, use_artboards, f.id == "dwg"),
         // EPS reads its own `useArtboards` (the art's bounds unless asked).
         "eps" => return super::eps::encode(doc, p),
         "emf" => return super::metafile::encode(doc, p, use_artboards, vectorcraft_metafile::Kind::Emf),

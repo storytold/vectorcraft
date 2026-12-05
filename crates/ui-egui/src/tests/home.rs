@@ -125,6 +125,50 @@ fn home_screen(app: VectorcraftApp) -> Panel {
     home
 }
 
+/// Where one frame of the whole window `size` big painted Home's title, after `events`.
+fn home_title_after(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2, events: Vec<egui::Event>) -> egui::Rect {
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), events, ..Default::default() };
+    let out = crate::testing::app_frame(app, ctx, raw);
+    let titles: Vec<egui::Rect> = crate::tests_labels::painted_shapes(&out.shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| match shape {
+            egui::Shape::Text(t) if t.galley.text() == "Welcome to VectorCraft" => Some(transform * t.visual_bounding_rect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(titles.len(), 1, "Home paints its title once: {titles:?}");
+    titles[0]
+}
+
+/// How far a wheel turned to the end over Home's title moves the title, with no recent files in a window `size` big.
+fn home_title_moved_by_a_wheel(size: egui::Vec2) -> f32 {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        home_title_after(&mut app, &ctx, size, vec![]);
+    }
+    assert!(crate::menus::home_showing(&app), "Home with no document open");
+    let before = home_title_after(&mut app, &ctx, size, vec![]);
+    home_title_after(&mut app, &ctx, size, vec![egui::Event::PointerMoved(before.center())]);
+    home_title_after(&mut app, &ctx, size, vec![craft::ui::testing::pointer::wheel(-2000.0)]);
+    let mut after = before;
+    for _ in 0..3 {
+        after = home_title_after(&mut app, &ctx, size, vec![]);
+    }
+    after.top() - before.top()
+}
+
+/// At the app's default window size, Home's column fits the canvas view, so the page has no room to scroll and shows no
+/// scroll bar beside the docks: a wheel leaves the title where it is. In a smaller window, where the Learn cards stand
+/// two by two and the column is taller than the view, the page scrolls.
+#[test]
+fn home_scrolls_only_when_its_column_is_taller_than_the_window() {
+    let moved = home_title_moved_by_a_wheel(egui::vec2(1440.0, 900.0));
+    assert!(moved.abs() < 0.5, "at 1440 by 900 the column fits, so the page does not scroll: moved {moved}");
+    let moved = home_title_moved_by_a_wheel(egui::vec2(1280.0, 800.0));
+    assert!(moved < -1.0, "at 1280 by 800 the column is taller than the view, so the page scrolls: moved {moved}");
+}
+
 /// Home's Open while a file dialog is still open (a window the system may have placed out of sight)
 /// says so in the status bar and asks for no second picker; once the first answers, Open asks again
 /// (#6160).

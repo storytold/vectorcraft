@@ -99,6 +99,8 @@ pub fn fit_source_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
 /// own underline and strikeout metrics through the glyph's transform (so the size, baseline shift
 /// and scaling follow) → (run, bar in text space). Type on a path and vertical type have none yet.
 pub fn decorations(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, BezPath)> {
+    #[cfg(any(test, feature = "test-fonts"))]
+    crate::test_fonts::count_decorations();
     let mut out = vec![];
     if layout.on_path || layout.vertical {
         return out;
@@ -449,6 +451,14 @@ fn layout_once(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> TextLayout 
     let original = |run: &mut usize| *run = from.get(*run).copied().unwrap_or(*run);
     l.glyphs.iter_mut().chain(l.ruby.iter_mut()).for_each(|g| original(&mut g.run));
     l.inlines.iter_mut().for_each(|i| original(&mut i.run));
+    let mut ink: Vec<Option<Rect>> = vec![None; t.runs.len()];
+    for (mut run, bounds) in std::mem::take(&mut l.run_ink_bounds).into_iter().enumerate() {
+        original(&mut run);
+        if let (Some(ink), Some(bounds)) = (ink.get_mut(run), bounds) {
+            *ink = Some(ink.map_or(bounds, |ink| ink.union(bounds)));
+        }
+    }
+    l.run_ink_bounds = ink;
     l
 }
 
@@ -572,6 +582,6 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
         cx.out.line_xf = line_xf;
     }
     keep_lone_ligature_carets(&mut cx.out.glyphs);
-    finish_bounds(&mut cx.out);
+    finish_bounds(&mut cx.out, t.runs.len());
     cx.out
 }
