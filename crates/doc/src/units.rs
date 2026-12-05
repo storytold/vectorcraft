@@ -206,7 +206,7 @@ impl Unit {
     /// Text with more than 128 `+ - * /` signs ([`arithmetic_signs`], a multiplication sign counted
     /// as `*`) reads as nothing.
     ///
-    /// Digits may be in any script ([`ascii_digits`]): `१२ mm` is `12 mm`, `૪૫*૨` is `45*2`.
+    /// Digits may be any Unicode 16 decimal digits ([`ascii_digits`]): `१२ mm` is `12 mm`, `૪૫*૨` is `45*2`.
     pub fn parse(self, s: &str) -> Option<f64> {
         if arithmetic_signs(s) > MAX_MEASURE_OPERATORS {
             return None;
@@ -428,7 +428,7 @@ pub fn decimal_point(text: &str) -> Cow<'_, str> {
     if text.contains(',') && !thousands(&text) { text.replace(',', ".").into() } else { text }
 }
 
-/// `text` with every Unicode decimal digit (Devanagari `०-९`, Gujarati `૦-૯`, Bengali,
+/// `text` with every Unicode 16 decimal digit (Devanagari `०-९`, Gujarati `૦-૯`, Bengali,
 /// Arabic-Indic, full-width, …) written as its ASCII digit, so `१२.५ mm` reads as `12.5 mm`. A
 /// number here is a run of digits, `.` and `,`, and must use one digit set: `1२` and `૧२` are
 /// `None`. Operators, unit suffixes and other characters are left as they are.
