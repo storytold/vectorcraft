@@ -18,8 +18,7 @@ pub(crate) fn write(ops: Vec<scene::Op>, region: Rect, kind: Kind, title: &str, 
     };
     match kind {
         Kind::Pict => {
-            crate::pict::check_region(region)?;
-            let out = crate::pict::write(&ops, region);
+            let out = crate::pict::write(&ops, region)?;
             note(out.translucent_images, "PICT has no transparency: images are written over white");
             note(out.turned_images, "PICT turns images only by quarter turns: other turns and skews are written upright, filling their bounds");
             note(out.split_fills, "fills with more than 8,189 points are written as several polygons, which may fill their holes");
