@@ -688,6 +688,59 @@ struct MeshKey {
 pub(crate) struct KeptMesh {
     key: MeshKey,
     mesh: Arc<egui::Mesh>,
+    /// How far the marks moved on screen since they were tessellated, in physical pixels, unrounded
+    /// ([`KeptMesh::translate`]). The mesh moved by this distance rounded.
+    moved: [f64; 2],
+}
+
+/// How far from a whole number of physical pixels the marks' move since they were tessellated may be on screen, and
+/// still count as whole: rounding noise of the screen position, well under what the tessellator's `f32` positions hold.
+const PIXEL_SLACK: f64 = 1e-6;
+
+impl KeptMesh {
+    /// Moves the mesh by `by` in the document when tessellating the moved marks would give the same mesh moved, and
+    /// returns whether it did. `was` is the box of the marks' points before the move ([`knots_box`]). The mesh moves
+    /// when the marks' whole move since they were tessellated is a whole number of physical pixels on screen, so the
+    /// tessellator's rounding to pixels lands the same, and when every point is inside the canvas the marks are drawn
+    /// near and inside the clip both before and after the move, so no anchor, handle or outline is left out or culled
+    /// on either side.
+    fn translate(&mut self, by: Vec2, was: Option<vectorcraft_geom::Rect>) -> bool {
+        let key = &self.key;
+        let ppp = f64::from(key.pixels_per_point);
+        let view = key.view.affine();
+        let shift = (view * (Point::ZERO + by)) - (view * Point::ZERO);
+        let moved = [self.moved[0] + shift.x * ppp, self.moved[1] + shift.y * ppp];
+        if moved.iter().any(|p| !p.is_finite() || (p - p.round()).abs() > PIXEL_SLACK) {
+            return false;
+        }
+        if let Some(was) = was {
+            let area = key.rect.expand(key.look.reach).intersect(key.clip);
+            let inside = |r: vectorcraft_geom::Rect| {
+                [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].into_iter().all(|(x, y)| area.contains(key.view.to_screen(Point::new(x, y))))
+            };
+            if !(inside(was) && inside(was + by)) {
+                return false;
+            }
+        }
+        let step = |axis: usize| ((moved[axis].round() - self.moved[axis].round()) / ppp) as f32;
+        let offset = vec2(step(0), step(1));
+        self.moved = moved;
+        Arc::make_mut(&mut self.mesh).translate(offset);
+        true
+    }
+}
+
+/// The box of every anchor and direction handle of `anchors`, in document units, or `None` without any. The outlines
+/// lie inside it too, as a curve lies inside the hull of its points.
+fn knots_box(anchors: &Anchors) -> Option<vectorcraft_geom::Rect> {
+    anchors
+        .paths
+        .iter()
+        .chain(&anchors.plain)
+        .flat_map(|p| &p.subpaths)
+        .flat_map(|sp| &sp.knots)
+        .flat_map(|knot| [knot.anchor, knot.in_ctrl, knot.out_ctrl])
+        .fold(None, |r: Option<vectorcraft_geom::Rect>, p| Some(r.map_or(vectorcraft_geom::Rect::from_points(p, p), |r| r.union_pt(p))))
 }
 
 /// One set of anchors as `BezierOverlay` took it: the paths, which anchors are selected and how they show.
@@ -809,7 +862,7 @@ impl Component for AnchorMarks<'_> {
             None => {
                 let shapes = shapes();
                 let mesh = Arc::new(tessellate(shapes, &key));
-                *kept = Some(KeptMesh { key, mesh: Arc::clone(&mesh) });
+                *kept = Some(KeptMesh { key, mesh: Arc::clone(&mesh), moved: [0.0; 2] });
                 mesh
             }
         };
@@ -1198,12 +1251,23 @@ impl SelectionMarks {
             self.from = (moved.from.clone(), moved.by);
             self.doc = moved.to.clone();
         }
+        // The kept mesh shows these marks, so it stays theirs under the new key.
+        let was = self.key;
+        if let Some(kept) = self.mesh.get_mut().as_mut().filter(|kept| kept.key.marks == was) {
+            kept.key.marks = key;
+        }
         self.key = key;
         Some(self)
     }
 
-    /// Moves every mark by `by`.
+    /// Moves every mark by `by`, and the kept mesh of the anchor marks with them when it can move as it is
+    /// ([`KeptMesh::translate`]); otherwise the next paint tessellates the marks again.
     fn translate(&mut self, by: Vec2) {
+        let was = knots_box(&self.anchors);
+        let mesh = self.mesh.get_mut();
+        if mesh.as_mut().is_some_and(|kept| !kept.translate(by, was)) {
+            *mesh = None;
+        }
         let shift = vectorcraft_geom::Affine::translate(by);
         for o in &mut self.outlines {
             o.paths.iter_mut().chain(o.key.as_mut()).for_each(|path| path.apply_affine(shift));

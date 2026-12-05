@@ -1283,3 +1283,80 @@ fn a_move_of_the_selection_moves_its_marks_without_building_them() {
     assert_eq!(frames(&mut app, 3), 1, "an undo");
     assert!(kept_marks_are_current(&app), "after an undo");
 }
+
+/// The mesh of the anchor marks the canvas keeps.
+fn kept_mesh(app: &VectorcraftApp) -> Arc<egui::Mesh> {
+    let marks = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
+    let kept = marks.mesh.borrow();
+    Arc::clone(&kept.as_ref().expect("the canvas kept the anchor marks' mesh").mesh)
+}
+
+// A drag of the selection moves the kept mesh of its anchor marks instead of tessellating them again: steps of whole
+// pixels tessellate nothing and leave the mesh a new tessellation gives, a new revision of the same marks keeps it, and
+// a step of part of a pixel or one that takes the marks past the canvas's edge tessellates them once.
+#[test]
+fn a_drag_of_the_selection_moves_the_anchor_marks_mesh_without_tessellating_it() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MESHES_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            canvas_frame(app, &ctx, vec![]);
+        }
+        MESHES_BUILT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(frames(&mut app, 2), 1, "the first frame tessellates the marks");
+    // A document distance that is `px` physical pixels across on screen.
+    let pixels = |app: &VectorcraftApp, px: f64| px / (app.canvas_view().unwrap().zoom * f64::from(ctx.pixels_per_point()));
+    let step = |app: &mut VectorcraftApp, dx: f64| {
+        app.session.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, dx, 0], "copy": false})).unwrap();
+    };
+
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("layer.setCurrent", json!({"id": layer.0})).unwrap();
+    assert_eq!(frames(&mut app, 2), 0, "a new revision of the same document and selection");
+
+    // The kept mesh matches the one marks built now tessellate; the kept marks go back afterwards, so the drag
+    // goes on moving them.
+    let matches_new = |app: &mut VectorcraftApp, case: &str| {
+        let moved = kept_mesh(app);
+        let kept = app.canvas.selection_marks.take();
+        canvas_frame(app, &ctx, vec![]);
+        let fresh = kept_mesh(app);
+        app.canvas.selection_marks = kept;
+        assert!(!fresh.vertices.is_empty(), "{case}: the marks drew something");
+        assert_eq!(moved.indices, fresh.indices, "{case}: the moved mesh has the triangles of a new one");
+        assert_eq!(moved.vertices.len(), fresh.vertices.len(), "{case}");
+        for (a, b) in moved.vertices.iter().zip(&fresh.vertices) {
+            assert_eq!(a.color, b.color, "{case}");
+            assert!((a.pos - b.pos).length() < 1e-3, "{case}: a moved vertex at {:?}, a new one at {:?}", a.pos, b.pos);
+        }
+    };
+
+    app.session.begin_interaction("Move").unwrap();
+    let built = MARKS_BUILT.with(std::cell::Cell::get);
+    for px in [3.0, 10.0, -4.0] {
+        let dx = pixels(&app, px);
+        step(&mut app, dx);
+        assert_eq!(frames(&mut app, 2), 0, "a drag's step to {px} pixels");
+    }
+    assert_eq!(MARKS_BUILT.with(std::cell::Cell::get), built, "the drag moved the kept marks");
+    matches_new(&mut app, "after whole pixels");
+
+    let built = MARKS_BUILT.with(std::cell::Cell::get);
+    let dx = pixels(&app, -4.5);
+    step(&mut app, dx);
+    assert_eq!(frames(&mut app, 2), 1, "a step to part of a pixel");
+    let dx = pixels(&app, -3.5);
+    step(&mut app, dx);
+    assert_eq!(frames(&mut app, 2), 0, "a whole pixel from the marks tessellated at part of one");
+    assert_eq!(MARKS_BUILT.with(std::cell::Cell::get), built, "the drag moved the kept marks");
+    matches_new(&mut app, "after part of a pixel and a whole one");
+    // Whole pixels from the last step.
+    let dx = pixels(&app, 1996.5);
+    step(&mut app, dx);
+    assert_eq!(frames(&mut app, 2), 1, "a step past the canvas's edge");
+    app.session.commit_interaction().unwrap();
+}
