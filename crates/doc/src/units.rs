@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::sync::OnceLock;
 
 use super::{Deserialize, Serialize};
 
@@ -430,48 +429,11 @@ pub fn decimal_point(text: &str) -> Cow<'_, str> {
 }
 
 /// `text` with every Unicode decimal digit (Devanagari `०-९`, Gujarati `૦-૯`, Bengali,
-/// Arabic-Indic, full-width, …) written as its ASCII digit, so `१२.५ mm` reads as `12.5 mm`. ASCII
-/// text is not copied. Each number (a run of digits, `.` and `,`) must use one digit set, as
-/// `craft_i18n::parse_number` requires: `1२` and `૧२` are `None`. Operators, unit suffixes and
-/// other characters are left as they are.
+/// Arabic-Indic, full-width, …) written as its ASCII digit, so `१२.५ mm` reads as `12.5 mm`. A
+/// number here is a run of digits, `.` and `,`, and must use one digit set: `1२` and `૧२` are
+/// `None`. Operators, unit suffixes and other characters are left as they are.
 fn ascii_digits(text: &str) -> Option<Cow<'_, str>> {
-    if text.is_ascii() {
-        return Some(text.into());
-    }
-    let mut out = String::with_capacity(text.len());
-    // The zero of the digit set of the number being read.
-    let mut set = None;
-    for c in text.chars() {
-        if let Some((zero, value)) = decimal_digit(c) {
-            if *set.get_or_insert(zero) != zero {
-                return None;
-            }
-            out.push(char::from(b'0' + value));
-        } else {
-            if !matches!(c, '.' | ',') {
-                set = None;
-            }
-            out.push(c);
-        }
-    }
-    Some(out.into())
-}
-
-/// `c`'s digit set (the code point of its zero) and value, when it is a Unicode decimal digit.
-/// Other than ASCII, read through craft-i18n, which knows every set (general category Nd).
-fn decimal_digit(c: char) -> Option<(u32, u8)> {
-    if c.is_ascii_digit() {
-        return Some((u32::from('0'), (c as u8) - b'0'));
-    }
-    if c.is_ascii() {
-        return None;
-    }
-    // A lone character reads as a number only when it is a digit; the format's marks don't matter.
-    static FORMAT: OnceLock<craft_i18n::Format> = OnceLock::new();
-    let format = FORMAT.get_or_init(|| craft_i18n::Format::from_tag("und"));
-    let read = format.parse(c.encode_utf8(&mut [0; 4])).ok()?;
-    let value = (0..10u8).find(|&d| f64::from(d) == read)?;
-    Some((u32::from(c).checked_sub(u32::from(value))?, value))
+    craft_i18n::ascii_digits(text, |c| matches!(c, '.' | ',')).ok()
 }
 
 /// Does the operand contain a thousands comma? Check both parts of a compact pica value and
