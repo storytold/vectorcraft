@@ -104,6 +104,10 @@ pub(crate) struct HeldInteraction {
     /// The new-art paints when the command began: a change the command makes to them stays when
     /// the interaction's next preview or a cancel puts back the paints it began with.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// The command's own selection steps went into the journal before it ran.
+    pub(crate) journaled: bool,
+    /// The command returned an error.
+    pub(crate) refused: bool,
 }
 
 /// The per-document state an interaction puts back when it is canceled, besides the document and

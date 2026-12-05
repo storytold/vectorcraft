@@ -355,6 +355,54 @@ fn clearing_a_dialog_preview_uses_only_the_shown_base_objects() {
 }
 
 #[test]
+fn clearing_anchors_of_a_path_the_preview_recut_keeps_the_base_path() {
+    let mut app = two_rects_filled();
+    let original = app.session.active().unwrap().doc.clone();
+    let ids = app.session.active().unwrap().selection.objects.clone();
+    app.run("select.anchors", json!({"id": ids[0].0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    assert!(preview.run(&mut app, true, "Set Corners", "addon.pathtools.cornerSet", &json!({"radius": 2, "kind": "chamfer"})).unwrap().is_ok());
+    preview.keep_outside_edits(&mut app);
+    assert!(!app.session.active().unwrap().selection.anchors.is_empty(), "anchors on the recut path are on show");
+    let _refused = app.run("edit.clear", json!({}));
+    preview.cancel(&mut app);
+    assert_eq!(app.session.active().unwrap().doc, original, "Clear deletes no anchor of the base path");
+}
+
+#[test]
+fn a_refused_outside_command_keeps_the_dialog_selection() {
+    let mut app = two_rects_filled();
+    let selected = app.session.active().unwrap().selection.objects.clone();
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    assert!(preview.run(&mut app, true, "Flood Fill Artboards", "addon.document.floodFillArtboards", &json!({})).unwrap().is_ok());
+    preview.keep_outside_edits(&mut app);
+    let shown = app.session.active().unwrap().selection.clone();
+    assert!(app.run("edit.clear", json!({})).is_err(), "only preview objects are selected");
+    let state = app.session.active().unwrap();
+    assert_eq!(state.interaction.as_ref().unwrap().selection.objects, selected, "the dialog keeps its own selection");
+    assert_eq!(state.selection, shown, "the preview's selection is on show again");
+    app.run("select.none", json!({})).unwrap();
+    assert!(app.session.active().unwrap().interaction.as_ref().unwrap().selection.objects.is_empty(), "Deselect still deselects");
+    preview.cancel(&mut app);
+}
+
+#[test]
+fn an_outside_command_journals_the_selection_it_acts_on() {
+    let mut app = two_rects_filled();
+    let selected = app.session.active().unwrap().selection.objects.clone();
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    assert!(preview.run(&mut app, true, "Flood Fill Artboards", "addon.document.floodFillArtboards", &json!({})).unwrap().is_ok());
+    preview.keep_outside_edits(&mut app);
+    app.session.active_mut().unwrap().selection.add(selected[0]);
+    let start = app.session.journal_for_action(0).len();
+    app.run("edit.clear", json!({})).unwrap();
+    let action = app.session.journal_for_action(start);
+    let clear = action.iter().position(|(id, _)| id == "edit.clear").unwrap();
+    assert!(action[..clear].iter().any(|(id, _)| id.starts_with("select.")), "Clear replays on the shown selection: {action:?}");
+    preview.cancel(&mut app);
+}
+
+#[test]
 fn a_failed_dialog_preview_retries_after_an_outside_selection_change() {
     let mut app = two_rects();
     app.run("select.none", json!({})).unwrap();
