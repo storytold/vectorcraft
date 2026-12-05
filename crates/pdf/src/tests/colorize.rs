@@ -155,6 +155,31 @@ fn an_overprinting_colorized_image_sets_overprint() {
     assert!(images(&pdf(&d)).is_empty(), "{:?}", images(&pdf(&d)));
 }
 
+/// A spot image's overprint belongs to each drawing, not to the cached pixels or color.
+#[test]
+fn imported_spot_image_keeps_overprint_per_draw() {
+    let source = vectorcraft_testkit::pdf::spot_overprint_images(true, true);
+    let report = import_with_report(&source, &ImportOptions::default()).unwrap();
+    let mut images = Vec::new();
+    report.document.walk(|node| {
+        if let NodeKind::Image(image) = &node.kind {
+            let paint = node.extras().colorize.as_deref().expect("the original spot paint");
+            let Paint::Solid { swatch: Some(ink), .. } = paint else { panic!("the original spot name: {paint:?}") };
+            images.push((ink.clone(), image.key.clone(), node.colorize_overprints()));
+        }
+    });
+    let [(base, _, base_on), (blue, blue_key, blue_on), (again, again_key, again_on)] = images.as_slice() else {
+        panic!("expected three spot draws: {images:?}");
+    };
+    assert_eq!((base.as_str(), blue.as_str(), again.as_str()), ("TestUnderbase", "TestBlue", "TestBlue"));
+    assert_eq!(blue_key, again_key, "both draws reuse the same image blob");
+    assert_eq!((*base_on, *blue_on, *again_on), (true, true, false), "the explicit nonstroking flag wins over OP");
+
+    let out = export(&report.document, &PdfOptions::uncompressed()).unwrap();
+    let content = String::from_utf8_lossy(&out);
+    assert!(content.contains("/OP true/op true/OPM 1"), "the imported paint is written as overprinting");
+}
+
 /// Registration prints on every plate: the process inks and the document's spot inks.
 #[test]
 fn registration_writes_the_image_in_every_ink() {

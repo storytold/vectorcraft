@@ -895,6 +895,60 @@ fn a_linked_pdf_page_outputs_as_vectors_after_the_document_reopens() {
     assert_eq!((full["images"][&key]["proxy"].clone(), full["images"][&key]["mime"].as_str()), (Value::Null, Some("application/pdf")));
 }
 
+/// Both ordinary open and linked placement keep the lower spot plate only where the top image overprints.
+#[test]
+fn opened_and_linked_pdf_spot_images_keep_the_expected_overlap_on_printed_plates() {
+    use vectorcraft_pdf::{PrintSettings, preview};
+    use vectorcraft_testkit::{pdf::spot_overprint_images, raster::render_region};
+
+    let dir = Folder::new("spot-pdf-overprint");
+    const DOT: (u32, u32) = (48, 48);
+    let settings = json!({
+        "media": "custom", "width": 96, "height": 96, "orientation": "portrait", "autoRotate": false,
+        "placement": {"origin": "topLeft"}, "output": {"mode": "separations"}
+    });
+    let set: PrintSettings = serde_json::from_value(settings.clone()).unwrap();
+
+    for overprint in [false, true] {
+        let src = dir.file(if overprint { "overprint.pdf" } else { "knockout.pdf" });
+        write(&src, &spot_overprint_images(overprint, false));
+
+        for linked in [false, true] {
+            let mut s = Session::new();
+            if linked {
+                s.execute("file.new", &json!({"width": 96, "height": 96})).unwrap();
+                let result = s.execute("file.place", &json!({"path": src, "link": true, "rect": [0, 0, 96, 96]})).unwrap();
+                assert_eq!(result["linked"], true, "{result}");
+            } else {
+                open(&mut s, &src);
+            }
+
+            // The print job expands the linked source before it creates its labelled separations.
+            let names: Vec<_> = {
+                let (doc, _) = crate::cmd::place::document::full_documents(&s.doc().unwrap().doc);
+                preview(&doc, &set).unwrap().sheets.into_iter().map(|sheet| sheet.ink.unwrap()).collect()
+            };
+            let printed = s.execute("file.print", &json!({"settings": settings})).unwrap();
+            assert_eq!(printed["pages"], json!(names.len()));
+            let output = decode(&printed);
+            let ink_at = |ink: &str, x: u32, y: u32| {
+                let page = names.iter().position(|name| name == ink).expect("the printed ink has a page");
+                let (plate, _) = crate::cmd::fileio::page_document(&output, page, &Default::default()).unwrap();
+                render_region(&plate, Rect::new(0.0, 0.0, 96.0, 96.0), 1.0).over_white(x, y)[0]
+            };
+
+            let case = format!("linked={linked}, overprint={overprint}");
+            assert!(ink_at("TestUnderbase", 30, 48) < 32, "{case}: underbase away from the overlap");
+            let overlap = ink_at("TestUnderbase", DOT.0, DOT.1);
+            assert!(if overprint { overlap < 32 } else { overlap > 223 }, "{case}: underbase overlap, got {overlap}");
+            assert!(ink_at("TestBlue", DOT.0, DOT.1) < 32, "{case}: blue remains in the overlap");
+            for ink in ["Cyan", "Magenta", "Yellow", "Black"] {
+                assert!(ink_at(ink, DOT.0, DOT.1) > 223, "{case}: process plate {ink} stays clear");
+            }
+        }
+    }
+}
+
 #[test]
 fn saving_and_reopening_keeps_a_linked_pdf_pages_number_and_box() {
     let dir = Folder::new("placed-pdf-reopen");

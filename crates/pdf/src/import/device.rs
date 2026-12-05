@@ -235,7 +235,13 @@ impl<'a> Device<'a> for Builder<'_> {
         }
     }
 
+    fn set_overprint(&mut self, fill: bool, _stroke: bool, _mode: u8) {
+        self.image_fill_overprint = fill;
+    }
+
     fn draw_image(&mut self, image: Image<'a, '_>, transform: Affine) {
+        // The interpreter reports the current state before each draw. Keep it off the cached pixels.
+        let overprint = std::mem::take(&mut self.image_fill_overprint);
         self.flush_glyphs();
         self.flush_type3();
         self.flush_text();
@@ -288,7 +294,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     if let Some((paint, gray)) = found {
                         let mask = if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { None };
                         let make = || gray.and_then(|g| gray_png(g, w, h)).map(|png| (ImageBlob::new("image/png", png), w, h));
-                        return self.add_image_masked(key ^ 0x5e9_a7e5, make, transform, mask, Some(paint));
+                        return self.add_image_masked(key ^ 0x5e9_a7e5, make, transform, mask, Some((paint, overprint)));
                     }
                 }
                 // JPEG passthrough for plain DeviceRGB/DeviceGray DCT images.
@@ -386,7 +392,7 @@ impl<'a> Device<'a> for Builder<'_> {
                         || gray_png(px, w, h).map(|png| (ImageBlob::new("image/png", png), w, h)),
                         xf,
                         None,
-                        Some(paint),
+                        Some((paint, false)),
                     ),
                     None => self.add_image(key ^ 0x5_7e9c, || rgba_png(px, w, h).map(|png| (ImageBlob::new("image/png", png), w, h)), xf),
                 }

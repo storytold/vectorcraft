@@ -62,6 +62,42 @@ pub fn first_extra(pages: usize) -> usize {
     3 + 2 * pages
 }
 
+/// Two overlapping spot plates on a 96 × 96 pt page, from the synthetic fixture in
+/// storytold/vectorcraft#10902. An optional second Blue draw reuses its XObject and knocks out.
+pub fn spot_overprint_images(overprint: bool, repeat_knockout: bool) -> Vec<u8> {
+    fn image(name: &str, cmyk: &str, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) -> String {
+        let mut samples = String::new();
+        for y in 0..16 {
+            for x in 0..16 {
+                samples.push_str(if rows.contains(&y) && cols.contains(&x) { "ff" } else { "00" });
+            }
+        }
+        samples.push('>');
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width 16 /Height 16 /BitsPerComponent 8 /Filter /ASCIIHexDecode \
+            /ColorSpace [/Separation /{name} /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [{cmyk}] /N 1 >>] \
+            /Length {} >>\nstream\n{samples}\nendstream",
+            samples.len()
+        )
+    }
+
+    let first = first_extra(1);
+    let resources = format!(
+        "/ExtGState << /On << /OP true /op true /OPM 1 >> /Knockout << /OP true /op false /OPM 1 >> >> \
+         /XObject << /Base {first} 0 R /Blue {} 0 R >>",
+        first + 1
+    );
+    let blue_state = if overprint { "On" } else { "Knockout" };
+    let mut content = format!("q 1 g 0 0 96 96 re f Q\nq /On gs 96 0 0 96 0 0 cm /Base Do Q\nq /{blue_state} gs 96 0 0 96 0 0 cm /Blue Do Q");
+    if repeat_knockout {
+        content.push_str("\nq 0 0 12 24 re W n /Knockout gs 24 0 0 24 0 0 cm /Blue Do Q");
+    }
+    let page = PdfPage { resources, ..PdfPage::new(96.0, 96.0, &content) };
+    let base = image("TestUnderbase", "0 0 0 0", 2..14, 2..11);
+    let blue = image("TestBlue", "1 0.8 0 0", 5..11, 6..14);
+    pdf_with(&[page], &[&base, &blue], None)
+}
+
 /// [`pdf`] with `extra` objects (written as given, not encrypted: streams such as functions and
 /// ICC profiles that resources refer to by number, from [`first_extra`] on).
 pub fn pdf_with(pages: &[PdfPage], extra: &[&str], password: Option<&str>) -> Vec<u8> {

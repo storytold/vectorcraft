@@ -144,6 +144,8 @@ pub(super) struct Builder<'p> {
     /// Images in a Separation space, by key: the paint of their ink, or `None` when they open in
     /// RGB (an ink that can't be told, tints that can't be read).
     pub(super) separation_paints: HashMap<u128, Option<Paint>>,
+    /// The interpreter's nonstroking overprint flag for the next paint, consumed by an image draw.
+    pub(super) image_fill_overprint: bool,
     /// Mask keys of CMYK images whose mask turned out to hide nothing.
     pub(super) opaque: HashSet<u128>,
     pub(super) warnings: Vec<String>,

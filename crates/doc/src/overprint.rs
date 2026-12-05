@@ -369,17 +369,26 @@ impl Document {
 }
 
 /// Whether any fill or stroke of `n`'s subtree overprints, characters' too.
-fn overprints_anywhere(n: &Node) -> bool {
+fn overprints_anywhere(n: &Node, include_images: bool) -> bool {
     n.appearance.items.iter().any(|i| i.overprint())
-        || n.extras().colorize_overprint
+        || (include_images && n.extras().colorize_overprint)
         || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
-        || n.children().is_some_and(|c| c.iter().any(|c| overprints_anywhere(c)))
+        || n.children().is_some_and(|c| c.iter().any(|c| overprints_anywhere(c, include_images)))
 }
 
 /// Stop every fill and stroke of `a`'s subtree overprinting (characters' too), copying only the
 /// nodes on the way to them.
 pub fn clear_overprints(a: &mut Arc<Node>) {
-    if !overprints_anywhere(a) {
+    clear_paint_overprints(a, true);
+}
+
+/// Clears vector and text flags while retaining image flags read independently of the paint scan.
+pub fn clear_vector_overprints(a: &mut Arc<Node>) {
+    clear_paint_overprints(a, false);
+}
+
+fn clear_paint_overprints(a: &mut Arc<Node>, include_images: bool) {
+    if !overprints_anywhere(a, include_images) {
         return;
     }
     let n = Arc::make_mut(a);
@@ -392,11 +401,11 @@ pub fn clear_overprints(a: &mut Arc<Node>) {
         }
     }
     // Also the flag an image keeps after its color is removed.
-    if n.extras().colorize_overprint {
+    if include_images && n.extras().colorize_overprint {
         n.extras_mut().colorize_overprint = false;
     }
     for c in n.children_mut().into_iter().flatten() {
-        clear_overprints(c);
+        clear_paint_overprints(c, include_images);
     }
 }
 

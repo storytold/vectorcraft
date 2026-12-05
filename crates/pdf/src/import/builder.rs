@@ -83,6 +83,7 @@ impl<'p> Builder<'p> {
             cmyk_keys: HashSet::new(),
             intent_cmyk: None,
             separation_paints: HashMap::new(),
+            image_fill_overprint: false,
             opaque: HashSet::new(),
             warnings: vec![],
             fonts: HashMap::new(),
@@ -155,6 +156,7 @@ impl<'p> Builder<'p> {
         self.stack = vec![Frame::new(FrameKind::Root)];
         self.root_groups.clear();
         self.blend = BlendMode::Normal;
+        self.image_fill_overprint = false;
         self.glyphs = None;
         self.type3_run = None;
         self.text = None;
@@ -209,7 +211,7 @@ impl<'p> Builder<'p> {
         // The interpreter drew another number of paths than the file was read to paint: which
         // of them overprint can't be trusted.
         if self.scan.overprints && self.paint_at != self.scan.paints.len() {
-            children.iter_mut().for_each(vectorcraft_doc::overprint::clear_overprints);
+            children.iter_mut().for_each(vectorcraft_doc::overprint::clear_vector_overprints);
             self.warn(OVERPRINT_UNREAD);
         }
         let groups = std::mem::take(&mut self.root_groups);
@@ -1114,14 +1116,14 @@ impl<'p> Builder<'p> {
     }
 
     /// An image of key `key` (its blob made by `make` the first time), placed by `xf`, with opacity
-    /// mask `mask` and the solid paint that colorizes it (`colorize`, for a grayscale image).
+    /// mask `mask` and, for a grayscale image, its solid colorizing paint and that paint's overprint flag.
     pub(super) fn add_image_masked(
         &mut self,
         key: u128,
         make: impl FnOnce() -> Option<(ImageBlob, u32, u32)>,
         xf: Affine,
         mask: Option<OpacityMask>,
-        colorize: Option<Paint>,
+        colorize: Option<(Paint, bool)>,
     ) {
         let (k, w, h) = if let Some(v) = self.image_keys.get(&key).cloned() {
             v
@@ -1142,7 +1144,10 @@ impl<'p> Builder<'p> {
             NodeKind::Image(Box::new(ImageObject { key: k, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None })),
         );
         n.extras_mut().mask = mask.map(Box::new);
-        n.extras_mut().colorize = colorize.map(Box::new);
+        if let Some((paint, overprint)) = colorize {
+            n.extras_mut().colorize = Some(Box::new(paint));
+            n.extras_mut().colorize_overprint = overprint;
+        }
         self.push_node(n);
     }
 
@@ -1623,7 +1628,8 @@ fn visual_glyph_text(text: String) -> String {
 fn children_overprint(children: &[Arc<Node>]) -> bool {
     children.iter().any(|c| {
         c.visible
-            && (c.appearance.items.iter().any(|i| i.visible() && i.overprint())
+            && (c.colorize_overprints()
+                || c.appearance.items.iter().any(|i| i.visible() && i.overprint())
                 || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
                 || (!c.isolate && c.children().is_some_and(|ch| children_overprint(ch))))
     })
