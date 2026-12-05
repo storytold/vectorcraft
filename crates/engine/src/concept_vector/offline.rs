@@ -221,12 +221,30 @@ impl Decoded {
     }
 
     /// The variation of `style` that the trace `res` of this image, made with `params`, makes, and
-    /// the seam fills of an Abutting trace with fills ([`tr::seam_fills`]) kept inside the image
-    /// ([`within_image`]), for [`with_seams`] to lay under its paths.
+    /// the seam fills of an Abutting trace with fills ([`tr::seam_fills`]) trimmed inside the
+    /// image ([`within_image`]) and outlined in raster pixels before mapping them back, for
+    /// [`with_seams`] to lay under its paths.
     fn variation(&self, style: &str, params: &tr::TraceParams, res: tr::TraceResult) -> Made {
         let size = (self.raster.width, self.raster.height);
         let seams = tr::seam_fills(&res.paths, params, size).map_or_else(Vec::new, |s| {
-            s.strokes.into_iter().map(|tp| within_image(tp, size)).filter(|tp| !tp.path.subpaths.is_empty()).map(|tp| self.vector_path(tp)).collect()
+            s.strokes
+                .into_iter()
+                .map(|tp| {
+                    let mut tp = within_image(tp, size);
+                    if let Some(width) = tp.stroke.take() {
+                        tp.path = vectorcraft_pathops::outline_stroke(
+                            &tp.path,
+                            width,
+                            vectorcraft_pathops::Cap::Butt,
+                            vectorcraft_pathops::Join::Round,
+                            4.0,
+                        );
+                    }
+                    tp
+                })
+                .filter(|tp| !tp.path.subpaths.is_empty())
+                .map(|tp| self.vector_path(tp))
+                .collect()
         });
         let paths = res.paths.into_iter().map(|tp| self.vector_path(tp)).collect();
         Made { variation: Variation { style: style.to_string(), paths, warnings: self.warnings.clone() }, seams }
@@ -242,7 +260,7 @@ impl Decoded {
     }
 }
 
-/// A variation made, and the seam fills to lay under its paths.
+/// A variation made, and the outlined seam fills to lay under its paths.
 pub(super) struct Made {
     pub(super) variation: Variation,
     pub(super) seams: Vec<VectorPath>,
@@ -275,7 +293,7 @@ pub(super) fn with_seams_within(made: Vec<Made>, max_anchors: usize, max_paths: 
 }
 
 /// Seam stroke `tp` of a `size` raster trimmed to half its width inside the raster's border,
-/// so that its stroke, round caps and round joins stay inside the image. The pieces left form
+/// so that its outline with butt caps and round joins stays inside the image. The pieces left form
 /// open runs; a closed subpath left whole stays closed.
 fn within_image(mut tp: tr::TracedPath, size: (u32, u32)) -> tr::TracedPath {
     let half = tp.stroke.unwrap_or_default() / 2.0;
