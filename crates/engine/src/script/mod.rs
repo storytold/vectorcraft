@@ -1406,7 +1406,7 @@ fn note_ids(s: &mut Session) {
 /// it, for a result that cannot cross to the script.
 fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value, u64, u64, Option<Savepoint>)> {
     raise_ids(s);
-    s.script_style_trail = StyleTrail::start(s, dom::holds_resources(host), host.dom.closed_empty.borrow().clone());
+    s.script_style_trail = StyleTrail::start(s, dom::holds_resources(host));
     let mutating = waits_for_tool_edit(id);
     // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back. A
     // query that fills the clipboard (`clipboard.importSvg`) takes one too, for the clipboard.
@@ -1517,12 +1517,7 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     let before = dom::before_command(host, id);
     let (copies, r) = {
         let mut s = session.borrow_mut();
-        let copies = s.copies;
-        let r = step(&mut s, host, id, params);
-        // The steps are done with the empty-path closed settings, so the object model can change
-        // them again without copying them.
-        s.script_style_trail.closed_empty = Arc::default();
-        (copies, r)
+        (s.copies, step(&mut s, host, id, params))
     };
     // The resource names a failed command's steps compared are still charged, before its error is
     // given.
@@ -1608,18 +1603,15 @@ pub(crate) struct StyleTrail {
     pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceKind, String)>,
     /// The resource names the steps compared, charged to the run with the check that follows.
     pub(crate) resources_scanned: u64,
-    /// The object model's empty-path closed settings, shared with it while the steps run.
-    closed_empty: Arc<std::collections::HashSet<(u64, u64, NodeId)>>,
-    pub(in crate::script) paths_with_points: std::collections::HashSet<(u64, u64, NodeId)>,
 }
 
 impl StyleTrail {
     /// A trail that starts from the documents' style lists now, and from the documents themselves
     /// when `watch_resources`.
-    fn start(s: &Session, watch_resources: bool, closed_empty: Arc<std::collections::HashSet<(u64, u64, NodeId)>>) -> Self {
+    fn start(s: &Session, watch_resources: bool) -> Self {
         let lists = s.docs.iter().map(|st| (st.uid, st.reverts, st.doc.char_styles.clone(), st.doc.para_styles.clone())).collect();
         let docs = if watch_resources { s.docs.iter().map(|st| (st.uid, st.doc.clone())).collect() } else { Vec::new() };
-        StyleTrail { lists, docs, watch_resources, closed_empty, ..Default::default() }
+        StyleTrail { lists, docs, watch_resources, ..Default::default() }
     }
 }
 
@@ -1629,17 +1621,6 @@ impl StyleTrail {
 /// document's lists, however many steps change them.
 pub(crate) fn note_style_lists(s: &mut Session) {
     let trail = &mut s.script_style_trail;
-    for &(uid, reverts, id) in trail.closed_empty.iter() {
-        if s.docs
-            .iter()
-            .find(|st| st.uid == uid && st.reverts == reverts)
-            .and_then(|st| st.doc.node(id))
-            .and_then(|n| n.path_data())
-            .is_some_and(|pd| !pd.subpaths.is_empty())
-        {
-            trail.paths_with_points.insert((uid, reverts, id));
-        }
-    }
     trail.lists.retain(|(uid, ..)| s.docs.iter().any(|d| d.uid == *uid));
     for st in &s.docs {
         let (c, p) = (&st.doc.char_styles, &st.doc.para_styles);

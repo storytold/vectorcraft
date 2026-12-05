@@ -299,37 +299,14 @@ fn edit_points_keeping<T>(
     if !counts_kept {
         forget_waiting_starts(h);
     }
-    // A path that has or gains points keeps its own closed state from then on ([`is_closed`]).
-    let gained = |gained: bool| {
-        if gained {
-            let key = closed_key(h, item);
-            let mut held = h.dom.closed_empty.borrow_mut();
-            if held.contains(&key) {
-                Arc::make_mut(&mut held).remove(&key);
-            }
-        }
-    };
-    let mut f = Some(f);
-    let accepted = if let Some((waiting, subs)) = &mut *h.dom.pending.borrow_mut()
+    if let Some((waiting, subs)) = &mut *h.dom.pending.borrow_mut()
         && same_path(*waiting, item)
-        && let Some(f) = f.take()
     {
-        let had = !subs.is_empty();
-        let r = f(subs);
-        Some((r, had || !subs.is_empty()))
-    } else {
-        None
-    };
-    if let Some((r, has_points)) = accepted {
-        gained(has_points);
-        return Ok(r);
+        return Ok(f(subs));
     }
-    let Some(f) = f else { return Err(HostError::Error(STALE_ITEM.into())) };
     flush(h)?;
     let mut subs = read_path(h, item, |_, _, pd| pd.subpaths.clone())?;
-    let had = !subs.is_empty();
     let r = f(&mut subs);
-    let has_points = had || !subs.is_empty();
     let (same, refused, aligned) = read_path(h, item, |st, _, pd| {
         let d = &st.doc;
         let aligned = d.ancestry(item.id).is_some_and(|a| a.iter().chain([&item.id]).any(|i| d.node(*i).is_some_and(|n| n.extras().pixel_aligned)));
@@ -345,33 +322,7 @@ fn edit_points_keeping<T>(
             flush(h)?;
         }
     }
-    gained(has_points);
     Ok(r)
-}
-
-/// The key of the path of `item` among the empty paths a script set `closed` on: its document's
-/// uid and revert count, so a revert drops the setting, and its id.
-fn closed_key(h: &super::Host, item: Item) -> (u64, u64, NodeId) {
-    (item.doc.uid, with_doc(h, item.doc, |_, st| st.reverts), item.id)
-}
-
-/// Drops empty-path closed settings after a kept command gives a path points or removes it.
-pub(super) fn forget_closed_empty(h: &super::Host) {
-    let s = h.session.borrow();
-    let keep = |(uid, reverts, id): &(u64, u64, NodeId)| {
-        !s.script_style_trail.paths_with_points.contains(&(*uid, *reverts, *id))
-            && s.documents()
-                .iter()
-                .find(|st| st.uid == *uid && st.reverts == *reverts)
-                .and_then(|st| st.doc.node(*id))
-                .and_then(|n| n.path_data())
-                .is_some_and(|pd| pd.subpaths.is_empty())
-    };
-    let mut held = h.dom.closed_empty.borrow_mut();
-    // The set is copied only when another holder shares it and a setting ends.
-    if !held.iter().all(keep) {
-        Arc::make_mut(&mut held).retain(keep);
-    }
 }
 
 /// Drops the [`starts`] that [`super::State`] keeps of waiting point changes, which a change can
@@ -1116,11 +1067,10 @@ fn path_points(h: &super::Host, a: &[Data]) -> Answer {
     Ok(host_ref("PathPoints", &handle))
 }
 
-/// Whether the path of `item` is closed: every subpath is, or, for a path with no points, a script
-/// set `closed` on it.
+/// Whether the path of `item` is closed: it has a subpath and every subpath is. Setting `closed` on
+/// a path with no subpath gives it an empty closed one ([`path_set_closed`]).
 fn is_closed(h: &super::Host, item: Item) -> std::result::Result<bool, HostError> {
-    let (empty, closed) = read_points(h, item, |subs| (subs.is_empty(), subs.iter().all(|sp| sp.closed)))?;
-    Ok(if empty { h.dom.closed_empty.borrow().contains(&closed_key(h, item)) } else { closed })
+    read_points(h, item, |subs| !subs.is_empty() && subs.iter().all(|sp| sp.closed))
 }
 
 fn path_closed(h: &super::Host, a: &[Data]) -> Answer {
