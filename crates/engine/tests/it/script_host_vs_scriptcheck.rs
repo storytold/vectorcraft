@@ -99,12 +99,14 @@ const INSIDE: &[(&str, &str)] = &[
     ),
     (
         "",
-        "activeDocument activeDocument= app Application Artboard Artboards BlendModes CompoundPathItem CompoundPathItems \
-         CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
+        "activeDocument activeDocument= app Application Artboard Artboards BlendModes Brush Brushes ColorModel CompoundPathItem \
+         CompoundPathItems CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
          DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement \
-         GroupItem GroupItems Layer Layers PageItem PageItems PathItem PathItems PathPoint PathPointSelection PathPoints \
-         PlacedItem PlacedItems PluginItem PointType PolarityValues Preferences RasterItem RasterItems RulerUnits ScreenMode selection \
-         selection= StrokeCap StrokeJoin Tag Tags TracingObject TracingOptions Transformation View Views ZOrderMethod",
+         GraphicStyle GraphicStyles GroupItem GroupItems Layer Layers PageItem PageItems PathItem PathItems PathPoint \
+         PathPointSelection PathPoints PlacedItem PlacedItems PluginItem PointType PolarityValues Preferences RasterItem RasterItems \
+         RulerUnits ScreenMode selection selection= Spot SpotColorKind Spots StrokeCap StrokeJoin Swatch SwatchGroup SwatchGroups \
+         Swatches Symbol SymbolItem SymbolItems SymbolRegistrationPoint Symbols Tag Tags TracingObject TracingOptions Transformation \
+         View Views ZOrderMethod",
     ),
     ("Application.", "prototype"),
     (
@@ -133,15 +135,15 @@ const INSIDE: &[(&str, &str)] = &[
     ("Document.", "prototype"),
     (
         "Document.prototype.",
-        "activeLayer activeLayer= artboards characterStyles close compoundPathItems constructor convertCoordinate \
+        "activeLayer activeLayer= artboards brushes characterStyles close compoundPathItems constructor convertCoordinate \
          defaultFillColor defaultFillColor= defaultFillOverprint defaultFillOverprint= defaultFilled defaultFilled= \
          defaultStrokeCap defaultStrokeCap= defaultStrokeColor defaultStrokeColor= defaultStrokeDashOffset \
          defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
-         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace fullName groupItems \
-         height layers name pageItems paragraphStyles parent path pathItems placedItems rasterItems rulerOrigin \
-         rulerOrigin= rulerUnits saved saved= scaleFactor selection selection= stories swatches swatches= \
-         symbols symbols= tags textFrames toString typename views width",
+         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace fullName gradients \
+         gradients= graphicStyles groupItems height layers name pageItems paragraphStyles parent path pathItems patterns \
+         patterns= placedItems rasterItems rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selection selection= \
+         spots stories swatchGroups swatches symbolItems symbols tags textFrames toString typename views width",
     ),
     ("Views.", "prototype"),
     ("Views.prototype.", "constructor index length parent toString typename"),
@@ -247,6 +249,35 @@ const INSIDE: &[(&str, &str)] = &[
         "anchor anchor= constructor leftDirection leftDirection= parent pointType pointType= remove rightDirection \
          rightDirection= selected selected= toString typename",
     ),
+    ("Swatches.", "prototype"),
+    ("Swatches.prototype.", "add constructor getByName getSelected getSelected= index length parent removeAll typename"),
+    ("Swatch.", "prototype"),
+    ("Swatch.prototype.", "color color= constructor name name= parent remove typename"),
+    ("Spots.", "prototype"),
+    ("Spots.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Spot.", "prototype"),
+    ("Spot.prototype.", "color color= colorType colorType= constructor getInternalColor name name= parent remove spotKind typename"),
+    ("SwatchGroups.", "prototype"),
+    ("SwatchGroups.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("SwatchGroup.", "prototype"),
+    ("SwatchGroup.prototype.", "addSpot addSwatch constructor getAllSwatches name name= parent remove removeAll typename"),
+    ("Symbols.", "prototype"),
+    ("Symbols.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Symbol.", "prototype"),
+    ("Symbol.prototype.", "constructor duplicate name name= parent remove typename"),
+    ("SymbolItems.", "prototype"),
+    ("SymbolItems.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("SymbolItem.", "prototype"),
+    ("SymbolItem.prototype.", "constructor symbol symbol="),
+    ("GraphicStyles.", "prototype"),
+    ("GraphicStyles.prototype.", "constructor getByName index length parent removeAll typename"),
+    ("GraphicStyle.", "prototype"),
+    ("GraphicStyle.prototype.", "applyTo constructor mergeTo name name= parent remove typename"),
+    ("Brushes.", "prototype"),
+    ("Brushes.prototype.", "constructor getByName index length parent typename"),
+    ("Brush.", "prototype"),
+    ("Brush.prototype.", "applyTo constructor name parent typename"),
+    ("ColorModel.", "PROCESS REGISTRATION SPOT"),
     ("Tags.", "prototype"),
     ("Tags.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("Tag.", "prototype"),
@@ -273,8 +304,14 @@ const INSIDE: &[(&str, &str)] = &[
     ("PolarityValues.", "NEGATIVE POSITIVE"),
     ("RulerUnits.", "Centimeters Inches Millimeters Picas Pixels Points Qs Unknown"),
     ("ScreenMode.", "DESKTOP FULLSCREEN MULTIWINDOW"),
+    ("SpotColorKind.", "SPOTCMYK SPOTLAB SPOTRGB"),
     ("StrokeCap.", "BUTTENDCAP PROJECTINGENDCAP ROUNDENDCAP"),
     ("StrokeJoin.", "BEVELENDJOIN MITERENDJOIN ROUNDENDJOIN"),
+    (
+        "SymbolRegistrationPoint.",
+        "SYMBOLBOTTOMLEFTPOINT SYMBOLBOTTOMMIDDLEPOINT SYMBOLBOTTOMRIGHTPOINT SYMBOLCENTERPOINT SYMBOLMIDDLELEFTPOINT \
+         SYMBOLMIDDLERIGHTPOINT SYMBOLTOPLEFTPOINT SYMBOLTOPMIDDLEPOINT SYMBOLTOPRIGHTPOINT",
+    ),
     ("Transformation.", "BOTTOM BOTTOMLEFT BOTTOMRIGHT CENTER DOCUMENTORIGIN LEFT RIGHT TOP TOPLEFT TOPRIGHT"),
     ("ZOrderMethod.", "BRINGFORWARD BRINGTOFRONT SENDBACKWARD SENDTOBACK"),
     // The enumerations of saving, exporting and opening.
@@ -578,7 +615,7 @@ const INSIDE: &[(&str, &str)] = &[
 /// that have no members of their own, the color classes, and the save, export, rasterize and image
 /// capture option classes.
 const BARE_CLASSES: &str = "BlendItem CMYKColor EnvelopeItem GradientColor GraphItem GrayColor IntertwineItem LabColor \
-     MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor SymbolItem cmykColor \
+     MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor cmykColor \
      EPSSaveOptions ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions \
      ImageCaptureOptions RasterizeOptions \
      ExportForScreensItemToExport ExportForScreensOptionsJPEG ExportForScreensOptionsPNG24 \

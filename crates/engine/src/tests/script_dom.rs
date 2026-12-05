@@ -1838,7 +1838,7 @@ fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     ] {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
-    assert!(failure(&mut s, "app.activeDocument.swatches = 1;").contains("Document.swatches is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.gradients = 1;").contains("Document.gradients is not available yet"));
     // A deleted item or an earlier run's document is stale first.
     let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
     assert!(e.contains("Stale page item"), "{e}");
@@ -3218,7 +3218,7 @@ fn select_tool_makes_the_named_tool_current_when_the_run_ends() {
 #[test]
 fn unsupported_members_say_so() {
     let (mut s, _, _) = doc();
-    assert!(failure(&mut s, "app.activeDocument.swatches;").contains("Document.swatches is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.gradients;").contains("Document.gradients is not available yet"));
 }
 
 fn layer_names(s: &Session) -> Vec<String> {
@@ -3691,6 +3691,33 @@ fn compound_path_items_add_makes_an_empty_compound_path_that_takes_paths() {
         assert_eq!(log(&mut s, &src), [json!(true), json!("Layer"), json!(2), json!("CompoundPathItem")], "{src}");
     }
     assert!(s.execute("object.newGroup", &json!({"compound": 1})).unwrap_err().to_string().contains("true or false"));
+}
+
+/// A Shaper group rebuilds its contents from the source art it holds first, so `object.newGroup`
+/// refuses it as a parent: at index 0 the empty group would take the sources' place and the
+/// Shaper group would be deleted.
+#[test]
+fn new_group_refuses_a_shaper_group_as_its_parent() {
+    let (mut s, a, _) = doc();
+    let b = rect(&mut s, 30.0, 20.0, 30.0, 40.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let shaper = NodeId(s.execute("shaper.scribble", &json!({"points": [[25, 40], [50, 40]]})).unwrap()["id"].as_u64().unwrap());
+    let before = s.active().unwrap().doc.node(shaper).cloned().unwrap();
+    for index in [json!(0), json!(1), Value::Null] {
+        let mut p = json!({"parent": shaper.0});
+        if !index.is_null() {
+            p["index"] = index;
+        }
+        let err = s.execute("object.newGroup", &p).unwrap_err().to_string();
+        assert!(err.contains("Shaper group"), "{p}: {err}");
+        assert_eq!(s.active().unwrap().doc.node(shaper), Some(&before), "{p}");
+    }
+    // Making a clipping mask moves the topmost object to index 0 the same way.
+    let err = s.execute("layer.clippingMask.toggle", &json!({"id": shaper.0})).unwrap_err().to_string();
+    assert!(err.contains("Shaper group"), "{err}");
+    let src = "var g = app.activeDocument.groupItems[0]; try { g.clipped = true; vc.log('clipped'); } catch (e) { vc.log(String(e).indexOf('Shaper group') >= 0); }";
+    assert_eq!(log(&mut s, src), [json!(true)]);
+    assert_eq!(s.active().unwrap().doc.node(shaper), Some(&before));
 }
 
 /// The paint of a compound path's only path is the compound path's: moved into an empty compound
@@ -4909,6 +4936,20 @@ fn a_stale_containers_list_throws_its_stale_error_for_any_index() {
     }
 }
 
+/// A stale `layers` or `artboards` collection's `index(n)` throws the stale error for every
+/// number, a negative or fractional one included, as the art collections do.
+#[test]
+fn stale_layers_and_artboards_throw_their_stale_error_for_any_index() {
+    let (mut s, ..) = doc();
+    run(&mut s, "#targetengine keep\nvar d = app.activeDocument, L = d.layers, A = d.artboards;").unwrap();
+    for list in ["L", "A"] {
+        for n in ["-1", "1.5", "0"] {
+            let e = failure(&mut s, &format!("#targetengine keep\n{list}.index({n});"));
+            assert!(e.contains("Stale document"), "{list}.index({n}): {e}");
+        }
+    }
+}
+
 /// `removeAll()` on a clip group releases its mask, so an object added to the group afterwards is
 /// not its clipping path; the run's one undo step puts everything back.
 #[test]
@@ -5398,7 +5439,7 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('swatches'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('gradients'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
          vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );

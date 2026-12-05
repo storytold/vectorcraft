@@ -669,6 +669,11 @@ fn install_class(i: &mut Interp, class: HostClass, members: Rc<[Reflected]>, und
             })
             .collect(),
     });
+    // The host class named `Symbol` keeps the built-in `Symbol` global. Its objects use the host prototype.
+    let global = i.global;
+    if class.name == "Symbol" && i.get_own_property(global, &key(&class.name))?.is_some() {
+        return Ok(());
+    }
     undo.define_global(i, &class.name, Prop::Data { value: Value::Object(ctor), flags: crate::heap::HIDDEN })
 }
 

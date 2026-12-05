@@ -91,10 +91,11 @@ pub(super) fn confirm(app: &mut VectorcraftApp) {
 }
 
 /// One control request, answered as the control channel answers it: at once, or, for synthetic input (`ui.text`,
-/// `ui.key`), once the frames after it have processed the input.
+/// `ui.key`), once the frames after it have processed the input, or, for a confirm of Print's held OK, once the app
+/// answered it.
 pub(super) fn call_raw(app: &mut VectorcraftApp, method: &str, params: Value) -> Value {
     let ctx = ctx(app);
-    let (req, _reply) = craft::automation::ControlRequest::new(method, params);
+    let (req, answer) = craft::automation::ControlRequest::new(method, params);
     let reply = match crate::control::handle(app, &ctx, &req) {
         craft::automation::Reply::Done(reply) => reply,
         craft::automation::Reply::AfterInput => {
@@ -103,7 +104,8 @@ pub(super) fn call_raw(app: &mut VectorcraftApp, method: &str, params: Value) ->
             }
             json!({"ok": true, "result": null})
         }
-        _ => panic!("{method} is answered at once or after its input"),
+        held @ craft::automation::Reply::AfterHeldOk { .. } => crate::testing::settled_reply(app, &ctx, req, &answer, held),
+        _ => panic!("{method} is answered at once, after its input or after the app's answer"),
     };
     pump(app);
     reply

@@ -925,15 +925,23 @@ pub(crate) fn dialog_method(app: &mut VectorcraftApp, method: &str, params: &Val
             return Some(Err(e));
         }
     }
-    Some(match answer {
-        Some(true) => confirm(app),
-        Some(false) => cancel(app).map(|()| Value::Null),
-        // A set answers with the dialog it set, `{id, parent, key, fields}`, as the other dialogs' sets do.
-        None => Ok(with_host(app, |host, _| {
+    // A set answers with the dialog it set, `{id, parent, key, fields}`, as the other dialogs' sets do.
+    let set = (method == "ui.dialog.set").then(|| {
+        with_host(app, |host, _| {
             let id = dialog_id(KIND).value().to_string();
             craft::automation::dialogs::inspect(host).as_array().and_then(|open| open.iter().find(|d| d["id"] == id.as_str()).cloned())
         })
         .flatten()
-        .unwrap_or(Value::Null)),
+        .unwrap_or(Value::Null)
+    });
+    let result = match answer {
+        Some(true) => confirm(app),
+        Some(false) => cancel(app).map(|()| Value::Null),
+        None => return Some(Ok(set.unwrap_or(Value::Null))),
+    };
+    // A set with an `action` replies `{dialog, result}`: the dialog as the set left it, and the answer's result.
+    Some(match (set, result) {
+        (Some(dialog), Ok(result)) => Ok(json!({ "dialog": dialog, "result": result })),
+        (_, result) => result,
     })
 }

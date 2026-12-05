@@ -111,6 +111,7 @@ mod print;
 mod raster_capture;
 #[cfg(test)]
 pub(crate) use raster_capture::BEFORE_CAPTURE_EXPORT;
+mod resources;
 mod save_open;
 mod tags;
 mod text;
@@ -120,21 +121,37 @@ mod variables;
 
 pub(super) use colors::of_color as color_data;
 #[cfg(test)]
-pub(crate) use paths::POINT_LOOKS;
-#[cfg(test)]
 pub(crate) use paths::index_builds;
+#[cfg(test)]
+pub(crate) use paths::{PATH_LIST_BUILDS, POINT_LOOKS};
 #[cfg(test)]
 pub(crate) use print::postscript_name;
 #[cfg(test)]
 pub(crate) use save_open::with_extension;
 
+pub(super) use resources::{Kind as ResourceKind, gone as resources_gone, held as holds_resources};
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
+/// Resources a command's steps removed or renamed (a document's uid, the kind and the name), and
+/// the names the steps compared.
+type GoneResources = (HashSet<(u64, ResourceKind, String)>, u64);
+
 /// What [`after_command`] compares with, taken before each command a script runs
-/// ([`variables::before_command`]).
+/// ([`variables::before_command`]). The resources earlier commands removed stay noted until the
+/// run next looks up a resource object or [`forget_removed`] runs.
 pub(super) fn before_command(h: &Host, id: &str) -> Option<(u64, Vec<crate::doc::DataSet>)> {
     tracing::before_command(h);
     variables::before_command(h, id)
+}
+
+/// Charges the run for the resource names the last command's steps compared, whether it was kept
+/// or not, and whether `vc.run` or the object model ran it.
+pub(super) fn charge_scanned(h: &Host) -> std::result::Result<(), HostError> {
+    let scanned = std::mem::take(&mut h.dom.resources_gone.borrow_mut().1);
+    if scanned > 0 {
+        h.charge_call(scanned)?;
+    }
+    Ok(())
 }
 
 /// After each command a script runs ([`variables::after_command`]).
@@ -209,7 +226,8 @@ thread_local! {
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
 /// written yet, how many times each path's points went stale and each path as the run last saw its
-/// points, whether a call's own savepoint ([`atomically`]) is open, the settings of each
+/// points, the swatches, symbols, styles and brushes the run's objects name, whether a call's own
+/// savepoint ([`atomically`]) is open, the settings of each
 /// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
 /// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, the lists of art and
 /// layers its layers and groups gave, the active artboard of each document, and the tool
@@ -241,6 +259,12 @@ pub(super) struct State {
     /// The item the object model is changing ([`edit_item`]), whose points stay valid through the
     /// change.
     editing: Cell<Option<Item>>,
+    /// The resources the steps of kept commands removed or renamed, which the next lookup of a
+    /// resource object or [`forget_removed`] marks stale, and how many names the last command's
+    /// steps compared, which [`charge_scanned`] charges when the command ends.
+    resources_gone: RefCell<GoneResources>,
+    /// The swatches, symbols, styles and brushes the run's objects name ([`resources`]).
+    resources: RefCell<resources::Table>,
     saving: Cell<bool>,
     /// The last [`layers::ART_LISTS`] lists of art [`layers`]' collections gave, least recently
     /// used first, each kept while its document is unchanged.
@@ -312,6 +336,9 @@ fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostE
         return f(h);
     }
     flush(h)?;
+    // The removals noted before `f` are applied first, so that a failure drops only the ones its
+    // commands noted.
+    resources::settle_removed(h);
     let save = Savepoint::take(&mut h.session.borrow_mut(), "edit.duplicate");
     let styles = text::styles::mark(h);
     let mark = h.growth_mark();
@@ -329,9 +356,18 @@ fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostE
             return Err(HostError::Abort(HISTORY_LOST.to_string()));
         }
     }
+    // The resources `f`'s commands removed are back with the documents.
+    h.dom.resources_gone.borrow_mut().0.clear();
     // Style objects are put back with the documents.
     text::styles::put_back(h, styles);
     r
+}
+
+/// Makes the run's swatch, symbol, style and brush objects whose resource a command removed or
+/// renamed stale, so a new resource that takes the name later is not theirs, and checks every
+/// object against the documents after a `vc.run` command. The check is charged to the run.
+pub(super) fn forget_removed(h: &Host) -> std::result::Result<(), HostError> {
+    resources::forget_removed(h)
 }
 
 /// A document's uid, the document as it was, and the ids of its page items then.
@@ -1061,9 +1097,29 @@ fn ends_run(e: &HostError) -> bool {
     }
 }
 
-/// Marks stale the style objects whose styles a command the run ran removed or renamed.
+/// Marks stale the style objects whose styles a command the run ran removed or renamed, and notes
+/// the swatches, symbols, styles and brushes it removed or renamed with the ones earlier commands
+/// removed.
 pub(super) fn after_kept_command(h: &Host) {
+    let (taken, scanned) = {
+        let mut s = h.session.borrow_mut();
+        let trail = &mut s.script_style_trail;
+        (std::mem::take(&mut trail.resources_gone), std::mem::take(&mut trail.resources_scanned))
+    };
+    {
+        let mut gone = h.dom.resources_gone.borrow_mut();
+        gone.0.extend(taken);
+        gone.1 = gone.1.saturating_add(scanned);
+    }
     text::styles::after_command(h);
+}
+
+/// After a command that is not kept: the resource names its steps compared are charged
+/// ([`charge_scanned`]), and the resources they removed are not marked stale.
+pub(super) fn keep_scanned(h: &Host) {
+    let scanned = std::mem::take(&mut h.session.borrow_mut().script_style_trail.resources_scanned);
+    let mut gone = h.dom.resources_gone.borrow_mut();
+    gone.1 = gone.1.saturating_add(scanned);
 }
 
 /// Runs `id` with `params` on the item's document, its selection kept, as one change: when the
@@ -3435,6 +3491,7 @@ pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(),
     realm.define_host_object("BlendModes", blend_modes)?;
     variables::define_enums(realm)?;
     paths::install_enums(realm)?;
+    resources::install_enums(realm)?;
     realm.define_host_classes(classes(link), vec![("app".into(), host_ref("Application", &[]))])?;
     let l = link;
     // The application's members a script may name without `app.`, assigned as `app.<member>` is.
@@ -3548,9 +3605,9 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("views", get(l, doc_views), MemberInfo { collection: true, ..typed("Views") }),
         ("toString", method(l, doc_to_string), returns("string", &[])),
     ]);
+    document.extend(resources::document_members(l));
     document.extend(defaults::document_members(l));
     document.extend(text::styles::doc_members(l));
-    document.extend(["swatches", "symbols"].into_iter().map(|m| later(l, "Document", m)));
     document.extend(layers::document_members(l));
     document.extend(variables::document_members(l));
     document.extend(save_open::document_members(l));
@@ -3707,13 +3764,16 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(ITEM_CLASSES.iter().filter(|c| !own(c)).map(|c| {
         let mut members = layers::members(c, l);
         members.extend(variables::item_members(l, c));
-        if *c == "PathItem" {
-            members.extend(paths::path_item_members(l));
+        match *c {
+            "PathItem" => members.extend(paths::path_item_members(l)),
+            "SymbolItem" => members.extend(resources::symbol_item_members(l)),
+            _ => {}
         }
         class(c, Some("PageItem"), members, None)
     }));
     classes.extend(paths::classes(l));
     classes.extend(colors::classes(l));
+    classes.extend(resources::classes(l));
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));
     classes.extend(layers::classes(l));
