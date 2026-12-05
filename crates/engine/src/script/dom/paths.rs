@@ -655,8 +655,10 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
             // The live geometry effects of what stays in the clipping path reshape the region it
             // clips by, as the renderer draws it; deleting paths that lets an effect shrink the
             // region to nothing leaves no outline. A region that was empty before is left as it is.
+            // The region is the area the outline fills under its fill rule, so outlines that run
+            // opposite ways over the same area under nonzero fill nothing.
             let reshaped_empty = |m: &vectorcraft_doc::Node| {
-                vectorcraft_render::effects::reshaped_clip_outline(m).is_some_and(|o| !o.is_some_and(|(bp, _)| encloses(&bp)))
+                vectorcraft_render::effects::reshaped_clip_outline(m).is_some_and(|o| !o.is_some_and(|(bp, rule)| fills(&bp, rule)))
             };
             if n.clips()
                 && let Some(mask) = kids.first()
@@ -709,6 +711,19 @@ fn encloses(outline: &kurbo::BezPath) -> bool {
         let area = kurbo::Shape::area(&sub).abs();
         area > 0.0 && area > 64.0 * f64::EPSILON * kurbo::Shape::bounding_box(&sub).area()
     })
+}
+
+/// Whether `outline` fills an area under `rule`: a subpath encloses an area ([`encloses`]) and the
+/// outline with its overlaps resolved, thin strips included, has an area. An outline the path
+/// operations refuse is judged by [`encloses`] alone.
+fn fills(outline: &kurbo::BezPath, rule: vectorcraft_geom::FillRule) -> bool {
+    if !encloses(outline) {
+        return false;
+    }
+    match vectorcraft_pathops::try_area(&vectorcraft_geom::PathData::from_bezpath(outline), rule) {
+        Ok(area) => area > 0.0,
+        Err(_) => true,
+    }
 }
 
 /// `n` without the members in `going`, at every depth. Only the members in `affected` (those that

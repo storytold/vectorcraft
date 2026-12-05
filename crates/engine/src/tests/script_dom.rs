@@ -4060,7 +4060,7 @@ fn document_path_items_remove_all_refuses_to_empty_a_clipping_group_with_an_empt
 /// an image still has an outline after its paths are deleted.
 #[test]
 fn document_path_items_remove_all_keeps_a_clipping_group_whose_clipping_path_keeps_an_image() {
-    for frame in [Frame::Square, Frame::Line, Frame::Far, Frame::Inset] {
+    for frame in [Frame::Square, Frame::Line, Frame::Far, Frame::Inset, Frame::Mirrored, Frame::Strip] {
         remove_all_beside_an_image(frame);
     }
 }
@@ -4076,12 +4076,18 @@ enum Frame {
     Far,
     /// 40 pt square with a live Offset Path of -30 pt, which leaves nothing.
     Inset,
+    /// 40 pt square with a live Transform effect that adds one copy reflected about its center:
+    /// the two outlines run opposite ways over the same area and fill nothing under nonzero.
+    Mirrored,
+    /// 40 pt square with a live Transform effect that scales it to 0.004 pt high, which still
+    /// clips to a thin strip.
+    Strip,
 }
 
 /// A clipping group whose clipping path is a group of one path and an image with `frame`, then the
 /// document's `pathItems.removeAll()`.
 fn remove_all_beside_an_image(frame: Frame) {
-    let flat = matches!(frame, Frame::Line | Frame::Inset);
+    let flat = matches!(frame, Frame::Line | Frame::Inset | Frame::Mirrored);
     let (mut s, a, b) = doc();
     let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
@@ -4094,7 +4100,7 @@ fn remove_all_beside_an_image(frame: Frame) {
                 width: 4,
                 height: 4,
                 xf: match frame {
-                    Frame::Square | Frame::Inset => kurbo::Affine::scale(10.0),
+                    Frame::Square | Frame::Inset | Frame::Mirrored | Frame::Strip => kurbo::Affine::scale(10.0),
                     Frame::Line => kurbo::Affine::scale_non_uniform(10.0, 0.0),
                     Frame::Far => kurbo::Affine::translate((3_500_000.0, 3_500_000.0)) * kurbo::Affine::scale(1.0 / 256.0),
                 },
@@ -4108,6 +4114,16 @@ fn remove_all_beside_an_image(frame: Frame) {
         .unwrap();
     if frame == Frame::Inset {
         s.execute("effect.apply", &json!({"effect": "path.offsetPath", "params": {"offset": -30}, "ids": [image.0], "item": null})).unwrap();
+    }
+    if frame == Frame::Mirrored {
+        s.execute(
+            "effect.apply",
+            &json!({"effect": "distort.transform", "params": {"reflectX": true, "copies": 1, "reference": 4}, "ids": [image.0], "item": null}),
+        )
+        .unwrap();
+    }
+    if frame == Frame::Strip {
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"scaleV": 0.01}, "ids": [image.0], "item": null})).unwrap();
     }
     s.execute("select.set", &json!({"ids": [mask.0, t.0]})).unwrap();
     let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
