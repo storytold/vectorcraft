@@ -20,7 +20,7 @@ use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, ListDrag, Props as _, ReorderRule, SelectMode, Show as _,
+    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, ListDrag, Props as _, ReorderRule, Scroll, SelectMode, Show as _,
     ShowCollection as _, ShowContainer as _, Sizing, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
@@ -349,13 +349,14 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The list: the ungrouped items, then the groups as sections. A drop anywhere on it away from
-    /// the items and groups takes an item out of its group, or adds art or a swatch ungrouped.
+    /// The list: the ungrouped items, then the groups as sections, scrolling under the header when
+    /// they are taller than the panel. A drop anywhere on it away from the items and groups takes an
+    /// item out of its group, or adds art or a swatch ungrouped.
     fn show(&self, ui: &mut Ui, closed: &mut HashSet<(String, String)>, acts: &RefCell<Vec<Act>>) {
         let membership = Arc::clone(&self.membership);
         let list = DropAction::new(move |drag: &PanelDrag| membership.landing(drag, None).is_some())
             .sizing(Sizing::Fill)
-            .show(ui, |ui, _| Stack::new().fill().show(ui, |ui, cx| self.contents(ui, cx, closed, acts)));
+            .show(ui, |ui, _| Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, cx| self.contents(ui, cx, closed, acts)));
         if let Some(drag) = &list.output.dropped
             && let Some(act) = self.membership.landing(drag, None)
         {

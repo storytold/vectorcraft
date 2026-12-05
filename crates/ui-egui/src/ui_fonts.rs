@@ -24,17 +24,6 @@ pub fn ui_fonts() -> UiFonts<'static> {
     }
 }
 
-/// Turns font hinting off for all text `ctx` draws, in both themes. With hinting on, egui hints a TrueType face that
-/// has no hinting instructions (no `fpgm`, no `prep` and no glyph instructions) with skrifa 0.44's automatic hinter,
-/// whose blue-zone search never ends for some glyphs, such as a tall narrow Hebrew letter, so the font list stops
-/// responding when a row draws such a face. The font list and the samples get their faces through craft-libs, which
-/// sets no hinting option per face, so the switch covers every face of the context. Hinting stays off until the
-/// skrifa blue-zone exit (storytold/craft-libs#5222) is in the build; the craft-libs pin that brings it removes this
-/// function and its call.
-pub(crate) fn hinting_off(ctx: &egui::Context) {
-    ctx.all_styles_mut(|style| style.visuals.text_options.font_hinting = false);
-}
-
 #[derive(Clone)]
 struct FontSelection {
     language: Lang,
