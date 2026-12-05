@@ -1092,6 +1092,12 @@ pub fn revolve_art_drawn_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     art_reporting(doc, n, false, Build::Draw, &mut None)
 }
 
+/// [`revolve_art_drawn_in`] as the canvas draws it while a 3D and Materials panel control is
+/// dragged: a rendered image is made at Low quality, whatever quality the effect holds.
+pub fn revolve_art_draft_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    art_reporting(doc, n, false, Build::Draft, &mut None)
+}
+
 /// [`revolve_art_in`], or with `expand` Revolve's Expand Appearance art, built for `build`, with
 /// the reason a rendered image can't be made kept in `warning`.
 pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warning: &mut Option<String>) -> Option<Node> {
@@ -1118,7 +1124,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
         let p = merged_params(&fx.id, &fx.params);
         // Rendered, the surface's image, with the shadows of every light on the surface and on the
         // shadow plane; the shaded faces when it can't be made, and for vector measurements.
-        let image = crate::render_settings(&fx.id, &p).filter(|_| build != Build::Vector).and_then(|settings| {
+        let image = crate::render_settings(&fx.id, &p).filter(|_| build != Build::Vector).map(|s| build.settings(s)).and_then(|settings| {
             let result = if crate::solids::rendered::reshapes_paths_only(&n.appearance.effects[index + 1..]) {
                 Err(crate::solids::rendered::PATHS_ONLY.into())
             } else if crate::mapped_graphics(&p).is_empty() && crate::solids::rendered::takes([item], false) {

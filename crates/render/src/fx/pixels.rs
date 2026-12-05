@@ -523,7 +523,9 @@ impl Renderer {
     /// plug-ins installed, with the names of the document's swatches and patterns and its pattern
     /// definitions (a plug-in's painted pieces can name them), when an object in it has a plug-in
     /// effect, and when it shows symbol or pattern art and an object in the document's symbol or
-    /// pattern art has one.
+    /// pattern art has one; and whether 3D effects draw at Low quality
+    /// ([`crate::RenderOptions::three_d_draft`]) when it holds a 3D effect or shows symbol or
+    /// pattern art.
     pub(crate) fn raster_inputs(&mut self, f: &Frame, n: &Node, reads: Reads) -> Inputs {
         let doc = self.doc_inputs(f.doc);
         let mut h = DefaultHasher::new();
@@ -568,6 +570,9 @@ impl Renderer {
         }
         if reads.plugins || (doc.plugins && (reads.symbols || reads.patterns)) {
             (effects::plugin_revision(), doc.names, doc.patterns).hash(&mut h);
+        }
+        if reads.three_d {
+            self.three_d_draft.hash(&mut h);
         }
         Inputs { reads, key: h.finish(), _doc: doc }
     }

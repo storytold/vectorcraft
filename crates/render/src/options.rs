@@ -133,6 +133,10 @@ pub struct RenderOptions {
     /// above 0 it does the same for drop shadows, outer glows and inner glows. No raster made that
     /// way is kept (see `fx`). Off, they render as in a still frame.
     pub dragging: bool,
+    /// Screen views while a 3D and Materials panel control is dragged: 3D effects in Render
+    /// Settings › Rendered draw their image at Low quality (one sample a pixel and draft shadow
+    /// maps). Off, each draws at the quality it holds, as exports and printing do.
+    pub three_d_draft: bool,
     /// Appearance of Black's Rich Black: pure CMYK black (black ink alone at 100%) shows as RGB
     /// black. Off, it shows through the CMYK profile, a dark grey, as other colours do.
     pub rich_black: bool,
@@ -223,6 +227,7 @@ impl Default for RenderOptions {
             kept_images_only: false,
             interacting: false,
             dragging: false,
+            three_d_draft: false,
             rich_black: false,
             solid_dashes: false,
         }

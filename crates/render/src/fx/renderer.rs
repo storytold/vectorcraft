@@ -595,6 +595,28 @@ impl Renderer {
         room
     }
 
+    /// Makes the 3D effects' rendered images at Low quality from now on when `draft` is set
+    /// ([`crate::RenderOptions::three_d_draft`]), else at the quality each effect holds. When that
+    /// changes, the art and the bounds kept for objects whose content reads 3D effects
+    /// ([`Reads::three_d`]) are let go and made again when they are next drawn. Their shadow, glow and
+    /// filtered rasters are made again too, since their inputs hold the option ([`Reads::three_d`]).
+    pub(crate) fn draft_three_d(&mut self, draft: bool) {
+        if std::mem::replace(&mut self.three_d_draft, draft) == draft {
+            return;
+        }
+        self.geom.retain(|_, e| !Reads::of(&e.node).three_d);
+        self.fx_arts.retain(|e| !Reads::of(&e.0).three_d);
+        let mut freed = 0;
+        self.measured.retain(|_, m| {
+            let held = Reads::of(&m.0).three_d;
+            if held {
+                freed += crate::lru::node_bytes(&m.1);
+            }
+            !held
+        });
+        self.measured_bytes = self.measured_bytes.saturating_sub(freed);
+    }
+
     /// The art [`Self::draw_object_fx`] draws for `a` (cached by `Arc` identity when `cache`):
     /// reshaped by its geometry effects, else type, images and paths as themselves and the others
     /// as their evaluated art (groups and layers: [`effects::evaluate_container`], keeping their
@@ -713,9 +735,13 @@ impl Renderer {
         };
         let container = is_container(a);
         let art = match effects::crop_marks_art(a)
-            .or_else(|| crate::addons::halftone::art(doc, a))
+            .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
-                let art = effects::revolve_art_drawn_in(Some(doc), a).or_else(|| effects::solid_art_drawn_in(Some(doc), a));
+                let art = if self.three_d_draft {
+                    effects::revolve_art_draft_in(Some(doc), a).or_else(|| effects::solid_art_draft_in(Some(doc), a))
+                } else {
+                    effects::revolve_art_drawn_in(Some(doc), a).or_else(|| effects::solid_art_drawn_in(Some(doc), a))
+                };
                 self.stats.three_d_built += usize::from(art.is_some());
                 three_d |= art.is_some();
                 art

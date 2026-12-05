@@ -235,6 +235,10 @@ pub(crate) struct Reads {
     /// Plug-in effects on its objects: the plug-ins installed. Those in the symbol and pattern art
     /// it shows are found with the document's inputs ([`DocInputs`]).
     pub(super) plugins: bool,
+    /// 3D effects on its objects: whether their rendered images draw at Low quality
+    /// ([`crate::RenderOptions::three_d_draft`]). Symbol, pattern, brush and placed document art
+    /// can hold them too.
+    pub(super) three_d: bool,
 }
 
 impl Reads {
@@ -249,7 +253,7 @@ impl Reads {
         let mut reads = Self::default();
         nodes.for_each(|n| reads.add(n));
         if reads.symbols || reads.patterns {
-            return Self { patterns: true, symbols: true, images: true, brushes: true, text: true, plugins: reads.plugins };
+            return Self { patterns: true, symbols: true, images: true, brushes: true, text: true, plugins: reads.plugins, three_d: true };
         }
         reads
     }
@@ -274,13 +278,20 @@ impl Reads {
         let pattern = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Pattern { .. });
         n.walk(&mut |c| {
             self.plugins |= effects::has_plugin_effect(c);
+            self.three_d |= effects::has_revolve(c) || effects::has_solid(c);
             for item in &c.appearance.items {
                 self.patterns |= pattern(item.paint());
                 self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
             }
+            // A brush's art can hold 3D effects too.
+            self.three_d |= self.brushes;
             match &c.kind {
                 NodeKind::SymbolInstance { .. } => self.symbols = true,
-                NodeKind::Image(_) | NodeKind::PlacedDocument(_) => self.images = true,
+                NodeKind::Image(_) => self.images = true,
+                NodeKind::PlacedDocument(_) => {
+                    self.images = true;
+                    self.three_d = true;
+                }
                 NodeKind::Text(t) => {
                     self.text = true;
                     self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
