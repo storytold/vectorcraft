@@ -135,6 +135,45 @@ fn added_group_named_as_seam_fills_is_counted() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// `groupItems.removeAll()` of a group and the document's `compoundPathItems.removeAll()` refuse
+/// to leave an image at the bottom of an ordinary group named as a tracing, before the document
+/// changes.
+#[test]
+fn group_and_compound_remove_all_cannot_leave_an_image_first_in_a_group_named_as_a_tracing() {
+    let compound = "(function () { d.selection = [d.pathItems.rectangle(10, 10, 20, 20), d.pathItems.rectangle(40, 40, 5, 5)];\
+                    vc.run('object.compoundPath.make'); return d.pageItems[0]; })()";
+    let group = "(function () { d.selection = [d.pathItems.rectangle(10, 10, 20, 20)]; vc.run('object.group'); return d.pageItems[0]; })()";
+    for (name, bottom, list) in
+        [("group-remove-all-groups", group, "groupItems[0].groupItems"), ("remove-all-compounds", compound, "compoundPathItems")]
+    {
+        let base = folder(name);
+        let (mut s, _) = session(&base, false);
+        log(
+            &mut s,
+            &base,
+            &format!(
+                "var d = app.activeDocument; d.selection = [{bottom}]; vc.run('object.group');\
+                 var g = d.pageItems[0]; g.name = 'Image Trace'; d.rasterItems[0].move(g, ElementPlacement.PLACEATBEGINNING);"
+            ),
+        );
+        let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            &base,
+            &format!(
+                "var d = app.activeDocument, m = ''; try {{ d.{list}.removeAll(); }} catch (e) {{ m = e.message; }}\
+                 vc.log(m); vc.log(d.pageItems[0].typename);"
+            ),
+        );
+        assert_eq!(out, [json!("Only Image Trace can make a tracing"), json!("GroupItem")], "{list}");
+        assert!(traces(&s).is_empty(), "{list}");
+        assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before, "{list}");
+        assert_eq!(undo_steps(&s), steps, "{list}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 #[test]
 fn trace_image_resolution_is_one_number_or_none() {
     let base = folder("resolution");
@@ -1117,6 +1156,28 @@ fn the_source_image_cannot_leave_its_tracing() {
         &base,
         "var d = app.activeDocument, p = d.pageItems[0], m = 'none';\
          try { p.tracing.sourceArt.move(p, ElementPlacement.PLACEBEFORE); } catch (e) { m = e.message; }\
+         vc.log(m); vc.log(p.isTracing);",
+    );
+    assert_eq!(out, [json!("a tracing's source image cannot leave its tracing"), json!(true)]);
+    assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), saved);
+    assert_eq!(undo_steps(&s), steps);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A tracing's shown source image cannot be removed, which would leave the tracing without it, and
+/// the refused remove leaves the document as it was.
+#[test]
+fn a_shown_source_image_cannot_be_removed() {
+    let base = folder("source-removed");
+    let (mut s, _) = session(&base, false);
+    log(&mut s, &base, "app.activeDocument.rasterItems[0].trace().tracing.sourceArt.hidden = false;");
+    let saved = vectorcraft_format::save(&s.active().unwrap().doc, false);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, p = d.pageItems[0], m = 'none';\
+         try { p.tracing.sourceArt.remove(); } catch (e) { m = e.message; }\
          vc.log(m); vc.log(p.isTracing);",
     );
     assert_eq!(out, [json!("a tracing's source image cannot leave its tracing"), json!(true)]);

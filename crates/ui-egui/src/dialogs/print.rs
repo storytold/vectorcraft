@@ -33,7 +33,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKi
 use craft::ui::patterns::presets::{NamedPresetEvent, PresetError, PresetRow};
 use craft::ui::pickers::{Anchor9, ReferencePoint, ReferencePointLook};
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft::ui::runtime::env::{LengthUnits, UnitKind, WordRows};
 use craft::ui::shell::WindowDialogs;
 use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
 use serde_json::{Map, Value, json};
@@ -516,6 +516,15 @@ pub(super) fn settings(fields: &DialogFields) -> Value {
         p.insert("media".into(), json!(Media::Custom.id()));
     }
     Value::Object(nested(p))
+}
+
+/// The words that title File › Print "Print" while the Print dialog is open in Print mode, for the window's shell to
+/// show its dialogs under. The framework titles a dialog in sections "Print Settings". Temporary: this is removed, and
+/// the dialog is titled with `HostedPrint::title`, once the craft-libs pin includes storytold/craft-libs#4891.
+pub(crate) fn title_words(app: &VectorcraftApp) -> Option<WordRows> {
+    app.print_dialog.open.as_ref().filter(|open| open.mode == PrintMode::Print)?;
+    let title = craft::i18n::Word::keyed("printDialog.title", "Print Settings");
+    Some(WordRows::new().row(title, tl!("Print")))
 }
 
 /// The work of the open dialog, once per frame: the printer list, Setup…, the preview, the placement the preview was

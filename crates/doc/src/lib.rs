@@ -4,6 +4,7 @@
 //! [`Document::node_mut`], which clones only the nodes on the path from the root to the edited node.
 //! Keeping the previous `Document` value around is therefore a cheap undo snapshot.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod appearance;
 pub mod assets;
@@ -102,7 +103,7 @@ pub use appearance::{
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
-pub use corners::LiveCorners;
+pub use corners::{LiveCorners, edit_corner_anchors};
 pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,

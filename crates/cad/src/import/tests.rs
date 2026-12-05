@@ -248,6 +248,125 @@ fn polyline_bulges_are_exact_arcs() {
     assert!((b.y1 - height(&doc)).abs() < 1e-4, "the arc's chord is at y 0: {b:?}");
 }
 
+/// The straight segments of the paths of the one object a drawing brings in, in drawing
+/// coordinates (y up), each with its ends in order, sorted.
+fn drawn_edges(r: &Imported) -> Vec<[(i64, i64); 2]> {
+    let doc = &r.document;
+    assert_eq!(doc.layers[0].children().map_or(0, Vec::len), 1, "one object: {:?}", r.warnings);
+    let h = height(doc);
+    let at = |p: Point| (p.x.round() as i64, (h - p.y).round() as i64);
+    let mut edges = vec![];
+    for n in leaves(doc) {
+        let NodeKind::Path { path, .. } = &n.kind else { panic!("not a path: {:?}", n.kind) };
+        for s in path.to_bezpath().segments() {
+            let kurbo::PathSeg::Line(l) = s else { panic!("not a line: {s:?}") };
+            edges.push([at(l.p0), at(l.p1)]);
+        }
+    }
+    sorted(edges)
+}
+
+/// Edges with their ends in order, sorted.
+fn sorted(mut e: Vec<[(i64, i64); 2]>) -> Vec<[(i64, i64); 2]> {
+    for x in &mut e {
+        x.sort_unstable();
+    }
+    e.sort_unstable();
+    e
+}
+
+fn vertex(flags: &'static str, x: &'static str, y: &'static str, z: &'static str) -> [(i32, &'static str); 5] {
+    [(0, "VERTEX"), (70, flags), (10, x), (20, y), (30, z)]
+}
+
+#[test]
+fn polyface_meshes_draw_their_faces_visible_edges_from_above() {
+    // A square at two heights as two triangles sharing a hidden diagonal, and a face naming a
+    // vertex the mesh doesn't have.
+    let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, "64"), (71, "4"), (72, "3")];
+    for (x, y, z) in [("0", "0", "5"), ("10", "0", "5"), ("10", "10", "0"), ("0", "10", "0")] {
+        e.extend(vertex("192", x, y, z));
+    }
+    for f in [["1", "2", "-3"], ["3", "4", "-1"], ["1", "2", "9"]] {
+        e.extend(vertex("128", "0", "0", "0"));
+        e.extend([(71, f[0]), (72, f[1]), (73, f[2])]);
+    }
+    e.push((0, "SEQEND"));
+    let r = open(&entities(&e), &points());
+    let square = sorted(vec![[(0, 0), (10, 0)], [(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]);
+    assert_eq!(drawn_edges(&r), square, "the outline without the diagonal");
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+    // With every edge visible, each face is a closed outline.
+    let e: Vec<(i32, &str)> = e.iter().map(|&(c, v)| (c, v.trim_start_matches('-'))).collect();
+    let r = open(&entities(&e), &points());
+    let diagonal = drawn_edges(&r).iter().filter(|e| **e == [(0, 0), (10, 10)]).count();
+    assert_eq!(diagonal, 2, "the diagonal, once per face");
+    let faces = leaves(&r.document);
+    assert_eq!(faces.len(), 2);
+    assert!(faces.iter().all(|f| f.path_data().is_some_and(|p| p.subpaths.iter().all(|s| s.closed))));
+}
+
+#[test]
+fn polygon_meshes_draw_their_m_and_n_lines_from_above() {
+    // Rows of 3 vertices: N runs along x, M along y.
+    let grid = |flags: &'static str, m: &'static str, n: &'static str, rows: &[&'static str]| {
+        let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, flags), (71, m), (72, n)];
+        for y in rows {
+            for x in ["0", "10", "20"] {
+                e.extend(vertex("64", x, y, "7"));
+            }
+        }
+        e.push((0, "SEQEND"));
+        e
+    };
+    let edges = |e: &[(i32, &str)]| drawn_edges(&open(&entities(e), &points()));
+    let rows = vec![[(0, 0), (10, 0)], [(10, 0), (20, 0)], [(0, 10), (10, 10)], [(10, 10), (20, 10)]];
+    let cols = vec![[(0, 0), (0, 10)], [(10, 0), (10, 10)], [(20, 0), (20, 10)]];
+    let open_grid = sorted([rows.clone(), cols.clone()].concat());
+    assert_eq!(edges(&grid("16", "2", "3", &["0", "10"])), open_grid);
+    // Closed in N (32): each row joins its last vertex to its first.
+    let wrap = vec![[(20, 0), (0, 0)], [(20, 10), (0, 10)]];
+    assert_eq!(edges(&grid("48", "2", "3", &["0", "10"])), sorted([rows, cols, wrap].concat()));
+    // Closed in M (1): each column joins its last vertex to its first.
+    let tall = edges(&grid("17", "3", "3", &["0", "10", "20"]));
+    for e in [[(0, 0), (0, 20)], [(10, 0), (10, 20)], [(20, 0), (20, 20)]] {
+        assert_eq!(tall.iter().filter(|x| **x == e).count(), 1, "{e:?} in {tall:?}");
+    }
+    // A smoothed mesh draws its surface (73 by 74 vertices), not the frame before it, even when
+    // the frame (3 by 2) has as many vertices.
+    let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, "20"), (71, "3"), (72, "2"), (73, "2"), (74, "3"), (75, "6")];
+    for (x, y) in [("-50", "-50"), ("50", "-50"), ("-50", "0"), ("50", "0"), ("-50", "50"), ("50", "50")] {
+        e.extend(vertex("80", x, y, "0"));
+    }
+    e.extend_from_slice(&grid("16", "2", "3", &["0", "10"])[5..]);
+    assert_eq!(edges(&e), open_grid);
+    // When the surface counts (2 by 4) don't fit, the frame's (3 by 2) don't describe the surface
+    // vertices either: the mesh is left out with a warning.
+    let i = e.iter().position(|t| *t == (74, "3")).unwrap_or_else(|| panic!("no group 74 in {e:?}"));
+    e[i] = (74, "4");
+    let r = open(&entities(&e), &points());
+    assert!(leaves(&r.document).is_empty());
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+    // Vertices that don't fill the grid: the mesh is left out with a warning.
+    let r = open(&entities(&grid("16", "2", "4", &["0", "10"])), &points());
+    assert!(leaves(&r.document).is_empty());
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+}
+
+#[test]
+fn three_d_faces_leave_out_their_hidden_edges() {
+    let edges = |hidden: &'static str| {
+        let mut e: Vec<(i32, &str)> = vec![(0, "3DFACE"), (70, hidden)];
+        e.extend([(10, "0"), (20, "0"), (11, "10"), (21, "0"), (12, "10"), (22, "10"), (13, "0"), (23, "10")]);
+        drawn_edges(&open(&entities(&e), &points()))
+    };
+    let square = sorted(vec![[(0, 0), (10, 0)], [(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]);
+    assert_eq!(edges("0"), square);
+    // Bit 0 hides the edge from the first corner, bit 2 the one from the third.
+    assert_eq!(edges("1"), sorted(vec![[(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]));
+    assert_eq!(edges("5"), sorted(vec![[(10, 0), (10, 10)], [(0, 10), (0, 0)]]));
+}
+
 #[test]
 fn nurbs_splines_stay_within_a_hundredth() {
     // A rational quadratic circle of radius 100: nine weighted control points.

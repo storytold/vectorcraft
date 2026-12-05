@@ -100,7 +100,7 @@ impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
                 render_art(&mut renderer, self.doc, self.name, vectorcraft_geom::Rect::new(x0, y0, x1, y1), (*w, *h))
             }
         };
-        img.map_or(ThumbRender::Blank, |img| ThumbRender::Ready(crate::canvas::color_image_owned(img)))
+        img.map_or(ThumbRender::Blank, |img| ThumbRender::Ready(crate::canvas::color_image(&img)))
     }
 }
 
@@ -323,12 +323,9 @@ fn instance_flags(app: &VectorcraftApp) -> InstanceFlags {
     }
 }
 
-/// The names of the symbols the selected instances are instances of, each once.
-fn linked_symbols(app: &mut VectorcraftApp) -> Vec<String> {
-    let Some(doc) = app.session.active().map(|st| st.doc.clone()) else { return vec![] };
-    let Some(found) = selected_instances(app) else { return vec![] };
-    let mut names: Vec<String> = found
-        .ids
+/// The names of the symbols the instances `ids` of `doc` are instances of, each once and sorted.
+fn symbol_names(doc: &Document, ids: &[NodeId]) -> Vec<String> {
+    let mut names: Vec<String> = ids
         .iter()
         .filter_map(|id| match doc.node(*id).map(|n| &n.kind) {
             Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.clone()),
@@ -338,6 +335,15 @@ fn linked_symbols(app: &mut VectorcraftApp) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// The names of the symbols the selected instances are instances of, each once, looked up once per
+/// (document uid, revision) ([`SymbolInstances::names`]).
+fn linked_symbols(app: &mut VectorcraftApp) -> Vec<String> {
+    let Some(doc) = app.session.active().map(|st| st.doc.clone()) else { return vec![] };
+    let Some(found) = selected_instances(app) else { return vec![] };
+    let ids = &found.ids;
+    found.names.get_or_insert_with(|| symbol_names(&doc, ids)).clone()
 }
 
 /// Collect the IDs of selected instances of symbol `name` (including inside groups).
@@ -431,19 +437,40 @@ fn transformed_instances_selected(app: &mut VectorcraftApp) -> bool {
     *found.transformed.get_or_insert_with(|| transformed(&doc, ids))
 }
 
-/// The symbols of the selected objects when every one is a symbol instance; `None` otherwise.
-fn selected_instance_symbols(app: &VectorcraftApp) -> Option<Vec<String>> {
+/// The symbol the selected objects of `st` share when every one is a symbol instance, blank when
+/// they are instances of different symbols; `None` when nothing is selected or one is not an
+/// instance.
+fn shared_symbol(st: &DocState) -> Option<String> {
+    let mut shared: Option<&str> = None;
+    for id in &st.selection.objects {
+        let Some(NodeKind::SymbolInstance { symbol, .. }) = st.doc.node(*id).map(|n| &n.kind) else { return None };
+        if shared.is_some_and(|s| s != symbol) {
+            shared = Some("");
+        } else if shared.is_none() {
+            shared = Some(symbol);
+        }
+    }
+    shared.map(str::to_string)
+}
+
+/// [`shared_symbol`] of the active document, kept in [`SymbolInstances::shared`] once per
+/// (document uid, revision). While that version's selection has not been walked for its instances,
+/// the walk runs only when instances alone are selected, so a selected group is not walked for the
+/// Control bar.
+fn selected_shared_symbol(app: &mut VectorcraftApp) -> Option<String> {
     let st = app.session.active()?;
-    let symbols: Option<Vec<String>> = st
-        .selection
-        .objects
-        .iter()
-        .map(|id| match st.doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.clone()),
-            _ => None,
-        })
-        .collect();
-    symbols.filter(|s| !s.is_empty())
+    let walked = match &app.canvas.symbol_instances {
+        Some((key, found)) if *key == (st.uid, st.revision) => match &found.shared {
+            Some(shared) => return shared.clone(),
+            None => true,
+        },
+        _ => false,
+    };
+    let shared = shared_symbol(st);
+    if walked || shared.is_some() {
+        selected_instances(app)?.shared = Some(shared.clone());
+    }
+    shared
 }
 
 /// The Control bar's Replace menu while symbol instances alone are selected: the document's
@@ -456,10 +483,9 @@ fn selected_instance_symbols(app: &VectorcraftApp) -> Option<Vec<String>> {
 /// by its rank before the Transform link. Returns whether it drew them (symbol instances alone are
 /// selected).
 pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
-    let Some(symbols) = selected_instance_symbols(app) else { return false };
+    let Some(shared) = selected_shared_symbol(app) else { return false };
     let Some(st) = app.session.active() else { return false };
     let entries: Vec<Entry<String>> = st.doc.symbols.iter().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect();
-    let shared = symbols.first().filter(|first| symbols.iter().all(|s| s == *first)).cloned().unwrap_or_default();
     // Reset: Reset Transformation, enabled while an instance's scale, rotation or shear differs
     // from its symbol's.
     let transformed = transformed_instances_selected(app);

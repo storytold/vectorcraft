@@ -9,7 +9,8 @@
 //! The dialog's fields, as `ui.dialog.set` reads and writes them, are `file.new`'s params
 //! (`name` is the document's name, `width`, `height` (pt), `units`, `artboards`, `artboardLayout`,
 //! `bleed`, `backgroundContents`, `colorMode`, `rasterEffectsPpi`, `previewMode`,
-//! `alignNewObjectsToPixelGrid`, `profile`), plus `basedOn`, the preset the fields were filled from.
+//! `alignNewObjectsToPixelGrid`, `profile`), plus `basedOn`, the preset the fields were filled from, and
+//! `basedOnUnits`, the units of that preset or Recent entry (null when the fields were edited).
 //! The dialog opens in Preferences › Units › General, also on a Recent entry made in other units
 //! (one in pixels, or a saved preset in the units it was saved in, keeps its units); units chosen in
 //! the Units list or set with `ui.dialog.set` stay when a card is picked.
@@ -20,10 +21,14 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
 use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
-use craft::behavior::{ColumnWidth, IconId};
+use craft::behavior::{ColumnWidth, CursorIcon, IconId, Input, Metrics, PartKey, Sense};
+use craft::theme::Srgba;
 use craft::ui::buttons::Button;
-use craft::ui::choice::{Checkbox, Segmented};
-use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, clicked};
+use craft::ui::choice::{Checkbox, Segmented, SwatchMetrics};
+use craft::ui::contract::{
+    Access, Bind, Common, Component, Cx, Entry, FieldLayout, Gap, MeasureCx, PaintUi, PartsCx, Props as _, Role, Show as _, ShowContainer as _,
+    SideLabel, Sizing, clicked,
+};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout::CellAlign;
@@ -34,10 +39,12 @@ use craft::ui::patterns::form_dialogs::{
 use craft::ui::patterns::presets::{GroupPath, NamedPresetEvent, PresetLibrary};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
-use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind};
+use craft::ui::primitives::{PaintShape, StrokeWidth};
+use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind, WordRows};
 use craft::ui::sections::Section;
-use craft::ui::style::TypeRole;
+use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole};
 use craft::ui::text::{LinkMode, LinkedWords, NumberField, follow_equal, link_toggle};
+use egui::{Color32, Rect, Response, Vec2};
 
 use super::host::open_held;
 use crate::VectorcraftApp;
@@ -96,9 +103,14 @@ pub(crate) struct VcNewDocument {
     /// The orientation automation set, which [`DocumentSettings::note_set`] turns the page to: read back from the
     /// fields, the width and height carry the orientation, so the one listed with them is not applied.
     turn: Option<Value>,
+    /// The units of the card or Recent entry the settings were filled from, which can differ from the units shown:
+    /// Recent keeps one entry per size and units, so these tell two entries of one size apart. None once a field
+    /// other than the units or the orientation was edited in Preset Details.
+    entry_units: Option<Unit>,
 }
 
-/// The same document whatever orientation a set asked for: `turn` is spent by the set that gave it.
+/// The same document whatever orientation a set asked for: `turn` is spent by the set that gave it, and
+/// `entry_units` only says which card the settings came from.
 impl PartialEq for VcNewDocument {
     fn eq(&self, other: &Self) -> bool {
         (&self.title, &self.settings) == (&other.title, &other.settings)
@@ -108,7 +120,7 @@ impl PartialEq for VcNewDocument {
 impl VcNewDocument {
     /// `settings` as they are, with an empty document name (a card's value).
     fn of(settings: DocSettings) -> Self {
-        Self { title: String::new(), settings, turn: None }
+        Self { title: String::new(), settings, turn: None, entry_units: None }
     }
 
     /// The fields as `ui.dialog.set` and `file.new` name them.
@@ -117,6 +129,7 @@ impl VcNewDocument {
         if let Value::Object(m) = &mut v {
             m.insert("name".into(), json!(self.title));
             m.insert("basedOn".into(), json!(self.settings.name));
+            m.insert("basedOnUnits".into(), json!(self.entry_units.map(Unit::label)));
         }
         v
     }
@@ -134,7 +147,11 @@ impl VcNewDocument {
         let mut settings = read(&sizes)?;
         settings.name = value.get("basedOn").and_then(Value::as_str).unwrap_or(CUSTOM).to_owned();
         let title = value.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
-        Ok(Self { title, settings, turn })
+        let entry_units = match value.get("basedOnUnits") {
+            None | Some(Value::Null) => None,
+            Some(u) => Some(u.as_str().and_then(Unit::named).ok_or_else(|| format!("basedOnUnits: unknown units `{u}`"))?),
+        };
+        Ok(Self { title, settings, turn, entry_units })
     }
 }
 
@@ -245,8 +262,10 @@ impl DocumentSettings for VcNewDocument {
             .map(|recent| {
                 let s = &recent.settings;
                 // The entry the fields were filled from shows the units chosen in Preset Details, which
-                // the new document will have (#2078); the others keep their own.
-                let chosen = (s.name.as_str(), s.width, s.height) == (now.name.as_str(), now.width, now.height);
+                // the new document will have (#2078); the others keep their own. Two entries of one size
+                // differ in their units, so only the one in the units the fields came from is that entry.
+                let from = cx.values.entry_units.unwrap_or(now.units);
+                let chosen = (s.name.as_str(), s.width, s.height, s.units) == (now.name.as_str(), now.width, now.height, from);
                 let shown = DocSettings { units: if chosen { now.units } else { s.units }, ..s.clone() };
                 DocumentCard::new(text(preset_name(&s.name)), shown.size_label(), recent.clone(), CardSource::Recent)
             })
@@ -262,6 +281,7 @@ impl DocumentSettings for VcNewDocument {
     fn apply_card(&mut self, card: &DocumentCard<Self>, _setup: &Setup, memory: &mut Memory) {
         let units = self.settings.units;
         self.settings = card.settings.settings.clone();
+        self.entry_units = Some(self.settings.units);
         if memory.units_chosen {
             self.settings.units = units;
         }
@@ -342,12 +362,16 @@ impl DocumentSettings for VcNewDocument {
         let bleed = text(tl!("Bleed"));
         Field::new(bleed.clone()).layout(FieldLayout::Above).id_salt("bleed").show(ui, |ui, _| bleed_row(ui, s, &mut memory, lengths, compact));
 
+        // The list with a chip after it: white, or No Color's slash for transparent.
         Field::new(background.clone()).layout(FieldLayout::Above).id_salt("background").show(ui, |ui, _| {
-            let entries: Vec<Entry<Background>> = BACKGROUNDS.iter().map(|(b, name)| Entry::new(*b, text(tl!(name)))).collect();
-            let select = Select::new(background.clone(), Bind::given(s.background), &entries).sizing(Sizing::FillWidth);
-            if let Some(b) = select.show(ui).events.committed().copied() {
-                s.background = b;
-            }
+            Row::new().show(ui, |ui, _| {
+                let entries: Vec<Entry<Background>> = BACKGROUNDS.iter().map(|(b, name)| Entry::new(*b, text(tl!(name)))).collect();
+                let select = Select::new(background.clone(), Bind::given(s.background), &entries).sizing(Sizing::FillWidth);
+                if let Some(b) = select.show(ui).events.committed().copied() {
+                    s.background = b;
+                }
+                background_chip(ui, s.background);
+            });
         });
 
         Section::new(text(tl!("Advanced Options"))).initially_open(false).show(ui, |ui, _| advanced(ui, s));
@@ -377,6 +401,7 @@ impl DocumentSettings for VcNewDocument {
         after.units = before.units;
         if !turned && after != before {
             values.settings.name = CUSTOM.into();
+            values.entry_units = None;
             cx.drop_card();
         }
         if let Some(o) = picked {
@@ -401,8 +426,129 @@ fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Opti
         std::mem::swap(&mut s.width, &mut s.height);
     }
     let line = s.size_label();
-    let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None };
+    let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None, entry_units: None };
     DocumentCard::new(text(preset_name(&preset.name)), line, value, CardSource::preset(None))
+}
+
+/// The chip after Background Contents: the paper white, or No Color for transparent. It shows the choice and opens
+/// nothing. It is display-only: it is not a Tab stop, offers no click and draws in full color.
+fn background_chip(ui: &mut egui::Ui, background: Background) {
+    let name = crate::i18n::fmt(tl!("{row} swatch"), &[("row", tl!("Background Contents"))]);
+    BackgroundChip::new(name, background).show(ui);
+}
+
+// TEMPORARY: craft-libs on the pinned rev has no display-only PaintChip, so this chip draws the swatch-size well
+// itself. Replace it with `PaintChip::chip_size(PaintChipSize::Swatch).display_only()` once storytold/craft-libs#4953
+// merges and the pin moves past it.
+
+/// The No Color diagonal stops this many well heights short of the chip's edges, as PaintChip's does.
+const NO_COLOR_INSET: f32 = 0.15;
+/// A one-column rail's cell holds this many swatch chips to a row, as PaintChip's swatch size does.
+const SWATCHES_PER_RAIL_BUTTON: f32 = 3.0;
+/// The chip's well, which keeps the arrow cursor: the chip opens nothing.
+const BACKGROUND_WELL: PartKey = PartKey::new("well");
+
+/// The style of a [`BackgroundChip`].
+#[derive(Clone, Debug, PartialEq, ComponentStyle)]
+pub(crate) struct BackgroundChipStyle {
+    #[style(metrics)]
+    metrics: Metrics,
+    /// The well's side.
+    side: f32,
+    /// The well's corners.
+    radius: egui::CornerRadius,
+    /// The ring on the well's outline.
+    edge: StyleColor,
+    /// The fill of No Color.
+    none_fill: StyleColor,
+    /// The No Color diagonal.
+    none_mark: StyleColor,
+}
+
+/// A swatch-size color well that shows the Background Contents choice: white, or No Color for transparent.
+///
+/// - Pointer and keys: none; it is not a Tab stop and draws as an enabled chip.
+/// - AccessKit: a color well named by the label, its value the hex or "No Color".
+#[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
+#[component(sample = background_chip_sample)]
+pub(crate) struct BackgroundChip {
+    #[common]
+    common: Common,
+    background: Background,
+}
+
+impl BackgroundChip {
+    /// A chip named `label` that shows `background`.
+    fn new(label: impl Into<Label>, background: Background) -> Self {
+        BackgroundChip { common: Common::new(), background }.label(label).read_only(true)
+    }
+}
+
+/// A white chip, for the suite.
+fn background_chip_sample() -> BackgroundChip {
+    BackgroundChip::new("Background Contents swatch", Background::White)
+}
+
+impl Component for BackgroundChip {
+    const ROLE: Role = Role::COLOR_WELL;
+    const STOPS: bool = false;
+    const INPUT: Input = Input::Display;
+    const SHOWS_LABEL: bool = false;
+    const OVERLAYS: bool = false;
+    type Style = BackgroundChipStyle;
+    type Output = Response;
+
+    fn style(cx: &StyleCx<'_>, _: BackgroundChipStyleKey) -> BackgroundChipStyle {
+        let colors = &cx.tokens.color;
+        let gap = cx.tokens.space.gap.tight;
+        BackgroundChipStyle {
+            metrics: Metrics::new(),
+            side: ((cx.tokens.size.rail.button - (SWATCHES_PER_RAIL_BUTTON * gap)) / SWATCHES_PER_RAIL_BUTTON).max(1.0),
+            radius: SwatchMetrics::of(cx).radius,
+            edge: cx.color(colors.line.control_edge),
+            none_fill: cx.color(colors.surface.sunken),
+            none_mark: cx.color(colors.status.bad.solid),
+        }
+    }
+
+    fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
+        Vec2::splat(cx.style.side)
+    }
+
+    fn sense(&self) -> Sense {
+        Sense::empty()
+    }
+
+    fn parts(&mut self, rect: Rect, cx: &mut PartsCx<'_, Self>) {
+        let _ = cx.part(BACKGROUND_WELL, rect).cursor(CursorIcon::Default);
+    }
+
+    fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
+        access.value(match self.background {
+            Background::White => Srgba::WHITE.to_hex(),
+            Background::Transparent => tl!("No Color").to_owned(),
+        });
+    }
+
+    fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
+        let well = Rect::from_center_size(cx.rect.center(), Vec2::splat(cx.style.side));
+        let shape = PaintShape::Rect(well, cx.style.radius);
+        match self.background {
+            Background::White => ui.draw().data_fill(&shape, DataColor::new(Color32::WHITE)),
+            Background::Transparent => {
+                let draw = ui.draw();
+                draw.fill(&shape, cx.style.none_fill);
+                let inner = well.shrink(cx.style.side * NO_COLOR_INSET);
+                let (from, to) = if cx.flow.is_rtl() { (inner.right_bottom(), inner.left_top()) } else { (inner.left_bottom(), inner.right_top()) };
+                draw.stroke(&PaintShape::Path(vec![from, to]), StrokeWidth::Medium, cx.style.none_mark);
+            }
+        }
+        ui.draw().stroke(&shape, StrokeWidth::Thin, cx.style.edge);
+    }
+
+    fn finish(self, cx: Cx<'_, Self>) -> Response {
+        cx.response.clone()
+    }
 }
 
 /// A label with the text `s`, already translated.
@@ -677,7 +823,8 @@ fn first_settings(app: &VectorcraftApp, category: &str) -> Option<VcNewDocument>
     let as_saved = newdoc::find(&app.session, &first.name).is_some_and(|p| p.units == first.units);
     let own = !category.eq_ignore_ascii_case("Recent") || first.units == Unit::Pixels || as_saved;
     let units = if own { first.units } else { app.session.default_units() };
-    Some(VcNewDocument { title: app.session.peek_untitled().to_string(), settings: DocSettings { units, ..first }, turn: None })
+    let entry_units = Some(first.units);
+    Some(VcNewDocument { title: app.session.peek_untitled().to_string(), settings: DocSettings { units, ..first }, turn: None, entry_units })
 }
 
 /// The settings New Document opens on.
@@ -686,7 +833,16 @@ fn offered(app: &VectorcraftApp) -> VcNewDocument {
         title: app.session.peek_untitled().to_string(),
         settings: DocSettings { units: app.session.default_units(), ..DocSettings::default() },
         turn: None,
+        entry_units: None,
     })
+}
+
+/// The words that name New Document's name field "Document Name" while the dialog is open, for the window's shell to
+/// show its dialogs under. The framework names the field "Name". Temporary: this is removed once the craft-libs pin
+/// includes storytold/craft-libs#5291, which names the field and gives Save Document Preset its save icon.
+pub(crate) fn name_words(app: &VectorcraftApp) -> Option<WordRows> {
+    let open = app.dialogs()?.with(|host| host.is_open::<HostedNewDocument<VcNewDocument>>());
+    open.then(|| WordRows::new().row(craft::i18n::Word::keyed("newDocument.name", "Name"), tl!("Document Name")))
 }
 
 /// Open New Document on the most recent settings (or Letter), named after the next untitled
@@ -705,11 +861,11 @@ pub fn open(app: &mut VectorcraftApp) {
     let mut saved = PresetLibrary::new();
     for preset in &app.session.prefs.new_doc_presets {
         // The engine keeps names the library refuses (an empty one); such a preset is not offered here.
-        saved.add(&GroupPath::root(), &preset.name, VcNewDocument { title: preset.name.clone(), settings: preset.clone(), turn: None }).ok();
+        saved.add(&GroupPath::root(), &preset.name, VcNewDocument { title: preset.name.clone(), ..VcNewDocument::of(preset.clone()) }).ok();
     }
     let recent: Vec<VcNewDocument> = app.session.prefs.recent_new_docs.iter().cloned().map(VcNewDocument::of).collect();
     let mut dialog = HostedNewDocument::<VcNewDocument>::new(&ctx, first, move |options| {
-        NewDocumentDialog::over(Bind::bound(options)).categories(categories.clone()).setup(setup.clone())
+        NewDocumentDialog::over(Bind::bound(options)).categories(categories.clone()).setup(setup.clone()).saved_after_recent(true).recent_items(true)
     })
     .saved(saved)
     .recent(recent);
@@ -1110,6 +1266,22 @@ mod tests {
         })
     }
 
+    /// The dialog reads rows as `file.new` does: a whole number from 1 to the artboard limit,
+    /// `4.0` included, and a fractional, zero or larger count is refused with nothing changed.
+    #[test]
+    fn the_dialog_reads_rows_as_file_new_does() {
+        let mut app = app();
+        open(&mut app);
+        set(&app, "artboards", json!(5)).unwrap();
+        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 4.0})).unwrap();
+        assert_eq!(fields(&app)["artboardLayout"]["rows"], json!(4));
+        for rows in [json!(3.5), json!(0.4), json!(MAX_ARTBOARDS + 1), json!(0)] {
+            let e = set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": rows})).unwrap_err();
+            assert!(e.contains("can't take"), "{rows}: {e}");
+            assert_eq!(fields(&app)["artboardLayout"]["rows"], json!(4), "{rows}");
+        }
+    }
+
     /// Press Create: the dialog files its answer and the pump runs `file.new` with it.
     fn create(app: &mut VectorcraftApp) {
         let ctx = ctx(app);
@@ -1236,6 +1408,38 @@ mod tests {
             let (w, h) = card.settings.page();
             assert!(h >= w, "{} turns portrait", preset.name);
         }
+    }
+
+    /// Recent is headed as the recent documents it lists, and Saved is the second tab, right after Recent; before,
+    /// Recent read "Blank Document Presets (n)" and Saved was the last tab.
+    #[test]
+    fn recent_heads_its_documents_and_saved_follows_it() {
+        use egui::accesskit::Role;
+        let mut app = app();
+        app.run("file.new", json!({"preset": "Letter"})).unwrap();
+        app.run("file.new", json!({"preset": "Web 1920×1080"})).unwrap();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let drawn: Vec<String> = crate::tests_labels::text_shapes(&out).into_iter().map(|(t, _)| t.galley.text().to_uppercase()).collect();
+        assert!(drawn.iter().any(|t| t == "YOUR RECENT ITEMS (2)"), "Recent counts its two documents: {drawn:?}");
+        assert!(!drawn.iter().any(|t| t.starts_with("BLANK DOCUMENT PRESETS")), "Recent is not headed as presets: {drawn:?}");
+        // The Home screen behind the dialog has tabs of its own: only the dialog's are read.
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let by_id: std::collections::HashMap<_, _> = nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let mut stack: Vec<_> = nodes.iter().filter(|(_, n)| n.role() == Role::Dialog).map(|(id, _)| *id).collect();
+        let mut tabs = Vec::new();
+        while let Some(id) = stack.pop() {
+            if let Some(node) = by_id.get(&id) {
+                if let (Role::Tab, Some(label), Some(b)) = (node.role(), node.label(), node.bounds()) {
+                    tabs.push((b.x0, label.to_owned()));
+                }
+                stack.extend(node.children().iter().copied());
+            }
+        }
+        tabs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let order: Vec<&str> = tabs.iter().map(|(_, label)| label.as_str()).collect();
+        assert!(order.len() > 2, "the dialog's tabs: {order:?}");
+        assert_eq!(order[..2], ["Recent", "Saved"], "Saved follows Recent: {order:?}");
     }
 
     #[test]
@@ -1543,8 +1747,7 @@ mod tests {
 
         let card = |units| DocumentCard::new("Card", "line", VcNewDocument::of(entry(units)), CardSource::Recent);
         let setup = Setup::default();
-        let mut doc =
-            VcNewDocument { title: "Mine".into(), settings: DocSettings { units: Unit::Millimeters, ..DocSettings::default() }, turn: None };
+        let mut doc = VcNewDocument { title: "Mine".into(), ..VcNewDocument::of(DocSettings { units: Unit::Millimeters, ..DocSettings::default() }) };
         let mut memory = Memory::default();
         doc.apply_card(&card(Unit::Inches), &setup, &mut memory);
         assert_eq!((doc.settings.units, doc.title.as_str()), (Unit::Inches, "Mine"), "a saved preset keeps its own units, the name stays");
@@ -1558,6 +1761,50 @@ mod tests {
         let built_in = newdoc::find(&app.session, "A4").unwrap();
         let shown = built_in_card(&built_in, &doc, None);
         assert_eq!(shown.settings.settings.units, Unit::Millimeters, "the cards follow the chosen units");
+    }
+
+    /// Recent keeps an A4 made in pixels and one made in millimeters as two entries. Only the card the fields came
+    /// from shows the units in Preset Details (the newest entry, opened in the general units unless it is in pixels);
+    /// the other card keeps its own units, also after the units are set from outside the dialog.
+    #[test]
+    fn recent_entries_of_one_size_in_two_units_show_two_sizes() {
+        let a4 = newdoc::find(&Session::new(), "A4").unwrap();
+        let entry = |units| DocSettings { units, ..a4.clone() };
+        let label = |units| entry(units).size_label();
+        let count = |panel: &Panel, units| panel.painted(&label(units)).len();
+        let opened = |newest, older| {
+            let mut app = app();
+            general_units(&mut app, "Points");
+            app.session.prefs.recent_new_docs = vec![entry(newest), entry(older)];
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1100.0));
+            open(&mut panel.app());
+            panel
+        };
+        for (newest, older, shown) in [(Unit::Pixels, Unit::Millimeters, Unit::Pixels), (Unit::Millimeters, Unit::Pixels, Unit::Points)] {
+            let mut panel = opened(newest, older);
+            panel.frame();
+            panel.frame();
+            assert_eq!(fields(&panel.app())["units"], json!(shown.label()));
+            assert_eq!(fields(&panel.app())["basedOnUnits"], json!(newest.label()));
+            assert_eq!(count(&panel, shown), 1, "the newest entry shows the units of the fields: {:?}", panel.texts());
+            assert_eq!(count(&panel, older), 1, "the older entry keeps its own units: {:?}", panel.texts());
+
+            set(&panel.app(), "units", json!("Inches")).unwrap();
+            panel.frame();
+            assert_eq!(count(&panel, Unit::Inches), 1, "the chosen units reach the newest entry only: {:?}", panel.texts());
+            assert_eq!(count(&panel, older), 1, "the older entry still keeps its own units: {:?}", panel.texts());
+
+            // The same set before the dialog's first frame.
+            let mut panel = opened(newest, older);
+            set(&panel.app(), "units", json!("Inches")).unwrap();
+            panel.frame();
+            panel.frame();
+            assert_eq!(count(&panel, Unit::Inches), 1, "a set before the first frame reaches the newest entry: {:?}", panel.texts());
+            assert_eq!(count(&panel, older), 1, "and leaves the older entry in its own units: {:?}", panel.texts());
+        }
+        let panel = opened(Unit::Pixels, Unit::Millimeters);
+        assert!(set(&panel.app(), "basedOnUnits", json!("Furlongs")).is_err(), "unknown units are refused");
     }
 
     /// Edit opens a profile as a document and closes the dialog, Reset does not; the rows list every
@@ -1658,6 +1905,16 @@ mod tests {
         nodes.iter().find(|(r, n, _)| *r == role && n == name).map(|(_, _, b)| *b).unwrap_or_else(|| panic!("no {role:?} {name}"))
     }
 
+    /// The name field is named Document Name; before, screen readers read it as plain Name.
+    #[test]
+    fn new_document_names_its_name_field_document_name() {
+        use egui::accesskit::Role;
+        let nodes = dialog_nodes(1280.0, 900.0);
+        let field = |name: &str| nodes.iter().any(|(role, label, _)| *role == Role::TextInput && label == name);
+        assert!(field("Document Name"), "a text field named Document Name");
+        assert!(!field("Name"), "no text field named plain Name");
+    }
+
     /// Every Preset Details label stands above its field, at the field's left edge; before, Width, Height,
     /// Orientation, Artboards, the Bleed sides and Background Contents sat right-aligned beside their fields.
     #[test]
@@ -1684,6 +1941,44 @@ mod tests {
         assert!(sides.windows(2).all(|w| w[0].y0 == w[1].y0 && w[0].x1 <= w[1].x0), "one row, in order: {sides:?}");
         let link = node(&nodes, "Make all settings the same", Role::Button);
         assert!(sides[3].x1 <= link.x0, "the link button {link:?} ends the Bleed row {sides:?}");
+    }
+
+    /// A chip follows Background Contents in its row: No Color while the list says Transparent, white once it says
+    /// White. Before, the list stood alone.
+    #[test]
+    fn new_document_background_contents_shows_its_chip() {
+        use egui::accesskit::{Action, Role};
+        let chip_name = "Background Contents swatch";
+        let mut app = app();
+        open(&mut app);
+        let look = |app: &mut VectorcraftApp| {
+            let out = laid_out_in(app, egui::vec2(1280.0, 900.0));
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            let find = |name: &str, role: Role| {
+                nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == role && n.label() == Some(name))
+                    .map(|(_, n)| (n.bounds().expect("laid out"), n.value().map(str::to_owned)))
+                    .unwrap_or_else(|| panic!("no {role:?} {name}"))
+            };
+            let (list, _) = find("Background Contents", Role::ComboBox);
+            let (chip, value) = find(chip_name, Role::ColorWell);
+            let node = nodes.iter().find(|(_, n)| n.role() == Role::ColorWell && n.label() == Some(chip_name)).map(|(_, n)| n).expect("the chip");
+            assert!(!node.supports_action(Action::Click), "the chip opens nothing, so it offers no click");
+            assert!(!node.supports_action(Action::Focus), "the chip is not a Tab stop");
+            assert!(!node.is_disabled(), "the chip is not disabled, so it draws in full color");
+            assert!(node.is_read_only(), "the chip shows the choice; the list changes it");
+            let dialog = nodes.iter().find(|(_, n)| n.role() == Role::Dialog).and_then(|(_, n)| n.bounds()).expect("the dialog");
+            assert!(list.x1 <= chip.x0, "the chip {chip:?} follows the list {list:?}");
+            assert!(chip.y0 < list.y1 && list.y0 < chip.y1, "the chip {chip:?} shares the list's row {list:?}");
+            assert!(chip.x1 <= dialog.x1, "the chip {chip:?} ends inside the dialog {dialog:?}");
+            value.expect("the chip names its paint")
+        };
+        let transparent = look(&mut app);
+        set(&app, "backgroundContents", json!("white")).unwrap();
+        let white = look(&mut app);
+        assert_eq!(transparent, "No Color", "Transparent shows No Color");
+        assert_ne!(white, transparent, "White shows a color, not No Color");
     }
 
     /// Turning the Bleed link on sets every side to Top's bleed; unlinking keeps the four values.
