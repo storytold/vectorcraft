@@ -10,7 +10,7 @@
 //!   [`fileio::psd_slices`]).
 //! - An SVG becomes one group of its art; so does a DXF drawing, read with the DXF options
 //!   (`dxf`, [`fileio::dxfimport`]), and an HP-GL plot file (`vectorcraft_cad::hpgl`).
-//! - An EMF, WMF or PICT picture becomes one group, clipped to its frame (`crop: "crop"`) or
+//! - An EMF, WMF, PICT or CGM picture becomes one group, clipped to its frame (`crop: "crop"`) or
 //!   bounded by its art (`crop: "bounding"`).
 //! - An EPS file (or a PostScript .ai) becomes one group, clipped to its bounding box or bounded by
 //!   its art: the document an EPS file of ours carries, else what its PostScript draws, else its
@@ -183,13 +183,13 @@ pub(crate) fn pt_per_px(ppi: Option<(f64, f64)>) -> (f64, f64) {
 
 /// [`load_sliced`] without the slices.
 fn load(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool) -> Result<Loaded> {
-    load_into(p, cmd, board, link_pdf, &mut vec![])
+    load_into(p, cmd, board, link_pdf, None, &mut vec![])
 }
 
 /// [`load_into`], with the slices of a PSD or PSB file that `importSlices` brings in.
-fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool) -> Result<(Loaded, Slices)> {
+fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: Option<&[u8]>) -> Result<(Loaded, Slices)> {
     let mut slices = vec![];
-    let l = load_into(p, cmd, board, link_pdf, &mut slices)?;
+    let l = load_into(p, cmd, board, link_pdf, given, &mut slices)?;
     Ok((l, slices))
 }
 
@@ -197,9 +197,10 @@ fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool) -> Res
 /// (unless the params name their own box). A PDF/.ai page or an EPS file read from a path is placed
 /// linked with Link when `link_pdf` (false for the queries, which read it embedded). A PSD or PSB
 /// file's slices go to `slices`. A file an importer plug-in places (the one `importer` names, or one
-/// no built-in format reads) is read by it ([`plugin_art`]).
-fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_out: &mut Slices) -> Result<Loaded> {
-    let src = fileio::importer::place_source(p, cmd)?;
+/// no built-in format reads) is read by it ([`plugin_art`]). `given`: the bytes of the file `p`'s
+/// `path` names, read already ([`PlaceJob::with_bytes`]).
+fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: Option<&[u8]>, slices_out: &mut Slices) -> Result<Loaded> {
+    let src = fileio::importer::place_source(p, cmd, given)?;
     let name = fileio::file_name(src.name);
     if let Some(plugin) = fileio::importer::named_for_place(src.name, p, cmd)? {
         return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
@@ -238,11 +239,14 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
         }
         return Ok(Loaded { name, format: &doc::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
     }
-    let Some(format) = fileio::detect(src.name, &src.bytes) else {
-        return match fileio::importer::for_place(src.name) {
-            Some(plugin) => plugin_art(name, src.name, &src.bytes, &plugin, p, cmd),
-            None => Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)"))),
-        };
+    let format = fileio::detect(src.name, &src.bytes);
+    if format.is_none_or(|f| !fileio::reads(f))
+        && let Some(plugin) = fileio::importer::for_place(src.name)
+    {
+        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
+    }
+    let Some(format) = format else {
+        return Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")));
     };
     let page = match p.get("page") {
         None => 1,
@@ -357,9 +361,9 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
         let (natural, warnings) = (s.frame, s.warnings.clone());
         return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
-    let anchored = format.id == "dxf" && (opts.dxf.fit || !opts.dxf.center);
+    let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
     let (mut doc, warnings) = {
-        // Of the open options, only a DXF drawing's apply (the colour mode stays the file's).
+        // Of the open options, only a DXF or DWG drawing's apply (the colour mode stays the file's).
         let o = fileio::LoadOptions { dxf: opts.dxf, ..Default::default() };
         let mut l = fileio::load_with(src.name, &src.bytes, &o)?;
         // An Affinity file whose native document couldn't be read is only its preview: it
@@ -373,14 +377,18 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
             ));
         }
         // Linked images show their files, found from its folder.
-        super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        if matches!(format.id, "dxf" | "dwg") {
+            l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
+            super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
+        }
         (l.doc, l.warnings)
     };
     doc.drop_edit_modes();
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
     let layers = std::mem::take(&mut doc.layers);
     let symbols = doc.symbol_boxes();
-    let (nodes, clip) = if matches!(format.id, "svg" | "svgz" | "dxf" | "hpgl") {
+    let (nodes, clip) = if matches!(format.id, "svg" | "svgz" | "dxf" | "hpgl") || fileio::reads_as_dwg(format.id) {
         // An SVG with `crop: "crop"` asked for is framed and clipped by its viewBox (its artboard),
         // as a PDF by its page: art drawn on a shared canvas keeps its place and scale (#788). By
         // default, as Illustrator places one, it is its art's bounds.
@@ -578,7 +586,7 @@ fn art_of<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>) -> Vec<Node> {
 }
 
 /// The art as one object of `d` (its resources added), at its natural size and position.
-fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Node {
+fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     let mut node = match l.art {
         Art::Image(img, clip) => {
             let (sx, sy) = pt_per_px(img.ppi);
@@ -613,7 +621,7 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Node {
         Art::Text(t) => Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(t, l.natural, &d.setup)))),
         Art::Document(s, link, bounding) => document::node(d, &s, link, bounding),
         Art::Vector { src, mut nodes, clip } => {
-            adopt::adopt(d, &src, &mut nodes);
+            adopt::adopt(d, &src, &mut nodes, PLACE)?;
             let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
             if let Some(r) = clip {
                 children.insert(0, Arc::new(clip_path(d.alloc_id(), r)));
@@ -622,7 +630,7 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Node {
         }
     };
     node.name = Some(l.name);
-    node
+    Ok(node)
 }
 
 /// `node` moved and scaled by `m` as a whole: strokes, effects and pattern tiles go along.
@@ -760,7 +768,12 @@ pub struct PlaceJob {
     /// The object Replace swaps as it was when Place started.
     replaced: Option<Node>,
     target: Option<Rect>,
+    /// The bytes of the file `path` names, read already ([`PlaceJob::with_bytes`]).
+    bytes: Option<GivenBytes>,
 }
+
+/// The bytes of a file read already, shared with whoever read them ([`PlaceJob::with_bytes`]).
+pub type GivenBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// A file [`PlaceJob::read`] read, which [`Session::place_read`] places.
 pub struct PlaceRead {
@@ -775,6 +788,14 @@ impl PlaceJob {
         str_param(&self.params, "path").or_else(|| str_param(&self.params, "name")).map(fileio::file_name).unwrap_or_else(|| "Untitled".into())
     }
 
+    /// The job placing `bytes` as the file its `path` names, which [`PlaceJob::read`] then does not
+    /// read again: the placed object's link and the journaled params keep the path. Without a
+    /// `path` the bytes are not used.
+    pub fn with_bytes(mut self, bytes: GivenBytes) -> Self {
+        self.bytes = Some(bytes);
+        self
+    }
+
     /// Read and decode the file, as `file.place` does, without the session. The pixels of a PNG,
     /// JPEG, GIF or WebP file are decoded here to check that they can be read (an error when they
     /// can't), a linked image's preview is made from that decode, and the decoded pixels are kept in
@@ -782,7 +803,7 @@ impl PlaceJob {
     /// ([`super::links::readable_and_kept`]).
     pub fn read(self) -> Result<PlaceRead> {
         crate::cancel::check()?;
-        let (mut loaded, slices) = load_sliced(&self.params, PLACE, self.target, true)?;
+        let (mut loaded, slices) = load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_deref().map(AsRef::as_ref))?;
         let linked = loaded.link.is_some() && bool_or(&self.params, "link", true);
         match &mut loaded.art {
             Art::Image(img, _) => {
@@ -817,22 +838,86 @@ impl Session {
         if self.doc()?.uid != read.job.doc {
             return Err(bad(PLACE, NOT_ACTIVE));
         }
-        let params = read.job.params.clone();
         if let Some(old) = read.job.old {
-            let st = self.doc()?;
-            // Deleted, changed, or another object with its id: an undo that removes the object frees
-            // its id for the next object made.
-            if st.doc.node(old) != read.job.replaced.as_ref() {
+            // Keep the asynchronous target check against the drawing currently on show.
+            if self.doc()?.doc.node(old) != read.job.replaced.as_ref() {
                 return Err(bad(PLACE, "replace: the object to replace was changed or deleted"));
             }
+        }
+        let params = read.job.params.clone();
+        // Provisional reselection and placement are one outside command. Deferring their
+        // notifications must not make an asynchronous handoff part of an unrelated tool drag.
+        if self.depth == 0 && !self.previewing && !self.in_tool_actions {
+            self.command_with_settled_warnings(|s| s.outside_interaction(PLACE, &params, |s| s.place_read_handoff(read, &params)))
+        } else {
+            self.place_read_handoff(read, &params)
+        }
+    }
+
+    fn place_read_handoff(&mut self, read: PlaceRead, params: &Value) -> Result<Value> {
+        let mut rollback = None;
+        let mut reselect = None;
+        if let Some(old) = read.job.old {
+            let st = self.doc()?;
             if st.selection.objects != [old] || st.selection.symbol_part.is_some() {
-                self.execute("select.set", &json!({ "ids": [old.0] }))?;
+                // Adoption may now fail. Its provisional selection must not escape that error.
+                rollback = Some((
+                    self.active,
+                    st.clone(),
+                    self.paint.clone(),
+                    self.fill_active,
+                    self.pending_paint.clone(),
+                    self.active_appearance_item.clone(),
+                    self.batch_paint_docs.clone(),
+                    self.journal.len(),
+                    self.journal.held(),
+                ));
+                self.journal.hold(Some(self.journal.first_kept()));
+                reselect = Some(old);
             }
         }
-        self.place_hand_off = Some(read);
-        let r = self.execute(PLACE, &params);
+        let outer_tool_actions = self.in_tool_actions;
+        if reselect.is_some() {
+            self.in_tool_actions = true;
+        }
+        let result = (|| {
+            if let Some(old) = reselect {
+                self.execute("select.set", &json!({ "ids": [old.0] }))?;
+            }
+            self.place_hand_off = Some(read);
+            self.execute(PLACE, params)
+        })();
         self.place_hand_off = None;
-        r
+        if let Some((active, before, paint, fill_active, pending, appearance, paint_docs, journal, held)) = rollback {
+            if result.is_err() {
+                if let Some(st) = self.docs.iter_mut().find(|st| st.uid == before.uid) {
+                    let revision = st.revision.max(before.revision);
+                    *st = before;
+                    st.revision = revision + 1;
+                }
+                self.active = active;
+                self.paint = paint;
+                self.fill_active = fill_active;
+                self.pending_paint = pending;
+                self.active_appearance_item = appearance;
+                self.batch_paint_docs = paint_docs;
+                self.journal.truncate(journal);
+                for group in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
+                    group.journal.retain(|&(n, _)| n < journal);
+                    group.steps.retain(|&(n, _)| n < journal);
+                }
+                self.clear_deferred_overlay_cache();
+                self.decoded_images.empty();
+                self.sync_front_profiles();
+                super::compositefonts::sync(self);
+            }
+            self.journal.hold(held);
+        }
+        if reselect.is_some() {
+            self.in_tool_actions = outer_tool_actions;
+            self.after_command(result.is_ok().then_some(PLACE));
+        }
+        result
     }
 }
 
@@ -841,6 +926,15 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
         Some(read) => read,
         None => prepare(s, p)?.read()?,
     };
+    let image = match read.loaded.art {
+        Art::Image(..) => read.loaded.link.is_some(),
+        Art::Dcs(_) => true,
+        _ => false,
+    };
+    if s.image_only.get().is_some() && !image {
+        s.image_only.set(Some(false));
+        return Err(bad(PLACE, "the file is not an image"));
+    }
     apply(s, read)
 }
 
@@ -868,12 +962,12 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         (true, _) => return Err(bad(PLACE, "replace: select the one object to replace")),
     };
     let replaced = old.and_then(|id| st.doc.node(id)).cloned();
-    Ok(PlaceJob { doc: st.uid, params: s.prefs.with_pdf_font_choice(p), old, replaced, target: board_at(&st.doc, at) })
+    Ok(PlaceJob { doc: st.uid, params: s.prefs.with_pdf_font_choice(p), old, replaced, target: board_at(&st.doc, at), bytes: None })
 }
 
 /// Place the file `read` holds in the active document.
 fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
-    let PlaceRead { job: PlaceJob { params, old, target: read_for, .. }, mut loaded, slices: read_slices } = read;
+    let PlaceRead { job: PlaceJob { params, old, target: read_for, bytes, .. }, mut loaded, slices: read_slices } = read;
     let p = &params;
     let template = bool_or(p, "template", false);
     let at = at_param(p)?;
@@ -884,10 +978,11 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         None => None,
     };
     // The artboard under `at` as it is now, as a replay of the journal finds it: a DXF drawing laid
-    // out on the artboard it was read for is read again when that artboard changed meanwhile.
+    // out on the artboard it was read for is read again when that artboard changed meanwhile, from
+    // the same bytes when the job was given them.
     let target = board_at(&st.doc, at);
     if loaded.board.is_some() && target != read_for {
-        loaded = load(p, PLACE, target, true)?;
+        loaded = load_into(p, PLACE, target, true, bytes.as_deref().map(AsRef::as_ref), &mut vec![])?;
     }
     // Type reflows rather than scales: its frame takes the size it is placed at.
     let is_text = matches!(loaded.art, Art::Text(_));
@@ -989,7 +1084,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         n => warnings.push(format!("{n} slices would lie outside the canvas and were left out")),
     }
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
-        let mut node = transformed(build(d, loaded, link), m);
+        let mut node = transformed(build(d, loaded, link)?, m);
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
         }
@@ -1257,7 +1352,7 @@ fn thumbnail_png(l: Loaded, px: f64) -> Result<String> {
     let natural = l.natural;
     let mut d = Document::new(natural.width().max(1.0), natural.height().max(1.0));
     let layer = d.layers.first().map(|l| l.id);
-    let node = build(&mut d, l, None);
+    let node = build(&mut d, l, None)?;
     d.insert(layer, 0, node)?;
     let k = px.clamp(1.0, MAX_THUMBNAIL) / natural.width().max(natural.height()).max(1e-9);
     let png = vectorcraft_render::Renderer::new().render_region(&d, natural, k, false).to_png().map_err(EngineError::Other)?;
@@ -1274,7 +1369,7 @@ pub fn read_info(p: &Value) -> Result<Value> {
     check_switches(p, &["link"], "file.place.info")?;
     check_numbers(p, &["thumbnail"], "file.place.info")?;
     // A PDF/.ai page linked or not has the same size and art.
-    let (mut l, slices) = load_sliced(p, "file.place.info", None, false)?;
+    let (mut l, slices) = load_sliced(p, "file.place.info", None, false, None)?;
     let natural = l.natural;
     let mut out = json!({
         "name": l.name,

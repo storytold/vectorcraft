@@ -104,6 +104,10 @@ pub struct View {
     /// How the canvas reaches the view the app last set ([`Self::set_canvas`] callers).
     #[serde(skip)]
     pub moved: Option<ViewMove>,
+    /// What the canvas's last pan left to move ([`crate::canvas::PanRest`]). Temporary, removed with the craft-libs pin
+    /// bump that brings in storytold/craft-libs#5411.
+    #[serde(skip)]
+    pub(crate) pan_rest: Option<crate::canvas::PanRest>,
 }
 
 impl Default for View {
@@ -122,6 +126,7 @@ impl Default for View {
             rect: egui::Rect::NOTHING,
             request: None,
             moved: None,
+            pan_rest: None,
         }
     }
 }
@@ -330,6 +335,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("navigator", "Navigator", "map"),
     ("separations", "Separations Preview", "printer"),
     ("imageTrace", "Image Trace", "image"),
+    (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
@@ -410,6 +416,9 @@ pub struct ViewFlags {
     /// Preview Color.
     #[serde(default)]
     pub live_paint_gaps: bool,
+    /// View → Show/Hide Curvature Comb: draw the curvature comb of the selected paths.
+    #[serde(default)]
+    pub curvature_comb: bool,
     /// Type → Show Hidden Characters.
     pub hidden_chars: bool,
     /// Edit › Spelling › Auto Spell Check: a red underline under the words of the type its
@@ -443,6 +452,7 @@ impl Default for ViewFlags {
             text_threads: true,
             gradient_annotator: true,
             live_paint_gaps: false,
+            curvature_comb: false,
             hidden_chars: false,
             auto_spell_check: false,
             templates: true,
@@ -720,18 +730,46 @@ pub struct UiState {
     #[serde(skip)]
     pub touch_drawing_tool: Option<String>,
     pub status: String,
+    /// The edit state in which the last start of a waiting palette event's run failed
+    /// ([`crate::script_palettes::start_next`]). The event then waits for the person's next input,
+    /// or for that state to change, before it starts again, and asks for no frame meanwhile. Not
+    /// saved.
+    #[serde(skip)]
+    pub palette_start_failed: Option<u64>,
     /// How many times [`crate::VectorcraftApp::status`] has set `status`, so that work finishing
     /// later can tell whether the line it started with is still the latest one. Not saved.
     #[serde(skip)]
     pub status_sets: u64,
+    /// How many batches of a script's print jobs the desktop's worker has failed to send, so that a
+    /// batch sent later can tell a failure from before it was submitted from one since. Not saved.
+    #[serde(skip)]
+    pub script_print_failures: u64,
+    /// The status bar's hover-note indexes for those failures, each with its count in
+    /// `script_print_failures`, while those notes are kept. Not saved.
+    #[serde(skip)]
+    pub script_print_failure_notes: Vec<(u64, usize)>,
+    /// The sent batch's note that heads the status bar's hover notes, so the next sent batch
+    /// replaces it instead of adding another. Not saved.
+    #[serde(skip)]
+    pub script_print_receipt: Option<String>,
     /// The Replace Font request behind the status bar's warning ([`ReplaceFontWarning`]). Not saved.
     #[serde(skip)]
     pub replace_font_warning: Option<ReplaceFontWarning>,
+    /// The warning a live control's last preview put in the status bar ([`crate::panels::live_run`]):
+    /// the command previewed, [`Self::status_sets`] after the warning was shown, and its text. A later
+    /// preview of the same command without a warning clears it while the status line still holds it.
+    /// Not saved.
+    #[serde(skip)]
+    pub live_warning: Option<(String, u64, String)>,
     /// The last Find and Replace search ([`crate::dialogs::find_replace`]): the dialog's Find and
     /// Replace With text, its options and the place the search reached (the walk, `found`), which
     /// Edit › Find Next goes on from while the dialog is closed. Not saved.
     #[serde(skip)]
     pub last_find: Option<serde_json::Value>,
+    /// The open Find and Replace dialog's `action` field, the button `ui.dialog.confirm` presses
+    /// ([`crate::dialogs::find_replace::dialog_method`]); `None` is `find`. Not saved.
+    #[serde(skip)]
+    pub find_action: Option<String>,
     /// The notes of the last open that gave any, or of the last save or export, with the status
     /// text that names the first of them: hovering that text lists them when there are several.
     /// Not saved.
@@ -747,6 +785,9 @@ pub struct UiState {
     /// as they are ([`crate::plugin_runs::show_notice`]). Not saved.
     #[serde(skip)]
     pub status_kept: Option<(String, String, String)>,
+    /// The status and structured plug-in event failure translated when shown. Not saved.
+    #[serde(skip)]
+    pub status_plugin_event: Option<(String, vectorcraft_engine::plugin_events::Notice)>,
     pub palette_open: bool,
     pub palette_query: String,
     /// Set when the palette's shortcut, its command or the search icon opens or closes the palette,
@@ -1524,12 +1565,19 @@ impl Default for UiState {
             group_tool: vectorcraft_tools::TOOL_GROUPS.iter().map(|g| g[0].id.to_string()).collect(),
             touch_drawing_tool: None,
             status: String::new(),
+            palette_start_failed: None,
             status_sets: 0,
+            script_print_failures: 0,
+            script_print_failure_notes: Vec::new(),
+            script_print_receipt: None,
             replace_font_warning: None,
+            live_warning: None,
             last_find: None,
+            find_action: None,
             status_notes: None,
             startup_notes: Vec::new(),
             status_kept: None,
+            status_plugin_event: None,
             palette_open: false,
             palette_query: String::new(),
             palette_toggled: false,

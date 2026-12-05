@@ -119,7 +119,7 @@ fn resources_key(symbols: &SymbolBoxes, cms: usize, names: u64, n: &Node) -> (u6
     let mut shown = Shown::default();
     hash_resources(symbols, n, &mut shown, &mut h);
     let walked = Walked { hash: h.finish(), text: shown.text, plugins: shown.plugins };
-    (walked.key(cms, names), shown.reads, (!shown.placed && !shown.pixels).then_some(walked))
+    (walked.key(cms, names, symbols.document().raster_ppi().to_bits()), shown.reads, (!shown.placed && !shown.pixels).then_some(walked))
 }
 
 /// What [`hash_resources`] found in a node: the hash of what it walked, whether it found type or
@@ -135,10 +135,10 @@ impl Walked {
     /// The [`resources_key`] of the node walked: the walk's hash, the layout inputs (fonts and
     /// hyphenation exceptions, [`vectorcraft_text::layout_inputs`]) when it found type or a placed
     /// file, the plug-in revision and the hash of the document's swatch and pattern
-    /// names (`names`) when it found a plug-in effect, and the color settings `cms`. Whether a
-    /// plug-in paints its pieces depends on the plug-ins installed, so the names count for every
-    /// plug-in effect.
-    fn key(self, cms: usize, names: u64) -> u64 {
+    /// names (`names`) when it found a plug-in effect, the color settings `cms` and the document's
+    /// raster resolution `raster_ppi`. Whether a plug-in paints its pieces depends on the plug-ins
+    /// installed, so the names count for every plug-in effect.
+    fn key(self, cms: usize, names: u64, raster_ppi: u64) -> u64 {
         let mut h = DefaultHasher::new();
         self.hash.hash(&mut h);
         if self.text {
@@ -149,6 +149,7 @@ impl Walked {
             names.hash(&mut h);
         }
         cms.hash(&mut h);
+        raster_ppi.hash(&mut h);
         h.finish()
     }
 }
@@ -484,7 +485,7 @@ impl Renderer {
             && std::ptr::eq(node.as_ptr(), Arc::as_ptr(n))
             && read.same_art(&inputs)
         {
-            return (walked.key(inputs.cms, inputs.names), inputs, vec![]);
+            return (walked.key(inputs.cms, inputs.names, inputs.raster_ppi), inputs, vec![]);
         }
         #[cfg(test)]
         {

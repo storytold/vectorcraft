@@ -25,6 +25,24 @@ fn texts(app: &VectorcraftApp, ids: &[u64]) -> Vec<String> {
         .collect()
 }
 
+/// Digits takes input only while Leading Zeros and Fixed Number of Digits are both on, since the
+/// command gets `digits` only then.
+#[test]
+fn digits_takes_input_only_with_leading_zeros() {
+    let (app, _) = app();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    open_item(&mut panel.app(), "Type Tools", "Make Numbers Sequence…");
+    panel.frame();
+    let dialog = dialog_id(&panel.app());
+    set(&panel.app(), dialog, "fixedDigits", json!(true));
+    panel.frame();
+    assert!(panel.enabled("Digits"));
+    set(&panel.app(), dialog, "leadingZeros", json!(false));
+    panel.frame();
+    assert!(read(&panel.app(), dialog, super::params).get("digits").is_none());
+    assert!(!panel.enabled("Digits"), "with Leading Zeros off the command gets no digits");
+}
+
 /// The dialog's fields reach the command: an end and fixed digits only when turned on, and OK
 /// numbers the objects as one undo step.
 #[test]

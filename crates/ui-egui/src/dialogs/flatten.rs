@@ -249,8 +249,13 @@ pub(crate) fn apply_custom(job: &mut SavePdfJob, parent: &HostedPdfExport, field
 /// Open Flatten Transparency for the selection with the default preset.
 pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    let dialog = HostedParamDialog::new(&ctx, KEY, option_fields(&FlattenOptions::default()), |fields| {
-        ParamDialog::new(KEY, tl!("Flatten Transparency"), option_params(&[], "")).values(Bind::bound(fields)).previews(true)
+    let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
+    let dialog = HostedParamDialog::new(&ctx, KEY, option_fields(&FlattenOptions::default()), move |fields| {
+        let dialog = ParamDialog::new(KEY, tl!("Flatten Transparency"), option_params(&[], "")).values(Bind::bound(fields)).previews(true);
+        match canvas {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        }
     })
     // Flattening complex art is slow: the preview waits until it is turned on.
     .preview_off();

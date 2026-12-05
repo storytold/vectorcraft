@@ -2,8 +2,10 @@
 //! (`Services::clipboard`).
 //!
 //! - Windows: text, SVG, PDF, PNG and an opaque bitmap (for apps that don't read PNG) in one go;
-//!   Paste reads each of them and EPS, a bitmap as PNG, else as the device-independent bitmap that
-//!   screenshots and most apps copy (`CF_DIBV5`, `CF_DIB`; the system makes them of a `CF_BITMAP`).
+//!   Paste reads each of them and EPS, the enhanced metafile that CAD and office apps copy as
+//!   vector art (`CF_ENHMETAFILE`; the system makes one of a `CF_METAFILEPICT`), a bitmap as PNG,
+//!   else as the device-independent bitmap that screenshots and most apps copy (`CF_DIBV5`,
+//!   `CF_DIB`; the system makes them of a `CF_BITMAP`).
 //! - macOS: text, SVG, PDF and PNG in one go: arboard writes the text, else the PNG as TIFF, and
 //!   the other formats are added to the same pasteboard item ([`pasteboard_additions`]); Paste
 //!   reads text and bitmaps, the pasteboard's SVG, PDF and EPS as vector art (#1499) and its PNG
@@ -19,7 +21,8 @@
 //!   that copied to send its data (a bitmap 10 s), and until that app answers, later reads fail at
 //!   once; a paste then waits for that read's answer off the UI thread.
 //! - Everywhere: files copied in a file manager paste as the first one that is art (SVG, PDF, EPS,
-//!   a metafile or a bitmap), before the clipboard's other formats (the files' paths as text). A
+//!   a metafile, a DXF or DWG drawing, an HP-GL plot file or a bitmap), before the clipboard's
+//!   other formats (the files' paths as text). A
 //!   file of more than 64 MiB is skipped before it is read.
 
 use std::io::{Cursor, Read};
@@ -303,6 +306,23 @@ fn copy_within(size: Option<usize>, limit: usize, copy: impl FnOnce() -> Option<
     copy().filter(|data| data.len() <= limit)
 }
 
+/// The records of an enhanced metafile, which the Windows clipboard holds as a handle
+/// (`CF_ENHMETAFILE`) whose records `GetEnhMetaFileBits` copies: `bits` called without a buffer
+/// gives their size, and with a buffer copies them and gives how many bytes it copied (0 when it
+/// failed). Nothing is copied when the size is 0 or more than `limit` bytes ([`copy_within`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn enhmetafile_bits(mut bits: impl FnMut(Option<&mut [u8]>) -> u32, limit: usize) -> Option<Vec<u8>> {
+    let size = usize::try_from(bits(None)).ok();
+    copy_within(size, limit, || {
+        let mut data = vec![0; size?];
+        let copied = usize::try_from(bits(Some(&mut data))).ok()?;
+        (copied > 0 && copied <= data.len()).then(|| {
+            data.truncate(copied);
+            data
+        })
+    })
+}
+
 /// The most bytes of UTF-8 that `utf16` bytes of UTF-16 text come to: a code unit (2 bytes) is at
 /// most 3 bytes of UTF-8, and a surrogate pair (4 bytes) is 4.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -428,10 +448,12 @@ mod win {
 
     use std::path::PathBuf;
 
+    use windows::Win32::Graphics::Gdi::{GetEnhMetaFileBits, HENHMETAFILE};
+
     use super::{
-        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG, SVG,
-        TEXT, copied_file, copy_within, decode_png, dib_image, drop_files_within, png_flavour, read_flavor, read_image_flavor, read_later_flavor,
-        utf8_most, windows_formats,
+        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG,
+        SVG, TEXT, copied_file, copy_within, decode_png, dib_image, drop_files_within, enhmetafile_bits, png_flavour, read_flavor, read_image_flavor,
+        read_later_flavor, utf8_most, windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
@@ -533,6 +555,7 @@ mod win {
                 || mimes.iter().any(|m| match *m {
                     TEXT => raw::is_format_avail(formats::CF_UNICODETEXT),
                     BITMAP => DIBS.into_iter().chain(formats_of(PNG)).any(raw::is_format_avail),
+                    EMF => raw::is_format_avail(formats::CF_ENHMETAFILE),
                     m => formats_of(m).any(raw::is_format_avail),
                 })
         }
@@ -571,6 +594,19 @@ mod win {
         formats_of(mime).filter(|id| raw::is_format_avail(*id)).find_map(|id| copy_registered(id, MAX_BYTES).filter(|data| !data.is_empty()))
     }
 
+    /// The enhanced metafile the clipboard holds, while it is open, as the bytes of an EMF file; at
+    /// most [`MAX_BYTES`] of them ([`enhmetafile_bits`]).
+    #[allow(unsafe_code)]
+    fn read_enhmetafile() -> Option<Vec<u8>> {
+        if !raw::is_format_avail(formats::CF_ENHMETAFILE) {
+            return None;
+        }
+        let emf = HENHMETAFILE(raw::get_clipboard_data(formats::CF_ENHMETAFILE).ok()?.as_ptr());
+        // SAFETY: `emf` is the clipboard's metafile handle, which stays valid while the clipboard is
+        // open; the call writes at most the length of the buffer it is given.
+        enhmetafile_bits(|buffer| unsafe { GetEnhMetaFileBits(emf, buffer) }, MAX_BYTES)
+    }
+
     /// A device-independent bitmap as a PNG flavour.
     fn dib_png(dib: &[u8]) -> Option<Flavour> {
         png_flavour(&dib_image(dib)?)
@@ -607,6 +643,7 @@ mod win {
                 })?;
                 (TEXT, text)
             }
+            EMF => (EMF, read_enhmetafile()?),
             m => (m, read_registered(m)?),
         };
         // Memory blocks can be longer than the data: SVG text ends at its first NUL.
@@ -3543,6 +3580,48 @@ mod tests {
         std::fs::write(&eps, "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n0 0 10 10 rectfill\n").unwrap();
         assert_eq!(copied_file(vec![eps.clone()], &PASTE_ORDER).map(|f| f.mime), Some(EPS));
         assert!(copied_file(vec![eps], &[BITMAP, TEXT]).is_none());
+    }
+
+    /// A DXF drawing or an HP-GL plot file copied in a file manager pastes as vector art.
+    #[test]
+    fn a_copied_cad_file_pastes() {
+        use vectorcraft_engine::cmd::clipboard::{DXF, HPGL};
+        let d = dir("cad");
+        let (dxf, plot) = (d.path().join("plan.dxf"), d.path().join("part.plt"));
+        std::fs::write(&dxf, "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n").unwrap();
+        std::fs::write(&plot, "IN;SP1;PA0,0;PD1016,0;PU;").unwrap();
+        assert_eq!(copied_file(vec![dxf.clone()], &PASTE_ORDER).map(|f| f.mime), Some(DXF));
+        assert_eq!(copied_file(vec![plot.clone()], &PASTE_ORDER).map(|f| f.mime), Some(HPGL));
+        assert!(copied_file(vec![dxf, plot], &[BITMAP, TEXT]).is_none());
+    }
+
+    /// The enhanced metafile the Windows clipboard holds is copied whole, into a buffer of the size
+    /// it gives; one of no records or of more than the limit is not copied, and a failed copy gives
+    /// nothing.
+    #[test]
+    fn an_enhanced_metafile_is_copied_within_the_limit() {
+        let records: Vec<u8> = (0..40).collect();
+        let read = |records: &[u8], fails: bool, limit: usize| {
+            let mut copies = 0;
+            let got = enhmetafile_bits(
+                |buffer| match buffer {
+                    None => records.len() as u32,
+                    Some(_) if fails => 0,
+                    Some(buffer) => {
+                        copies += 1;
+                        assert_eq!(buffer.len(), records.len());
+                        buffer.copy_from_slice(records);
+                        records.len() as u32
+                    }
+                },
+                limit,
+            );
+            (got, copies)
+        };
+        assert_eq!(read(&records, false, 40), (Some(records.clone()), 1));
+        assert_eq!(read(&records, false, 39), (None, 0));
+        assert_eq!(read(&[], false, 40), (None, 0));
+        assert_eq!(read(&records, true, 40), (None, 0));
     }
 
     #[test]

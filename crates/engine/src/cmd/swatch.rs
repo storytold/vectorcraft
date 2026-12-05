@@ -977,6 +977,13 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(relinked)
     })?;
     relink.defaults(s)?;
+    if to != name && !s.previewing {
+        let uid = s.doc()?.uid;
+        if s.swatch_renames.len() == crate::MAX_SWATCH_RENAMES {
+            s.swatch_renames.remove(0);
+        }
+        s.swatch_renames.push((uid, name, to.clone()));
+    }
     Ok(json!({"name": to, "relinked": relinked}))
 }
 

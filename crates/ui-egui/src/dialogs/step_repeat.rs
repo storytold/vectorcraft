@@ -144,8 +144,13 @@ fn try_open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let lengths = LengthUnits::new(UnitKind::Points, super::rearrange_artboards::length_kind(app.session.general_unit()), 72.0);
     let lengths = crate::fields::bare_points(lengths, app.session.prefs.numbers_without_units_are_points);
     let cuts = cut_options(app);
+    let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::command(&ctx, CMD, fields(), move |fields| {
-        ParamDialog::command(CMD, tl!("Step and Repeat"), rows(lengths, cuts.clone())).previews(true).values(Bind::bound(fields))
+        let dialog = ParamDialog::command(CMD, tl!("Step and Repeat"), rows(lengths, cuts.clone())).previews(true).values(Bind::bound(fields));
+        match canvas {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        }
     });
     let ok = |app: &mut VectorcraftApp, result: &ParamResult| {
         let mut open = app.object_dialogs.step.take().ok_or("the dialog is closed")?;

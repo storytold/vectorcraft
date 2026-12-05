@@ -483,7 +483,7 @@ shown_when = [
     "The Smooth tool, and the Pencil or Blob Brush where Alt gives the Smooth tool, when no path is selected that the Smooth tool can act on: a drag changes nothing.",
 ]
 hotspot = "The centre."
-designer = false
+look = "A ring crossed by a diagonal bar."
 
 [[cursor]]
 id = "Busy"

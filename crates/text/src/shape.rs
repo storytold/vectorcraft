@@ -1382,11 +1382,11 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         && ligatures_suppressed_by(*tracking) == ligatures_suppressed_by(b.tracking)
 }
 
-/// The characters of a grapheme cluster that need a glyph of their own, in the numeral system
+/// The characters of the text that need a glyph of their own, in the numeral system
 /// `digits`: not what the layout handles itself (tab, line and paragraph breaks), joiners or
 /// variation selectors.
-fn drawn_chars(cluster: &str, digits: Digits) -> impl Iterator<Item = char> + '_ {
-    craft::font_catalog::drawable_characters(cluster, move |c| digits.map(c))
+pub fn drawn_chars(text: &str, digits: Digits) -> impl Iterator<Item = char> + '_ {
+    craft::font_catalog::drawable_characters(text, move |c| digits.map(c))
 }
 
 /// Does the face with charmap `map` have a glyph for `c` (any face does when it has no charmap)?
