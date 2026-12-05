@@ -1002,6 +1002,59 @@ fn edit_artboards_scales_the_art_with_scale_artwork_with_artboard() {
     assert_eq!((b.x0, b.y0, b.width(), b.height()), (10.0, 40.0, 20.0, 80.0));
 }
 
+#[test]
+fn focused_opacity_keeps_stepping_after_each_stored_percent() {
+    use craft::ui::contract::Role;
+
+    for (name, draw) in [("Properties", show as fn(&mut VectorcraftApp, &mut egui::Ui)), ("Transparency", crate::panels::transparency::show)] {
+        let mut app = new_app();
+        let id = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+        let target = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("object.setProps", json!({"opacity": 50})).unwrap();
+        let bounds = app.session.active().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap();
+        let mut panel = Panel::new(app, draw);
+        panel.room(egui::vec2(400.0, 2400.0)).frame();
+        panel.click_role("Opacity", Role::SPIN_BUTTON);
+        let assert_opacity = |panel: &Panel, percent: f64| {
+            let app = panel.app();
+            let node = app.session.active().unwrap().doc.node(target).unwrap();
+            assert_eq!(node.opacity, (percent / 100.0) as f32, "{name}: expected {percent}%");
+            assert_eq!(node.geometric_bounds(), Some(bounds), "{name}: arrows do not move the object");
+        };
+        for (key, modifiers, expected) in [
+            (Key::ArrowUp, Modifiers::NONE, 51.0),
+            (Key::ArrowUp, Modifiers::NONE, 52.0),
+            (Key::ArrowUp, Modifiers::NONE, 53.0),
+            (Key::ArrowDown, Modifiers::NONE, 52.0),
+            (Key::ArrowDown, Modifiers::NONE, 51.0),
+            (Key::ArrowUp, Modifiers::SHIFT, 60.0),
+            (Key::ArrowUp, Modifiers::SHIFT, 70.0),
+            (Key::ArrowDown, Modifiers::SHIFT, 60.0),
+            (Key::ArrowDown, Modifiers::SHIFT, 50.0),
+        ] {
+            panel.key(key, modifiers);
+            assert_opacity(&panel, expected);
+        }
+
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_opacity(&panel, 60.0);
+
+        // Off-grid values still take the next grid step, and the original bounds still apply.
+        for (start, key, expected) in [(49.75, Key::ArrowUp, 50.0), (99.75, Key::ArrowUp, 100.0), (0.25, Key::ArrowDown, 0.0)] {
+            panel.app().run("object.setProps", json!({"opacity": start})).unwrap();
+            panel.frame();
+            panel.click_role("Opacity", Role::SPIN_BUTTON);
+            panel.key(key, Modifiers::NONE);
+            assert_opacity(&panel, expected);
+            if expected == 0.0 || expected == 100.0 {
+                panel.key(key, Modifiers::NONE);
+                assert_opacity(&panel, expected);
+            }
+        }
+    }
+}
+
 /// An unfinished Opacity expression belongs to the object it was typed for: after another object with the same
 /// opacity is selected, the field shows that object's value, and further typing starts a new value instead of
 /// finishing the old expression.

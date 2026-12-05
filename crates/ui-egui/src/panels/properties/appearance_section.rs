@@ -42,7 +42,7 @@ fn panel_button<'a>(icon: &'static str, panel: &str, label: &'static str) -> Ico
 /// The Opacity field, and the icon that shows the Transparency panel.
 fn opacity_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     Row::new().labels(LabelScheme::Inspector).show(ui, |ui, _| {
-        let shown = Some(n.opacity as f64 * 100.0);
+        let shown = Some(panels::opacity_percent(n.opacity));
         let target = panels::selection_target(app);
         let out = Field::new(tl!("Opacity"))
             .sizing(Sizing::Content)

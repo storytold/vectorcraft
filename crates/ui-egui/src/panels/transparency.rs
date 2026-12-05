@@ -239,9 +239,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let item = (!editing && !symbol_part).then(|| app.session.appearance_item()).flatten().and_then(|_| current_transparency(app));
     let object = object_controls(app, editing);
     let (op, blend) = match item {
-        Some((o, b)) => (Some(o), Some(b)),
-        None if has => (info.opacity.map(|o| (o / 100.0) as f32), info.blend),
-        None => (Some(1.0), Some(vectorcraft_color::BlendMode::Normal)),
+        Some((o, b)) => (Some(super::opacity_percent(o)), Some(b)),
+        None if has => (info.opacity, info.blend),
+        None => (Some(100.0), Some(vectorcraft_color::BlendMode::Normal)),
     };
     let (mut shown_blend, blend_before) = (blend.map_or(Mixed::Mixed, Mixed::Same), blend.map_or(Mixed::Mixed, Mixed::Same));
     let entries = blend_entries();
@@ -253,7 +253,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             .layout(FieldLayout::Line)
             .sizing(Sizing::Content)
             .show(ui, |ui, _| {
-                NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
+                NumberField::new(tl!("Opacity"), Bind::given(op))
                     .unit_kind(UnitKind::Percent)
                     .range(0.0..=100.0)
                     .popup_slider(0.0..=100.0)
