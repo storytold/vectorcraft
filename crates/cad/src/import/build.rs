@@ -8,12 +8,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use kurbo::BezPath;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Dash, Document, LAYER_COLORS, LayerColor, LineCap, Node, NodeKind, Symbol, TextObject};
 use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect};
 
 use super::ImportOptions;
-use super::entity::{Alpha, Col, Converter, Geom, InsertItem, Item, Lw, Props, Span, TextItem};
+use super::entity::{Alpha, Col, Converter, Geom, InsertItem, Item, Lw, Props, Shade, Span, TextItem};
+use super::hatch::{Grad, Second};
 use super::reader::{Drawing, LayoutDef};
 use crate::{CAP_HEIGHT, MAX_NEST};
 
@@ -46,6 +47,19 @@ const TOO_MANY_POINTS: &str = "the drawing has more than 4,000,000 path points: 
 const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to place: the rest are left out";
 const TOO_MANY_DASHES: &str = "the drawing has more dashed lines than can be kept: the rest are drawn solid";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names: the rest are left out";
+
+/// How a path paints.
+#[derive(Clone, Copy)]
+enum Look<'g> {
+    /// Stroked at its width or lineweight, in its linetype.
+    Line,
+    /// Filled with its color.
+    Fill,
+    /// Filled with a gradient hatch's gradient.
+    Gradient(&'g Grad),
+    /// Pattern hatch lines: stroked without the linetype; `dots` take round caps.
+    Pattern { dots: bool },
+}
 
 /// What a block's art takes from the insert that places it: its colour, lineweight, linetype
 /// and opacity where the art says "by block", and its layer for art on layer 0.
@@ -291,7 +305,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// An item's bounds in world coordinates (type: an estimate from its height and length).
     fn item_bounds(&mut self, it: &Item, depth: u32) -> Option<Rect> {
         match &it.geom {
-            Geom::Path { bp, .. } => super::curve::bounds(bp),
+            Geom::Path { bp, .. } | Geom::Shaded { bp, .. } => super::curve::bounds(bp),
             Geom::Text(t) => {
                 let lines = t.text.lines().count().max(1) as f64;
                 let longest = t.text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f64;
@@ -333,6 +347,10 @@ impl<'d, 'a> Build<'d, 'a> {
             let on_zero = p.layer == "0";
             s |= p.color == Col::ByBlock || p.lineweight == Lw::ByBlock || p.linetype == "BYBLOCK" || p.alpha == Alpha::ByBlock;
             s |= on_zero && (p.color == Col::ByLayer || p.lineweight == Lw::ByLayer || p.linetype == "BYLAYER");
+            if let Geom::Shaded { shade: Shade::Gradient(g), .. } = &it.geom {
+                let inherited = |c| c == Col::ByBlock || (on_zero && c == Col::ByLayer);
+                s |= inherited(g.first) || matches!(g.second, Second::Col(c) if inherited(c));
+            }
             if let Geom::Insert(ins) = &it.geom {
                 s |= !ins.attribs.is_empty() || self.is_sensitive(&ins.block, depth + 1);
             }
@@ -389,6 +407,23 @@ impl<'d, 'a> Build<'d, 'a> {
             Alpha::ByBlock => inh.alpha.map_or(1.0, |a| f32::from(a) / 255.0),
             Alpha::ByLayer => 1.0,
         }
+    }
+
+    /// Gradient `g` as paint, placed by `map`; its colors resolved as the hatch's own would be.
+    fn gradient(&self, g: &Grad, p: &Props, map: Affine, inh: &Inherit) -> Paint {
+        let rgb = |c: Col| self.rgb(&Props { color: c, ..p.clone() }, inh);
+        let first = rgb(g.first);
+        let second = match g.second {
+            Second::Col(c) => rgb(c),
+            Second::Tint(t) => Grad::tinted(first, t),
+        };
+        let stops = g.stops.iter().map(|(at, two)| GradientStop::new(*at, rgb_color(if *two { second } else { first }))).collect();
+        let mut geom = g.geom;
+        geom.transform(map, g.kind);
+        let mut paint = GradientPaint::new(Gradient::new(g.kind, stops));
+        paint.angle = geom.angle_deg();
+        paint.geom = Some(geom);
+        Paint::Gradient(Box::new(paint))
     }
 
     /// What a block placed by an insert with `p` inherits.
@@ -479,7 +514,9 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         let mut node = match &it.geom {
-            Geom::Path { bp, fill, width } => self.path(bp, *fill, *width, &it.props, map, inh)?,
+            Geom::Path { bp, fill, width } => self.path(bp, if *fill { Look::Fill } else { Look::Line }, *width, &it.props, map, inh)?,
+            Geom::Shaded { bp, shade: Shade::Gradient(g) } => self.path(bp, Look::Gradient(g), 0.0, &it.props, map, inh)?,
+            Geom::Shaded { bp, shade: Shade::Pattern { dots } } => self.path(bp, Look::Pattern { dots: *dots }, 0.0, &it.props, map, inh)?,
             Geom::Text(t) => self.text(t, &it.props, map, inh)?,
             Geom::Insert(ins) => return self.insert(ins, &it.props, map, inh, depth),
         };
@@ -488,7 +525,10 @@ impl<'d, 'a> Build<'d, 'a> {
         Some(node)
     }
 
-    fn path(&mut self, bp: &BezPath, fill: bool, width: f64, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
+    /// A path painted as `look` says; `width`: a line's width in drawing units (0: the
+    /// lineweight).
+    fn path(&mut self, bp: &BezPath, look: Look<'_>, width: f64, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
+        let fill = matches!(look, Look::Fill | Look::Gradient(_));
         let n = bp.elements().len();
         if self.elements.saturating_add(n) > MAX_ELEMENTS {
             self.warn(TOO_MANY_POINTS);
@@ -498,7 +538,14 @@ impl<'d, 'a> Build<'d, 'a> {
         let mut bp = bp.clone();
         bp.apply_affine(map);
         super::curve::bounds(&bp)?;
-        let paint = Paint::solid(rgb_color(self.rgb(p, inh)));
+        let paint = match look {
+            Look::Gradient(g) => self.gradient(g, p, map, inh),
+            _ => Paint::solid(rgb_color(self.rgb(p, inh))),
+        };
+        let pattern = match look {
+            Look::Pattern { dots } => Some(dots),
+            _ => None,
+        };
         let scale = map.determinant().abs().sqrt();
         let path = PathData::from_bezpath(&bp);
         // A compound path's loops each keep a copy of its appearance, beside its own.
@@ -515,7 +562,14 @@ impl<'d, 'a> Build<'d, 'a> {
                 f64::from(lw) / 100.0 * PT_PER_MM * self.lw_scale
             };
             let mut ap = Appearance::basic(Paint::None, paint, w);
-            if let Some(AppearanceItem::Stroke(s)) = ap.items.last_mut()
+            // Pattern lines carry their own dashes; dots of no length show with round caps.
+            if let Some(dots) = pattern {
+                if let Some(AppearanceItem::Stroke(s)) = ap.items.last_mut()
+                    && dots
+                {
+                    s.cap = LineCap::Round;
+                }
+            } else if let Some(AppearanceItem::Stroke(s)) = ap.items.last_mut()
                 && let Some((dash, dots)) = self.dash(&self.linetype(p, inh), p, scale)
             {
                 match dash.pattern.len().checked_mul(copies).and_then(|v| self.dash_values.checked_add(v)).filter(|n| *n <= MAX_DASH_VALUES) {

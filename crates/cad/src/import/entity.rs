@@ -10,6 +10,7 @@ use vectorcraft_geom::{Affine, Point, Vec2};
 use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
 
 use super::curve::{self, Vertex};
+use super::hatch::{self, Grad, NoPattern};
 use super::reader::{aci_paper, point};
 
 /// How far below the baseline the lowest descender reaches, as a fraction of the cap height.
@@ -155,8 +156,23 @@ pub(crate) enum Geom {
         fill: bool,
         width: f64,
     },
+    /// A hatch filled with a gradient, or a pattern hatch's lines (`bp`, world coordinates).
+    Shaded {
+        bp: BezPath,
+        shade: Shade,
+    },
     Text(TextItem),
     Insert(InsertItem),
+}
+
+/// How a [`Geom::Shaded`] path paints.
+#[derive(Clone, Debug)]
+pub(crate) enum Shade {
+    /// The area filled with a gradient.
+    Gradient(Box<Grad>),
+    /// Pattern lines, stroked at the lineweight without a linetype; `dots`: some pieces have no
+    /// length and need round caps to show.
+    Pattern { dots: bool },
 }
 
 /// An entity as art: its geometry and its properties.
@@ -174,10 +190,14 @@ pub(crate) struct Converter {
     pub warnings: Vec<String>,
     /// Array insert copies made so far, against [`MAX_TOTAL_CELLS`].
     cells: i64,
+    /// The pattern budget shared by entity sections and blocks.
+    patterns: hatch::Budget,
 }
 
-const PATTERN_HATCH: &str = "pattern hatches come in as their boundaries";
-const GRADIENT_HATCH: &str = "gradient hatches are filled with their first colour";
+const PATTERN_HATCH: &str = "pattern hatches without usable pattern lines come in as their boundaries";
+const DENSE_PATTERN: &str = "pattern hatches of more than 20,000 dashes come in as their boundaries";
+const MANY_PATTERNS: &str = "the drawing's pattern hatches have more than 2,000,000 dashes in all: the rest come in as their boundaries";
+const MUCH_PATTERN_WORK: &str = "the drawing's pattern hatches take too much work to clip: the rest come in as their boundaries";
 const MESH_VERTICES: &str = "polygon meshes and polyface mesh faces whose vertices are missing are left out";
 const BIG_ARRAY: &str = "array inserts are limited to 10,000 copies each";
 const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all";
@@ -247,7 +267,7 @@ impl Converter {
                 face(&mut bp, &corners);
                 (!bp.elements().is_empty()).then_some(bp).and_then(path)
             }
-            model::EntityKind::Hatch(h) => self.hatch(h, ocs),
+            model::EntityKind::Hatch(h) => self.hatch(h, ocs, Props::read(&m.common).color),
             model::EntityKind::Text(t) => text(t, &g, false, ocs).map(Geom::Text),
             model::EntityKind::MText(t) => mtext(t, e.tags).map(Geom::Text),
             model::EntityKind::Insert(ins) => self.insert(ins, &e.followers, ocs),
@@ -378,7 +398,8 @@ impl Converter {
         out
     }
 
-    fn hatch(&mut self, h: &model::Hatch, ocs: Affine) -> Option<Geom> {
+    /// A hatch's art; `own`: its color, which a gradient without color records takes.
+    fn hatch(&mut self, h: &model::Hatch, ocs: Affine, own: Col) -> Option<Geom> {
         let mut bp = BezPath::new();
         for l in &h.loops {
             let Some(path) = boundary(&l.path) else { break };
@@ -387,14 +408,38 @@ impl Converter {
         if bp.elements().is_empty() {
             return None;
         }
-        let bp = transformed(bp, ocs);
-        if h.gradient.is_some() {
-            self.warn(GRADIENT_HATCH);
-        } else if !h.solid {
-            self.warn(PATTERN_HATCH);
-            return Some(Geom::Path { bp, fill: false, width: 0.0 });
+        if let Some(g) = &h.gradient {
+            let shade = hatch::gradient(g, &bp, ocs, own).map(|g| Shade::Gradient(Box::new(g)));
+            let bp = transformed(bp, ocs);
+            return Some(match shade {
+                Some(shade) => Geom::Shaded { bp, shade },
+                None => Geom::Path { bp, fill: true, width: 0.0 },
+            });
         }
-        Some(Geom::Path { bp, fill: true, width: 0.0 })
+        if h.solid {
+            return Some(Geom::Path { bp: transformed(bp, ocs), fill: true, width: 0.0 });
+        }
+        // The pattern lines are in the hatch's plane, as its boundary is.
+        let doubled;
+        let lines = if h.pattern_type == 0 && h.double && h.pattern_lines.len() == 1 {
+            doubled = hatch::doubled(&h.pattern_lines);
+            &doubled
+        } else {
+            &h.pattern_lines
+        };
+        match hatch::pattern(lines, &bp, &mut self.patterns) {
+            Ok((lines, _)) if lines.elements().is_empty() => None,
+            Ok((lines, dots)) => Some(Geom::Shaded { bp: transformed(lines, ocs), shade: Shade::Pattern { dots } }),
+            Err(why) => {
+                self.warn(match why {
+                    NoPattern::Undefined => PATTERN_HATCH,
+                    NoPattern::TooDense => DENSE_PATTERN,
+                    NoPattern::DrawingPieces => MANY_PATTERNS,
+                    NoPattern::DrawingWork => MUCH_PATTERN_WORK,
+                });
+                Some(Geom::Path { bp: transformed(bp, ocs), fill: false, width: 0.0 })
+            }
+        }
     }
 }
 
@@ -405,6 +450,10 @@ fn in_range(g: &Geom) -> bool {
     match g {
         Geom::Path { bp, width, .. } => {
             curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1))) && *width <= MAX_COORD
+        }
+        Geom::Shaded { bp, shade } => {
+            let far = matches!(shade, Shade::Gradient(g) if !near(g.geom.start) || !near(g.geom.end) || !g.geom.aspect.is_finite());
+            !far && curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1)))
         }
         Geom::Text(t) => origin(&t.xf) && t.height <= MAX_COORD,
         Geom::Insert(i) => i.cells.iter().all(|m| origin(m) && m.as_coeffs().iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)),

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use kurbo::ParamCurve;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Justify, Node, NodeKind, TextObject, Unit};
+use vectorcraft_doc::{Appearance, Document, Justify, LineCap, Node, NodeKind, TextObject, Unit};
 use vectorcraft_geom::{Affine, FillRule, Point, Rect, shapes};
 
 use super::*;
@@ -503,6 +503,175 @@ fn solid_hatches_fill_and_pattern_hatches_outline() {
     let [square] = &leaves(&doc)[..] else { panic!() };
     assert_eq!(bounds(square).area(), 100.0);
     assert!(square.appearance.fill().is_some_and(|f| !f.paint.is_none()));
+}
+
+/// [`hatch`]'s square with a round hole, as a pattern hatch of level lines 10 apart through
+/// y 5, 15 … 95, in linetype `linetype`, with `dashes` (79 and 49 groups).
+fn pattern_hatch(linetype: &'static str, dashes: &[(i32, &'static str)]) -> Vec<(i32, &'static str)> {
+    let mut e = hatch("0");
+    e.insert(1, (6, linetype));
+    let seeds = e.iter().position(|p| *p == (98, "0")).unwrap();
+    let mut lines = vec![(78, "1"), (53, "0"), (43, "0"), (44, "5"), (45, "0"), (46, "10")];
+    lines.extend_from_slice(if dashes.is_empty() { &[(79, "0")] } else { dashes });
+    e.splice(seeds..seeds, lines);
+    e
+}
+
+#[test]
+fn pattern_hatches_draw_their_lines_inside_the_boundary() {
+    // A dashed linetype on the hatch: its pattern lines stay solid, as the pattern defines them.
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    let r = open(&drawing(&[], &tables, &[], &pattern_hatch("DASHED", &[])), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [lines] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &lines.kind else { panic!("{:?}", lines.kind) };
+    // Ten lines; the four that cross the hole (y 35 to 65) are cut in two.
+    assert_eq!(children.len(), 14);
+    assert_eq!(stroke_rgb(lines), [255, 0, 0, 255]);
+    assert!(lines.appearance.fill().is_none_or(|f| f.paint.is_none()), "the lines are not filled");
+    assert!(lines.appearance.stroke().is_some_and(|s| s.dash.is_none()), "no linetype dashes on pattern lines");
+    let h = height(&r.document);
+    for c in children {
+        let pts = path_points(c);
+        let (a, b) = (pts[0], *pts.last().unwrap());
+        let y = h - a.y;
+        assert!((a.y - b.y).abs() < 1e-9 && (y - 5.0).rem_euclid(10.0) < 1e-9, "level lines through y 5, 15 …: {a:?} {b:?}");
+        assert!(a.x.min(b.x) >= -1e-9 && a.x.max(b.x) <= 100.0 + 1e-9, "inside the square: {a:?} {b:?}");
+        let mid = Point::new((a.x + b.x) / 2.0, y);
+        assert!(mid.distance(Point::new(50.0, 50.0)) > 20.0, "outside the hole: {a:?} {b:?}");
+    }
+    assert!(lines.appearance.stroke().is_some_and(|s| s.cap != LineCap::Round));
+    // A pattern of dots (no length) shows them with round caps.
+    let r = open(&entities(&pattern_hatch("CONTINUOUS", &[(79, "2"), (49, "0"), (49, "-5")])), &points());
+    let [dots] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    assert!(dots.appearance.stroke().is_some_and(|s| s.cap == LineCap::Round), "{:?}", r.warnings);
+    // Without its pattern lines a pattern hatch still comes in as its boundary, with a note.
+    let r = open(&entities(&hatch("0")), &points());
+    assert!(r.warnings.iter().any(|w| w.contains("without usable pattern lines")), "{:?}", r.warnings);
+}
+
+#[test]
+fn user_defined_double_hatches_draw_level_and_vertical_lines() {
+    for double in ["1", "0"] {
+        let mut e = pattern_hatch("CONTINUOUS", &[]);
+        let kind = e.iter().position(|p| *p == (76, "1")).unwrap();
+        e[kind] = (76, "0");
+        e.insert(kind + 1, (77, double));
+        let r = open(&entities(&e), &points());
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let [lines] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+        let NodeKind::Compound { children, .. } = &lines.kind else { panic!("{:?}", lines.kind) };
+        let (mut level, mut vertical) = (0, 0);
+        for c in children {
+            let pts = path_points(c);
+            let (a, b) = (pts[0], *pts.last().unwrap());
+            if (a.y - b.y).abs() < 1e-9 && (a.x - b.x).abs() > 1e-9 {
+                level += 1;
+            } else if (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() > 1e-9 {
+                vertical += 1;
+            } else {
+                panic!("level or vertical piece: {a:?} {b:?}");
+            }
+        }
+        assert!(level > 0, "level pieces with double = {double}");
+        assert_eq!(vertical > 0, double == "1", "vertical pieces with double = {double}");
+    }
+}
+
+#[test]
+fn pattern_hatches_share_the_drawings_budget() {
+    // Keep the fixture's square alone so every fallback is one closed path.
+    let mut hatch = pattern_hatch("CONTINUOUS", &[]);
+    let hole = hatch.iter().position(|p| *p == (92, "0")).unwrap();
+    let end = hatch.iter().position(|p| p.0 == 75).unwrap();
+    hatch.drain(hole..end);
+    *hatch.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "1");
+    let limit = super::hatch::MAX_TOTAL_PIECES;
+    let count = limit / 10 + 5;
+    let e = hatch.repeat(count);
+    let r = open(&entities(&e), &points());
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings[0].contains("2,000,000 dashes in all"), "{:?}", r.warnings);
+    let art = r.document.layers[0].children().unwrap();
+    assert_eq!(art.len(), count, "each hatch keeps its place");
+    let mut pieces = 0;
+    let mut boundaries = 0;
+    for n in art {
+        if let NodeKind::Compound { children, .. } = &n.kind {
+            assert_eq!(boundaries, 0, "all hatches after exhaustion keep their boundaries");
+            pieces += children.len();
+            assert!(children.iter().all(|c| c.path_data().is_some_and(|p| p.subpaths.iter().all(|s| !s.closed))));
+        } else {
+            let path = n.path_data().unwrap();
+            assert_eq!(path.subpaths.len(), 1);
+            assert!(path.subpaths[0].closed);
+            boundaries += 1;
+        }
+    }
+    assert!(pieces > 0 && pieces <= limit, "{pieces} pieces against {limit}");
+    assert!(boundaries >= 5, "hatches past the budget keep their boundaries");
+}
+
+/// [`hatch`]'s square with a round hole, filled with gradient `name` at `angle` (radians) from
+/// a true color (red) to color 5 (blue), or from red alone with `tint`.
+fn gradient_hatch(name: &'static str, angle: &'static str, tint: Option<&'static str>) -> Vec<(i32, &'static str)> {
+    let mut e = hatch("1");
+    e.extend([(450, "1"), (451, "0"), (452, if tint.is_some() { "1" } else { "0" }), (453, "2"), (460, angle), (461, "0")]);
+    e.extend([(462, tint.unwrap_or("0")), (463, "0"), (63, "1"), (421, "16711680"), (463, "1"), (63, "5"), (470, name)]);
+    e
+}
+
+fn gradient_of(n: &Node) -> vectorcraft_color::GradientPaint {
+    match n.appearance.fill().map(|f| &f.paint) {
+        Some(Paint::Gradient(g)) => (**g).clone(),
+        other => panic!("not a gradient: {other:?}"),
+    }
+}
+
+#[test]
+fn gradient_hatches_keep_their_gradient() {
+    let r = open(&entities(&gradient_hatch("LINEAR", "0", None)), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let g = gradient_of(area);
+    let colors: Vec<[u8; 4]> = g.gradient.stops.iter().map(|s| s.color.to_rgba8(1.0)).collect();
+    assert_eq!(g.gradient.kind, vectorcraft_color::GradientKind::Linear);
+    assert_eq!(colors, [[255, 0, 0, 255], [0, 0, 255, 255]], "the true color, then color 5");
+    // Level, across the square from left to right through its middle.
+    let (h, geom) = (height(&r.document), g.geom.unwrap());
+    assert!(geom.start.distance(Point::new(0.0, h - 50.0)) < 1e-9 && geom.end.distance(Point::new(100.0, h - 50.0)) < 1e-9, "{geom:?}");
+    // A quarter turn runs it up the square: from the bottom (larger y in the document) to the top.
+    let r = open(&entities(&gradient_hatch("LINEAR", "1.5707963267948966", None)), &points());
+    let geom = gradient_of(&r.document.layers[0].children().unwrap()[0]).geom.unwrap();
+    assert!(geom.start.distance(Point::new(50.0, h)) < 1e-6 && geom.end.distance(Point::new(50.0, h - 100.0)) < 1e-6, "{geom:?}");
+    // A one-color sphere tinted to white: white in the center, red at the edge.
+    let r = open(&entities(&gradient_hatch("SPHERICAL", "0", Some("1"))), &points());
+    let g = gradient_of(&r.document.layers[0].children().unwrap()[0]);
+    let colors: Vec<[u8; 4]> = g.gradient.stops.iter().map(|s| s.color.to_rgba8(1.0)).collect();
+    assert_eq!((g.gradient.kind, colors), (vectorcraft_color::GradientKind::Radial, vec![[255; 4], [255, 0, 0, 255]]));
+    assert!(g.geom.unwrap().start.distance(Point::new(50.0, h - 50.0)) < 1e-9);
+}
+
+#[test]
+fn block_gradient_stops_keep_the_inserts_color() {
+    for (color, layer) in [("0", "Doors"), ("256", "0")] {
+        for (second, tint) in [(false, None), (true, None), (false, Some("1"))] {
+            let mut hatch = gradient_hatch("LINEAR", "0", tint);
+            // The hatch's explicit color and other properties do not need insert inheritance.
+            hatch.splice(1..1, [(8, layer), (6, "CONTINUOUS"), (370, "25")]);
+            hatch.retain(|p| p.0 != 421);
+            let stop = hatch.iter_mut().filter(|p| p.0 == 63).nth(usize::from(second)).unwrap();
+            *stop = (63, color);
+            let inserts = [(0, "INSERT"), (8, "Doors"), (2, "Door"), (62, "3"), (10, "0"), (20, "0")];
+            let r = open(&with_door(&hatch, &inserts), &points());
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+            let [symbol] = &r.document.symbols[..] else { panic!("one symbol") };
+            let g = gradient_of(&symbol.art);
+            let stop = &g.gradient.stops[usize::from(second)];
+            let expected = if color == "0" { [0, 255, 0, 255] } else { [0, 0, 255, 255] };
+            assert_eq!(stop.color.to_rgba8(1.0), expected, "color {color}, second {second}, tint {tint:?}");
+        }
+    }
 }
 
 #[test]
