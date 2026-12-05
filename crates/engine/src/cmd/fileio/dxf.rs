@@ -113,14 +113,16 @@ pub fn unsupported(id_or_ext: &str) -> Option<&'static Unsupported> {
     UNSUPPORTED.iter().find(|u| u.id == k || u.extensions.contains(&k.as_str()))
 }
 
-/// Formats VectorCraft opens but doesn't write, with what to export instead.
-const READ_ONLY_HINTS: &[(&str, &str)] = &[("dwg", "DWG files open but can't be written: export DXF instead, which CAD apps open")];
+/// Formats VectorCraft opens but doesn't write (by id or extension), with what to export instead.
+const READ_ONLY_HINTS: &[(&[&str], &str)] =
+    &[(&["dwg", "dws", "dwt"], "DWG files open but can't be written: export DXF instead, which CAD apps open")];
 
 /// What to write instead of the format an id or extension (any case, leading dot allowed) names,
-/// when that format can't be written: an unsupported format's hint, or a read-only one's (DWG).
+/// when that format can't be written: an unsupported format's hint, or a read-only one's (DWG,
+/// also a `.dws` or `.dwt` file).
 pub fn write_hint(id_or_ext: &str) -> Option<&'static str> {
     let k = id_or_ext.trim_start_matches('.').to_ascii_lowercase();
-    unsupported(&k).map(|u| u.hint).or_else(|| READ_ONLY_HINTS.iter().find(|(id, _)| *id == k).map(|(_, hint)| *hint))
+    unsupported(&k).map(|u| u.hint).or_else(|| READ_ONLY_HINTS.iter().find(|(ids, _)| ids.contains(&k.as_str())).map(|(_, hint)| *hint))
 }
 
 impl Unsupported {

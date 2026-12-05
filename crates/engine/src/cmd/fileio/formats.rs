@@ -159,7 +159,7 @@ const EMBED_ICC: FormatOption = FormatOption {
     name: "embedIcc",
     ty: "boolean",
     default: "true",
-    description: "embed the colour profile: sRGB (RGB), the working CMYK space (CMYK) or gray with sRGB's tone curve; PNG: mark the file as sRGB (an sRGB chunk)",
+    description: "embed the colour profile: sRGB (RGB), the working CMYK space (CMYK) or gray with sRGB's tone curve; PNG: mark the file as sRGB (an sRGB chunk); WebP: the sRGB profile in an ICCP chunk",
 };
 
 const IMAGE_MAP: FormatOption = FormatOption {
@@ -470,7 +470,22 @@ pub const FORMATS: &[Format] = &[
         read: true,
         write: true,
         raster: true,
-        options: &[ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, RECT, PPI, SCALE, WIDTH, HEIGHT, BACKGROUND, ANTI_ALIAS, LOSSLESS, WEBP_QUALITY],
+        options: &[
+            ARTBOARD,
+            ARTBOARDS,
+            RANGE,
+            USE_ARTBOARDS,
+            RECT,
+            PPI,
+            SCALE,
+            WIDTH,
+            HEIGHT,
+            BACKGROUND,
+            ANTI_ALIAS,
+            LOSSLESS,
+            WEBP_QUALITY,
+            EMBED_ICC,
+        ],
     },
     Format {
         id: "tiff",
@@ -562,9 +577,18 @@ pub const FORMATS: &[Format] = &[
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
     // DWG drawings, converted to DXF by craft-dwg (`vectorcraft_cad::dwg`) and read by the DXF
-    // reader with the DXF import options. Exports don't write them.
-    reader("dwg", "DWG", &["dwg"], "image/vnd.dwg", false),
+    // reader with the DXF import options; `.dws` drawing standards files are DWG drawings too.
+    // Exports don't write them.
+    reader("dwg", "DWG", &["dwg", "dws"], "image/vnd.dwg", false),
+    // `.dwt` drawing templates, DWG drawings read as `dwg` is; a template opens as a new untitled
+    // document. Exports don't write them.
+    reader("dwt", "DWG Template", &["dwt"], "image/vnd.dwg", false),
 ];
+
+/// Is `id` a format read as a DWG drawing: `dwg` (also `.dws` files) or a `dwt` template?
+pub fn reads_as_dwg(id: &str) -> bool {
+    matches!(id, "dwg" | "dwt")
+}
 
 /// Every extension `document.open` reads (the "All readable files" filter of open dialogs).
 pub const OPEN_EXTS: &[&str] = &[
@@ -626,6 +650,8 @@ pub const OPEN_EXTS: &[&str] = &[
     "cmx",
     "pcraft",
     "dwg",
+    "dws",
+    "dwt",
 ];
 
 /// Extensions in [`OPEN_EXTS`] the packaging declares no type for: Photoshop documents belong to
@@ -634,10 +660,10 @@ pub const OPEN_EXTS: &[&str] = &[
 /// PNG and BMP files (File › Open and Place still read them all). On Linux the desktop entry's EPS
 /// type (shared-mime-info's) also covers `.epsf`, so file managers offer VectorCraft for it.
 /// The packaging declares no type for HP-GL plot files, PICT pictures, layered raster `.pcraft`
-/// documents or DWG drawings either.
+/// documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either.
 pub const UNASSOCIATED_EXTS: &[&str] = &[
     "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx", "jp2", "j2k", "j2c", "jpc",
-    "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "pcraft", "dwg",
+    "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "pcraft", "dwg", "dws", "dwt",
 ];
 
 /// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
@@ -729,6 +755,8 @@ pub const PLACE_EXTS: &[&str] = &[
     "cmx",
     "pcraft",
     "dwg",
+    "dws",
+    "dwt",
     "txt",
     "rtf",
     "docx",
@@ -775,15 +803,15 @@ pub(crate) fn reads(f: &Format) -> bool {
 
 /// Whether format `f` reads in a build that decodes DWG drawings when `dwg`.
 fn reads_in(f: &Format, dwg: bool) -> bool {
-    f.read && (dwg || f.id != "dwg")
+    f.read && (dwg || !reads_as_dwg(f.id))
 }
 
-/// `exts` less `.dwg` in a build without a DWG decoder (`dwg` false).
+/// `exts` less `.dwg`, `.dws` and `.dwt` in a build without a DWG decoder (`dwg` false).
 fn listed_in(exts: &[&'static str], dwg: bool) -> Vec<&'static str> {
-    exts.iter().copied().filter(|e| dwg || *e != "dwg").collect()
+    exts.iter().copied().filter(|e| dwg || !matches!(*e, "dwg" | "dws" | "dwt")).collect()
 }
 
-/// The extensions File › Open reads as a document in this build: [`OPEN_EXTS`], less `.dwg` where
+/// The extensions File › Open reads as a document in this build: [`OPEN_EXTS`], less `.dwg`, `.dws` and `.dwt` where
 /// no DWG decoder is built in ([`vectorcraft_cad::dwg::DECODES`]).
 pub fn open_exts() -> &'static [&'static str] {
     static EXTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| listed_in(OPEN_EXTS, vectorcraft_cad::dwg::DECODES));
@@ -1192,13 +1220,16 @@ mod dwg_listing_tests {
         assert_eq!(listed_in(OPEN_EXTS, true), OPEN_EXTS);
         assert_eq!(listed_in(PLACE_EXTS, true), PLACE_EXTS);
         assert!(format_filters_in(true).any(|(_, exts)| exts.contains(&"dwg")));
-        // Without a decoder, nothing offers DWG drawings.
-        assert!(readable_format_in("dwg", false).is_none(), "DWG is not readable");
+        // Without a decoder, nothing offers DWG drawings, standards files or templates.
+        for e in ["dwg", "dws", "dwt"] {
+            assert!(readable_format_in(e, false).is_none(), ".{e} is not readable");
+            assert!(!listed_in(OPEN_EXTS, false).contains(&e), "File › Open does not list .{e}");
+            assert!(!listed_in(PLACE_EXTS, false).contains(&e), "File › Place does not list .{e}");
+            assert!(format_filters_in(false).all(|(_, exts)| !exts.contains(&e)), "no filter lists .{e}");
+        }
         assert!(readable_format_in("dxf", false).is_some(), "DXF still is");
-        assert!(!listed_in(OPEN_EXTS, false).contains(&"dwg"), "File › Open does not list .dwg");
-        assert!(!listed_in(PLACE_EXTS, false).contains(&"dwg"), "File › Place does not list .dwg");
-        assert_eq!(listed_in(OPEN_EXTS, false).len(), OPEN_EXTS.len() - 1, "every other extension stays");
-        assert!(format_filters_in(false).all(|(_, exts)| !exts.contains(&"dwg")), "no DWG filter");
+        let drawing_exts = OPEN_EXTS.iter().filter(|e| matches!(**e, "dwg" | "dws" | "dwt")).count();
+        assert_eq!(listed_in(OPEN_EXTS, false).len(), OPEN_EXTS.len() - drawing_exts, "every other extension stays");
         // This build lists DWG exactly when it decodes it.
         let dwg = vectorcraft_cad::dwg::DECODES;
         assert_eq!(open_exts().contains(&"dwg"), dwg);
