@@ -159,7 +159,7 @@ const EMBED_ICC: FormatOption = FormatOption {
     name: "embedIcc",
     ty: "boolean",
     default: "true",
-    description: "embed the colour profile: sRGB (RGB), the working CMYK space (CMYK) or gray with sRGB's tone curve; PNG: mark the file as sRGB (an sRGB chunk)",
+    description: "embed the colour profile: sRGB (RGB), the working CMYK space (CMYK) or gray with sRGB's tone curve; PNG: mark the file as sRGB (an sRGB chunk); WebP: the sRGB profile in an ICCP chunk",
 };
 
 const IMAGE_MAP: FormatOption = FormatOption {
@@ -470,7 +470,22 @@ pub const FORMATS: &[Format] = &[
         read: true,
         write: true,
         raster: true,
-        options: &[ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, RECT, PPI, SCALE, WIDTH, HEIGHT, BACKGROUND, ANTI_ALIAS, LOSSLESS, WEBP_QUALITY],
+        options: &[
+            ARTBOARD,
+            ARTBOARDS,
+            RANGE,
+            USE_ARTBOARDS,
+            RECT,
+            PPI,
+            SCALE,
+            WIDTH,
+            HEIGHT,
+            BACKGROUND,
+            ANTI_ALIAS,
+            LOSSLESS,
+            WEBP_QUALITY,
+            EMBED_ICC,
+        ],
     },
     Format {
         id: "tiff",
@@ -562,19 +577,28 @@ pub const FORMATS: &[Format] = &[
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
     // DWG drawings, converted to DXF by craft-dwg (`vectorcraft_cad::dwg`) and read by the DXF
-    // reader with the DXF import options. Exports write the DXF writer's drawing, converted by
-    // craft-dwg, as versions 2000 to 2018.
+    // reader with the DXF import options; `.dws` drawing standards files are DWG drawings too.
+    // Exports write the DXF writer's drawing, converted by craft-dwg, as versions 2000 to 2018,
+    // to `.dwg` only: exporting to `dws` answers with the read-only hint.
     Format {
         id: "dwg",
         label: "DWG",
-        extensions: &["dwg"],
+        extensions: &["dwg", "dws"],
         mime: "image/vnd.dwg",
         read: true,
         write: true,
         raster: false,
         options: dxf::DWG_OPTIONS,
     },
+    // `.dwt` drawing templates, DWG drawings read as `dwg` is; a template opens as a new untitled
+    // document. Exports don't write them.
+    reader("dwt", "DWG Template", &["dwt"], "image/vnd.dwg", false),
 ];
+
+/// Is `id` a format read as a DWG drawing: `dwg` (also `.dws` files) or a `dwt` template?
+pub fn reads_as_dwg(id: &str) -> bool {
+    matches!(id, "dwg" | "dwt")
+}
 
 /// Every extension `document.open` reads (the "All readable files" filter of open dialogs).
 pub const OPEN_EXTS: &[&str] = &[
@@ -636,6 +660,8 @@ pub const OPEN_EXTS: &[&str] = &[
     "cmx",
     "pcraft",
     "dwg",
+    "dws",
+    "dwt",
 ];
 
 /// Extensions in [`OPEN_EXTS`] the packaging declares no type for: Photoshop documents belong to
@@ -644,10 +670,10 @@ pub const OPEN_EXTS: &[&str] = &[
 /// PNG and BMP files (File › Open and Place still read them all). On Linux the desktop entry's EPS
 /// type (shared-mime-info's) also covers `.epsf`, so file managers offer VectorCraft for it.
 /// The packaging declares no type for HP-GL plot files, PICT pictures, layered raster `.pcraft`
-/// documents or DWG drawings either.
+/// documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either.
 pub const UNASSOCIATED_EXTS: &[&str] = &[
     "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx", "jp2", "j2k", "j2c", "jpc",
-    "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "pcraft", "dwg",
+    "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "pcraft", "dwg", "dws", "dwt",
 ];
 
 /// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
@@ -739,6 +765,8 @@ pub const PLACE_EXTS: &[&str] = &[
     "cmx",
     "pcraft",
     "dwg",
+    "dws",
+    "dwt",
     "txt",
     "rtf",
     "docx",
@@ -1093,6 +1121,12 @@ pub fn format_for_name(name: &str) -> Option<&'static Format> {
 pub fn writable_format(format_param: Option<&str>, path: Option<&str>) -> std::result::Result<&'static Format, String> {
     // Formats that can't be written say what to use instead.
     let unknown = |what: String, key: &str| unsupported(key).map_or(what, |u| u.hint.to_string());
+    // A read-only kind of file read under a written format's id (`.dws` is read as `dwg`), named by
+    // the format or by the path the file would be written to.
+    let path_ext = path.map(extension).filter(|e| !e.is_empty());
+    if let Some(hint) = format_param.into_iter().chain(path_ext.as_deref()).find_map(super::dxf::read_only_hint) {
+        return Err(hint.to_string());
+    }
     let f = match (format_param, path.map(extension).filter(|e| !e.is_empty())) {
         (Some(f), _) => format(f).ok_or_else(|| unknown(format!("unknown format `{f}` (see document.formats)"), f))?,
         (None, Some(e)) => format(&e).ok_or_else(|| unknown(format!("unknown extension `.{e}`: pass `format` (see document.formats)"), &e))?,
