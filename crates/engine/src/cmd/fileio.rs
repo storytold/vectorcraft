@@ -13,10 +13,10 @@
 //!   per-format options (`file.formatOptions`); [`save_with`] is the one save path of every frontend.
 //! - `pdf`: PDF settings and presets for every PDF export, `document.exportPdf`.
 //! - `pdfimport`: the PDF pages, box and password `document.open` and Place read, `document.pdfInfo`.
-//! - `dxf`: DXF export options, `document.exportDxf`, and the formats that can't be written (DWG, PageMaker).
+//! - `dxf`: DXF and DWG export options, `document.exportDxf`, and the formats that can't be written (PageMaker).
 //! - `eps`: EPS export options (flattened transparency, previews, the embedded document), `document.exportEps`.
 //! - `dxfimport`: the DXF options `document.open` and Place read, `document.dxfInfo`.
-//! - `metafile`: EMF and WMF export, open and place; PICT open and place.
+//! - `metafile`: EMF and WMF export, open and place; PICT and CGM open and place.
 //! - `cdr`: `.cdr` drawings of versions 1 to 27 and `.cdt` templates, and `.cmx` files with
 //!   32-bit coordinates, open and place.
 //! - `cmx`: `.cmx` export (a page for each chosen artboard, a layer for each layer with art on it).
@@ -151,9 +151,9 @@ mod formats;
 pub(crate) use access::FILES_READ;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
+pub(crate) use access::{READ_TOO_LARGE, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
-pub(crate) use access::{check_images_in, check_scripts_of, with_readable_settings_folder};
 pub use access::{check_linked_images, check_linked_scripts, write_file_with, write_save_file, write_save_file_with};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -246,6 +246,9 @@ mod tests_svgimport;
 #[cfg(test)]
 mod tests_eps;
 
+// The CGM reader waits on craft-libs#5410 (the `cgm` feature).
+#[cfg(all(test, feature = "cgm"))]
+mod tests_cgm;
 #[cfg(test)]
 mod tests_dwgimport;
 #[cfg(test)]

@@ -164,6 +164,66 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
 }
 
+#[test]
+fn type_menu_offers_only_conversions_that_apply_to_selected_text() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+
+    const TO_AREA: &str = "Convert To Area Type";
+    const TO_POINT: &str = "Convert To Point Type";
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let point = app.run("text.create", json!({"x": 20, "y": 40, "text": "Point type"})).unwrap()["id"].clone();
+    let area = app.run("text.create", json!({"x": 20, "y": 100, "text": "Area type", "area": {"width": 120, "height": 60}})).unwrap()["id"].clone();
+    let rectangle = app.run("shape.rectangle", json!({"x": 160, "y": 40, "width": 40, "height": 40})).unwrap()["id"].clone();
+
+    app.run("select.set", json!({"ids": [point.clone()]})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click_menu_item(TO_AREA);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_POINT));
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    menu.click_menu_item(TO_POINT);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [point.clone(), area]})).unwrap();
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(menu.menu_item_enabled(TO_POINT));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": []})).unwrap();
+    menu.click("Type");
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [rectangle.clone()]})).unwrap();
+    menu.click("Type");
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [rectangle, point]})).unwrap();
+    let group = menu.app().run("object.group", json!({})).unwrap()["id"].clone();
+    menu.app().run("select.set", json!({"ids": [group]})).unwrap();
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+}
+
 /// The Window menu keeps one check column: the labels of checked and unchecked panels, of plain
 /// commands and of submenus all start at the same x.
 #[test]
@@ -1229,6 +1289,30 @@ fn app_with_a_rectangle() -> VectorcraftApp {
     app.run("file.new", json!({})).unwrap();
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     app
+}
+
+#[test]
+fn graph_menu_requires_a_live_graph_and_explicit_ids_still_work() {
+    let mut app = app_with_a_rectangle();
+    let rectangle = app.session.active().unwrap().selection.objects[0];
+    let commands = ["graph.setData", "graph.setType", "graph.column", "graph.marker"];
+    assert!(commands.iter().all(|id| !enabled(&app, id)));
+    assert!(enabled(&app, "graph.design"));
+
+    let graph = app.run("graph.create", json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 120})).unwrap();
+    let graph = vectorcraft_doc::NodeId(graph["id"].as_u64().unwrap());
+    let state = app.session.active().unwrap();
+    let member = state.doc.node(graph).unwrap().children().unwrap()[0].id;
+    assert!(commands.iter().all(|id| enabled(&app, id)));
+    app.run("select.set", json!({"ids": [member.0]})).unwrap();
+    assert!(commands.iter().all(|id| enabled(&app, id)));
+    app.run("select.none", json!({})).unwrap();
+    assert!(commands.iter().all(|id| !enabled(&app, id)));
+
+    app.run("select.set", json!({"ids": [rectangle.0]})).unwrap();
+    let data = app.session.execute("graph.setData", &json!({"id": graph.0})).unwrap();
+    assert!(data["csv"].is_string());
+    assert_eq!(app.session.active().unwrap().selection.objects, [rectangle]);
 }
 
 /// The in-window Edit menu draws Undo and Redo with the step's name, as the History panel lists it.

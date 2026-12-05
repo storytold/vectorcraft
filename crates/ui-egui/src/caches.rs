@@ -81,9 +81,6 @@ pub struct CanvasCache {
     /// The Hand, Zoom and Rotate View tools the Space key and its chords lend the canvas, between
     /// passes; the tool adapter takes it out for its call and puts it back.
     pub momentary: Option<craft::ui::canvas::Momentary>,
-    /// The keys down when the held momentary command started; empty while none is held or when none started it.
-    /// Temporary, with `tool_adapter::end_missed_momentary` (craft-libs#5056).
-    pub momentary_keys: Vec<craft::keymap::Key>,
     pub hand: Option<craft::ui::canvas::HandTool>,
     /// The selected Zoom tool keeps its press and drag rectangle between canvas passes.
     pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
@@ -163,6 +160,8 @@ pub struct CanvasCache {
     pub(crate) global_edit_count: Option<(crate::panels::properties::GlobalEditKey, usize)>,
     /// The selected live shape's angle, for (document uid, revision, kind of shape).
     pub shape_angle: Option<ShapeAngleCache>,
+    /// The shape-wide edit target, for (document uid, revision).
+    pub(crate) shape_edit_target: Option<((u64, u64), egui::IdSalt)>,
     /// The corners a live shape's Corner Radius field sets, as one hash, for (document uid,
     /// File › Revert count, revision).
     pub(crate) radius_corners: Option<((u64, u64, u64), u64)>,
