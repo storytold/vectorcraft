@@ -614,6 +614,42 @@ fn a_ready_placed_bitmap_filters_the_whole_object_raster_again_after_a_pan() {
     assert!(pixels == fresh, "a ready placed bitmap filters the content again after a whole-pixel pan");
 }
 
+/// A group with a whole-object effect that holds a placed document's placeholder filters its
+/// content again when Overprint Preview turns on and the view pans by whole pixels before the
+/// bitmap is ready.
+#[test]
+fn overprint_preview_filters_the_whole_object_raster_again_after_a_pan() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    let key = "whole-object-overprint-preview-1";
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"blue whole-object overprint preview".to_vec()));
+    let white = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((280.0, 170.0)) * Affine::scale(0.5));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(placed)]);
+    group.appearance.effects =
+        vec![vectorcraft_doc::Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 1, "quality": "draft"}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-290.0, -175.0));
+    let gate = shut_gate();
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let placeholder = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    let opts = RenderOptions { overprint_preview: true, ..opts };
+    let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(fresh != placeholder, "Overprint Preview draws the placed art before its bitmap is ready");
+    let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(pixels == fresh, "Overprint Preview filters the content again after a whole-pixel pan");
+    drop(gate);
+    settle();
+}
+
 /// A group with a whole-object effect that holds only an ordinary image keeps its raster after a
 /// placed document's bitmap in another document is ready and the view pans by whole pixels.
 #[test]

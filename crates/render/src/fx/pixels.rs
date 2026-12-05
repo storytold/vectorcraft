@@ -599,16 +599,17 @@ impl Renderer {
     /// a Rasterize or De-Interlace anywhere in the content follows), the knockout `n` inherits and,
     /// while `n` holds the isolated group, isolation mode; the pattern definitions, symbols and
     /// brush library it reads; for images and placed documents their pixels and files, the
-    /// layer's Dim Images, the options they are drawn with, and (with
-    /// [`crate::RenderOptions::kept_images_only`]) which pixels and undecodable notes the image
-    /// store holds; for content that holds placed documents, shows symbol art or uses brushed
-    /// strokes, the global bitmap generation ([`crate::placed_document::generation`]) while
-    /// progressive previews are on (pattern tiles draw with them off); for type the fonts and the
+    /// layer's Dim Images and the options they are drawn with (with
+    /// [`crate::RenderOptions::kept_images_only`], also which pixels and undecodable notes the
+    /// image store holds); for content that holds placed documents, shows symbol art or uses
+    /// brushed strokes, whether placed documents draw from background bitmaps
+    /// ([`crate::placed_document::progressive_bitmaps`]) and, when progressive previews are on,
+    /// how many bitmaps are ready ([`crate::placed_document::generation`]); for type the fonts and the
     /// hyphenation exceptions, whether overprinting shows ([`crate::proof::overprints`]) and
-    /// Document Setup's substitution highlights; and the plug-ins installed, with the names of
-    /// the document's swatches and patterns and its pattern definitions (a plug-in's painted
-    /// pieces can name them), when an object in it has a plug-in effect, and when it shows symbol
-    /// or pattern art and an object in the document's symbol or pattern art has one.
+    /// Document Setup's substitution highlights; and the plug-ins installed, with the names of the
+    /// document's swatches and patterns and its pattern definitions (a plug-in's painted pieces
+    /// can name them), when an object in it has a plug-in effect, and when it shows symbol or
+    /// pattern art and an object in the document's symbol or pattern art has one.
     pub(crate) fn raster_inputs(&mut self, f: &Frame, n: &Node, reads: Reads) -> Inputs {
         let doc = self.doc_inputs(f.doc);
         let mut h = DefaultHasher::new();
@@ -641,8 +642,12 @@ impl Renderer {
             // or notes an image as undecodable.
             o.kept_images_only.then(|| crate::images::store().added()).hash(&mut h);
         }
-        if reads.placed_documents && o.progressive_placed {
-            crate::placed_document::generation().hash(&mut h);
+        if reads.placed_documents {
+            let progressive = crate::placed_document::progressive_bitmaps(f);
+            progressive.hash(&mut h);
+            if f.opts.progressive_placed {
+                crate::placed_document::generation().hash(&mut h);
+            }
         }
         if reads.brushes {
             self.brushes.library_key(f.doc, self.stamp).hash(&mut h);
