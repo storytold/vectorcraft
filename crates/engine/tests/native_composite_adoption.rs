@@ -187,6 +187,39 @@ fn assert_dimension_alias(path: &Path, name: &str) {
 }
 
 #[test]
+fn native_dimension_reuses_an_equal_same_named_composite_font_with_a_longer_spelling() {
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-composite-dimension-same-name");
+    let path = dir.join("dimension.vectorcraft");
+    // 86 ASCII letters are 86 bytes; 86 Kelvin signs are the same name in any case and 258 bytes.
+    let incoming = CompositeFont::new("k".repeat(86), "Source Sans 3", "Regular");
+    let mut source = destination(std::slice::from_ref(&incoming));
+    let options = json!({"fontFamily": incoming.name, "fontStyle": "Regular"});
+    source.execute("dimension.create", &json!({"a": [4, 20], "b": [60, 20], "options": options})).unwrap();
+    let source_doc = document(&source).clone();
+    source.execute("type.compositeFonts.set", &json!({"fonts": []})).unwrap();
+    write_native(&path, &source_doc);
+    let mut existing = incoming.clone();
+    existing.name = "\u{212A}".repeat(86);
+    assert!(existing.name.len() > 256, "CONTROL: the destination's spelling is longer than a dimension's family keeps");
+    assert!(CompositeFont::same_name(&existing.name, &incoming.name), "CONTROL: the two spellings are one name");
+    for linked in [false, true] {
+        let mut session = destination(std::slice::from_ref(&existing));
+        let id = place(&mut session, &path, linked);
+        assert_eq!(
+            document(&session).composite_fonts.len(),
+            1,
+            "REGRESSION: an equal composite font of the same name is reused, not copied under a new name"
+        );
+        let mut stored = Vec::new();
+        document(&session).node(id).unwrap().walk(&mut |node| {
+            stored.extend(node.extras().dimension.as_ref().map(|d| d.options.font_family.clone()));
+        });
+        assert_eq!(stored, vec![incoming.name.clone()], "REGRESSION: the dimension keeps its own spelling of the reused name");
+    }
+}
+
+#[test]
 fn native_composite_alias_skips_a_family_named_by_a_dimension_in_brush_art() {
     let _context = FontContext::hold();
     let dir = TempDir::new("native-composite-brush-dimension");

@@ -155,10 +155,6 @@ pub(super) fn node_families(node: &mut Node, visit: &mut impl FnMut(&mut String)
             visit(&mut font.family);
         }
     }
-    // A live dimension makes its label again from its options.
-    if let Some(dimension) = node.extras_if_any().and_then(|extras| extras.dimension.as_deref_mut()) {
-        visit(&mut dimension.options.font_family);
-    }
     // A dimension redraws its label from its own options, so they follow the label's family.
     // A spelling that already names the same font, or one too long for the options, is kept.
     if let Some(dimension) = node.extras_if_any().and_then(|extras| extras.dimension.as_mut()) {
@@ -267,13 +263,14 @@ pub(super) fn plan_import(
     let mut combined = target.composite_fonts.to_vec();
     for font in source {
         let dimension = dimension_families.contains(&font.name.to_lowercase());
-        let equivalent =
-            |other: &&CompositeFont| other.parts == font.parts && other.custom == font.custom && (!dimension || other.name.len() <= ALIAS_BYTES_MAX);
-        let mut reused = CompositeFont::named(&target.composite_fonts, &font.name).filter(equivalent);
+        let equal = |other: &&CompositeFont| other.parts == font.parts && other.custom == font.custom;
+        // A dimension keeps its own spelling of a reused name of the same font, so only an alias
+        // under another name has to fit the bytes its options keep.
+        let mut reused = CompositeFont::named(&target.composite_fonts, &font.name).filter(equal);
         let needs_alias = reused.is_none() && (target_taken.contains(&font.name.to_lowercase()) || db.has_installed_family(&font.name));
         if needs_alias {
             // A repeated import reuses its already-installed equal alias.
-            reused = target.composite_fonts.iter().find(equivalent);
+            reused = target.composite_fonts.iter().find(|other| equal(other) && (!dimension || other.name.len() <= ALIAS_BYTES_MAX));
         }
         let name = match reused {
             Some(other) => other.name.clone(),
