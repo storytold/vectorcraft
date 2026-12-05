@@ -842,7 +842,8 @@ impl<'d, 'a> Build<'d, 'a> {
                     // box joins that symbol's; else, when it may leave the canvas, this placement
                     // draws the block's art, which checks each clip where it lands.
                     let reach_of = |b: &Self| b.symbol_reach.get(name).map(|r| placed_reach(xf, *r));
-                    let leaves = |r: Option<Rect>| r.is_some_and(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_EXTENT));
+                    let leaves =
+                        |r: Option<Rect>| r.is_some_and(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_EXTENT));
                     let mut reach = reach_of(self);
                     // An empty symbol is drawn again (or its taken art put back) unless this placement
                     // draws the art anyway; the art drawn again may reach further.
