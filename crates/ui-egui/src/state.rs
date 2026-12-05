@@ -104,6 +104,10 @@ pub struct View {
     /// How the canvas reaches the view the app last set ([`Self::set_canvas`] callers).
     #[serde(skip)]
     pub moved: Option<ViewMove>,
+    /// What the canvas's last pan left to move ([`crate::canvas::PanRest`]). Temporary, removed with the craft-libs pin
+    /// bump that brings in storytold/craft-libs#5411.
+    #[serde(skip)]
+    pub(crate) pan_rest: Option<crate::canvas::PanRest>,
 }
 
 impl Default for View {
@@ -122,6 +126,7 @@ impl Default for View {
             rect: egui::Rect::NOTHING,
             request: None,
             moved: None,
+            pan_rest: None,
         }
     }
 }
