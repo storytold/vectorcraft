@@ -152,6 +152,29 @@ fn include_placed_images_and_fill_hatches_follow_the_preset_and_a_change_shows_c
 }
 
 #[test]
+fn always_export_group_as_block_reference_writes_an_insert_and_stays_through_a_preset() {
+    let (mut app, written) = app(1);
+    app.run("object.group", json!({})).unwrap();
+    app.run("ui.dxfOptionsDialog", json!({"path": "/out/a.dxf"})).unwrap();
+    frame(&mut app);
+    assert_eq!(fields(&app).bool("groupBlocks"), Some(false), "off by default");
+    set(&mut app, "groupBlocks", json!(true));
+    // A preset sets the fields it sets and leaves this one as it is.
+    set(&mut app, "dxfPreset", json!("cnc"));
+    frame(&mut app);
+    assert_eq!((show(&fields(&app), "dxfPreset"), fields(&app).bool("groupBlocks")), ("cnc".into(), Some(true)));
+    confirm(&mut app);
+    let dxf = text(&written.borrow()[0].1);
+    let start = dxf.find("\nENTITIES\n").unwrap();
+    let entities = &dxf[start..start + dxf[start..].find("\nENDSEC\n").unwrap()];
+    assert_eq!(entities.matches("\n  0\n").count(), 1, "the group alone, as one entity: {entities}");
+    assert!(entities.contains("\n  0\nINSERT\n"), "{entities}");
+    assert_eq!(app.ui.dxf_options["groupBlocks"].as_bool(), Some(true), "remembered for the next export");
+    crate::menus::invoke(&mut app, "ui.dxfOptionsDialog", json!({}));
+    assert_eq!(fields(&app).bool("groupBlocks"), Some(true));
+}
+
+#[test]
 fn bad_dxf_options_keep_the_dialog_open() {
     let (mut app, written) = app(1);
     app.run("ui.dxfOptionsDialog", json!({"path": "/out/a.dxf"})).unwrap();

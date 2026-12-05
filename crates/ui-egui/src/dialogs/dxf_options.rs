@@ -2,8 +2,9 @@
 //! cutting software and shows Custom again once one is changed), version, scale (1 unit of the
 //! art = N drawing units) and lineweights, number of colours, the format of placed images and
 //! Include Placed Images, Preserve Appearance or Maximize Editability, and Export Selected Art
-//! Only, Alter Paths for Appearance, Outline Text and Include Fill Hatches. DWG Options (Export As
-//! → DWG) is the same dialog for a DWG file of the same drawing, offering the versions from 2000.
+//! Only, Alter Paths for Appearance, Outline Text, Include Fill Hatches and Always Export Group as
+//! Block Reference (not set by a preset). DWG Options (Export As → DWG) is the same dialog for a DWG
+//! file of the same drawing, offering the versions from 2000.
 //!
 //! Fields: `document.export` params (`format: dxf|dwg`, `path?`, the artboard choice) and the DXF
 //! options of `document.exportDxf`. OK remembers the options for next time (DXF and DWG share them)
@@ -38,6 +39,7 @@ fn defaults() -> Map<String, Value> {
     let mut m = preset_fields(DxfPreset::Custom);
     m.insert(PRESET.into(), json!(DxfPreset::Custom.id()));
     m.insert("selectedOnly".into(), json!(false));
+    m.insert("groupBlocks".into(), json!(DxfPreset::Custom.options().group_blocks));
     m
 }
 
@@ -140,6 +142,7 @@ fn rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> Vec<Para
         // Preserve Appearance always outlines type.
         check_param("outlineText", tl!("Outline Text")).enabled_when("preserve", FieldValue::Text(Preserve::Editability.id().into())),
         check_param("includeHatches", tl!("Include Fill Hatches")),
+        check_param("groupBlocks", tl!("Always Export Group as Block Reference")),
     ]);
     rows
 }
