@@ -189,6 +189,7 @@ mod script_dom_defaults;
 mod script_dom_images;
 mod script_dom_paths;
 mod script_dom_prefs;
+mod script_dom_resources;
 mod script_dom_tracing;
 mod script_dom_transform;
 mod script_engines;
