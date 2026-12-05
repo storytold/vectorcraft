@@ -225,3 +225,8 @@ egui_extras = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea
 egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
 eframe = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
+
+# Temporary: craft-i18n with `I18n::from_sources` (storytold/craft-libs#5657) on top of the pinned rev. It is
+# removed by the craft-libs pin bump once that pull request merges.
+[patch."https://github.com/storytold/craft-libs"]
+craft-i18n = { git = "https://github.com/dotCooCoo/craft-libs", rev = "c0b37973193ff9d636c3e80add90aeb4250d2958" }

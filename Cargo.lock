@@ -1702,7 +1702,7 @@ dependencies = [
 [[package]]
 name = "craft-i18n"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=bd7c9e342a33796c9b36b33763c5b63883a22b79#bd7c9e342a33796c9b36b33763c5b63883a22b79"
+source = "git+https://github.com/dotCooCoo/craft-libs?rev=c0b37973193ff9d636c3e80add90aeb4250d2958#c0b37973193ff9d636c3e80add90aeb4250d2958"
 dependencies = [
  "brotli 9.1.3",
  "brotli-decompressor 6.3.2",
