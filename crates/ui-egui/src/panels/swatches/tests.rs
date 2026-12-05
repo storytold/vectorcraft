@@ -9,6 +9,7 @@ use vectorcraft_color::Color;
 use vectorcraft_engine::Session;
 
 mod context_menu;
+mod lookups;
 
 fn app() -> VectorcraftApp {
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
@@ -55,7 +56,7 @@ fn key_of(app: &VectorcraftApp, name: &str) -> SwatchKey {
 
 /// The rows in panel order, as the browser shows every swatch.
 fn shown_rows(app: &VectorcraftApp) -> Vec<SwatchKey> {
-    shown_keys(&groups(app, Kind::All, ""))
+    shown_keys(&groups(app, &index_of(app), Kind::All, ""))
 }
 
 /// Feeds the browser event `event` to the panel's handler.
@@ -96,7 +97,7 @@ fn dropped_below(app: &mut VectorcraftApp, drag: PanelDrag, mods: Mods) {
 
 /// The drag the row `name` starts in the active document, carrying rows `names`.
 fn rows_drag(app: &VectorcraftApp, name: &str, names: &[&str]) -> PanelDrag {
-    let start = dnd::DragStart::of(app.session.active().expect("a document"));
+    let start = dnd::DragStart::of(app.session.active().expect("a document"), index_of(app));
     dnd::drag_of(&start, &key_of(app, name), names.iter().map(|n| n.to_string()).collect())
 }
 
@@ -1388,7 +1389,7 @@ fn the_active_tint_or_gradient_swatch_is_highlighted_and_a_tint_edits_its_base()
     assert_eq!(active_swatch(&app).as_deref(), Some("Ink"), "no tint swatch yet: its base");
     app.run("swatch.new", json!({})).unwrap();
     assert_eq!(active_swatch(&app).as_deref(), Some("Ink 40%"));
-    let tint = groups(&app, Kind::Color, "Ink 40").into_iter().flat_map(|g| g.entries).find(|e| e.name == "Ink 40%").unwrap();
+    let tint = groups(&app, &index_of(&app), Kind::Color, "Ink 40").into_iter().flat_map(|g| g.entries).find(|e| e.name == "Ink 40%").unwrap();
     assert_eq!(tint.kind, SwatchKind::Spot, "a tint swatch shows its base's kind");
     app.run("paint.setFill", json!({"swatch": "Sunset"})).unwrap();
     assert_eq!(active_swatch(&app).as_deref(), Some("Sunset"), "the applied gradient swatch");
@@ -1517,7 +1518,7 @@ fn lab_spot_tiles_show_the_colour_the_spot_colors_options_pick() {
     app.run("swatch.new", json!({"name": "Ink", "color": lab, "spot": true})).unwrap();
     let tile = |app: &VectorcraftApp| {
         let d = doc(app);
-        shown(&d, d.swatch("Ink").expect("the Ink swatch")).0.color().unwrap()
+        shown(&d, &index_of(app), d.swatch("Ink").expect("the Ink swatch")).0.color().unwrap()
     };
     assert_eq!(tile(&app), lab);
     app.run("swatch.spotOptions", json!({"useLab": false})).unwrap();

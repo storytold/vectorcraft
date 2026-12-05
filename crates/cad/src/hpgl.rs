@@ -76,6 +76,12 @@ pub fn is_hpgl(bytes: &[u8]) -> bool {
     holds_instructions(bytes, true)
 }
 
+/// Does `bytes` start like a file named as an HP-GL plot file ([`import`] reads it)? As
+/// [`is_hpgl`] checks, but any instruction may come first.
+pub fn is_named_hpgl(bytes: &[u8]) -> bool {
+    holds_instructions(bytes, false)
+}
+
 /// Does `bytes` hold HP-GL instructions as [`is_hpgl`] checks? When `strict` is false, any of them
 /// may come first: a file picked by its extension may start with one a plot file seldom starts
 /// with (`SI`, `DI`). Either way, at least one of the instructions checked must be one the reader

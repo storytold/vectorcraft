@@ -1,7 +1,8 @@
 //! What the import uses of a drawing, from `craft_dxf::model`: header variables; the layer,
-//! linetype and text style tables; the blocks; the entities; the layouts.
+//! linetype and text style tables; the blocks; the entities; the layouts; the image files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use craft_dxf::model::{self, EntityRecord};
 use vectorcraft_geom::Point;
@@ -49,6 +50,15 @@ pub(crate) struct BlockDef<'a> {
     pub xref: bool,
 }
 
+/// A raster image file that IMAGE entities show (an IMAGEDEF object).
+#[derive(Clone, Debug)]
+pub(crate) struct ImageFile {
+    /// The file's path as the drawing stores it (absolute, or relative to the drawing).
+    pub path: String,
+    /// Its size in pixels (0 when not given).
+    pub size: [f64; 2],
+}
+
 /// A layout: model space, or a paper layout with the block holding its art.
 #[derive(Clone, Debug)]
 pub(crate) struct LayoutDef {
@@ -79,8 +89,13 @@ pub(crate) struct Drawing<'a> {
     pub entities: Vec<EntityRecord<'a>>,
     /// Model space first, then the paper layouts in tab order.
     pub layouts: Vec<LayoutDef>,
+    /// The image files by the handle of their IMAGEDEF.
+    pub images: HashMap<u64, ImageFile>,
     /// How many sections the file has (none: not a drawing).
     pub sections: usize,
+    /// The binary solid-modeler data of the regions, by handle (DXF 2013 and later keep it in
+    /// the ACDSDATA section).
+    pub regions: Rc<HashMap<u64, Vec<u8>>>,
 }
 
 /// The colour of index `i` on paper: index 7 (white on a CAD screen) is black.
@@ -112,6 +127,12 @@ impl<'a> Drawing<'a> {
         }
         let block_names = doc.block_names();
         d.layouts = layouts(&doc, &block_names);
+        for def in doc.objects_of("IMAGEDEF").map(model::objects::ImageDef::read) {
+            if let Some(h) = def.handle {
+                d.images.entry(h).or_insert(ImageFile { path: def.file, size: def.size });
+            }
+        }
+        d.regions = Rc::new(region_data(&doc));
         for b in doc.blocks {
             if b.name.is_empty() {
                 continue;
@@ -146,6 +167,69 @@ impl<'a> Drawing<'a> {
     pub fn layer(&self, name: &str) -> Option<&LayerDef> {
         self.layer_index.get(&name.to_uppercase()).and_then(|i| self.layers.get(*i))
     }
+}
+
+/// The binary data of each region in the ACDSDATA section: an `ACDSRECORD` names its entity's
+/// handle (320), then holds the bytes (310 chunks) after `2 ASM_Data`, their count in 94.
+fn region_data(doc: &model::Document<'_>) -> HashMap<u64, Vec<u8>> {
+    let records = doc.entities.iter().chain(doc.blocks.iter().flat_map(|b| &b.entities));
+    let wanted: HashSet<u64> = records.filter(|e| e.kind == "REGION").filter_map(|e| e.record().handle()).collect();
+    let mut out = HashMap::new();
+    if wanted.is_empty() {
+        return out;
+    }
+    for section in doc.other_sections.iter().filter(|s| s.name.eq_ignore_ascii_case("ACDSDATA")) {
+        for r in model::records(section.tags).into_iter().filter(|r| r.kind == "ACDSRECORD") {
+            let Some(handle) = r.tags.iter().find(|t| t.code == 320).and_then(|t| model::parse_handle(&t.str())) else { continue };
+            if !wanted.contains(&handle) || out.contains_key(&handle) {
+                continue;
+            }
+            let Some(at) = r.tags.iter().position(|t| t.code == 2 && t.str_ref().is_some_and(|s| s.trim() == "ASM_Data")) else { continue };
+            let data = r.tags.get(at + 1..).unwrap_or_default();
+            let size = data.iter().find(|t| t.code == 94).and_then(|t| usize::try_from(t.i64()).ok());
+            let mut bytes = Vec::new();
+            let mut whole = true;
+            for t in data.iter().filter(|t| t.code == 310) {
+                whole = hex_bytes(t.str_ref().unwrap_or_default().trim(), &mut bytes);
+                if !whole || bytes.len() > super::acis::MAX_BYTES {
+                    break;
+                }
+            }
+            if !whole {
+                continue;
+            }
+            if let Some(bytes) = sized_region(bytes, size, super::acis::MAX_BYTES) {
+                out.insert(handle, bytes);
+            }
+        }
+    }
+    out
+}
+
+/// A region's `bytes` cut to its declared `size`, or `None` when the record declares more bytes
+/// than it holds (the data was cut short or damaged) or the data is longer than `limit`.
+pub(super) fn sized_region(mut bytes: Vec<u8>, size: Option<usize>, limit: usize) -> Option<Vec<u8>> {
+    match size {
+        Some(n) if n <= bytes.len() => bytes.truncate(n),
+        Some(_) => return None,
+        None => {}
+    }
+    (bytes.len() <= limit).then_some(bytes)
+}
+
+/// Hex digits' bytes, two digits each, onto `out`. False when `hex` has a character that is not
+/// a hex digit or an odd number of digits.
+pub(super) fn hex_bytes(hex: &str, out: &mut Vec<u8>) -> bool {
+    let digit = |c: u8| (c as char).to_digit(16).and_then(|d| u8::try_from(d).ok());
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return false;
+    }
+    for pair in pairs {
+        let (Some(hi), Some(lo)) = (digit(pair[0]), digit(pair[1])) else { return false };
+        out.push(hi << 4 | lo);
+    }
+    true
 }
 
 pub(crate) fn point(p: model::Point) -> Point {

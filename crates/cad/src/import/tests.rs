@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
-use kurbo::ParamCurve;
+use kurbo::{ParamCurve, Shape};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Justify, Node, NodeKind, TextObject, Unit};
+use vectorcraft_doc::{Appearance, Document, Justify, LineCap, Node, NodeKind, TextObject, Unit};
 use vectorcraft_geom::{Affine, FillRule, Point, Rect, shapes};
 
 use super::*;
@@ -248,6 +248,125 @@ fn polyline_bulges_are_exact_arcs() {
     assert!((b.y1 - height(&doc)).abs() < 1e-4, "the arc's chord is at y 0: {b:?}");
 }
 
+/// The straight segments of the paths of the one object a drawing brings in, in drawing
+/// coordinates (y up), each with its ends in order, sorted.
+fn drawn_edges(r: &Imported) -> Vec<[(i64, i64); 2]> {
+    let doc = &r.document;
+    assert_eq!(doc.layers[0].children().map_or(0, Vec::len), 1, "one object: {:?}", r.warnings);
+    let h = height(doc);
+    let at = |p: Point| (p.x.round() as i64, (h - p.y).round() as i64);
+    let mut edges = vec![];
+    for n in leaves(doc) {
+        let NodeKind::Path { path, .. } = &n.kind else { panic!("not a path: {:?}", n.kind) };
+        for s in path.to_bezpath().segments() {
+            let kurbo::PathSeg::Line(l) = s else { panic!("not a line: {s:?}") };
+            edges.push([at(l.p0), at(l.p1)]);
+        }
+    }
+    sorted(edges)
+}
+
+/// Edges with their ends in order, sorted.
+fn sorted(mut e: Vec<[(i64, i64); 2]>) -> Vec<[(i64, i64); 2]> {
+    for x in &mut e {
+        x.sort_unstable();
+    }
+    e.sort_unstable();
+    e
+}
+
+fn vertex(flags: &'static str, x: &'static str, y: &'static str, z: &'static str) -> [(i32, &'static str); 5] {
+    [(0, "VERTEX"), (70, flags), (10, x), (20, y), (30, z)]
+}
+
+#[test]
+fn polyface_meshes_draw_their_faces_visible_edges_from_above() {
+    // A square at two heights as two triangles sharing a hidden diagonal, and a face naming a
+    // vertex the mesh doesn't have.
+    let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, "64"), (71, "4"), (72, "3")];
+    for (x, y, z) in [("0", "0", "5"), ("10", "0", "5"), ("10", "10", "0"), ("0", "10", "0")] {
+        e.extend(vertex("192", x, y, z));
+    }
+    for f in [["1", "2", "-3"], ["3", "4", "-1"], ["1", "2", "9"]] {
+        e.extend(vertex("128", "0", "0", "0"));
+        e.extend([(71, f[0]), (72, f[1]), (73, f[2])]);
+    }
+    e.push((0, "SEQEND"));
+    let r = open(&entities(&e), &points());
+    let square = sorted(vec![[(0, 0), (10, 0)], [(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]);
+    assert_eq!(drawn_edges(&r), square, "the outline without the diagonal");
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+    // With every edge visible, each face is a closed outline.
+    let e: Vec<(i32, &str)> = e.iter().map(|&(c, v)| (c, v.trim_start_matches('-'))).collect();
+    let r = open(&entities(&e), &points());
+    let diagonal = drawn_edges(&r).iter().filter(|e| **e == [(0, 0), (10, 10)]).count();
+    assert_eq!(diagonal, 2, "the diagonal, once per face");
+    let faces = leaves(&r.document);
+    assert_eq!(faces.len(), 2);
+    assert!(faces.iter().all(|f| f.path_data().is_some_and(|p| p.subpaths.iter().all(|s| s.closed))));
+}
+
+#[test]
+fn polygon_meshes_draw_their_m_and_n_lines_from_above() {
+    // Rows of 3 vertices: N runs along x, M along y.
+    let grid = |flags: &'static str, m: &'static str, n: &'static str, rows: &[&'static str]| {
+        let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, flags), (71, m), (72, n)];
+        for y in rows {
+            for x in ["0", "10", "20"] {
+                e.extend(vertex("64", x, y, "7"));
+            }
+        }
+        e.push((0, "SEQEND"));
+        e
+    };
+    let edges = |e: &[(i32, &str)]| drawn_edges(&open(&entities(e), &points()));
+    let rows = vec![[(0, 0), (10, 0)], [(10, 0), (20, 0)], [(0, 10), (10, 10)], [(10, 10), (20, 10)]];
+    let cols = vec![[(0, 0), (0, 10)], [(10, 0), (10, 10)], [(20, 0), (20, 10)]];
+    let open_grid = sorted([rows.clone(), cols.clone()].concat());
+    assert_eq!(edges(&grid("16", "2", "3", &["0", "10"])), open_grid);
+    // Closed in N (32): each row joins its last vertex to its first.
+    let wrap = vec![[(20, 0), (0, 0)], [(20, 10), (0, 10)]];
+    assert_eq!(edges(&grid("48", "2", "3", &["0", "10"])), sorted([rows, cols, wrap].concat()));
+    // Closed in M (1): each column joins its last vertex to its first.
+    let tall = edges(&grid("17", "3", "3", &["0", "10", "20"]));
+    for e in [[(0, 0), (0, 20)], [(10, 0), (10, 20)], [(20, 0), (20, 20)]] {
+        assert_eq!(tall.iter().filter(|x| **x == e).count(), 1, "{e:?} in {tall:?}");
+    }
+    // A smoothed mesh draws its surface (73 by 74 vertices), not the frame before it, even when
+    // the frame (3 by 2) has as many vertices.
+    let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, "20"), (71, "3"), (72, "2"), (73, "2"), (74, "3"), (75, "6")];
+    for (x, y) in [("-50", "-50"), ("50", "-50"), ("-50", "0"), ("50", "0"), ("-50", "50"), ("50", "50")] {
+        e.extend(vertex("80", x, y, "0"));
+    }
+    e.extend_from_slice(&grid("16", "2", "3", &["0", "10"])[5..]);
+    assert_eq!(edges(&e), open_grid);
+    // When the surface counts (2 by 4) don't fit, the frame's (3 by 2) don't describe the surface
+    // vertices either: the mesh is left out with a warning.
+    let i = e.iter().position(|t| *t == (74, "3")).unwrap_or_else(|| panic!("no group 74 in {e:?}"));
+    e[i] = (74, "4");
+    let r = open(&entities(&e), &points());
+    assert!(leaves(&r.document).is_empty());
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+    // Vertices that don't fill the grid: the mesh is left out with a warning.
+    let r = open(&entities(&grid("16", "2", "4", &["0", "10"])), &points());
+    assert!(leaves(&r.document).is_empty());
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+}
+
+#[test]
+fn three_d_faces_leave_out_their_hidden_edges() {
+    let edges = |hidden: &'static str| {
+        let mut e: Vec<(i32, &str)> = vec![(0, "3DFACE"), (70, hidden)];
+        e.extend([(10, "0"), (20, "0"), (11, "10"), (21, "0"), (12, "10"), (22, "10"), (13, "0"), (23, "10")]);
+        drawn_edges(&open(&entities(&e), &points()))
+    };
+    let square = sorted(vec![[(0, 0), (10, 0)], [(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]);
+    assert_eq!(edges("0"), square);
+    // Bit 0 hides the edge from the first corner, bit 2 the one from the third.
+    assert_eq!(edges("1"), sorted(vec![[(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]));
+    assert_eq!(edges("5"), sorted(vec![[(10, 0), (10, 10)], [(0, 10), (0, 0)]]));
+}
+
 #[test]
 fn nurbs_splines_stay_within_a_hundredth() {
     // A rational quadratic circle of radius 100: nine weighted control points.
@@ -384,6 +503,593 @@ fn solid_hatches_fill_and_pattern_hatches_outline() {
     let [square] = &leaves(&doc)[..] else { panic!() };
     assert_eq!(bounds(square).area(), 100.0);
     assert!(square.appearance.fill().is_some_and(|f| !f.paint.is_none()));
+}
+
+/// [`hatch`]'s square with a round hole, as a pattern hatch of level lines 10 apart through
+/// y 5, 15 … 95, in linetype `linetype`, with `dashes` (79 and 49 groups).
+fn pattern_hatch(linetype: &'static str, dashes: &[(i32, &'static str)]) -> Vec<(i32, &'static str)> {
+    let mut e = hatch("0");
+    e.insert(1, (6, linetype));
+    let seeds = e.iter().position(|p| *p == (98, "0")).unwrap();
+    let mut lines = vec![(78, "1"), (53, "0"), (43, "0"), (44, "5"), (45, "0"), (46, "10")];
+    lines.extend_from_slice(if dashes.is_empty() { &[(79, "0")] } else { dashes });
+    e.splice(seeds..seeds, lines);
+    e
+}
+
+#[test]
+fn ignore_islands_hatches_fill_and_pattern_through_the_hole() {
+    let mut e = hatch("1");
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "ignore islands leaves only the outer square");
+    assert!(path.subpaths[0].closed);
+    assert!(area.appearance.fill().is_some_and(|f| !f.paint.is_none()));
+    let box_area = bounds(area).area();
+    assert!((path.to_bezpath().area().abs() - box_area).abs() < box_area * 1e-9, "the whole square is filled");
+
+    let mut e = pattern_hatch("CONTINUOUS", &[]);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [lines] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &lines.kind else { panic!("{:?}", lines.kind) };
+    assert_eq!(children.len(), 10, "the ten level lines are not cut by the hole");
+    let width = bounds(lines).width();
+    assert!(children.iter().all(|c| (bounds(c).width() - width).abs() < width * 1e-9), "each line spans the square");
+}
+
+#[test]
+fn hatch_island_styles_select_nested_boundary_levels() {
+    let mut e = hatch("1");
+    let count = e.iter().position(|p| p.0 == 91).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    e[count] = (91, "3");
+    let mut loops = Vec::new();
+    // Innermost first so nesting depends on geometry, not boundary order or flags.
+    for (lo, hi) in [("40", "60"), ("0", "100"), ("20", "80")] {
+        loops.extend([
+            (92, "2"),
+            (72, "0"),
+            (73, "1"),
+            (93, "4"),
+            (10, lo),
+            (20, lo),
+            (10, hi),
+            (20, lo),
+            (10, hi),
+            (20, hi),
+            (10, lo),
+            (20, hi),
+            (97, "0"),
+        ]);
+    }
+    e.splice(count + 1..end, loops);
+    // The sides of the squares each style keeps: normal and unknown styles all three, outer the
+    // outermost and middle ones, ignore the outermost alone.
+    for (style, expected) in [("0", &[20.0, 60.0, 100.0][..]), ("1", &[60.0, 100.0]), ("2", &[100.0]), ("3", &[20.0, 60.0, 100.0])] {
+        *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, style);
+        let r = open(&entities(&e), &points());
+        assert!(r.warnings.is_empty(), "style {style}: {:?}", r.warnings);
+        let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+        let mut sides: Vec<f64> = match &area.kind {
+            NodeKind::Compound { children, rule } => {
+                assert_eq!(*rule, FillRule::EvenOdd);
+                children.iter().map(|c| bounds(c).width().round()).collect()
+            }
+            _ => {
+                assert_eq!(area.path_data().unwrap().subpaths.len(), 1);
+                vec![bounds(area).width().round()]
+            }
+        };
+        sides.sort_by(f64::total_cmp);
+        assert_eq!(sides, expected, "boundary loops for island style {style}");
+        assert!(area.appearance.fill().is_some_and(|f| !f.paint.is_none()));
+    }
+}
+
+#[test]
+fn hatch_ignore_islands_drops_small_island_far_from_origin() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    for (lo, hi) in [("100000000", "100000001"), ("100000000.2", "100000000.8")] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in [(lo, lo), (hi, lo), (hi, hi), (lo, hi)] {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    // Centered, so the art far from the drawing's origin lands on the canvas.
+    let r = open(&entities(&e), &ImportOptions { center: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the small island far from the origin is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_small_island_with_distant_outer_loop() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    *e.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "3");
+    let mut loops = Vec::new();
+    for (lo, hi) in [("0", "1"), ("0.2", "0.8"), ("100000000", "100000001")] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in [(lo, lo), (hi, lo), (hi, hi), (lo, hi)] {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    // Fitted to the artboard: the drawing spans more than the canvas holds at 1:1.
+    let r = open(&entities(&e), &ImportOptions { fit: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &area.kind else { panic!("both outer boundary loops must remain") };
+    assert_eq!(children.len(), 2, "the island is removed and both outer squares remain");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_tiny_island_with_distant_outer_loop() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    *e.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "3");
+    let mut loops = Vec::new();
+    for (lo, hi) in [("0", "0.000001"), ("0.0000002", "0.0000008"), ("100000000000", "100000000001")] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in [(lo, lo), (hi, lo), (hi, hi), (lo, hi)] {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    // Fitted to the artboard: the drawing spans more than the canvas holds at 1:1.
+    let r = open(&entities(&e), &ImportOptions { fit: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &area.kind else { panic!("both outer boundary loops must remain") };
+    assert_eq!(children.len(), 2, "the tiny island is removed and both outer squares remain");
+}
+
+#[test]
+fn hatch_ignore_islands_keeps_squares_sharing_an_edge() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    // The first vertex lies on the second square's left edge.
+    for vertices in [[("10", "0"), ("10", "10"), ("0", "10"), ("0", "0")], [("10", "0"), ("20", "0"), ("20", "10"), ("10", "10")]] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &area.kind else { panic!("both boundary loops must remain") };
+    assert_eq!(children.len(), 2, "adjacent squares are both boundaries");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_square_touching_outer_boundary_at_a_vertex() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    // The island's first vertex touches the outer square's right edge, where
+    // winding is zero. Its other vertices and all segment midpoints are inside.
+    for vertices in [[("100", "50"), ("75", "75"), ("50", "50"), ("75", "25")], [("0", "0"), ("100", "0"), ("100", "100"), ("0", "100")]] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the touching island is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_square_sharing_two_outer_edges() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    for vertices in [[("50", "50"), ("100", "50"), ("100", "100"), ("50", "100")], [("0", "0"), ("100", "0"), ("100", "100"), ("0", "100")]] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the island sharing two outer edges is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_thin_island() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    for vertices in [
+        [("0", "0"), ("100", "0"), ("100", "0.00001"), ("0", "0.00001")],
+        [("10", "0.000002"), ("90", "0.000002"), ("90", "0.000008"), ("10", "0.000008")],
+    ] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the thin island is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_rotated_thin_island() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    // These are the previous test's corners turned 45 degrees about the origin.
+    for vertices in [
+        [("0", "0"), ("70.7106781187", "70.7106781187"), ("70.7106710476", "70.7106851897"), ("-0.00000707106781187", "0.00000707106781187")],
+        [
+            ("7.07106639765", "7.07106922608"),
+            ("63.6396088926", "63.6396117210"),
+            ("63.6396046499", "63.6396159636"),
+            ("7.07106215421", "7.07107346952"),
+        ],
+    ] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the rotated thin island is removed");
+}
+
+#[test]
+fn hatch_island_work_limit_keeps_all_loops_and_warns_only_for_island_styles() {
+    let mut e = hatch("1");
+    let count = e.iter().position(|p| p.0 == 91).unwrap();
+    let hole = e.iter().position(|p| *p == (92, "0")).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    e[count] = (91, "16");
+    // Keep the outer square and add 15 inner squares. With at least five path elements
+    // per square, 16 loops require at least 1,280 steps, over the test-time limit.
+    // Without the fallback, ignore style removes the inner squares.
+    let inner = [
+        (92, "2"),
+        (72, "0"),
+        (73, "1"),
+        (93, "4"),
+        (10, "20"),
+        (20, "20"),
+        (10, "80"),
+        (20, "20"),
+        (10, "80"),
+        (20, "80"),
+        (10, "20"),
+        (20, "80"),
+        (97, "0"),
+    ];
+    e.splice(hole..end, inner.repeat(15));
+    for style in ["2", "0"] {
+        *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, style);
+        let r = open(&entities(&e), &points());
+        let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+        let count = match &area.kind {
+            NodeKind::Compound { children, .. } => children.len(),
+            _ => area.path_data().unwrap().subpaths.len(),
+        };
+        assert_eq!(count, 16, "every boundary loop is kept for style {style}");
+        if style == "2" {
+            assert_eq!(r.warnings, ["hatches with too many boundary points to sort into islands are filled as if every loop were a boundary"]);
+        } else {
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        }
+    }
+}
+
+#[test]
+fn pattern_hatches_draw_their_lines_inside_the_boundary() {
+    // A dashed linetype on the hatch: its pattern lines stay solid, as the pattern defines them.
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    let r = open(&drawing(&[], &tables, &[], &pattern_hatch("DASHED", &[])), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [lines] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &lines.kind else { panic!("{:?}", lines.kind) };
+    // Ten lines; the four that cross the hole (y 35 to 65) are cut in two.
+    assert_eq!(children.len(), 14);
+    assert_eq!(stroke_rgb(lines), [255, 0, 0, 255]);
+    assert!(lines.appearance.fill().is_none_or(|f| f.paint.is_none()), "the lines are not filled");
+    assert!(lines.appearance.stroke().is_some_and(|s| s.dash.is_none()), "no linetype dashes on pattern lines");
+    let h = height(&r.document);
+    for c in children {
+        let pts = path_points(c);
+        let (a, b) = (pts[0], *pts.last().unwrap());
+        let y = h - a.y;
+        assert!((a.y - b.y).abs() < 1e-9 && (y - 5.0).rem_euclid(10.0) < 1e-9, "level lines through y 5, 15 …: {a:?} {b:?}");
+        assert!(a.x.min(b.x) >= -1e-9 && a.x.max(b.x) <= 100.0 + 1e-9, "inside the square: {a:?} {b:?}");
+        let mid = Point::new((a.x + b.x) / 2.0, y);
+        assert!(mid.distance(Point::new(50.0, 50.0)) > 20.0, "outside the hole: {a:?} {b:?}");
+    }
+    assert!(lines.appearance.stroke().is_some_and(|s| s.cap != LineCap::Round));
+    // A pattern of dots (no length) shows them with round caps.
+    let r = open(&entities(&pattern_hatch("CONTINUOUS", &[(79, "2"), (49, "0"), (49, "-5")])), &points());
+    let [dots] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    assert!(dots.appearance.stroke().is_some_and(|s| s.cap == LineCap::Round), "{:?}", r.warnings);
+    // Dashes and dots together: the dots take round caps on a path of their own, and the dashes
+    // keep butt caps, so they do not grow into their gaps.
+    let mixed = [(79, "4"), (49, "3"), (49, "-2"), (49, "0"), (49, "-5")];
+    let r = open(&entities(&pattern_hatch("CONTINUOUS", &mixed)), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [hatch_art] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let [dashes, dots] = &hatch_art.children().unwrap()[..] else { panic!("dashes and dots: {:?}", hatch_art.kind) };
+    assert!(dashes.appearance.stroke().is_some_and(|s| s.cap != LineCap::Round));
+    assert!(dots.appearance.stroke().is_some_and(|s| s.cap == LineCap::Round));
+    let length = |n: &Node| {
+        let pts = path_points(n);
+        pts[0].distance(*pts.last().unwrap())
+    };
+    let pieces = |n: &Node| match &n.kind {
+        NodeKind::Compound { children, .. } => children.iter().map(|c| (**c).clone()).collect(),
+        _ => vec![n.clone()],
+    };
+    assert!(pieces(dashes).iter().all(|c| length(c) > 1e-9), "no dots among the dashes");
+    assert!(pieces(dots).iter().all(|c| length(c) < 1e-9), "only dots");
+    // Without its pattern lines a pattern hatch still comes in as its boundary, with a note.
+    let r = open(&entities(&hatch("0")), &points());
+    assert!(r.warnings.iter().any(|w| w.contains("without usable pattern lines")), "{:?}", r.warnings);
+}
+
+#[test]
+fn user_defined_double_hatches_draw_level_and_vertical_lines() {
+    for double in ["1", "0"] {
+        let mut e = pattern_hatch("CONTINUOUS", &[]);
+        let kind = e.iter().position(|p| *p == (76, "1")).unwrap();
+        e[kind] = (76, "0");
+        e.insert(kind + 1, (77, double));
+        let r = open(&entities(&e), &points());
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let [lines] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+        let NodeKind::Compound { children, .. } = &lines.kind else { panic!("{:?}", lines.kind) };
+        let (mut level, mut vertical) = (0, 0);
+        for c in children {
+            let pts = path_points(c);
+            let (a, b) = (pts[0], *pts.last().unwrap());
+            if (a.y - b.y).abs() < 1e-9 && (a.x - b.x).abs() > 1e-9 {
+                level += 1;
+            } else if (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() > 1e-9 {
+                vertical += 1;
+            } else {
+                panic!("level or vertical piece: {a:?} {b:?}");
+            }
+        }
+        assert!(level > 0, "level pieces with double = {double}");
+        assert_eq!(vertical > 0, double == "1", "vertical pieces with double = {double}");
+    }
+}
+
+#[test]
+fn pattern_hatches_share_the_drawings_budget() {
+    // Keep the fixture's square alone so every fallback is one closed path.
+    let mut hatch = pattern_hatch("CONTINUOUS", &[]);
+    let hole = hatch.iter().position(|p| *p == (92, "0")).unwrap();
+    let end = hatch.iter().position(|p| p.0 == 75).unwrap();
+    hatch.drain(hole..end);
+    *hatch.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "1");
+    let limit = super::hatch::MAX_TOTAL_PIECES;
+    let count = limit / 10 + 5;
+    let e = hatch.repeat(count);
+    let r = open(&entities(&e), &points());
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings[0].contains("2,000,000 dashes in all"), "{:?}", r.warnings);
+    let art = r.document.layers[0].children().unwrap();
+    assert_eq!(art.len(), count, "each hatch keeps its place");
+    let mut pieces = 0;
+    let mut boundaries = 0;
+    for n in art {
+        if let NodeKind::Compound { children, .. } = &n.kind {
+            assert_eq!(boundaries, 0, "all hatches after exhaustion keep their boundaries");
+            pieces += children.len();
+            assert!(children.iter().all(|c| c.path_data().is_some_and(|p| p.subpaths.iter().all(|s| !s.closed))));
+        } else {
+            let path = n.path_data().unwrap();
+            assert_eq!(path.subpaths.len(), 1);
+            assert!(path.subpaths[0].closed);
+            boundaries += 1;
+        }
+    }
+    assert!(pieces > 0 && pieces <= limit, "{pieces} pieces against {limit}");
+    assert!(boundaries >= 5, "hatches past the budget keep their boundaries");
+}
+
+/// [`hatch`]'s square with a round hole, filled with gradient `name` at `angle` (radians) from
+/// a true color (red) to color 5 (blue), or from red alone with `tint`.
+fn gradient_hatch(name: &'static str, angle: &'static str, tint: Option<&'static str>) -> Vec<(i32, &'static str)> {
+    let mut e = hatch("1");
+    e.extend([(450, "1"), (451, "0"), (452, if tint.is_some() { "1" } else { "0" }), (453, "2"), (460, angle), (461, "0")]);
+    e.extend([(462, tint.unwrap_or("0")), (463, "0"), (63, "1"), (421, "16711680"), (463, "1"), (63, "5"), (470, name)]);
+    e
+}
+
+fn gradient_of(n: &Node) -> vectorcraft_color::GradientPaint {
+    match n.appearance.fill().map(|f| &f.paint) {
+        Some(Paint::Gradient(g)) => (**g).clone(),
+        other => panic!("not a gradient: {other:?}"),
+    }
+}
+
+#[test]
+fn gradient_hatches_keep_their_gradient() {
+    let r = open(&entities(&gradient_hatch("LINEAR", "0", None)), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let g = gradient_of(area);
+    let colors: Vec<[u8; 4]> = g.gradient.stops.iter().map(|s| s.color.to_rgba8(1.0)).collect();
+    assert_eq!(g.gradient.kind, vectorcraft_color::GradientKind::Linear);
+    assert_eq!(colors, [[255, 0, 0, 255], [0, 0, 255, 255]], "the true color, then color 5");
+    // Level, across the square from left to right through its middle.
+    let (h, geom) = (height(&r.document), g.geom.unwrap());
+    assert!(geom.start.distance(Point::new(0.0, h - 50.0)) < 1e-9 && geom.end.distance(Point::new(100.0, h - 50.0)) < 1e-9, "{geom:?}");
+    // A quarter turn runs it up the square: from the bottom (larger y in the document) to the top.
+    let r = open(&entities(&gradient_hatch("LINEAR", "1.5707963267948966", None)), &points());
+    let geom = gradient_of(&r.document.layers[0].children().unwrap()[0]).geom.unwrap();
+    assert!(geom.start.distance(Point::new(50.0, h)) < 1e-6 && geom.end.distance(Point::new(50.0, h - 100.0)) < 1e-6, "{geom:?}");
+    // A one-color sphere tinted to white: white in the center, red at the edge.
+    let r = open(&entities(&gradient_hatch("SPHERICAL", "0", Some("1"))), &points());
+    let g = gradient_of(&r.document.layers[0].children().unwrap()[0]);
+    let colors: Vec<[u8; 4]> = g.gradient.stops.iter().map(|s| s.color.to_rgba8(1.0)).collect();
+    assert_eq!((g.gradient.kind, colors), (vectorcraft_color::GradientKind::Radial, vec![[255; 4], [255, 0, 0, 255]]));
+    assert!(g.geom.unwrap().start.distance(Point::new(50.0, h - 50.0)) < 1e-9);
+}
+
+#[test]
+fn block_gradient_stops_keep_the_inserts_color() {
+    for (color, layer) in [("0", "Doors"), ("256", "0")] {
+        for (second, tint) in [(false, None), (true, None), (false, Some("1"))] {
+            let mut hatch = gradient_hatch("LINEAR", "0", tint);
+            // The hatch's explicit color and other properties do not need insert inheritance.
+            hatch.splice(1..1, [(8, layer), (6, "CONTINUOUS"), (370, "25")]);
+            hatch.retain(|p| p.0 != 421);
+            let stop = hatch.iter_mut().filter(|p| p.0 == 63).nth(usize::from(second)).unwrap();
+            *stop = (63, color);
+            let inserts = [(0, "INSERT"), (8, "Doors"), (2, "Door"), (62, "3"), (10, "0"), (20, "0")];
+            let r = open(&with_door(&hatch, &inserts), &points());
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+            let [symbol] = &r.document.symbols[..] else { panic!("one symbol") };
+            let g = gradient_of(&symbol.art);
+            let stop = &g.gradient.stops[usize::from(second)];
+            let expected = if color == "0" { [0, 255, 0, 255] } else { [0, 0, 255, 255] };
+            assert_eq!(stop.color.to_rgba8(1.0), expected, "color {color}, second {second}, tint {tint:?}");
+        }
+    }
+}
+
+#[test]
+fn gradient_hatches_far_out_keep_their_fill() {
+    // A sphere hatch on a strip 10 wide ending 1e12 out: its circle reaches past 1e12, and the
+    // strip still comes in, centered on the artboard.
+    let mut e = vec![(0, "HATCH"), (62, "1"), (10, "0"), (20, "0"), (30, "0"), (2, "SOLID"), (70, "1"), (71, "0"), (91, "1")];
+    e.extend([(92, "3"), (72, "0"), (73, "1"), (93, "4")]);
+    for (x, y) in [("999999999990", "0"), ("1000000000000", "0"), ("1000000000000", "100"), ("999999999990", "100")] {
+        e.extend([(10, x), (20, y)]);
+    }
+    e.extend([(97, "0"), (75, "0"), (76, "1"), (98, "0")]);
+    e.extend([(450, "1"), (451, "0"), (452, "0"), (453, "2"), (460, "0"), (461, "0")]);
+    e.extend([(462, "0"), (463, "0"), (63, "1"), (463, "1"), (63, "5"), (470, "SPHERICAL")]);
+    let r = open(&entities(&e), &ImportOptions { center: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    assert_eq!(gradient_of(area).gradient.kind, vectorcraft_color::GradientKind::Radial);
+    assert_eq!(bounds(area).width().round(), 10.0);
+}
+
+/// [`with_door`] with a dashed linetype `DASHED` in the drawing.
+fn with_dashed_door(block_art: &[(i32, &'static str)], inserts: &[(i32, &'static str)]) -> Vec<u8> {
+    let mut blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Door"), (70, "0"), (10, "5"), (20, "5"), (3, "Door")];
+    blocks.extend_from_slice(block_art);
+    blocks.push((0, "ENDBLK"));
+    let tables = [
+        (0, "TABLE"),
+        (2, "LTYPE"),
+        (0, "LTYPE"),
+        (2, "DASHED"),
+        (73, "2"),
+        (40, "15"),
+        (49, "10"),
+        (49, "-5"),
+        (0, "ENDTAB"),
+        (0, "TABLE"),
+        (2, "LAYER"),
+        (0, "LAYER"),
+        (2, "Doors"),
+        (70, "0"),
+        (62, "5"),
+        (6, "CONTINUOUS"),
+        (0, "ENDTAB"),
+    ];
+    drawing(&[], &tables, &blocks, inserts)
+}
+
+/// Whether `n` or any object inside it has a dashed stroke.
+fn dashed(n: &Node) -> bool {
+    n.appearance.stroke().is_some_and(|s| s.dash.is_some()) || n.children().is_some_and(|c| c.iter().any(|c| dashed(c)))
+}
+
+#[test]
+fn block_pattern_hatches_ignore_the_inserts_linetype() {
+    let inserts = [(0, "INSERT"), (2, "Door"), (62, "1"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Door"), (62, "3"), (10, "200"), (20, "0")];
+    // Pattern lines draw without a linetype: inserts of other colors share one symbol.
+    let mut lines = pattern_hatch("BYBLOCK", &[]);
+    lines.splice(1..1, [(8, "Doors"), (370, "25")]);
+    let r = open(&with_door(&lines, &inserts), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.document.symbols.len(), 1);
+    // A pattern hatch drawn as its boundary strokes it in the insert's linetype.
+    let mut boundary = hatch("0");
+    boundary.splice(1..1, [(8, "Doors"), (370, "25"), (6, "BYBLOCK")]);
+    let r = open(&with_door(&boundary, &inserts), &points());
+    assert_eq!(r.document.symbols.len(), 2, "{:?}", r.warnings);
+
+    // Inserts of one color, one dashed and one continuous.
+    let inserts =
+        [(0, "INSERT"), (2, "Door"), (6, "DASHED"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Door"), (6, "CONTINUOUS"), (10, "200"), (20, "0")];
+    let r = open(&with_dashed_door(&lines, &inserts), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [symbol] = &r.document.symbols[..] else { panic!("one symbol for both linetypes") };
+    assert!(!dashed(&symbol.art), "pattern lines carry no linetype dashes");
+    // The boundary drawn for each insert takes that insert's linetype.
+    let r = open(&with_dashed_door(&boundary, &inserts), &points());
+    assert_eq!(r.document.symbols.len(), 2, "{:?}", r.warnings);
+    let looks: Vec<bool> = leaves(&r.document)
+        .iter()
+        .map(|n| {
+            let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { panic!("{:?}", n.kind) };
+            dashed(&r.document.symbols.iter().find(|s| s.name == *symbol).unwrap().art)
+        })
+        .collect();
+    assert_eq!(looks, [true, false], "the dashed insert's boundary is dashed, the continuous one's is not");
 }
 
 #[test]

@@ -17,7 +17,7 @@ pub const COMMAND: &str = "addon.color.swatchLegend";
 pub const VALUES: [(&str, &str); 5] = [("hex", "HEX"), ("rgb", "RGB"), ("cmyk", "CMYK"), ("lab", "Lab"), ("gray", "Grayscale")];
 
 /// How the dialog's values reach the command.
-pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None };
+pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None, pin_opening_artboard: false };
 
 /// The command's params from the dialog's fields.
 pub(crate) fn params(fields: &DialogFields) -> Value {

@@ -326,7 +326,9 @@ mod tests {
         app.run("view.setZoom", json!({"zoom": 100})).unwrap();
         let mut panel = crate::tests::panel_harness::Panel::new(app, draw);
         panel.app().ui.status.clear();
-        panel.type_into("Zoom", "80..2");
+        let decimal = craft::i18n::Format::new(&craft::i18n::Region::system(), craft::i18n::Digits::Latin).number_ungrouped(0.2, 1);
+        let mark = decimal.strip_prefix('0').unwrap().strip_suffix('2').unwrap();
+        panel.type_into("Zoom", &format!("80{mark}{mark}2"));
         {
             let app = panel.app();
             assert!((app.view().unwrap().zoom - 0.8).abs() < 1e-9, "applies the valid prefix");
