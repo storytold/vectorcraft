@@ -598,13 +598,18 @@ fn round_strokes(n: &mut Node) -> bool {
 /// Snap path object `n`'s horizontal and vertical straight segments ([`snap_segments`]). A path
 /// with Live Corners snaps the outline its corners are cut from. Another live shape is moved and
 /// scaled as a whole instead, from its path's bounds to the bounds of the snapped path, so that it
-/// stays a live shape. Returns whether it changed.
+/// stays a live shape. Relative radii of corners the snap straightens or bends are converted as an
+/// anchor edit converts them ([`vectorcraft_doc::rebase_relative_radii`]). Returns whether it changed.
 fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
     let NodeKind::Path { path, live, .. } = &mut n.kind else { return false };
     let Some(shape) = live.as_deref_mut() else { return snap_segments(path, half) };
-    if let LiveShape::Path { base, .. } = shape {
+    if let LiveShape::Path { base, radii, radii_relative, .. } = shape {
+        let before = radii_relative.then(|| base.clone());
         if !snap_segments(base, half) {
             return false;
+        }
+        if let Some(before) = before {
+            vectorcraft_doc::rebase_relative_radii(&before, base, radii);
         }
         *path = shape.to_path();
         return true;
