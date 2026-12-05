@@ -92,7 +92,7 @@ impl FontFace {
 }
 
 /// Whether `c` is in the Thai block, whose marks need the face's layout features.
-fn is_thai(c: char) -> bool {
+pub fn is_thai(c: char) -> bool {
     ('\u{0e00}'..='\u{0e7f}').contains(&c)
 }
 
