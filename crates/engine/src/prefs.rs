@@ -55,6 +55,11 @@ pub struct Prefs {
     /// re-mapped by the turn, scale and move that take its old ends to its new ends. Off (the
     /// default), the handles of a moved anchor move with it and the other handles stay.
     pub interpolate_control_points: bool,
+    /// General › Keep Handle Angles When Reshaping Segments: the default of the `keepAngles` param
+    /// of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved segment dragged
+    /// with Direct Selection or the Anchor Point tool). On, both handles keep their directions and
+    /// only change length. Off (the default), they move with the drag.
+    pub reshape_keeps_handle_angles: bool,
     /// General › Delete Removes Anchor Points and Keeps Paths Joined: the default of the
     /// `keepJoined` param of `edit.clear` (the Delete and Backspace keys and Edit › Clear). On,
     /// Clear removes the direct-selected anchors of a path as Remove Anchor Points does, refitting
@@ -572,6 +577,7 @@ impl Default for Prefs {
             corner_radius: 12.0,
             disable_auto_add_delete: false,
             interpolate_control_points: false,
+            reshape_keeps_handle_angles: false,
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             use_precise_cursors: false,

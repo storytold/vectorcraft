@@ -240,6 +240,17 @@ impl Anchor {
     }
 }
 
+/// The unit directions of curve `c`'s handles, from each end to its handle: a retracted handle
+/// takes the direction to the other handle's end, and one with neither is zero.
+fn handle_directions(c: &CubicBez) -> (kurbo::Vec2, kurbo::Vec2) {
+    let direction = |anchor: Point, handle: Point, other: Point| {
+        let dir = if handle.distance(anchor) > EPS { handle - anchor } else { other - anchor };
+        let len = dir.hypot();
+        if len > EPS { dir / len } else { kurbo::Vec2::ZERO }
+    };
+    (direction(c.p0, c.p1, c.p2), direction(c.p3, c.p2, c.p1))
+}
+
 fn is_collinear(p: Point, a: Point, b: Point) -> bool {
     let va = a - p;
     let vb = b - p;
@@ -471,6 +482,13 @@ impl SubPath {
     /// it stays as it is. False, with nothing changed, when the bend changes nothing.
     pub fn nudge_segment(&mut self, seg: usize, dv: kurbo::Vec2) -> bool {
         let Some((h_out, h_in)) = self.nudged_handles(seg, dv) else { return false };
+        self.place_bent_handles(seg, h_out, h_in);
+        true
+    }
+    /// Place segment `seg`'s outgoing handle at `h_out` and incoming one at `h_in`, as
+    /// [`Self::nudge_segment`] does: a handle that flips or grows out of its anchor makes the anchor
+    /// a corner, and one that keeps its direction leaves a smooth anchor smooth.
+    fn place_bent_handles(&mut self, seg: usize, h_out: Point, h_in: Point) {
         let n = self.anchors.len();
         // Turned when the new handle doesn't point the way the old one did.
         let turned = |a: &Anchor, old: Point, new: Point| (old - a.p).dot(new - a.p) <= 0.0;
@@ -486,7 +504,6 @@ impl SubPath {
             let independent = turned(b, b.h_in, h_in);
             b.set_handle(false, h_in, independent);
         }
-        true
     }
     /// The outgoing handle at the start and the incoming one at the end that segment `seg` gets
     /// from the arrow keys' step `dv`. Each handle keeps its direction and changes length in
@@ -501,12 +518,7 @@ impl SubPath {
             return None;
         }
         let c = self.segment(seg);
-        let direction = |anchor: Point, handle: Point, other: Point| {
-            let dir = if handle.distance(anchor) > EPS { handle - anchor } else { other - anchor };
-            let len = dir.hypot();
-            if len > EPS { dir / len } else { kurbo::Vec2::ZERO }
-        };
-        let (u0, u1) = (direction(c.p0, c.p1, c.p2), direction(c.p3, c.p2, c.p1));
+        let (u0, u1) = handle_directions(&c);
         let (d0, d1) = (dv.dot(u0), dv.dot(u1));
         // Handles that change by k·d0 and k·d1 move the middle B(1/2) by 3/8·k·(d0·u0 + d1·u1),
         // whose part along dv is 3/8·k·(d0² + d1²)/|dv|: one |dv| for k = 8/3·|dv|²/(d0² + d1²),
@@ -517,6 +529,35 @@ impl SubPath {
         }
         let k = 8.0 / 3.0 * (dv.hypot2() / sum).min(1.0);
         Some((c.p1 + u0 * (k * d0), c.p2 + u1 * (k * d1)))
+    }
+    /// Bend segment `seg` so its point at `t` moves by `dv` while both handles keep the directions
+    /// u0, u1 that [`Self::nudged_handles`] takes and only change length (General › Keep Handle
+    /// Angles When Reshaping Segments). Handles p1 + k0·u0 and p2 + k1·u1 move B(t) by
+    /// a·k0·u0 + b·k1·u1, a = 3t(1-t)² and b = 3t²(1-t), solved for dv by damped least squares in
+    /// k0' = a·k0 and k1' = b·k1, so the point lands at, or as near as it can to, the pointer
+    /// without the handles shooting off as their directions near parallel. The handles are placed
+    /// as [`Self::nudge_segment`] places them. A straight segment has no angles to keep and bends as
+    /// [`Self::bend_segment`] bends it. False when there is no such segment.
+    pub fn bend_segment_keeping_angles(&mut self, seg: usize, t: f64, dv: kurbo::Vec2) -> bool {
+        if seg >= self.segment_count() {
+            return false;
+        }
+        if self.segment_is_line(seg) {
+            return self.bend_segment(seg, t, dv);
+        }
+        let c = self.segment(seg);
+        let (u0, u1) = handle_directions(&c);
+        let (a, b) = (3.0 * t * (1.0 - t) * (1.0 - t), 3.0 * t * t * (1.0 - t));
+        // k' = (MᵀM + λI)⁻¹ Mᵀ dv with M = [u0, u1], so MᵀM = [[1, cos], [cos, 1]], cos = u0·u1.
+        // λ = 1e-3 keeps k' under about 16·|dv| however near parallel the handles are, and misses
+        // the pointer by about 0.2 % of the drag on handles 40° apart.
+        let lambda = 1e-3;
+        let (cos, d) = (u0.dot(u1), 1.0 + lambda);
+        let det = d * d - cos * cos;
+        let (r0, r1) = (u0.dot(dv), u1.dot(dv));
+        let (k0, k1) = ((d * r0 - cos * r1) / (det * a), (d * r1 - cos * r0) / (det * b));
+        self.place_bent_handles(seg, c.p1 + u0 * k0, c.p2 + u1 * k1);
+        true
     }
 
     /// Split segment `seg` at parameter `t`, inserting a new anchor. Returns the new anchor index.
@@ -1412,5 +1453,120 @@ mod tests {
         let closed = SubPath::polyline(&pts, true);
         assert!(closed.has_segment(0, false) && closed.has_segment(2, true));
         assert!(!SubPath::polyline(&pts[..1], true).has_segment(0, true));
+    }
+
+    /// A curve from (0, 0) to (300, 0) with handles to (60, -90) and (260, -40), between smooth
+    /// anchors whose other handles lead on to the segments beside it.
+    fn smooth_curve() -> SubPath {
+        SubPath::new(
+            vec![
+                Anchor::smooth(Point::new(-100.0, 50.0), Point::new(-100.0, 0.0)),
+                Anchor::smooth(Point::new(0.0, 0.0), Point::new(60.0, -90.0)),
+                Anchor::smooth(Point::new(300.0, 0.0), Point::new(340.0, 40.0)),
+                Anchor::corner(Point::new(400.0, 50.0)),
+            ],
+            false,
+        )
+    }
+
+    fn handle_direction(anchor: Point, handle: Point) -> kurbo::Vec2 {
+        (handle - anchor) / (handle - anchor).hypot()
+    }
+
+    /// Keeping the angles, both handles only change length, whatever the drag and wherever the
+    /// segment is grabbed, and the grabbed point lands under the pointer (within the damping's
+    /// small miss).
+    #[test]
+    fn bending_keeping_angles_keeps_the_handle_directions_and_lands_the_point() {
+        let before = smooth_curve();
+        let (u0, u1) =
+            (handle_direction(before.anchors[1].p, before.anchors[1].h_out), handle_direction(before.anchors[2].p, before.anchors[2].h_in));
+        for t in [0.1, 0.3, 0.5, 0.8] {
+            for dv in [kurbo::Vec2::new(0.0, -30.0), kurbo::Vec2::new(25.0, 10.0), kurbo::Vec2::new(-15.0, -5.0)] {
+                let mut sp = smooth_curve();
+                let grabbed = sp.segment(1).eval(t);
+                assert!(sp.bend_segment_keeping_angles(1, t, dv));
+                let landed = sp.segment(1).eval(t).distance(grabbed + dv);
+                assert!(landed < 0.05, "t {t}, {dv:?}: the grabbed point is {landed} off the pointer");
+                let (a, b) = (sp.anchors[1], sp.anchors[2]);
+                assert!(handle_direction(a.p, a.h_out).cross(u0).abs() < 1e-9, "t {t}, {dv:?}: {a:?}");
+                assert!(handle_direction(b.p, b.h_in).cross(u1).abs() < 1e-9, "t {t}, {dv:?}: {b:?}");
+            }
+        }
+    }
+
+    /// A handle that keeps pointing its way leaves its smooth anchor smooth, turning the handle
+    /// beside it as a smooth anchor does; one pushed through its anchor makes it a corner, and the
+    /// segment beside it stays as it was.
+    #[test]
+    fn bending_keeping_angles_makes_a_flipped_handles_anchor_a_corner() {
+        let before = smooth_curve();
+        let mut sp = smooth_curve();
+        // Pulled down and back near the start, the start's handle (pointing up) flips; the end's
+        // grows.
+        assert!(sp.bend_segment_keeping_angles(1, 0.3, kurbo::Vec2::new(-47.0, 36.0)));
+        let (a, b) = (sp.anchors[1], sp.anchors[2]);
+        assert!((a.h_out - a.p).dot(before.anchors[1].h_out - a.p) < 0.0, "the start's handle flips: {a:?}");
+        assert_eq!((a.kind, a.h_in), (AnchorKind::Corner, before.anchors[1].h_in));
+        assert_eq!(b.kind, AnchorKind::Smooth, "{b:?}");
+        assert!((b.h_out - b.p).cross(b.p - b.h_in).abs() < 1e-6, "the end stays smooth: {b:?}");
+    }
+
+    /// A straight segment has no handle angles to keep: it bends as `bend_segment` bends it.
+    #[test]
+    fn bending_a_straight_segment_keeping_angles_bends_it_evenly() {
+        let line = || SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(300.0, 0.0)], false);
+        let (mut kept, mut bent) = (line(), line());
+        assert!(kept.bend_segment_keeping_angles(0, 0.3, kurbo::Vec2::new(10.0, 60.0)));
+        assert!(bent.bend_segment(0, 0.3, kurbo::Vec2::new(10.0, 60.0)));
+        assert_eq!(kept.anchors, bent.anchors);
+        assert!(!line().bend_segment_keeping_angles(1, 0.5, kurbo::Vec2::new(0.0, 1.0)), "no such segment");
+    }
+
+    /// An arch from (0, 0) to (300, 0) whose handles, 100 long, point up, the end's turned by
+    /// `degrees` toward the start.
+    fn arch(degrees: f64) -> SubPath {
+        let mut sp = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(300.0, 0.0)], false);
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        sp.anchors[0].h_out = Point::new(0.0, -100.0);
+        sp.anchors[1].h_in = Point::new(300.0 - 100.0 * sin, -100.0 * cos);
+        sp
+    }
+
+    /// How far each handle's end moved from `before` to `after`, in points.
+    fn handle_moves(before: &SubPath, after: &SubPath) -> [f64; 2] {
+        let (b, a) = (before.segment(0), after.segment(0));
+        [a.p1.distance(b.p1), a.p2.distance(b.p2)]
+    }
+
+    /// An arch whose handles both point straight up can only move its point up or down: it gets
+    /// there (within the damping's small miss), and a sideways drag leaves the handles upright and
+    /// of bounded length.
+    #[test]
+    fn bending_an_arch_with_parallel_handles_lands_as_close_as_it_can() {
+        for (t, dv) in [(0.5, kurbo::Vec2::new(0.0, -40.0)), (0.2, kurbo::Vec2::new(30.0, 20.0))] {
+            let mut sp = arch(0.0);
+            let grabbed = sp.segment(0).eval(t);
+            assert!(sp.bend_segment_keeping_angles(0, t, dv));
+            let (a, b) = (sp.anchors[0], sp.anchors[1]);
+            assert!(a.h_out.x == a.p.x && b.h_in.x == b.p.x, "t {t}: the handles stay upright, {a:?} {b:?}");
+            let landed = sp.segment(0).eval(t);
+            assert!((landed.y - (grabbed + dv).y).abs() < 0.05, "t {t}: the point lands at the pointer's height, {landed:?}");
+            let moves = handle_moves(&arch(0.0), &sp);
+            assert!(moves.iter().all(|m| *m < 10.0 * dv.hypot()), "t {t}: {moves:?}");
+        }
+    }
+
+    /// Handles 0.1° from parallel can barely move the point sideways: a sideways drag changes
+    /// their lengths by less than ten times the drag instead of shooting them off.
+    #[test]
+    fn a_sideways_drag_on_nearly_parallel_handles_keeps_them_bounded() {
+        let dv = kurbo::Vec2::new(30.0, 0.0);
+        for t in [0.2, 0.5, 0.8] {
+            let mut sp = arch(0.1);
+            assert!(sp.bend_segment_keeping_angles(0, t, dv));
+            let moves = handle_moves(&arch(0.1), &sp);
+            assert!(moves.iter().all(|m| *m < 10.0 * dv.hypot()), "t {t}: {moves:?}");
+        }
     }
 }
