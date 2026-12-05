@@ -27,7 +27,7 @@ const MAX_NODES: usize = 2_000_000;
 /// per item of the block looked at for it (art on hidden layers too).
 const MAX_VISITS: usize = if cfg!(test) { 1_000_000 } else { 20_000_000 };
 /// The most path elements an import makes (blocks drawn as art are copied for every placement).
-const MAX_ELEMENTS: usize = if cfg!(test) { 1_000_000 } else { 4_000_000 };
+pub(crate) const MAX_ELEMENTS: usize = if cfg!(test) { 1_000_000 } else { 4_000_000 };
 /// The most dash lengths an import keeps (every dashed path holds its own copy of its pattern).
 const MAX_DASH_VALUES: usize = if cfg!(test) { 1_000 } else { 4_000_000 };
 /// The most bytes of text, font names and symbol names an import copies into objects (a block's
@@ -128,7 +128,7 @@ impl<'d, 'a> Build<'d, 'a> {
         Self {
             d,
             o,
-            conv: Converter::default(),
+            conv: Converter::new(d.regions.clone()),
             doc: Document::new(1.0, 1.0),
             blocks: HashMap::new(),
             bounds: HashMap::new(),

@@ -19,7 +19,7 @@ const SCOPES: [(&str, &str); 2] = [("selection", "Selection"), ("document", "Doc
 const KINDS: [(&str, &str); 3] = [("groups", "Groups"), ("clipGroups", "Clipping Masks"), ("compoundPaths", "Compound Paths")];
 
 /// How the dialog's values reach the command.
-pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None };
+pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None, pin_opening_artboard: false };
 
 /// The dialog's rows.
 fn rows() -> Vec<Param> {

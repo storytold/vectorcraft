@@ -346,7 +346,27 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
             }
             r
         }
-        _ => engine(app, "file.place", &p),
+        _ => match crate::placing::given_bytes(app, &p) {
+            // A drawing placed through its import options places the bytes the dialog showed.
+            Some(bytes) => {
+                // The edit the tool computes on another thread comes first; when it fails, nothing
+                // is placed, as `file.place` run as a command does.
+                let r = app.session.finish_tool_edit();
+                let failed = r.as_ref().err().map(ToString::to_string);
+                crate::canvas::apply_requests(app, r);
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(bytes).read());
+                let r = job.and_then(|read| app.session.place_read(read)).map_err(|e| e.to_string());
+                app.sync_views();
+                if let Err(e) = &r {
+                    app.status(e.clone());
+                }
+                r
+            }
+            None => engine(app, "file.place", &p),
+        },
     }
 }
 

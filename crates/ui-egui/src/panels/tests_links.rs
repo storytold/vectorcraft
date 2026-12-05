@@ -1037,6 +1037,33 @@ fn unembed_writes_several_images_to_one_picked_folder() {
     assert_eq!(app.ui.status, format!("Unembedded 2 images to {picked}"));
 }
 
+/// In the document portal, which takes only the name its save panel answered, Unembed… writes
+/// nothing under a name it had to complete (`photo` for a PNG): the panel opens again in the answer's
+/// folder suggesting `photo.png`, and its answer is written and linked.
+#[test]
+fn unembed_asks_again_for_a_name_the_document_portal_did_not_grant() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("unembed-portal");
+    let (mut app, _, embedded) = app(&dir);
+    let picker = scripted(&mut app);
+    let ctx = crate::testing::ui_context();
+    let portal = "/run/user/1000/doc/a1b2c3d4";
+    super::links::unembed(&mut app, embedded, "embedded.png");
+    picker.answer_saved(&format!("{portal}/photo"), None);
+    poll(&mut app, &ctx);
+    assert_eq!(app.run("links.info", json!({"id": embedded})).unwrap()["status"], "embedded", "nothing is written or linked");
+    let requests = picker.requests();
+    let [_, again] = requests.as_slice() else { panic!("the save panel opens again: {requests:?}") };
+    assert_eq!(again.file_name.as_deref(), Some("photo.png"));
+    assert_eq!(again.directory.as_deref(), Some(std::path::Path::new(portal)));
+    assert!(app.ui.status.contains("photo.png"), "{}", app.ui.status);
+    let granted = dir.0.join("photo.png").to_string_lossy().into_owned();
+    picker.answer_saved(&granted, None);
+    poll(&mut app, &ctx);
+    assert_eq!(app.run("links.info", json!({"id": embedded})).unwrap()["path"], granted.as_str());
+    assert_eq!(picker.requests().len(), 2, "a granted name is written without asking again");
+}
+
 #[test]
 fn switching_documents_dismisses_a_links_row_menu() {
     let dir = Folder::new("context-switched-document");

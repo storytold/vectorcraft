@@ -89,16 +89,16 @@ pub fn menu() -> Vec<Node> {
     ]
 }
 
-static GRID_SPEC: Spec = Spec { command: GRID, params: grid_params, found: None };
-static OFFSET_SPEC: Spec = Spec { command: OFFSET, params: offset_params, found: None };
-static REPLACE_SPEC: Spec = Spec { command: REPLACE, params: replace_params, found: None };
-static SIZE_SPEC: Spec = Spec { command: SIZE, params: size_params, found: None };
-static MATCH_SPEC: Spec = Spec { command: MATCH, params: match_params, found: None };
-static ROWS_SPEC: Spec = Spec { command: ROWS, params: group_rows_params, found: None };
-static OPACITY_SPEC: Spec = Spec { command: OPACITY, params: opacity_params, found: None };
-static SORT_SPEC: Spec = Spec { command: SORT, params: sort_params, found: None };
-static GUIDES_SPEC: Spec = Spec { command: GUIDES, params: guides_params, found: None };
-static MARKS_SPEC: Spec = Spec { command: MARKS, params: marks_params, found: None };
+static GRID_SPEC: Spec = Spec { command: GRID, params: grid_params, found: None, pin_opening_artboard: false };
+static OFFSET_SPEC: Spec = Spec { command: OFFSET, params: offset_params, found: None, pin_opening_artboard: false };
+static REPLACE_SPEC: Spec = Spec { command: REPLACE, params: replace_params, found: None, pin_opening_artboard: false };
+static SIZE_SPEC: Spec = Spec { command: SIZE, params: size_params, found: None, pin_opening_artboard: false };
+static MATCH_SPEC: Spec = Spec { command: MATCH, params: match_params, found: None, pin_opening_artboard: false };
+static ROWS_SPEC: Spec = Spec { command: ROWS, params: group_rows_params, found: None, pin_opening_artboard: false };
+static OPACITY_SPEC: Spec = Spec { command: OPACITY, params: opacity_params, found: None, pin_opening_artboard: false };
+static SORT_SPEC: Spec = Spec { command: SORT, params: sort_params, found: None, pin_opening_artboard: false };
+static GUIDES_SPEC: Spec = Spec { command: GUIDES, params: guides_params, found: None, pin_opening_artboard: false };
+static MARKS_SPEC: Spec = Spec { command: MARKS, params: marks_params, found: None, pin_opening_artboard: false };
 
 /// The dialog over `rows`, titled by the heading of `command`.
 fn dialog<'a>(command: &str, rows: Vec<Param>) -> ParamDialog<'a> {
