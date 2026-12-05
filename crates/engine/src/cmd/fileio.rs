@@ -151,9 +151,9 @@ mod formats;
 pub(crate) use access::FILES_READ;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
+pub(crate) use access::{READ_TOO_LARGE, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
-pub(crate) use access::{check_images_in, check_scripts_of, with_readable_settings_folder};
 pub use access::{check_linked_images, check_linked_scripts, write_file_with, write_save_file, write_save_file_with};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

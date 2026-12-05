@@ -9,8 +9,8 @@ use craft::behavior::{CancelReason, CanvasView, Cursor, PointerKind as Device, P
 use craft::keymap::{Chord, Key};
 use craft::ui::canvas::ToolPath;
 use craft::ui::canvas::{
-    Autoscroll, CanvasTool, Momentary, MomentaryCommands, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey,
-    ToolPass, ToolPointer,
+    Autoscroll, CanvasTool, Momentary, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey, ToolPass,
+    ToolPointer,
 };
 use craft::ui::contract::DragPreview;
 use craft::ui::runtime::drag;
@@ -47,6 +47,7 @@ const PLANES: &[Chord] =
     &[Chord::plain(Key::Num1), Chord::plain(Key::Num2), Chord::plain(Key::Num3), Chord::plain(Key::Num4), Chord::plain(Key::Num5)];
 const TAB: &[Chord] = &[Chord::plain(Key::Tab)];
 const HOME_END: &[Chord] = &[Chord::plain(Key::Home), Chord::plain(Key::End)];
+const LETTER_E: &[Chord] = &[Chord::plain(Key::E)];
 
 /// The modifiers of an egui key event, as the engine's tools read them.
 pub fn mods(m: egui::Modifiers, space: bool) -> Mods {
@@ -489,6 +490,8 @@ impl CanvasTool for SessionTool<'_> {
             _ if claim(&mut app, EngineKey::Digit(1)) => PLANES,
             _ if claim(&mut app, EngineKey::Tab) => TAB,
             _ if claim(&mut app, EngineKey::Home) => HOME_END,
+            // The Extend Path tool's E cycles its shape with no drag running too.
+            _ if claim(&mut app, EngineKey::Letter('e')) => LETTER_E,
             _ => &[],
         };
         let mut claims = ToolClaims::NONE.keys(keys);
@@ -656,37 +659,6 @@ impl CanvasTool for SessionTool<'_> {
     }
 }
 
-/// Ends the held momentary command (Space's Hand, Cmd+Space's Zoom...) once none of the keys that were down when it
-/// started is down, and returns the command still held. The shortcut board drops a queued release when the canvas
-/// does not run on the frame the key goes up (a dialog or another tab in front). A hold that started with no key down
-/// (automation) lasts until its release.
-///
-/// Temporary: craft-libs#5056 ends the hold inside the tool host. Remove this function, [`note_momentary_keys`],
-/// their calls and `CanvasCache::momentary_keys` once the craft-libs pin includes that change.
-fn end_missed_momentary(ctx: &egui::Context, momentary: &mut Momentary, keys: &mut Vec<Key>) -> Option<MomentaryCommands> {
-    let held = momentary.held()?;
-    if keys.is_empty() {
-        return Some(held);
-    }
-    let down = craft::ui::runtime::keys::held(ctx);
-    if keys.iter().any(|key| down.contains(key)) {
-        return Some(held);
-    }
-    momentary.fired(held, craft::ui::runtime::commands::FirePhase::Release);
-    keys.clear();
-    None
-}
-
-/// Notes the keys down when a momentary command starts (or changes), for [`end_missed_momentary`]; `before` is the
-/// command held before the tool host's pass.
-fn note_momentary_keys(ctx: &egui::Context, before: Option<MomentaryCommands>, momentary: &Momentary, keys: &mut Vec<Key>) {
-    match momentary.held() {
-        None => keys.clear(),
-        Some(held) if before != Some(held) => *keys = craft::ui::runtime::keys::held(ctx),
-        Some(_) => {}
-    }
-}
-
 /// Runs the tool host on `tool` with the app's momentary set, which the app keeps across passes. A finger, once a pen
 /// has been seen, only navigates (palm rejection).
 fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn CanvasTool) -> ToolHostResponse {
@@ -694,9 +666,7 @@ fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn C
     let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
-    let before = end_missed_momentary(ui.ctx(), &mut momentary, &mut app.canvas.momentary_keys);
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
-    note_momentary_keys(ui.ctx(), before, &momentary, &mut app.canvas.momentary_keys);
     app.canvas.momentary = Some(momentary);
     response
 }
@@ -855,14 +825,9 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
-    let mut keys = std::mem::take(&mut app.canvas.momentary_keys);
     drop(app);
-    let before = end_missed_momentary(ui.ctx(), &mut momentary, &mut keys);
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
-    note_momentary_keys(ui.ctx(), before, &momentary, &mut keys);
-    let mut app = tool.app();
-    app.canvas.momentary = Some(momentary);
-    app.canvas.momentary_keys = keys;
+    tool.app().canvas.momentary = Some(momentary);
     response
 }
 

@@ -445,7 +445,7 @@ impl Session {
         // parts it left alone keep the interaction's. The pattern lists every field, so a field
         // added to `PaintDefaults` does not compile until it is handled here. The paints a preview
         // took its new-art paints over from take the change as well.
-        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, inherited } = &self.paint;
+        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited } = &self.paint;
         for start in std::iter::once(&mut it.paint).chain(it.inherited_preview_paint.as_mut()) {
             if *fill != paint.fill {
                 start.fill.clone_from(fill);
@@ -465,8 +465,9 @@ impl Session {
             if *blend != paint.blend {
                 start.blend = *blend;
             }
-            if *style != paint.style {
+            if *style != paint.style || *style_doc != paint.style_doc {
                 start.style.clone_from(style);
+                start.style_doc = *style_doc;
             }
             if *inherited != paint.inherited {
                 start.inherited = *inherited;
@@ -987,7 +988,7 @@ fn take_changed_paints(
     left: &vectorcraft_tools::PaintDefaults,
     now: &vectorcraft_tools::PaintDefaults,
 ) {
-    let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, inherited } = now;
+    let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited } = now;
     if left.fill != *fill {
         target.fill.clone_from(fill);
     }
@@ -1006,8 +1007,9 @@ fn take_changed_paints(
     if left.blend != *blend {
         target.blend = *blend;
     }
-    if left.style != *style {
+    if left.style != *style || left.style_doc != *style_doc {
         target.style.clone_from(style);
+        target.style_doc = *style_doc;
     }
     if left.inherited != *inherited {
         target.inherited = *inherited;
