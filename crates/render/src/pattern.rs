@@ -172,17 +172,16 @@ pub(crate) fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
 /// Rasterize `region` (pattern space) of the infinite tiling into a `w`×`h` pixmap, colours as
 /// `ink` paints them.
 fn rasterize(r: &mut Renderer, doc: &Document, def: &PatternDef, region: Rect, size: (u16, u16), ink: Ink, images: (bool, bool)) -> (Pixmap, bool) {
-    rasterize_as(r, doc, def, region, size, ink, images, |r, ctx| r.finish(ctx, r.raster))
+    rasterize_as(r, doc, def, (region, size), ink, images, |r, ctx| r.finish(ctx, r.raster))
 }
 
-/// [`rasterize`], with the pixels taken from the context by `finish`.
-#[allow(clippy::too_many_arguments)]
+/// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
+/// `finish`.
 fn rasterize_as<T>(
     r: &mut Renderer,
     doc: &Document,
     def: &PatternDef,
-    region: Rect,
-    size: (u16, u16),
+    (region, size): (Rect, (u16, u16)),
     ink: Ink,
     (mark_undecoded_images, smooth_images): (bool, bool),
     finish: impl FnOnce(&mut Renderer, &mut RenderContext) -> T,
@@ -357,7 +356,7 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let side = w.max(h);
     let region = Rect::from_center_size((w / 2.0, h / 2.0), (side, side));
     let px = size.clamp(1, 1024) as u16;
-    let (pixels, _) = with_tile_renderer(|r| rasterize_as(r, doc, def, region, (px, px), Ink::Display, (false, true), P::finish))?;
+    let (pixels, _) = with_tile_renderer(|r| rasterize_as(r, doc, def, (region, (px, px)), Ink::Display, (false, true), P::finish))?;
     Some(Rendered { width: px as u32, height: px as u32, pixels })
 }
 
