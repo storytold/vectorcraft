@@ -917,10 +917,18 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
 /// selected stop, then hands back to the current tool (or, while a pick is already armed, to the
 /// tool that armed it).
 pub(crate) fn stop_eyedropper(app: &mut VectorcraftApp) {
+    gradient_eyedropper(app, "stop");
+}
+
+pub(crate) fn point_eyedropper(app: &mut VectorcraftApp) {
+    gradient_eyedropper(app, "freeformPoint");
+}
+
+fn gradient_eyedropper(app: &mut VectorcraftApp, option: &str) {
     let tool = app.session.tool_id();
     let back = (tool == "eyedropper").then(|| app.session.tool_returns_to()).flatten().unwrap_or_else(|| tool.to_string());
     app.select_tool("eyedropper");
-    app.session.set_tool_option("stop", &json!(back));
+    app.session.set_tool_option(option, &json!(back));
 }
 
 /// Open the stop popover for stop `i` at screen position `at`, the stop selected first.

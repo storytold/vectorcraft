@@ -64,6 +64,7 @@ impl Session {
             lender: None,
             back_to_painter: None,
             stop_pick: None,
+            freeform_point_pick: None,
             held_input: Default::default(),
             input_count: 0,
             edit_started_by: None,
