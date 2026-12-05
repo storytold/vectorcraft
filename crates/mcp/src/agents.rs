@@ -321,7 +321,8 @@ impl LiveBackend {
         Self { live: shared::Live::new(shared_cfg), config_dir, read_settings, default_folder }
     }
 
-    /// The folders the open window lets agents use, as the window opens them.
+    /// The folders the open window lets agents use, read from the saved settings: the answer for a
+    /// window that doesn't report the folders it enforces itself.
     fn window_folders(&self) -> Value {
         folders_answer(&(self.read_settings)(&self.config_dir).folders_with(self.default_folder.as_deref()))
     }
@@ -330,7 +331,12 @@ impl LiveBackend {
 impl Backend for LiveBackend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match self.live.resolve()? {
-            Route::Window(_) if method == FOLDERS_METHOD => Ok(self.window_folders()),
+            // The window answers with the folders it enforces, which are none when a saved folder
+            // can't be used; a window without the method gets the saved settings.
+            Route::Window(w) if method == FOLDERS_METHOD => match w.lock().unwrap_or_else(PoisonError::into_inner).call(method, params) {
+                Err(e) if e.contains(&format!("unknown method `{FOLDERS_METHOD}`")) => Ok(self.window_folders()),
+                answer => answer,
+            },
             Route::Window(w) => w.lock().unwrap_or_else(PoisonError::into_inner).call(method, params),
             Route::Headless(h) => h.borrow_mut().call(method, params),
         }

@@ -890,7 +890,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `create_graph` | `{type?, x, y, width, height, csv? \| series?, categories?, rows?}` | The nine Illustrator graph types: column, stacked column, bar, stacked bar, line, area, scatter, pie and radar. An empty CSV cell or a `null` in `rows` is a blank value; a number in straight quotes is a label. Edit later with `graph.setData` / `graph.setType` via `run_command`. `graph.column {design, columnType: vertical\|uniform\|repeating\|sliding, each, fractions: chop\|scale}` draws the columns or bars of the series picked with Group Selection (or `seriesIndexes`, or all of them) with a graph design saved by `graph.design`; with no `design` it returns the series' current design and options. Type in the design that holds a `%` followed by two digits shows each column's value, with at least the first digit's places before the decimal point and the second digit's places after it. |
 | `text_wrap` | `{ids?, offset?, invert?, release?}` | Area type below the objects (same layer) flows around them. A type object in `ids` with another of them above it in its layer is the text to wrap, not a wrap object, so the objects and the type can be selected together. The reply has a `warning` when no area type lies below any of the wrap objects. `offset` is in points, from -1000 to 1000 (default 6). An offset outside that range or not a number, or an `invert` or `release` that is not true or false, is an error and changes nothing; `object.textWrap.make` and `object.textWrap.options` refuse the same values. |
 | `undo` / `redo` | `{}` | Many calls that change nothing record no undo step, for example `object.align` with nothing to move, `object.move` by 0 without `copy`, `path.moveAnchors` by 0, `layer.setProps` with every row already as given and `object.showAll` with nothing hidden. `undo` (`edit.undo`) after such a call undoes the step before it. Settings that change without an undo step stay as they are when `undo` or `redo` brings back a step that did not change them: the perspective grid's view options and active plane, the grid preferences (`gridlineEvery`, `gridSubdivisions`), the export settings (`assets.settings.set`), and the current brush and symbol. A step that changed one of them, such as a perspective grid preset that shows the grid, takes that change back. The point Automatic Plane Positioning holds comes back with the step, and is let go when the active plane kept is another one. `inspect_document` lists the undo steps as `history`. `run_command` with `edit.clearHistory` removes every undo and redo step of the active document and returns `{cleared}`, the number of steps removed; the document stays as it is, and the command records no undo step. `run_command` with `edit.newDocumentFromState` and `{index?, created?}` makes a new document holding the art as it was at that state and makes it the active document, and returns `{index, title}`. `index` is a row of the History panel, with 0 the oldest state kept, and an omitted or null `index` uses the current state. An `index` that names no state fails with `no history state N`, one that is not a whole number with `` `index` must be a whole number ``, and either changes nothing. `created` is File Info's created date in Unix seconds or null, and defaults to now. The new document takes the next `Untitled-N` name, is marked unsaved, has nothing selected and has no steps to undo or redo. It is out of symbol, opacity-mask and pattern editing, and the art drawn in a pattern's tile is stored in the pattern, as `object.pattern.done` stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step. When a command keeps a drag whose preview Real-time Drawing off had not applied yet (`edit.undo`, `edit.redo`, `edit.clearHistory`, `edit.newDocumentFromState` and the other commands that end a drag first), and applying that preview gives a warning, the command's result carries it as `previewWarning`, and as `warning` too when the command gives no warning of its own; the app's status bar shows `warning`. Any other command that changes the document during a tool's drag, from `run_command`, a panel or a menu, records its own undo step before the drag's. The command acts on the document without the drag's preview, and the drag then continues from the command's result: with Real-time Drawing on, the drag's preview is applied again at once, and with it off, the release applies it as before. The release records the drag's step after the command's, `undo` takes back the drag first and the command next, and Escape cancels only the drag. The drag acts on the objects it started with, so a selection the command makes (`select.all`, `edit.duplicate`) does not change what the drag moves, and the drag's release and Escape set the selection as they do without the command (with Real-time Drawing on, so does each move of the drag); a command that records no undo step, such as `select.none`, adds no step. When the command deletes or changes the art being dragged, the drag continues with the art the command left, and a drag left with nothing to change records no step. A warning or an error from the drag's preview applied again after the command is in the command's result as `previewWarning`. Typing in progress is kept as a step of its own before the command. Two cases run the command inside the drag, which then keeps the command's edit as part of its own step: a press of the Quick Pen (an edit to its path ends the path), and `object.transform` with `copy` during an Alt-drag, which copies the art as the drag's move left it. A command run while a dialog's or a panel's preview is open runs inside that preview, except during an add-on dialog's preview (Object › Plug-ins, other than Edit Points Only): there a command that changes the document records its own undo step, acts on the document without the preview using the shown selection restricted to objects present in that document, and stays after the dialog's Cancel or OK. A shown selection containing only preview objects becomes empty for the command. A path whose selected anchors or segments the preview renumbered (Set Corners recut it) is left out of that selection, so Clear does not delete its points. A command that is refused leaves the dialog's selection as it was. The dialog previews again from the command's result and selection, including after a failed preview when only the selection changed. An outside selection command's selection and paint defaults stay together after Cancel or OK. `edit.copy` and the `file.*` commands other than `file.documentColorMode` still run on the document as the preview shows it. While the Type tool edits type, `undo` and `redo` put its caret, with no characters selected, at the end of the text the step changed: after the text it puts back or retypes, or where the text it takes out was. A step that changes no characters, such as a formatting change, leaves the caret and the selection where they are. |
-| `agent_folders` | `{}` | Where VectorCraft opens and saves files for this session: `{read_folder, write_folder}`, each a path or `null`. In the open window, the agent folders of Preferences › AI Integrations (`Documents/ArtCraft/Agents/VectorCraft` for an empty one); in a headless session started for agents, the folders it was confined to (`read_folders` / `write_folders` list them all when a kind has several); a session started without automation roots answers `unrestricted: true`. An app reached with the deprecated `--connect` answers an error: its own `--automation-*-root` flags, if any, confine it. |
+| `agent_folders` | `{}` | Where VectorCraft opens and saves files for this session: `{read_folder, write_folder}`, each a path or `null`. In the open window, the agent folders the window enforces: those of Preferences › AI Integrations (`Documents/ArtCraft/Agents/VectorCraft` for an empty one), or `null` for both when a saved folder can't be used (a deleted folder, a file) and the window refuses every file (a window from before `agent.folders` was added answers with the saved folders, even one it can't use); in a headless session started for agents, the folders it was confined to (`read_folders` / `write_folders` list them all when a kind has several); a session started without automation roots answers `unrestricted: true`. An app reached with the deprecated `--connect` answers an error: its own `--automation-*-root` flags, if any, confine it. |
 
 For example, create editable Japanese area type with the engine's vertical writing mode:
 
@@ -3214,8 +3214,8 @@ through `$`:
   its tracing` and changes nothing; a hidden source image (the default) throws `Cannot move`. Moving or duplicating
   an image to the bottom of an ordinary group named `Image Trace` throws `Only Image Trace can make a tracing` before
   the document changes, as renaming such a group does. `move`, `remove()` and `zOrder` throw the same error, with
-  nothing changed, when they would leave an image at the bottom of such a group, and so do `groupItems.removeAll()`
-  and `compoundPathItems.removeAll()`. An object of
+  nothing changed, when they would leave an image at the bottom of such a group, and so do `groupItems.removeAll()`,
+  `compoundPathItems.removeAll()`, `pathItems.removeAll()` and `textFrames.removeAll()`. An object of
   another document throws `Cross-document placement is not available`, and when
   `node.move` refuses the place of a copy, `duplicate` throws that error and leaves the documents, the selection and
   the undo history as they were before the call. `move` on an object that is hidden or locked, inside a hidden or
@@ -3432,14 +3432,53 @@ through `$`:
   change in `activeArtboards` (`[{document, artboard}]`, both indexes, with each document's active artboard as the
   run leaves it). The report also lists a document whose active artboard has another index when the run ends because
   artboards were inserted, removed or reordered before it, and a document the run opened in which an artboard was
-  chosen. The chosen artboard stays active when another is inserted before it, even if it was already the active
-  one. `insert`, `remove` and `setActiveArtboardIndex` throw a `RangeError` for an index outside the list. Reading
-  an index past the last artboard gives `undefined` from `artboards[i]` and throws `Not found` from
+  chosen, or whose active artboard ends at another index after artboards were added, inserted or removed before it.
+  The chosen artboard stays active when another is inserted before it, even if it was already the active
+  one. When the script adds, inserts or removes an artboard without having chosen one, the artboard active before
+  the change stays active. `insert`, `remove` and `setActiveArtboardIndex` throw a `RangeError` for an index outside
+  the list. Reading an index past the last artboard gives `undefined` from `artboards[i]` and throws `Not found` from
   `artboards.index(i)`. `layers.index(n)` and `artboards.index(n)` on a collection whose document or layer is stale
   throw its stale error for any number, a negative or fractional one included, before `Not found`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
   `Stale artboard`. `Layer.blendingMode`, `artworkKnockout` and `sliced` and `GroupItems.createFromFile` throw an
   error that says they are not available yet. `GroupItems.createFromFile` on a collection whose document, layer or
   group was deleted throws `Stale page item` or `Stale document` first.
+- A document also has `showPerspectiveGrid()`, `hidePerspectiveGrid()`, `getPerspectiveActivePlane()`,
+  `setActivePlane(gridPlane)` and `selectPerspectivePreset(gridType, presetName)`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Document/), and `app` has `getPresetSettings(preset)` and
+  `startupPresetsList` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/). `showPerspectiveGrid`
+  and `hidePerspectiveGrid` run `perspective.grid.show`, and `setActivePlane` runs `perspective.plane.set`; none of
+  them adds an undo step, and a failed run puts the grid back. `selectPerspectivePreset` runs
+  `perspective.grid.preset` with a built-in or saved preset of `perspective.presets.list` (its name in any case),
+  which shows the grid and is part of the run's undo step when the grid changes. The enumerations
+  `PerspectiveGridType` (`OnePointPerspectiveGridType`,
+  `TwoPointPerspectiveGridType`, `ThreePointPerspectiveGridType`, `InvalidPerspectiveGridType`) and
+  `PerspectiveGridPlaneType` (`GRIDLEFTPLANETYPE`, `GRIDRIGHTPLANETYPE`, `GRIDFLOORPLANETYPE`,
+  `INVALIDGRIDPLANETYPE`) come from https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/. A
+  one-point grid takes only the left and the floor plane as its active plane, as the archived scripting guide
+  describes
+  (https://web.archive.org/web/20170622004549/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2015_3/AI_ScriptGd.pdf).
+  `getPresetSettings` takes the names `addDocument` takes and gives a new `DocumentPreset` with the settings a
+  document from that preset starts with, which `addDocument` takes back unchanged. It leaves out `units` when the
+  preset's units are not one of the six `RulerUnits` values a new document takes, `rasterResolution` when the
+  preset's PPI is not 72, 150 or 300, `numArtboards` and `artboardRowsOrCols` when the preset has more than 100
+  artboards, `previewMode` when the preset uses Pixel Preview, and `artboardRowsOrCols` alone for a grid by
+  column that no row count lays out the same, so
+  `addDocument` with the same preset keeps the preset's own. `startupPresetsList` is a read-only array of the
+  startup preset names, each of which `addDocument` and `getPresetSettings` take: `Print`, `Web`, `Mobile`,
+  `Film & Video`, `Art & Illustration`, `Branding`, `Social`, `Basic CMYK` and `Basic RGB`, in that order, so
+  `app.startupPresetsList[0]` is `Print`. This order is VectorCraft's own. Each read gives a new array; a script
+  that changes that array does not change the list a later read gives. As the Document page describes,
+  `showPerspectiveGrid` and `setActivePlane` give `true` on success, and `hidePerspectiveGrid` gives `true` when it
+  hides a grid and `false` when the grid was already hidden.
+  VectorCraft's own rules: `showPerspectiveGrid` and `setActivePlane` also give `true` when nothing changed.
+  `INVALIDGRIDPLANETYPE` makes no plane active. A preset name that is not
+  listed, a preset whose grid is not of `gridType`, `InvalidPerspectiveGridType` and a name of more than 4,096 bytes
+  throw an error with nothing changed. Changing the `DocumentPreset` `getPresetSettings` gives changes nothing else.
+  A run makes at most 10,000 `DocumentPreset` objects, those of `new DocumentPreset()` and `getPresetSettings`
+  together; one more throws a `RangeError`.
+  `app.saveWorkspace`, `switchWorkspace`, `deleteWorkspace`, `resetWorkspace`, `loadColorSettings` and
+  `showPresets`, and `Document.exportPerspectiveGridPreset` and `importPerspectiveGridPreset`, throw an error that
+  says they are not available yet.
 - `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;
   default: the current layer), on top of its contents or at `index` (0 is the bottom; in a clipping layer or group,
   index 0 puts it directly above the clipping path; in an Image Trace object, index 0 is refused and changes nothing,
@@ -3702,12 +3741,13 @@ through `$`:
   count the seam fills of an Abutting trace, `usedColorCount` counts the different fill and stroke paints, and
   `imageResolution` is the image's pixels per inch as placed, an error for an image placed at different resolutions
   across and down. Assigning an option, or `loadFromPreset(name)`, traces again with `imageTrace.make`, keeps the
-  source image and the view, and a value the tracing already has runs no command. `loadFromPreset(name)` runs no
-  command only when the tracing's preset is `name` and its current parameters equal that preset's. Preset names match
-  without regard to letter case, and a built-in preset's name with or without brackets, such as `Default` and
-  `[Default]`, counts as the same preset. Assigning `viewRaster` or
-  `viewVector` does not trace again: it runs `imageTrace.setView`. The `PluginItem`, `TracingObject`
-  and `TracingOptions` follow the new object, and a run traces again at most 10,000 times. Tracing again throws
+  source image, the view, and the tracing's attributes (its note, tags and URL), and a value the tracing already has
+  runs no command. `loadFromPreset(name)` runs no command only when the tracing's preset is `name` and its current
+  parameters equal that preset's. Preset names match without regard to letter case, and a built-in preset's name with
+  or without brackets, such as `Default` and `[Default]`, counts as the same preset. Assigning `viewRaster` or
+  `viewVector` does not trace again: it runs `imageTrace.setView`. The `PluginItem`, `TracingObject`,
+  `TracingOptions` and the tracing's `Tags` and `Tag` objects follow the new object, and a run traces again at most
+  10,000 times. Tracing again throws
   `Cannot retrace a tracing containing added artwork`, with nothing changed, when the tracing holds an object its trace
   did not make, whether this run, an earlier run or a command added it (any opacity mask on the tracing or on an object
   the trace made counts, whether or not the trace made its art; the source image's own mask does not, since both keep
@@ -3757,7 +3797,8 @@ through `$`:
   `PrintPosition`, `PrintTiling`, `PrintArtworkDesignation`, `PrintingBounds`, `PrintFontDownloadMode`,
   `FontSubstitutionPolicy`, `PageMarksTypes`, `PostScriptImageCompressionType` and `PrinterPostScriptLevelEnum` hold
   strings such as `"PrintTiling.TILEFULLPAGES"`. VectorCraft's own rules: `print` writes the file `jobOptions.file`
-  names. `jobOptions.file` keeps the assigned File object and uses its current path when printing.
+  names. `jobOptions.file` keeps the assigned File object and uses its current path when printing. When a script
+  changes that object's prototype, `jobOptions.file` keeps the path it held at the last call to a host object.
   The file is checked as `saveAs` checks its file: PostScript when the name ends with `.ps` (any case, including `.ps` alone) or `postScriptLevel` is
   assigned, a print-ready PDF otherwise, also when that name is a link to a file with another extension, and
   `printerName` does not apply. The PostScript is level 2 when `postScriptLevel` is not assigned, the default it
@@ -4170,14 +4211,16 @@ through `$`:
   Distribute Objects and
   Distribute Spacing to the artboard, Select › All on Active Artboard, Edit Symbol, Fit to Artwork Bounds and Fit to
   Selected Art) and does not name one acts on the active document's active artboard. Once the script has called
-  `setActiveArtboardIndex` on that document, it is the artboard the script chose while that artboard exists. If it
-  has been deleted, playback uses the same fallback as `getActiveArtboardIndex()`, script coordinates and the view:
-  the saved active artboard if it still exists, otherwise index 0. File > Revert discards the script's stored choice.
-  If the script has not chosen an artboard on that document since its last revert, the step uses the index of its active artboard
-  as the run started: after the script deletes artboards, the artboard now at that index, or the last one past the
-  end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
+  `setActiveArtboardIndex` on that document, or added, inserted or removed one of its artboards through `artboards`
+  or `Artboard.remove()`, it is the artboard `getActiveArtboardIndex()` gives: the artboard the script chose while
+  that artboard exists, otherwise the same fallback as script coordinates and the view use (the saved active artboard
+  if it still exists, otherwise index 0). An undo inside the run that puts artboards back moves it with them. File >
+  Revert discards the script's stored choice. Otherwise the step uses the index of the document's active artboard as
+  the run started: after steps or commands such as `artboard.delete` delete artboards, the artboard now at that index,
+  or the last one past the end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
   Artwork Bounds step act on those instead, as in the panel's playback, until the script calls
-  `setActiveArtboardIndex` on that document; after a revert discards that choice, the selection applies again. A step of a recorded `command.batch` step that
+  `setActiveArtboardIndex` on that document or adds, inserts or removes one of its artboards; after a revert discards
+  that choice, the selection applies again. A step of a recorded `command.batch` step that
   names its `artboard` acts on that artboard, or the last one past the end, as `command.batch` gives it. VectorCraft's
   own rules: the action and its set are matched by their exact names, and a name that matches no action or more than
   one throws an error before any step runs, as does an action with no included step. A stop, and a step whose command a script may not run or the engine does not have
@@ -8858,7 +8901,7 @@ and `layerRows`, the rows highlighted in the panel.
   `layer.selectAll {id}` and then `layer.setCurrent {id}`.
 - **Eye and lock**: `layer.setProps {ids?, visible?, locked?, name?}` for any rows, plus Layer Options for layers:
   `template` (also locks the layer and dims its images to 50% unless given), `printable`, `preview` (off: the layer
-  draws and is clicked in outline, Ctrl/Cmd-click its eye), `dimImages` (0–100, or false) and `color` (an index 0–26,
+  draws and is clicked in outline, Ctrl/Cmd-click its eye), `dimImages` (0–100, true for 50, or false) and `color` (an index 0–26,
   `#rrggbb` or a preset name; a hex color with an alpha part, `#rrggbbaa` or `#rgba`, is an error, and so it is in
   `layer.new` and `layer.newSublayer`). Several rows change in one undo step (a drag down the eye or lock column).
   When every row already has every option given, the call records no undo step.
@@ -12218,6 +12261,8 @@ pastes objects back into the layers and sublayers they came from: in the same do
 else by the names of the layer and the layers around it (the topmost chain that matches the most names, a shown and
 unlocked one first). A missing sublayer is made inside its layer, and a missing top-level layer on top, in the paste's
 undo step. When a matched layer, or a layer around it, is hidden or locked, the paste fails and nothing is pasted.
+Screen print marks copied with their artboard (`addon.color.screenMarks`) go back into the Screen Print Marks layer
+even while it is hidden or locked.
 Drawing modes (`view.drawMode`) apply
 too: in Draw Inside, `edit.paste`, `edit.pasteInPlace` and `edit.pasteOnAllArtboards` put the objects inside the
 object drawn into (its clip group, made on the first paste), whatever Paste Remembers Layers says; in Draw Behind,
@@ -12297,7 +12342,9 @@ artboard size fields while the tool is in use.
 `artboard.setProps {artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…], scaleArt?, moveArt?, …}` sets several
 artboards in one undo step, each with its own fields; the other params apply to all of them. The art that moves or
 scales with each artboard is the art inside it before any of them changes, and an object inside several of them goes
-with the first one listed that moves or scales its art. An empty list and a list that names an artboard twice are
+with the first one listed that moves or scales its art. An artboard whose new `x` or `y` at the same size moves its art (`moveArt`) takes its own
+screen print marks group wherever it lies, and leaves another artboard's group lying on it to that artboard
+([Create Screen Print Marks](#create-screen-print-marks)). An empty list and a list that names an artboard twice are
 refused.
 
 With several artboards selected with the Artboard tool, the desktop app gives a new size to each of them in one such
@@ -12987,14 +13034,21 @@ artboard under `at`). `center: false` puts the drawing's origin (fitted art: its
 artboard's bottom-left corner; `mergeLayers` puts all art on one layer. Each DXF layer holding art becomes a layer
 (off and frozen layers hidden, locked ones locked, non-plotting ones non-printing). Lines, polylines (arc segments from
 bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their size), solids and hatches become paths (solid
-hatches filled, pattern hatches as their boundaries), text and multiline text point type, named blocks symbols
+hatches filled; hatches follow their island style (normal, outer, ignore), except that a hatch with too many boundary
+points to sort into islands is filled as if every loop were a boundary, with a warning, so an ignore-style hatch can
+keep its holes; gradient hatches filled with a linear or
+radial gradient at their angle, in their two colors or one color shaded or tinted; pattern hatches as their pattern's lines clipped to the boundary, each cut into its dashes
+and dots and stroked at the lineweight without the linetype; a pattern hatch with no usable pattern lines, with more
+than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping and dash steps, or past the drawing's budget of
+2,000,000 dashes or 200,000,000 clipping steps, as its boundary),
+text and multiline text point type, named blocks symbols
 (one per look when their art takes colour "by block"), anonymous blocks such as dimensions groups. 3D faces, polyface
 meshes and polygon meshes are seen from above, their height dropped: a 3D face or a polyface mesh's face becomes the
 lines of its visible edges (closed when every edge is visible), and a polygon mesh one path of its M and N lines
 (smoothed meshes draw their surface's vertices). Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
-vertices are missing, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
+vertices are missing, pattern hatches drawn as their boundaries, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
 
 DWG drawings (by content or the `.dwg` extension) open, place and answer `document.dxfInfo` the same way, with the
 same `dxf` options, in builds with a DWG decoder (not web builds or FreeBSD on 64-bit ARM): craft-dwg converts the drawing to DXF (acadrust 0.6.6, MPL-2.0) and the DXF reader reads that.
@@ -13002,8 +13056,12 @@ Drawing standards files (`.dws`) are read as DWG drawings, and drawing templates
 that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
 a damaged file stops that copy, not the app; it gives up after 30 minutes. Files over 512 MiB, or whose DXF would
-pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`. R1.x and
-R2.x drawings (`MC0.`, `AC1.` and `AC2.` headers) and the web build answer an error saying to save the drawing as DXF.
+pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`. A drawing
+whose version code the converter does not read (R1.0 to R9: `MC0.`, `AC1.`, `AC2.` and `AC1001` to `AC1004`, and any
+code other than `AC1006`, `AC1009`, `AC1012`, `AC1014`, `AC1015`, `AC1018`, `AC1021`, `AC1024`, `AC1027` and `AC1032`)
+answers an error that names its version and says to save it as DXF or as a DWG from R10 to 2018, without converting it.
+An `AD10nn` code other than `AD1006` is read as `AC10nn`. The web build answers an error saying to save the drawing as
+DXF.
 When the user opens or places a DWG drawing in the desktop app, it is converted off the UI thread: the status bar and,
 after 0.4 s, the open progress window show it (`file.cancelOpen` drops it, `file.openInBackground` closes the window),
 and its DXF Import Options open once it is converted. A drawing being placed goes in the document, on the layer and
@@ -17639,8 +17697,9 @@ nothing, and a call that changes no blend records no undo step. With no blend se
 spacing and orientation new blends start with. The Blend panel's Ramp and Shift sliders run it on the selected blends:
 a drag previews and its release records one undo step. Blend Options sends only the spacing or orientation set in the dialog.
 While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
-wheel over it still scrolls the view. Other dialogs with a Preview box on the canvas (envelope, path, Flare Tool,
-Justification, Proof Setup, Swatch Options, add-on and command dialogs) work the same way.
+wheel over it still scrolls the view. Other dialogs that preview on the canvas (envelope, path, Flare Tool,
+Justification, Proof Setup, Swatch Options, Effect Gallery, Bullets and Numbering, add-on and
+command dialogs) work the same way.
 
 `object.blend.setEasing {id?, easingType?, ramp?, colorShift?}` sets one blend's easing and color shift (the
 first selected blend without `id`) and returns `{id, easingType, ramp, colorShift, changed}`; omitted values are kept.
@@ -19129,6 +19188,57 @@ images and patterns keep their colours. → `{changed, swatches: [the document s
 ```json
 {"name":"run_command","arguments":{"command":"addon.color.nearestSwatch","params":{"library":"web-safe-216","color":{"c":10,"m":80,"y":90,"k":0},"count":3}}}
 {"name":"run_command","arguments":{"command":"addon.color.applyNearestSwatch","params":{"library":"document","stroke":false}}}
+```
+
+### Create Screen Print Marks
+
+`addon.color.screenMarks {positions?, size?, weight?, inset?, ink?, inks?, info?, time?, textSize?, textPlace?,
+textAlign?, artboard?, allArtboards?}` (Object › Plug-ins › Color Effects › Create Screen Print Marks…) draws marks for
+screen printing inside an artboard as document art, so they print, separate and export with the rest of the art:
+
+- Registration targets, each a circle half the target's width with a cross the target's width through it, stroked and
+  unfilled. `positions` lists where they go: any of `topLeft`, `top`, `topRight`, `left`, `right`, `bottomLeft`,
+  `bottom`, `bottomRight`, each at most once (default: `top`, `bottom`, `left` and `right`; `[]` draws none). `size`
+  is the target's width in pt, 4…1000 (36); `weight` is the stroke weight, 0.1…20 (1); `inset` is the distance from
+  the artboard's edge to the target's outer edge, −1000…1000 (18), and a negative inset puts the targets outside the
+  artboard.
+- `ink` is the targets' stroke: `"[Registration]"` (the default), which prints on every plate, or the name of a spot
+  swatch, linked to it.
+- `inks: true` adds a line that names the document's spot inks in panel order, each name filled with its own ink. Tint
+  swatches, process colors and [Registration] are left out, and with no spot ink the line is left out. A line names
+  at most 256 inks.
+- `info: true` adds a line with the file name (the title of a document never saved) and the date and time in UTC
+  (`2026-03-04 05:06 UTC`), filled with `ink`. `time` is Unix seconds (default: now); `null`, or no clock (the web),
+  leaves the date out.
+- `textSize` is the lines' type size, 4…72 pt (9). `textPlace` is `"top"` or `"bottom"` (the default) and
+  `textAlign` is `"left"` (the default) or `"right"`: the lines sit `inset` in from that edge and side, the spot ink
+  line above the file line, and start past a target ticked in that corner. When a line would cross the `top` or
+  `bottom` target on its side, the lines move in past that target. They stay where they are when moving would cross
+  another target or leave the artboard.
+
+The marks of each artboard are one group, on the top-level marks layer the command made, which it finds by a tag in
+the layer's data and not by its name. The command makes that layer, named "Screen Print Marks", at the bottom of the
+stack, locked, when the document has none. Another layer with that name is not used, and the marks layer keeps its
+role when renamed. A marks layer moved, unlocked or hidden stays as it is.
+`artboard` is an artboard's index (default: the active artboard; the journal records it as `activeArtboard` for a replay, and recorded actions leave it
+out) and `allArtboards: true` marks every artboard;
+giving both is an error. Running the command again replaces that artboard's group and leaves the other artboards'
+groups alone. A group copied with an artboard duplicated, Alt-dragged or pasted in the same document belongs to the copy.
+Another artboard's group lying on an artboard that is duplicated, Alt-dragged, copied or cut goes with its own artboard:
+it is copied with that artboard when that one is copied too, and otherwise stays where it is. Deleting an artboard makes its group ordinary art on the marks layer, so a new artboard never takes it over;
+it is copied like other art. With art enabled, moves (`artboard.move`, and `artboard.setProps` with `moveArt` and a
+new `x` or `y` at the same size) and cuts also take marks by their recorded owner (marks lying on another locked artboard stay, as other art does), even when
+the marks lie outside every artboard, subject to `lockedAndHidden`. When the marks layer was
+deleted, or the document pasted into has none, pasting an artboard with its marks makes a new marks layer named "Screen Print Marks" at the top level, and the command uses that layer. Marks
+outside the artboard (a negative `inset`) appear in an export or a print clipped to the artboard only as far as its
+bleed reaches. It is one undo step, and none when the marks come out the same (`changed: false`). The selection is
+kept. An unknown position or one named twice, a number out of range, an `ink` that is not [Registration] or a spot
+swatch, a value of the wrong type (`null` included, except for `time`), nothing to draw (no position, no file line, and no spot ink line or no spot ink to
+name), and marks that would reach more than 4,000,000 pt from the origin are errors that leave the document unchanged. The dialog previews on the canvas, and its OK is off while nothing is ticked.
+→ `{changed, layer, ids: [group id…], inks: [spot ink name…]}`
+
+```json
+{"name":"run_command","arguments":{"command":"addon.color.screenMarks","params":{"positions":["topLeft","topRight","bottomLeft","bottomRight"],"inks":true,"info":true}}}
 ```
 
 ## Arrange Tools add-on

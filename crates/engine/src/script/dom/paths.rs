@@ -719,7 +719,8 @@ thread_local! {
 /// `pathItems.removeAll()` leaves the compound path, empty, as `remove()` of its last path does.
 /// It also throws and deletes nothing when it would delete the clipping path of a group or layer
 /// that keeps other objects, or leave a compound path or group that clips one with no visible path,
-/// image, placed document or visible type that lays out glyphs to clip by.
+/// image, placed document or visible type that lays out glyphs to clip by, or leave an image first
+/// in an ordinary group named as a tracing.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     let (doc, c) = items_scope(h, a)?;
     let (ids, refused, on_locked, masks, tracing) = with_doc(h, doc, |_, st| {
@@ -798,13 +799,10 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         let mut masks = Vec::new();
         for n in nodes.into_iter().rev() {
             let kids = n.children().map_or(&[][..], Vec::as_slice);
-            // Without `keepEmpty`, clear removes compound paths emptied of direct members, but keeps
-            // empty groups. A compound path's own `pathItems.removeAll()` keeps it, empty.
-            if c.is_none()
-                && matches!(n.kind, NodeKind::Compound { .. })
-                && !kids.is_empty()
-                && kids.iter().all(|k| matches!(k.kind, NodeKind::Path { .. }) && going.contains(&k.id))
-            {
+            // Without `keepEmpty`, clear removes compound paths whose members all go, emptied inner
+            // compound paths included (`emptied_compounds`), but keeps empty groups. A compound
+            // path's own `pathItems.removeAll()` keeps it, empty.
+            if c.is_none() && matches!(n.kind, NodeKind::Compound { .. }) && !kids.is_empty() && kids.iter().all(|k| going.contains(&k.id)) {
                 going.insert(n.id);
             }
             // A clip outline takes in visible paths, the frames of visible images and placed

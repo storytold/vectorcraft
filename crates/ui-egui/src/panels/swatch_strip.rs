@@ -33,8 +33,9 @@ struct Chip {
 fn chips(app: &VectorcraftApp) -> Vec<Chip> {
     let Some(st) = app.session.active() else { return Vec::new() };
     let d = &st.doc;
+    let index = super::swatches::index_of(app);
     let none = Chip { name: tl!("None").to_owned(), color: None, params: json!({"none": true}) };
-    let swatches = d.swatches_iter().filter_map(|s| match super::swatches::shown(d, s).0 {
+    let swatches = d.swatches_iter().filter_map(|s| match super::swatches::shown(d, &index, s).0 {
         Paint::Solid { color, .. } => Some(Chip { name: s.name.clone(), color: Some(srgba(&color)), params: json!({"swatch": s.name}) }),
         _ => None,
     });

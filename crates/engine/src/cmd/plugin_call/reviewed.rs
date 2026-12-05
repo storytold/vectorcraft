@@ -35,6 +35,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.color.filter",
     "addon.color.nearestSwatch",
     "addon.color.randomFill",
+    "addon.color.screenMarks",
     "addon.color.select",
     "addon.color.strokeToFill",
     "addon.color.swatchLegend",

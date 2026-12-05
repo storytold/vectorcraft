@@ -80,3 +80,26 @@ fn a_previewing_command_dialog_keeps_the_canvas_open() {
     crate::dialogs::command::open(&mut app, crate::addons::pathtools::BOUNDING_RECTANGLE, "Bounding Rectangle", Map::new()).unwrap();
     assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under the command's dialog");
 }
+
+#[test]
+fn the_effect_gallery_keeps_the_canvas_open() {
+    let (mut app, ctx) = app();
+    app.run("ui.effectGalleryDialog", json!({})).unwrap();
+    assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under the Effect Gallery");
+}
+
+#[test]
+fn bullets_and_numbering_keeps_the_canvas_open() {
+    let (mut app, ctx) = app();
+    app.run("text.create", json!({"x": 100, "y": 150, "text": "One"})).unwrap();
+    app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+    assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under Bullets and Numbering");
+}
+
+/// New Character Style does not preview, so the canvas stays covered.
+#[test]
+fn new_character_style_leaves_the_canvas_covered() {
+    let (mut app, ctx) = app();
+    app.run("ui.newCharStyle", json!({})).unwrap();
+    assert!(!wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas does not reach the view");
+}
