@@ -215,6 +215,9 @@ impl VectorcraftApp {
             run_count: 0,
             channel: None,
             deferred_control: None,
+            held_set: None,
+            held_before: crate::control::Hiding::default(),
+            held_confirms: Vec::new(),
             control_rotate_press: None,
             pointer_waits: Vec::new(),
             context: 0,
@@ -849,6 +852,9 @@ impl VectorcraftApp {
         panel_docking::close_overlays_for_modal(self, &ctx);
         let drawn_document = self.session.active().map(|st| (st.uid, st.revision));
         dialogs::host::pump(self, &ctx);
+        // The pump answered the held OKs it could: the confirms waiting on them reply before the next pass's shell
+        // closes an accepted dialog.
+        self.poll_held();
         // The canvas has already painted. A dialog can apply or roll back its preview
         // on the final input frame, with no further mouse movement to wake the window.
         if self.session.active().map(|st| (st.uid, st.revision)) != drawn_document {
