@@ -1008,9 +1008,10 @@ TIFF, BMP and Targa Options: Export As… with the TIFF, BMP or Targa format (`f
 the save dialog) opens `tiffOptions`, `bmpOptions` or `tgaOptions`: the raster rows of PNG Options (`ppi`,
 `background`, `antiAlias`), then TIFF's `colorModel` (`rgb`, `cmyk`, `gray`; a CMYK document starts on `cmyk`),
 `byteOrder` (`little`, `big`), `lzw` and `embedIcc`; BMP's `colorModel` (`rgb`, `gray`), `fileFormat` (`windows`,
-`os2`), `depth` (1, 4, 8, 16, 24, 32), `reduction` and `dither` (4 and 8 bits), `rle` and `flipRows`; Targa's `depth`
-(16, 24, 32). The BMP dialog keeps its choices writable together (OS/2 falls back to 24 bits and turns RLE and flipped
-rows off; RLE turns flipped rows off). `ui.dialog.set` the fields and `ui.dialog.confirm` writes the file(s) with
+`os2`), `depth` (1, 4, 8, 16, 24, 32), `reduction` and `dither` (4 and 8 bits), `rle` and `flipRows`; Targa's `colorModel`
+(`rgb`, `gray`) and `depth` (16, 24, 32 for `rgb`; 8, 16 for `gray`). The BMP dialog keeps its choices writable together
+(OS/2 falls back to 24 bits and turns RLE and flipped rows off; RLE turns flipped rows off), and the Targa dialog moves
+a depth the new color model lacks to that model's default (24 bits, or 8 for `gray`). `ui.dialog.set` the fields and `ui.dialog.confirm` writes the file(s) with
 `document.export`.
 
 Save for Web: File → Export → Save for Web (Legacy)… (`file.saveForWeb`, Ctrl/Cmd+Alt+Shift+S) opens the `save-for-web`

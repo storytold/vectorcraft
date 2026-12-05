@@ -132,7 +132,8 @@ use craft::ui::buttons::{IconButton, ToggleButton};
 use craft::ui::choice::{Checkbox, Swatch};
 use craft::ui::contract::overlay::Anchor;
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, EditResponse, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Trigger,
+    Bind, CanvasGesture, CollectionEvent, ColumnSpec, EditResponse, Entry, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _,
+    ShowContainer as _, Trigger,
 };
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
@@ -143,7 +144,7 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{FormDialog, ResetFooter, ResetPick};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
-use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::runtime::overlay::{Backdrop, CloseReason};
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::table::Table;
@@ -1999,11 +2000,15 @@ pub(crate) struct RecolorDialog {
     picked_row: Option<Value>,
     /// The Color Theme Picker's canvas tool, which the canvas runs while the picker is on.
     theme_tool: edit_tab::ThemePickTool,
+    /// The canvas of the window the dialog opened in, which its modal layer leaves undimmed so the preview shows
+    /// the true colors.
+    canvas: Option<egui::Id>,
 }
 
 impl RecolorDialog {
     fn new(app: &VectorcraftApp, fields: Fields) -> Self {
         RecolorDialog {
+            canvas: crate::doc_windows::current(app).map(crate::canvas::canvas_id),
             id: dialog_id(KIND),
             opening: Arc::new(()),
             feed: Feed::of(app, &fields),
@@ -2071,7 +2076,8 @@ impl RecolorDialog {
         Ok(())
     }
 
-    fn shown(&mut self, ui: &mut Ui) -> Option<DialogResult<Fields>> {
+    /// `covered`: a dialog opened from this one (a row's Color Picker) is open over it.
+    fn shown(&mut self, ui: &mut Ui, covered: bool) -> Option<DialogResult<Fields>> {
         let measuring = craft::ui::runtime::measure::active(ui.ctx());
         let finish = self.held.is_accepted();
         // The refusal of OK shows until a value changes.
@@ -2084,16 +2090,31 @@ impl RecolorDialog {
         let art = self.fields.bool("__art");
         let mut preview = self.fields.bool("preview");
         let footer = ResetFooter::new(ui, None, true);
+        let canvas = self.canvas.filter(|_| !covered);
+        let theme_pick = self.fields.bool(THEME_PICKER);
         let RecolorDialog { fields, feed, filed, ends, row_menu, .. } = self;
         let mut form = FormDialog::new(tl!(TITLE), Bind::bound(fields)).accept_stays_open(true).ok_enabled(!waiting);
         if art {
             form = form.preview(Some(Bind::bound(&mut preview)));
+        }
+        // The dialog opened over this one dims the window around the canvas; a scrim of this one under it would dim
+        // the canvas again.
+        if covered {
+            form = form.shaped(|dialog| dialog.backdrop(Backdrop::None));
         }
         let mut running = false;
         let out = form.show(ui, |ui, cx, d| {
             // A measuring run closes nothing: the real run of the same pass makes the close.
             if finish && !measuring {
                 cx.request_close_as(CloseReason::Activated);
+            }
+            // The canvas stays undimmed under the modal layer, and the wheel and a middle drag still scroll it.
+            if let Some(canvas) = canvas {
+                cx.keep_view_open(canvas);
+                // The Color Theme Picker's clicks and Shift-drags on the art reach its canvas tool.
+                if theme_pick {
+                    cx.pass_canvas_gesture(canvas, CanvasGesture::PRIMARY);
+                }
             }
             let ctx = ui.ctx().clone();
             let ((), gesture) = craft::ui::runtime::edit::watch_gestures(&ctx, || body(ui, d, feed, filed, ends, row_menu, can));
@@ -2136,8 +2157,9 @@ impl StackDialog for RecolorDialog {
         Some(KIND)
     }
 
-    fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Fields>> {
-        self.shown(ui)
+    fn show(&mut self, ui: &mut Ui, stack: &DialogStack) -> Option<DialogResult<Fields>> {
+        let covered = stack.has_child(self.id);
+        self.shown(ui, covered)
     }
 
     /// OK as its button gives it: the fields are filed for the app, which answers none until it has

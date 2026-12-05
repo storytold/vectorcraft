@@ -36,7 +36,7 @@ use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_geom::{Anchor, BezPath, Point, Vec2};
 
 use crate::direct::hit_handle;
-use crate::draw2::{AnchorTool, editable_paths, shown_paths};
+use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
 use crate::guides::{DrawSnap, Leave};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -225,21 +225,21 @@ fn pick_endpoint(first: Option<Point>, last: Point, p: Point, tol: f64, tie: End
         (None, None) => None,
     }
 }
-/// Alt held over a handle end, an anchor or a segment of a selected path: the Anchor Point tool's
-/// gesture, within its tolerance.
+/// Alt held over a handle end, an anchor or a segment of a selected path, or of selected type on a
+/// path's path: the Anchor Point tool's gesture, within its tolerance.
 fn alt_converts(cx: &ToolContext, p: Point, m: Mods) -> bool {
     let point = cx.point_tol();
     m.alt
         && (hit_handle(cx, p, point).is_some()
-            || crate::draw2::anchor_in(cx, crate::draw2::shown_paths(cx), p, point).is_some()
-            || crate::draw2::segment_in(cx, crate::draw2::shown_paths(cx), p, cx.pick_tol()).is_some())
+            || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some()
+            || crate::draw2::segment_in(cx, shown_anchor_owners(cx), p, cx.pick_tol()).is_some())
 }
 
 /// The cursor where [`alt_converts`]: Alt lends the Anchor Point tool, so its caret over a handle
 /// end or an anchor, the Reshape Segment cursor over a segment.
 fn alt_cursor(cx: &ToolContext, p: Point) -> Cursor {
     let point = cx.point_tol();
-    if hit_handle(cx, p, point).is_some() || crate::draw2::anchor_in(cx, crate::draw2::shown_paths(cx), p, point).is_some() {
+    if hit_handle(cx, p, point).is_some() || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), p, point).is_some() {
         Cursor::AnchorPoint
     } else {
         Cursor::ReshapeSegment
@@ -526,7 +526,8 @@ impl Tool for PenTool {
         if let Some(t) = &self.convert {
             return t.overlays(cx);
         }
-        let mut o = vec![];
+        // Pen + Alt and Auto Add/Delete edit selected type on a path's path, so its anchors show.
+        let mut o = crate::direct::type_path_overlays(cx);
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.drag.is_none()
             && self.handle.is_none()
@@ -752,15 +753,16 @@ pub(crate) fn continue_from(cx: &ToolContext, id: NodeId, si: usize, at_first: b
     out
 }
 
-/// Auto Add/Delete: what a click at `p` does to a selected path. On one of its anchors it deletes
-/// it; else, where one of its segments passes within `tol`, it adds an anchor. None when the
-/// preference turns it off, Shift is held, or no selected path is there.
+/// Auto Add/Delete: what a click at `p` does to a selected path, or to selected type on a path's
+/// path. On one of its anchors it deletes it; else, where one of its segments passes within `tol`,
+/// it adds an anchor. None when the preference turns it off, Shift is held, or no selected path is
+/// there.
 fn auto_add_delete(cx: &ToolContext, p: Point, m: Mods, tol: f64) -> Option<Action> {
     if !cx.auto_add_delete || m.shift {
         return None;
     }
-    let anchor = crate::draw2::anchor_in(cx, editable_paths(cx), p, tol).map(crate::draw2::remove_anchor);
-    anchor.or_else(|| crate::draw2::segment_in(cx, editable_paths(cx), p, tol).map(crate::draw2::insert_anchor))
+    let anchor = crate::draw2::anchor_in(cx, editable_anchor_owners(cx), p, tol).map(crate::draw2::remove_anchor);
+    anchor.or_else(|| crate::draw2::segment_in(cx, editable_anchor_owners(cx), p, tol).map(crate::draw2::insert_anchor))
 }
 
 /// A click on a selected blend's spine: delete the point under `p` when no key object sits on it
