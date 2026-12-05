@@ -1161,14 +1161,171 @@ fn compound_path_members_read_the_paint_they_are_given() {
 }
 
 #[test]
+fn paths_in_a_group_in_a_compound_shape_read_and_set_the_compound_shapes_paint() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [group, b.0]})).unwrap();
+    let shape = NodeId(s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let before = node(&s, a).appearance.clone();
+    let out = log(
+        &mut s,
+        "var p = null, all = app.activeDocument.pathItems; for (var i = 0; i < all.length; i++) if (all[i].geometricBounds[0] < 50) p = all[i];\
+         vc.log(p.parent.parent.typename); var c = new RGBColor(); c.red = 200; p.fillColor = c; p.strokeWidth = 4; vc.log([p.fillColor.red, p.strokeWidth]);",
+    );
+    assert_ne!(out[0], json!("Layer"), "the path is inside a group inside the compound shape");
+    assert_eq!(rounded(&out[1]), json!([200, 4]));
+    let Paint::Solid { color: Color::Rgb { r, .. }, .. } = node(&s, shape).appearance.fill_paint() else {
+        panic!("the compound shape has an RGB fill")
+    };
+    assert!((r - 200.0 / 255.0).abs() < 1e-3, "the compound shape takes the fill, got {r}");
+    assert_eq!(node(&s, a).appearance, before, "the nested path's own paint is left as it was");
+}
+
+#[test]
+fn closed_set_on_an_empty_path_holds_until_it_has_points() {
+    let (mut s, _, _) = doc();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems.add(); vc.log(p.closed); p.closed = true; vc.log(p.closed);\
+         p.setEntirePath([[0, 300], [40, 300], [40, 240]]); vc.log(p.closed);\
+         var q = app.activeDocument.pathItems.add(); q.closed = true; q.closed = false; q.setEntirePath([[0, 0], [1, 1]]); vc.log(q.closed);",
+    );
+    assert_eq!(out, vec![json!(false), json!(true), json!(true), json!(false)]);
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems.add(); p.closed = true; p.pathPoints.add(); vc.log(p.closed);\
+         p.closed = false; p.pathPoints.removeAll(); vc.log(p.closed);",
+    );
+    assert_eq!(out, vec![json!(true), json!(false)], "pathPoints.add keeps the state, and an opened path does not reopen closed");
+    let id = NodeId(s.execute("path.create", &json!({"d": ""})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.lock", &json!({"ids": [id.0]})).unwrap();
+    let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log(p.pathPoints.length); p.closed = false; vc.log(p.closed);");
+    assert_eq!(out, vec![json!(0), json!(false)], "an unchanged assignment on a locked empty path is allowed");
+}
+
+#[test]
 fn a_spot_color_reads_as_a_spot_color_and_keeps_its_link() {
     let (mut s, a) = doc_with_paints();
     s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": "Ink", "tint": 40})).unwrap();
     let before = node(&s, a).appearance.fill_paint();
-    let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log([p.fillColor.typename, p.fillColor.tint]);");
-    assert_eq!(rounded(&out[0]), json!(["SpotColor", 40]));
-    assert!(failure(&mut s, "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor;").contains("SpotColor is not available yet"));
+    let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log([p.fillColor.typename, p.fillColor.spot.name, p.fillColor.tint]);");
+    assert_eq!(rounded(&out[0]), json!(["SpotColor", "Ink", 40]));
+    let steps = undo_steps(&s);
+    log(&mut s, "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor;");
+    assert_eq!(undo_steps(&s), steps, "assigning the spot color the fill has records no step");
     assert_eq!(node(&s, a).appearance.fill_paint(), before, "the fill stays linked to its swatch");
+}
+
+#[test]
+fn a_spot_color_paints_its_spot_at_its_tint() {
+    let (mut s, a) = doc_with_paints();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pathItems[0], c = new SpotColor(); c.spot = d.spots.getByName('Ink'); c.tint = 50;\
+         p.fillColor = c; p.strokeColor = c; vc.log([p.fillColor.typename, p.fillColor.spot.name, p.fillColor.tint, p.strokeColor.tint]);",
+    );
+    assert_eq!(rounded(&out[0]), json!(["SpotColor", "Ink", 50, 50]));
+    let n = node(&s, a);
+    for paint in [n.appearance.fill_paint(), n.appearance.stroke_paint()] {
+        match paint {
+            Paint::Solid { swatch: Some(name), tint, .. } => assert!(name == "Ink" && (tint - 0.5).abs() < 1e-6, "{name} at {tint}"),
+            p => panic!("the paint is {p:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_spot_color_left_without_a_tint_paints_at_its_default() {
+    let (mut s, a) = doc_with_paints();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pathItems[0], c = new SpotColor(); c.spot = d.spots.getByName('Ink');\
+         p.fillColor = c; vc.log([p.fillColor.spot.name, p.fillColor.tint]);\
+         p.strokeColor = {typename: 'SpotColor', spot: d.spots.getByName('Ink')}; vc.log([p.strokeColor.spot.name, p.strokeColor.tint]);",
+    );
+    assert_eq!(rounded(&Value::Array(out)), json!([["Ink", 100], ["Ink", 0]]), "new SpotColor() starts at 100, a color without a tint is 0");
+    let n = node(&s, a);
+    for (paint, want) in [(n.appearance.fill_paint(), 1.0), (n.appearance.stroke_paint(), 0.0)] {
+        match paint {
+            Paint::Solid { swatch: Some(name), tint, .. } => assert!(name == "Ink" && (tint - want).abs() < 1e-6, "{name} at {tint}"),
+            p => panic!("the paint is {p:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_global_process_link_read_as_a_spot_color_is_not_assigned() {
+    let (mut s, a) = doc_with_paints();
+    s.execute("swatch.new", &json!({"name": "Leaf", "color": "#3a9a40", "global": true})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Moss", "color": "#405a20", "global": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": "Leaf", "tint": 60})).unwrap();
+    let b = rect(&mut s, 30.0, 30.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids": [b.0], "swatch": "Moss", "tint": 60})).unwrap();
+    let c = rect(&mut s, 60.0, 60.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids": [c.0], "color": "#ff0000"})).unwrap();
+    let paints = |s: &Session| [a, b, c].map(|id| node(s, id).appearance.fill_paint());
+    let before = paints(&s);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var q = app.activeDocument.pathItems; vc.log([q[2].fillColor.typename, q[2].fillColor.spot === undefined, q[1].fillColor.typename, q[0].fillColor.typename]);",
+    );
+    // `pathItems` lists c (unlinked), b (Moss), a (Leaf) and the document's first rectangle.
+    assert_eq!(out, vec![json!(["SpotColor", true, "SpotColor", "RGBColor"])]);
+    for script in [
+        "var q = app.activeDocument.pathItems; q[2].fillColor = q[2].fillColor;",
+        "var q = app.activeDocument.pathItems; q[1].fillColor = q[2].fillColor;",
+        "var q = app.activeDocument.pathItems; q[0].fillColor = q[2].fillColor;",
+    ] {
+        let e = failure(&mut s, script);
+        assert!(e.contains("global process swatch cannot be assigned yet"), "{script}: {e}");
+        assert_eq!(paints(&s), before, "{script}");
+        assert_eq!(undo_steps(&s), steps, "{script}");
+    }
+}
+
+#[test]
+fn a_path_painted_with_registration_reads_and_takes_its_spot() {
+    let (mut s, a) = doc_with_paints();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pathItems[0], c = new SpotColor(); c.spot = d.spots.getByName('[Registration]'); c.tint = 100;\
+         p.strokeColor = c; vc.log([p.strokeColor.typename, p.strokeColor.spot.name, p.strokeColor.tint]);",
+    );
+    assert_eq!(rounded(&out[0]), json!(["SpotColor", "[Registration]", 100]));
+    assert!(node(&s, a).appearance.stroke_paint().is_registration(), "the stroke is linked to Registration");
+}
+
+#[test]
+fn a_spot_color_without_a_spot_of_the_document_is_refused() {
+    let (mut s, _) = doc_with_paints();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let layers = |s: &Session| s.documents().iter().map(|d| format!("{:?}", d.doc.layers)).collect::<Vec<_>>();
+    let before = layers(&s);
+    let steps = undo_steps(&s);
+    for (source, part) in [
+        ("app.documents[0].pathItems[0].fillColor = new SpotColor();", "SpotColor.spot must be a Spot; a color read"),
+        ("var c = new SpotColor(); c.spot = 5; app.documents[0].pathItems[0].fillColor = c;", "SpotColor.spot must be a Spot"),
+        // `app.documents` lists the active document, the new one, first: the document with `Ink` is
+        // `documents[1]`.
+        ("var a = app.documents[1], c = new SpotColor(); c.spot = a.swatches.getByName('Ink'); a.pathItems[0].fillColor = c;", "must be a Spot"),
+        (
+            "var a = app.documents[1], c = new SpotColor(); c.spot = a.spots.getByName('Ink'); c.tint = 101; a.pathItems[0].fillColor = c;",
+            "SpotColor.tint",
+        ),
+        (
+            "var a = app.documents[1], b = app.documents[0], c = new SpotColor(); c.spot = a.spots.getByName('Ink'); b.pathItems[0].fillColor = c;",
+            "Cross-document",
+        ),
+    ] {
+        let e = failure(&mut s, source);
+        assert!(e.contains(part), "{source}: {e}");
+    }
+    assert_eq!(layers(&s), before);
+    assert_eq!(undo_steps(&s), steps);
 }
 
 #[test]
@@ -1347,6 +1504,145 @@ fn looking_for_changed_points_after_each_command_is_charged() {
     let r = run(&mut s, &source);
     crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
     assert_eq!(r.unwrap_or_else(|e| panic!("{e}"))["log"], json!([2]));
+}
+
+#[test]
+fn paint_and_point_edits_keep_the_list_of_paths() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..50 {
+        rect(&mut s, f64::from(i % 10) * 10.0, f64::from(i / 10) * 10.0, 5.0, 5.0);
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let start = crate::script::dom::PATH_LIST_BUILDS.with(|n| n.get());
+    log(
+        &mut s,
+        "var ps = app.activeDocument.pathItems;\
+         for (var i = 0; i < ps.length; i++) { var c = new RGBColor(); c.red = i; ps[i].fillColor = c; ps[i].strokeWidth = 2;\
+         ps[i].fillOverprint = true; var q = ps[i].pathPoints[0]; q.anchor = [q.anchor[0] + 1, q.anchor[1]]; }",
+    );
+    let built = crate::script::dom::PATH_LIST_BUILDS.with(|n| n.get()) - start;
+    assert_eq!(built, 1, "the paths are listed once for 50 paint and point edits");
+    let out = log(&mut s, "var ps = app.activeDocument.pathItems; var n = ps.length; ps.rectangle(0, 0, 1, 1); vc.log([n, ps.length]);");
+    assert_eq!(out, vec![json!([50, 51])], "a new path is listed");
+}
+
+#[test]
+fn an_edit_that_regenerates_shaper_art_lists_the_paths_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": []})).unwrap();
+    for x in [0.0, 50.0] {
+        rect(&mut s, x, 50.0, 100.0, 100.0);
+    }
+    s.execute("shaper.scribble", &json!({"points": [[65, 70], [85, 90], [65, 110], [85, 130]]})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let sources = vectorcraft_doc::shaper::SOURCES;
+    let out = log(
+        &mut s,
+        &format!(
+            "var ps = app.activeDocument.pathItems, n = ps.length, src = null;\
+             for (var i = 0; i < n; i++) if (ps[i].parent.name == '{sources}') src = ps[i];\
+             var q = src.pathPoints[0]; q.anchor = [q.anchor[0] + 200, q.anchor[1]]; src.fillColor = new GrayColor(); vc.log(ps.length);"
+        ),
+    );
+    let fresh = log(&mut s, "vc.log(app.activeDocument.pathItems.length);");
+    assert_eq!(out, fresh, "the list after the edit matches a fresh run's");
+}
+
+#[test]
+fn an_edit_that_drops_a_shaper_path_lists_the_paths_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": []})).unwrap();
+    for x in [0.0, 50.0] {
+        rect(&mut s, x, 50.0, 100.0, 100.0);
+    }
+    s.execute("shaper.scribble", &json!({"points": [[65, 70], [85, 90], [65, 110], [85, 130]]})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let sources = vectorcraft_doc::shaper::SOURCES;
+    let before = log(&mut s, "vc.log(app.activeDocument.pathItems.length);");
+    // The paths are listed again after the first edit. The second edit takes the generated fill
+    // away, and a regeneration that makes no path makes no new id.
+    let out = log(
+        &mut s,
+        &format!(
+            "var ps = app.activeDocument.pathItems, n = ps.length, src = [];\
+             for (var i = 0; i < n; i++) if (ps[i].parent.name == '{sources}') src.push(ps[i]);\
+             for (var i = 0; i < src.length; i++) {{ src[i].fillColor = new NoColor(); var m = ps.length; }} vc.log(ps.length);"
+        ),
+    );
+    let fresh = log(&mut s, "vc.log(app.activeDocument.pathItems.length);");
+    assert_ne!(before, fresh, "the edit changes how many paths the document has");
+    assert_eq!(out, fresh, "the list after the edit matches a fresh run's");
+}
+
+#[test]
+fn a_closed_setting_on_an_empty_path_ends_once_a_command_gives_it_points() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let id = NodeId(s.execute("path.create", &json!({"d": ""})).unwrap()["id"].as_u64().unwrap());
+    let out = log(
+        &mut s,
+        &format!(
+            "var p = app.activeDocument.pathItems[0]; p.closed = true;\
+             vc.run('path.setAnchors', {{id: {}, subpaths: [{{anchors: [{{x: 0, y: 0}}, {{x: 10, y: 0}}], closed: false}}]}});\
+             p.pathPoints.removeAll(); vc.log(p.closed);",
+            id.0
+        ),
+    );
+    assert_eq!(out, vec![json!(false)], "the open points the command gave end the setting");
+    let out = log(
+        &mut s,
+        &format!(
+            "var p = app.activeDocument.pathItems[0]; p.closed = true;\
+             vc.run('path.setAnchors', {{id: {0}, subpaths: [{{anchors: [{{x: 0, y: 0}}, {{x: 10, y: 0}}], closed: false}}]}});\
+             vc.run('path.setAnchors', {{id: {0}, subpaths: []}}); vc.log(p.closed);",
+            id.0
+        ),
+    );
+    assert_eq!(out, vec![json!(false)], "clearing the points through a command does not restore the setting");
+}
+
+#[test]
+fn a_kept_batch_ends_the_empty_path_closed_setting_even_when_it_removes_its_points() {
+    for fail in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = s.execute("path.create", &json!({"d": ""})).unwrap()["id"].as_u64().unwrap();
+        let failure = if fail { ", {command: 'swatch.edit', params: {name: 'No such swatch', color: '#000000'}}" } else { "" };
+        let out = log(
+            &mut s,
+            &format!(
+                "var p = app.activeDocument.pathItems[0]; p.closed = true; var failed = false;\
+                 try {{ vc.run('command.batch', {{commands: [\
+                 {{command: 'path.setAnchors', params: {{id: {id}, subpaths: [{{anchors: [{{x: 0, y: 0}}, {{x: 10, y: 0}}], closed: false}}]}}}},\
+                 {{command: 'path.setAnchors', params: {{id: {id}, subpaths: []}}}}{failure}]}}); }} catch (e) {{ failed = true; }}\
+                 vc.log(failed); vc.log(p.pathPoints.length); vc.log(p.closed);"
+            ),
+        );
+        assert_eq!(out, vec![json!(fail), json!(0), json!(fail)]);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_dataset_row_keeps_the_empty_path_closed_setting() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let id = s.execute("path.create", &json!({"d": ""})).unwrap()["id"].as_u64().unwrap();
+    s.execute("dataset.new", &json!({"name": "Row"})).unwrap();
+    let out = log(
+        &mut s,
+        &format!(
+            "var p = app.activeDocument.pathItems[0]; p.closed = true;\
+             var r = vc.run('action.batch', {{source: 'datasets', commands: [\
+             {{command: 'path.setAnchors', params: {{id: {id}, subpaths: [{{anchors: [{{x: 0, y: 0}}, {{x: 10, y: 0}}], closed: false}}]}}}},\
+             {{command: 'swatch.edit', params: {{name: 'No such swatch', color: '#000000'}}}}]}});\
+             vc.log(r.failed); vc.log(p.pathPoints.length); vc.log(p.closed);"
+        ),
+    );
+    assert_eq!(out, vec![json!(1), json!(0), json!(true)]);
 }
 
 #[test]
@@ -2049,7 +2345,7 @@ fn bad_color_components_throw_and_change_nothing() {
         ("app.activeDocument.pathItems[0].fillColor = {typename: 'Foo'};", "color object"),
         ("app.activeDocument.pathItems[0].fillColor = 5;", "color object"),
         ("app.activeDocument.pathItems[0].fillColor = new GradientColor();", "not available yet"),
-        ("app.activeDocument.pathItems[0].strokeColor = new SpotColor();", "not available yet"),
+        ("app.activeDocument.pathItems[0].strokeColor = new SpotColor();", "SpotColor.spot must be a Spot; a color read"),
     ] {
         let e = failure(&mut s, source);
         assert!(e.contains(part), "{source}: {e}");
@@ -2498,6 +2794,23 @@ fn path_changes_refuse_paths_on_a_locked_artboard() {
     s.execute("artboard.setProps", &json!({"index": 0, "locked": false})).unwrap();
     log(&mut s, "app.activeDocument.pathItems[0].strokeWidth = 7;");
     assert_ne!(art(&s), before);
+}
+
+/// An empty path in a group on a locked artboard refuses `closed = true`, and keeps allowing an
+/// assignment of the value it has.
+#[test]
+fn closing_an_empty_path_refuses_one_on_a_locked_artboard() {
+    let (mut s, a, _) = doc();
+    let empty = NodeId(s.execute("path.create", &json!({"d": ""})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.group", &json!({"ids": [a.0, empty.0]})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let pick = "var d = app.activeDocument, p; for (var i = 0; i < d.pathItems.length; i++) { if (d.pathItems[i].pathPoints.length == 0) p = d.pathItems[i]; }";
+    log(&mut s, &format!("{pick} p.closed = false;"));
+    let e = failure(&mut s, &format!("{pick} p.closed = true;"));
+    assert!(e.contains(&format!("Cannot edit PathItem {}: it is on a locked artboard", empty.0)), "{e}");
+    assert_eq!(log(&mut s, &format!("{pick} vc.log(p.closed);")), vec![json!(false)]);
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": false})).unwrap();
+    assert_eq!(log(&mut s, &format!("{pick} p.closed = true; vc.log(p.closed);")), vec![json!(true)]);
 }
 
 fn is_guide(s: &Session, id: NodeId) -> bool {

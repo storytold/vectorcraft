@@ -140,3 +140,69 @@ fn dwg_is_read_only_and_detected_by_content() {
     assert!(!r["writable"].as_array().unwrap().contains(&json!("dwg")));
     assert!(r["unsupported"].as_array().unwrap().iter().all(|u| u["id"] != "dwg"));
 }
+
+/// A `.dwt` drawing template opens as a new untitled document and a `.dws` standards file as the
+/// drawing it is, each read as a `.dwg` with the same content is; a DXF named `.dwt` stays a DXF.
+#[test]
+fn a_dwt_template_opens_untitled_and_a_dws_opens_as_its_drawing() {
+    let dir = std::env::temp_dir().join(format!("vc-dwt-open-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dwg = plan_dwg();
+    let mut s = Session::new();
+    open(&mut s, "plan.dwg", &dwg, json!({})).unwrap();
+    let (want_layers, want_leaves) = (layer_names(&s), leaves(&s).len());
+
+    let template = dir.join("plan.dwt");
+    std::fs::write(&template, &dwg).unwrap();
+    let r = s.execute("document.open", &json!({"path": template.to_string_lossy()})).unwrap();
+    assert_eq!(r["format"], "dwt");
+    assert!(r["title"].as_str().is_some_and(|t| t.starts_with("Untitled")), "a template opens untitled: {}", r["title"]);
+    let st = s.doc().unwrap();
+    assert!(st.path.is_none());
+    assert_eq!(st.doc.units, vectorcraft_doc::Unit::Millimeters, "the drawing's unit");
+    assert_eq!((layer_names(&s), leaves(&s).len()), (want_layers.clone(), want_leaves));
+
+    let standards = dir.join("plan.dws");
+    std::fs::write(&standards, &dwg).unwrap();
+    let r = s.execute("document.open", &json!({"path": standards.to_string_lossy()})).unwrap();
+    assert_eq!((r["format"].as_str(), r["title"].as_str()), (Some("dwg"), Some("plan.dws")));
+    assert_eq!((layer_names(&s), leaves(&s).len()), (want_layers, want_leaves));
+
+    assert_eq!(detect("plan.dwt", &plan()).map(|f| f.id), Some("dxf"), "the content tells");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// File › Place reads a `.dwt` or `.dws` drawing as it reads a `.dwg`: fitted to the artboard with
+/// the same `dxf` options, in one undo step.
+#[test]
+fn a_dwt_or_dws_drawing_places_as_a_dwg_does() {
+    let dwg = plan_dwg();
+    let place = |name: &str| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        let r = s.execute("file.place", &json!({"name": name, "dataBase64": b64(&dwg), "dxf": {"fit": true, "center": false}})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{name}: one undo step");
+        let id = vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap());
+        let b = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+        (r["format"].as_str().map(str::to_string), [b.x0, b.y0, b.x1, b.y1])
+    };
+    let (format, want) = place("plan.dwg");
+    assert_eq!(format.as_deref(), Some("dwg"));
+    assert_eq!(place("plan.dws"), (Some("dwg".to_string()), want));
+    assert_eq!(place("plan.dwt"), (Some("dwt".to_string()), want));
+}
+
+#[test]
+fn dwt_and_dws_are_read_only_and_exporting_them_says_to_write_dxf() {
+    let f = format("dwt").unwrap();
+    assert!(f.read && !f.write);
+    assert_eq!(readable_format("dws").map(|f| f.id), Some("dwg"));
+    for ext in ["dws", "dwt"] {
+        assert!(OPEN_EXTS.contains(&ext) && PLACE_EXTS.contains(&ext) && UNASSOCIATED_EXTS.contains(&ext), "{ext}");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let e = s.execute("document.export", &json!({"format": ext})).unwrap_err().to_string();
+        assert!(e.contains("export DXF instead"), "{ext}: {e}");
+    }
+}
