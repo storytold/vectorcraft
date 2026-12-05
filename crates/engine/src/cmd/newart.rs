@@ -291,7 +291,8 @@ impl NewArt {
     }
 
     /// Give new object `n` (in `d`) this look: its placed gradients land relative to its bounds, and
-    /// it links to the style (type keeps its own transparency unless the look is a graphic style's).
+    /// it links to the style, taking its isolate and knockout too (type keeps its own transparency
+    /// unless the look is a graphic style's).
     pub(crate) fn apply(&self, d: &mut vectorcraft_doc::Document, n: &mut Node) {
         n.appearance = self.appearance.clone().into();
         if self.unit_box
@@ -304,7 +305,11 @@ impl NewArt {
             return;
         }
         (n.opacity, n.blend) = (self.opacity, self.blend);
-        n.extras_mut().graphic_style = self.style.as_deref().and_then(|name| d.graphic_style_index(name)).map(|i| d.graphic_style_id(i));
+        let style = self.style.as_deref().and_then(|name| d.graphic_style_index(name));
+        if let Some(g) = style.and_then(|i| d.graphic_styles.get(i)) {
+            (n.isolate, n.knockout) = (g.isolate, g.knockout);
+        }
+        n.extras_mut().graphic_style = style.map(|i| d.graphic_style_id(i));
     }
 }
 

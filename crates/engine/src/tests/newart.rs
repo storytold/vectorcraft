@@ -560,6 +560,22 @@ fn a_graphic_style_clicked_with_nothing_selected_styles_the_next_type() {
 }
 
 #[test]
+fn new_art_and_type_from_a_knockout_style_stay_linked_to_it() {
+    let mut s = session();
+    rect(&mut s, 20.0);
+    run(&mut s, "transparency.set", json!({"knockout": "on", "isolate": true}));
+    let name = run(&mut s, "graphicStyle.new", json!({"name": "Knockout"}))["name"].as_str().unwrap().to_string();
+    for (make, p) in
+        [("shape.rectangle", json!({"x": 200, "y": 200, "width": 40, "height": 30})), ("text.create", json!({"x": 200, "y": 200, "text": "k"}))]
+    {
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, "graphicStyle.apply", json!({"name": name}));
+        run(&mut s, make, p);
+        assert_eq!(s.selection_graphic_style().map(|(g, linked)| (g.name.clone(), linked)), Some((name.clone(), true)), "{make}");
+    }
+}
+
+#[test]
 fn a_basic_graphic_style_picked_with_basic_appearance_off_styles_each_new_type() {
     let mut s = session();
     let src = painted(&mut s, 20.0, "#ff0000", "#0000ff", 2.0);
