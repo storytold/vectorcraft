@@ -1,9 +1,11 @@
 //! DWG drawings, read as DXF: `craft_dwg` converts the bytes and the DXF reader reads the result.
+//! Export writes a DWG the other way: the DXF writer's drawing, converted by `craft_dwg` ([`from_dxf`]).
 //!
-//! The conversion runs in a child process once the program has called [`use_own_worker`] (and
+//! Each conversion runs in a child process once the program has called [`use_own_worker`] (and
 //! [`serve_if_asked`] first thing in `main`), so a damaged file that makes the DWG reader abort
 //! ends that process, not VectorCraft. Without a worker the conversion is refused, unless
-//! [`allow_in_process`] was called (tests). Web builds answer that DWG can't be read there.
+//! [`allow_in_process`] was called (tests). Web builds answer that DWG can't be read or written
+//! there.
 
 use std::hash::BuildHasher;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
@@ -11,7 +13,7 @@ use std::time::Duration;
 
 use web_time::Instant;
 
-pub use craft_dwg::{WORKER_ARG, allow_in_process, use_own_worker};
+pub use craft_dwg::{Unwritten, WORKER_ARG, allow_in_process, use_own_worker};
 
 /// Whether this build decodes DWG drawings. Web builds and FreeBSD on 64-bit ARM have no DWG decoder.
 pub const DECODES: bool = !cfg!(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64")));
@@ -243,7 +245,48 @@ fn convert(bytes: &[u8]) -> Result<Converted, String> {
     Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect() })
 }
 
-/// craft-dwg's message or note in VectorCraft's words: VectorCraft opens a DWG and never saves one.
+/// Can a DWG file of `version` be written? craft-dwg writes 2000, 2004, 2007, 2010, 2013 and 2018.
+pub fn writes(version: crate::DxfVersion) -> bool {
+    craft_dwg::VERSIONS.iter().any(|(code, _)| *code == version.acadver())
+}
+
+/// A DWG file of `version` from `dxf`, an ASCII DXF of that version as [`crate::export_drawings`]
+/// writes it, and what the DWG writer left out: how many records of each DXF type. The conversion
+/// runs in the worker, as reading does.
+///
+/// # Errors
+///
+/// When `version` is one a DWG can't be written as, or the conversion fails.
+pub fn from_dxf(dxf: &[u8], version: crate::DxfVersion) -> Result<(Vec<u8>, craft_dwg::Unwritten), String> {
+    if !writes(version) {
+        return Err(format!("DWG version `{}` can't be written: use {}", version.id(), written_versions()));
+    }
+    craft_dwg::encode_noted(dxf, version.acadver())
+}
+
+/// The versions a DWG can be written as, as the `version` param names them ("2000, 2004 … or 2018").
+pub fn written_versions() -> String {
+    let ids: Vec<&str> = crate::DxfVersion::ALL.iter().rev().filter(|v| writes(**v)).map(|v| v.id()).collect();
+    match ids.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        Some((last, _)) => (*last).to_string(),
+        None => String::new(),
+    }
+}
+
+/// The warning for what the DWG writer left out of `files` files, by DXF type, else none.
+pub fn left_out_warning(left_out: &craft_dwg::Unwritten, files: usize) -> Option<String> {
+    let total: usize = left_out.values().sum();
+    if total == 0 {
+        return None;
+    }
+    let kinds: Vec<String> = left_out.iter().map(|(kind, n)| format!("{kind} × {n}")).collect();
+    let of = if files > 1 { format!("these {files} drawings") } else { "this drawing".to_string() };
+    let records = if total == 1 { "record" } else { "records" };
+    Some(format!("DWG: {total} {records} of {of} can't be written in this DWG version and were left out ({})", kinds.join(", ")))
+}
+
+/// craft-dwg's message or note on reading a DWG, in VectorCraft's words.
 fn worded(message: &str) -> String {
     message
         .replace("accepted by this bridge", "VectorCraft opens")
@@ -343,6 +386,25 @@ mod tests {
         assert_eq!(m, "DWG: the file is 9.9 MB, larger than the 1.0 MB VectorCraft opens");
         let n = worded("DWG: 2 objects of types this bridge can't preserve were left out (X × 2); saving over the original file would lose them");
         assert_eq!(n, "DWG: 2 objects of types VectorCraft can't read were left out (X × 2)");
+    }
+
+    #[test]
+    fn a_version_before_2000_is_refused_before_converting() {
+        // No worker is configured here, so a conversion that ran would fail for that reason instead.
+        let e = from_dxf(b"  0\nEOF\n", crate::DxfVersion::R14).unwrap_err();
+        assert!(e.starts_with("DWG version `R14` can't be written: use 2000,") && e.ends_with("or 2018"), "{e}");
+        assert!(writes(crate::DxfVersion::R2000) && !writes(crate::DxfVersion::R13) && !writes(crate::DxfVersion::R12));
+    }
+
+    #[test]
+    fn records_the_dwg_writer_left_out_are_counted_by_type() {
+        assert_eq!(left_out_warning(&craft_dwg::Unwritten::new(), 1), None);
+        let one: craft_dwg::Unwritten = [("ACME_WIDGET".to_string(), 1)].into_iter().collect();
+        let w = left_out_warning(&one, 1).unwrap();
+        assert!(w.contains("1 record of this drawing") && w.contains("ACME_WIDGET × 1"), "{w}");
+        let some: craft_dwg::Unwritten = [("ACME_WIDGET".to_string(), 2), ("ACME_OBJECT".to_string(), 1)].into_iter().collect();
+        let w = left_out_warning(&some, 3).unwrap();
+        assert!(w.contains("3 records of these 3 drawings") && w.contains("ACME_OBJECT × 1, ACME_WIDGET × 2"), "{w}");
     }
 
     #[test]

@@ -910,7 +910,7 @@ first frame's direction, frames taken out of a thread keep theirs, and a file wh
 with the first frame's direction in all of them. When every frame already has the direction, the command records no
 undo step.
 
-For SVG/SVGZ, `export`'s top-level `outlineText: true` writes text as paths; DXF takes it too (its type is outlined anyway unless `preserve: editability`).
+For SVG/SVGZ, `export`'s top-level `outlineText: true` writes text as paths; DXF and DWG take it too (their type is outlined anyway unless `preserve: editability`).
 PDF instead uses `options: {"advanced": {"outlineText": true}}`; its default is false (live text).
 
 With `mods.shift`, a marquee dragged with the Selection tool toggles the objects it reaches (the selected ones leave
@@ -3578,8 +3578,9 @@ through `$`:
   `unitScaleRatio`, which have none there, default to true colors, PNG, millimeters and 100, VectorCraft's own values.
   `AutoCADRelease13`, `14` and `15` hold no true color: with them `colors` defaults to `Max256Colors`, and
   `AutoCADColors.TrueColors` throws an error.
-  `AutoCADExportFileFormat.DWG`, the help page's default, throws an error that says DWG is not available, so an
-  AutoCAD export sets `exportFileFormat` to `AutoCADExportFileFormat.DXF`. The enumerations `AutoCADColors`,
+  `AutoCADExportFileFormat.DWG`, the help page's default, writes a `.dwg` file of the drawing the DXF export writes,
+  and `AutoCADExportFileFormat.DXF` writes a `.dxf` file. A DWG is written as `AutoCADRelease15` (2000) or later:
+  `AutoCADRelease13` and `14` with DWG throw an error that names `AutoCADRelease15`. The enumerations `AutoCADColors`,
   `AutoCADCompatibility`, `AutoCADExportFileFormat`, `AutoCADExportOption`, `AutoCADRasterFormat` and `AutoCADUnit`
   hold the members the scripting constants page lists. `app.open`'s
   `options` is a `PDFFileOptions` record (https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/) with
@@ -13021,12 +13022,19 @@ blending, opacity masks, raster effects, clipping) comes back in `warnings`. In 
 no linked file, and `warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such
 images.
 
-DWG drawings open and place (see DXF import) but can't be written: `document.formats` lists `dwg` and `dwt` as
-readable and not writable, and exporting to `dwg`, `dws` or `dwt` answers with the hint to export DXF. Web builds and
-FreeBSD on 64-bit ARM have no DWG decoder: there `document.formats` lists `dwg` and `dwt` as neither readable nor
-writable, File › Open, File › Place and `openExtensions` list `.dwg`, `.dws` and `.dwt` only for an installed importer
-plug-in that reads them, and a DWG drawing opens or places only through such a plug-in. PICT files open and place (see PICT
-import) but can't be written.
+`document.export` with `format: "dwg"` (or a `.dwg` path, or `document.exportDxf` with `format: "dwg"`) writes the
+drawing the DXF export writes, with the same options, as a DWG file: craft-dwg converts it, in the `--dwg-worker`
+copy of the program in the desktop app and `vectorcraft-cli` (see DXF import). `version` is `2000`, `2004`, `2007`,
+`2010`, `2013` or `2018` (default); `R12`, `R13` and `R14` are refused with an error that names these. Placed images
+are written next to the file as for DXF. Records the DWG writer can't write in the chosen version are left out, and
+`warnings` carries "DWG: n records of this drawing can't be written in this DWG version and were left out" with their
+DXF types. Export As → DWG opens DWG Options, the DXF Options dialog with the DWG versions. The web build answers an
+error that says to save as DXF. `.dws` drawing standards files and `.dwt` templates open and place as DWG drawings
+(see DXF import) but can't be written: `document.formats` lists `dwt` as readable and not writable, and exporting to
+`dws` or `dwt` answers with a hint to export DWG or DXF. Web builds and FreeBSD on 64-bit ARM have no DWG decoder:
+there `document.formats` lists `dwg` and `dwt` as not readable, File › Open, File › Place and `openExtensions` list
+`.dwg`, `.dws` and `.dwt` only for an installed importer plug-in that reads them, and a DWG drawing opens or places only
+through such a plug-in. PICT files open and place (see PICT import) but can't be written.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.exportDxf","params":{"path":"/tmp/plan.dxf","version":"2013","unit":"mm","scale":10,"preserve":"editability"}}}
