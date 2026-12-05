@@ -343,6 +343,62 @@ fn a_clipped_image_far_out_in_a_named_block_comes_in_when_its_insert_places_it_o
     let placed = nodes(&r.document);
     assert!(!placed.iter().any(|n| matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Image(_))));
     assert!(placed.iter().any(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })), "the block's line");
+    // The block's symbol has no instance left, so it is not kept with the image it holds.
+    assert!(r.document.symbols.is_empty(), "{:?}", r.document.symbols.iter().map(|s| &s.name).collect::<Vec<_>>());
+}
+
+/// Block B holds an image clipped by a triangle with a corner at (`far`, −0.5) in pixel space, and
+/// block A places B by `inner` beside an image of its own clipped near it; the drawing places A
+/// at the origin scaled by `outer`.
+fn nested(far: &'static str, inner: &[(i32, &'static str)], outer: &'static str) -> Vec<u8> {
+    let clipped = |x: &'static str, corner: &'static str| {
+        let mut e = vec![(0, "IMAGE"), (8, "Photos"), (100, "AcDbRasterImage"), (10, x), (20, "20")];
+        e.extend([(11, "2"), (21, "0"), (12, "0"), (22, "2"), (13, "30"), (23, "10"), (340, "1F")]);
+        e.extend([(280, "1"), (71, "2"), (91, "3"), (14, "-0.5"), (24, "-0.5"), (14, corner), (24, "-0.5"), (14, "-0.5"), (24, "9.5")]);
+        e
+    };
+    let mut blocks = vec![(0, "BLOCK"), (2, "B"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend(clipped("10", far));
+    blocks.extend([(0, "ENDBLK"), (0, "BLOCK"), (2, "A"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "Photos"), (2, "B"), (10, "0"), (20, "0")]);
+    blocks.extend_from_slice(inner);
+    blocks.extend(clipped("100", "29.5"));
+    blocks.push((0, "ENDBLK"));
+    let insert = [(0, "INSERT"), (8, "Photos"), (2, "A"), (10, "0"), (20, "0"), (41, outer), (42, outer)];
+    with_blocks(&blocks, &insert, &def("1F", "scan.png"))
+}
+
+#[test]
+fn a_block_s_clip_point_beyond_any_usable_range_leaves_its_image_out_even_where_inserts_scale_it_back() {
+    // B's clip corner is 2e19 units out in its own space, and two inserts at the smallest scale
+    // would bring it back next to the origin.
+    let r = import(&nested("1e19", &[(41, "1e-12"), (42, "1e-12")], "1e-12"), &points()).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("clip boundaries reach out of range")), "{:?}", r.warnings);
+    let mut held = 0;
+    for s in &r.document.symbols {
+        s.art.walk(&mut |n: &Node| held += usize::from(matches!(n.kind, NodeKind::Image(_))));
+    }
+    assert_eq!(held + images(&r.document).len(), 1, "A's own image");
+}
+
+#[test]
+fn a_clip_reach_placed_by_an_overflowing_transform_is_unbounded() {
+    use super::build::placed_reach;
+    let out = |b: Rect| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite());
+    // Across, the terms of every corner overflow with opposite signs to NaN, which a union with
+    // another symbol's reach would drop; the reach is unbounded instead.
+    let h = 1e300;
+    let xf = Affine::new([h, 1.0, -h, 1.0, 0.0, 0.0]);
+    let r = Rect::new(1e10, 1e10, 2e10, 2e10);
+    let near = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let whole = placed_reach(xf, r);
+    assert!(out(whole.union(near)), "{whole:?}");
+    // An unbounded reach stays unbounded wherever it is placed.
+    assert!(out(placed_reach(Affine::scale(1e-12), whole).union(near)));
+    assert!(out(placed_reach(Affine::IDENTITY, whole).union(near)));
+    // A placement that stays finite is the box of the placed corners.
+    let b = placed_reach(Affine::new([0.0, 1.0, -1.0, 0.0, 5.0, 0.0]), near);
+    assert_eq!((b.x0, b.y0, b.x1, b.y1), (-5.0, 0.0, 5.0, 10.0));
 }
 
 #[test]

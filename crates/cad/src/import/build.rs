@@ -41,6 +41,9 @@ const MAX_TEXT_BYTES: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
 const MAX_FAMILY_BYTES: usize = 256;
 /// How far from the origin art may lie (points): the canvas.
 pub(crate) const MAX_EXTENT: f64 = 4.0e6;
+/// How far from a symbol's origin its image clip points may lie (points): as far as an insert at
+/// the smallest scale it accepts (1e-12) still brings back onto the canvas.
+const MAX_SYMBOL_EXTENT: f64 = MAX_EXTENT * 1e12;
 
 const NESTED: &str = "blocks nested more than 8 deep, or inside themselves, are left out";
 const XREFS: &str = "blocks referencing other drawings (external references) are left out";
@@ -203,6 +206,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if !layers.is_empty() {
             doc.layers = layers;
         }
+        drop_unplaced_symbols(&mut doc);
         if let Some(a) = doc.artboards.first_mut() {
             a.rect = Rect::from_origin_size(Point::ZERO, size);
         }
@@ -664,7 +668,8 @@ impl<'d, 'a> Build<'d, 'a> {
         // In document space, or in a symbol's own space, where each instance places it.
         let clip: Option<Vec<Point>> = clip.map(|c| c.iter().map(|p| xf * *p).collect());
         let local = self.in_symbol > 0;
-        let fits = |p: &Point| p.x.is_finite() && p.y.is_finite() && (local || (p.x.abs() <= MAX_EXTENT && p.y.abs() <= MAX_EXTENT));
+        let limit = if local { MAX_SYMBOL_EXTENT } else { MAX_EXTENT };
+        let fits = |p: &Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= limit && p.y.abs() <= limit;
         if clip.as_ref().is_some_and(|c| !c.iter().all(fits)) {
             self.warn(FAR_CLIPS);
             return None;
@@ -724,7 +729,7 @@ impl<'d, 'a> Build<'d, 'a> {
                     // Its image clips where this instance places them: inside another symbol, their
                     // box joins that symbol's; else, when it may leave the canvas, this placement
                     // draws the block's art, which checks each clip where it lands.
-                    let reach = self.symbol_reach.get(name).map(|r| xf.transform_rect_bbox(*r));
+                    let reach = self.symbol_reach.get(name).map(|r| placed_reach(xf, *r));
                     let leaves = reach.is_some_and(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_EXTENT));
                     if let Some(b) = reach
                         && self.in_symbol > 0
@@ -822,6 +827,44 @@ impl<'d, 'a> Build<'d, 'a> {
         self.symbols.insert(key, made.clone());
         made
     }
+}
+
+/// The box of `r` placed by `xf`. A box that is not finite, or whose placed corners are not (an
+/// overflow, which a union or a bounding box would drop as NaN), is the whole plane, so every
+/// placement of it is out of range.
+pub(crate) fn placed_reach(xf: Affine, r: Rect) -> Rect {
+    let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)].map(|p| xf * p);
+    match corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        true => corners.iter().fold(Rect::from_points(corners[0], corners[0]), |b, p| b.union_pt(*p)),
+        false => Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY),
+    }
+}
+
+/// Every symbol of `doc` that no instance on its layers places, directly or through other
+/// symbols, removed.
+fn drop_unplaced_symbols(doc: &mut Document) {
+    let index: HashMap<&str, usize> = doc.symbols.iter().enumerate().map(|(i, s)| (s.name.as_str(), i)).collect();
+    let mut placed = vec![false; doc.symbols.len()];
+    let mut todo: Vec<usize> = vec![];
+    // Each symbol is queued once, however many instances place it.
+    let note = |n: &Node, placed: &mut Vec<bool>, todo: &mut Vec<usize>| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && let Some(&i) = index.get(symbol.as_str())
+            && let Some(seen) = placed.get_mut(i)
+            && !*seen
+        {
+            *seen = true;
+            todo.push(i);
+        }
+    };
+    doc.walk(|n| note(n, &mut placed, &mut todo));
+    while let Some(i) = todo.pop() {
+        if let Some(s) = doc.symbols.get(i) {
+            s.art.walk(&mut |n: &Node| note(n, &mut placed, &mut todo));
+        }
+    }
+    let mut keep = placed.into_iter();
+    doc.symbols.retain(|_| keep.next().unwrap_or(false));
 }
 
 /// Fit text stretched or squeezed across, aligned text scaled as a whole, to run its span
