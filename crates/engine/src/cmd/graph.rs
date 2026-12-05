@@ -42,7 +42,7 @@ pub(crate) use data::{apply_csv, graph_csv_from_file, parse_csv};
 #[cfg(test)]
 use data::{fmt_value, to_csv};
 pub(crate) use designs::{holds_designs, redraw_detached, redraw_symbols_with_designs, redraw_with_designs, refresh_graphs, series_drawn_designs};
-pub use edit::{GraphTypeSubject, graph_type_subject};
+pub use edit::{GraphTypeSubject, graph_type_subject, has_graph_selection};
 pub(crate) use edit::{edit_graph_art, graphs_holding, keep_placed};
 pub use generate::calculated_axes;
 #[cfg(test)]
