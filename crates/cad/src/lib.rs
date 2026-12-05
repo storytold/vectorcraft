@@ -27,6 +27,8 @@
 #![doc(test(attr(deny(unsafe_code))))]
 
 mod aci;
+// Temporary until storytold/craft-libs#5381 merges and the craft-libs pin moves past it.
+mod blocks_compat;
 pub mod dwg;
 #[cfg(test)]
 mod expansion_test;
