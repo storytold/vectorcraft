@@ -1616,11 +1616,13 @@ fn two_corner_radii(panel: &Panel, a: u64, b: u64) -> (Vec<f64>, Vec<f64>) {
     (corner_radii(&app, a), corner_radii(&app, b))
 }
 
-/// The radius of each corner of live-cornered path `id`, in document lengths.
+/// The radius at each anchor of live-cornered path `id`, by anchor index counted across subpaths,
+/// in document lengths. An anchor that is not a corner, such as an open subpath's end, reads 0.
 fn corner_radii(app: &VectorcraftApp, id: u64) -> Vec<f64> {
     let n = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
     let lc = vectorcraft_doc::LiveCorners::of(&n).unwrap();
-    (0..lc.all().len()).map(|k| crate::panels::corner_length(&lc, k)).collect()
+    let anchors = lc.base.subpaths.iter().map(|sp| sp.anchors.len()).sum();
+    (0..anchors).map(|k| if lc.corner(k).is_some() { crate::panels::corner_length(&lc, k) } else { 0.0 }).collect()
 }
 
 /// A corner radius typed and not yet entered is dropped when the selection moves to other corners
@@ -1729,11 +1731,12 @@ fn rounding_a_direct_selected_corner_keeps_the_corner_fields_target() {
     assert_eq!(target(&app), before, "the same corner is the target");
 }
 
-/// Reversing a path drops an unfinished radius when the picked index names a different corner:
-/// an expanded rectangle, a path whose first corner and last corner have sides of the same
-/// lengths and turn the same way, a crossing path whose corners share a position, a path whose
-/// reversed corner has sides in the same directions, a path with two corners at the same point
-/// whose sides lean the same ways, and a small subpath beside a very large one.
+/// Reversing a path drops an unfinished radius, both while the picked anchor follows its point to
+/// its new index and when the old index is picked again and names a different corner: an expanded
+/// rectangle, a path whose first corner and last corner have sides of the same lengths and turn
+/// the same way, a crossing path whose corners share a position, a path whose reversed corner has
+/// sides in the same directions, a path with two corners at the same point whose sides lean the
+/// same ways, and a small subpath beside a very large one.
 #[test]
 fn an_unfinished_corner_radius_is_dropped_when_the_path_is_reversed() {
     let mut app = new_app();
@@ -1757,24 +1760,48 @@ fn an_unfinished_corner_radius_is_dropped_when_the_path_is_reversed() {
         ("coincident corners", coincident, 1),
         ("small subpath", small, 1),
     ] {
-        // Where the corner at `index` is and the directions its sides leave it in.
-        let corner = |app: &VectorcraftApp| {
+        // Where corner `k` is and the directions its sides leave it in.
+        let corner = |app: &VectorcraftApp, k: usize| {
             let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
-            let c = *vectorcraft_doc::LiveCorners::of(node).unwrap().corner(index).unwrap();
+            let c = *vectorcraft_doc::LiveCorners::of(node).unwrap().corner(k).unwrap();
             (c.at, c.u, c.v)
         };
+        // The anchors of the first subpath, where `index` is.
+        let first_subpath = |app: &VectorcraftApp| {
+            app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().path_data().unwrap().subpaths[0].anchors.len()
+        };
+
+        // The picked anchor follows its point to its new index, and the draft is dropped.
         panel.app().run("select.anchors", json!({"id": id, "anchors": [[0, index]], "mode": "set"})).unwrap();
         panel.frame();
-        let before = corner(&panel.app());
+        let before = corner(&panel.app(), index);
+        let reversed = first_subpath(&panel.app()) - 1 - index;
         finish_after_change(&mut panel, case, "Corner Radius", "0 pt", |app| {
             app.run("path.reverse", json!({"ids": [id]})).unwrap();
         });
-        let app = panel.app();
-        assert_ne!(corner(&app), before, "{case}: index {index} names a different corner");
+        let mut app = panel.app();
         let picked = picked_corner(&app);
-        assert_eq!(picked, index, "{case}: the picked corner index stays the same");
+        assert_eq!(picked, reversed, "{case}: the picked anchor follows its point");
+        assert_eq!(corner(&app, picked), (before.0, before.2, before.1), "{case}: the same corner, its sides swapped");
         let radii = corner_radii(&app, id);
-        assert_eq!(radii[picked], 1.0, "{case}: the corner now picked takes 1 pt");
+        assert_eq!(radii[picked], 1.0, "{case}: the picked corner takes 1 pt");
+        assert!(radii.iter().all(|&radius| radius != 4.0), "{case}: no corner takes the unfinished 3+1 draft");
+        app.run("edit.undo", json!({})).unwrap();
+        drop(app);
+
+        // Picking `index` again after the reversal names a different corner and drops the draft.
+        panel.app().run("select.anchors", json!({"id": id, "anchors": [[0, index]], "mode": "set"})).unwrap();
+        panel.frame();
+        let before = corner(&panel.app(), index);
+        finish_after_change(&mut panel, case, "Corner Radius", "0 pt", |app| {
+            app.run("path.reverse", json!({"ids": [id]})).unwrap();
+            app.run("select.anchors", json!({"id": id, "anchors": [[0, index]], "mode": "set"})).unwrap();
+        });
+        let app = panel.app();
+        assert_ne!(corner(&app, index), before, "{case}: index {index} names a different corner");
+        assert_eq!(picked_corner(&app), index, "{case}: index {index} is picked");
+        let radii = corner_radii(&app, id);
+        assert_eq!(radii[index], 1.0, "{case}: the corner now picked takes 1 pt");
         assert!(radii.iter().all(|&radius| radius != 4.0), "{case}: no corner takes the unfinished 3+1 draft");
     }
 }

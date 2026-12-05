@@ -343,19 +343,26 @@ impl Session {
     /// it updates Recent Colors and converts or remaps the new-art paints at once, as it does with
     /// no drag in progress.
     ///
-    /// The interaction stays as it is, and the command runs inside it, for an interaction a dialog
-    /// or a panel began (it builds its preview from commands), for typing in progress
+    /// A dialog's live preview ([`crate::Interaction::dialog`]) is set aside the same way, except
+    /// for a command that acts on the drawing on show ([`reads_preview`]). Outside commands use
+    /// the shown selection with objects absent from the base document removed, and without a path
+    /// whose selected anchors the preview renumbered. A selection of only preview objects becomes
+    /// empty. The journal records that selection before the command, and records the dialog's
+    /// own selection again when the command is refused. The interaction stays as it is, and the command runs
+    /// inside it, for an interaction a panel or
+    /// another dialog began (it builds its preview from commands), for typing in progress
     /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen (an edit made outside
     /// it ends the path it draws), and for a copy made with `object.transform` during a drag that
     /// copies (it copies the document as the drag's move left it). A command that settles,
     /// commits or cancels the interaction, or that hands the active tool actions to apply, gets it
     /// back first ([`Session::put_back_interaction`]), as it found it.
     pub(crate) fn outside_interaction(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        if cmd::typing_in_progress(self) || self.tool_id() == vectorcraft_tools::quickpen::ID {
+        let dialog = self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog);
+        if cmd::typing_in_progress(self) || (!dialog && self.tool_id() == vectorcraft_tools::quickpen::ID) {
             return f(self);
         }
         let Some(st) = self.active_mut() else { return f(self) };
-        let Some(it) = st.interaction.as_ref().filter(|it| it.tool) else { return f(self) };
+        let Some(it) = st.interaction.as_ref().filter(|it| it.tool || (it.dialog && !reads_preview(id))) else { return f(self) };
         // A drag that copies: its latest preview, applied or held back by Real-time Drawing off, copies.
         let copying = it.preview.as_ref().is_some_and(|(c, p)| c == "object.transform" && p.get("copy").and_then(Value::as_bool) == Some(true));
         if copying && id == "object.transform" && params.get("copy").and_then(Value::as_bool) == Some(true) {
@@ -367,36 +374,57 @@ impl Session {
         let shown = previewed.then(|| (st.doc.clone(), st.selection.clone()));
         if previewed {
             st.doc = interaction.doc.clone();
-            st.selection.clone_from(&interaction.selection);
+            if let Some((shown_doc, _)) = shown.as_ref().filter(|_| interaction.dialog) {
+                shown_base_selection(&mut st.selection, shown_doc, &st.doc);
+            } else {
+                st.selection.clone_from(&interaction.selection);
+            }
             st.revision += 1;
             cmd::globaledit::follow_history(st);
         }
+        // The journal holds the dialog's base selection, so the command replays on the one it acts on.
+        let reselect = (interaction.dialog && st.selection != *interaction.selection)
+            .then(|| selection_steps(&st.selection, &interaction.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
         let (uid, state) = (st.uid, crate::interaction::ViewState::of(st));
         let paint = self.paint.clone();
-        self.held_interaction = Some(crate::HeldInteraction { uid, interaction, shown, state, paint });
+        let journaled = reselect.is_some();
+        if let Some(steps) = reselect {
+            let (from, grouped) = (self.journal.len(), self.undo_group_docs());
+            for step in steps {
+                self.journal.push(step);
+            }
+            self.journal_in_undo_groups(Some(uid), &grouped, from);
+        }
+        self.held_interaction = Some(crate::HeldInteraction { uid, interaction, shown, state, paint, journaled, refused: false });
         if previewed {
             self.sync_front_profiles();
         }
         let r = f(self);
+        if let Some(held) = self.held_interaction.as_mut().filter(|_| r.is_err()) {
+            held.refused = true;
+        }
         self.put_back_interaction();
         r
     }
 
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
     /// the document and the selection as it found them, the preview on show before it is on show
-    /// again. Otherwise the interaction starts from the document the command left and from its
-    /// own selection, without the objects the command removed, hid or locked, and the preview that Real-time
-    /// Drawing showed is applied to it again. The warning or the error of that preview goes to
+    /// again. Otherwise a tool drag starts from the document the command left and from its own
+    /// selection, without the objects the command removed, hid or locked. The preview that
+    /// Real-time Drawing showed is applied to it again. The warning or the error of that preview goes to
     /// the command's result ([`Session::note_settled_warning`]); a preview that fails leaves the
     /// interaction with nothing to commit. An interaction whose document the command closed ends,
     /// and so does one with anchors or segments selected on a path the command changed in more
-    /// than a move. A document
-    /// the command left an interaction of its own on keeps that one.
+    /// than a move. A document the command left an interaction of its own on keeps that one.
+    /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
     pub(crate) fn put_back_interaction(&mut self) {
-        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, paint }) = self.held_interaction.take() else { return };
+        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, paint, journaled, refused }) = self.held_interaction.take() else {
+            return;
+        };
         // A selection command loaded the paints of the selection it made into the fill and stroke
         // proxies. The drag goes on with its own selection, so they show its paints again.
-        if self.paint != paint
+        if !it.dialog
+            && self.paint != paint
             && let Some(st) = self.active_mut().filter(|d| d.uid == uid && d.interaction.is_none())
         {
             let own = drag_selection(&it.selection, &st.doc);
@@ -451,7 +479,19 @@ impl Session {
         // isolation stays when the interaction is canceled.
         state.rebase(crate::interaction::ViewState::of(st), &mut it);
         let previewed = shown.is_some();
-        if Arc::ptr_eq(&st.doc, &it.doc) && st.selection == *it.selection {
+        // A refused command leaves the selection it was given: a dialog's is the one on show without
+        // preview objects. A command that ran (Deselect) and left that selection keeps it.
+        let given = match shown.as_ref().filter(|_| it.dialog && refused) {
+            Some((shown_doc, selection)) => {
+                let mut given = selection.clone();
+                shown_base_selection(&mut given, shown_doc, &it.doc);
+                given
+            }
+            None => (*it.selection).clone(),
+        };
+        if Arc::ptr_eq(&st.doc, &it.doc) && st.selection == given {
+            // The journal goes back to the dialog's base selection, as the preview on show again holds it.
+            let back = (journaled && active).then(|| selection_steps(&it.selection, &given, &st.doc, st.active_layer, &st.highlighted_rows()));
             if let Some((doc, selection)) = shown {
                 st.doc = doc;
                 st.selection = selection;
@@ -459,6 +499,13 @@ impl Session {
                 cmd::globaledit::follow_history(st);
             }
             st.interaction = Some(it);
+            if let Some(steps) = back {
+                let (from, grouped) = (self.journal.len(), self.undo_group_docs());
+                for step in steps {
+                    self.journal.push(step);
+                }
+                self.journal_in_undo_groups(Some(uid), &grouped, from);
+            }
             if previewed {
                 self.sync_front_profiles();
             }
@@ -473,8 +520,17 @@ impl Session {
         }
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         // The drag acts on the objects it began with: a selection the command made (a paste, a
-        // duplicate, Select All) does not change what the drag moves.
-        it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
+        // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
+        // the selection the command left, and its dialog previews again on its next pass, from the
+        // values it shows then, so nothing is applied here.
+        if it.dialog {
+            if st.selection != *it.selection {
+                it.selection = Arc::new(st.selection.clone());
+            }
+            it.preview = None;
+        } else {
+            it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
+        }
         // The journal holds the selection the command left. The drag's own selection is journaled
         // after it, so the drag and the commands after it replay on the objects they act on.
         let reselect = (active && st.selection != *it.selection)
@@ -570,6 +626,7 @@ impl Session {
             revision: st.revision,
             preview: None,
             tool: false,
+            dialog: false,
             tool_joined: false,
             paint,
             used_defaults_only: false,
@@ -944,6 +1001,39 @@ fn take_changed_paints(
     if left.inherited != *inherited {
         target.inherited = *inherited;
     }
+}
+
+/// Whether command `id` acts on the drawing as a dialog's preview shows it (a copy, a save, a
+/// revert), so it runs inside that preview rather than as a step of its own.
+fn reads_preview(id: &str) -> bool {
+    id == "edit.copy" || (id.starts_with("file.") && id != "file.documentColorMode")
+}
+
+/// The selection on show in a dialog's preview `shown`, as a command from outside the dialog acts
+/// on it in the base document `base`: without the objects the preview made, and without a path
+/// whose selected anchors or segments are numbered in a shape the preview changed in more than a
+/// move (Set Corners recut it), since those numbers can name other points in `base`.
+fn shown_base_selection(selection: &mut Selection, shown: &Document, base: &Document) {
+    selection.prune(base);
+    let recut: Vec<_> = selection
+        .anchors
+        .keys()
+        .chain(selection.segments.keys())
+        .copied()
+        .filter(|&id| {
+            let path = |d: &Document| d.node(id).and_then(|n| n.path_data()).map(|p| p.subpaths.clone());
+            match (path(shown), path(base)) {
+                (Some(now), Some(was)) => !moved_whole(&was, &now),
+                (now, was) => now.is_some() != was.is_some(),
+            }
+        })
+        .collect();
+    for id in recut {
+        selection.objects.retain(|o| *o != id);
+        selection.anchors.remove(&id);
+        selection.segments.remove(&id);
+    }
+    selection.prune(base);
 }
 
 /// The selection a drag began with, without the objects that a command run during it removed,

@@ -239,11 +239,14 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
         }
         return Ok(Loaded { name, format: &doc::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
     }
-    let Some(format) = fileio::detect(src.name, &src.bytes) else {
-        return match fileio::importer::for_place(src.name) {
-            Some(plugin) => plugin_art(name, src.name, &src.bytes, &plugin, p, cmd),
-            None => Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)"))),
-        };
+    let format = fileio::detect(src.name, &src.bytes);
+    if format.is_none_or(|f| !fileio::reads(f))
+        && let Some(plugin) = fileio::importer::for_place(src.name)
+    {
+        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
+    }
+    let Some(format) = format else {
+        return Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")));
     };
     let page = match p.get("page") {
         None => 1,

@@ -358,7 +358,7 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
 /// drawing is converted on a job of its own ([`crate::opening::convert_drawing`]) and its dialog
 /// opens once that is done ([`converted`]) → true; false when `bytes` aren't a DWG drawing.
 pub fn convert_in_background(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    if !vectorcraft_cad::is_dwg(bytes) || fileio::detect(name, bytes).is_none_or(|f| !fileio::reads_as_dwg(f.id)) {
+    if !vectorcraft_cad::dwg::DECODES || !vectorcraft_cad::is_dwg(bytes) || fileio::detect(name, bytes).is_none_or(|f| !fileio::reads_as_dwg(f.id)) {
         return false;
     }
     crate::opening::convert_drawing(app, name, bytes.to_vec(), path, place.cloned());
@@ -372,7 +372,7 @@ pub fn convert_in_background(app: &mut VectorcraftApp, name: &str, bytes: &[u8],
 /// converted (true).
 pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool {
     let named = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension);
-    if p.get("dxf").is_some() || !named.as_deref().is_some_and(is_dwg_ext) {
+    if !vectorcraft_cad::dwg::DECODES || p.get("dxf").is_some() || !named.as_deref().is_some_and(is_dwg_ext) {
         return false;
     }
     let Some((name, bytes, path)) = place_source(app, p, is_dwg_ext) else { return false };
