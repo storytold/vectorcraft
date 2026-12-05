@@ -17442,7 +17442,7 @@ their clipping path or clipped artwork overlaps a locked artboard (released clip
 and at least one must be true.
 Layers stay. Objects keep the opacity of
 the groups and compound paths they were in, and the paths of a compound path take its paint. Objects with live effects
-on their appearance or fill and stroke rows, objects with an opacity mask, compound shapes, Live Paint groups, graphs,
+on their appearance or fill and stroke rows, groups with fill or stroke rows of their own, objects with an opacity mask, compound shapes, Live Paint groups, graphs,
 dimensions, flares, Objects on Path, generated art, Shaper Groups,
 Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole,
 including directly selected or named descendants. The entire clipping mask subtree of a clipping group or layer that

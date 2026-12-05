@@ -510,6 +510,177 @@ fn release_all_keeps_a_layer_mask_that_alone_overlaps_a_locked_artboard() {
 }
 
 #[test]
+fn release_all_keeps_a_clipping_group_whose_clipped_art_overlaps_a_locked_artboard() {
+    let mut s = session();
+    let art = rect(&mut s, 10.0, 10.0);
+    let mask = rect(&mut s, 500.0, 10.0);
+    let g = clip_group(&mut s, &[art, mask]);
+    select(&mut s, &[]);
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(C, &json!({"scope": "document"})).unwrap();
+    assert_eq!(counts(&r), (0, 0, 0), "{r}");
+    assert_eq!(s.doc().unwrap().doc.parent_of(art), Some(g));
+    assert!(node(&s, g).unwrap().clips());
+}
+
+#[test]
+fn release_all_keeps_a_named_group_in_a_clipping_group_over_a_locked_artboard() {
+    let mut s = session();
+    let art = rect(&mut s, 10.0, 10.0);
+    let other = rect(&mut s, 40.0, 10.0);
+    let inner = group(&mut s, &[art, other]);
+    let mask = rect(&mut s, 500.0, 10.0);
+    let g = clip_group(&mut s, &[inner, mask]);
+    select(&mut s, &[]);
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(C, &json!({"ids": [inner.0]})).unwrap();
+    assert_eq!(counts(&r), (0, 0, 0), "{r}");
+    assert_eq!(s.doc().unwrap().doc.parent_of(art), Some(inner));
+    assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(g));
+}
+
+#[test]
+fn release_all_takes_apart_a_named_hidden_clipping_group_with_visible_art() {
+    let mut s = session();
+    let art = rect(&mut s, 10.0, 10.0);
+    let mask = rect(&mut s, 500.0, 10.0);
+    let g = clip_group(&mut s, &[art, mask]);
+    change(&mut s, g, |n| n.visible = false);
+    select(&mut s, &[]);
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(C, &json!({"ids": [g.0]})).unwrap();
+    assert_eq!(counts(&r), (0, 1, 0), "{r}");
+    assert!(node(&s, g).is_none());
+    assert!(!node(&s, art).unwrap().visible);
+}
+
+#[test]
+fn release_all_takes_apart_a_clipping_group_in_a_named_hidden_group() {
+    let mut s = session();
+    let art = rect(&mut s, 10.0, 10.0);
+    let mask = rect(&mut s, 500.0, 10.0);
+    let g = clip_group(&mut s, &[art, mask]);
+    let other = rect(&mut s, 40.0, 10.0);
+    let outer = group(&mut s, &[g, other]);
+    change(&mut s, outer, |n| n.visible = false);
+    select(&mut s, &[]);
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(C, &json!({"ids": [outer.0]})).unwrap();
+    assert_eq!(counts(&r), (1, 1, 0), "{r}");
+    assert!(node(&s, g).is_none());
+}
+
+#[test]
+fn release_all_ignores_hidden_clipped_art_over_a_locked_artboard() {
+    let mut s = session();
+    let hidden = rect(&mut s, 10.0, 10.0);
+    let shown = rect(&mut s, 600.0, 10.0);
+    let inner = group(&mut s, &[hidden, shown]);
+    change(&mut s, hidden, |n| n.visible = false);
+    let mask = rect(&mut s, 500.0, 10.0);
+    let g = clip_group(&mut s, &[inner, mask]);
+    select(&mut s, &[]);
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(C, &json!({"scope": "document"})).unwrap();
+    assert_eq!(counts(&r), (1, 1, 0), "{r}");
+    assert!(node(&s, g).is_none());
+    assert!(!node(&s, hidden).unwrap().visible);
+}
+
+#[test]
+fn release_all_keeps_a_clipping_group_whose_group_stroke_reaches_a_locked_artboard() {
+    let mut s = session();
+    let a = rect(&mut s, 600.0, 10.0);
+    let b = rect(&mut s, 640.0, 10.0);
+    let inner = group(&mut s, &[a, b]);
+    change(&mut s, inner, |n| n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 0.0)), 500.0).into());
+    let mask = rect(&mut s, 500.0, 10.0);
+    let g = clip_group(&mut s, &[inner, mask]);
+    select(&mut s, &[]);
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(C, &json!({"scope": "document"})).unwrap();
+    assert_eq!(counts(&r), (0, 0, 0), "{r}");
+    assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(g));
+}
+
+#[test]
+fn release_all_ungroups_off_artboard_groups_in_a_kept_clipping_group() {
+    let mut s = session();
+    let a = rect(&mut s, 600.0, 10.0);
+    let b = rect(&mut s, 640.0, 10.0);
+    let inner = group(&mut s, &[a, b]);
+    let on = rect(&mut s, 10.0, 10.0);
+    let mask = rect(&mut s, 500.0, 10.0);
+    let g = clip_group(&mut s, &[inner, on, mask]);
+    select(&mut s, &[]);
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(C, &json!({"scope": "document", "clipGroups": false})).unwrap();
+    assert_eq!(counts(&r), (1, 0, 0), "{r}");
+    assert!(node(&s, inner).is_none());
+    assert_eq!(s.doc().unwrap().doc.parent_of(a), Some(g));
+}
+
+#[test]
+fn release_all_takes_apart_pattern_editing_art_over_a_locked_artboard() {
+    let mut s = session();
+    let art = rect(&mut s, 10.0, 10.0);
+    let mask = rect(&mut s, 500.0, 10.0);
+    let g = clip_group(&mut s, &[art, mask]);
+    select(&mut s, &[]);
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        let layer = d.layers[0].id;
+        d.pattern_edit = Some(vectorcraft_doc::PatternEdit { pattern: "Checks".into(), layer, original: None });
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(C, &json!({"scope": "document"})).unwrap();
+    assert_eq!(counts(&r), (0, 1, 0), "{r}");
+    assert!(node(&s, g).is_none());
+}
+
+#[test]
+fn release_all_keeps_a_group_with_its_own_fill_or_stroke() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0);
+    let b = rect(&mut s, 40.0, 10.0);
+    let g = group(&mut s, &[a, b]);
+    change(&mut s, g, |n| n.appearance = red().into());
+    let r = s.execute(C, &json!({"scope": "document"})).unwrap();
+    assert_eq!(counts(&r), (0, 0, 0), "{r}");
+    assert_eq!(s.doc().unwrap().doc.parent_of(a), Some(g));
+    assert_eq!(*node(&s, g).unwrap().appearance, red());
+}
+
+#[test]
 fn release_all_reuses_unchanged_siblings_when_rebuilding_a_layer() {
     let mut s = session();
     let a = rect(&mut s, 10.0, 10.0);

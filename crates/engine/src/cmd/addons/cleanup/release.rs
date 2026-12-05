@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, LiveShape, LockedArtboards, Node, NodeId, NodeKind};
 use vectorcraft_geom::PathData;
 use vectorcraft_tools::builder::is_live_paint;
 
@@ -27,7 +27,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Release All Containers…",
         ["Object", "Plug-ins", "Artwork Cleanup"],
         None,
-        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`; duplicate ids are an error), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping unless their clipping path or clipped artwork overlaps a locked artboard, their released clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three true; `scope` and the three are never null} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; objects with live effects on their appearance or fill and stroke rows, objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole, including directly selected or named descendants; the entire clipping mask subtree of a clipping group or layer that stays is left as it is, including directly selected or named descendants; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released)}",
+        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`; duplicate ids are an error), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping unless their clipping path or clipped artwork overlaps a locked artboard, their released clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three true; `scope` and the three are never null} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; objects with live effects on their appearance or fill and stroke rows, groups with fill or stroke rows of their own, objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole, including directly selected or named descendants; the entire clipping mask subtree of a clipping group or layer that stays is left as it is, including directly selected or named descendants; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released)}",
         has_doc,
         release_all
     )]
@@ -66,8 +66,8 @@ struct Release<'a> {
 /// Whether `n` stays whole whatever is asked: a live object kept as a group or compound path
 /// (a compound shape, Live Paint group, graph, dimension, flare, Objects on Path, generated art,
 /// Shaper Group, Image Trace object, a clipping path's painted pieces), a path with Live Corners,
-/// whose parts would lose their editable corners, or one with an opacity mask or live effects
-/// on its appearance or fill and stroke rows.
+/// whose parts would lose their editable corners, one with an opacity mask or live effects
+/// on its appearance or fill and stroke rows, or a group with fill or stroke rows of its own.
 fn live(n: &Node) -> bool {
     let x = n.extras();
     matches!(&n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. })
@@ -84,6 +84,7 @@ fn live(n: &Node) -> bool {
         || x.generated.is_some()
         || x.live_paint_gaps.is_some()
         || x.clip_pieces
+        || (matches!(&n.kind, NodeKind::Group { .. }) && !n.appearance.items.is_empty())
         || n.is_compound_shape()
         || is_live_paint(n)
 }
@@ -269,6 +270,18 @@ impl Release<'_> {
     }
 }
 
+/// Whether shown artwork in `n` overlaps a locked artboard: a plain group that is not live
+/// ([`live`]) by its shown members, anything else by its own bounds.
+fn shows_on(locks: &LockedArtboards<'_>, n: &Node) -> bool {
+    if !n.visible {
+        return false;
+    }
+    match (&n.kind, n.children()) {
+        (NodeKind::Group { clip: false, .. }, Some(children)) if !live(n) => children.iter().any(|c| shows_on(locks, c)),
+        _ => locks.holds(n),
+    }
+}
+
 /// Whether `id` is in the clipping mask subtree of a clipping group or layer.
 fn in_clipping_mask(d: &Document, id: NodeId) -> bool {
     d.ancestry(id).is_some_and(|chain| {
@@ -334,7 +347,29 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
             candidates(n, kinds.clips, &mut found);
         }
         let locks = d.locked_artboards();
-        found.into_iter().filter(|id| locks.holds_id(*id)).collect()
+        let mut held: HashSet<NodeId> = found.iter().copied().filter(|id| locks.holds_id(*id)).collect();
+        // A shown clipping group whose clipped artwork overlaps a locked artboard stays whole,
+        // wherever its clipping path lies, when clipping groups are released; the clipping groups
+        // the targets are in count too.
+        let ancestors = roots.iter().filter_map(|id| d.ancestry(*id)).flatten();
+        let clip_groups: HashSet<NodeId> = found
+            .iter()
+            .copied()
+            .chain(ancestors)
+            .filter(|id| kinds.clips && d.node(*id).is_some_and(|n| matches!(&n.kind, NodeKind::Group { clip: true, .. })))
+            .collect();
+        // Pattern editing mode's art is on no artboard.
+        let pattern_layer = d.pattern_edit.as_ref().map(|e| e.layer);
+        for id in clip_groups {
+            let shown = d.ancestry(id).is_some_and(|chain| chain.iter().all(|a| Some(*a) != pattern_layer && d.node(*a).is_some_and(|n| n.visible)));
+            if shown
+                && let Some(n) = d.node(id)
+                && n.children().is_some_and(|c| c.iter().skip(1).any(|c| shows_on(&locks, c)))
+            {
+                held.insert(id);
+            }
+        }
+        held
     } else {
         HashSet::new()
     };
