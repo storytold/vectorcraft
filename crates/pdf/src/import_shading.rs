@@ -69,16 +69,26 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
         let geom = GradientGeom { start: c(coords[0], coords[1]), end: c(coords[2], coords[3]), aspect: 1.0, focal: None };
         (GradientKind::Linear, geom, ts.iter().map(|&t| stop_at(t, t)).collect::<Vec<_>>())
     } else {
-        let (r0, r1) = (coords[2].max(0.0), coords[5].max(1e-6));
-        // The end circle, mapped (as an ellipse) into the page; a start circle off its centre
-        // gives the focal point.
+        let (r0, r1) = (coords[2].max(0.0), coords[5].max(0.0));
         let p = |x: f32, y: f32| Point::new(x as f64, y as f64);
-        let centre = p(coords[3], coords[4]);
-        let mut geom = GradientGeom { start: centre, end: centre + Vec2::new(r1 as f64, 0.0), aspect: 1.0, focal: None };
-        geom.set_focal(Some(p(coords[0], coords[1])));
+        let (c0, c1) = (p(coords[0], coords[1]), p(coords[3], coords[4]));
+        let decreasing = r0 > r1;
+        let (inner_c, inner_r, outer_c, outer_r) = if decreasing { (c1, r1, c0, r0) } else { (c0, r0, c1, r1) };
+        let outer_r_safe = outer_r.max(1e-6);
+        // The outer circle, mapped (as an ellipse) into the page. When the inner circle is off
+        // its centre, the single-focal radial gradient needs the cone apex (where radius reaches
+        // 0) so the level circle at `inner_r / outer_r` lands on `inner_c`.
+        let apex = if outer_r - inner_r > 1e-6 { inner_c + (inner_c - outer_c) * (inner_r as f64 / (outer_r - inner_r) as f64) } else { inner_c };
+        let mut geom = GradientGeom { start: outer_c, end: outer_c + Vec2::new(outer_r_safe as f64, 0.0), aspect: 1.0, focal: None };
+        geom.set_focal(Some(apex));
         geom.transform(m, GradientKind::Radial);
-        // Offsets are relative to the outer radius; an inner radius shifts them outwards.
-        let stops = ts.iter().map(|&t| stop_at(t, (r0 + (r1 - r0) * t) / r1)).collect();
+        // Offsets are relative to the outer radius; an inner radius shifts them outwards, and a
+        // decreasing shading (`r0 > r1`) maps `t = 1` to the inner circle and `t = 0` to the outer.
+        let stops = if decreasing {
+            ts.iter().rev().map(|&t| stop_at(t, (inner_r + (outer_r - inner_r) * (1.0 - t)) / outer_r_safe)).collect()
+        } else {
+            ts.iter().map(|&t| stop_at(t, (inner_r + (outer_r - inner_r) * t) / outer_r_safe)).collect()
+        };
         (GradientKind::Radial, geom, stops)
     };
     let mut g = GradientPaint::new(Gradient::new(kind, stops));
@@ -664,11 +674,13 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> 
     }
     let start = Circle::new((f(0), f(1)), f(2).max(0.0));
     let end = Circle::new((f(3), f(4)), f(5).max(0.0));
-    // Past the end: the end circle bounds the paint; before the start: the start circle is a hole.
-    let outer = if extend[1] { local.inflate(1.0, 1.0).to_path(0.1) } else { end.to_path(0.1) };
+    let ((inner, extend_inner), (outer_circle, extend_outer)) =
+        if start.radius > end.radius { ((end, extend[1]), (start, extend[0])) } else { ((start, extend[0]), (end, extend[1])) };
+    // Past the outer circle: it bounds the paint; inside the inner circle: it is a hole.
+    let outer = if extend_outer { local.inflate(1.0, 1.0).to_path(0.1) } else { outer_circle.to_path(0.1) };
     out.extend(m * outer);
-    if !extend[0] && start.radius > 1e-9 {
-        out.extend(m * start.to_path(0.1));
+    if !extend_inner && inner.radius > 1e-9 {
+        out.extend(m * inner.to_path(0.1));
     }
     Some(out)
 }
