@@ -31,9 +31,10 @@
 //!   when the name ends with `.svgz`.
 //!   An SVG with `embedRasterImages` false also writes the document's embedded images beside it,
 //!   and when one of those files may not be written, none of them is.
-//! - `ExportType.AUTOCAD` is the same value as `ExportType.AutoCAD`. An AutoCAD export writes DXF
-//!   (`.dxf`) only: `AutoCADExportFileFormat.DWG`, the default, throws an error that says DWG is not
-//!   available. An option an `ExportOptionsAutoCAD` object leaves out takes the default its help page
+//! - `ExportType.AUTOCAD` is the same value as `ExportType.AutoCAD`. An AutoCAD export writes DWG
+//!   (`.dwg`) with `AutoCADExportFileFormat.DWG`, the default, and DXF (`.dxf`) with
+//!   `AutoCADExportFileFormat.DXF`. A DWG is written as version 2000 or later: `AutoCADRelease13`
+//!   and `AutoCADRelease14` with DWG throw an error that names `AutoCADRelease15`. An option an `ExportOptionsAutoCAD` object leaves out takes the default its help page
 //!   gives; `colors`, `rasterFormat`, `unit` and `unitScaleRatio`, which have none there, default to
 //!   true colors, PNG, millimeters and 100. `unitScaleRatio` is a percentage: at 100 one `unit` is
 //!   one drawing unit. It is at least 0.0001 and at most 1000.
@@ -720,11 +721,7 @@ fn autocad_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result:
             p.insert("outlineText".into(), json!(boolean(d, &what)?));
         }
         "exportFileFormat" => {
-            if pick("AutoCADExportFileFormat")? == "DWG" {
-                return Err(HostError::Error(
-                    "AutoCADExportFileFormat.DWG is not available: set exportFileFormat to AutoCADExportFileFormat.DXF".into(),
-                ));
-            }
+            p.insert("_dwg".into(), json!(pick("AutoCADExportFileFormat")? == "DWG"));
         }
         "exportOption" => {
             let preserve = if pick("AutoCADExportOption")? == "PreserveAppearance" { "appearance" } else { "editability" };
@@ -1041,9 +1038,17 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
             None => return Err(HostError::Error(format!("options for {} are not available yet", kind.format))),
         },
     };
-    // A DXF version before 2004 holds no true color: with `colors` left out it takes 256 indexed
-    // colors, and `AutoCADColors.TrueColors` with it throws.
-    if kind.format == "dxf" && matches!(p.get("version").and_then(Value::as_str), Some("R13" | "R14" | "2000")) {
+    // `AutoCADExportFileFormat.DWG` writes the same drawing as a DWG file.
+    let kind = match p.remove("_dwg") {
+        Some(Value::Bool(true)) => ExportKind { format: "dwg", extensions: &["dwg"], options: kind.options },
+        _ => kind,
+    };
+    if kind.format == "dwg" && matches!(p.get("version").and_then(Value::as_str), Some("R13" | "R14")) {
+        return Err(HostError::Error("AutoCADExportFileFormat.DWG needs AutoCADRelease15 or a later version".into()));
+    }
+    // A DXF or DWG version before 2004 holds no true color: with `colors` left out it takes 256
+    // indexed colors, and `AutoCADColors.TrueColors` with it throws.
+    if matches!(kind.format, "dxf" | "dwg") && matches!(p.get("version").and_then(Value::as_str), Some("R13" | "R14" | "2000")) {
         match p.get("colors") {
             None => {
                 p.insert("colors".into(), json!(256));
@@ -1063,8 +1068,8 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Error("different horizontalScale and verticalScale are not available yet".into()));
     }
     // A raster file has one pixel per point at 100%, whatever the document's raster effects resolution.
-    // A DXF's `scale` is its drawing units per unit, from `unitScaleRatio` divided by 100.
-    if !matches!(kind.format, "svg" | "dxf") {
+    // A DXF's or DWG's `scale` is its drawing units per unit, from `unitScaleRatio` divided by 100.
+    if !matches!(kind.format, "svg" | "dxf" | "dwg") {
         p.insert("scale".into(), json!(hs / 100.0));
     }
     let format = if svgz { "svgz" } else { kind.format };
