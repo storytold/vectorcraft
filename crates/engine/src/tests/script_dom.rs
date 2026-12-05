@@ -2804,6 +2804,11 @@ fn scoped_remove_all_refuses_art_on_a_locked_artboard() {
     s.execute("select.none", &json!({})).unwrap();
     let before = format!("{:?}", s.active().unwrap().doc.layers);
     let steps = undo_steps(&s);
+    // The lengths are read inside the run, after the refusal is caught, so a delete that ran before
+    // the refusal shows here even though a failed run would put the tree back.
+    let lengths = "vc.log([d.pageItems.length, d.layers[0].pageItems.length, d.groupItems.length, d.groupItems.length && d.groupItems[0].pageItems.length, \
+                   d.compoundPathItems.length]);";
+    let counts = log(&mut s, &format!("var d = app.activeDocument; {lengths}"));
     for scope in [
         "app.activeDocument.layers[0].pageItems",
         "app.activeDocument.layers[0].groupItems",
@@ -2815,9 +2820,13 @@ fn scoped_remove_all_refuses_art_on_a_locked_artboard() {
         "app.activeDocument.groupItems.getByName('locked').pathItems",
         "app.activeDocument.compoundPathItems[0].pathItems",
     ] {
-        // The error is caught, so the run keeps whatever `removeAll()` did before it threw.
-        let out = log(&mut s, &format!("var m = ''; try {{ {scope}.removeAll(); }} catch (e) {{ m = e.message; }} vc.log(m);"));
-        assert!(out[0].as_str().is_some_and(|m| m.contains("cannot delete objects on a locked artboard")), "{scope}: {out:?}");
+        let out = log(
+            &mut s,
+            &format!("var d = app.activeDocument; try {{ {scope}.removeAll(); vc.log('ok'); }} catch (e) {{ vc.log(e.message); }} {lengths}"),
+        );
+        let err = out[0].as_str().unwrap_or_default();
+        assert!(err.contains("cannot delete objects on a locked artboard"), "{scope}: {err}");
+        assert_eq!(out[1..], counts[..], "{scope}: nothing is deleted before the refusal");
         assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before, "{scope}");
         assert_eq!(undo_steps(&s), steps, "{scope}");
         let doc = &s.active().unwrap().doc;
@@ -5188,6 +5197,38 @@ fn a_new_documents_chosen_artboard_is_reported_after_an_insert_before_it() {
     assert_eq!(r["log"], json!([1]));
     let list = r["activeArtboards"].as_array().cloned().unwrap_or_default();
     assert!(list.iter().any(|e| e["artboard"] == json!(1)), "{r}");
+}
+
+/// Without a chosen artboard, an artboard inserted before the default active one moves it to the
+/// next index, in an open document and in one the run makes, and the report gives that index.
+#[test]
+fn inserting_before_the_default_active_artboard_keeps_it() {
+    let (mut s, _, _) = doc();
+    let first = s.active().unwrap().doc.artboards[0].id;
+    let r = run(&mut s, "var A = app.activeDocument.artboards; A.insert([800, 300, 900, 100], 0); vc.log(A.getActiveArtboardIndex());").unwrap();
+    assert_eq!(r["log"], json!([1]));
+    assert_eq!(r["activeArtboards"], json!([{"document": 0, "artboard": 1}]));
+    assert_eq!(s.active().unwrap().active_artboard, Some(first));
+    let r = run(&mut s, "var d = app.documents.add(); var A = d.artboards; A.insert([800, 300, 900, 100], 0); vc.log(A.getActiveArtboardIndex());")
+        .unwrap();
+    assert_eq!(r["log"], json!([1]));
+    let list = r["activeArtboards"].as_array().cloned().unwrap_or_default();
+    assert!(list.iter().any(|e| e["artboard"] == json!(1)), "{r}");
+}
+
+/// After the chosen artboard is removed, the artboard active in its place stays active when one is
+/// inserted before it.
+#[test]
+fn inserting_before_the_fallback_after_the_chosen_artboard_is_removed_keeps_it() {
+    let (mut s, _, _) = doc();
+    let r = run(
+        &mut s,
+        "var A = app.activeDocument.artboards; A.add([800, 300, 900, 100]); A.setActiveArtboardIndex(1); A.remove(1);\
+         var was = A[A.getActiveArtboardIndex()].name; A.insert([1000, 300, 1100, 100], 0);\
+         vc.log(A[A.getActiveArtboardIndex()].name == was);",
+    )
+    .unwrap();
+    assert_eq!(r["log"], json!([true]), "{r}");
 }
 
 /// `artboards.insert` gives nothing back; `artboards.add` gives the new artboard.
