@@ -823,7 +823,7 @@ mod tests {
     /// that finds the same scripts) lays the menus out again and keeps the catalog, so the window's keymap is not
     /// built again. The fonts and plug-ins are held steady against tests running alongside, and the steps run again,
     /// at most 20 times, until the shortcut editor's snapshot (which a test switching languages replaces) held still
-    /// through them.
+    /// through them, starting from the snapshot the app's catalog was built from.
     #[test]
     fn a_scripts_revision_with_the_same_rows_keeps_the_catalog() {
         let fonts = vectorcraft_text::FontDb::global();
@@ -832,7 +832,11 @@ mod tests {
         for _ in 0..20 {
             let (mut app, ctx) = app_with_document();
             refresh(&mut app, &ctx);
-            let before = snapshot();
+            // The snapshot the app's catalog was built from, not the shared one, which another thread may have
+            // replaced since.
+            let Some(before) = app.menus.rows.as_ref().map(|r| std::sync::Arc::as_ptr(&r.inputs.snapshot).addr()) else {
+                panic!("the first refresh made the catalog's rows");
+            };
             let (rebuilds, builds, generation) = (app.menus.rebuilds, CATALOG_BUILDS.get(), app.menus.catalog_generation());
             crate::scripts_menu::bump_revision();
             refresh(&mut app, &ctx);
