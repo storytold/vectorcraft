@@ -424,12 +424,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let row_swatch = super::recolor::row_swatch_of(&dialogs, parent, &key)
             .and_then(|(name, lib, to)| view_place(app, &view, &name, &lib, &to))
             .filter(|p| picked_row_swatch(app, &view, *p).flatten().is_some());
-        let child = ColorPickerDialog::from_request(request)
+        let mut child = ColorPickerDialog::from_request(request)
             .eyedropper(true)
             .add_to_swatches(false)
             .gamut(gamut(app))
             .working_rgb(WorkingRgb)
             .swatch_view(swatches);
+        // As for the picker opened on its own, the canvas stays undimmed, so the parent's live preview shows the true
+        // color; presses on it stay blocked.
+        if let Some(canvas) = crate::doc_windows::current(app).map(crate::canvas::canvas_id) {
+            child = child.canvas(canvas).canvas_samples(false);
+        }
         let row = super::recolor::row_identity(&dialogs, parent, &key);
         let id = dialogs.with(|h| h.open_child(child, parent));
         // Over Recolor Artwork, the swatches view shows the library that Limit to Library limits to.

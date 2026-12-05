@@ -338,6 +338,40 @@ pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarge
     Ok(format_target(app, editing))
 }
 
+/// What a character field edits, as its edit target: the document, how many times File › Revert
+/// and Undo or Redo replaced its content (after which a node id can name another object), and the
+/// text the changes go to ([`format_target`]): the range or story the Type tool has selected, else
+/// the selected stories. With `caret` set, a caret keeps its offset, since the Character panel's
+/// Kerning field sets the pair at the caret ([`set_kerning`]). Without it, a caret and a range over
+/// the whole text both key as all of the text, which is what `text.setStyle` changes at a caret
+/// ([`range_style`]). A field drops a value typed and not yet committed when this changes, even
+/// where the new text has the same value.
+fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, FormatTarget)> {
+    let st = app.session.active()?;
+    // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
+    // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
+    // the length the text has with it ([`pending_text_len`]). The same characters key the same
+    // whether a drag or Select All, whose end lies past the text, selected them.
+    let o = app.session.tool_options();
+    let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
+    let editing = text_editing(app).map(|(id, a, b)| {
+        let unapplied_typing = o.get("typing").and_then(Value::as_bool) == Some(true)
+            && st.interaction.as_ref().is_some_and(|it| it.label == "Typing" && it.preview.is_some() && std::sync::Arc::ptr_eq(&it.doc, &st.doc));
+        let (a, b, len) = if unapplied_typing {
+            let (a, b) = (offset("start"), offset("end"));
+            pending_text_len(st, id).map_or((a, b, None), |len| (a.min(len), b.min(len), Some(len)))
+        } else {
+            let len = st.doc.node(id).and_then(|node| match &node.kind {
+                NodeKind::Text(t) => Some(vectorcraft_text::edit::runs_len(&t.runs)),
+                _ => None,
+            });
+            (a, b, len)
+        };
+        if caret || (b > a && !(a == 0 && len.is_some_and(|len| b >= len))) { (id, a, b) } else { (id, 0, 0) }
+    });
+    Some((st.uid, st.reverts, st.history_restores, format_target(app, editing)))
+}
+
 /// Apply a settings dialog to its opening text only. Compare before keeping typing so a
 /// refused confirmation on different text does not commit that text's in-progress edit.
 pub(crate) fn run_format_at_target(app: &mut VectorcraftApp, p: Value, target: &FormatTarget) -> Result<Value, String> {
@@ -1230,6 +1264,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     let sets = font_menu::family_sets(hold.document.as_deref(), &hold.recently_added);
     let sample = font_menu::sample_text(app);
     let unit = type_unit(app);
+    let target = character_target(app, true);
     let mut source = FontPickerSource::new(catalog)
         .settings(Bind::bound(&mut hold.settings))
         .filters(Bind::bound(&mut hold.filters))
@@ -1244,7 +1279,8 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
-        .anti_alias_methods(&ANTI_ALIAS_METHODS);
+        .anti_alias_methods(&ANTI_ALIAS_METHODS)
+        .edit_target(target);
     if let Some(languages) = &languages {
         controls = controls.languages(languages);
     }
@@ -1253,9 +1289,9 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
     let out = controls.show(ui);
     hold.store(app, &before);
-    let CharacterControlsOutput { picker, preview_family, edits, .. } = out;
+    let CharacterControlsOutput { picker, preview_family, preview_style, edits, .. } = out;
     if let Some(owner) = picker {
-        font_menu::apply_preview(app, owner, preview_family);
+        font_menu::apply_preview(app, owner, preview_family, preview_style.as_deref());
     }
     for event in edits {
         apply_character_event(app, event);
@@ -1323,37 +1359,6 @@ fn snap_to_glyph(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
-/// What the bars' Font Size field edits, as its edit target: the document, how many times File ›
-/// Revert and Undo or Redo replaced its content (after which a node id can name another object),
-/// and the text `text.setStyle` changes ([`format_target`]): the range or story the Type tool has
-/// selected, all of the edited text at a caret, else the selected stories. The field drops a value
-/// typed and not yet committed when this changes, even where the new text has the same size.
-fn size_target(app: &VectorcraftApp) -> Option<(u64, u64, u64, FormatTarget)> {
-    let st = app.session.active()?;
-    // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
-    // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
-    // the length the text has with it ([`pending_text_len`]). A caret changes the whole text
-    // wherever it is ([`range_style`]); a range over the whole text keys as a caret does.
-    let o = app.session.tool_options();
-    let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
-    let editing = text_editing(app).map(|(id, a, b)| {
-        let unapplied_typing = o.get("typing").and_then(Value::as_bool) == Some(true)
-            && st.interaction.as_ref().is_some_and(|it| it.label == "Typing" && it.preview.is_some() && std::sync::Arc::ptr_eq(&it.doc, &st.doc));
-        let (a, b, len) = if unapplied_typing {
-            let (a, b) = (offset("start"), offset("end"));
-            pending_text_len(st, id).map_or((a, b, None), |len| (a.min(len), b.min(len), Some(len)))
-        } else {
-            let len = st.doc.node(id).and_then(|node| match &node.kind {
-                NodeKind::Text(t) => Some(vectorcraft_text::edit::runs_len(&t.runs)),
-                _ => None,
-            });
-            (a, b, len)
-        };
-        if b > a && !(a == 0 && len.is_some_and(|len| b >= len)) { (id, a, b) } else { (id, 0, 0) }
-    });
-    Some((st.uid, st.reverts, st.history_restores, format_target(app, editing)))
-}
-
 /// The byte length text `id` will have once the typing that Real-time Drawing off leaves unapplied
 /// is applied: the stored text with the `text.editRange` preview's range replaced by its runs.
 /// `None` for a frame of a threaded story, whose text can reflow from other frames, when the
@@ -1380,9 +1385,9 @@ fn pending_text_len(st: &DocState, id: NodeId) -> Option<usize> {
 
 /// The Font Size field of the bars, named `name`: typed, stepped, scrubbed or picked from the
 /// presets, in the type unit, blank where the selected text's sizes differ. A value typed and not
-/// yet committed stays with the text it was typed for ([`size_target`]).
+/// yet committed stays with the text it was typed for ([`character_target`]).
 fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
-    let target = size_target(app);
+    let target = character_target(app, false);
     let unit = type_unit(app);
     let scale = unit_scale(unit);
     let units = Env::of(ui).units();
