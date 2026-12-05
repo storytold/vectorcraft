@@ -3033,6 +3033,14 @@ alike in being hidden and in being locked, and the objects of a group Deep Ungro
 state. Tests: `simplify_named_locked_and_hidden_paths`, `deep_ungroup_named_locked_and_hidden_groups` and
 `rejoin_named_locked_and_hidden_pieces` in `cmd::addons::cleanup::tests`.
 
+Release All Containers… (`addon.cleanup.releaseAll`) takes apart the groups, clipping groups and compound paths of the
+kinds asked for in the selection, the objects named or the whole document, at every level of nesting, as one undo step;
+layers stay, and stop clipping when clipping groups are released unless their clipping path or clipped artwork overlaps
+a locked artboard; paths of several subpaths split into one path per subpath. Objects with an opacity mask, groups with
+fill or stroke rows of their own, live objects, paths with Live Corners and artwork on a locked artboard stay whole. Its dialog previews on the canvas and picks
+where to release and which kinds (VectorCraft's own tool). Tests: `cmd::addons::cleanup::release::tests` in
+`vectorcraft-engine` and `addons::cleanup::release::tests` in `vectorcraft-ui-egui`.
+
 ## Path Precision Tools add-on (2026-10-30)
 
 A VectorCraft addition, not a feature of the reference app, so no area score moves. Object › Plug-ins › Path Precision Tools,
