@@ -614,6 +614,86 @@ fn review7583_equivalent_lab_spot_gradient_is_compared_after_color_refresh_contr
     assert!(paint.gradient.stops.iter().all(|stop| stop.plates.is_none()), "CONTROL: this does not exercise or change mixed-ink policy");
 }
 
+#[test]
+fn review7583_mixed_spot_and_process_gradient_survives_palette_restart() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    use vectorcraft_doc::{GraphicStyle, TextStyleDef};
+
+    let _context = FixtureContext::hold();
+    const SPOT: &str = "Review plated Brand";
+    const GRAPHIC: &str = "Review plated graphic style";
+    const TEXT: &str = "Review plated text style";
+    const INSTALLED: &str = "Review saved palette marker";
+    let base = Color::cmyk(0.8, 0.25, 0.0, 0.1);
+    let tint = 128.0 / 255.0;
+    let plates = [51.0 / 255.0, 0.0, 102.0 / 255.0, 0.0];
+    let mut plated = GradientStop::new(0.0, Color::rgb8(255, 0, 255));
+    plated.swatch = Some(SPOT.into());
+    plated.tint = tint;
+    plated.plates = Some(plates);
+    let mut plain = GradientStop::new(1.0, base.tinted(tint));
+    plain.swatch = Some(SPOT.into());
+    plain.tint = tint;
+    let logical = Gradient::new(GradientKind::Linear, vec![plated, plain]);
+    let spot = Swatch { name: SPOT.into(), paint: Paint::solid(base), global: true, spot: true };
+    let (mut profile, original) = gradient_profile_with(logical.clone());
+    profile.swatches = vec![spot.clone(), ramp_swatch(logical.clone())].into();
+    profile.spot_use_lab = false;
+    profile.color_profiles.cmyk = Some(cms::DEVICE_CMYK.into());
+
+    let linked = Paint::Gradient(Box::new(original.clone()));
+    let mut style = GraphicStyle::new(GRAPHIC, Appearance::basic(linked.clone(), Paint::None, 0.0));
+    style.id = profile.next_graphic_style_id();
+    profile.graphic_styles.push(style);
+    for styles in [&mut profile.char_styles, &mut profile.para_styles] {
+        styles.push(TextStyleDef { name: TEXT.into(), attrs: json!({"fill": linked}).as_object().unwrap().clone() });
+    }
+
+    let mut palette = Document::new(80.0, 60.0);
+    let marker = Swatch { name: INSTALLED.into(), paint: Paint::solid(Color::rgb8(17, 85, 153)), global: false, spot: false };
+    palette.swatches = vec![spot, ramp_swatch(logical.clone()), marker].into();
+    palette.swatch_groups.clear();
+    let d = created_from_profile(&profile, palette);
+    assert!(d.swatch(INSTALLED).is_some(), "CONTROL: file.new installed the saved palette rather than falling back");
+    assert!(!d.spot_use_lab, "CONTROL: category retains the CMYK alternate policy");
+    let Paint::Gradient(saved) = &d.swatch(RAMP).unwrap().paint else { panic!("CONTROL: saved palette retains its gradient") };
+    assert_eq!(saved.gradient, logical, "CONTROL: the palette preserves the authored stop records");
+
+    cms::use_document_profiles(d.color_profiles.rgb.as_deref(), d.color_profiles.cmyk.as_deref());
+    let color = cms::active();
+    let intent = color.settings().intent;
+    let equivalent = color.to_cmyk(&base, intent);
+    let ordinary_tint = d.global_color(SPOT).expect("CONTROL: the installed spot is an ordinary global link").tinted(tint);
+    let expected = Separated::new(
+        1,
+        1,
+        vec![
+            InkPlate { name: "Cyan".into(), cmyk: [1.0, 0.0, 0.0, 0.0], data: vec![51] },
+            InkPlate { name: "Yellow".into(), cmyk: [0.0, 0.0, 1.0, 0.0], data: vec![102] },
+            InkPlate { name: SPOT.into(), cmyk: equivalent, data: vec![128] },
+        ],
+    )
+    .unwrap()
+    .composite();
+    let graphic = d.graphic_styles.iter().find(|style| style.name == GRAPHIC).expect("CONTROL: category graphic style remains");
+    let mut consumers = vec![("symbol", Paint::Gradient(Box::new(gradient_art(&d)))), ("graphic style", graphic.appearance.fill_paint())];
+    for (name, styles) in [("character style", &d.char_styles), ("paragraph style", &d.para_styles)] {
+        let style = styles.iter().find(|style| style.name == TEXT).expect("CONTROL: category text style remains");
+        consumers.push((name, serde_json::from_value(style.attrs["fill"].clone()).unwrap()));
+    }
+    for (name, paint) in consumers {
+        let Paint::Gradient(gradient) = paint else { panic!("CONTROL: {name} retains the gradient paint") };
+        assert_eq!(gradient.swatch.as_deref(), Some(RAMP), "REGRESSION: {name} retains the named gradient link");
+        let stop = &gradient.gradient.stops[0];
+        assert_eq!((stop.swatch.as_deref(), stop.tint, stop.plates), (Some(SPOT), tint, Some(plates)), "{name} retains physical inks");
+        let Color::Cmyk { c, m, y, k } = stop.color else { panic!("REGRESSION: {name} uses a CMYK mixed-ink display cache") };
+        for (channel, byte) in [c, m, y, k].into_iter().zip(&expected.data) {
+            assert!((channel - f32::from(*byte) / 255.0).abs() <= 0.5 / 255.0 + 1e-6, "REGRESSION: {name} displays all plates");
+        }
+        assert_eq!(gradient.gradient.stops[1].color, ordinary_tint, "CONTROL: {name} keeps ordinary unplated tint");
+    }
+}
+
 mod review_5972993766_adoption {
     use super::*;
     use vectorcraft_doc::{CharStyle, Effect, InlineArt, TextObject, TextRun};
