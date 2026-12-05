@@ -172,8 +172,9 @@ fn highlight_fills(highlight: vectorcraft_three_d::Highlight) -> Vec<AppearanceI
 }
 
 /// The path that screens `highlight` over a face of outline `path` closed by a seam `seam` wide:
-/// the highlight's fills ([`highlight_fills`]) on the face and its seam ([`seamed_fill`], else the
-/// outline alone). `None` without a highlight or when it holds no light.
+/// the highlight's fills ([`highlight_fills`]) on the face and its seam ([`seamed_fill`], or for a
+/// curved face [`curved_seamed_fill`]; else the outline alone). Each fill covers the face and its
+/// seam once. `None` without a highlight or when it holds no light.
 pub(crate) fn highlight_over(
     id: vectorcraft_doc::NodeId,
     path: &vectorcraft_geom::PathData,
@@ -184,8 +185,124 @@ pub(crate) fn highlight_over(
     if items.is_empty() {
         return None;
     }
-    let shape = seamed_fill(path, seam).unwrap_or_else(|| path.clone());
+    let shape = seamed_fill(path, seam).or_else(|| curved_seamed_fill(path, seam)).unwrap_or_else(|| path.clone());
     Some(vectorcraft_doc::Node::path(id, shape, vectorcraft_doc::Appearance { items, ..Default::default() }))
+}
+
+/// How far, in points, a curved face's flattened outline may stray from its curves when
+/// [`curved_seamed_fill`] tests it.
+const HIGHLIGHT_FLATNESS: f64 = 0.05;
+
+/// Curved face `path` and its round seam `seam` wide as one path to fill: the [`footprint`] of the
+/// curves themselves, as the face's clip is. `None` unless `path` has curves and its outline,
+/// flattened to within [`HIGHLIGHT_FLATNESS`], is a polygon [`seamed_fill`] takes: one closed
+/// contour of up to [`SEAMED_FILL_EDGES`] edges that does not fold over itself. Flattening stops
+/// once the outline passes that many edges.
+fn curved_seamed_fill(path: &vectorcraft_geom::PathData, seam: f64) -> Option<vectorcraft_geom::PathData> {
+    use kurbo::{ParamCurve, ParamCurveExtrema, PathEl, PathSeg, Shape};
+    let bez = path.to_bezpath();
+    let elements = bez.elements();
+    if elements.len() > SEAMED_FILL_EDGES + 2 || !elements.iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))) {
+        return None;
+    }
+    let segments: Vec<PathSeg> = bez.segments().collect();
+    for (i, a) in segments.iter().enumerate() {
+        let b = &segments[(i + 1) % segments.len()];
+        if matches!((a, b), (PathSeg::Line(_), PathSeg::Line(_))) {
+            continue;
+        }
+        let controls = |s: &PathSeg| match s {
+            PathSeg::Line(s) => vec![s.p0, s.p1],
+            PathSeg::Quad(s) => vec![s.p0, s.p1, s.p2],
+            PathSeg::Cubic(s) => vec![s.p0, s.p1, s.p2, s.p3],
+        };
+        let seam = a.end();
+        let directions: Vec<_> = controls(a)
+            .into_iter()
+            .map(|p| p - seam)
+            .chain(controls(b).into_iter().map(|p| seam - p))
+            .filter(|v| v.hypot() > 0.0)
+            .map(|v| v / v.hypot())
+            .collect();
+        let separated = directions.iter().any(|a| {
+            directions.iter().any(|b| {
+                let axis = *a + *b;
+                directions.iter().all(|v| axis.dot(*v) > 1e-12)
+            })
+        });
+        if !separated {
+            return None;
+        }
+    }
+    let mut flat = vectorcraft_geom::BezPath::new();
+    let mut overflow = false;
+    let mut last = kurbo::Point::ZERO;
+    for el in elements {
+        if overflow {
+            break;
+        }
+        let from = last;
+        let controls = match el {
+            PathEl::QuadTo(a, b) => Some([from, *a, *b, *b]),
+            PathEl::CurveTo(a, b, c) => Some([from, *a, *b, *c]),
+            _ => None,
+        };
+        if let Some(controls) = controls {
+            let length: f64 = controls.windows(2).map(|pair| pair[0].distance(pair[1])).sum();
+            if !length.is_finite()
+                || length > HIGHLIGHT_FLATNESS * vectorcraft_geom::MAX_FLATTEN_PER_CURVE.powi(2)
+                || controls.iter().any(|p| !(p.x.abs() <= vectorcraft_geom::MAX_FLATTEN_LENGTH && p.y.abs() <= vectorcraft_geom::MAX_FLATTEN_LENGTH))
+            {
+                return None;
+            }
+        }
+        last = match el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => *p,
+            PathEl::ClosePath => last,
+        };
+        let curve = match el {
+            PathEl::QuadTo(a, b) => Some(PathSeg::Quad(kurbo::QuadBez::new(from, *a, *b))),
+            PathEl::CurveTo(a, b, c) => Some(PathSeg::Cubic(kurbo::CubicBez::new(from, *a, *b, *c))),
+            _ => None,
+        };
+        // Each curve piece is monotonic in both coordinates before flattening.
+        let pieces = curve.map_or_else(
+            || vec![(from, *el)],
+            |curve| {
+                curve
+                    .extrema_ranges()
+                    .into_iter()
+                    .map(|range| {
+                        let piece = curve.subsegment(range);
+                        (piece.start(), piece.as_path_el())
+                    })
+                    .collect()
+            },
+        );
+        for (from, el) in pieces {
+            if overflow {
+                break;
+            }
+            let start = [PathEl::MoveTo(from)].into_iter().filter(|_| !matches!(el, PathEl::MoveTo(_)));
+            let mut skip = usize::from(!matches!(el, PathEl::MoveTo(_)));
+            vectorcraft_geom::flatten(start.chain([el]), HIGHLIGHT_FLATNESS, |e| {
+                if skip > 0 {
+                    skip -= 1;
+                } else if flat.elements().len() > SEAMED_FILL_EDGES + 2 {
+                    overflow = true;
+                } else {
+                    flat.push(e);
+                }
+            });
+        }
+    }
+    if overflow {
+        return None;
+    }
+    // Each flattened edge may be HIGHLIGHT_FLATNESS away from its curve.
+    seamed_fill_with_clearance(&vectorcraft_geom::PathData::from_bezpath(&flat), seam, 2.0 * HIGHLIGHT_FLATNESS)?;
+    let fill = footprint(&bez, seam);
+    (fill.bounding_box().is_finite() && fill.area().abs() >= bez.area().abs()).then(|| vectorcraft_geom::PathData::from_bezpath(&fill))
 }
 
 /// `face`, the art of a face of outline `path` closed by a seam `seam` wide, with `highlight`
@@ -255,7 +372,13 @@ const SEAMED_FILL_EDGES: usize = 256;
 /// a seam that is not a positive finite width, or a footprint with no finite bounds or less area
 /// than the facet.
 pub(crate) fn seamed_fill(path: &vectorcraft_geom::PathData, seam: f64) -> Option<vectorcraft_geom::PathData> {
-    use kurbo::{PathEl, Point, Shape};
+    seamed_fill_with_clearance(path, seam, 0.0)
+}
+
+/// [`seamed_fill`], also `None` when two edges that are not neighbors come within `clearance` of
+/// each other.
+fn seamed_fill_with_clearance(path: &vectorcraft_geom::PathData, seam: f64, clearance: f64) -> Option<vectorcraft_geom::PathData> {
+    use kurbo::{Line, ParamCurveNearest, PathEl, Point, Shape};
     if !(seam.is_finite() && seam > 0.0) {
         return None;
     }
@@ -293,6 +416,19 @@ pub(crate) fn seamed_fill(path: &vectorcraft_geom::PathData, seam: f64) -> Optio
             let ((a, b), (c, d)) = (edge(i), edge(j));
             if touch(a, b, c, d) {
                 return None;
+            }
+            if clearance > 0.0 {
+                let ab = Line::new(a, b);
+                let cd = Line::new(c, d);
+                let distance_sq = ab
+                    .nearest(c, 1e-6)
+                    .distance_sq
+                    .min(ab.nearest(d, 1e-6).distance_sq)
+                    .min(cd.nearest(a, 1e-6).distance_sq)
+                    .min(cd.nearest(b, 1e-6).distance_sq);
+                if distance_sq <= clearance * clearance {
+                    return None;
+                }
             }
         }
     }
@@ -687,6 +823,98 @@ mod tests {
                 let Paint::Gradient(g) = base.appearance.items[0].paint() else { panic!("the source gradient") };
                 assert_eq!(g.geom, Some(expected), "seam {seam}");
             }
+        }
+    }
+
+    /// A material's highlight over a curved face reaches its seam too, as the face's clip does,
+    /// wound one way so a nonzero fill screens it once. A curved face that folds over itself keeps
+    /// its outline alone.
+    #[test]
+    fn a_highlight_over_a_curved_face_covers_its_seam() {
+        use kurbo::Shape;
+        let circle = vectorcraft_geom::shapes::ellipse(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let highlight = vectorcraft_three_d::Highlight { flat: [0.5; 3], ramp: None };
+        for path in [circle.clone(), vectorcraft_geom::PathData::from_bezpath(&circle.to_bezpath().reverse_subpaths())] {
+            let Some(over) = highlight_over(vectorcraft_doc::NodeId(1), &path, 1.0, Some(highlight)) else { panic!("a highlight") };
+            let Some(shape) = over.path_data() else { panic!("a path") };
+            let bez = shape.to_bezpath();
+            assert_ne!(bez.winding(Point::new(5.0, 10.4)), 0, "the seam past the bottom edge");
+            assert_ne!(bez.winding(Point::new(5.0, 5.0)), 0, "the face");
+            assert_eq!(bez.winding(Point::new(5.0, 11.0)), 0, "past the seam");
+            assert!(bez.elements().iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).count() >= 2);
+        }
+        // A curved face that folds over itself keeps its outline alone, as its own nonzero fill.
+        let mut folded = vectorcraft_geom::BezPath::new();
+        folded.move_to((0.0, 0.0));
+        folded.quad_to((5.0, -1.0), (10.0, 10.0));
+        folded.line_to((10.0, 0.0));
+        folded.quad_to((5.0, 1.0), (0.0, 10.0));
+        folded.close_path();
+        let folded = vectorcraft_geom::PathData::from_bezpath(&folded);
+        let Some(over) = highlight_over(vectorcraft_doc::NodeId(1), &folded, 1.0, Some(highlight)) else { panic!("a highlight") };
+        assert_eq!(over.path_data(), Some(&folded));
+    }
+
+    /// A curved face whose fold is smaller than the flattening tolerance, so that its flattened
+    /// outline does not cross itself, still keeps its outline alone, wound either way.
+    #[test]
+    fn a_highlight_over_a_fold_smaller_than_flatness_keeps_its_outline() {
+        let mut folded = vectorcraft_geom::BezPath::new();
+        folded.move_to((0.0, 0.0));
+        folded.line_to((10.0, 0.0));
+        folded.line_to((10.0, 10.0));
+        folded.line_to((0.0, 10.0));
+        folded.line_to((0.0, 0.01));
+        folded.quad_to((5.0, -0.03), (9.0, 0.01));
+        folded.close_path();
+        let highlight = vectorcraft_three_d::Highlight { flat: [0.5; 3], ramp: None };
+        for bez in [folded.clone(), folded.reverse_subpaths()] {
+            let mut flat = vectorcraft_geom::BezPath::new();
+            vectorcraft_geom::flatten(bez.iter(), HIGHLIGHT_FLATNESS, |el| flat.push(el));
+            assert!(seamed_fill(&vectorcraft_geom::PathData::from_bezpath(&flat), 1.0).is_some(), "flattening hides the fold");
+            let path = vectorcraft_geom::PathData::from_bezpath(&bez);
+            let Some(over) = highlight_over(vectorcraft_doc::NodeId(1), &path, 1.0, Some(highlight)) else { panic!("a highlight") };
+            assert_eq!(over.path_data(), Some(&path));
+        }
+    }
+
+    /// A face with a collinear cubic that reverses direction keeps its highlight outline.
+    #[test]
+    fn a_highlight_over_a_retraced_cubic_keeps_its_outline() {
+        let mut folded = vectorcraft_geom::BezPath::new();
+        folded.move_to((0.0, 0.0));
+        folded.curve_to((-8.0, 0.0), (-4.0, 0.0), (12.0, 0.0));
+        folded.line_to((12.0, 10.0));
+        folded.line_to((0.0, 10.0));
+        folded.close_path();
+        let highlight = vectorcraft_three_d::Highlight { flat: [0.5; 3], ramp: None };
+        for bez in [folded.clone(), folded.reverse_subpaths()] {
+            let mut flat = vectorcraft_geom::BezPath::new();
+            vectorcraft_geom::flatten(bez.iter(), HIGHLIGHT_FLATNESS, |el| flat.push(el));
+            assert!(seamed_fill(&vectorcraft_geom::PathData::from_bezpath(&flat), 1.0).is_some(), "flattening hides the reversal");
+            let path = vectorcraft_geom::PathData::from_bezpath(&bez);
+            let Some(over) = highlight_over(vectorcraft_doc::NodeId(1), &path, 1.0, Some(highlight)) else { panic!("a highlight") };
+            assert_eq!(over.path_data(), Some(&path));
+        }
+    }
+
+    #[test]
+    fn a_curved_edge_crossing_its_neighbor_keeps_the_highlight_outline() {
+        let mut folded = vectorcraft_geom::BezPath::new();
+        folded.move_to((0.0, 0.0));
+        folded.line_to((1000.0, 1000.0));
+        folded.quad_to((500.0, 499.999), (0.0, 0.2));
+        folded.line_to((-1000.0, 1000.0));
+        folded.line_to((-1000.0, -1000.0));
+        folded.close_path();
+        let highlight = vectorcraft_three_d::Highlight { flat: [0.5; 3], ramp: None };
+        for bez in [folded.clone(), folded.reverse_subpaths()] {
+            let mut flat = vectorcraft_geom::BezPath::new();
+            vectorcraft_geom::flatten(bez.iter(), HIGHLIGHT_FLATNESS, |el| flat.push(el));
+            assert!(seamed_fill_with_clearance(&vectorcraft_geom::PathData::from_bezpath(&flat), 1.0, 2.0 * HIGHLIGHT_FLATNESS).is_some());
+            let path = vectorcraft_geom::PathData::from_bezpath(&bez);
+            let over = highlight_over(vectorcraft_doc::NodeId(1), &path, 1.0, Some(highlight)).unwrap();
+            assert_eq!(over.path_data(), Some(&path));
         }
     }
 

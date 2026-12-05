@@ -1,4 +1,5 @@
 use craft::behavior::{ColumnWidth, IconId};
+use craft::i18n::WordSet as _;
 use craft::ui::buttons::{Button, Link, LinkLook};
 use craft::ui::contract::{Bind, Gap, Pad, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::display::Text;
@@ -6,7 +7,7 @@ use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Stack};
 use craft::ui::runtime::env::{Env, Overrides, WordRows, WordsOverride, with_env};
 use craft::ui::sections::Section;
-use craft::ui::shell::{RecentFile, StartAction, StartLayout, StartLink, StartPlace, StartScreen, Template};
+use craft::ui::shell::{RecentFile, ShellWords, StartAction, StartLayout, StartLink, StartPlace, StartScreen, Template};
 use craft::ui::style::{SurfaceKind, TypeRole};
 
 use super::{Ui, VectorcraftApp, json};
@@ -48,12 +49,17 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
     let mut pressed = None;
     let mut provider_choice = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+    let words = if provider.is_some() {
+        let recent_word = craft::i18n::Word::keyed("startScreen.recent", "Recent");
+        Some(WordRows::new().row(recent_word, tl!("Recent files on this device")))
+    } else {
+        recent_words(app.ui_language())
+    };
     // Production's community links read in the accent alone, with no underline.
     let page_overrides = |overrides: &mut Overrides| {
         overrides.values.set(LinkLook::Plain);
-        if provider.is_some() {
-            let recent_word = craft::i18n::Word::keyed("startScreen.recent", "Recent");
-            overrides.words = Some(WordsOverride::Overlay(WordRows::new().row(recent_word, tl!("Recent files on this device"))));
+        if let Some(words) = words {
+            overrides.words = Some(WordsOverride::Overlay(words));
         }
     };
     // Learn follows the presets, which stand right under New and Open as in production 0.24.1.
@@ -107,6 +113,17 @@ fn provider_recents(ui: &mut Ui, provider: &RecentResources, pressed: &mut Optio
             }
         }
     });
+}
+
+/// VectorCraft's heading for the Home screen's recent files, "Recent Files", over the framework's "Recent". Outside
+/// English, a language whose catalog does not translate it keeps the framework's translation.
+// Workaround for craft-libs#4890: once the craft-libs pin includes it, the start screen's `recent_title` heads the
+// list, and this word row is removed.
+fn recent_words(lang: crate::i18n::Lang) -> Option<WordRows> {
+    const ENGLISH: &str = "Recent Files";
+    let shown = crate::i18n::tr(lang, ENGLISH);
+    let word = ShellWords::word("startScreen.recent")?;
+    (lang == crate::i18n::Lang::EN || shown != ENGLISH).then(|| WordRows::new().row(word, shown))
 }
 
 /// What the start screen's user did. A command that fails says why in the status bar (#6160).

@@ -494,6 +494,7 @@ mod tests {
     /// CRAFT_PROVIDER_UI_FIXTURES also saves offscreen PNGs through the existing test renderer.
     #[test]
     fn provider_recents_render_separately_from_device_history() {
+        // test-lint: allow env-gate-unset PNG capture is optional and rendering assertions always run
         let directory = std::env::var_os("CRAFT_PROVIDER_UI_FIXTURES").map(std::path::PathBuf::from);
         if let Some(path) = &directory {
             std::fs::create_dir_all(path).unwrap();
@@ -538,7 +539,7 @@ mod tests {
             assert_eq!(found.iter().any(|text| text == "Provider drawing.vectorcraft"), enabled, "{found:?}");
             assert_eq!(found.iter().any(|text| text == "Recent files — External storage"), enabled, "{found:?}");
             assert_eq!(found.iter().any(|text| text == "Recent files on this device"), enabled, "{found:?}");
-            assert_eq!(found.iter().filter(|text| text.as_str() == "Recent").count(), usize::from(!enabled), "{found:?}");
+            assert_eq!(found.iter().filter(|text| text.as_str() == "Recent Files").count(), usize::from(!enabled), "{found:?}");
             if let Some(path) = directory.as_ref().filter(|_| !connected || enabled) {
                 let state = if enabled { "on" } else { "off" };
                 harness.render().unwrap().save(path.join(format!("vectorcraft-provider-recents-{state}.png"))).unwrap();

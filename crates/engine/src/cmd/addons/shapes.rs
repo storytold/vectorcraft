@@ -298,7 +298,7 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
         pie,
         arc_mode,
     };
-    insert_custom(s, "Star", None, cs)
+    insert_custom(s, "Star", cs.to_live_shape(), cs)
 }
 
 fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
