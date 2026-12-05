@@ -1158,7 +1158,7 @@ fn a_dashed_block_at_a_tiny_scale_in_a_huge_fitted_drawing_keeps_a_finite_instan
     }
     assert!(instances.iter().any(|(symbol, _)| symbol == "D0"), "{instances:?}");
     for (symbol, xf) in &instances {
-        assert!(xf.as_coeffs().iter().all(|c| c.is_finite()), "{symbol}: {xf:?}");
+        assert!(xf.is_finite(), "{symbol}: {xf:?}");
     }
 }
 
