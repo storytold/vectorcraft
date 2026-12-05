@@ -197,6 +197,11 @@ mod tests {
         assert_eq!(Harmony::SplitComplementary.id(), "splitComplementary");
         assert_eq!(Harmony::HighContrast3.id(), "highContrast3");
         assert_eq!(parse("square"), None);
+        // The labels are written here and the ids come from the framework: a few shown labels read
+        // back as their rules.
+        for h in [Harmony::LeftComplement, Harmony::Monochromatic, Harmony::Compound2, Harmony::Pentagram] {
+            assert_eq!(parse(label(h)), Some(h), "{}", label(h));
+        }
     }
 
     #[test]

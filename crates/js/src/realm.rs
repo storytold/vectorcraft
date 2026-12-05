@@ -269,9 +269,31 @@ impl Realm {
     pub fn set_es2015(&mut self, es2015: bool) {
         if self.is_running() || self.interp.waiting {
             self.interp.next_es2015 = Some(es2015);
+            if !es2015 {
+                self.interp.next_es2017 = Some(false);
+            }
         } else {
             self.interp.next_es2015 = None;
+            self.interp.next_es2017 = None;
             self.interp.set_es2015(es2015);
+        }
+    }
+
+    /// Sets [`Options::es2017`] for the next runs, and for the code they evaluate; on, it also
+    /// sets [`Options::es2015`]. Async functions an earlier run made keep running when it is
+    /// turned off. Call [`Realm::add_es2015`] too in a realm made without either option, since
+    /// an async function needs `Promise`. Like [`Realm::set_es2015`], it applies once a run that
+    /// is still going ends.
+    pub fn set_es2017(&mut self, es2017: bool) {
+        if self.is_running() || self.interp.waiting {
+            self.interp.next_es2017 = Some(es2017);
+            if es2017 {
+                self.interp.next_es2015 = Some(true);
+            }
+        } else {
+            self.interp.next_es2015 = None;
+            self.interp.next_es2017 = None;
+            self.interp.set_es2017(es2017);
         }
     }
 
@@ -462,9 +484,12 @@ impl Realm {
         if let Some(es2015) = interp.next_es2015.take() {
             interp.set_es2015(es2015);
         }
+        if let Some(es2017) = interp.next_es2017.take() {
+            interp.set_es2017(es2017);
+        }
         match result {
             Ok(v) => {
-                self.rejections = interp.take_unhandled();
+                self.rejections = interp.unhandled();
                 Ok(interp.to_js_value(&v))
             }
             Err(Abrupt::Throw(v)) => {
@@ -728,6 +753,53 @@ impl Realm {
             Ok(()) => Ok(()),
             Err(e) => self.outcome(Err(e)).map(drop),
         }
+    }
+
+    /// Gives the host's `paletteUpdate` the controls of each ScriptUI palette this realm keeps, as
+    /// the run that just ended left them; nothing when it keeps none. A getter it reads runs in the
+    /// run's fuel, at most [`Realm::set_unbroken_fuel`] of it, as a nested run that cannot pause
+    /// does; what it throws ends the run. The promise jobs a getter queues run in the same fuel,
+    /// and the host then gets the controls once more ([`crate::scriptui::refresh`]). The run's
+    /// report of unhandled rejections ([`Realm::unhandled_rejections`]) is then made again: it
+    /// takes in the rejections of those jobs and leaves out a run's rejection that a getter or a
+    /// job gave a handler.
+    pub fn refresh_script_ui(&mut self) -> Result<(), RunError> {
+        let interp = &mut self.interp;
+        let total = interp.fuel;
+        let cap = self.unbroken_fuel.min(total);
+        interp.fuel = cap;
+        let r = crate::scriptui::refresh(interp);
+        let used = cap - interp.fuel;
+        interp.fuel = total - used;
+        match r {
+            Ok(()) => {
+                self.rejections = self.interp.unhandled();
+                Ok(())
+            }
+            // A refresh that fails reports no rejection, as after any failed run.
+            Err(Abrupt::Limit(LimitKind::Fuel)) if total > cap => {
+                self.rejections = (Vec::new(), 0);
+                self.outcome(Err(Abrupt::Limit(LimitKind::Unbroken))).map(drop)
+            }
+            Err(e) => {
+                self.rejections = (Vec::new(), 0);
+                self.outcome(Err(e)).map(drop)
+            }
+        }
+    }
+
+    /// [`Realm::refresh_script_ui`] after a run that failed: what the refresh throws is dropped,
+    /// and the run's error keeps its place ([`Realm::error_source`], [`Realm::error_mark`]) and
+    /// its thrown value. The report of unhandled rejections stays empty, as after any failed run.
+    pub fn refresh_script_ui_after_error(&mut self) {
+        let (tag, mark) = (self.interp.error_tag, self.interp.error_mark);
+        let thrown = self.interp.last_thrown.clone();
+        let rejections = std::mem::take(&mut self.rejections);
+        let _ = self.refresh_script_ui();
+        self.interp.error_tag = tag;
+        self.interp.error_mark = mark;
+        self.interp.last_thrown = thrown;
+        self.rejections = rejections;
     }
 
     /// Adds the global constructors `File` and `Folder`, whose file system work the host functions

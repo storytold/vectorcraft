@@ -732,6 +732,68 @@ fn linked_pages_share_one_copy_of_the_file_and_open_in_the_pages_color_mode() {
 }
 
 #[test]
+fn linked_pages_of_a_file_with_editing_data_keep_an_explicit_crop_box() {
+    let dir = Folder::new("open-pdf-link-pages-explicit-crop");
+    let src = dir.file("editable.ai");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    s.execute(
+        "file.saveAs",
+        &json!({"path": src, "format": "ai", "preserveEditing": true,
+            "bleed": {"useDocument": false, "top": 10, "bottom": 10, "left": 10, "right": 10}}),
+    )
+    .unwrap();
+    assert!(vectorcraft_pdf::has_illustrator_data(&std::fs::read(&src).unwrap(), None));
+    let board = |s: &Session| {
+        let r = s.doc().unwrap().doc.artboards[0].rect;
+        (r.width(), r.height())
+    };
+    // No box named: the trim box, as the file opens as art.
+    s.execute("document.open", &json!({"path": src, "linkPages": true})).unwrap();
+    assert_eq!(board(&s), (100.0, 50.0));
+    s.execute("document.open", &json!({"path": src, "linkPages": true, "cropTo": "trim"})).unwrap();
+    assert_eq!(board(&s), (100.0, 50.0));
+    // An explicit crop box is the crop box, which takes in the bleed.
+    s.execute("document.open", &json!({"path": src, "linkPages": true, "cropTo": "crop"})).unwrap();
+    let (w, h) = board(&s);
+    assert!(w > 100.0 && h > 50.0, "{w} x {h}");
+    s.execute("document.open", &json!({"path": src, "linkPages": true, "crop": "crop"})).unwrap();
+    assert_eq!(board(&s), (w, h));
+}
+
+#[test]
+fn linked_pages_with_only_a_native_attachment_default_to_crop_boxes() {
+    let dir = Folder::new("open-pdf-link-pages-native-crop");
+    let src = dir.file("editable.pdf");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    s.execute(
+        "document.exportPdf",
+        &json!({"path": src, "preserveEditing": true,
+            "bleed": {"useDocument": false, "top": 10, "bottom": 10, "left": 10, "right": 10}}),
+    )
+    .unwrap();
+    let bytes = std::fs::read(&src).unwrap();
+    assert!(vectorcraft_pdf::editing(&bytes).is_some_and(|e| e.intact));
+    assert!(!vectorcraft_pdf::has_illustrator_data(&bytes, None));
+    let board = |s: &Session| {
+        let r = s.doc().unwrap().doc.artboards[0].rect;
+        (r.width(), r.height())
+    };
+    s.execute("document.open", &json!({"path": src, "linkPages": true})).unwrap();
+    let (w, h) = board(&s);
+    assert!(w > 100.0 && h > 50.0, "{w} x {h}");
+    for key in ["cropTo", "crop"] {
+        let mut params = json!({"path": src, "linkPages": true});
+        params[key] = json!("crop");
+        s.execute("document.open", &params).unwrap();
+        assert_eq!(board(&s), (w, h), "{key}");
+    }
+    s.execute("document.open", &json!({"path": src, "linkPages": true, "cropTo": "trim"})).unwrap();
+    assert_eq!(board(&s), (100.0, 50.0));
+}
+
+#[test]
 fn linked_pages_read_the_file_once_and_a_blank_page_keeps_its_crop_box() {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
     let dir = Folder::new("open-pdf-link-pages-blank");
