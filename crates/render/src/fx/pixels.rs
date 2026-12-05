@@ -160,10 +160,14 @@ impl Renderer {
             Some(m) if !fits => full.intersect(room.inflate(m, m)),
             _ => full,
         };
-        let (x0, y0) = (region.x0.floor(), region.y0.floor());
-        // Sizes rounded to 2^-20 device pixels keep raster dimensions and filter scales stable across whole-pixel pans.
-        let size = |v: f64| v.trunc() + (v.fract() * 1_048_576.0).round() / 1_048_576.0;
-        let (rw, rh) = (size((region.x1 - x0).max(1.0)), size((region.y1 - y0).max(1.0)));
+        // The origin and the sizes, rounded to 2^-20 device pixels, keep the raster's place, dimensions
+        // and filter scale stable across whole-pixel pans that leave rounding error in the view. Origin
+        // ties round to even steps, so whole-pixel shifts round alike across zero. Origins of 2^32 pixels
+        // or more in magnitude are kept as they are. Size fractions round ties away from zero.
+        let snap_origin = |v: f64| if v.abs() < 4_294_967_296.0 { (v * 1_048_576.0).round_ties_even() / 1_048_576.0 } else { v };
+        let round_size = |v: f64| v.trunc() + (v.fract() * 1_048_576.0).round() / 1_048_576.0;
+        let (x0, y0) = (snap_origin(region.x0).floor(), snap_origin(region.y0).floor());
+        let (rw, rh) = (round_size((region.x1 - x0).max(1.0)), round_size((region.y1 - y0).max(1.0)));
         // (vello_cpu panics drawing near `u16::MAX` pixels a side.)
         let side = f64::from(crate::MAX_RASTER_SIDE);
         let k = (PIXEL_BUDGET / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);

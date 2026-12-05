@@ -2044,14 +2044,23 @@ fn a_pan_by_part_of_a_pixel_filters_a_width_capped_whole_object_raster_again() {
 }
 
 /// The canvas centers its view on a document point and pans by moving that point by the pan's
-/// device pixels over the scale. At 9600% and 5000% each whole-pixel pan keeps the raster's scale
+/// device pixels over the scale, here across and down in turn. At scales from 50 to 120, with
+/// centers on whole points and between them, each whole-pixel pan keeps the raster's origin, scale
 /// and size bit-identical to a fresh render's and draws the kept raster.
 #[test]
 fn pans_of_a_centered_view_draw_the_whole_object_raster_again() {
     let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let view = |scale: f64, c: Point| Affine::translate((640.0, 400.0)) * Affine::scale(scale) * Affine::translate((-c.x, -c.y));
-    for (scale, c) in [(96.0, Point::new(295.3, 175.7)), (96.0, Point::new(291.137, 171.913)), (50.0, Point::new(291.137, 171.913))] {
+    for (scale, c) in [
+        (96.0, Point::new(295.3, 175.7)),
+        (96.0, Point::new(291.137, 171.913)),
+        (96.0, Point::new(150.0, 120.0)),
+        (72.0, Point::new(200.0, 175.0)),
+        (120.0, Point::new(295.3, 175.7)),
+        (56.0, Point::new(150.0, 120.0)),
+        (50.0, Point::new(291.137, 171.913)),
+    ] {
         let mut r = Renderer::new();
         let _ = r.render(&d, 1280, 800, view(scale, c), &opts);
         let kept = r.pixel_fx.values().next().unwrap();
@@ -2059,7 +2068,11 @@ fn pans_of_a_centered_view_draw_the_whole_object_raster_again() {
         let image = kept.image.clone();
         let mut at = c;
         for i in 1..=4 {
-            at.x -= 40.0 / scale;
+            if i % 2 == 1 {
+                at.x -= 40.0 / scale;
+            } else {
+                at.y -= 40.0 / scale;
+            }
             let pixels = r.render(&d, 1280, 800, view(scale, at), &opts).pixels;
             assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "pan {i} of 40 px at scale {scale} from {c:?} draws the kept raster");
             let mut fresh = Renderer::new();
