@@ -373,6 +373,7 @@ impl RasterOptions {
             interlaced: self.interlaced.unwrap_or(false),
             quality: self.quality()?.unwrap_or(90).min(100),
             webp_lossless: self.lossless.unwrap_or(true),
+            webp_embed_icc: embed_icc,
             jpeg: JpegOptions {
                 color_model,
                 method: parse(self.method.as_deref(), jpeg::Method::from_id, "method", "baseline, optimized or progressive")?,

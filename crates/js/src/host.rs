@@ -213,9 +213,9 @@ struct Reading {
     ancestors: Vec<ObjId>,
     path: Vec<Step>,
     function: Rc<str>,
-    /// Objects of host classes are read as [`crate::host_ref`] gives them, a `File` as its path under
-    /// [`crate::FILE_REF_KEY`], and a plain object that has one of the keys, or
-    /// [`crate::FOLDER_REF_KEY`], is refused.
+    /// Objects of host classes are read as [`crate::host_ref`] gives them, a `File` or a `Folder` as its
+    /// path under [`crate::FILE_REF_KEY`] or [`crate::FOLDER_REF_KEY`], and a plain object that has
+    /// one of those keys is refused.
     hosted: bool,
 }
 
@@ -286,12 +286,16 @@ impl Interp {
         if r.ancestors.len() >= r.limits.depth {
             return Err(self.data_error(r, ErrorType::Range, "is nested too deep"));
         }
-        // A `File` reads as its path ([`crate::FILE_REF_KEY`]).
+        // A `File` or a `Folder` reads as its path ([`crate::FILE_REF_KEY`], [`crate::FOLDER_REF_KEY`]).
         if r.hosted
-            && let Some(path) = crate::file_classes::file_path(self, id)?
+            && let Some(file) = self.file_ref_of(id)?
         {
-            self.charge_reading(r, path.len().saturating_add(16))?;
-            return Ok(Data::Object(vec![(crate::FILE_REF_KEY.to_string(), Data::String(path))]));
+            let len: usize = match &file {
+                Data::Object(items) => items.iter().map(|(_, v)| if let Data::String(p) = v { p.len() } else { 0 }).sum(),
+                _ => 0,
+            };
+            self.charge_reading(r, len.saturating_add(16))?;
+            return Ok(file);
         }
         let shape = match &self.object(id)?.class {
             Class::Host(_) if r.hosted => return self.read_host_ref(id, r),
@@ -559,6 +563,7 @@ impl Interp {
 
     fn sync_host_files(&mut self) -> JsResult<()> {
         let mut updates = Vec::new();
+        let mut untracked = Vec::new();
         for id in self.host_file_objects.clone() {
             self.use_fuel()?;
             let Some(object) = self.heap.object(id) else { continue };
@@ -566,12 +571,21 @@ impl Interp {
             let class = h.class;
             for (name, file, previous) in &h.files {
                 let Some(file_id) = file.as_object() else { continue };
-                if crate::file_classes::file_path(self, file_id)?.as_ref() != Some(previous)
-                    && let Some((get, set)) = self.file_accessors(class, name)
-                {
-                    updates.push((id, name.clone(), file.clone(), previous.clone(), get, set));
+                match crate::file_classes::file_path(self, file_id)? {
+                    // An object that is no longer a File (its prototype changed) is not tracked
+                    // any more, and the host keeps the path it has.
+                    None => untracked.push((id, name.clone())),
+                    Some(path) if path != *previous => {
+                        if let Some((get, set)) = self.file_accessors(class, name) {
+                            updates.push((id, name.clone(), file.clone(), previous.clone(), get, set));
+                        }
+                    }
+                    Some(_) => {}
                 }
             }
+        }
+        for (id, name) in untracked {
+            self.keep_host_file(id, name, Value::Undefined)?;
         }
         for (id, name, file, previous, get, set) in updates {
             self.use_fuel()?;

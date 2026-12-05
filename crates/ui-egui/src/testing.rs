@@ -113,6 +113,30 @@ pub(crate) fn run_fired(app: &mut crate::VectorcraftApp, ctx: &egui::Context) {
     let _ = app.frame_input(take_output(ctx));
 }
 
+/// The reply to `req`, which [`crate::control::handle`] answered with `reply` just before, as the app sends it on
+/// `answer` ([`crate::VectorcraftApp::settle_control`]): at once, or for a confirm that filed a dialog's held OK, after
+/// the frame whose dialog pump accepted or refused that OK. For that frame the app answers a control channel that
+/// holds the reply.
+pub(crate) fn settled_reply(
+    app: &mut crate::VectorcraftApp,
+    ctx: &egui::Context,
+    req: craft::automation::ControlRequest,
+    answer: &std::sync::mpsc::Receiver<serde_json::Value>,
+    reply: craft::automation::Reply,
+) -> serde_json::Value {
+    let (_requests, rx) = std::sync::mpsc::channel();
+    let previous = app.channel.replace(craft::automation::ControlChannel::new(rx));
+    let now = app.instant();
+    app.settle_control(req, reply, None, 0.0, now);
+    let sent = answer.try_recv().or_else(|_| {
+        app_frame(app, ctx, egui::RawInput::default());
+        answer.try_recv()
+    });
+    app.channel = previous;
+    app.held_confirms.clear();
+    sent.unwrap_or_else(|_| serde_json::json!({"ok": false, "error": "no reply after the frame that pumps the dialogs"}))
+}
+
 /// Held by a test that changes the custom dictionary, which the whole process shares, or that needs it to hold still:
 /// every change moves the dictionary's generation, and a Check Spelling walk that sees it move checks its scope again
 /// from the start.
