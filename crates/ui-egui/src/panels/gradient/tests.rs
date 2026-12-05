@@ -836,3 +836,23 @@ fn the_presets_menu_applies_to_the_active_row_of_the_kind_in_front() {
         assert_preset_goes_to(app, lower, fill, lower);
     }
 }
+
+/// #10846: an Alt-drag of a stop leaves a copy with that stop's colour where it is dropped; the
+/// dragged stop and the other stops keep their colours and places, and one undo takes the copy back.
+#[test]
+fn alt_drag_copies_a_stop_and_keeps_the_others() {
+    for colors in [["#ffffff", "#000000"], ["#ff0000", "#0000ff"]] {
+        let stops = json!([{"offset": 0, "color": colors[0]}, {"offset": 1, "color": colors[1]}]);
+        let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+        let (a, b) = (rig.at("Color stop 1 of 2"), rig.at("Color stop 2 of 2"));
+        rig.fixture.hold(Modifiers::ALT).drag_at(a, (b - a) * 0.5);
+        rig.fixture.hold(Modifiers::NONE).settle();
+        let after = fill(&rig.app()).gradient.stops;
+        let shown: Vec<String> = after.iter().map(|s| s.color.to_hex()).collect();
+        assert_eq!(shown, [colors[0], colors[0], colors[1]], "the copy has the dragged stop's colour, the last stop its own");
+        assert_eq!((after[0].offset, after[2].offset), (0.0, 1.0), "the stops at the ends stay");
+        assert!(after[1].offset > 0.0 && after[1].offset < 1.0, "the copy is between them: {}", after[1].offset);
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(hexes(&rig.app()), colors, "one undo takes the copy back");
+    }
+}
