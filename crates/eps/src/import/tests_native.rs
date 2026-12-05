@@ -5213,6 +5213,33 @@ fn type_on_a_path_keeps_its_type_on_a_path_options() {
     assert!(from.abs() < 1e-3 && (to - 0.75).abs() < 1e-3, "{from} {to}");
 }
 
+/// Type on a path is matched with the page's type where its glyphs draw: they stand on the path, so
+/// they lie above the box of a path that turns down after them, and the page's type there is
+/// theirs. Nothing is noted as left out. (By the path's box, which holds the glyphs' feet only, the
+/// page's type had no text object.)
+#[test]
+fn type_on_a_path_takes_the_pages_type_where_its_glyphs_draw() {
+    // An open path of two segments, level from (10, 70) to (80, 70), then down to (90, 58): a box 12
+    // points tall under the level stretch. "TOP" in 30 point Source Sans 3 (bundled, so the glyphs
+    // don't hang on the fonts installed) stands on the level stretch from its start, its capitals
+    // about 20 points tall, all above the box.
+    let (a, b, c) = (canvas(10.0, 70.0), canvas(80.0, 70.0), canvas(90.0, 58.0));
+    let path = format!(
+        "<< /0 << /0 [ 0 0 ] /1 << /0 [ {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} ] >> /2 << /0 2 /6 [ 0.0 2.0 ] >> >> >>",
+        a.0, a.1, a.0, a.1, b.0, b.1, b.0, b.1, b.0, b.1, b.0, b.1, c.0, c.1, c.0, c.1
+    );
+    let doc = document_of(&[path], &[story("TOP\\r", &[0], "/0 0", "/0 0 /1 30.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &text_object(0)), &doc);
+    // The page draws the word where the glyphs stand.
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 30 scalefont setfont 10 70 moveto (TOP) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    let texts = text_of(&r.document.layers[0]);
+    assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["TOP"], "{:?}", r.warnings);
+    assert!(matches!(texts[0].kind, vectorcraft_doc::TextKind::OnPath { .. }), "{:?}", texts[0].kind);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
 /// Area type keeps the rows, columns, gutters and first baseline its frame keeps, and so does
 /// each frame of a thread; a frame without them keeps the defaults.
 #[test]
