@@ -510,6 +510,79 @@ fn a_pick_takes_the_model_of_the_document_the_script_made() {
     }
 }
 
+/// An RGB pick in the CMYK document a script made and assigned its own profiles separates through
+/// those profiles, not through the profiles of the document the window shows: a hex pick, and RGB
+/// values typed into the picker, which show the green they show in the window's RGB space.
+#[test]
+fn a_pick_separates_through_the_profiles_of_the_scripts_document() {
+    const CHILD: &str = "VECTORCRAFT_TEST_SCRIPT_PICK_DOC_PROFILE";
+    if std::env::var_os(CHILD).is_none() {
+        // Color settings are process-wide: assign the profiles in a separate test process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::script_dialogs::a_pick_separates_through_the_profiles_of_the_scripts_document", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated document profile test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    use craft::theme::{ModelValues, Srgba};
+    use vectorcraft_color::Color;
+    use vectorcraft_color::cms;
+    let srgb = [128.0 / 255.0, 160.0 / 255.0, 96.0 / 255.0];
+    // The green in a context's RGB space: the display color (a hex pick), or the window's RGB values
+    // converted from the window's RGB profile (typed values).
+    let inks = |ctx: std::sync::Arc<cms::Cms>, native: bool| {
+        let c = if native {
+            let window = cms::for_document(None, None);
+            let [r, g, b] = window.srgb_to_rgb(srgb);
+            window.convert_into(&ctx, &Color::rgb(r, g, b), ctx.settings().intent)
+        } else {
+            crate::screen_color::sampled(&ctx, srgb)
+        };
+        cms::with_active(ctx, || c.to_cmyk_managed(cms::active().settings().intent))
+    };
+    let nums = |s: &str| s.split(',').skip(1).map(|v| v.parse::<f64>().unwrap()).collect::<Vec<_>>();
+    for native in [false, true] {
+        let own = inks(cms::for_document(Some(cms::WIDE_GAMUT_RGB), Some(cms::FOGRA51_CMYK)), native);
+        let shown = inks(cms::for_document(None, None), native);
+        assert_ne!(own, shown, "the two profiles separate green differently");
+        let [c, m, y, k] = own;
+        let want = format!("CMYKColor,{},{},{},{}", c * 100.0, m * 100.0, y * 100.0, k * 100.0);
+        let mut app = app();
+        start(
+            &mut app,
+            &format!(
+                "app.documents.add(DocumentColorSpace.CMYK, 50, 60, 1); vc.run('edit.assignProfile', {{rgb: '{}', cmyk: '{}'}}); \
+                 var c = new RGBColor(); c.red = 255; var p = app.showColorPicker(c); \
+                 vc.log([p.typename, p.cyan, p.magenta, p.yellow, p.black].join());",
+                cms::WIDE_GAMUT_RGB,
+                cms::FOGRA51_CMYK
+            ),
+        );
+        assert!(until_picker(&mut app));
+        if native {
+            let id = color_picker::script_picker(&app).unwrap();
+            let green = PickedColor::in_model(Srgba::rgb(srgb[0], srgb[1], srgb[2]), ModelValues::new("rgb", &[128.0, 160.0, 96.0]));
+            script_run::with_host(&app, |host, _| host.get_mut_by_id::<ColorPickerDialog>(id).map(|d| d.set_color(green))).unwrap();
+        } else {
+            set(&app, color_picker::SCRIPT_KEY, "color", json!("#80a060")).unwrap();
+        }
+        answer_picker(&mut app, true);
+        assert!(!until_picker(&mut app));
+        let got = log(&app)[0].as_str().unwrap().to_string();
+        assert_eq!(got.split(',').next(), Some("CMYKColor"));
+        for (g, w) in nums(&got).iter().zip(nums(&want)) {
+            assert!((g - w).abs() < 0.01, "typed RGB {native}: picked {got}, the script's document separates green as {want}");
+        }
+    }
+}
+
 /// Only the person at the keyboard turns off the external script warning: Yes from automation, set
 /// as the answer or given in a pass automation drives, is refused, the warning stays on and the
 /// question opens again; No is taken from automation.
