@@ -1014,7 +1014,48 @@ fn canvas_shapes(app: &mut VectorcraftApp, ctx: &egui::Context, overlay: bool) -
     let out = canvas_frame(app, ctx, vec![]);
     OVERLAY_MARKS.with(|on| on.set(false));
     RAW_MARKS.with(|on| on.set(false));
-    crate::tests::labels::flat_painted_shapes(&out.shapes)
+    // A placeholder that was never filled paints nothing.
+    crate::tests::labels::flat_painted_shapes(&out.shapes).into_iter().filter(|shape| !matches!(shape, egui::Shape::Noop)).collect()
+}
+
+/// `marks` with each run of shapes that `overlay` paints as one kept mesh replaced by that run tessellated into one
+/// mesh, as `Draw::kept_mesh` tessellates it: the context's options, no font atlas discs and no clip. A run ends where
+/// its mesh reaches the vertex count of the overlay's mesh at the same place; anything else is left as it was. Also
+/// returns how many runs of more than one shape became a mesh.
+fn kept_like(overlay: &[egui::Shape], marks: Vec<egui::Shape>, ctx: &egui::Context) -> (Vec<egui::Shape>, usize) {
+    let options = ctx.tessellation_options(|options| *options);
+    let mut marks = marks.into_iter().peekable();
+    let mut out = Vec::new();
+    let mut runs = 0;
+    for shape in overlay {
+        // A mesh both frames paint is compared as it is.
+        let both = matches!(marks.peek(), Some(egui::Shape::Mesh(_)));
+        let egui::Shape::Mesh(kept) = shape else {
+            out.extend(marks.next());
+            continue;
+        };
+        if both {
+            out.extend(marks.next());
+            continue;
+        }
+        let mut tessellator = egui::epaint::Tessellator::new(ctx.pixels_per_point(), options, [1, 1], Vec::new());
+        let mut mesh = egui::Mesh::default();
+        let mut run = Vec::new();
+        while mesh.vertices.len() < kept.vertices.len()
+            && let Some(next) = marks.next()
+        {
+            run.push(next.clone());
+            tessellator.tessellate_shape(next, &mut mesh);
+        }
+        if mesh.vertices.len() == kept.vertices.len() {
+            runs += usize::from(run.len() > 1);
+            out.push(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+        } else {
+            out.extend(run);
+        }
+    }
+    out.extend(marks);
+    (out, runs)
 }
 
 /// A canvas app with one curve, the task bar off and every frame drawn on this thread.
@@ -1039,8 +1080,9 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
             change(&mut marks.anchors);
         }
         let overlay = canvas_shapes(app, &ctx, true);
-        let marks = canvas_shapes(app, &ctx, false);
-        assert!(overlay.len() > 20, "{case}: the overlay painted the marks ({} shapes)", overlay.len());
+        // The overlay paints its anchors and handles as one kept mesh, the marks paint them one shape at a time.
+        let (marks, runs) = kept_like(&overlay, canvas_shapes(app, &ctx, false), &ctx);
+        assert!(runs > 0, "{case}: the overlay painted the marks as a kept mesh ({} shapes)", overlay.len());
         let differs = overlay.iter().zip(&marks).position(|(a, b)| a != b);
         assert!(
             overlay == marks,
@@ -1282,4 +1324,166 @@ fn a_move_of_the_selection_moves_its_marks_without_building_them() {
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(frames(&mut app, 3), 1, "an undo");
     assert!(kept_marks_are_current(&app), "after an undo");
+}
+
+/// The mesh of the anchor marks the canvas keeps.
+fn kept_mesh(app: &VectorcraftApp) -> Arc<egui::Mesh> {
+    let marks = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
+    let kept = marks.mesh.borrow();
+    Arc::clone(&kept.as_ref().expect("the canvas kept the anchor marks' mesh").mesh)
+}
+
+// A drag of the selection moves the kept mesh of its anchor marks instead of tessellating them again: steps of whole
+// pixels tessellate nothing and leave the mesh a new tessellation gives, a new revision of the same marks keeps it, and
+// a step of part of a pixel or one that takes the marks past the canvas's edge tessellates them once.
+#[test]
+fn a_drag_of_the_selection_moves_the_anchor_marks_mesh_without_tessellating_it() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MESHES_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            canvas_frame(app, &ctx, vec![]);
+        }
+        MESHES_BUILT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(frames(&mut app, 2), 1, "the first frame tessellates the marks");
+    // A document distance that is `px` physical pixels across on screen.
+    let pixels = |app: &VectorcraftApp, px: f64| px / (app.canvas_view().unwrap().zoom * f64::from(ctx.pixels_per_point()));
+    let step = |app: &mut VectorcraftApp, dx: f64| {
+        app.session.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, dx, 0], "copy": false})).unwrap();
+    };
+
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("layer.setCurrent", json!({"id": layer.0})).unwrap();
+    assert_eq!(frames(&mut app, 2), 0, "a new revision of the same document and selection");
+
+    // The kept mesh matches the one marks built now tessellate; the kept marks go back afterwards, so the drag
+    // goes on moving them.
+    let matches_new = |app: &mut VectorcraftApp, case: &str| {
+        let moved = kept_mesh(app);
+        let kept = app.canvas.selection_marks.take();
+        canvas_frame(app, &ctx, vec![]);
+        let fresh = kept_mesh(app);
+        app.canvas.selection_marks = kept;
+        assert!(!fresh.vertices.is_empty(), "{case}: the marks drew something");
+        assert_eq!(moved.indices, fresh.indices, "{case}: the moved mesh has the triangles of a new one");
+        assert_eq!(moved.vertices.len(), fresh.vertices.len(), "{case}");
+        for (a, b) in moved.vertices.iter().zip(&fresh.vertices) {
+            assert_eq!(a.color, b.color, "{case}");
+            assert!((a.pos - b.pos).length() < 1e-3, "{case}: a moved vertex at {:?}, a new one at {:?}", a.pos, b.pos);
+        }
+    };
+
+    app.session.begin_interaction("Move").unwrap();
+    let built = MARKS_BUILT.with(std::cell::Cell::get);
+    for px in [3.0, 10.0, -4.0] {
+        let dx = pixels(&app, px);
+        step(&mut app, dx);
+        assert_eq!(frames(&mut app, 2), 0, "a drag's step to {px} pixels");
+    }
+    assert_eq!(MARKS_BUILT.with(std::cell::Cell::get), built, "the drag moved the kept marks");
+    matches_new(&mut app, "after whole pixels");
+
+    let built = MARKS_BUILT.with(std::cell::Cell::get);
+    let dx = pixels(&app, -4.5);
+    step(&mut app, dx);
+    assert_eq!(frames(&mut app, 2), 1, "a step to part of a pixel");
+    let dx = pixels(&app, -3.5);
+    step(&mut app, dx);
+    assert_eq!(frames(&mut app, 2), 0, "a whole pixel from the marks tessellated at part of one");
+    assert_eq!(MARKS_BUILT.with(std::cell::Cell::get), built, "the drag moved the kept marks");
+    matches_new(&mut app, "after part of a pixel and a whole one");
+    // Whole pixels from the last step.
+    let dx = pixels(&app, 1996.5);
+    step(&mut app, dx);
+    assert_eq!(frames(&mut app, 2), 1, "a step past the canvas's edge");
+    app.session.commit_interaction().unwrap();
+}
+
+// A move of whole pixels keeps the mesh only when every point's `f32` screen position moves by those whole pixels:
+// at x = 255.999991 the screen position before a one-pixel move is 255.99998 and after it 257.0, so the marks'
+// squares would round to other pixels than the moved mesh's.
+#[test]
+fn a_whole_pixel_move_keeps_the_mesh_only_when_the_screen_positions_move_by_whole_pixels() {
+    let by = Vec2::new(1.0, 0.0);
+    let options = PathOptionsSettings::default();
+    assert!(kept_at_one_pixel_per_point().translate(by, [Point::new(255.5, 10.0)], &options), "a point whose screen position moves one whole pixel");
+    let mut off = kept_at_one_pixel_per_point();
+    assert!(!off.translate(by, [Point::new(255.5, 10.0), Point::new(255.999_991, 10.0)], &options), "a point that moves 1.0000153 pixels");
+    assert_eq!(off.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+}
+
+/// A kept mesh of no marks at one physical pixel per point, with the document's coordinates on screen unchanged.
+fn kept_at_one_pixel_per_point() -> KeptMesh {
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0));
+    let look = MarkLook {
+        line: Color32::BLACK,
+        fill: Color32::WHITE,
+        edge: Color32::BLACK,
+        anchor: 5.0,
+        large: 7.0,
+        thin: 1.0,
+        medium: 2.0,
+        thick: 3.0,
+        reach: 20.0,
+    };
+    KeptMesh {
+        key: MeshKey {
+            marks: 0,
+            view: CanvasView::new(screen, Point::new(500.0, 500.0), 1.0),
+            rect: screen,
+            clip: screen,
+            pixels_per_point: 1.0,
+            options: egui::epaint::TessellationOptions::default(),
+            look,
+        },
+        mesh: Arc::new(egui::Mesh::default()),
+        moved: [0.0; 2],
+    }
+}
+
+// A point whose `f32` screen position moves by exactly one pixel can still put a square's edge on other pixels: an
+// anchor at x = 252.99998 moves to 253.99998, but its 5 pt square's right edge goes from 255.49998 to 256.5, which
+// round to 255 and 257, so the moved mesh's edge at 256 is not the one a new tessellation draws. A 6 pt square there
+// has edges that round one pixel on, but its `f32` width grows from 6 to 6.0000153, and the tessellator compares the
+// width with its thresholds for drawing a square as a line or a stroke as a fill.
+#[test]
+fn a_whole_pixel_move_keeps_the_mesh_only_when_every_square_edge_rounds_by_those_pixels() {
+    let by = Vec2::new(1.0, 0.0);
+    let options = PathOptionsSettings::default();
+    // The `f32` just under 253: 252.99998474121094.
+    let center = f64::from(253.0_f32 - 2.0_f32.powi(-16));
+    let mut kept = kept_at_one_pixel_per_point();
+    assert!(!kept.translate(by, [Point::new(center, 10.0)], &options), "a right edge that rounds two pixels on");
+    assert_eq!(kept.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+    assert!(kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "edges on whole pixels");
+    // Near the origin a move is whole within the rounding noise: an anchor at x = 2.9999998 (the `f32` just under 3)
+    // moved to 4 keeps its square's width, but the left edge goes from 0.4999998 to 1.5, which round to 0 and 2.
+    let near = f64::from(3.0_f32 - 2.0_f32.powi(-22));
+    let step = Vec2::new(4.0 - near, 0.0);
+    assert!(!kept_at_one_pixel_per_point().translate(step, [Point::new(near, 10.0)], &options), "a left edge that rounds two pixels on");
+    // Anchors and handle ends 6 pt across.
+    let mut six = kept_at_one_pixel_per_point();
+    six.key.look.anchor = 6.0;
+    assert!(!six.translate(by, [Point::new(center, 10.0)], &options), "a square whose width changes");
+}
+
+// The tessellator draws a filled square no wider than twice its feathering as a line and rounds it another way, so a
+// square that small is tessellated again after any move.
+#[test]
+#[allow(clippy::field_reassign_with_default)] // `PathOptionsSettings` is non-exhaustive: no struct literal outside its crate
+fn a_move_tessellates_the_marks_again_when_a_square_is_drawn_as_a_line() {
+    let by = Vec2::new(1.0, 0.0);
+    let mut options = PathOptionsSettings::default();
+    options.anchor_size = Some(2.0);
+    assert!(!kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "a 2 pt anchor at 1 pixel per point");
+    // The `f32` just over 2 passes the check on the side, but the square built at x = 252.5 spans 251.5 to 253.5 in
+    // `f32`, 2 pixels wide, so the tessellator draws it as a line.
+    options.anchor_size = Some(f32::from_bits(2.0_f32.to_bits() + 1));
+    assert!(!kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "a square built 2 pixels wide");
+    options.anchor_size = Some(3.0);
+    assert!(kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "a 3 pt anchor");
 }

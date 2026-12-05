@@ -537,7 +537,7 @@ fn containers_open_as_clipping_groups() {
     assert!(children[1..].iter().all(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })));
 }
 
-/// A container whose clipped group holds only objects the reader leaves out (a bitmap here), or
+/// A container whose clipped group holds only objects the reader leaves out (text here), or
 /// whose group holds a container of that same group, opens as a plain shape, and the warnings
 /// say that such frames opened empty.
 #[test]
@@ -554,7 +554,7 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
         super::cdr::import(&synth::riff(1100, &[chunk(b"vrsn", 1100u16.to_le_bytes().to_vec()), doc, page])).unwrap()
     };
     let frames = "PowerClip frames whose contents were left out opened empty";
-    let (doc, warnings) = open(vec![synth::object(v, 5, &[(30, v.rect(10.0, 10.0, 0.0))], None)]);
+    let (doc, warnings) = open(vec![synth::object(v, 4, &[(30, v.rect(10.0, 10.0, 0.0))], None)]);
     let p = paths(&doc);
     let [frame] = p.as_slice() else { panic!("{p:?}") };
     assert!(matches!(frame.kind, NodeKind::Path { clipping: false, .. }), "{:?}", frame.kind);
@@ -563,6 +563,41 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
     // The inner container names the group already being read, so it is left out at the limit.
     let (_, warnings) = open(vec![rect(10.0, vec![synth::container(5)])]);
     assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
+}
+
+/// A bitmap the reader decodes is not placed: the drawing opens without it, and the warnings name
+/// the bitmaps left out. A container that clips only a bitmap opens with its clipping path alone,
+/// and the warnings say that such frames opened empty.
+#[test]
+fn bitmaps_are_left_out_and_named_in_the_warnings() {
+    let v = V(1300);
+    let gray = synth::Bitmap { model: 5, bpp: 8, width: 3, height: 2, palette: vec![], rows: vec![vec![0; 3], vec![0; 3]] };
+    let open = |bitmaps: Vec<synth::Node>, objects: Vec<synth::Node>| {
+        let body = vec![
+            chunk(b"vrsn", 1300u16.to_le_bytes().to_vec()),
+            list(b"bmpt", bitmaps),
+            synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", objects)]),
+        ];
+        super::cdr::import(&synth::riff(1300, &body)).unwrap()
+    };
+    let rect = || synth::object(v, 1, &[(30, v.rect(40.0, 40.0, 0.0))], None);
+    let frames = "PowerClip frames whose contents were left out opened empty";
+
+    let (doc, warnings) = open(vec![synth::bmp(v, 1, &gray, None)], vec![synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), None), rect()]);
+    let p = paths(&doc);
+    let [shape] = p.as_slice() else { panic!("{p:?}") };
+    assert!(matches!(shape.kind, NodeKind::Path { clipping: false, .. }), "{:?}", shape.kind);
+    assert!(warnings.iter().any(|w| w.contains("text, bitmaps")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
+
+    let clipped = synth::clpt(vec![(0x77, vec![synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), None)])]);
+    let container = synth::object(v, 1, &[(30, v.rect(40.0, 40.0, 0.0)), synth::container(0x77)], None);
+    let (doc, warnings) = open(vec![synth::bmp(v, 1, &gray, None), clipped], vec![container]);
+    let p = paths(&doc);
+    let [frame] = p.as_slice() else { panic!("{p:?}") };
+    assert!(matches!(frame.kind, NodeKind::Path { clipping: true, .. }), "{:?}", frame.kind);
+    assert!(warnings.iter().any(|w| w.contains("text, bitmaps")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
 }
 

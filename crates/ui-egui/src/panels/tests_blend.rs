@@ -634,7 +634,9 @@ fn a_secondary_press_on_ramp_while_selecting_another_blend_drops_its_draft_witho
         Event::PointerMoved(ramp),
         Event::PointerButton { pos: ramp, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
     ]);
-    assert!(!p.focused_role("Ramp:", Role::SPIN_BUTTON), "a secondary press does not focus Ramp's number field");
+    // The number field keeps the focus it had while the draft was typed: a new edit target drops the draft, not the
+    // focus, and a secondary press moves neither.
+    assert!(p.focused_role("Ramp:", Role::SPIN_BUTTON), "Ramp's number field keeps the focus");
     assert!(!p.focused_role("Ramp:", Role::SLIDER), "a secondary press does not focus Ramp's track");
     p.frame_with(vec![Event::PointerButton { pos: ramp, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
     p.key(Key::Enter, Modifiers::NONE);

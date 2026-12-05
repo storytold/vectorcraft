@@ -44,17 +44,19 @@ jobs:
       # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
       # The `build (<os>)` job builds the tests once and writes one nextest archive per shard with
-      # that shard's test binaries (`cargo xtask ci archive`), then runs the doctests. Five test
-      # legs download their own archive and run it without building: shards 1 and 2 each run half
-      # of vectorcraft-ui-egui's tests, and shards 3 to 5 the tests of their own crates
-      # (xtask/src/shards.rs). The `lint (<os>)` leg runs the other `cargo xtask ci` steps beside
-      # them, with a dependency cache of its own. `gate (<os>)` passes when the build and every
-      # test leg that ran passed; `lint (<os>)` is a check of its own.
+      # that shard's test binaries (`cargo xtask ci archive`), then runs the doctests and the tests
+      # built without the bundled fonts (`cargo xtask ci after-archive`), whose second build of the
+      # workspace crates the build job's cache entry keeps. Five test legs download their own archive and
+      # run it without building: shards 1 and 2 each run half of vectorcraft-ui-egui's tests, and
+      # shards 3 to 5 the tests of their own crates (xtask/src/shards.rs). The `lint (<os>)` leg
+      # runs the other `cargo xtask ci` steps beside them, with a dependency cache of its own.
+      # `gate (<os>)` passes when the build and every test leg that ran passed; `lint (<os>)` is a
+      # check of its own.
       test-shards: 5
       shard-command: cargo xtask ci shard
       archive-command: cargo xtask ci archive
       shard-archives: true
-      after-archive-command: cargo xtask ci doctests
+      after-archive-command: cargo xtask ci after-archive
       lint-command: cargo xtask ci checks
       # A pull request runs only the test shards whose crates its changes reach: the crates that
       # own a changed file or declare a read of it (`[package.metadata.craft] reads`), and every
@@ -80,6 +82,11 @@ jobs:
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev
+      # `.rs` files that no workspace module reaches on purpose: fixture trees (the gate's default)
+      # and the example panel plug-in, a Cargo project of its own that builds for wasm32 only.
+      unreached-rs-allow: |
+        **/fixtures/**
+        crates/plugins/example-panel/**
 
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the
