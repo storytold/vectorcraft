@@ -11,7 +11,7 @@ use vectorcraft_doc::{
     Node, NodeId, NodeKind,
     dimension::{self, Dimension, DimensionMode, DimensionOptions, DimensionSource, FreePoint, Orientation, PointRef, SegmentRef},
 };
-use vectorcraft_geom::{BezPath, Point, Rect, Vec2};
+use vectorcraft_geom::{BezPath, CubicBez, PathSeg, Point, Rect, Vec2, path::measured_arclen};
 
 /// The three kinds of dimension the tool draws.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1527,35 +1527,35 @@ impl Tool for DimensionTool {
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let color = [60, 150, 255];
         let mut out = vec![];
-        let segment = |edge: &SegmentRef, out: &mut Vec<Overlay>| {
-            if let Some(sp) = cx.doc.node(edge.node).and_then(Node::path_data).and_then(|p| p.subpaths.get(edge.subpath))
-                && edge.segment < sp.segment_count()
-            {
-                let c = sp.segment(edge.segment);
-                let mut path = BezPath::new();
-                path.move_to(c.p0);
-                path.curve_to(c.p1, c.p2, c.p3);
-                out.push(Overlay::Path { path, color, width: 3.0, dashed: false });
-            }
+        let curve = |edge: &SegmentRef| {
+            let sp = cx.doc.node(edge.node)?.path_data()?.subpaths.get(edge.subpath)?;
+            (edge.segment < sp.segment_count()).then(|| sp.segment(edge.segment))
+        };
+        let highlight = |c: CubicBez, out: &mut Vec<Overlay>| {
+            let mut path = BezPath::new();
+            path.move_to(c.p0);
+            path.curve_to(c.p1, c.p2, c.p3);
+            out.push(Overlay::Path { path, color, width: 3.0, dashed: false });
         };
         if self.pending.is_none() {
             match &self.hover {
                 Some(Target::Segment(edge)) => {
-                    segment(edge, &mut out);
-                    if let Some((a, b)) = edge.endpoints(cx.doc) {
-                        for p in [a, b] {
+                    if let Some(c) = curve(edge) {
+                        highlight(c, &mut out);
+                        for p in [c.p0, c.p3] {
                             out.push(Overlay::Anchor { p, color, filled: true, size: 6.0 });
                         }
                         if cx.measurement_labels
-                            && let Ok(text) = self.style.label(a.distance(b), false)
+                            && let Ok(text) = self.style.label(measured_arclen(&PathSeg::Cubic(c), 1e-6), false)
                         {
                             out.push(Overlay::Measure { p: self.at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text });
                         }
                     }
                 }
                 Some(Target::Corner { first, second, at }) => {
-                    segment(first, &mut out);
-                    segment(second, &mut out);
+                    for c in [first, second].into_iter().filter_map(curve) {
+                        highlight(c, &mut out);
+                    }
                     out.push(Overlay::Anchor { p: *at, color, filled: true, size: 7.0 });
                 }
                 Some(Target::Radial { center, radius, .. }) => {
@@ -1596,8 +1596,8 @@ impl Tool for DimensionTool {
         for (p, _) in &self.points {
             out.push(Overlay::Anchor { p: first.unwrap_or(*p), color, filled: true, size: 6.0 });
         }
-        for edge in &self.lines {
-            segment(edge, &mut out);
+        for c in self.lines.iter().filter_map(curve) {
+            highlight(c, &mut out);
         }
         // Linear: show where the next click lands (anchor ring, or a dot on a line), and draw the
         // rubber band to that point, so the user sees the snap before clicking (#2516).
@@ -1643,6 +1643,36 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use vectorcraft_doc::Selection;
+
+    #[test]
+    fn linear_hover_measures_a_quarter_circle_along_the_curve() {
+        let mut doc = vectorcraft_doc::Document::new(720.0, 720.0);
+        let layer = doc.layers[0].id;
+        let id = doc.alloc_id();
+        let circle = vectorcraft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 720.0, 720.0));
+        doc.insert(Some(layer), 0, Node::path(id, circle, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let mut context = cx(&doc, &selection, &paint);
+        context.measurement_labels = true;
+
+        let mut tool = DimensionTool::default();
+        tool.set_option("style", &json!({"units": "in", "precision": 3}));
+        // Hover midway along the top-right quarter of the 10-inch circle.
+        tool.pointer(&context, &PointerEvent::new(PointerKind::Move, 615.0, 105.0));
+        let overlays = tool.overlays(&context);
+        let inches = overlays
+            .iter()
+            .find_map(|overlay| match overlay {
+                Overlay::Measure { text, .. } => text.strip_suffix(" in"),
+                _ => None,
+            })
+            .expect("hover shows a length in inches")
+            .parse::<f64>()
+            .expect("hover label contains a number");
+        let quarter_circumference = std::f64::consts::PI * 2.5;
+        // Allow for the circle's cubic approximation and the rounding in the label.
+        assert!((inches - quarter_circumference).abs() < 0.01, "expected about {quarter_circumference:.3} in, got {inches} in");
+    }
 
     /// A dropped click picks nothing and keeps the point an earlier click picked. A dropped drag
     /// out from a segment is canceled as by Escape.
