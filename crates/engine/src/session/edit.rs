@@ -344,8 +344,10 @@ impl Session {
     /// no drag in progress.
     ///
     /// A dialog's live preview ([`crate::Interaction::dialog`]) is set aside the same way, except
-    /// for a command that acts on the drawing on show ([`reads_preview`]). The
-    /// interaction stays as it is, and the command runs inside it, for an interaction a panel or
+    /// for a command that acts on the drawing on show ([`reads_preview`]). Outside commands use
+    /// the shown selection with objects absent from the base document removed. A selection of
+    /// only preview objects becomes empty. The interaction stays as it is, and the command runs
+    /// inside it, for an interaction a panel or
     /// another dialog began (it builds its preview from commands), for typing in progress
     /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen (an edit made outside
     /// it ends the path it draws), and for a copy made with `object.transform` during a drag that
@@ -370,7 +372,11 @@ impl Session {
         let shown = previewed.then(|| (st.doc.clone(), st.selection.clone()));
         if previewed {
             st.doc = interaction.doc.clone();
-            st.selection.clone_from(&interaction.selection);
+            if interaction.dialog {
+                st.selection.prune(&st.doc);
+            } else {
+                st.selection.clone_from(&interaction.selection);
+            }
             st.revision += 1;
             cmd::globaledit::follow_history(st);
         }
@@ -387,19 +393,20 @@ impl Session {
 
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
     /// the document and the selection as it found them, the preview on show before it is on show
-    /// again. Otherwise the interaction starts from the document the command left and from its
-    /// own selection, without the objects the command removed, hid or locked, and the preview that Real-time
-    /// Drawing showed is applied to it again. The warning or the error of that preview goes to
+    /// again. Otherwise a tool drag starts from the document the command left and from its own
+    /// selection, without the objects the command removed, hid or locked. The preview that
+    /// Real-time Drawing showed is applied to it again. The warning or the error of that preview goes to
     /// the command's result ([`Session::note_settled_warning`]); a preview that fails leaves the
     /// interaction with nothing to commit. An interaction whose document the command closed ends,
     /// and so does one with anchors or segments selected on a path the command changed in more
-    /// than a move. A document
-    /// the command left an interaction of its own on keeps that one.
+    /// than a move. A document the command left an interaction of its own on keeps that one.
+    /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
     pub(crate) fn put_back_interaction(&mut self) {
         let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, paint }) = self.held_interaction.take() else { return };
         // A selection command loaded the paints of the selection it made into the fill and stroke
         // proxies. The drag goes on with its own selection, so they show its paints again.
-        if self.paint != paint
+        if !it.dialog
+            && self.paint != paint
             && let Some(st) = self.active_mut().filter(|d| d.uid == uid && d.interaction.is_none())
         {
             let own = drag_selection(&it.selection, &st.doc);

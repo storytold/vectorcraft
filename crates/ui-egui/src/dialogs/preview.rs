@@ -15,8 +15,8 @@ pub(crate) struct LivePreview {
     previewed: Option<(String, Value)>,
     /// The last preview ran without an error, so its result is on show.
     shown: bool,
-    /// The document the last preview ran on: a command from outside the dialog that changes it has the preview run
-    /// again, even one that failed.
+    /// The document the last preview ran on. A change to it or the owner's selection snapshot
+    /// reruns the preview, including one that failed.
     snapshot: Weak<Document>,
     owner: Option<Owner>,
 }
@@ -52,8 +52,9 @@ impl LivePreview {
     }
 
     /// While `on`, runs `cmd` with `params` on the interaction's snapshot whenever they differ from the last preview
-    /// or its interaction has ended; `label` names the undo step. Returns the command's answer when this call ran a
-    /// preview, and `None` when nothing ran: the same values again (a pass reruns nothing), a preview that could not
+    /// or its interaction has ended or changed its document or selection snapshot; `label` names the undo step.
+    /// Returns the command's answer when this call ran a preview, and `None` when nothing ran:
+    /// the same values and snapshots again, a preview that could not
     /// begin, another edit in progress, or `on` off, which rolls a shown preview back. Typing in progress is kept as
     /// its own step first. A refusal's text is written for the user, without the command's id.
     pub(crate) fn run(&mut self, app: &mut VectorcraftApp, on: bool, label: &str, cmd: &str, params: &Value) -> Option<Result<Value, String>> {
@@ -66,11 +67,11 @@ impl LivePreview {
             return None;
         }
         // A command from outside the dialog took a shown preview off its interaction: it runs again.
-        let taken_off = app
-            .session
-            .active()
-            .and_then(|state| state.interaction.as_ref())
-            .is_some_and(|it| (self.shown && it.preview.is_none()) || self.snapshot.as_ptr() != Arc::as_ptr(&it.doc));
+        let taken_off = app.session.active().and_then(|state| state.interaction.as_ref()).is_some_and(|it| {
+            (self.shown && it.preview.is_none())
+                || self.snapshot.as_ptr() != Arc::as_ptr(&it.doc)
+                || self.owner.as_ref().is_some_and(|owner| owner.selection.as_ptr() != Arc::as_ptr(&it.selection))
+        });
         let same = self.previewed.as_ref().is_some_and(|(c, p)| c == cmd && p == params);
         if same && !taken_off {
             return None;

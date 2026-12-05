@@ -319,6 +319,82 @@ fn opening_a_second_add_on_dialog_closes_the_first_and_rolls_back_its_preview() 
 }
 
 #[test]
+fn clearing_a_dialog_preview_uses_only_the_shown_base_objects() {
+    for include_base_object in [false, true] {
+        let mut app = two_rects_filled();
+        let original = app.session.active().unwrap().doc.clone();
+        let selected = app.session.active().unwrap().selection.objects.clone();
+        let undo = undo_len(&app);
+        let mut preview = crate::dialogs::preview::LivePreview::default();
+        let params = json!({});
+        assert!(preview.run(&mut app, true, "Flood Fill Artboards", "addon.document.floodFillArtboards", &params).unwrap().is_ok());
+        preview.keep_outside_edits(&mut app);
+        assert!(app.session.active().unwrap().selection.objects.iter().all(|id| original.node(*id).is_none()));
+        if include_base_object {
+            app.session.active_mut().unwrap().selection.add(selected[0]);
+        }
+
+        let result = app.run("edit.clear", json!({}));
+        if include_base_object {
+            result.unwrap();
+        }
+        preview.cancel(&mut app);
+        let state = app.session.active().unwrap();
+        assert!(state.doc.node(selected[1]).is_some(), "Clear must keep hidden selected artwork");
+        if include_base_object {
+            assert!(state.doc.node(selected[0]).is_none(), "Clear deletes a shown object present in the base document");
+            assert_eq!(undo_len(&app), undo + 1);
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(app.session.active().unwrap().doc, original);
+        } else {
+            assert_eq!(state.doc, original, "Cancel keeps all artwork when only preview objects were selected");
+            assert_eq!(undo_len(&app), undo);
+        }
+    }
+}
+
+#[test]
+fn a_failed_dialog_preview_retries_after_an_outside_selection_change() {
+    let mut app = two_rects();
+    app.run("select.none", json!({})).unwrap();
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    let params = json!({"offset": 5});
+    assert!(preview.run(&mut app, true, "Contour", "addon.contour.set", &params).unwrap().is_err());
+    preview.keep_outside_edits(&mut app);
+    assert!(preview.run(&mut app, true, "Contour", "addon.contour.set", &params).is_none());
+    let document = app.session.active().unwrap().doc.clone();
+    app.run("select.all", json!({})).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&app.session.active().unwrap().doc, &document));
+    assert!(preview.run(&mut app, true, "Contour", "addon.contour.set", &params).unwrap().is_ok());
+    assert!(count(&app) > 2);
+    preview.cancel(&mut app);
+    assert_eq!(app.session.active().unwrap().doc, document);
+}
+
+#[test]
+fn an_outside_dialog_selection_keeps_its_paints_after_cancel() {
+    let mut app = two_rects();
+    let ids = app.session.active().unwrap().selection.objects.clone();
+    app.run("select.set", json!({"ids": [ids[0].0]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("select.set", json!({"ids": [ids[1].0]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+    let expected = app.session.paint.clone();
+    app.run("select.set", json!({"ids": [ids[0].0]})).unwrap();
+    assert_ne!(app.session.paint, expected);
+
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    assert!(preview.run(&mut app, true, "Move", "object.move", &json!({"dx": 10, "dy": 0})).unwrap().is_ok());
+    preview.keep_outside_edits(&mut app);
+    app.run("select.set", json!({"ids": [ids[1].0]})).unwrap();
+    assert_eq!(app.session.active().unwrap().selection.objects, vec![ids[1]]);
+    assert_eq!(app.session.paint, expected);
+    preview.cancel(&mut app);
+    assert_eq!(app.session.active().unwrap().selection.objects, vec![ids[1]]);
+    assert_eq!(app.session.paint, expected);
+}
+
+#[test]
 fn an_add_on_preview_keeps_an_edit_made_outside_the_dialog() {
     let mut app = two_rects();
     open_item(&mut app, "Arrange Tools", "Arrange in Grid…");
