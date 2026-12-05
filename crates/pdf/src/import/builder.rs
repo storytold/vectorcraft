@@ -1,7 +1,7 @@
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE,
-    UNNAMED_CHARACTERS_NOTE, max_objects,
+    CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS,
+    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, max_objects,
 };
 use super::reshaped;
 use super::state::{
@@ -801,7 +801,13 @@ impl<'p> Builder<'p> {
             // A line with a glyph the file's font can't keep (another glyph for the same character)
             // is kept as outlines too, so each glyph draws as the file does.
             let conflict = line_conflict && !glyphs.is_empty() && !line_type3;
-            if conflict || (checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink)) {
+            // The warning names why: the glyph conflict, else type that reshapes as it is set.
+            let note = if conflict {
+                Some(CONFLICTING_GLYPHS_NOTE)
+            } else {
+                (checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink)).then_some(RESHAPED_TEXT_NOTE)
+            };
+            if let Some(note) = note {
                 outlined = true;
                 if self.mask.is_some() {
                     self.flush_glyphs();
@@ -834,7 +840,7 @@ impl<'p> Builder<'p> {
                         self.flush_masked();
                     }
                 }
-                self.warn(RESHAPED_TEXT_NOTE);
+                self.warn(note);
             } else {
                 let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
                 n.opacity = opacity;
