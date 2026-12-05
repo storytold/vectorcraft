@@ -12,7 +12,7 @@ use super::names::{name, pick_native_label};
 use super::scan::enumerate_faces;
 #[cfg(test)]
 use super::traits::faces_published;
-use super::{Arc, AtomicU64, FontDb, HashMap, Mutex, Ordering, Path, PathBuf, RwLock, StringId};
+use super::{Arc, AtomicU64, CjkPreference, FontDb, HashMap, Mutex, Ordering, Path, PathBuf, RwLock, StringId};
 
 /// The next [`FontDb::id`].
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -79,7 +79,30 @@ impl FontDb {
             instances: Mutex::new(Instances::default()),
             composites: RwLock::new(HashMap::new()),
             custom_classes: Mutex::new(HashMap::new()),
+            cjk: RwLock::new(CjkPreference::default()),
         }
+    }
+
+    /// Ask Han ideographs to be drawn with `preference`'s script. The interface calls this with the
+    /// resolved language, on the first frame and again when Preferences changes it; a database that
+    /// is never told keeps the order it had (`CjkPreference::Unspecified`).
+    pub fn set_cjk_preference(&self, preference: CjkPreference) {
+        // Only a real change invalidates the render caches: the frame loop sets this every frame,
+        // and bumping the generation each time would throw the cache away every frame.
+        let changed = {
+            let mut slot = self.cjk.write().unwrap_or_else(|e| e.into_inner());
+            let changed = *slot != preference;
+            *slot = preference;
+            changed
+        };
+        if changed {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The Han script in force ([`FontDb::set_cjk_preference`]).
+    pub fn cjk_preference(&self) -> CjkPreference {
+        *self.cjk.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Enable or disable the lazy system-font fallback for characters the loaded fonts lack
