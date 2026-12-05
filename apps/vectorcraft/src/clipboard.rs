@@ -1204,7 +1204,8 @@ mod portable {
         /// paste's bitmap read waits. Once it comes,
         /// the same read is made again, since the clipboard may have changed hands meanwhile.
         /// `None`, so the paste takes the internal clipboard, when that answer doesn't come or the
-        /// new one is what `ours` put on the clipboard. Otherwise the clipboard is read as
+        /// clipboard, read as `ours` was written (its text or its bitmap), holds what `ours` put
+        /// there. Otherwise the clipboard is read as
         /// [`Clipboard::read_now_or_later`] and the paste read it, the new answer standing in for
         /// the read it answers: copied files, else
         /// text, else the bitmap, and the bitmap when it is asked for and the text is blank or only
@@ -1221,7 +1222,15 @@ mod portable {
             };
             // The late answer may come from an app that lost the clipboard while it was awaited.
             let answer = fresh(self.request);
-            let held = match (&answer, ours) {
+            // The Copy made here is read as it was written, whatever the late read was: a Copy's
+            // text read that answers late leaves a bitmap Copy with no text to compare.
+            let written = match ours {
+                Some(Ours::Text(_)) => Some(Request::Text),
+                Some(Ours::Image(..)) => Some(Request::Image),
+                None => None,
+            };
+            let mut check = written.filter(|w| *w != answer.request()).map(fresh);
+            let held = match (check.as_ref().unwrap_or(&answer), ours) {
                 (Answer::Text(Ok(now)), Some(Ours::Text(t))) => now == t,
                 (Answer::Image(Ok(now)), Some(Ours::Image(w, h))) => (now.width, now.height) == (*w, *h),
                 _ => false,
@@ -1230,7 +1239,7 @@ mod portable {
                 return None;
             }
             let mut answer = Some(answer);
-            let mut read = |request: Request| match answer.take_if(|a| a.request() == request) {
+            let mut read = |request: Request| match answer.take_if(|a| a.request() == request).or_else(|| check.take_if(|a| a.request() == request)) {
                 Some(answer) => answer,
                 None => fresh(request),
             };
@@ -2078,6 +2087,30 @@ mod portable {
             assert_eq!((pasted.mime, decode_png(&pasted.data).map(|i| i.dimensions())), (PNG, Some((3, 1))));
             // The bitmap copied here: the paste takes the internal clipboard.
             assert!(paste_after_check(2).is_none());
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_paste_after_an_unanswered_text_read_finds_a_bitmap_copied_here() {
+            // A Copy reads the clipboard's text first; when that read gets no answer in its wait, the
+            // Copy's art goes out as a `width`×1 bitmap with no text (a placed photo too large for
+            // the SVG markup to go out as text). The paste then waits for the text read's answer.
+            let paste_after_copy = |width: usize| {
+                let (mut cb, release) = slow_owner(move |request| match request {
+                    Request::Image => Answer::Image(Ok(arboard::ImageData { width, height: 1, bytes: Cow::Owned(vec![0; width * 4]) })),
+                    _ => Answer::failed(request, "none".into()),
+                });
+                assert!(cb.read_waiting(Request::Text, Duration::ZERO).text().is_err());
+                let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the text read is kept for the paste");
+                let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
+                drop(release);
+                paste.join().ok().flatten()
+            };
+            // The bitmap copied here: the paste takes the internal clipboard, not a picture of it.
+            assert!(paste_after_copy(2).is_none());
+            // Another app's bitmap is pasted.
+            let pasted = paste_after_copy(3).expect("the other app's bitmap is pasted");
+            assert_eq!((pasted.mime, decode_png(&pasted.data).map(|i| i.dimensions())), (PNG, Some((3, 1))));
         }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
