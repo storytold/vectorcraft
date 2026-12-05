@@ -173,7 +173,13 @@ impl LoadOptions {
     /// box, a password, without its hidden layers, without the VectorCraft document it carries, its
     /// pages linked)? Writing it back would lose the rest, so Save doesn't (it asks for a name).
     pub fn is_partial(&self) -> bool {
-        self.pages.is_some() || self.crop != CropTo::default() || self.password.is_some() || !self.layers || !self.native || self.link_pages
+        self.pages.is_some()
+            || self.crop != CropTo::default()
+            || self.explicit_crop_box
+            || self.password.is_some()
+            || !self.layers
+            || !self.native
+            || self.link_pages
     }
 
     /// The PDF import options: `pages` resolved against the file's page count. A PDF or PDF-compatible
