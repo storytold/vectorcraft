@@ -51,6 +51,9 @@ pub struct DocState {
     /// Increments on every change (also selection and view-only changes); UIs re-render when it
     /// moves. Not a dirty flag: see [`DocState::is_dirty`].
     pub revision: u64,
+    /// Increments each time the selection is set through [`crate::Session::select`] and the other
+    /// selection entries, even when it ends as it was. Not saved, not undoable.
+    pub selections: u64,
     /// The document as last saved (or opened). Structural sharing makes "unchanged" a pointer
     /// comparison, and undoing back to the saved state counts as clean.
     pub(crate) saved_doc: Arc<Document>,
@@ -535,6 +538,7 @@ impl DocState {
             history: History { limit: 500, ..Default::default() },
             path,
             revision: 1,
+            selections: 0,
             active_layer,
             layer_rows: vec![],
             layers_reveal: None,
