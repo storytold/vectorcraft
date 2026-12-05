@@ -2,7 +2,7 @@
 //! `document.export {format: emf|wmf}` and Export As (one picture of an artboard, or one per
 //! artboard with Use Artboards; raster effects as images, rendered at the document's raster
 //! effects resolution), `document.open` and File → Place (one artboard, the picture's frame).
-//! QuickDraw pictures (PICT) open and place the same way; they are never written.
+//! QuickDraw pictures (PICT) are written (`format: pict`) and open and place the same way.
 
 use serde_json::Value;
 use vectorcraft_doc::Document;
@@ -13,7 +13,7 @@ use super::{ArtboardPick, Encoded, FormatOption};
 
 const C: &str = "document.export";
 
-/// The options `document.formats` lists for EMF and WMF.
+/// The options `document.formats` lists for EMF, WMF and PICT.
 pub(super) const OPTIONS: &[FormatOption] = &[super::ARTBOARD, super::ARTBOARDS, super::RANGE, super::USE_ARTBOARDS];
 
 /// Encode `doc` as `kind`: the chosen artboard (default the first), or with `use_artboards` one
@@ -45,7 +45,7 @@ pub(super) fn encode_flattening(
         .iter()
         .map(|&b| doc.artboards.get(b).map(|a| a.rect).ok_or_else(|| bad(C, format!("no artboard {}", b + 1))))
         .collect::<Result<Vec<_>>>()?;
-    vectorcraft_metafile::check_regions(&rects).map_err(|e| bad(C, e))?;
+    vectorcraft_metafile::check_regions_for(&rects, kind).map_err(|e| bad(C, e))?;
     // Raster effects (shadows, glows, blurs) as images, as PDF export does.
     let flat = flatten(doc);
     let src = flat.as_ref().unwrap_or(doc);

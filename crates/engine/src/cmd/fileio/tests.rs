@@ -533,7 +533,8 @@ fn export_extensions_name_every_writable_format() {
             "plt",
             "tga",
             "psd",
-            "cmx"
+            "cmx",
+            "pct"
         ]
     );
     for e in exts {
@@ -570,7 +571,8 @@ fn formats_query_lists_readers_writers_and_options() {
             "hpgl",
             "tga",
             "psd",
-            "cmx"
+            "cmx",
+            "pict"
         ]
     );
     assert!(ids("readable").contains(&"tiff".to_string()) && ids("readable").contains(&"ait".to_string()));

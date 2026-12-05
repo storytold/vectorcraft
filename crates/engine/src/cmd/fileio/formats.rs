@@ -575,8 +575,18 @@ pub const FORMATS: &[Format] = &[
     // `.cmx` exchange files with 32-bit coordinates, read and written by `craft-cdr`: a page for
     // each chosen artboard, with the art's fills and strokes in their colors.
     Format { id: "cmx", label: "CMX", extensions: &["cmx"], mime: "image/x-cmx", read: true, write: true, raster: false, options: cmx::OPTIONS },
-    // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images.
-    reader("pict", "PICT", &["pct", "pic", "pict"], "image/x-pict", false),
+    // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images,
+    // and written by `vectorcraft_metafile::export` as version 2 pictures (`.pct`).
+    Format {
+        id: "pict",
+        label: "PICT",
+        extensions: &["pct", "pic", "pict"],
+        mime: "image/x-pict",
+        read: true,
+        write: true,
+        raster: false,
+        options: metafile::OPTIONS,
+    },
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),

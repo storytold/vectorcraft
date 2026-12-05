@@ -326,9 +326,9 @@ fn dwg_and_pagemaker_say_what_to_use_instead() {
         let e = s.execute("document.export", &p).unwrap_err().to_string();
         assert!(e.contains("DWG files open but can't be written") && e.contains("export DXF instead"), "{p}: {e}");
     }
-    // PICT opens; it isn't written.
-    let e = s.execute("document.export", &json!({"format": "pict"})).unwrap_err().to_string();
-    assert!(e.contains("PICT files can be opened but not written"), "{e}");
+    // PCX opens; it isn't written.
+    let e = s.execute("document.export", &json!({"format": "pcx"})).unwrap_err().to_string();
+    assert!(e.contains("PCX files can be opened but not written"), "{e}");
     let e = s
         .execute("document.open", &json!({"name": "old.pct", "dataBase64": vectorcraft_format::base64_encode(&[0u8; 600])}))
         .unwrap_err()
