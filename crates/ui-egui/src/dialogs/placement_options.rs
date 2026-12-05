@@ -75,7 +75,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         if Some(active.history_restores) != opening["historyRestores"].as_u64() {
-            return Err(tl!("Reopen Placement Options after Undo or Redo.").to_owned());
+            return Err(tl!("Reopen Placement Options after Undo, Redo or a canceled edit.").to_owned());
         }
         let align = f.int("align").and_then(|i| usize::try_from(i).ok()).and_then(|i| ALIGN.get(i).copied()).unwrap_or(ALIGN[CENTRE]);
         let params = json!({ "ids": opening["ids"], "preserve": f.text("preserve"), "align": align, "clip": f.bool("clip").unwrap_or(false) });
