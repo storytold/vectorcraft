@@ -224,8 +224,8 @@ pub(crate) struct Reads {
     /// Symbol instances and type with inline graphics: the symbols' art. Symbol art can hold
     /// anything, so content that shows a symbol reads everything else too.
     pub(super) symbols: bool,
-    /// Images and placed documents: their pixels and files, and the options and the layer's Dim
-    /// Images they are drawn with.
+    /// Images, placed documents and brush art: their pixels and files, and the options and the
+    /// layer's Dim Images they are drawn with.
     pub(super) images: bool,
     /// Placed documents, symbol art and brushed strokes: the global bitmap generation while
     /// progressive previews are on. Symbol and brush art can hold placed documents. Pattern tiles
@@ -255,6 +255,7 @@ impl Reads {
         let mut reads = Self::default();
         nodes.for_each(|n| reads.add(n));
         reads.placed_documents |= reads.symbols || reads.brushes;
+        reads.images |= reads.brushes;
         if reads.symbols || reads.patterns {
             return Self {
                 patterns: true,

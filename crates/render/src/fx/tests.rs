@@ -62,6 +62,22 @@ fn reads_follow_progressive_placed_documents_in_content_and_art() {
     assert!(!Reads::of(&patterned).placed_documents, "a pattern-only path does not read progressive bitmap readiness");
 }
 
+/// Brush and symbol art can hold images drawn with the frame's image options.
+#[test]
+fn reads_follow_images_in_brush_and_symbol_art() {
+    use super::Reads;
+    use vectorcraft_doc::NodeKind;
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Stamp".into());
+    let brushed = Node::path(d.alloc_id(), shapes::line((0.0, 0.0).into(), (20.0, 20.0).into()), appearance);
+    assert!(Reads::of(&brushed).images, "a brushed stroke reads images");
+
+    let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    assert!(Reads::of(&symbol).images, "a symbol instance reads images");
+}
+
 /// Rasterize and culling include the complete rendered image under lights from opposite sides.
 #[test]
 fn rendered_three_d_painted_bounds_hold_both_shadows() {
@@ -2073,6 +2089,100 @@ fn hiding_a_member_filters_the_whole_object_raster_again_after_a_pan() {
     opts.hidden.insert(id);
     let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
     assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "hiding a member filters the content again");
+}
+
+/// Image smoothing changes the pixels of an effected stroke whose scatter brush holds an image.
+#[test]
+fn image_smoothing_filters_a_brushed_strokes_raster_again_after_a_pan() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+
+    let mut d = Document::new(160.0, 100.0);
+    let rgba = [0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255];
+    let png = crate::encode::png::encode(&rgba, 2, 2, &Default::default()).unwrap();
+    d.images.insert("checks".into(), ImageBlob::new("image/png", png));
+    let art = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "checks".into(),
+            width: 2,
+            height: 2,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    vectorcraft_brush::store(
+        &mut d,
+        &[Brush { name: "Checks".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) }],
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+    appearance.stroke_mut().unwrap().brush = Some("Checks".into());
+    let mut n = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (100.0, 50.0).into()), appearance);
+    n.appearance.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let mut opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images: false, image_mips: false, ..Default::default() };
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 160, 100, Affine::IDENTITY, &opts);
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    let view = Affine::translate((4.0, 0.0));
+    let unchanged = Renderer::new().render(&d, 160, 100, view, &opts).pixels;
+    opts.smooth_images = true;
+    let pixels = r.render(&d, 160, 100, view, &opts).pixels;
+    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "image smoothing filters the content again");
+    assert!(pixels != unchanged, "image smoothing changes the brush art through the effect");
+    assert!(pixels == Renderer::new().render(&d, 160, 100, view, &opts).pixels, "image smoothing draws as a new renderer does");
+}
+
+/// Symbol editing leaves out the original instance inside a group's whole-object raster.
+#[test]
+fn symbol_editing_filters_the_whole_object_raster_again_after_a_pan() {
+    use vectorcraft_doc::{NodeKind, Symbol, SymbolEdit};
+
+    let mut d = Document::new(100.0, 100.0);
+    let white = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(200.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    d.symbols.push(Symbol { dynamic: false, name: "Stamp".into(), art: Arc::new(art.clone()) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    let id = instance.id;
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(instance)]);
+    g.appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, g).unwrap();
+    let mut opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+    let image = kept.image.clone();
+    let layer = d.add_layer(Some("Stamp"));
+    let copy = d.reid(&art);
+    d.insert(Some(layer), 0, copy).unwrap();
+    d.symbol_edit = Some(SymbolEdit {
+        symbol: "Stamp".into(),
+        layer,
+        instance: Some(id),
+        xf: Affine::IDENTITY,
+        group: false,
+        changed: false,
+        back_isolation: None,
+        back_layer: None,
+    });
+    opts.isolated = Some(layer);
+    let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "symbol editing filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "symbol editing draws as a new renderer does");
 }
 
 /// Hiding or skipping template layers filters the whole-object raster of a layer with effects

@@ -595,8 +595,9 @@ impl Renderer {
 
     /// The inputs a raster of `n`'s content, which reads `reads`, is drawn with in frame `f`: the
     /// color settings, the render mode ([`crate::RenderOptions::precise`]), the edge smoothing mode,
-    /// the hidden objects, whether guides and template layers are left out, the guide color and
-    /// style, whether Layer Options show on screen, whether dashed strokes draw as solid lines,
+    /// the hidden objects and the instance left out during symbol editing, whether guides and
+    /// template layers are left out, the guide color and style, whether Layer Options show on
+    /// screen, whether dashed strokes draw as solid lines,
     /// the document's raster effects resolution (which a Rasterize or De-Interlace anywhere in the
     /// content follows), the knockout `n` inherits and, while `n` holds the isolated group,
     /// isolation mode; the pattern definitions, symbols and brush library it reads; for images and
@@ -623,6 +624,7 @@ impl Renderer {
         // Cached effects can include dashed strokes drawn as solid lines.
         f.opts.solid_dashes.hash(&mut h);
         f.hidden_inputs.hash(&mut h);
+        f.opts.isolated.and_then(|_| f.doc.symbol_edit.as_ref()?.instance).hash(&mut h);
         if let Some((isolated, path)) = self.isolation_path(f)
             && n.id != isolated
             && path.contains(&n.id)
