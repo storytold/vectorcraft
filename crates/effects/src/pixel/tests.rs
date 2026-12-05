@@ -12,6 +12,7 @@ fn space(w: usize, h: usize) -> PixelSpace {
         to_doc: Affine::IDENTITY,
         px: 1.0,
         center: Point::new(w / 2.0, h / 2.0),
+        size: vectorcraft_geom::Vec2::new(w, h),
         channels: Channels::Rgb,
         line: 1.0,
         extent: 0.5 * w.hypot(h),
@@ -80,7 +81,7 @@ fn film_grain_parameters_are_bounded_and_neutral_settings_preserve_the_art() {
     neutral.apply(&mut out, w, h, &space(w, h));
     assert_eq!(out, src);
     assert_eq!(neutral.outset(Rect::new(0.0, 0.0, w as f64, h as f64)), 0.0);
-    assert_eq!(neutral.reach(), Some(0.0));
+    assert_eq!(neutral.reach(1.0), Some(0.0));
 }
 
 #[test]
@@ -479,12 +480,16 @@ fn film_grain_leaves_invalid_coordinate_spaces_alone() {
 
 #[test]
 fn params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("blur.radial", json!({})), PixelFx::RadialBlur { amount: 10.0, zoom: false, passes: 6 });
+    assert_eq!(fx("blur.radial", json!({})), PixelFx::RadialBlur { amount: 10.0, zoom: false, passes: 6, center: [0.5, 0.5] });
     assert_eq!(
-        fx("blur.radial", json!({"amount": 1e308, "method": "ZOOM", "quality": "best"})),
-        PixelFx::RadialBlur { amount: 100.0, zoom: true, passes: 8 }
+        fx("blur.radial", json!({"amount": 1e308, "method": "ZOOM", "quality": "best", "centerX": 0.25, "centerY": 1})),
+        PixelFx::RadialBlur { amount: 100.0, zoom: true, passes: 8, center: [0.25, 1.0] }
     );
-    assert_eq!(fx("blur.radial", json!({"amount": -5, "quality": "nonsense"})), PixelFx::RadialBlur { amount: 1.0, zoom: false, passes: 6 });
+    // A saved center outside the bounds (the commands refuse one) draws at the nearest edge.
+    assert_eq!(
+        fx("blur.radial", json!({"amount": -5, "quality": "nonsense", "centerX": -3, "centerY": 7})),
+        PixelFx::RadialBlur { amount: 1.0, zoom: false, passes: 6, center: [0.0, 1.0] }
+    );
     assert_eq!(fx("blur.smart", json!({})), PixelFx::SmartBlur { radius: 3.0, threshold: 25.0, samples: 7, mode: SmartBlurMode::Normal });
     assert_eq!(
         fx("blur.smart", json!({"radius": "1e999", "threshold": -1, "quality": "low", "blurMode": "EDGEONLY"})),
@@ -519,13 +524,18 @@ fn outsets_follow_the_object() {
     let far = 0.5 * 100f64.hypot(50.0);
     assert!((spin.outset(b) - (far - 25.0)).abs() < 1e-9);
     assert!(fx("blur.radial", json!({"method": "zoom", "amount": 100})).outset(b) > 0.4 * far);
+    // About a corner the spin reaches the circle through the opposite corner, the whole diagonal out.
+    let corner = fx("blur.radial", json!({"centerX": 0, "centerY": 0}));
+    assert!((corner.outset(b) - 100f64.hypot(50.0)).abs() < 1e-9, "{}", corner.outset(b));
+    let zoom = |center: f64| fx("blur.radial", json!({"method": "zoom", "amount": 100, "centerX": center, "centerY": center})).outset(b);
+    assert!((zoom(1.0) - 2.0 * zoom(0.5)).abs() < 1e-9, "a zoom about a corner reaches twice as far");
     assert_eq!(fx("blur.smart", json!({"radius": 4})).outset(b), 4.0);
-    assert_eq!(fx("blur.smart", json!({"radius": 4})).reach(), Some(4.0));
+    assert_eq!(fx("blur.smart", json!({"radius": 4})).reach(1.0), Some(4.0));
     // The edge modes also read the copy blurred over a wide radius's samples.
-    assert_eq!(fx("blur.smart", json!({"radius": 4, "quality": "low", "blurMode": "edgeOnly"})).reach(), Some(5.0));
+    assert_eq!(fx("blur.smart", json!({"radius": 4, "quality": "low", "blurMode": "edgeOnly"})).reach(1.0), Some(5.0));
     assert_eq!(fx("sharpen.unsharpMask", json!({})).outset(b), 0.0);
-    assert_eq!(spin.reach(), None);
-    assert_eq!(fx("sharpen.unsharpMask", json!({"radius": 2})).reach(), Some(6.0));
+    assert_eq!(spin.reach(1.0), None);
+    assert_eq!(fx("sharpen.unsharpMask", json!({"radius": 2})).reach(1.0), Some(6.0));
 }
 
 #[test]
@@ -633,6 +643,40 @@ fn spin_blur_smears_along_arcs_and_keeps_the_centre() {
     assert_eq!(at(&z, w, 32, 16)[3], 0, "not across it");
 }
 
+/// The Blur Center moves the point the blur turns about: a dot on it stays sharp, a dot on the
+/// object's centre then spreads, and the center follows the object when it moves or is scaled.
+#[test]
+fn radial_blur_turns_about_its_blur_center() {
+    let (w, h) = (41, 41);
+    // A dot on pixel (10, 30), whose centre (10.5, 30.5) is the Blur Center below, and one on the
+    // object's centre.
+    let src = image(w, h, |x, y| if (x == 10 && y == 30) || (x == 20 && y == 20) { grey(255) } else { [0, 0, 0, 0] });
+    let blur = |p: serde_json::Value, s: &PixelSpace, src: &[u8]| {
+        let mut d = src.to_vec();
+        fx("blur.radial", p).apply(&mut d, w, h, s);
+        d
+    };
+    let off = json!({"amount": 60, "quality": "best", "centerX": 10.5 / 41.0, "centerY": 30.5 / 41.0});
+    let d = blur(off.clone(), &space(w, h), &src);
+    assert!(at(&d, w, 10, 30)[3] > 100, "the dot on the Blur Center barely moves: {:?}", at(&d, w, 10, 30));
+    assert!(at(&d, w, 20, 20)[3] < 100, "the dot on the object's centre spreads: {:?}", at(&d, w, 20, 20));
+    // The default center is the object's centre, the same as no center at all.
+    assert_eq!(blur(json!({"amount": 60, "centerX": 0.5, "centerY": 0.5}), &space(w, h), &src), blur(json!({"amount": 60}), &space(w, h), &src));
+    // Moved 7 pt right and 3 pt down, the object draws the same pixels.
+    let moved =
+        PixelSpace { to_doc: Affine::translate((7.0, 3.0)), center: space(w, h).center + vectorcraft_geom::Vec2::new(7.0, 3.0), ..space(w, h) };
+    assert_eq!(blur(off.clone(), &moved, &src), d, "the center moves with the object");
+    // Drawn at twice the size (two points a pixel), the center lies on the same pixels.
+    let big = PixelSpace {
+        to_doc: Affine::scale(2.0),
+        px: 2.0,
+        center: Point::new(41.0, 41.0),
+        size: vectorcraft_geom::Vec2::new(82.0, 82.0),
+        ..space(w, h)
+    };
+    assert_eq!(blur(off, &big, &src), d, "the center scales with the object");
+}
+
 #[test]
 fn smart_blur_smooths_noise_and_keeps_edges() {
     let (w, h) = (40, 20);
@@ -650,11 +694,6 @@ fn smart_blur_smooths_noise_and_keeps_edges() {
     assert_eq!(at(&all, w, 20, 10)[0], 255, "a 155-level step is still past 100");
 }
 
-/// FNV-1a of `bytes`.
-fn digest(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
-}
-
 #[test]
 fn smart_blur_normal_mode_keeps_its_pixels() {
     let (w, h) = (48, 40);
@@ -662,7 +701,6 @@ fn smart_blur_normal_mode_keeps_its_pixels() {
         let a = if x > 4 && y < 36 { 255 } else { 128 };
         [((x * 5 + y) as u8).min(a), ((y * 6) as u8).min(a), (((x * y) % 97) as u8).min(a), a]
     });
-    let mut sums = Vec::new();
     for p in [json!({}), json!({"radius": 2, "threshold": 10, "quality": "high"}), json!({"radius": 12, "threshold": 40, "quality": "low"})] {
         let mut d = src.clone();
         fx("blur.smart", p.clone()).apply(&mut d, w, h, &space(w, h));
@@ -671,10 +709,127 @@ fn smart_blur_normal_mode_keeps_its_pixels() {
         p["blurMode"] = json!("normal");
         fx("blur.smart", p).apply(&mut normal, w, h, &space(w, h));
         assert_eq!(d, normal);
-        sums.push(digest(&d));
     }
-    // The pixels Smart Blur gave before it had a mode.
-    assert_eq!(sums, [11495339692959753241, 14281410954765351056, 5111933201350526354]);
+}
+
+/// Smart Blur at radius 1 averages each pixel with the neighbours whose channels, alpha included,
+/// all lie within the threshold: grays 100 and 110 average to 105 each, 200 is 90 levels from 110
+/// and stays, and the two grays 100 after it have the same color but alpha 255 and 128, so neither
+/// takes the other.
+#[test]
+fn smart_blur_averages_only_the_neighbours_within_the_threshold() {
+    let (w, h) = (5, 1);
+    let src = image(w, h, |x, _| match x {
+        0 => [100, 100, 100, 255],
+        1 => [110, 110, 110, 255],
+        2 => [200, 200, 200, 255],
+        3 => [100, 100, 100, 255],
+        _ => [100, 100, 100, 128],
+    });
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 1, "threshold": 20})).apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 0, 0), [105, 105, 105, 255]);
+    assert_eq!(at(&d, w, 1, 0), [105, 105, 105, 255]);
+    assert_eq!(at(&d, w, 2, 0), [200, 200, 200, 255]);
+    assert_eq!(at(&d, w, 3, 0), at(&src, w, 3, 0));
+    assert_eq!(at(&d, w, 4, 0), at(&src, w, 4, 0));
+}
+
+/// Smart Blur at radius 12 reads its neighbours from a box-blurred copy. Next to a step from gray
+/// 100 to gray 200 that copy holds values between them, so at threshold 50 the pixel on the dark
+/// side of the step takes in some lighter gray and the pixel on the light side some darker gray,
+/// while pixels more than 15 pixels from the step keep their gray. Medium quality takes in less of
+/// the other gray than low, and at threshold 30 the pixels next to the step keep their gray.
+#[test]
+fn smart_blur_at_a_wide_radius_reads_the_blurred_copy_next_to_an_edge() {
+    let (w, h) = (60, 40);
+    let src = image(w, h, |x, _| grey(if x < 30 { 100 } else { 200 }));
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 50, "quality": "low"})).apply(&mut d, w, h, &space(w, h));
+    let dark = at(&d, w, 29, 20)[0];
+    let light = at(&d, w, 30, 20)[0];
+    assert!((101..=150).contains(&dark), "the dark side takes in some lighter gray: {dark}");
+    assert!((150..=199).contains(&light), "the light side takes in some darker gray: {light}");
+    assert_eq!(at(&d, w, 10, 20), grey(100));
+    assert_eq!(at(&d, w, 50, 20), grey(200));
+    // Medium quality spreads 7 samples instead of 5, read from a copy blurred over 2 pixels instead
+    // of 3, so less of the other gray reaches the pixels next to the step.
+    let mut medium = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 50, "quality": "medium"})).apply(&mut medium, w, h, &space(w, h));
+    let (medium_dark, medium_light) = (at(&medium, w, 29, 20)[0], at(&medium, w, 30, 20)[0]);
+    assert!(100 < medium_dark && medium_dark < dark, "medium {medium_dark}, low {dark}");
+    assert!(light < medium_light && medium_light < 200, "medium {medium_light}, low {light}");
+    // At threshold 30 the blurred values next to the step are too far from both grays, and the
+    // pixels on either side keep their gray.
+    let mut sharp = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 30, "quality": "low"})).apply(&mut sharp, w, h, &space(w, h));
+    assert_eq!(at(&sharp, w, 29, 20), grey(100));
+    assert_eq!(at(&sharp, w, 30, 20), grey(200));
+}
+
+/// Smart Blur at radius 12 and low quality samples offsets 0, 6 and 12 pixels along each axis,
+/// in both directions, within distance 12.5. A one-column gray-200 stripe at x = 30 on gray 100
+/// becomes (6 * 100 + 200) / 7, about 114.29, in the copy box-blurred with radius 3. For the
+/// gray-100 pixel at (24, 20), only the three samples at x = 30 have blurred values above 100.
+/// Their own value 200 is outside threshold 30, so they are excluded and the result stays 100.
+/// Including them would average ten samples of 100 with three of about 114.29 and round to 103.
+#[test]
+fn smart_blur_at_a_wide_radius_rejects_a_stripes_own_value_outside_the_threshold() {
+    let (w, h) = (60, 40);
+    let src = image(w, h, |x, _| grey(if x == 30 { 200 } else { 100 }));
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 30, "quality": "low"})).apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 24, 20), grey(100));
+}
+
+/// Smart Blur at radius 2 reaches two pixels each way: grays 100, 110 and 120 lie within 20 levels
+/// of each other and all average to 110 (at radius 1 the ends would give 105 and 115), 200 and 210
+/// average to 205, and 60 is too far from both groups and stays.
+#[test]
+fn smart_blur_at_radius_two_averages_the_neighbours_two_pixels_away() {
+    let (w, h) = (6, 1);
+    let src = image(w, h, |x, _| grey([100, 110, 120, 200, 210, 60][x]));
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 2, "threshold": 20, "quality": "high"})).apply(&mut d, w, h, &space(w, h));
+    let want = image(w, h, |x, _| grey([110, 110, 110, 205, 205, 60][x]));
+    assert_eq!(d, want);
+}
+
+/// Smart Blur at radius 2 and high quality reads the original pixels within distance 2.5.
+/// The center at (2, 2) is gray 100, one neighbor is gray 120, and the rest are gray 200,
+/// outside threshold 20. A neighbor at (4, 2) is two pixels away, so the center averages
+/// (100 + 120) / 2 = 110. A neighbor at (4, 4) is sqrt(8), about 2.83 pixels away, so it is
+/// excluded and the center stays 100. Reading the whole square would give 110 in both cases.
+#[test]
+fn smart_blur_at_radius_two_keeps_the_neighbours_inside_the_disc() {
+    let (w, h) = (5, 5);
+    for ((nx, ny), want) in [((4, 2), 110), ((4, 4), 100)] {
+        let src = image(w, h, |x, y| match (x, y) {
+            (2, 2) => grey(100),
+            p if p == (nx, ny) => grey(120),
+            _ => grey(200),
+        });
+        let mut d = src.clone();
+        fx("blur.smart", json!({"radius": 2, "threshold": 20, "quality": "high"})).apply(&mut d, w, h, &space(w, h));
+        assert_eq!(at(&d, w, 2, 2), grey(want), "neighbor at ({nx}, {ny})");
+    }
+}
+
+/// Smart Blur's default radius 3 and medium quality (7 samples) read every integer offset
+/// in the 7 by 7 square without prefiltering, keeping offsets within distance 3.5.
+/// The center at (3, 3) is gray 100, its neighbor at (6, 3) is gray 120, and the rest are
+/// gray 200, outside the default threshold 25. The center averages (100 + 120) / 2 = 110.
+/// A search limited to two pixels would leave the center at 100.
+#[test]
+fn smart_blur_default_radius_averages_the_neighbour_three_pixels_away() {
+    let (w, h) = (7, 7);
+    let mut d = image(w, h, |x, y| match (x, y) {
+        (3, 3) => grey(100),
+        (6, 3) => grey(120),
+        _ => grey(200),
+    });
+    fx("blur.smart", json!({})).apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 3, 3), grey(110));
 }
 
 /// Smart Blur's test image: grays 56 and 64 in a checkerboard for x < 3 and 66 and 74 for x in 3..6
@@ -862,6 +1017,7 @@ fn lengths_are_document_units() {
             to_doc: Affine::scale(1.0 / scale as f64),
             px: 1.0 / scale as f64,
             center: Point::ZERO,
+            size: vectorcraft_geom::Vec2::ZERO,
             channels: Channels::Rgb,
             line: 1.0,
             extent: 0.0,
@@ -887,49 +1043,25 @@ fn gaussian_and_plane_blurs_keep_their_mass() {
     assert!((plane.iter().sum::<f32>() - 100.0).abs() < 0.5 && plane[15 * w + 13] > 0.0 && plane[13 * w + 15] > 0.0);
 }
 
-/// Timings on a 2000 × 2000 raster (`cargo test -p vectorcraft-effects --release -- --ignored
-/// --nocapture pixel_timings`).
+/// Blurred in linear light, black beside white meets at about 188/255 (half the light, encoded),
+/// where the plain blur meets at about 128; flat areas and alpha stay as they are (#5877).
 #[test]
-#[ignore]
-fn pixel_timings() {
-    let (w, h) = (2000, 2000);
-    let src = image(w, h, |x, y| [(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8, 255]);
-    let s = PixelSpace { to_doc: Affine::IDENTITY, px: 1.0, center: Point::new(1000.0, 1000.0), channels: Channels::Rgb, line: 1.0, extent: 0.0 };
-    let cases = [
-        ("blur.radial", json!({"quality": "draft"})),
-        ("blur.radial", json!({"quality": "good"})),
-        ("blur.radial", json!({"quality": "best", "method": "zoom"})),
-        ("blur.smart", json!({"quality": "low"})),
-        ("blur.smart", json!({"quality": "high", "radius": 30})),
-        ("sharpen.unsharpMask", json!({"radius": 20})),
-        ("brushStrokes.accentedEdges", json!({"edgeWidth": 14})),
-        ("brushStrokes.angledStrokes", json!({"strokeLength": 50})),
-        ("brushStrokes.crosshatch", json!({"strokeLength": 50, "strength": 3})),
-        ("brushStrokes.darkStrokes", json!({})),
-        ("brushStrokes.inkOutlines", json!({"strokeLength": 50})),
-        ("brushStrokes.spatter", json!({"sprayRadius": 25})),
-        ("brushStrokes.sprayedStrokes", json!({"strokeLength": 20, "sprayRadius": 25})),
-        ("brushStrokes.sumiE", json!({"strokeWidth": 15})),
-        ("pixelate.colorHalftone", json!({"maxRadius": 4})),
-        ("pixelate.crystallize", json!({"cellSize": 3})),
-        ("pixelate.crystallize", json!({"cellSize": 300})),
-        ("pixelate.mezzotint", json!({"type": "grainyDots"})),
-        ("pixelate.pointillize", json!({"cellSize": 3})),
-        ("pixelate.pointillize", json!({"cellSize": 300})),
-        ("texture.craquelure", json!({"crackSpacing": 2})),
-        ("texture.craquelure", json!({"crackSpacing": 100})),
-        ("texture.grain", json!({"grainType": "clumped"})),
-        ("texture.mosaicTiles", json!({"tileSize": 2})),
-        ("texture.patchwork", json!({"squareSize": 0})),
-        ("texture.stainedGlass", json!({"cellSize": 2})),
-        ("texture.texturizer", json!({"texture": "sandstone", "scaling": 50})),
-        ("texture.texturizer", json!({"texture": "burlap"})),
-    ];
-    for (id, p) in cases {
-        let mut d = src.clone();
-        let t = std::time::Instant::now();
-        fx(id, p.clone()).apply(&mut d, w, h, &s);
-        println!("{id} {p}: {:?}", t.elapsed());
+fn linear_light_blur_mixes_light_not_values() {
+    // Large enough that the transparency past the edges doesn't reach the middle.
+    let (w, h) = (120, 60);
+    let src = image(w, h, |x, _| if x < 60 { [0, 0, 0, 255] } else { [255, 255, 255, 255] });
+    let (mut plain, mut linear) = (src.clone(), src.clone());
+    gaussian_rgba(&mut plain, w, h, 3.0);
+    gaussian_rgba_linear(&mut linear, w, h, 3.0);
+    let mid = |d: &[u8]| (f32::from(at(d, w, 59, 30)[0]) + f32::from(at(d, w, 60, 30)[0])) / 2.0;
+    assert!((mid(&plain) - 128.0).abs() < 6.0, "{}", mid(&plain));
+    assert!((mid(&linear) - 188.0).abs() < 6.0, "{}", mid(&linear));
+    assert_eq!((at(&linear, w, 30, 30), at(&linear, w, 90, 30)), ([0, 0, 0, 255], [255, 255, 255, 255]));
+    // Premultiplied input: a half-transparent white square blurs to white at any alpha.
+    let mut soft = image(30, 30, |x, y| if (10..20).contains(&x) && (10..20).contains(&y) { [128, 128, 128, 128] } else { [0, 0, 0, 0] });
+    gaussian_rgba_linear(&mut soft, 30, 30, 2.0);
+    for p in soft.as_chunks::<4>().0 {
+        assert!(p[0] <= p[3] && p[3] <= 128 && (p[3] < 8 || p[0] + 2 >= p[3]), "{p:?}");
     }
 }
 
@@ -962,7 +1094,7 @@ fn pixelate_params_take_defaults_and_stay_in_range() {
     assert_eq!(fx("pixelate.crystallize", json!({"cellSize": 20})).outset(b), 30.0);
     assert_eq!(fx("pixelate.pointillize", json!({"cellSize": 20})).outset(b), 30.0);
     assert_eq!(fx("pixelate.colorHalftone", json!({})).outset(b), 0.0);
-    assert_eq!(fx("pixelate.mezzotint", json!({})).reach(), Some(0.0));
+    assert_eq!(fx("pixelate.mezzotint", json!({})).reach(1.0), Some(0.0));
 }
 
 /// Fraction of `d`'s pixels for which `f` holds.
@@ -995,11 +1127,61 @@ fn color_halftone_screens_midtones_into_dots_and_keeps_white_and_black() {
     let mut half = image(w, h, |x, _| if x < 32 { grey(160) } else { [0; 4] });
     halftone.apply(&mut half, w, h, &space(w, h));
     assert!((0..h).all(|y| (32..w).all(|x| at(&half, w, x, y) == [0; 4])));
-    // Dots are bigger where the image is brighter.
+    // Brighter areas have fewer dark pixels.
     let mut ramp = image(w, h, |x, _| grey((x * 4) as u8));
     halftone.apply(&mut ramp, w, h, &space(w, h));
     let lit = |x0: usize| (0..h).flat_map(|y| (x0..x0 + 16).map(move |x| (x, y))).filter(|(x, y)| at(&ramp, w, *x, *y)[0] > 127).count();
     assert!(lit(8) < lit(40), "{} < {}", lit(8), lit(40));
+}
+
+#[test]
+fn color_halftone_draws_dark_dots_on_light_rgb() {
+    let (w, h) = (64, 64);
+    let halftone = fx("pixelate.colorHalftone", json!({"maxRadius": 8, "channel1": 0, "channel2": 0, "channel3": 0}));
+    let mut d = image(w, h, |_, _| grey(192));
+    halftone.apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 37, 37), grey(0));
+    assert_eq!(at(&d, w, 32, 32), grey(255));
+}
+
+#[test]
+fn color_halftone_full_coverage_only_overlaps_the_edge_of_an_empty_neighbor() {
+    let (w, h) = (96, 64);
+    let source = image(w, h, |x, _| grey(if x < w / 2 { 0 } else { 255 }));
+    let mut screened = source.clone();
+    fx("pixelate.colorHalftone", json!({"maxRadius": 8, "channel1": 0, "channel2": 0, "channel3": 0})).apply(&mut screened, w, h, &space(w, h));
+    let half_cell = (8.0 * std::f64::consts::SQRT_2 / 2.0) as usize;
+    let (edge, y) = (w / 2, h / 2 + half_cell);
+    assert_eq!(at(&screened, w, edge - half_cell, y), grey(0), "the full cell keeps its center");
+    assert_eq!(at(&screened, w, edge, y), grey(0), "the round dot crosses the straight cell edge");
+    let fringe = at(&screened, w, edge + 2, y)[0];
+    assert!(fringe > 0 && fringe < 255, "the last overlapping column is antialiased: {fringe}");
+    // With an 8 px radius and the grid aligned to this edge, the circle and its antialiasing
+    // can reach only the first three columns of white. Check every row, including cell corners.
+    for y in 0..h {
+        for x in edge + 3..w {
+            assert_eq!(at(&screened, w, x, y), grey(255), "unexpected ink at ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn color_halftone_sizes_its_dots_in_pixels_of_the_raster_effects_resolution() {
+    // Max Radius counts the document's raster grid pixels (#3260): 16 px at 144 ppi (lines half a
+    // point apart) are the 8 px of 72 ppi, and draw the same dots.
+    let (w, h) = (64, 64);
+    let src = image(w, h, |x, y| [(x * 4) as u8, (y * 4) as u8, 128, 255]);
+    let run = |radius: f64, line: f64| {
+        let mut d = src.clone();
+        fx("pixelate.colorHalftone", json!({"maxRadius": radius})).apply(&mut d, w, h, &PixelSpace { line, ..space(w, h) });
+        d
+    };
+    assert_eq!(run(16.0, 0.5), run(8.0, 1.0));
+    assert_ne!(run(8.0, 0.5), run(8.0, 1.0), "the same radius at a finer resolution draws finer dots");
+    // It looks as far around a pixel as its cells reach, in document units.
+    let halftone = fx("pixelate.colorHalftone", json!({"maxRadius": 8}));
+    assert_eq!(halftone.reach(0.5), Some(3.0 * std::f64::consts::SQRT_2 * 4.0));
+    assert_eq!(halftone.reach(f64::NAN), Some(0.0), "no grid, no dots");
 }
 
 #[test]
@@ -1241,8 +1423,8 @@ fn texture_params_take_defaults_and_stay_in_range() {
     for id in ["texture.craquelure", "texture.grain", "texture.mosaicTiles", "texture.texturizer"] {
         assert_eq!(fx(id, json!({})).outset(b), 0.0, "{id}");
     }
-    assert_eq!(fx("texture.grain", json!({})).reach(), Some(0.0));
-    assert_eq!(fx("texture.craquelure", json!({"crackSpacing": 12})).reach(), Some(6.0));
+    assert_eq!(fx("texture.grain", json!({})).reach(1.0), Some(0.0));
+    assert_eq!(fx("texture.craquelure", json!({"crackSpacing": 12})).reach(1.0), Some(6.0));
 }
 
 /// The pixels of `d` (`w` wide) in the square `lo..hi` on both axes.
@@ -1453,6 +1635,42 @@ fn texturizer_draws_a_loaded_texture_as_relief() {
     assert_eq!(fx("texture.texturizer", json!({"texture": "LOADED", "textureImage": "not a texture"})), fx("texture.texturizer", json!({})));
 }
 
+/// Rough Pastels draws a loaded texture as its surface, and Scaling, Relief, Light Direction and
+/// Invert act on it as on the built-in ones.
+#[test]
+fn rough_pastels_draws_a_loaded_texture_as_its_surface() {
+    let w = 64;
+    let mid = grey(150);
+    let rings = stored(12, 10, |x, y| {
+        let v = ((x as f64 - 5.5).hypot(y as f64 - 4.5) * 0.9).sin().abs();
+        let g = (v * 255.0).round() as u8;
+        [g, g, g, 255]
+    });
+    let run = |mut p: serde_json::Value| {
+        p["strokeLength"] = json!(0);
+        let mut d = flat(w, mid);
+        fx("artistic.roughPastels", p).apply(&mut d, w, w, &space(w, w));
+        d
+    };
+    let relief = run(json!({"texture": "loaded", "textureImage": rings, "relief": 20}));
+    assert_ne!(relief, flat(w, mid));
+    for (_, builtin) in TEXTURES {
+        assert_ne!(relief, run(json!({"texture": builtin, "relief": 20})), "{builtin}");
+    }
+    for (key, value) in [("invert", json!(true)), ("scaling", json!(200)), ("lightDirection", json!("bottomRight")), ("relief", json!(5))] {
+        let mut p = json!({"texture": "loaded", "textureImage": rings, "relief": 20});
+        p[key] = value;
+        assert_ne!(run(p), relief, "{key}");
+    }
+    assert_eq!(run(json!({"texture": "loaded", "textureImage": rings, "relief": 0})), flat(w, mid));
+    let parsed = fx("artistic.roughPastels", json!({"texture": "Loaded", "textureImage": rings}));
+    assert!(matches!(parsed, PixelFx::RoughPastels { texture: Texture::Loaded(_), .. }), "{parsed:?}");
+    // Without a stored texture, or with one that isn't, Loaded draws Canvas.
+    for p in [json!({"texture": "loaded"}), json!({"texture": "loaded", "textureImage": "not a texture"})] {
+        assert_eq!(fx("artistic.roughPastels", p), fx("artistic.roughPastels", json!({})));
+    }
+}
+
 /// The Texture filters' patterns lie in document space around the object's centre: the same at
 /// twice the resolution, and moving with the object.
 #[test]
@@ -1509,9 +1727,9 @@ fn distort_params_take_defaults_and_stay_in_range() {
     // Shifted content reaches past the bounds by the longest shift, and comes from as far.
     let b = Rect::new(0.0, 0.0, 100.0, 50.0);
     let glass = fx("distort.glass", json!({"distortion": 20}));
-    assert_eq!((glass.outset(b), glass.reach()), (10.0, Some(10.0)));
+    assert_eq!((glass.outset(b), glass.reach(1.0)), (10.0, Some(10.0)));
     let ripple = fx("distort.oceanRipple", json!({}));
-    assert!((ripple.outset(b) - 0.03 * 9.0 * 11.0).abs() < 1e-9 && ripple.reach() == Some(ripple.outset(b)));
+    assert!((ripple.outset(b) - 0.03 * 9.0 * 11.0).abs() < 1e-9 && ripple.reach(1.0) == Some(ripple.outset(b)));
     assert_eq!(fx("distort.diffuseGlow", json!({})).outset(b), 0.0);
 }
 
@@ -1574,6 +1792,14 @@ fn a_loaded_texture_is_its_gray_over_middle_gray() {
     assert!(texture("not base64!").is_none() && texture("aGVsbG8=").is_none(), "base64 of a PNG only");
 }
 
+/// A stored texture longer than the codec's default 2^18-pixel side still reads back.
+#[test]
+fn a_stored_texture_longer_than_the_codec_default_side_reads_back() {
+    let t = LoadedTexture::from_rgba(262_145, 1, &vec![128; 262_145 * 4]).and_then(|t| t.to_stored()).unwrap();
+    let loaded = texture(&t).unwrap();
+    assert_eq!(loaded.size(), (262_145, 1));
+}
+
 #[test]
 fn glass_bends_the_image_by_a_loaded_texture() {
     let (w, h) = (48, 40);
@@ -1621,7 +1847,7 @@ fn ocean_ripple_moves_content_no_farther_than_its_magnitude() {
     fx("distort.oceanRipple", json!({"rippleMagnitude": 0})).apply(&mut d, w, h, &space(w, h));
     assert_eq!(d, src, "no magnitude, no ripples");
     let f = fx("distort.oceanRipple", json!({"rippleSize": 6, "rippleMagnitude": 20}));
-    let most = f.reach().unwrap();
+    let most = f.reach(1.0).unwrap();
     let mut d = src.clone();
     f.apply(&mut d, w, h, &space(w, h));
     assert_ne!(d, src);
@@ -1765,19 +1991,19 @@ fn brush_strokes_outsets() {
     let reach = brushstrokes::stroke_reach;
     assert!((reach(20.0) - (0.75 * 20.0 + 1.5 / 15.0 * 20.0 + 1.0)).abs() < 1e-9);
     assert_eq!(fx("brushStrokes.accentedEdges", json!({})).outset(b), 0.0);
-    assert_eq!(fx("brushStrokes.accentedEdges", json!({})).reach(), Some(3.0 * (0.35 * 2.0 + 0.5) + 1.0));
+    assert_eq!(fx("brushStrokes.accentedEdges", json!({})).reach(1.0), Some(3.0 * (0.35 * 2.0 + 0.5) + 1.0));
     assert_eq!(fx("brushStrokes.angledStrokes", json!({})).outset(b), reach(15.0));
     assert_eq!(fx("brushStrokes.crosshatch", json!({})).outset(b), reach(9.0) + 0.9);
     assert_eq!(fx("brushStrokes.darkStrokes", json!({})).outset(b), reach(9.0));
     assert_eq!(fx("brushStrokes.inkOutlines", json!({"strokeLength": 50})).outset(b), reach(50.0));
     let spatter = fx("brushStrokes.spatter", json!({}));
-    assert_eq!((spatter.outset(b), spatter.reach()), (4.0, Some(4.0)));
+    assert_eq!((spatter.outset(b), spatter.reach(1.0)), (4.0, Some(4.0)));
     assert_eq!(fx("brushStrokes.spatter", json!({"sprayRadius": 0})).outset(b), 0.0);
     assert_eq!(fx("brushStrokes.sprayedStrokes", json!({})).outset(b), reach(12.0) + 0.3 * 7.0);
     assert_eq!(fx("brushStrokes.sumiE", json!({})).outset(b), 0.0);
     for id in brush_strokes() {
         let f = fx(id, json!({}));
-        assert!(f.reach().is_some_and(|r| r >= f.outset(b)), "{id}");
+        assert!(f.reach(1.0).is_some_and(|r| r >= f.outset(b)), "{id}");
     }
 }
 
@@ -1961,7 +2187,7 @@ fn spatter_scatters_content_no_farther_than_its_radius() {
     let src = image(w, h, |x, _| if x < 32 { grey(255) } else { [0; 4] });
     assert_eq!(run_fx(&src, w, h, "brushStrokes.spatter", json!({"sprayRadius": 0})), src, "no radius, no spatter");
     let f = fx("brushStrokes.spatter", json!({"sprayRadius": 15}));
-    let most = f.reach().unwrap();
+    let most = f.reach(1.0).unwrap();
     let d = run_fx(&src, w, h, "brushStrokes.spatter", json!({"sprayRadius": 15}));
     assert_ne!(d, src);
     let inside = |v: usize, n: usize| (v as f64 + 0.5).min(n as f64 - v as f64 - 0.5) > most + 1.0;
@@ -1990,7 +2216,7 @@ fn brush_strokes_look_no_farther_than_their_reach() {
         ("brushStrokes.sumiE", json!({"strokeWidth": 15})),
     ]);
     for (id, p) in cases {
-        let reach = fx(id, p.clone()).reach().unwrap();
+        let reach = fx(id, p.clone()).reach(1.0).unwrap();
         // Everything from `cut` on differs; the pixels left of 20 can't tell.
         let cut = 20 + reach.ceil() as usize + 1;
         assert!(cut < w, "{id}");
@@ -2047,7 +2273,7 @@ fn chalk_charcoal_params_take_defaults_and_stay_in_range() {
     assert!(doc.contains("chalkArea") && doc.contains("charcoalArea") && doc.contains("strokePressure"), "{doc}");
     let f = fx("sketch.chalkCharcoal", json!({"strokePressure": 5}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
-    assert!(f.reach().unwrap() > 0.0);
+    assert!(f.reach(1.0).unwrap() > 0.0);
 }
 
 #[test]
@@ -2108,7 +2334,7 @@ fn graphic_pen_params_take_defaults_and_stay_in_range() {
     assert!(STROKE_DIRECTIONS.iter().all(|(_, v)| doc.contains(&format!("\"{v}\""))), "{doc}");
     let f = fx("sketch.graphicPen", json!({"strokeLength": 15}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), brushstrokes::stroke_reach(15.0));
-    assert_eq!(f.reach(), Some(brushstrokes::stroke_reach(15.0).max(brushstrokes::TONE_REACH)));
+    assert_eq!(f.reach(1.0), Some(brushstrokes::stroke_reach(15.0).max(brushstrokes::TONE_REACH)));
     assert_eq!(
         fx("sketch.graphicPen", json!({"strokeLength": 99})),
         PixelFx::GraphicPen { length: 15.0, balance: 50.0, direction: StrokeDirection::RightDiagonal }
@@ -2148,7 +2374,7 @@ fn halftone_pattern_params_take_defaults_and_stay_in_range() {
     assert!(HALFTONE_TYPES.iter().all(|(_, v)| doc.contains(&format!("\"{v}\""))), "{doc}");
     let f = fx("sketch.halftonePattern", json!({"size": 12}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
-    assert_eq!(f.reach(), Some(0.0));
+    assert_eq!(f.reach(1.0), Some(0.0));
 }
 
 #[test]
@@ -2162,7 +2388,7 @@ fn note_paper_params_take_defaults_and_stay_in_range() {
     assert!(doc.contains("imageBalance") && doc.contains("graininess") && doc.contains("relief"), "{doc}");
     let f = fx("sketch.notePaper", json!({"relief": 12}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
-    assert_eq!(f.reach(), Some(0.0));
+    assert_eq!(f.reach(1.0), Some(0.0));
 }
 
 /// Note Paper embosses a horizontal gradient and graininess adds fibre.
@@ -2198,7 +2424,7 @@ fn water_paper_params_take_defaults_and_stay_in_range() {
     );
     let f = fx("sketch.waterPaper", json!({"fiberLength": 40}));
     assert!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)) > 0.0);
-    assert!(f.reach().unwrap_or(0.0) > 0.0);
+    assert!(f.reach(1.0).unwrap_or(0.0) > 0.0);
     let doc = crate::effect_info("sketch.waterPaper").unwrap().params;
     assert!(doc.contains("unverified"), "{doc}");
 }
@@ -2281,7 +2507,7 @@ fn plaster_params_take_defaults_and_stay_in_range() {
     let doc = crate::effect_info("sketch.plaster").unwrap().params;
     assert!(doc.contains("\"bottomRight\""), "{doc}");
     let f = fx("sketch.plaster", json!({"smoothness": 24}));
-    assert_eq!(f.reach(), Some(super::sketch::plaster_reach(15.0)));
+    assert_eq!(f.reach(1.0), Some(super::sketch::plaster_reach(15.0)));
 }
 
 /// Plaster changes the image and different light directions give different results.
@@ -2356,8 +2582,8 @@ fn chrome_params_take_defaults_and_stay_in_range() {
     assert!(doc.contains("detail") && doc.contains("smoothness"), "{doc}");
     let f = fx("sketch.chrome", json!({}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
-    assert_eq!(f.reach(), Some(sketch::chrome_reach(4.0)));
-    assert_eq!(fx("sketch.chrome", json!({"smoothness": 10})).reach(), Some(sketch::chrome_reach(10.0)));
+    assert_eq!(f.reach(1.0), Some(sketch::chrome_reach(4.0)));
+    assert_eq!(fx("sketch.chrome", json!({"smoothness": 10})).reach(1.0), Some(sketch::chrome_reach(10.0)));
 }
 
 /// Chrome redraws in greyscale, keeps coverage, and more detail changes the pattern.
@@ -2389,7 +2615,7 @@ fn reticulation_params_take_defaults_and_stay_in_range() {
     );
     let f = fx("sketch.reticulation", json!({}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
-    assert_eq!(f.reach(), Some(0.0));
+    assert_eq!(f.reach(1.0), Some(0.0));
 }
 
 #[test]
@@ -2431,7 +2657,7 @@ fn torn_edges_params_take_defaults_and_stay_in_range() {
     for junk in [json!({"imageBalance": "x"}), json!({"smoothness": null})] {
         assert_eq!(fx("sketch.tornEdges", junk), fx("sketch.tornEdges", json!({})));
     }
-    assert_eq!(fx("sketch.tornEdges", json!({})).reach(), None);
+    assert_eq!(fx("sketch.tornEdges", json!({})).reach(1.0), None);
 }
 
 #[test]
@@ -2496,7 +2722,7 @@ fn artistic_params_take_defaults_and_stay_in_range() {
         fx("artistic.coloredPencil", json!({"pencilWidth": 0, "strokePressure": 200, "paperBrightness": -5})),
         PixelFx::ColoredPencil { width: 1.0, pressure: 15.0, paper: 0.0 }
     );
-    assert_eq!(fx("artistic.coloredPencil", json!({})).reach(), Some(artistic::colored_pencil_reach(5.0)));
+    assert_eq!(fx("artistic.coloredPencil", json!({})).reach(1.0), Some(artistic::colored_pencil_reach(5.0)));
     assert_eq!(fx("artistic.cutout", json!({})), PixelFx::Cutout { levels: 4.0, simplicity: 4.0, fidelity: 2.0 });
     assert_eq!(
         fx("artistic.cutout", json!({"levels": 1e308, "edgeSimplicity": -5, "edgeFidelity": "NaN"})),
@@ -2860,7 +3086,7 @@ fn dry_brush_repaints_and_preserves_coverage() {
     let before = clear.clone();
     fx("artistic.dryBrush", json!({})).apply(&mut clear, w, h, &space(w, h));
     assert_eq!(clear, before);
-    let reach = fx("artistic.dryBrush", json!({"brushSize": 10, "brushDetail": 1})).reach();
+    let reach = fx("artistic.dryBrush", json!({"brushSize": 10, "brushDetail": 1})).reach(1.0);
     assert!(reach.is_some_and(|r| r > 0.0));
 }
 

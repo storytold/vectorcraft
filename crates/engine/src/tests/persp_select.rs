@@ -229,6 +229,79 @@ fn diagonal_shift_snap_lands_an_edge_on_a_gridline() {
 }
 
 #[test]
+fn snap_moves_objects_at_different_depths_by_one_plane_offset() {
+    let (mut s, _) = persp_session();
+    let rect = |s: &mut Session, x: f64| {
+        NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 380, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap())
+    };
+    let near = rect(&mut s, 240.0);
+    s.execute("perspective.attach", &json!({"ids": [near.0], "plane": "left"})).unwrap();
+    s.execute("perspective.plane.move", &json!({"plane": "left", "offset": 50})).unwrap();
+    let far = rect(&mut s, 150.0);
+    s.execute("perspective.attach", &json!({"ids": [far.0], "plane": "left"})).unwrap();
+    s.execute("perspective.plane.move", &json!({"plane": "left", "offset": 0})).unwrap();
+    assert_eq!(attached(&s, near), Some((Plane::Left, 0.0)));
+    assert_eq!(attached(&s, far), Some((Plane::Left, 50.0)));
+    s.execute("perspective.grid.snap", &json!({"on": true})).unwrap();
+    let g = grid(&s);
+    let (near_before, far_before) = (plane_pts(&s, near, Plane::Left, 0.0), plane_pts(&s, far, Plane::Left, 50.0));
+    let b = bounds_of(&near_before).union(bounds_of(&far_before));
+    // A move that ends 0.3 pt past a gridline crossing on the near object's plane.
+    let past = |v: f64| (v / g.cell).ceil() * g.cell + 0.3 - v;
+    let start = bounds_of(&near_before).center();
+    let h = g.homography_at(Plane::Left, 0.0).unwrap();
+    let from = h.apply(start).unwrap();
+    let to = h.apply(start + Vec2::new(past(b.x0), past(b.y0))).unwrap();
+    s.execute("perspective.move", &json!({"ids": [near.0, far.0], "from": [from.x, from.y], "to": [to.x, to.y]})).unwrap();
+    let near_delta = plane_pts(&s, near, Plane::Left, 0.0)[0] - near_before[0];
+    let far_delta = plane_pts(&s, far, Plane::Left, 50.0)[0] - far_before[0];
+    assert!((near_delta - far_delta).hypot() < 1e-6, "near {near_delta:?}, far {far_delta:?}");
+    let on_line = |v: f64| ((v / g.cell).round() * g.cell - v).abs() < 1e-6;
+    let moved = b + near_delta;
+    assert!(on_line(moved.x0) || on_line(moved.x1), "{moved:?}");
+    assert!(on_line(moved.y0) || on_line(moved.y1), "{moved:?}");
+}
+
+/// The anchors of `flat` and `far` after a snapped move of both on the left plane, where `flat`
+/// starts flat (attached by the move, or first with `attach_first`) and `far` sits 50 pt deeper.
+fn move_with_a_flat_first_object(attach_first: bool, constrain: bool) -> Vec<Point> {
+    let (mut s, _) = persp_session();
+    let rect = |s: &mut Session, x: f64| {
+        NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 380, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap())
+    };
+    s.execute("perspective.plane.move", &json!({"plane": "left", "offset": 50})).unwrap();
+    let far = rect(&mut s, 150.0);
+    s.execute("perspective.attach", &json!({"ids": [far.0], "plane": "left"})).unwrap();
+    s.execute("perspective.plane.move", &json!({"plane": "left", "offset": 0})).unwrap();
+    let flat = rect(&mut s, 240.0);
+    if attach_first {
+        s.execute("perspective.attach", &json!({"ids": [flat.0], "plane": "left"})).unwrap();
+    }
+    s.execute("perspective.grid.snap", &json!({"on": true})).unwrap();
+    let h = grid(&s).homography_at(Plane::Left, 0.0).unwrap();
+    let (from, to) = (h.apply(Point::new(100.0, 100.0)).unwrap(), h.apply(Point::new(137.3, 121.7)).unwrap());
+    s.execute(
+        "perspective.move",
+        &json!({"ids": [flat.0, far.0], "plane": "left", "from": [from.x, from.y], "to": [to.x, to.y], "constrain": constrain}),
+    )
+    .unwrap();
+    assert_eq!(attached(&s, flat).map(|a| a.0), Some(Plane::Left));
+    let doc = &s.doc().unwrap().doc;
+    [flat, far].iter().flat_map(|id| doc.node(*id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect::<Vec<_>>()).collect()
+}
+
+#[test]
+fn snap_reads_a_flat_first_object_as_attached_by_the_move() {
+    for constrain in [false, true] {
+        let (moved, attached_first) = (move_with_a_flat_first_object(false, constrain), move_with_a_flat_first_object(true, constrain));
+        assert_eq!(moved.len(), attached_first.len());
+        for (a, b) in moved.iter().zip(&attached_first) {
+            assert!(a.distance(*b) < 1e-6, "constrain {constrain}: {moved:?} vs {attached_first:?}");
+        }
+    }
+}
+
+#[test]
 fn constrained_move_uses_each_objects_plane() {
     let (mut s, right) = persp_session();
     let left_result = s.execute("shape.rectangle", &json!({"x": 240, "y": 380, "width": 60, "height": 60})).unwrap();
@@ -488,6 +561,41 @@ fn transform_again_repeats_a_perspective_scale_and_copies() {
     assert!(s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 0, 0], "depth": f64::MAX})).is_err());
 }
 
+/// Snap to Grid (on by default) leaves the arrow keys' step alone: art whose edges are on
+/// gridlines moves by the step (a tenth of it with Ctrl/Cmd) in one undo step each, instead of
+/// being pulled back onto the gridlines and not moving at all.
+#[test]
+fn arrow_keys_nudge_in_perspective_by_the_step_with_snap_to_grid() {
+    let (mut s, id) = persp_session();
+    s.execute("perspective.grid.snap", &json!({"on": true})).unwrap();
+    // A move that ends 0.3 pt past a gridline crossing snaps the corner onto it.
+    let g = grid(&s);
+    let b = bounds_of(&plane_pts(&s, id, Plane::Right, 0.0));
+    let past = |v: f64| (v / g.cell).ceil() * g.cell + 0.3 - v;
+    let (c, dv) = (b.center(), Vec2::new(past(b.x0), past(b.y0)));
+    let (from, to) = (g.to_page(Plane::Right, c).unwrap(), g.to_page(Plane::Right, c + dv).unwrap());
+    s.execute("perspective.move", &json!({"from": [from.x, from.y], "to": [to.x, to.y]})).unwrap();
+    let on_grid = bounds_of(&plane_pts(&s, id, Plane::Right, 0.0));
+    assert!((on_grid.x0 / g.cell - (on_grid.x0 / g.cell).round()).abs() < 1e-6, "{on_grid:?}");
+    // The page step measured at the centre of the selection, as `perspective.nudge` measures it.
+    let page_step = |s: &Session, before: &[Point]| {
+        let after = plane_pts(s, id, Plane::Right, 0.0);
+        let h = grid(s).homography(Plane::Right).unwrap();
+        let c = bounds_of(before).center();
+        h.apply(c + (after[0] - before[0])).unwrap() - h.apply(c).unwrap()
+    };
+    let v = ViewInfo::default();
+    s.select_tool("perspectiveSelection", v).unwrap();
+    let k = s.prefs.keyboard_increment;
+    for (mods, step) in [(Mods::default(), k), (Mods { cmd: true, ..Default::default() }, k / 10.0)] {
+        let (before, n) = (plane_pts(&s, id, Plane::Right, 0.0), undo_len(&s));
+        s.tool_key(ToolKey::Right, mods, v).unwrap();
+        assert_eq!(undo_len(&s), n + 1, "{mods:?}");
+        let d = page_step(&s, &before);
+        assert!((d - Vec2::new(step, 0.0)).hypot() < 1e-6, "{mods:?} {d:?}");
+    }
+}
+
 #[test]
 fn arrow_keys_nudge_in_perspective() {
     let (mut s, id) = persp_session();
@@ -508,6 +616,13 @@ fn arrow_keys_nudge_in_perspective() {
     let c = bounds_of(&before).center();
     let step = h.apply(c + d).unwrap() - h.apply(c).unwrap();
     assert!((step - Vec2::new(s.prefs.keyboard_increment, 0.0)).hypot() < 1e-6, "{step:?}");
+    // Ctrl/Cmd takes a tenth of a step.
+    let before = plane_pts(&s, id, Plane::Right, 0.0);
+    s.tool_key(ToolKey::Right, Mods { cmd: true, ..Default::default() }, v).unwrap();
+    let after = plane_pts(&s, id, Plane::Right, 0.0);
+    let c = bounds_of(&before).center();
+    let step = h.apply(c + (after[0] - before[0])).unwrap() - h.apply(c).unwrap();
+    assert!((step - Vec2::new(s.prefs.keyboard_increment / 10.0, 0.0)).hypot() < 1e-6, "{step:?}");
     // Alt copies; Shift takes ten steps.
     s.tool_key(ToolKey::Left, Mods { alt: true, shift: true, ..Default::default() }, v).unwrap();
     let copy = *s.doc().unwrap().selection.objects.first().unwrap();

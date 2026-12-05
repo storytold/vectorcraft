@@ -39,6 +39,15 @@ pub fn segments(els: &[PathEl]) -> Vec<PathSeg> {
     kurbo::segments(els.iter().copied()).collect()
 }
 
+/// Whether `s` has length: a segment all of whose points coincide has none, and no direction.
+pub fn has_length(s: &PathSeg) -> bool {
+    match s {
+        PathSeg::Line(l) => l.p1 != l.p0,
+        PathSeg::Quad(q) => q.p1 != q.p0 || q.p2 != q.p0,
+        PathSeg::Cubic(c) => c.p1 != c.p0 || c.p2 != c.p0 || c.p3 != c.p0,
+    }
+}
+
 /// Unit tangent of `s` at `t`, robust at ends where control points coincide with the end point.
 pub fn tangent(s: &PathSeg, t: f64) -> Vec2 {
     let d = match s {
@@ -96,5 +105,16 @@ mod tests {
         assert_eq!(tangent(&c[0], 0.0), Vec2::new(1.0, 0.0));
         assert_eq!(tangent(&c[0], 1.0), Vec2::new(0.0, 1.0));
         assert_eq!(unit(Vec2::ZERO), Vec2::new(1.0, 0.0));
+    }
+
+    /// A quadratic whose three points coincide has no length; one whose middle point lies off its
+    /// coinciding ends has length.
+    #[test]
+    fn a_quad_has_length_unless_its_points_coincide() {
+        use kurbo::{Point, QuadBez};
+        let (p, q) = (Point::new(3.0, 4.0), Point::new(9.0, -2.0));
+        assert!(!has_length(&PathSeg::Quad(QuadBez::new(p, p, p))));
+        assert!(has_length(&PathSeg::Quad(QuadBez::new(p, q, p))));
+        assert!(has_length(&PathSeg::Quad(QuadBez::new(p, p, q))));
     }
 }

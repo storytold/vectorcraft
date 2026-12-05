@@ -15,23 +15,23 @@ pub(crate) struct Rest {
 /// The planar graph of `shapes` (in the sweep's frame) with its faces walked: what [`build`] makes
 /// Live Paint faces and edges from, and what [`Map::merge`] merges faces in.
 pub(crate) struct Map {
-    edges: Vec<Edge>,
+    pub(super) edges: Vec<Edge>,
     around: Vec<Vec<usize>>,
     slot_of: Vec<usize>,
     /// Bounded faces: their cycle of half-edges, path and area; and, by their bounds, which can
     /// hold a point, so finding the face around one tests only those.
-    faces: Vec<(Vec<usize>, BezPath, f64)>,
+    pub(super) faces: Vec<(Vec<usize>, BezPath, f64)>,
     face_index: RectIndex<usize>,
     /// Bounded faces left out as slivers ([`is_sliver`]): their cycle of half-edges and the inputs
     /// whose fill covers them (none for a gap, such as a thin cutout).
     pub(super) slivers: Vec<(Vec<usize>, Vec<usize>)>,
     /// Outer boundaries of connected pieces, and the face each one is a hole in.
-    holes: Vec<(Vec<usize>, BezPath)>,
-    face_holes: Vec<Vec<usize>>,
-    tidy: Tidy,
+    pub(super) holes: Vec<(Vec<usize>, BezPath)>,
+    pub(super) face_holes: Vec<Vec<usize>>,
+    pub(super) tidy: Tidy,
     /// The inputs' anchors (sorted by x) and how close results snap back onto them.
-    anchors: Vec<Point>,
-    snap: f64,
+    pub(super) anchors: Vec<Point>,
+    pub(super) snap: f64,
 }
 
 /// With `cover`, also finds which inputs cover each sliver, which only [`Map::merge`] reads;
@@ -41,7 +41,19 @@ pub(crate) fn map(shapes: &[Shape], cover: bool) -> Option<Map> {
 }
 
 /// [`map`] whose faces and pieces are refit to `precision`, and whose slivers thinner than it are dropped.
-fn map_with(shapes: &[Shape], cover: bool, precision: f64) -> Option<Map> {
+pub(super) fn map_with(shapes: &[Shape], cover: bool, precision: f64) -> Option<Map> {
+    map_within(shapes, cover, precision, usize::MAX).ok().flatten()
+}
+
+/// [`map_with`], or [`TooManyPieces`] when the sweep cuts the paths into more than `max_edges` pieces
+/// or the inputs exceed the sweep's work budget.
+pub(super) fn map_within(shapes: &[Shape], cover: bool, precision: f64, max_edges: usize) -> Result<Option<Map>, TooManyPieces> {
+    let mut capped = false;
+    let map = map_capped(shapes, cover, precision, max_edges, &mut capped);
+    if capped { Err(TooManyPieces) } else { Ok(map) }
+}
+
+fn map_capped(shapes: &[Shape], cover: bool, precision: f64, max_edges: usize, capped: &mut bool) -> Option<Map> {
     let mut inputs: Vec<(BezPath, usize)> = Vec::new();
     for (i, s) in shapes.iter().enumerate() {
         let mut bp = BezPath::new();
@@ -66,10 +78,11 @@ fn map_with(shapes: &[Shape], cover: bool, precision: f64) -> Option<Map> {
     snap_horizontals(&mut inputs.iter_mut().map(|p| &mut p.0).collect::<Vec<_>>(), eps);
     // Counted on the snapped geometry, which is what the sweep sees: snapping can bring boxes into contact.
     if !crate::budget::sweep_fits(inputs.iter().map(|p| &p.0)) {
+        *capped = true;
         return None;
     }
     let tidy = Tidy::keeping(precision, inputs.iter().map(|p| &p.0));
-    let (points, edges) = sweep_graph(&inputs, eps, precision)?;
+    let (points, edges) = sweep_graph(&inputs, eps, precision, max_edges, capped)?;
     let nv = points.len();
 
     // Half-edges leaving each vertex, sorted by direction; walking a face, the next half-edge is
@@ -188,11 +201,18 @@ fn map_with(shapes: &[Shape], cover: bool, precision: f64) -> Option<Map> {
     Some(Map { edges, around, slot_of, faces, face_index, slivers, holes, face_holes, tidy, anchors, snap })
 }
 
-fn sweep_graph(inputs: &[(BezPath, usize)], eps: f64, precision: f64) -> Option<(Vec<Point>, Vec<Edge>)> {
+fn sweep_graph(inputs: &[(BezPath, usize)], eps: f64, precision: f64, max_edges: usize, capped: &mut bool) -> Option<(Vec<Point>, Vec<Edge>)> {
     // The sweep can panic on rare near-degenerate input; that must never take the app down.
     let sweep =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Topology::<Crossings>::from_paths(inputs.iter().map(|(p, i)| (p, *i)), eps)));
     let top = sweep.ok()?.ok()?;
+    // What is built from here on takes time and memory in proportion to the pieces the sweep cut
+    // the paths into, and paths that cross many times are cut into far more pieces than they have
+    // segments.
+    if top.segment_indices().nth(max_edges).is_some() {
+        *capped = true;
+        return None;
+    }
     // The planar graph: vertices are the sweep's points, edges its segments. Points closer than
     // the sweep's tolerance are one vertex (it can put a corner that lies on another path's edge
     // a rounding error away from where it cuts that edge).
@@ -299,11 +319,17 @@ fn sweep_graph(inputs: &[(BezPath, usize)], eps: f64, precision: f64) -> Option<
         if ends[0] == ends[1] {
             continue;
         }
+        // Source attribution belongs to the sweep piece: pinning its endpoints can move the
+        // middle off the original outlines even though it still separates the same faces.
+        let mut sources = mid(&segs).map(|m| outlines.sources_at(m)).unwrap_or_default();
         // Every edge at a vertex starts or ends exactly on it, so faces meeting there share its
         // coordinates: merging them (a union) then cancels their common edge, which it can't when
         // each face carries its own rounding of the corner (#893).
+        let pinned = [segs.first().map_or(kurbo::Vec2::ZERO, |s| p0 - s.c.p0), segs.last().map_or(kurbo::Vec2::ZERO, |s| p1 - s.c.p3)];
         pin_ends(&mut segs, p0, p1);
-        let sources = mid(&segs).map(|m| outlines.sources_at(m)).unwrap_or_default();
+        if sources.is_empty() {
+            sources = mid(&segs).map(|m| outlines.sources_at(m)).unwrap_or_default();
+        }
         let Some(&source) = sources.last() else { continue };
         // Coincident pieces the sweep left apart are one edge (the front-most input's), lying on
         // the inputs of both.
@@ -325,7 +351,7 @@ fn sweep_graph(inputs: &[(BezPath, usize)], eps: f64, precision: f64) -> Option<
             continue;
         }
         between.entry(key).or_default().push(edges.len());
-        edges.push(Edge { segs, ends, source, sources });
+        edges.push(Edge { segs, ends, source, sources, pinned });
     }
     Some((points, edges))
 }
@@ -418,11 +444,19 @@ impl Map {
 }
 
 /// Faces and edges of `shapes`, and the pieces of the open paths (those with no closed subpath)
-/// that lie under the outline of a closed path in front of them, whose edges are that closed
-/// path's.
-pub(super) fn build(shapes: &[Shape], precision: f64) -> Option<(Vec<Region>, Vec<Shape>, Vec<Shape>)> {
-    let m = map_with(shapes, false, precision)?;
-    let Map { edges, around, faces, holes, face_holes, tidy, anchors, snap, .. } = &m;
+/// that lie under another path in front of them, whose edges are that path's: under a closed
+/// path's outline, or along an open path in front.
+/// This returns [`TooManyPieces`] when the sweep cuts the paths into more than
+/// [`SHAPE_BUILDER_MAX_MAP_EDGES`] pieces or the inputs exceed the sweep's work budget.
+pub(super) fn build(shapes: &[Shape], precision: f64) -> Result<Option<Built>, TooManyPieces> {
+    Ok(map_within(shapes, false, precision, SHAPE_BUILDER_MAX_MAP_EDGES)?.and_then(|m| build_from(&m, shapes, precision)))
+}
+
+/// Faces, edges and the open paths' pieces under another path, as [`build`] gives them.
+pub(super) type Built = (Vec<Region>, Vec<Shape>, Vec<Shape>);
+
+fn build_from(m: &Map, shapes: &[Shape], precision: f64) -> Option<Built> {
+    let Map { edges, around, faces, holes, face_holes, tidy, anchors, snap, .. } = m;
     let snap = *snap;
     let fills: Vec<Fill> = shapes.iter().map(Fill::new).collect();
     let subpath = |cycle: &[usize]| {
@@ -456,61 +490,65 @@ pub(super) fn build(shapes: &[Shape], precision: f64) -> Option<(Vec<Region>, Ve
             })
             .collect()
     };
-    let edge_shapes = to_shapes(chains_by(edges, around, |e| Some(e.source)));
     let is_line = |i: usize| shapes.get(i).is_some_and(|s| !s.path.subpaths.iter().any(|sp| sp.closed));
-    let under = to_shapes(chains_by(edges, around, |e| if is_line(e.source) { None } else { e.sources.iter().rev().copied().find(|&i| is_line(i)) }));
+    // An edge is the front-most input's. Every other open path along it has a piece there too.
+    let edge_shapes = to_shapes(chains_by(edges, around, |e| vec![e.source]));
+    let under = to_shapes(chains_by(edges, around, |e| e.sources.iter().rev().copied().filter(|&i| i != e.source && is_line(i)).collect()));
     Some((regions, edge_shapes, under))
 }
 
-/// The edges that `key` gives an input, joined into chains through the vertices where only two
-/// edges of the same input meet, each with that input. A chain is closed when it comes back round
-/// to where it started.
-fn chains_by(edges: &[Edge], around: &[Vec<usize>], key: impl Fn(&Edge) -> Option<usize>) -> Vec<(Vec<Seg>, bool, usize)> {
-    let keys: Vec<Option<usize>> = edges.iter().map(&key).collect();
-    let key_of = |h: usize| keys.get(h / 2).copied().flatten();
-    let passes = |v: usize| -> Option<(usize, usize)> {
+/// The edges that `keys` gives each input, joined into chains through the vertices where only two
+/// edges of the same input meet, each with that input. An edge that several inputs share is in a
+/// chain for each of them. A chain is closed when it comes back round to where it started.
+fn chains_by(edges: &[Edge], around: &[Vec<usize>], keys: impl Fn(&Edge) -> Vec<usize>) -> Vec<(Vec<Seg>, bool, usize)> {
+    let keys: Vec<Vec<usize>> = edges.iter().map(&keys).collect();
+    // Where input `k` is among the inputs half-edge `h` gives.
+    let slot = |h: usize, k: usize| keys.get(h / 2).and_then(|ks| ks.iter().position(|&x| x == k));
+    let passes = |v: usize, k: usize| -> Option<(usize, usize)> {
         let list = around.get(v)?;
         let (&a, &b) = (list.first()?, list.get(1)?);
-        (list.len() == 2 && key_of(a).is_some() && key_of(a) == key_of(b)).then_some((a, b))
+        (list.len() == 2 && slot(a, k).is_some() && slot(b, k).is_some()).then_some((a, b))
     };
-    // Edges with no input to give are never walked.
-    let mut used: Vec<bool> = keys.iter().map(Option::is_none).collect();
+    // Each edge's inputs, and whether its chain for each has been walked.
+    let mut used: Vec<Vec<bool>> = keys.iter().map(|ks| vec![false; ks.len()]).collect();
     let mut chains: Vec<(Vec<Seg>, bool, usize)> = Vec::new();
-    // A chain from half-edge `h0` up to the next vertex where it doesn't pass straight through.
-    let walk = |h0: usize, used: &mut Vec<bool>| -> Option<(Vec<Seg>, bool, usize)> {
-        let source = key_of(h0)?;
+    // A chain of input `k` from half-edge `h0` up to the next vertex where it doesn't pass straight through.
+    let walk = |h0: usize, k: usize, used: &mut Vec<Vec<bool>>| -> Option<(Vec<Seg>, bool, usize)> {
         let mut segs = Vec::new();
         let mut h = h0;
         loop {
-            let u = used.get_mut(h / 2)?;
+            let u = used.get_mut(h / 2)?.get_mut(slot(h, k)?)?;
             if *u {
-                return Some((segs, true, source));
+                return Some((segs, true, k));
             }
             *u = true;
             segs.extend(half_segs(edges, h));
             let v = origin(edges, twin(h))?;
-            let Some((a, b)) = passes(v) else { return Some((segs, origin(edges, h0) == Some(v), source)) };
+            let Some((a, b)) = passes(v, k) else { return Some((segs, origin(edges, h0) == Some(v), k)) };
             h = if a == twin(h) { b } else { a };
         }
     };
+    let unwalked = |used: &[Vec<bool>], h: usize, k: usize| slot(h, k).is_some_and(|s| used.get(h / 2).and_then(|u| u.get(s)) == Some(&false));
     for v in 0..around.len() {
-        if passes(v).is_some() {
-            continue;
-        }
         for &h in around.get(v).map(Vec::as_slice).unwrap_or_default() {
-            if !used.get(h / 2).copied().unwrap_or(true)
-                && let Some(c) = walk(h, &mut used)
-            {
-                chains.push(c);
+            for &k in keys.get(h / 2).map(Vec::as_slice).unwrap_or_default() {
+                if passes(v, k).is_none()
+                    && unwalked(&used, h, k)
+                    && let Some(c) = walk(h, k, &mut used)
+                {
+                    chains.push(c);
+                }
             }
         }
     }
     // What's left are closed loops with no junction on them.
     for e in 0..edges.len() {
-        if !used.get(e).copied().unwrap_or(true)
-            && let Some(c) = walk(2 * e, &mut used)
-        {
-            chains.push(c);
+        for &k in keys.get(e).map(Vec::as_slice).unwrap_or_default() {
+            if unwalked(&used, 2 * e, k)
+                && let Some(c) = walk(2 * e, k, &mut used)
+            {
+                chains.push(c);
+            }
         }
     }
     chains

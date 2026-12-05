@@ -123,7 +123,8 @@ fn transform_again_after_a_handle_drag_resizes_the_type_area_again() {
     assert!(near(r.origin(), Point::ZERO) && (r.width() - 640.0 / 3.0).abs() < 1e-6 && (r.height() - 250.0).abs() < 1e-6, "{r:?}");
     let t = text(&s, id);
     assert_eq!(t.xf, Affine::translate((40.0, 40.0)), "the type isn't scaled");
-    assert!(t.runs.iter().all(|r| r.style.size == 12.0));
+    assert_eq!(t.plain_text(), STORY);
+    assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.size == 12.0), "{:?}", t.runs);
 }
 
 #[test]
@@ -507,4 +508,26 @@ fn area_type_options_set_the_text_flow() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!((text(&s, id).area.flow, second(&s)), (TextFlow::Columns, (0.0, 160.0)));
     assert!(cmd::find_command("text.areaOptions").unwrap().params.contains("flow?: columns|rows"));
+}
+
+/// #3759: options that change nothing (the vertical alignment already set, or
+/// `fitMinPercent` alone on a frame without Shrink Text) add no undo step and keep redo; a size
+/// change with them still applies.
+#[test]
+fn unchanged_area_type_options_add_no_undo_step() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 200.0, 300.0, "Short story");
+    sel(&mut s, &[id]);
+    s.execute("text.areaOptions", &json!({"verticalAlign": "bottom"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("text.areaOptions", &json!({"verticalAlign": "center"})).unwrap();
+    let n = undo_len(&s);
+    let before = text(&s, id);
+    s.execute("text.areaOptions", &json!({"verticalAlign": "center"})).unwrap();
+    s.execute("text.areaOptions", &json!({"fitMinPercent": 40})).unwrap();
+    assert_eq!(undo_len(&s), n, "no step for options already set");
+    assert_eq!(text(&s, id), before);
+    // A real change still counts, and a new width with an unchanged option too.
+    s.execute("text.areaOptions", &json!({"verticalAlign": "center", "width": 180})).unwrap();
+    assert_eq!(undo_len(&s), n + 1);
 }

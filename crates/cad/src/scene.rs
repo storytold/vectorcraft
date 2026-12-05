@@ -1,10 +1,11 @@
 //! The document walk: each visible object becomes DXF entities on its layer's DXF layer, in paint
-//! order. Fills are their outlines then solid hatches (the outlines alone in R12), strokes
-//! polylines and cubic splines with a lineweight and dashes, or filled outlines where the look
-//! needs them.
+//! order. Fills are their outlines then solid hatches (the outlines alone in R12 or with
+//! hatches left out), placed images are linked image files unless left out, strokes
+//! polylines (with bulges for circular arcs) and cubic splines with a lineweight and dashes, or
+//! filled outlines where the look needs them. With [`DxfOptions::group_blocks`] each group is a
+//! block, placed by an INSERT.
 
 use std::collections::HashMap;
-use std::io::Cursor;
 
 use kurbo::PathEl;
 use vectorcraft_color::Paint;
@@ -13,8 +14,10 @@ use vectorcraft_effects::stroke;
 use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 
 use crate::aci::nearest_aci;
-use crate::writer::{Codes, Drawing, EntityStyle, Handle, ImageDef, Layer, LineType, fixed};
 use crate::{CAP_HEIGHT, ColorDepth, DxfImage, DxfOptions, DxfOutput, MAX_NEST, Preserve, RasterFormat};
+// Block and the INSERT writer come from craft-libs#5381 once it merges; see `blocks_compat`.
+use crate::blocks_compat::Block;
+use craft_dxf::drawing::{Codes, Drawing, EntityStyle, Handle, ImageDef, Layer, LineType, STANDARD_STYLE, fixed};
 
 /// Curves are flattened to within this distance (points) where DXF needs straight segments
 /// (hatch boundaries, R12 polylines).
@@ -28,10 +31,13 @@ const NO_TRUE_COLOR: &str = "true colour needs DXF 2004 or later: colours are wr
 const NO_TRANSPARENCY: &str = "transparency needs DXF 2004 or later: transparent objects are written opaque";
 const NO_FILLS: &str = "DXF R12 has no fills: filled areas are written as their outlines";
 const NO_IMAGES: &str = "DXF R12 has no images: placed images are left out";
+const IMAGES_OFF: &str = "placed images are left out (Include Placed Images is off)";
+const HATCHES_OFF: &str = "fill hatches are left out: filled areas are written as their outlines (Include Fill Hatches is off)";
 const WIDE_LINES: &str =
     "lines wider than 2.11 mm (the widest lineweight) are written at 2.11 mm: Alter Paths for Appearance writes their true width";
 const STROKE_EXTRAS: &str = "stroke alignment, width profiles, arrowheads and brushes are left out (Maximize Editability writes strokes as lines)";
 const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
+const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Distort are written as the nearest parallelogram";
 const TYPE_ITEMS: &str = "fills and strokes added to whole type objects are left out of text entities (outline the text to keep them)";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
@@ -66,6 +72,8 @@ struct CircularSub {
     centre: Point,
     radius: f64,
     samples: Vec<Point>,
+    /// The signed angle (radians) the curve turns through about `centre` in document space.
+    turn: f64,
 }
 
 fn cubic_point(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
@@ -122,7 +130,12 @@ fn circular_subpath(sub: &Sub) -> Option<CircularSub> {
     if !centre.x.is_finite() || !centre.y.is_finite() || !radius.is_finite() || radius <= 1e-9 {
         return None;
     }
-    let tolerance = (radius * 5e-4).max(1e-6);
+    // The tolerance is a fraction of the smaller of the radius and the curve's extent, so the large
+    // radius of a shallow curve does not loosen it.
+    let (lo, hi) = samples
+        .iter()
+        .fold((samples[0], samples[0]), |(lo, hi), p| (Point::new(lo.x.min(p.x), lo.y.min(p.y)), Point::new(hi.x.max(p.x), hi.y.max(p.y))));
+    let tolerance = (radius.min(lo.distance(hi)) * 5e-4).max(1e-6);
     if samples.iter().any(|p| (centre.distance(*p) - radius).abs() > tolerance) {
         return None;
     }
@@ -181,7 +194,76 @@ fn circular_subpath(sub: &Sub) -> Option<CircularSub> {
     } else if total_turn.abs() < 1e-6 || total_turn.abs() >= std::f64::consts::TAU - 1e-3 {
         return None;
     }
-    Some(CircularSub { centre, radius, samples })
+    Some(CircularSub { centre, radius, samples, turn: total_turn })
+}
+
+/// The points of the circle about `centre` of `radius` furthest left, right, up and down that lie on
+/// its arc from `from` through `turn` radians, for the drawing extents.
+fn arc_extrema(centre: Point, radius: f64, from: Point, turn: f64) -> Vec<Point> {
+    let start = (from.y - centre.y).atan2(from.x - centre.x);
+    (0..4)
+        .map(|k| f64::from(k) * std::f64::consts::FRAC_PI_2)
+        .filter(|a| ((a - start) * turn.signum()).rem_euclid(std::f64::consts::TAU) <= turn.abs())
+        .map(|a| Point::new(centre.x + radius * a.cos(), centre.y + radius * a.sin()))
+        .collect()
+}
+
+/// The most cubics one bulge arc is fitted to; the cubics after them start the next arc.
+const MAX_ARC_RUN: usize = 64;
+
+/// A subpath of straight segments and circular arcs as polyline vertices, in document space.
+struct BulgedSub {
+    /// The anchors, without a closed subpath's repeated start.
+    pts: Vec<Point>,
+    /// For each anchor, the angle (radians, document space) the segment that starts there turns
+    /// through: 0 for a straight segment.
+    turns: Vec<f64>,
+    /// The arcs' extreme points ([`arc_extrema`]), for the drawing extents.
+    extrema: Vec<Point>,
+}
+
+/// Fit a subpath with curves to straight segments and circular arcs: each run of cubics on one
+/// circle, turning one way and less than a whole turn, becomes one arc ([`circular_subpath`]'s
+/// tolerance). `None` when the subpath has no curves or a curve that is not a circular arc.
+fn bulged_subpath(sub: &Sub) -> Option<BulgedSub> {
+    if !sub.segs.iter().any(|s| matches!(s, Seg::Cubic(..))) {
+        return None;
+    }
+    let mut pts = vec![sub.start];
+    let mut turns = vec![];
+    let mut extrema = vec![];
+    let mut from = sub.start;
+    let mut i = 0;
+    while let Some(seg) = sub.segs.get(i) {
+        if let Seg::Line(p) = *seg {
+            turns.push(0.0);
+            pts.push(p);
+            from = p;
+            i += 1;
+            continue;
+        }
+        let mut best = None;
+        let mut j = i;
+        while j < sub.segs.len() && j - i < MAX_ARC_RUN && matches!(sub.segs[j], Seg::Cubic(..)) {
+            let run = Sub { start: from, segs: sub.segs[i..=j].to_vec(), closed: false };
+            let Some(arc) = circular_subpath(&run) else { break };
+            best = Some((j, arc));
+            j += 1;
+        }
+        let (j, arc) = best?;
+        turns.push(arc.turn);
+        extrema.extend(arc_extrema(arc.centre, arc.radius, from, arc.turn));
+        from = sub.segs[j].end();
+        pts.push(from);
+        i = j + 1;
+    }
+    if sub.closed && pts.last().is_some_and(|p| p.distance(sub.start) <= 1e-9) {
+        pts.pop();
+    } else {
+        // The segment from the last anchor: the straight closing edge, or none for an open subpath.
+        turns.push(0.0);
+    }
+    (pts.len() >= 2).then_some(BulgedSub { pts, turns, extrema })
 }
 
 /// A closed subpath that is the four-cubic circle under an affine map: an ellipse, or a circle
@@ -263,6 +345,32 @@ fn subpaths(bp: &BezPath) -> Vec<Sub> {
     out
 }
 
+/// `bp` with each open subpath that can enclose an area closed, as a fill closes it: two or more
+/// segments, or one curve. A single straight segment stays open.
+fn closed_fill(bp: &BezPath) -> BezPath {
+    let mut out = BezPath::new();
+    let (mut segs, mut curved) = (0usize, false);
+    let close = |out: &mut BezPath, segs: usize, curved: bool| {
+        if segs >= 2 || (segs == 1 && curved) {
+            out.close_path();
+        }
+    };
+    for el in bp.elements() {
+        match *el {
+            PathEl::MoveTo(_) => {
+                close(&mut out, segs, curved);
+                (segs, curved) = (0, false);
+            }
+            PathEl::ClosePath => (segs, curved) = (0, false),
+            PathEl::LineTo(_) => segs += 1,
+            PathEl::QuadTo(..) | PathEl::CurveTo(..) => (segs, curved) = (segs + 1, true),
+        }
+        out.push(*el);
+    }
+    close(&mut out, segs, curved);
+    out
+}
+
 /// The most pixels of an image written (it is held decoded, as RGBA and encoded at once).
 const MAX_IMAGE_PIXELS: u64 = 64 << 20;
 
@@ -271,7 +379,11 @@ const MAX_ENTITIES: u32 = 10_000_000;
 
 /// The largest x or y a path may have to be flattened, and the most points its polygons keep.
 const MAX_COORD: f64 = 1e9;
-const MAX_POINTS: usize = 4_000_000;
+const MAX_POINTS: usize = if cfg!(test) { 100_000 } else { 4_000_000 };
+/// The most segments flattening one path makes, kept or not (repeats of a point are dropped).
+const MAX_FLATTEN_SEGMENTS: usize = 4 * MAX_POINTS;
+
+const SYMBOLS_LEFT_OUT: &str = "symbols placed inside symbols hold too many objects for DXF: the instances past that were left out";
 
 /// Do the dashes of `d` start at the start of their pattern, as a linetype's do? A pattern of
 /// odd length repeats twice in its linetype.
@@ -296,14 +408,19 @@ fn polygons(bp: &BezPath) -> Vec<Vec<Point>> {
     }
     let mut out: Vec<Vec<Point>> = vec![];
     let mut cur: Vec<Point> = vec![];
-    let mut points = 0usize;
-    let mut push = |p: Point, cur: &mut Vec<Point>| {
-        if points < MAX_POINTS && cur.last().is_none_or(|q| q.distance(p) > 1e-9) {
-            points += 1;
+    // Points kept, and segments made: once either budget is spent, no further curve is flattened.
+    let points = std::cell::Cell::new(0usize);
+    let segments = std::cell::Cell::new(0usize);
+    let push = |p: Point, cur: &mut Vec<Point>| {
+        segments.set(segments.get() + 1);
+        if points.get() < MAX_POINTS && cur.last().is_none_or(|q| q.distance(p) > 1e-9) {
+            points.set(points.get() + 1);
             cur.push(p);
         }
     };
-    kurbo::flatten(bp.iter(), FLATNESS, |el| match el {
+    let elements = bp.iter().take_while(|_| points.get() < MAX_POINTS && segments.get() < MAX_FLATTEN_SEGMENTS);
+    // Each curve is flattened into a bounded number of segments, however large it is.
+    vectorcraft_geom::flatten(elements, FLATNESS, |el| match el {
         PathEl::MoveTo(p) => {
             out.push(std::mem::take(&mut cur));
             push(p, &mut cur);
@@ -389,8 +506,13 @@ pub(crate) struct Scene<'a> {
     to_dxf: Affine,
     /// Drawing units per point.
     k: f64,
-    /// The entities written so far.
+    /// The entities written so far: those of model space, or of the group block being written.
     e: Codes,
+    /// The owner of the entities in `e`: model space, or the group block's record.
+    owner: Handle,
+    /// Group blocks written so far ([`DxfOptions::group_blocks`]), each after the blocks it inserts.
+    blocks: Vec<Block>,
+    block_names: Names,
     next: u32,
     layers: Vec<Layer>,
     layer_names: Names,
@@ -406,12 +528,17 @@ pub(crate) struct Scene<'a> {
     /// Image keys → index into `images` (`None`: left out).
     by_key: HashMap<String, Option<usize>>,
     warnings: Vec<String>,
+    /// What was left out because an option asked for it ([`DxfOutput::setting_notes`]).
+    setting_notes: Vec<String>,
     brushes: Option<Vec<vectorcraft_brush::Brush>>,
     extents: Option<[f64; 4]>,
     /// The opacity of the containers around the current object.
     opacity: f32,
     /// Symbols and brush art being written inside one another.
     nest: u32,
+    /// Objects the symbol instances written held, together
+    /// ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
+    symbol_nodes: u64,
 }
 
 impl<'a> Scene<'a> {
@@ -424,7 +551,10 @@ impl<'a> Scene<'a> {
             o,
             to_dxf: Affine::new([k, 0.0, 0.0, -k, -r.x0 * k, r.y1 * k]),
             k,
-            e: Codes::new(o.version),
+            e: Codes::new(o.version.into()),
+            owner: fixed::MODEL_RECORD,
+            blocks: vec![],
+            block_names: Names::with(&["*Model_Space", "*Paper_Space"]),
             next: fixed::FIRST_FREE,
             layers: vec![],
             layer_names: Names::with(&["0", "Defpoints"]),
@@ -432,15 +562,20 @@ impl<'a> Scene<'a> {
             flags: LayerFlags { off: false, locked: false, plot: true },
             linetypes: vec![],
             styles: vec![],
-            style_names: Names::with(&[crate::writer::STANDARD_STYLE]),
+            style_names: Names::with(&[STANDARD_STYLE]),
             images: vec![],
             files: vec![],
             by_key: HashMap::new(),
             warnings: vec![],
+            setting_notes: vec![],
             brushes: None,
             extents: None,
             opacity: 1.0,
             nest: 0,
+            #[cfg(test)]
+            symbol_nodes: crate::expansion_test::initial_used(),
+            #[cfg(not(test))]
+            symbol_nodes: 0,
         }
     }
 
@@ -457,7 +592,7 @@ impl<'a> Scene<'a> {
         let one = (self.o.scale - 1.0).abs() < 1e-12;
         let insunits = if one { crate::insunits_code(self.o.unit).unwrap_or(0) } else { 0 };
         let drawing = Drawing {
-            version: self.o.version,
+            version: self.o.version.into(),
             layers: self.layers,
             linetypes: self.linetypes,
             styles: self.styles,
@@ -469,12 +604,26 @@ impl<'a> Scene<'a> {
             metric: matches!(self.o.unit, Unit::Millimeters | Unit::Centimeters | Unit::Meters),
             next: self.next,
         };
-        DxfOutput { bytes: drawing.write().into_bytes(), images: self.files, warnings: self.warnings }
+        DxfOutput {
+            bytes: crate::blocks_compat::write(drawing, &self.blocks).into_bytes(),
+            images: self.files,
+            warnings: self.warnings,
+            setting_notes: self.setting_notes,
+        }
     }
 
+    /// Note `w`, once, about something of the document that the drawing leaves out or that reaches
+    /// it changed. A note about an option goes to [`Self::note_setting`].
     fn warn(&mut self, w: &str) {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
+        }
+    }
+
+    /// Note `w`, once, about something left out because an option turns it off.
+    fn note_setting(&mut self, w: &str) {
+        if !self.setting_notes.iter().any(|x| x == w) {
+            self.setting_notes.push(w.to_string());
         }
     }
 
@@ -493,7 +642,8 @@ impl<'a> Scene<'a> {
     }
 
     fn node(&mut self, n: &Node, force: bool) {
-        if let NodeKind::Layer { template: true, .. } = n.kind {
+        // Ruler guides draw on screen only: no entity and no loss warning.
+        if n.is_ruler_guide() || n.is_template() {
             return;
         }
         // Symbols that hold symbols are written in full for each instance: depth alone doesn't
@@ -526,6 +676,7 @@ impl<'a> Scene<'a> {
                 self.children(children, *clip);
                 (self.layer, self.flags) = outer;
             }
+            NodeKind::Group { children, clip } if self.o.group_blocks => self.group_block(n, children, *clip),
             NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {
@@ -540,15 +691,48 @@ impl<'a> Scene<'a> {
                 self.shape(n, &bp, *rule);
             }
             NodeKind::Text(t) => self.text(n, t),
-            NodeKind::Image(im) => self.image(im),
+            NodeKind::Image(im) => match vectorcraft_doc::image_quad::nearest_affine(n) {
+                // DXF clips nothing, so a distorted image is written at the affine placement nearest
+                // its corners, with the warning once it is written.
+                Some(xf) => {
+                    if self.image(&ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() }) {
+                        self.warn(DISTORTED_IMAGES);
+                    }
+                }
+                None => {
+                    self.image(&self.doc.shown_image(n, im));
+                }
+            },
             NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
+                let doc = self.doc;
+                if self.symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES {
+                    // Spent: no more instances are looked at, so what's left costs nothing.
+                    self.warn(SYMBOLS_LEFT_OUT);
+                } else if let Some(sym) = doc.symbols.iter().find(|s| &s.name == symbol)
                     && self.nest < MAX_NEST
-                    && let Some(art) = self.doc.place_symbol_art_unclipped(symbol, &vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, n), *xf)
                 {
-                    self.nest += 1;
-                    self.node(&art, true);
-                    self.nest -= 1;
+                    // Symbols holding instances of symbols are written in full for each instance,
+                    // empty or not: every instance's art counts against one budget for the export.
+                    let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+                    let count = art.count_with_masks() as u64;
+                    // Counted as `place_symbol_art_unclipped` places it: no clip groups.
+                    let most = doc.symbol_slice_map(symbol, *xf).map_or(count, |m| m.most_placed_unclipped(&art, doc));
+                    let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
+                        let placed = doc.place_symbol_art_unclipped(symbol, &art, *xf);
+                        let n = placed.as_ref().map_or(0, |a| a.count_with_masks() as u64);
+                        (placed, n)
+                    });
+                    match placed {
+                        Some(Some(art)) => {
+                            self.nest += 1;
+                            self.node(&art, true);
+                            self.nest -= 1;
+                        }
+                        Some(None) => {}
+                        None => {
+                            self.warn(SYMBOLS_LEFT_OUT);
+                        }
+                    }
                 }
             }
             // Live blends, envelopes, meshes and repeats are written as their evaluated art.
@@ -563,6 +747,8 @@ impl<'a> Scene<'a> {
                     self.node(c, false);
                 }
             }
+            // Ruler guides draw on screen only.
+            NodeKind::RulerGuide { .. } => {}
         }
         self.opacity = opacity;
     }
@@ -583,6 +769,27 @@ impl<'a> Scene<'a> {
         if let Some(s) = &paint.stroke {
             self.node(s, false);
         }
+    }
+
+    /// Group `n` as a block of its children's entities and an INSERT that places it on the current
+    /// layer ([`DxfOptions::group_blocks`]). The block's base point is the drawing's origin, so its
+    /// entities keep their coordinates. A group that writes no entity writes no block.
+    fn group_block(&mut self, n: &Node, children: &[std::sync::Arc<Node>], clip: bool) {
+        let (record, begin, end, insert) = (self.handle(), self.handle(), self.handle(), self.handle());
+        let outer = std::mem::replace(&mut self.e, Codes::new(self.o.version.into()));
+        let owner = std::mem::replace(&mut self.owner, record);
+        self.children(children, clip);
+        let entities = std::mem::replace(&mut self.e, outer).into_string();
+        self.owner = owner;
+        if entities.is_empty() {
+            return;
+        }
+        let long = self.o.version.r2000();
+        let base = symbol_name(n.name.as_deref().unwrap_or_default(), long);
+        let base = if base.is_empty() { symbol_name("Group", long) } else { base };
+        let name = self.block_names.unique(&base, if long { 255 } else { 31 });
+        crate::blocks_compat::insert(&mut self.e, insert, self.owner, &self.layer, &name);
+        self.blocks.push(Block { name, record, begin, end, entities });
     }
 
     /// Warn about what DXF can't hold in `n`'s look.
@@ -762,13 +969,13 @@ impl<'a> Scene<'a> {
         Some(vectorcraft_brush::stroke_pieces(doc, b, bp, st))
     }
 
-    /// A filled area as its outlines followed by a solid hatch (R12: the outlines alone). Laser
-    /// and cutter software reads the outlines and skips hatches. `clean`: the path has no
+    /// A filled area as its outlines followed by a solid hatch (R12, or with hatches left out: the
+    /// outlines alone). Laser and cutter software reads the outlines and skips hatches. `clean`: the path has no
     /// overlaps, so the hatch's even-odd rule reads it as it is.
     fn area(&mut self, bp: &BezPath, rule: FillRule, style: &EntityStyle, clean: bool) {
         if !self.o.version.handles() {
             self.warn(NO_FILLS);
-            self.lines(bp, style, 0.0);
+            self.lines(&closed_fill(bp), style, 0.0);
             return;
         }
         let several = bp.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() > 1;
@@ -777,14 +984,20 @@ impl<'a> Scene<'a> {
             .flatten()
             .map(|p| p.to_bezpath());
         let outline = normalized.as_ref().unwrap_or(bp);
+        // A fill with no loop of three points or more encloses no area: no outline and no hatch.
         let loops: Vec<Vec<Point>> = polygons(outline).into_iter().filter(|p| p.len() >= 3).collect();
         if loops.is_empty() {
             return;
         }
-        self.lines(outline, style, 0.0);
+        // The outlines close as the fill does, so an open path's fill keeps its closing edge.
+        self.lines(&closed_fill(outline), style, 0.0);
+        if !self.o.include_hatches {
+            self.note_setting(HATCHES_OFF);
+            return;
+        }
         let h = self.handle();
         let layer = self.layer.clone();
-        self.e.entity("HATCH", h, fixed::MODEL_RECORD, &layer, style, "AcDbHatch");
+        self.e.entity("HATCH", h, self.owner, &layer, style, "AcDbHatch");
         self.e.xyz(10, 0.0, 0.0);
         self.e.normal();
         self.e.raw(2, "SOLID");
@@ -809,7 +1022,9 @@ impl<'a> Scene<'a> {
     }
 
     /// Path `bp` as lines: a line for an open subpath of one straight segment, polylines for
-    /// other straight subpaths (and for curves in R12, flattened), cubic splines for curved ones.
+    /// other straight subpaths, circles, arcs and ellipses where the curves are one, polylines
+    /// with bulges for subpaths of straight segments and circular arcs, and cubic splines for
+    /// other curved ones (flattened polylines in R12).
     /// `width`: the stroke weight, which DXF before 2000 gives polylines as a width.
     fn lines(&mut self, bp: &BezPath, style: &EntityStyle, width: f64) {
         let v = self.o.version;
@@ -826,7 +1041,7 @@ impl<'a> Scene<'a> {
                 // A LINE has no width, so a stroke before 2000 keeps its polyline width.
                 match (sub.closed, width, pts.as_slice()) {
                     (false, None, &[a, b]) => self.line(a, b, style),
-                    _ => self.polyline(&pts, sub.closed, style, width),
+                    _ => self.polyline(&pts, &[], sub.closed, style, width),
                 }
             } else if (v.handles() || width.is_none()) && self.circular(&sub, style) {
                 // Native circles/arcs are preferred by CAD/CAM software. In R12, however, a
@@ -834,6 +1049,12 @@ impl<'a> Scene<'a> {
                 // its width. Non-circular curves continue through the existing fallback.
             } else if v.handles() && self.elliptical(&sub, style) {
                 // R13 and later write an ellipse as a native ELLIPSE.
+            } else if let Some(b) = bulged_subpath(&sub) {
+                // Straight segments and circular arcs: one polyline whose bulges draw the arcs.
+                b.extrema.iter().for_each(|p| _ = self.pt(*p));
+                let flip = if self.to_dxf.determinant() < 0.0 { -1.0 } else { 1.0 };
+                let bulges: Vec<f64> = b.turns.iter().map(|t| flip * (t / 4.0).tan()).collect();
+                self.polyline(&b.pts, &bulges, sub.closed, style, width);
             } else if v.handles() {
                 self.spline(&sub, style);
             } else {
@@ -846,7 +1067,7 @@ impl<'a> Scene<'a> {
                     }
                 }
                 for pts in polygons(&path) {
-                    self.polyline(&pts, sub.closed, style, width);
+                    self.polyline(&pts, &[], sub.closed, style, width);
                 }
             }
         }
@@ -857,14 +1078,15 @@ impl<'a> Scene<'a> {
         let (a, b) = (self.pt(a), self.pt(b));
         let layer = self.layer.clone();
         let h = self.handle();
-        self.e.entity("LINE", h, fixed::MODEL_RECORD, &layer, style, "AcDbLine");
+        self.e.entity("LINE", h, self.owner, &layer, style, "AcDbLine");
         self.e.xyz(10, a.x, a.y);
         self.e.xyz(11, b.x, b.y);
     }
 
     /// A polyline through `pts` (document space): lightweight from R14, else a polyline with a
-    /// vertex entity per point.
-    fn polyline(&mut self, pts: &[Point], closed: bool, style: &EntityStyle, width: Option<f64>) {
+    /// vertex entity per point. `bulges`: the bulge (group 42) of the segment that starts at each
+    /// point, in drawing space; empty for straight segments only.
+    fn polyline(&mut self, pts: &[Point], bulges: &[f64], closed: bool, style: &EntityStyle, width: Option<f64>) {
         if pts.len() < 2 {
             return;
         }
@@ -874,18 +1096,21 @@ impl<'a> Scene<'a> {
         // Bit 128: a linetype runs on through the vertices instead of restarting at each one.
         let flags = i64::from(closed) | if style.linetype.is_some() { 128 } else { 0 };
         if self.o.version.lwpolyline() {
-            self.e.entity("LWPOLYLINE", h, fixed::MODEL_RECORD, &layer, style, "AcDbPolyline");
+            self.e.entity("LWPOLYLINE", h, self.owner, &layer, style, "AcDbPolyline");
             self.e.int(90, pts.len() as i64);
             self.e.int(70, flags);
             if let Some(w) = width {
                 self.e.num(43, w);
             }
-            for p in &pts {
+            for (i, p) in pts.iter().enumerate() {
                 self.e.xy(10, p.x, p.y);
+                if let Some(&b) = bulges.get(i).filter(|b| **b != 0.0) {
+                    self.e.num(42, b);
+                }
             }
             return;
         }
-        self.e.entity("POLYLINE", h, fixed::MODEL_RECORD, &layer, style, "AcDb2dPolyline");
+        self.e.entity("POLYLINE", h, self.owner, &layer, style, "AcDb2dPolyline");
         self.e.int(66, 1);
         self.e.xyz(10, 0.0, 0.0);
         self.e.int(70, flags);
@@ -893,13 +1118,16 @@ impl<'a> Scene<'a> {
             self.e.num(40, w);
             self.e.num(41, w);
         }
-        for p in &pts {
+        for (i, p) in pts.iter().enumerate() {
             let vh = self.handle();
             self.e.entity("VERTEX", vh, h, &layer, style, "AcDbVertex");
             if self.o.version.handles() {
                 self.e.raw(100, "AcDb2dVertex");
             }
             self.e.xyz(10, p.x, p.y);
+            if let Some(&b) = bulges.get(i).filter(|b| **b != 0.0) {
+                self.e.num(42, b);
+            }
         }
         let end = self.handle();
         self.e.entity("SEQEND", end, h, &layer, style, "");
@@ -923,8 +1151,8 @@ impl<'a> Scene<'a> {
             return false;
         }
 
-        // Count sampled points in the drawing extents. For a full circle include all cardinal
-        // points exactly; for an arc, the dense samples conservatively cover its visible span.
+        // Count the curve's extreme points in the drawing extents: all four cardinal points of a
+        // full circle; an arc's ends and the cardinal points on it.
         if sub.closed {
             let r = circle.radius;
             for p in [
@@ -936,15 +1164,15 @@ impl<'a> Scene<'a> {
                 self.pt(p);
             }
         } else {
-            for p in &circle.samples {
-                self.pt(*p);
+            for p in [sub.start, last].into_iter().chain(arc_extrema(circle.centre, circle.radius, sub.start, circle.turn)) {
+                self.pt(p);
             }
         }
 
         let layer = self.layer.clone();
         let h = self.handle();
         if sub.closed {
-            self.e.entity("CIRCLE", h, fixed::MODEL_RECORD, &layer, style, "AcDbCircle");
+            self.e.entity("CIRCLE", h, self.owner, &layer, style, "AcDbCircle");
             self.e.xyz(10, centre.x, centre.y);
             self.e.num(40, radius);
             self.e.normal();
@@ -960,7 +1188,7 @@ impl<'a> Scene<'a> {
         if !on_ccw_arc(a0, a1, am) {
             std::mem::swap(&mut a0, &mut a1);
         }
-        self.e.entity("ARC", h, fixed::MODEL_RECORD, &layer, style, "AcDbCircle");
+        self.e.entity("ARC", h, self.owner, &layer, style, "AcDbCircle");
         self.e.xyz(10, centre.x, centre.y);
         self.e.num(40, radius);
         self.e.normal();
@@ -1007,7 +1235,7 @@ impl<'a> Scene<'a> {
 
         let layer = self.layer.clone();
         let h = self.handle();
-        self.e.entity("ELLIPSE", h, fixed::MODEL_RECORD, &layer, style, "AcDbEllipse");
+        self.e.entity("ELLIPSE", h, self.owner, &layer, style, "AcDbEllipse");
         self.e.xyz(10, centre.x, centre.y);
         self.e.xyz(11, axis.x, axis.y);
         self.e.normal();
@@ -1042,7 +1270,7 @@ impl<'a> Scene<'a> {
         let ctrl: Vec<Point> = ctrl.iter().map(|p| self.pt(*p)).collect();
         let layer = self.layer.clone();
         let h = self.handle();
-        self.e.entity("SPLINE", h, fixed::MODEL_RECORD, &layer, style, "AcDbSpline");
+        self.e.entity("SPLINE", h, self.owner, &layer, style, "AcDbSpline");
         self.e.normal();
         // Planar (bit 3) and, if the subpath is closed, also closed (bit 0). A geometrically
         // closed cut needs the closed flag set so CAM/CAM tools (e.g. VCarve) treat it as a
@@ -1099,10 +1327,10 @@ impl<'a> Scene<'a> {
                 let Some(&first) = run.first() else { continue };
                 let lo = run.iter().map(|g| g.byte).min().unwrap_or(first.byte);
                 let hi = run.iter().map(|g| g.byte + g.len).max().unwrap_or(lo);
-                // A right-to-left paragraph's marker is drawn with its tab first and its number's
-                // period at the number's left; the TEXT entity holds the characters in that order.
+                // A right-to-left paragraph's marker is drawn with its number's period at the
+                // number's left; the TEXT entity holds the characters in that order.
                 let marker = chunk.first().and_then(|(_, _, m)| *m).map(|m| match m.text.strip_suffix('.') {
-                    Some(number) if m.tab == m.glyphs.start => format!(".{number}"),
+                    Some(number) if layout.glyphs.get(m.tab).is_some_and(|g| g.rtl) => format!(".{number}"),
                     _ => m.text.clone(),
                 });
                 let Some(s) = marker.as_deref().or_else(|| plain.get(lo..hi).map(str::trim_end)).filter(|s| !s.trim().is_empty()) else { continue };
@@ -1118,7 +1346,7 @@ impl<'a> Scene<'a> {
                 let p = self.pt(t.xf * origin);
                 let layer = self.layer.clone();
                 let h = self.handle();
-                self.e.entity("TEXT", h, fixed::MODEL_RECORD, &layer, &style, "AcDbText");
+                self.e.entity("TEXT", h, self.owner, &layer, &style, "AcDbText");
                 self.e.xyz(10, p.x, p.y);
                 self.e.num(40, height);
                 let s: String = s.chars().take(MAX_TEXT).collect();
@@ -1148,14 +1376,19 @@ impl<'a> Scene<'a> {
         name
     }
 
-    /// A placed image, linked to its file (written once per image).
-    fn image(&mut self, im: &ImageObject) {
+    /// A placed image, linked to its file (written once per image). False when no `IMAGE` entity is
+    /// written.
+    fn image(&mut self, im: &ImageObject) -> bool {
         if !self.o.version.handles() {
             self.warn(NO_IMAGES);
-            return;
+            return false;
         }
-        let Some(i) = self.image_def(im) else { return };
-        let Some((dw, dh)) = self.images.get(i).map(|d| (f64::from(d.size.0), f64::from(d.size.1))) else { return };
+        if !self.o.include_images {
+            self.note_setting(IMAGES_OFF);
+            return false;
+        }
+        let Some(i) = self.image_def(im) else { return false };
+        let Some((dw, dh)) = self.images.get(i).map(|d| (f64::from(d.size.0), f64::from(d.size.1))) else { return false };
         let (w, h) = (f64::from(im.width.max(1)), f64::from(im.height.max(1)));
         let map = self.to_dxf * im.xf;
         let lin = |v: kurbo::Vec2| (map * v.to_point()) - (map * Point::ZERO);
@@ -1168,12 +1401,12 @@ impl<'a> Scene<'a> {
         let at = map * Point::new(0.0, h);
         let handle = self.handle();
         let reactor = self.handle();
-        let Some(def) = self.images.get_mut(i) else { return };
+        let Some(def) = self.images.get_mut(i) else { return false };
         def.reactors.push((reactor, handle));
         let def = def.handle;
         let layer = self.layer.clone();
         let style = EntityStyle { aci: 7, ..EntityStyle::default() };
-        self.e.entity("IMAGE", handle, fixed::MODEL_RECORD, &layer, &style, "AcDbRasterImage");
+        self.e.entity("IMAGE", handle, self.owner, &layer, &style, "AcDbRasterImage");
         self.e.int(90, 0);
         self.e.xyz(10, at.x, at.y);
         self.e.xyz(11, u.x, u.y);
@@ -1194,6 +1427,7 @@ impl<'a> Scene<'a> {
         if self.o.version >= crate::DxfVersion::R2010 {
             self.e.int(290, 0);
         }
+        true
     }
 
     /// The image file for image `im`, encoded once in the chosen format (`None`: left out).
@@ -1221,35 +1455,37 @@ impl<'a> Scene<'a> {
 
     /// Image `im` as a file in the chosen format, and its size in pixels.
     fn encode_image(&self, im: &ImageObject) -> Result<(DxfImage, (u32, u32)), String> {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image as CodecImage, SampleType};
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty()).ok_or_else(|| "an image has no pixels and was left out".to_string())?;
         // The pixels it converts to (RGBA, 4 bytes each) are read from its header before decoding.
-        let (w, h) = image::ImageReader::new(Cursor::new(blob.bytes.as_slice()))
-            .with_guessed_format()
-            .ok()
-            .and_then(|r| r.into_dimensions().ok())
-            .ok_or_else(|| UNDECODED.to_string())?;
+        let (w, h) = vectorcraft_doc::header_size(&blob.bytes).ok_or_else(|| UNDECODED.to_string())?;
         if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return Err("an image is too large for DXF and was left out".to_string());
         }
-        let img = image::load_from_memory(&blob.bytes).map_err(|_| UNDECODED.to_string())?;
-        let size = (img.width(), img.height());
-        let mut bytes = vec![];
-        let written = match self.o.raster {
-            RasterFormat::Png => img.to_rgba8().write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png),
+        let decoded = craft_image_codecs::decode(&blob.bytes).map_err(|_| UNDECODED.to_string())?;
+        let size = decoded.dimensions();
+        let mut rgba = decoded.to_rgba8();
+        let bytes = match self.o.raster {
+            RasterFormat::Png => {
+                let img = CodecImage::from_raw(size.0, size.1, ChannelLayout::Rgba, SampleType::U8, rgba)
+                    .map_err(|e| format!("an image could not be written: {e}"))?;
+                craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default())
+            }
             RasterFormat::Jpeg => {
                 // No alpha in JPEG: transparent pixels over white.
-                let mut rgba = img.to_rgba8();
-                for p in rgba.pixels_mut() {
+                let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+                for p in rgba.as_chunks_mut::<4>().0 {
                     let a = u32::from(p[3]);
-                    for c in 0..3 {
-                        p[c] = ((u32::from(p[c]) * a + 255 * (255 - a)) / 255) as u8;
+                    for c in &p[..3] {
+                        rgb.push(((u32::from(*c) * a + 255 * (255 - a)) / 255) as u8);
                     }
                 }
-                let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
-                rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90))
+                let img = CodecImage::from_raw(size.0, size.1, ChannelLayout::Rgb, SampleType::U8, rgb)
+                    .map_err(|e| format!("an image could not be written: {e}"))?;
+                craft_image_codecs::encode(&img, Format::Jpeg, &EncodeOptions { jpeg_quality: 90, ..EncodeOptions::default() })
             }
-        };
-        written.map_err(|e| format!("an image could not be written: {e}"))?;
+        }
+        .map_err(|e| format!("an image could not be written: {e}"))?;
         Ok((DxfImage { name: format!("{}.{}", blob.content_key(), self.o.raster.extension()), bytes }, size))
     }
 }
@@ -1261,4 +1497,48 @@ fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
         _ => None,
     });
     own.or_else(|| n.children().into_iter().flatten().find_map(|c| first_solid(c)))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn flattening_a_path_of_huge_curves_stops_at_its_budget() {
+        // Each curve, a hundred million points across, flattens to thousands of segments at
+        // FLATNESS; a small square after them is past the budget and left out.
+        let mut bp = BezPath::new();
+        bp.move_to((0.0, 0.0));
+        for i in 0..20_000 {
+            let y = if i % 2 == 0 { 1e8 } else { -1e8 };
+            bp.curve_to((1e8, y), (-1e8, y), (0.0, 0.0));
+        }
+        bp.move_to((10.0, 10.0));
+        bp.line_to((20.0, 10.0));
+        bp.line_to((20.0, 20.0));
+        bp.close_path();
+        let polys = polygons(&bp);
+        let points: usize = polys.iter().map(Vec::len).sum();
+        assert!(points <= MAX_POINTS, "{points} points");
+        assert!(!polys.iter().any(|p| p.contains(&Point::new(20.0, 20.0))), "the square past the budget is left out");
+    }
+
+    #[test]
+    fn flattening_a_path_of_repeated_points_stops_at_its_segment_budget() {
+        // Repeats of a point are dropped, so these keep one point but still count as segments:
+        // the segment budget, not the point budget, leaves out the square after them.
+        let mut bp = BezPath::new();
+        bp.move_to((0.0, 0.0));
+        for _ in 0..MAX_FLATTEN_SEGMENTS {
+            bp.line_to((0.0, 0.0));
+        }
+        bp.move_to((10.0, 10.0));
+        bp.line_to((20.0, 10.0));
+        bp.line_to((20.0, 20.0));
+        bp.close_path();
+        let polys = polygons(&bp);
+        let points: usize = polys.iter().map(Vec::len).sum();
+        assert!(points < MAX_POINTS, "{points} points");
+        assert!(!polys.iter().any(|p| p.contains(&Point::new(20.0, 20.0))), "the square past the budget is left out");
+    }
 }

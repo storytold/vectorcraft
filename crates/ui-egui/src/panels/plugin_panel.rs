@@ -16,7 +16,7 @@
 //! it was and says why under it. Plug-in text is shown as it is, never translated.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use egui::{RichText, Ui};
 use serde_json::{Map, Value, json};
@@ -34,9 +34,6 @@ pub const PREFIX: &str = "plugin:";
 
 /// Window › Plug-ins while no panel plug-in is installed.
 pub const NO_PANELS: &str = "No panel plug-ins installed";
-
-/// The most plug-in panels one session opens: their ids are interned ([`intern`]).
-const MAX_PANELS: usize = 256;
 
 /// Most items one panel draws, rows' and groups' included.
 const MAX_ITEMS: usize = 500;
@@ -72,24 +69,6 @@ pub(crate) fn parse(panel: &str) -> Option<&str> {
     let id = panel.strip_prefix(PREFIX)?;
     let valid = !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     valid.then_some(id)
-}
-
-/// Plug-in panel `panel` as the `&'static str` the docking code keeps panel ids as
-/// ([`crate::menus::normalize_panel`]); `None` when it isn't a plug-in panel's id. Each id is
-/// leaked once, at most [`MAX_PANELS`] of them, as library panels' are.
-pub(crate) fn intern(panel: &str) -> Option<&'static str> {
-    parse(panel)?;
-    static IDS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-    let mut ids = IDS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(id) = ids.iter().find(|id| **id == panel) {
-        return Some(id);
-    }
-    if ids.len() >= MAX_PANELS {
-        return None;
-    }
-    let id: &'static str = Box::leak(panel.into());
-    ids.push(id);
-    Some(id)
 }
 
 /// The installed panel plug-in `id`.
@@ -143,8 +122,7 @@ pub(crate) fn open_command(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
         return Err(format!("`{id}` is a {}, not a panel", plugin.manifest().kind.name()));
     }
     let panel = panel_id(id);
-    let registered = intern(&panel).ok_or("too many plug-in panels were opened in this session")?;
-    crate::panel_docking::reveal_panel(app, registered)?;
+    crate::panel_docking::reveal_panel(app, &panel)?;
     Ok(json!({ "open": id, "panel": panel }))
 }
 
@@ -269,7 +247,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     if let Some((target, extensions)) = pick {
         pick_file(app, &id, target, extensions);
     }
-    if plugin.manifest().events.contains(&PanelEvent::Selection) {
+    if plugin.manifest().panel_events.contains(&PanelEvent::Selection) {
         selection_event(app, ui.ctx(), &id);
     }
 }
