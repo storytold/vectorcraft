@@ -877,6 +877,49 @@ fn leaving_symbol_editing_advances_rollbacks_only_when_taking_back_the_entering_
     }
 }
 
+/// Discard Empty Type advances `rollbacks` when it takes back the step that made the empty text, which frees the
+/// text's node ID; when it removes the text as a new step instead, it leaves the count as it is.
+#[test]
+fn discard_empty_type_advances_rollbacks_only_when_taking_back_the_step_that_made_the_text() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 10, "y": 40, "text": ""})).unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.execute("text.discardEmpty", &json!({"id": made["id"]})).unwrap();
+    assert!(s.doc().unwrap().rollbacks > rollbacks, "taking back the step that made the text advances the rollback count");
+    let kept = s.execute("text.create", &json!({"x": 10, "y": 80, "text": ""})).unwrap();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.execute("text.discardEmpty", &json!({"id": kept["id"]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(NodeId(kept["id"].as_u64().unwrap())).is_none(), "the empty text is removed");
+    assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "removing the text as a new step keeps the rollback count");
+}
+
+/// A command that panics after changing a document advances that document's `rollbacks` when the document is put
+/// back; one that panics before changing it leaves the count as it is.
+#[test]
+fn a_panicking_command_advances_rollbacks_only_when_it_changed_the_document() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = NodeId(s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap()["id"].as_u64().unwrap());
+    for changed in [false, true] {
+        let rollbacks = s.doc().unwrap().rollbacks;
+        let r = s.run_guarded("test.panic", |s| {
+            if changed {
+                let st = s.doc_mut()?;
+                std::sync::Arc::make_mut(&mut st.doc).remove(a)?;
+            }
+            s.run_nested(|_| panic!("boom"))
+        });
+        assert!(matches!(r, Err(EngineError::Internal { .. })), "the panic is returned as an internal error");
+        if changed {
+            assert!(s.doc().unwrap().rollbacks > rollbacks, "putting back the changed document advances the rollback count");
+        } else {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "a panic before any change keeps the rollback count");
+        }
+    }
+}
+
 /// Canceling an interaction whose preview changed the document advances `rollbacks`; canceling one that changed
 /// nothing leaves it as it is.
 #[test]

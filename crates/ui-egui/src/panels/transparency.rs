@@ -762,6 +762,23 @@ mod tests {
         assert_eq!(opacity_of(&panel, &b), 0.01, "the canceled group drops the unfinished value: 1%, not 20+1");
     }
 
+    /// Discard Empty Type drops an unfinished Opacity expression when it takes back the step that made the empty
+    /// text, though the object made and selected after it has the same id and opacity.
+    #[test]
+    fn unfinished_opacity_is_dropped_by_discard_empty_type() {
+        let mut app = new_app();
+        let a = run_cmd(&mut app, "text.create", json!({"x": 10, "y": 40, "text": ""}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
+        let mut panel = Panel::new(app, show);
+        unfinished_opacity(&mut panel);
+        run_cmd(&mut panel.app(), "text.discardEmpty", json!({"id": a}));
+        let b = run_cmd(&mut panel.app(), "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        assert_eq!(b, a, "the new rectangle has the discarded text's id");
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b]}));
+        finish_opacity(&mut panel);
+        assert_eq!(opacity_of(&panel, &b), 0.01, "Discard Empty Type drops the unfinished value: 1%, not 20+1");
+    }
+
     /// The same objects selected in another order keep an unfinished Opacity expression.
     #[test]
     fn unfinished_opacity_stays_when_the_same_objects_are_selected_in_another_order() {
