@@ -462,6 +462,10 @@ impl HoldsOk for DxfImportDialog {
     }
 
     fn take_ok(&mut self) -> Option<DxfChoices> {
+        // Keep OK filed until the matching preview has kept its reference conversions.
+        if crate::opening::available() && !self.xrefs.is_empty() && self.wanted_preview().is_some() {
+            return None;
+        }
         self.held.take()
     }
 
@@ -1526,6 +1530,55 @@ mod tests {
                     assert!(app.session.doc().unwrap().doc.symbols.iter().any(|s| s.name == "Plan"));
                 });
             }
+        }
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn ok_waits_for_the_matching_preview_jobs_referenced_conversions() {
+        vectorcraft_engine::dwg::allow_in_process();
+        for replace_preview in [false, true] {
+            let (host_path, moved, _gone) = missing_reference(&format!("preview-wait-{replace_preview}"));
+            let dwg_path = std::path::Path::new(&moved).with_extension("dwg");
+            std::fs::write(&dwg_path, craft_dwg::dxf_to_dwg_as(&drawing(), "AC1018").unwrap()).unwrap();
+            crate::opening::tests::with_threads(|| {
+                let mut app = host::app();
+                let jobs = preview_jobs(&mut app);
+                let ctx = app.ui_ctx.clone().unwrap();
+                let bytes = std::fs::read(&host_path).unwrap();
+                io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+                if replace_preview {
+                    set(&app, "xrefPaths", json!({"Plan": moved}));
+                    pump(&mut app, &ctx);
+                    assert_eq!(jobs.run_all(), 1);
+                    assert!(finish_preview(&app).is_some());
+                    pump(&mut app, &ctx);
+                }
+                set(&app, "xrefPaths", json!({"Plan": dwg_path}));
+                pump(&mut app, &ctx);
+                assert_eq!(jobs.waiting(), 1);
+                let windows = app.dialogs().unwrap();
+                let id = host::open_dialog(&app, KIND).unwrap().id;
+                windows.with(|h| h.confirm_by_id(&ctx, id));
+                super::super::host::pump(&mut app, &ctx);
+                assert!(app.session.doc().is_err(), "OK does not import while the matching preview is pending");
+                assert_eq!(windows.with(|h| h.held_state(id)), Some(HeldOk::Waiting));
+                std::thread::spawn(move || assert_eq!(jobs.run_all(), 1)).join().unwrap();
+                assert_eq!(finish_preview(&app).unwrap().symbols.len(), 1);
+                assert!(app.session.doc().is_err(), "the result must be taken before opening");
+                pump(&mut app, &ctx);
+                windows.with(|h| {
+                    let dialog = h.get::<DxfImportDialog>().unwrap();
+                    assert!(dialog.wanted_preview().is_none());
+                    assert!(dialog.pending_preview.is_none());
+                    assert_eq!(dialog.xref_held.len(), 1, "the dialog holds the matching reference conversion before opening");
+                });
+                super::super::host::pump(&mut app, &ctx);
+                assert_eq!(windows.with(|h| h.held_state(id)), Some(HeldOk::Accepted));
+                assert!(app.session.doc().unwrap().doc.symbols.iter().any(|s| s.name == "Plan"));
+                windows.with(|h| h.confirm_by_id(&ctx, id));
+                assert!(!host::is_open(&app, KIND));
+            });
         }
     }
 
