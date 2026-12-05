@@ -432,7 +432,7 @@ pub fn decimal_point(text: &str) -> Cow<'_, str> {
 /// Arabic-Indic, full-width, …) written as its ASCII digit, so `१२.५ mm` reads as `12.5 mm`. A
 /// number here is a run of digits, `.` and `,`, and must use one digit set: `1२` and `૧२` are
 /// `None`. Operators, unit suffixes and other characters are left as they are.
-fn ascii_digits(text: &str) -> Option<Cow<'_, str>> {
+pub fn ascii_digits(text: &str) -> Option<Cow<'_, str>> {
     craft_i18n::ascii_digits(text, |c| matches!(c, '.' | ',')).ok()
 }
 

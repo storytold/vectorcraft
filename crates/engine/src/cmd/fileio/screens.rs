@@ -46,9 +46,10 @@ impl ScreenSize {
     /// `2x` (or `2`), `100w`, `100h` or `72ppi`, in any case; positive numbers only.
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim().to_ascii_lowercase();
-        // Digits and `.` only: `str::parse` would also take `+2`, `1e2`, `inf` and `nan`.
+        // Digits and `.` only: `str::parse` would also take `+2`, `1e2`, `inf` and `nan`. Digits of
+        // other scripts read as ASCII digits do (`"२x"` is `2x`), as number fields read them.
         let num = |t: &str| {
-            let t = t.trim();
+            let t = vectorcraft_doc::ascii_digits(t.trim())?;
             if !t.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
                 return None;
             }
