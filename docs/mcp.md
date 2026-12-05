@@ -17909,7 +17909,9 @@ envelopes, graphs, symbols), are left out.
 - `addon.cleanup.check {scope?, kinds?}` changes nothing and lists `findings`: for each kind found, its `count`, the
   `ids` of the objects it is on (at most 1,000) and, for empty artboards, their indexes.
 - `addon.cleanup.show {kind, scope?}` selects the objects with that issue.
-- `addon.cleanup.fix {scope?, kinds?}` fixes the issues as one undo step and reports how many of each kind it fixed.
+- `addon.cleanup.fix {scope?, kinds?}` fixes the issues as one undo step and reports how many of each kind it fixed. When the fixes would delete the
+  artboard an open Create Font Sheet… dialog uses, it returns an error and fixes nothing; close the dialog or leave
+  `emptyArtboards` out of `kinds`.
   The kinds run in a fixed order, so art removed by one kind can leave a group that a later kind unwraps, and they
   run again (three rounds at most) while a round still fixes something.
 
@@ -19469,8 +19471,8 @@ enabled only when a selected image has a mask. → `{changed, ids}`
 
 ## Type Tools add-on
 
-Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker`, `addon.type.releasePath` and `addon.type.numbers`, and
-in the desktop app it lives in Object › Plug-ins › Type Tools (#4924, #5532). Text Tweaker gives one character attribute to the characters letter by letter,
+Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker`, `addon.type.releasePath`,
+`addon.type.fontSheet` and `addon.type.numbers`, and in the desktop app it lives in Object › Plug-ins › Type Tools (#4924, #5532). Text Tweaker gives one character attribute to the characters letter by letter,
 from a start value to an end value along a shape, as one undo step; the text stays live and editable. Each value is set
 as `text.setRangeStyle` sets it (the Character panel), in its units and ranges ([formatting type](https://helpx.adobe.com/illustrator/using/formatting-type.html)), so on scaled
 type it is the size shown.
@@ -19532,6 +19534,67 @@ Path Options' Preview does (#5360).
 ```json
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{}}}
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{"mode":"path","keepOriginal":true}}}
+```
+
+### Create Font Sheet
+
+`addon.type.fontSheet` makes a font specimen sheet in the active document: a line of sample text set once in each
+font family the font menus list (the bundled, added and installed fonts), each entry labeled with its font's name, so
+the fonts can be compared on the artboard or printed.
+
+- **Entries** are point type, one per family in the font menus' order (or in the order `families` gives), each named
+  after its font. With `labels` on, an entry starts with a line naming its font in the document's normal type font, at
+  the sample's size up to 9 pt, and the sample follows on the next line. With `allStyles` each style of a family gets
+  its own entry, labeled with the family and style; otherwise the family's Regular is used, else its closest style.
+- **Layout:** the entries flow down the columns of the active artboard (or the one `artboard` names), inside `margin`, with `gap` between entries
+  and between columns. Every line is aligned left, right-to-left samples too, so each starts at its column's left
+  edge. A sample wider than its column runs on past it. When the artboard is full, the sheet continues
+  on new artboards of the same size to the right of the rightmost artboard, 20 pt apart; with `newArtboards` off the
+  later pages are laid out in the same places without artboards. A document without artboards lays the sheet out on a
+  612 × 792 pt page at the origin and adds no artboards.
+- **Fonts that don't load:** a family whose font can't be loaded (text in it would be drawn in the fallback font), or
+  with `allStyles` a style that can't (it would be drawn in the family's closest style), is left out, listed in
+  `skipped` and named in `warning`, which the status bar shows. A composite font is left out the same way when a part
+  that sets the sample text names a font or style that can't be loaded.
+- **Missing glyphs:** an entry whose font lacks a glyph needed by the sample text stays on the sheet, and is listed
+  in `fallback` and named in `warning`.
+- Each row is as tall as the tallest laid-out entry needs, so a composite font whose part enlarges or raises the
+  sample does not overlap the entry above it or reach into the margin.
+- The sheet is one group named Font Sheet, made in one undo step and selected. It goes where new art goes: the current
+  layer, or, when that layer is locked or hidden, the topmost layer that is shown and unlocked. Nothing changes, and an
+  error is returned, when no family matches, when there would be more than 5000 entries, when no font loads, when the
+  margin, gap and columns leave no room for one entry, or when no layer is shown and unlocked.
+
+| Parameter | Values (default) |
+|---|---|
+| `text` | one line of sample text, at most 1000 characters, without line or paragraph breaks or other control characters (`The quick brown fox jumps over the lazy dog`) |
+| `size` | the sample's size, pt 1…1296 (12) |
+| `filter` | only the families whose name contains this text, in any case; empty: every family |
+| `families` | instead of `filter`: these family names, in this order; each must be available and named once. Giving both is an error, even with an empty `filter` |
+| `allStyles` | false; true: one entry for each style of each family |
+| `labels` | true; false: the sample alone |
+| `columns` | whole number 1…50 (2) |
+| `gap` | pt 0…1000, between entries and between columns (12) |
+| `margin` | pt 0…1000, inside each page (36) |
+| `newArtboards` | true; false: the pages after the first get no artboards |
+| `artboard` | 0-based index of the artboard the first page is laid out on (the active artboard) |
+| `activeArtboard` | the journal records the active artboard here when `artboard` is left out, so a replay uses the same artboard; `artboard` goes ahead of it, and an action leaves it out |
+
+In `addon.type.fontSheet`, a parameter given as `null` is the same as one left out and takes its default; any other
+value of the wrong type or out of range is an error. While the Create Font Sheet… dialog is open, Delete Artboard, Cut
+Artboard, Delete Empty Artboards and Artwork Cleanup's Empty Artboards return an error and change nothing when they
+would delete the artboard the dialog opened on, and so does a running script's `vc.run` of one of them (a script
+that does not catch the error ends with it); close the dialog first.
+
+→ `{id, count, skipped: [family, or family and style…], fallback: [entry name…], artboards: [index…] (the artboards added), warning?}`.
+`fallback` lists entries kept on the sheet whose font lacks a glyph needed by the sample. Create Font Sheet… opens a dialog
+(`ui.menuDialog {command}`) whose fields are the command's parameters except `families`, `artboard` and `activeArtboard` (it lays the sheet out on the artboard that was active when it opened), with Preview, which starts
+off: switched on, it sets the whole sheet again after each change. OK is off while the sample text is empty. Plug-ins can't call the command, since the sheet lists the installed fonts as
+`text.fontList` does.
+
+```json
+{"name":"run_command","arguments":{"command":"addon.type.fontSheet","params":{"text":"Hamburgefonstiv","size":18,"filter":"sans"}}}
+{"name":"run_command","arguments":{"command":"addon.type.fontSheet","params":{"families":["Inter","JetBrains Mono"],"allStyles":true,"columns":1}}}
 ```
 
 ### Make Numbers Sequence
