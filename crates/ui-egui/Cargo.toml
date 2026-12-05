@@ -89,7 +89,7 @@ craft = { workspace = true, features = ["dialogs", "update", "automation-agents"
 chrono = { workspace = true, features = ["clock"] }
 # The digest of each open document's file, which Save compares with the file before asking whether to replace it
 # (`src/io/saved_contents.rs`). Already in Cargo.lock (the engine's and the plug-ins' digests).
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The status bar's Date and Time readout reads the page's clock with this crate in the web build. It
