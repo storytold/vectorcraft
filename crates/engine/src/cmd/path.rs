@@ -149,7 +149,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Anchor Point",
             [],
             None,
-            "{id, subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected",
+            "{id, subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
             has_doc,
             insert_anchor
         ),
@@ -2143,18 +2143,9 @@ pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: boo
             if d.node(*id).is_none() {
                 continue;
             }
-            if keep_joined
-                && !set.is_empty()
-                && !segments.contains_key(id)
-                && let Some(path) = d.node(*id).and_then(|n| match &n.kind {
-                    NodeKind::Path { path, .. } => Some(path),
-                    _ => None,
-                })
-            {
-                let shape: Vec<(usize, bool)> = path.subpaths.iter().map(|sp| (sp.anchors.len(), sp.closed)).collect();
+            if keep_joined && !set.is_empty() && !segments.contains_key(id) && d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })) {
                 let anchors: Vec<(usize, usize)> = set.iter().copied().collect();
-                let next = super::draw2::following_anchors(&shape, &anchors);
-                if !super::draw2::remove_anchors_of(d, selection, &mut emptied, *id, anchors, false)? {
+                if let Some(next) = super::draw2::remove_anchors_following(d, selection, &mut emptied, *id, anchors, false)? {
                     survivors.push(*id);
                     following.push((*id, next));
                 }
@@ -2451,6 +2442,44 @@ fn stretch_weights(anchors: &Anchors, closed: bool, roles: &[Stretch]) -> Vec<[f
 /// the same points.
 /// A selected segment that the new anchor splits stays selected as its two halves, and the new
 /// anchor joins its ends in the anchors that move with it.
+/// After anchor `new` of the uncut outline of path `id` was added on its segment `split` as drawn,
+/// and the path's corners were cut again, select the segments as drawn that run between the same
+/// anchors of the outline as `segments` (the path's selected segments before), each listed in
+/// `before` and `after` as [`corner_sources`] gives them, `before` numbered as the outline is after
+/// the addition. A selected `split` gives both its halves, and the new anchor is selected with
+/// them, as [`renumber_after_insert`] selects them on a plain path.
+fn remap_corner_segments(
+    sel: &mut Selection,
+    id: NodeId,
+    segments: &BTreeSet<SegmentRef>,
+    before: &[Vec<usize>],
+    after: &[Vec<usize>],
+    split: SegmentRef,
+    new: usize,
+) {
+    let ends = |sources: &[Vec<usize>], (si, g): SegmentRef| {
+        let v = sources.get(si)?;
+        Some((*v.get(g)?, *v.get((g + 1) % v.len())?))
+    };
+    let drawn =
+        |si: usize, pair: (usize, usize)| after.get(si).and_then(|v| (0..v.len()).find(|&g| ends(after, (si, g)) == Some(pair))).map(|g| (si, g));
+    let mut out = BTreeSet::new();
+    for &r in segments {
+        let Some((a, b)) = ends(before, r) else { continue };
+        if r == split {
+            out.extend([drawn(r.0, (a, new)), drawn(r.0, (new, b))].into_iter().flatten());
+            if let Some(ai) = after.get(r.0).and_then(|v| v.iter().position(|k| *k == new)) {
+                sel.anchors.entry(id).or_default().insert((r.0, ai));
+            }
+        } else {
+            out.extend(drawn(r.0, (a, b)));
+        }
+    }
+    if !out.is_empty() {
+        sel.segments.insert(id, out);
+    }
+}
+
 fn renumber_after_insert(sel: &mut Selection, id: NodeId, si: usize, added: usize) {
     if let Some(set) = sel.anchors.get_mut(&id) {
         // A selected anchor index can name no anchor (`select.anchors` takes any index), so the
@@ -2609,14 +2638,37 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let seg = index_opt(p, "segment", "path.insertAnchor")?.ok_or_else(|| bad("path.insertAnchor", "missing segment"))?;
     let t = number_or(p, "t", 0.5, "path.insertAnchor")?.clamp(0.0, 1.0);
     let select_anchor = switch_or(p, "selectAnchor", false, "path.insertAnchor")?;
-    let idx = s.edit("Add Anchor Point", |d, sel| {
-        let path = path_mut(d, id)?;
-        let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-        if seg >= sp.segment_count() {
+    let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
+        let sp = d.node(id).and_then(Node::path_data).ok_or(EngineError::NoNode(id))?.subpaths.get(si);
+        if seg >= sp.ok_or_else(|| EngineError::Other("no such subpath".into()))?.segment_count() {
             return Err(EngineError::Other("no such segment".into()));
         }
-        let idx = sp.insert_anchor(seg, t);
-        renumber_after_insert(sel, id, si, idx);
+        let before = corner_sources(d, id);
+        let cut = d.node(id).and_then(vectorcraft_doc::LiveCorners::of).is_some_and(|lc| lc.is_cut());
+        let kept = match d.node_mut(id).map(|n| &mut n.kind) {
+            Some(NodeKind::Path { path, live, .. }) => vectorcraft_doc::insert_corner_anchor(path, live, si, seg, t),
+            _ => None,
+        };
+        let idx = match (kept, before, corner_sources(d, id)) {
+            // The corners stay live: the selection follows the corners its anchors come from, the
+            // outline's anchors after the new one numbered one higher.
+            (Some(idx), Some(before), Some(after)) => {
+                let new = after.get(si).and_then(|v| v.get(idx)).copied().unwrap_or(usize::MAX);
+                let before: Vec<Vec<usize>> = before.iter().map(|v| v.iter().map(|k| if *k >= new { k + 1 } else { *k }).collect()).collect();
+                let segments = sel.segments.get(&id).cloned().unwrap_or_default();
+                remap_corner_anchors(sel, id, &before, &after);
+                remap_corner_segments(sel, id, &segments, &before, &after, (si, seg), new);
+                idx
+            }
+            _ => {
+                let path = path_mut(d, id)?;
+                let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+                let idx = sp.insert_anchor(seg, t);
+                renumber_after_insert(sel, id, si, idx);
+                idx
+            }
+        };
+        let expanded = cut && kept.is_none();
         // A path that wasn't selected becomes the selection, its new anchor direct-selected, so
         // the point added shows and can be edited at once (#4237). `selectAnchor` does the same
         // for a path that is selected.
@@ -2625,10 +2677,18 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             sel.add(id);
             sel.anchors.entry(id).or_default().insert((si, idx));
         }
-        Ok(idx)
+        Ok((idx, expanded))
     })?;
-    Ok(json!({ "anchor": idx }))
+    let mut out = json!({ "anchor": idx });
+    if expanded {
+        out["warning"] = json!(CORNERS_EXPANDED);
+    }
+    Ok(out)
 }
+
+/// The status when adding an anchor point turned a path's Live Corners into plain anchor points.
+/// Anchors added on a straight or curved side keep them; one added on a corner's curve does not.
+const CORNERS_EXPANDED: &str = "Live Corners were expanded: the rounded corners are now plain anchor points";
 
 fn cut_at_anchors(s: &mut Session, _: &Value) -> Result<Value> {
     const C: &str = "path.cutAtAnchors";

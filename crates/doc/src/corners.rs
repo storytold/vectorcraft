@@ -6,8 +6,9 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use vectorcraft_geom::corners::{Corner, cut_corners, fitted_radii, path_corners};
+use vectorcraft_geom::kurbo::ParamCurveNearest;
 use vectorcraft_geom::shapes::{self, CornerKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect};
+use vectorcraft_geom::{Affine, ParamCurve, PathData, Point, Rect, SubPath};
 
 use crate::node::{LiveShape, Node, NodeKind};
 use crate::selection::AnchorRef;
@@ -198,6 +199,31 @@ impl<'a> LiveCorners<'a> {
         &self.sources
     }
 
+    /// Whether any corner has a radius stored, so the path as drawn has its corners cut (or
+    /// cuts them again when an edit bends a straightened corner back).
+    pub fn is_cut(&self) -> bool {
+        self.radii.iter().any(|r| *r > 0.0)
+    }
+
+    /// The anchors of `base` (subpath, anchor) that `anchors` of the path as drawn come from.
+    pub fn outline_anchors(&self, anchors: &BTreeSet<AnchorRef>) -> BTreeSet<AnchorRef> {
+        let ks: BTreeSet<usize> = anchors.iter().filter_map(|(si, ai)| self.sources.get(*si)?.get(*ai).copied()).collect();
+        let mut out = BTreeSet::new();
+        let mut first = 0;
+        for (si, sp) in self.base.subpaths.iter().enumerate() {
+            out.extend(ks.range(first..first + sp.anchors.len()).map(|k| (si, k - first)));
+            first += sp.anchors.len();
+        }
+        out
+    }
+
+    /// The first anchor of the path as drawn that anchor `(si, ai)` of `base` gives.
+    pub fn drawn_anchor(&self, (si, ai): AnchorRef) -> Option<AnchorRef> {
+        let first: usize = self.base.subpaths.get(..si)?.iter().map(|sp| sp.anchors.len()).sum();
+        let k = first + ai;
+        self.sources.get(si)?.iter().position(|s| *s == k).map(|drawn| (si, drawn))
+    }
+
     /// The radius and kind `corners` share (each `None` when they differ, or for no corners).
     /// Radius is what was set ([`LiveCorners::radius`]: document lengths, or a fraction in 0..1
     /// when [`LiveCorners::radii_relative`]), not the fitted draw size ([`LiveCorners::drawn_radius`]).
@@ -325,13 +351,8 @@ pub fn edit_corner_anchors(
     anchors: &BTreeSet<AnchorRef>,
     edit: impl FnOnce(&mut PathData, &BTreeSet<AnchorRef>),
 ) -> Option<()> {
-    live.as_ref()?;
-    if let Some(LiveShape::Rectangle { xf, .. }) = live.as_deref() {
-        let [a, b, c, d, _, _] = xf.as_coeffs();
-        let scale = (a * a + b * b).max(c * c + d * d).max(1e-12);
-        if ((a * a + b * b) - (c * c + d * d)).abs() > 1e-9 * scale || (a * c + b * d).abs() > 1e-9 * scale {
-            return None;
-        }
+    if live.as_deref().is_none_or(uneven_rectangle) {
+        return None;
     }
     let (mut base, moved, mut radii, kinds, relative) = {
         let lc = LiveCorners::new(path, live.as_deref())?;
@@ -366,6 +387,156 @@ pub fn edit_corner_anchors(
     let l = LiveShape::Path { base, radii, kinds, radii_relative: relative };
     *path = l.to_path();
     *live = Some(Box::new(l));
+    Some(())
+}
+
+/// Whether `live` is a rectangle whose transform shears it or scales it unevenly.
+fn uneven_rectangle(live: &LiveShape) -> bool {
+    let LiveShape::Rectangle { xf, .. } = live else { return false };
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    let scale = (a * a + b * b).max(c * c + d * d).max(1e-12);
+    ((a * a + b * b) - (c * c + d * d)).abs() > 1e-9 * scale || (a * c + b * d).abs() > 1e-9 * scale
+}
+
+/// Change the anchors of the uncut outline of a path with cut Live Corners and cut the corners
+/// again. `edit` gets the outline in document space and returns, for each of its anchors after
+/// the change, the index of the anchor before the change it is (`None` for an anchor it added).
+/// Each corner keeps its radius and kind, and an added anchor has none; relative radii keep their
+/// document lengths. A live rectangle or polygon becomes a [`LiveShape::Path`] with that outline,
+/// and a path left with no radius and no corner kind other than round (or with no anchor) is a
+/// plain path. Returns `None`, leaving the path unchanged, as [`edit_corner_anchors`] does, or when
+/// `edit` returns `None` or does not list one entry per anchor.
+fn rebuild_corner_outline(
+    path: &mut PathData,
+    live: &mut Option<Box<LiveShape>>,
+    edit: impl FnOnce(&mut PathData) -> Option<Vec<Option<usize>>>,
+) -> Option<()> {
+    if live.as_deref().is_none_or(uneven_rectangle) {
+        return None;
+    }
+    let (mut base, lengths, kinds, relative) = {
+        let lc = LiveCorners::new(path, live.as_deref())?;
+        if !lc.is_cut() {
+            return None;
+        }
+        let base = lc.base.transformed(lc.xf);
+        let mut radii = lc.radii.clone();
+        radii.resize(base.anchor_count(), 0.0);
+        let lengths = if lc.relative {
+            let mut l = LiveShape::Path { base: base.clone(), radii, kinds: vec![], radii_relative: true };
+            convert_radii_relative(&mut l, false);
+            let LiveShape::Path { radii, .. } = l else { return None };
+            radii
+        } else {
+            radii
+        };
+        (base, lengths, lc.kinds.clone(), lc.relative)
+    };
+    let from = edit(&mut base)?;
+    if from.len() != base.anchor_count() {
+        return None;
+    }
+    let radii: Vec<f64> = from.iter().map(|f| f.and_then(|i| lengths.get(i).copied()).unwrap_or(0.0)).collect();
+    let kinds: Vec<CornerKind> = from.iter().map(|f| f.and_then(|i| kinds.get(i).copied()).unwrap_or_default()).collect();
+    if radii.iter().all(|r| *r <= 0.0) && kinds.iter().all(|k| *k == CornerKind::Round) {
+        *path = base;
+        *live = None;
+        return Some(());
+    }
+    let mut l = LiveShape::Path { base, radii, kinds, radii_relative: false };
+    convert_radii_relative(&mut l, relative);
+    *path = l.to_path();
+    *live = Some(Box::new(l));
+    Some(())
+}
+
+/// Add an anchor at `t` (0..1) on segment `seg` of subpath `si` of a path with cut Live Corners:
+/// it goes on the side of the uncut outline that the segment is part of, at the point of the
+/// segment at `t`, and the corners are cut again, keeping their radii and kinds
+/// ([`rebuild_corner_outline`]). Returns the new anchor's index in subpath `si` of the path as
+/// drawn, or `None`, leaving the path unchanged, for a segment that is a corner's cut, a segment
+/// that does not exist, or a path [`edit_corner_anchors`] leaves as it is.
+pub fn insert_corner_anchor(path: &mut PathData, live: &mut Option<Box<LiveShape>>, si: usize, seg: usize, t: f64) -> Option<usize> {
+    let (target, first, local) = {
+        let lc = LiveCorners::new(path, live.as_deref())?;
+        let sp = path.subpaths.get(si)?;
+        let from = lc.sources.get(si)?;
+        if seg >= sp.segment_count() || from.len() != sp.anchors.len() {
+            return None;
+        }
+        let (ka, kb) = (*from.get(seg)?, *from.get((seg + 1) % from.len())?);
+        // Both ends from one corner: the segment is that corner's cut.
+        if ka == kb {
+            return None;
+        }
+        let first: usize = lc.base.subpaths.get(..si)?.iter().map(|s| s.anchors.len()).sum();
+        let outline = lc.base.subpaths.get(si)?;
+        let local = ka.checked_sub(first).filter(|a| *a < outline.anchors.len())?;
+        if !outline.has_segment(local, true) || kb != first + (local + 1) % outline.anchors.len() {
+            return None;
+        }
+        (sp.segment(seg).eval(t.clamp(0.0, 1.0)), first, local)
+    };
+    let new_index = first + local + 1;
+    let (mut p, mut l) = (path.clone(), live.clone());
+    rebuild_corner_outline(&mut p, &mut l, |base| {
+        let sp = base.subpaths.get_mut(si)?;
+        // A straight side is a cubic with its handles on its ends too, so the parameter of the
+        // point nearest `target` puts the new anchor there on either kind of side.
+        let tb = sp.segment(local).nearest(target, 1e-9).t;
+        sp.insert_anchor(local, tb.clamp(0.0, 1.0));
+        Some((0..base.anchor_count()).map(|j| if j < new_index { Some(j) } else { (j > new_index).then(|| j - 1) }).collect())
+    })?;
+    let drawn = match LiveCorners::new(&p, l.as_deref()) {
+        Some(lc) => lc.sources.get(si)?.iter().position(|k| *k == new_index)?,
+        None => local + 1,
+    };
+    *path = p;
+    *live = l;
+    Some(drawn)
+}
+
+/// Remove the anchors of the uncut outline that `anchors` (of the path as drawn) come from, so a
+/// cut corner goes when either of its anchors is removed, and cut the remaining corners again,
+/// keeping their radii and kinds ([`rebuild_corner_outline`]). `remove` takes the listed anchors
+/// (in ascending order) out of one subpath of the outline, refitting the curve round each; a
+/// subpath left with fewer than two anchors is removed, and a path left with none is an empty plain
+/// path. Returns `None`, leaving the path unchanged, when no anchor maps to the outline, when
+/// `remove` does not remove exactly the anchors listed, or for a path [`edit_corner_anchors`]
+/// leaves as it is.
+pub fn remove_corner_anchors(
+    path: &mut PathData,
+    live: &mut Option<Box<LiveShape>>,
+    anchors: &BTreeSet<AnchorRef>,
+    mut remove: impl FnMut(&mut SubPath, &[usize]),
+) -> Option<()> {
+    let outline = LiveCorners::new(path, live.as_deref())?.outline_anchors(anchors);
+    if outline.is_empty() {
+        return None;
+    }
+    let (mut p, mut l) = (path.clone(), live.clone());
+    rebuild_corner_outline(&mut p, &mut l, |base| {
+        let mut from = vec![];
+        let mut first = 0;
+        for (si, sp) in base.subpaths.iter_mut().enumerate() {
+            let n = sp.anchors.len();
+            let gone: Vec<usize> = outline.range((si, 0)..=(si, usize::MAX)).map(|&(_, ai)| ai).collect();
+            if !gone.is_empty() {
+                remove(sp, &gone);
+                if sp.anchors.len() + gone.len() != n {
+                    return None;
+                }
+            }
+            if sp.anchors.len() >= 2 {
+                from.extend((0..n).filter(|ai| gone.binary_search(ai).is_err()).map(|ai| Some(first + ai)));
+            }
+            first += n;
+        }
+        base.subpaths.retain(|sp| sp.anchors.len() >= 2);
+        Some(from)
+    })?;
+    *path = p;
+    *live = l;
     Some(())
 }
 
