@@ -117,18 +117,38 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
 /// is compared as written, and its write then reports its own error.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
-    let mut targets = std::collections::HashSet::new();
+    // Files that exist are compared by their real paths. A file a write would create is also
+    // compared with every other destination by `target_key`.
+    let mut exact = std::collections::HashSet::new();
+    let mut folded: std::collections::HashMap<std::path::PathBuf, bool> = std::collections::HashMap::new();
     for path in paths {
         let real = crate::file_access::resolve(path)
             .ok()
             .or_else(|| dangling_target(path))
             .or_else(|| std::path::absolute(path).ok())
             .unwrap_or_else(|| std::path::PathBuf::from(path));
-        if !targets.insert(real) {
+        let exists = std::fs::symlink_metadata(&real).is_ok();
+        let same_new_file = match folded.insert(target_key(real.clone(), FOLD_CASE), exists) {
+            Some(other_exists) => !(exists && other_exists),
+            None => false,
+        };
+        if !exact.insert(real) || same_new_file {
             return Err(EngineError::Other("output destinations resolve to the same file".into()));
         }
     }
     Ok(())
+}
+
+/// Whether file names ignore letter case: Windows and macOS file systems do by default, so `A.png`
+/// and `a.png` name one file there. Files that already exist are compared by their real paths, so a
+/// case-sensitive folder's `A.png` and `a.png` stay two files.
+#[cfg(not(target_arch = "wasm32"))]
+const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// `real` as compared with the other destinations: in lowercase when `fold_case`.
+#[cfg(not(target_arch = "wasm32"))]
+fn target_key(real: std::path::PathBuf, fold_case: bool) -> std::path::PathBuf {
+    if fold_case { std::path::PathBuf::from(real.to_string_lossy().to_lowercase()) } else { real }
 }
 
 /// The file a write to `path` creates when `path` is a link (or a chain of at most 40 links) that
@@ -161,6 +181,18 @@ fn dangling_target(path: &str) -> Option<std::path::PathBuf> {
         }
     }
     .or_else(|| std::path::absolute(&at).ok())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod case_tests {
+    use std::path::PathBuf;
+
+    #[test]
+    fn names_that_differ_only_in_case_are_the_same_file_where_case_is_ignored() {
+        let key = |p: &str, fold| super::target_key(PathBuf::from(p), fold);
+        assert_eq!(key("/out/Out.png", true), key("/out/out.png", true), "one file where case is ignored");
+        assert_ne!(key("/out/Out.png", false), key("/out/out.png", false), "two files where case counts");
+    }
 }
 
 /// `a` with the fields of `b`.

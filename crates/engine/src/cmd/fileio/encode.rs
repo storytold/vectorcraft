@@ -135,6 +135,27 @@ pub(super) fn add_note(notes: &mut Vec<Note>, note: Note) {
     }
 }
 
+/// Whether `\` separates folders in a path: on Windows and on the web, where paths may come from
+/// Windows. On other platforms `\` is a character of a file name.
+const BACKSLASH_SEPARATES: bool = cfg!(any(windows, target_arch = "wasm32"));
+
+/// The length of `path`'s folder part, its last separator included.
+fn dir_len(path: &str, backslash: bool) -> usize {
+    let at = if backslash { path.rfind(['/', '\\']) } else { path.rfind('/') };
+    at.map_or(0, |i| i + 1)
+}
+
+#[cfg(test)]
+mod dir_tests {
+    #[test]
+    fn a_backslash_is_part_of_a_file_name_where_it_does_not_separate_folders() {
+        assert_eq!(super::dir_len("out/a\\b.svg", false), 4, "the file a\\b.svg is in out/");
+        assert_eq!(super::dir_len("a\\b.svg", false), 0);
+        assert_eq!(super::dir_len("out\\a\\b.svg", true), 6);
+        assert_eq!(super::dir_len("b.svg", true), 0);
+    }
+}
+
 impl Encoded {
     pub(super) fn one(bytes: Vec<u8>) -> Self {
         Self { files: vec![(None, bytes)], ..Self::default() }
@@ -180,7 +201,7 @@ impl Encoded {
     /// under their own names, then the image maps as `{image stem}.html` or `.map`.
     pub fn named<'a>(&'a self, doc: &Document, path: &str) -> Vec<(String, Cow<'a, [u8]>)> {
         // Siblings keep the path's own separators (this runs on every platform and on the web).
-        let dir = &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)];
+        let dir = &path[..dir_len(path, BACKSLASH_SEPARATES)];
         let sibling = |name: &str| format!("{dir}{name}");
         let mut out: Vec<(String, Cow<[u8]>)> = match self.files.as_slice() {
             [(_, bytes)] => vec![(path.to_string(), Cow::Borrowed(bytes.as_slice()))],
