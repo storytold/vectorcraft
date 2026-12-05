@@ -718,7 +718,7 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let (w, h) = (w as u32, h as u32);
-        let Some(to_doc) = self.image_space() else {
+        let Some(to_doc) = self.raster_space() else {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         };
@@ -826,7 +826,7 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         };
-        let Some(to_doc) = self.image_space() else {
+        let Some(to_doc) = self.raster_space() else {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         };

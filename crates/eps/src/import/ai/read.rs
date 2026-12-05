@@ -728,8 +728,12 @@ struct Reader<'a> {
     page_art: bool,
     /// The declared `%AI24_LargeCanvasScale` (1 without one), applied or not.
     canvas_scale: f64,
-    /// [`Structure::symbols_own_size`], from the header's `%%Creator`.
-    symbols_own_size: bool,
+    /// The header's `%%Creator` names VectorCraft's editing writer.
+    own_editing_data: bool,
+    /// The header's `%%Creator` names Adobe Illustrator.
+    illustrator_editing_data: bool,
+    /// The header marks this writer's tile rasters, or a pattern reader has selected that origin.
+    pattern_rasters_use_canvas_origin: bool,
     /// `%AI5_RulerUnits` from the header (Illustrator 7 spec table 3, plus centimeters and pixels).
     ruler_units: Option<u8>,
     /// This reader reads a pattern's definition (see [`Reader::define_pattern`]).
@@ -948,7 +952,9 @@ impl<'a> Reader<'a> {
             large_canvas: None,
             page_art: false,
             canvas_scale: 1.0,
-            symbols_own_size: false,
+            own_editing_data: false,
+            illustrator_editing_data: false,
+            pattern_rasters_use_canvas_origin: false,
             ruler_units: None,
             pattern: None,
             pattern_tiles: HashMap::new(),
