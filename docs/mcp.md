@@ -12732,7 +12732,7 @@ import) but can't be written.
 ## DXF import
 
 `document.open` reads ASCII DXF drawings of any version (by content or the `.dxf` extension), and `file.place`
-places one as a group. Both take `dxf: {layout, unit, scale, fit, fitTo, scaleLineweights, center, mergeLayers}`
+places one as a group. Both take `dxf: {layout, unit, scale, fit, fitTo, scaleLineweights, center, mergeLayers, xrefPaths}`
 (all optional). `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
 (`Model` first, then the paper layouts), `layers`, and the default ratio (`unit`, `scale`: the drawing at 1:1 in its
 own unit; unitless metric drawings read millimetres, imperial ones inches). A ratio is 1 `unit` of the art = `scale`
@@ -12749,6 +12749,18 @@ lines of its visible edges (closed when every edge is visible), and a polygon me
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
 vertices are missing, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
+
+External references draw the DXF or DWG drawings they name, where they are inserted. A reference's file is looked
+for at its stored path (a relative one from the folder of the drawing that names it), with `\` read as a folder
+separator, then by its file name in that folder. Its model space comes in at its `$INSBASE`, scaled from its drawing
+unit to the host's, as a symbol named after the reference; its layers, linetypes, text styles and blocks are named
+`<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. References nest up to
+8 deep; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
+drawing, are not followed. One import reads at most 64 referenced drawings and 256 MB. A reference that isn't found is left out with a warning naming
+it. `dxf.xrefPaths: {name: path}` reads a reference (by its name, `Plan|Doors` for one nested in `Plan`) from another
+file, a relative path from the working folder. `document.dxfInfo` lists `xrefs: [{name, path, found}]`, `found`
+being the file the import reads or `null`. The DXF Import Options dialog lists the references, nested ones that
+weren't found included, and Locate… picks the drawing for one; its preview reads them on a background job.
 
 DWG drawings (by content or the `.dwg` extension) open, place and answer `document.dxfInfo` the same way, with the
 same `dxf` options: craft-dwg converts the drawing to DXF (acadrust 0.6.6, MPL-2.0) and the DXF reader reads that.

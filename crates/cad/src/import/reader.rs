@@ -22,6 +22,8 @@ pub(crate) struct Header {
     pub ltscale: f64,
     /// `$LWDEFAULT`: the default lineweight (hundredths of a millimetre).
     pub lwdefault: i32,
+    /// `$INSBASE`: where the drawing sits when another drawing references it.
+    pub insbase: Option<Point>,
 }
 
 /// A layer of the LAYER table.
@@ -45,8 +47,27 @@ pub(crate) struct BlockDef<'a> {
     pub name: String,
     pub base: Point,
     pub records: Vec<EntityRecord<'a>>,
-    /// A reference to another drawing (its art isn't in this file).
+    /// A reference to another drawing whose art isn't in this file (not found, or not read).
     pub xref: bool,
+    /// An overlay: a reference that is not followed when the drawing holding it is itself referenced.
+    pub overlay: bool,
+    /// A saved block owned by an external reference.
+    pub dependent: bool,
+    /// The path of the drawing an external reference names, as stored.
+    pub xref_path: Option<String>,
+    /// For art read from a referenced drawing: the name its layers, linetypes, text styles and
+    /// blocks take before `|` in this drawing.
+    pub prefix: Option<String>,
+    /// Drawing units of this drawing per unit of the block's art (a referenced drawing in another
+    /// unit); 1 otherwise.
+    pub scale: f64,
+}
+
+impl BlockDef<'_> {
+    /// From the block's coordinates to its parent's, less its base point.
+    pub fn frame(&self) -> vectorcraft_geom::Affine {
+        vectorcraft_geom::Affine::scale(self.scale) * vectorcraft_geom::Affine::translate(-self.base.to_vec2())
+    }
 }
 
 /// A layout: model space, or a paper layout with the block holding its art.
@@ -98,6 +119,7 @@ impl<'a> Drawing<'a> {
             measurement: h.measurement(),
             ltscale: h.ltscale(),
             lwdefault: i32::from(h.lwdefault()),
+            insbase: h.point("INSBASE").map(point),
         };
         let mut d = Drawing { header, sections: doc.sections, ..Drawing::default() };
         for l in doc.layers() {
@@ -116,7 +138,17 @@ impl<'a> Drawing<'a> {
             if b.name.is_empty() {
                 continue;
             }
-            let def = BlockDef { name: b.name.to_string(), base: point(b.base()), xref: b.flags() & 4 != 0, records: b.entities };
+            let def = BlockDef {
+                name: b.name.to_string(),
+                base: point(b.base()),
+                xref: b.is_xref(),
+                overlay: b.flags() & 8 != 0,
+                dependent: b.flags() & 16 != 0,
+                xref_path: b.xref_path().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
+                prefix: None,
+                scale: 1.0,
+                records: b.entities,
+            };
             d.blocks.insert(b.name.to_uppercase(), def);
         }
         d.entities = doc.entities;
@@ -146,6 +178,66 @@ impl<'a> Drawing<'a> {
     pub fn layer(&self, name: &str) -> Option<&LayerDef> {
         self.layer_index.get(&name.to_uppercase()).and_then(|i| self.layers.get(*i))
     }
+
+    /// Make external reference `key` (a block's upper-case name) show `child`, the drawing it
+    /// names, `scale` units of this drawing per unit of `child`. The block's art becomes `child`'s
+    /// model space, and `child`'s layers, linetypes, text styles and blocks come in named
+    /// `<block>|<name>`, as CAD apps name them (its layer 0 is this drawing's). Its linetypes are
+    /// scaled by its `$LTSCALE` over this drawing's.
+    pub fn attach(&mut self, key: &str, child: Drawing<'a>, scale: f64) {
+        let Some(name) = self.blocks.get(key).map(|b| b.name.clone()) else { return };
+        let upper = name.to_uppercase();
+        let lt = |t: &str| if is_keyword_linetype(t) { t.to_string() } else { format!("{upper}|{t}") };
+        for l in &child.layers {
+            if l.name == "0" {
+                continue;
+            }
+            let renamed = format!("{name}|{}", l.name);
+            if self.layer(&renamed).is_none() {
+                self.layer_index.insert(renamed.to_uppercase(), self.layers.len());
+                self.layers.push(LayerDef { name: renamed, linetype: lt(&l.linetype), ..l.clone() });
+            }
+        }
+        // Dashes are drawn at this drawing's `$LTSCALE`: `child`'s keep the length its own gives them.
+        let (own, host) = (child.header.ltscale, self.header.ltscale);
+        let ltscale = if own.is_finite() && host.is_finite() && own > 0.0 && host > 0.0 { own / host } else { 1.0 };
+        for (k, pattern) in &child.linetypes {
+            self.linetypes.insert(lt(k), pattern.iter().map(|v| v * ltscale).collect());
+        }
+        for (k, family) in &child.styles {
+            self.styles.insert(format!("{upper}|{k}"), family.clone());
+        }
+        let records = child.layout(MODEL).map(|m| child.layout_records(m)).unwrap_or_default();
+        let base = child.header.insbase;
+        for (k, mut b) in child.blocks {
+            let own = block_name(&k);
+            if own.starts_with(MODEL_BLOCK) || own.starts_with(PAPER_BLOCK) {
+                continue;
+            }
+            b.prefix = Some(b.prefix.map_or_else(|| name.clone(), |p| format!("{name}|{p}")));
+            b.name = format!("{name}|{}", b.name);
+            // The drawing read wins over a copy of its block the host saved, which can be older.
+            self.blocks.insert(format!("{upper}|{k}"), b);
+        }
+        if let Some(b) = self.blocks.get_mut(key) {
+            b.records = records;
+            b.xref = false;
+            b.prefix = Some(name);
+            b.scale = scale;
+            // The base point is in `child`'s units: this drawing's base point, measured in them.
+            b.base = base.unwrap_or(Point::new(b.base.x / scale, b.base.y / scale));
+        }
+    }
+}
+
+/// The block's own name after any reference prefixes.
+pub(crate) fn block_name(name: &str) -> &str {
+    name.rsplit('|').next().unwrap_or(name)
+}
+
+/// `BYLAYER`, `BYBLOCK` and `CONTINUOUS`, which name no linetype of the table.
+pub(crate) fn is_keyword_linetype(name: &str) -> bool {
+    ["BYLAYER", "BYBLOCK", "CONTINUOUS"].iter().any(|k| k.eq_ignore_ascii_case(name))
 }
 
 pub(crate) fn point(p: model::Point) -> Point {

@@ -62,6 +62,9 @@ pub struct LoadOptions {
     /// Each page of a PDF opens as a placed document linked to that page of its file, on an
     /// artboard of its own, instead of as editable art (`linkPages`; see [`linked_pages`]).
     pub link_pages: bool,
+    /// The path of the file read, when it has one: a DXF or DWG drawing's external references are
+    /// found from its folder.
+    pub path: Option<String>,
 }
 
 impl Default for LoadOptions {
@@ -84,6 +87,7 @@ impl Default for LoadOptions {
             embedded_fonts: true,
             native: true,
             link_pages: false,
+            path: None,
         }
     }
 }
@@ -166,6 +170,7 @@ impl LoadOptions {
             // The command's opt-out also skips the embedded VectorCraft document.
             native: editing_data,
             link_pages,
+            path: None,
         })
     }
 

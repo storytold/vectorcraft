@@ -1,0 +1,429 @@
+//! External references: the drawing a reference names drawn where it is inserted, with its own
+//! layers and blocks; references found by a given path; missing ones listed; nesting, cycles and
+//! overlays; drawings in another unit.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use kurbo::ParamCurve;
+use vectorcraft_color::Paint;
+use vectorcraft_doc::{Document, Node, NodeKind, Unit};
+use vectorcraft_geom::Point;
+
+use super::*;
+
+/// A DXF file: `header` variables, `tables`, `blocks` and `entities`, each `(code, value)` pairs.
+fn drawing(header: &[(i32, &str)], tables: &[(i32, &str)], blocks: &[(i32, &str)], entities: &[(i32, &str)]) -> Vec<u8> {
+    let mut p: Vec<(i32, &str)> = vec![(0, "SECTION"), (2, "HEADER")];
+    p.extend_from_slice(header);
+    p.extend([(0, "ENDSEC"), (0, "SECTION"), (2, "TABLES")]);
+    p.extend_from_slice(tables);
+    p.extend([(0, "ENDSEC"), (0, "SECTION"), (2, "BLOCKS")]);
+    p.extend_from_slice(blocks);
+    p.extend([(0, "ENDSEC"), (0, "SECTION"), (2, "ENTITIES")]);
+    p.extend_from_slice(entities);
+    p.extend([(0, "ENDSEC"), (0, "EOF")]);
+    p.iter().map(|(c, v)| format!("{c:>3}\n{v}\n")).collect::<String>().into_bytes()
+}
+
+/// An external reference block `name` naming `path`, with group 70 `flags` (4: attached, 12: an
+/// overlay).
+fn xref_block<'a>(name: &'a str, path: &'a str, flags: &'a str) -> Vec<(i32, &'a str)> {
+    vec![(0, "BLOCK"), (8, "0"), (2, name), (70, flags), (10, "0"), (20, "0"), (3, name), (1, path), (0, "ENDBLK")]
+}
+
+fn insert(name: &'static str, x: &'static str, y: &'static str) -> Vec<(i32, &'static str)> {
+    vec![(0, "INSERT"), (8, "0"), (2, name), (10, x), (20, y)]
+}
+
+/// A layer table of `name` in colour index `color`.
+fn layer(name: &'static str, color: &'static str) -> Vec<(i32, &'static str)> {
+    vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, name), (70, "0"), (62, color), (6, "CONTINUOUS"), (0, "ENDTAB")]
+}
+
+/// A line 10 units along x from the origin on layer `Walls`, its colour the layer's.
+const WALL: &[(i32, &str)] = &[(0, "LINE"), (8, "Walls"), (10, "0"), (20, "0"), (11, "10"), (21, "0")];
+
+/// A host drawing whose layer `Walls` is red, inserting reference `Plan` (`plan.dxf`) at 100, 50.
+fn host(flags: &'static str) -> Vec<u8> {
+    drawing(&[], &layer("Walls", "1"), &xref_block("Plan", "plan.dxf", flags), &insert("Plan", "100", "50"))
+}
+
+/// `plan.dxf`: its own layer `Walls`, green, holding [`WALL`].
+fn plan() -> Vec<u8> {
+    drawing(&[], &layer("Walls", "3"), &[], WALL)
+}
+
+/// Files by path relative to `/x/`; the reads asked for, with the drawing they were
+/// asked from.
+struct Disk {
+    files: HashMap<&'static str, Vec<u8>>,
+    asked: RefCell<Vec<(String, Option<String>)>>,
+}
+
+impl Disk {
+    fn new(files: &[(&'static str, Vec<u8>)]) -> Self {
+        Disk { files: files.iter().cloned().collect(), asked: RefCell::new(vec![]) }
+    }
+
+    fn read(&self, stored: &str, from: Option<&str>, max: u64) -> XrefFile {
+        self.asked.borrow_mut().push((stored.to_string(), from.map(str::to_string)));
+        let folder = from.and_then(|p| p.strip_prefix("/x/")).and_then(|p| p.rsplit_once('/')).map(|(folder, _)| folder);
+        let path = match folder {
+            Some(folder) if !stored.starts_with('/') => format!("{folder}/{stored}"),
+            _ => stored.to_string(),
+        };
+        match self.files.get(path.as_str()) {
+            Some(b) if b.len() as u64 > max => XrefFile::TooLarge { path: format!("/x/{path}") },
+            Some(b) => XrefFile::Read { path: format!("/x/{path}"), bytes: b.clone() },
+            None => XrefFile::NotFound,
+        }
+    }
+
+    fn import(&self, bytes: &[u8], o: &ImportOptions) -> Imported {
+        let read = |s: &str, f: Option<&str>, m: u64| self.read(s, f, m);
+        // A given path's read is recorded as asked from `<given>`.
+        let given = |s: &str, m: u64| self.read(s, Some("<given>"), m);
+        // `/x/alias/` is another path to `/x/`.
+        let identity = |p: &str| p.replace("/alias/", "/");
+        import_with(bytes, o, &Xrefs { path: Some("/x/host.dxf"), read: &read, given: &given, identity: &identity }).unwrap()
+    }
+}
+
+/// Points at 1:1, not centred: drawing (x, y) lands at document (x, artboard height − y).
+fn points() -> ImportOptions {
+    ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), center: false, ..ImportOptions::default() }
+}
+
+fn symbol<'d>(doc: &'d Document, name: &str) -> &'d Node {
+    &doc.symbols.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no symbol {name}: {:?}", names(doc))).art
+}
+
+fn names(doc: &Document) -> Vec<&str> {
+    doc.symbols.iter().map(|s| s.name.as_str()).collect()
+}
+
+/// The ends of a path's first segment.
+fn ends(n: &Node) -> (Point, Point) {
+    let NodeKind::Path { path, .. } = &n.kind else { panic!("not a path: {:?}", n.kind) };
+    let s = path.to_bezpath().segments().next().unwrap();
+    (s.eval(0.0), s.eval(1.0))
+}
+
+fn stroke(n: &Node) -> [u8; 4] {
+    match n.appearance.stroke().map(|s| &s.paint) {
+        Some(Paint::Solid { color, .. }) => color.to_rgba8(1.0),
+        other => panic!("not a solid stroke: {other:?}"),
+    }
+}
+
+/// The one symbol instance of `doc` and its transform.
+fn instance(doc: &Document) -> (String, vectorcraft_geom::Affine) {
+    let mut out = vec![];
+    doc.walk(|n| {
+        if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+            out.push((symbol.clone(), *xf));
+        }
+    });
+    let [one] = &out[..] else { panic!("{out:?}") };
+    one.clone()
+}
+
+#[test]
+fn an_external_reference_draws_the_drawing_it_names_with_its_own_layers() {
+    let disk = Disk::new(&[("plan.dxf", plan())]);
+    let r = disk.import(&host("4"), &points());
+    assert_eq!(r.missing_xrefs, vec![]);
+    assert!(r.warnings.iter().all(|w| !w.contains("external")), "{:?}", r.warnings);
+    // Found from the imported drawing's folder.
+    assert_eq!(disk.asked.borrow().as_slice(), &[("plan.dxf".to_string(), Some("/x/host.dxf".to_string()))]);
+    let doc = &r.document;
+    let (name, xf) = instance(doc);
+    assert_eq!(name, "Plan");
+    let (a, b) = ends(symbol(doc, "Plan"));
+    let h = doc.artboards[0].rect.height();
+    assert!((xf * a).distance(Point::new(100.0, h - 50.0)) < 1e-9, "{:?}", xf * a);
+    assert!((xf * b).distance(Point::new(110.0, h - 50.0)) < 1e-9, "{:?}", xf * b);
+    // Its layer Walls is its own (green), not the host's Walls (red).
+    assert_eq!(stroke(symbol(doc, "Plan")), [0, 255, 0, 255]);
+}
+
+#[test]
+fn a_reference_not_found_is_listed_and_left_out() {
+    let disk = Disk::new(&[]);
+    let r = disk.import(&host("4"), &points());
+    assert_eq!(r.missing_xrefs, vec![Xref { name: "Plan".into(), path: "plan.dxf".into() }]);
+    assert!(r.warnings.iter().any(|w| w.contains("`Plan` (plan.dxf) wasn't found")), "{:?}", r.warnings);
+    assert!(r.document.symbols.is_empty());
+    // Without a way to read files, every reference is missing.
+    let r = import(&host("4"), &points()).unwrap();
+    assert_eq!(r.missing_xrefs.len(), 1);
+}
+
+#[test]
+fn a_reference_naming_no_drawing_is_listed_with_an_empty_path_and_can_be_located() {
+    for nested in [false, true] {
+        for absent in [false, true] {
+            let mut blocks = xref_block("Rooms", "", "4");
+            if absent {
+                blocks.retain(|(code, _)| *code != 1);
+            }
+            let pathless = drawing(&[], &[], &blocks, &insert("Rooms", "0", "0"));
+            let bytes = if nested { host("4") } else { pathless.clone() };
+            let disk = Disk::new(&[("plan.dxf", pathless), ("/moved/rooms.dxf", plan())]);
+            let name = if nested { "Plan|Rooms" } else { "Rooms" };
+            let r = disk.import(&bytes, &points());
+            assert_eq!(r.missing_xrefs, vec![Xref { name: name.into(), path: String::new() }]);
+            assert!(r.warnings.iter().any(|w| w == &format!("the external reference `{name}` names no drawing: it is left out")));
+            let o = ImportOptions { xref_paths: vec![(name.into(), "/moved/rooms.dxf".into())], ..points() };
+            let r = disk.import(&bytes, &o);
+            assert!(r.missing_xrefs.is_empty());
+            assert!(names(&r.document).contains(&name), "the located drawing comes in");
+        }
+    }
+}
+
+#[test]
+fn a_given_path_is_read_instead_of_the_stored_one() {
+    let disk = Disk::new(&[("/moved/plan.dxf", plan())]);
+    let o = ImportOptions { xref_paths: vec![("PLAN".into(), "/moved/plan.dxf".into())], ..points() };
+    let r = disk.import(&host("4"), &o);
+    assert_eq!(r.missing_xrefs, vec![]);
+    assert_eq!(disk.asked.borrow().as_slice(), &[("/moved/plan.dxf".to_string(), Some("<given>".to_string()))]);
+    assert_eq!(names(&r.document), ["Plan"]);
+}
+
+#[test]
+fn a_referenced_drawings_blocks_and_references_come_in_under_its_name() {
+    // The host has its own Door (a line up); plan.dxf has another Door (a line across) and
+    // references rooms.dxf, found from plan.dxf's folder.
+    let host_door = [
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Door"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (10, "0"),
+        (20, "0"),
+        (11, "0"),
+        (21, "7"),
+        (0, "ENDBLK"),
+    ];
+    let mut blocks = xref_block("Plan", "plan.dxf", "4");
+    blocks.extend(host_door);
+    let mut ents = insert("Plan", "0", "0");
+    ents.extend(insert("Door", "50", "0"));
+    let host = drawing(&[], &[], &blocks, &ents);
+    let mut plan_blocks = vec![
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Door"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (10, "0"),
+        (20, "0"),
+        (11, "3"),
+        (21, "0"),
+        (0, "ENDBLK"),
+    ];
+    plan_blocks.extend(xref_block("Rooms", "rooms.dxf", "4"));
+    let mut plan_ents = insert("Door", "0", "0");
+    plan_ents.extend(insert("Rooms", "0", "0"));
+    let plan = drawing(&[], &[], &plan_blocks, &plan_ents);
+    let disk = Disk::new(&[("plan.dxf", plan), ("rooms.dxf", drawing(&[], &[], &[], WALL))]);
+    let r = disk.import(&host, &points());
+    assert_eq!(r.missing_xrefs, vec![]);
+    assert_eq!(disk.asked.borrow()[1], ("rooms.dxf".to_string(), Some("/x/plan.dxf".to_string())));
+    let doc = &r.document;
+    let mut got = names(doc);
+    got.sort_unstable();
+    assert_eq!(got, ["Door", "Plan", "Plan|Door", "Plan|Rooms"]);
+    let across = ends(symbol(doc, "Plan|Door"));
+    assert!((across.1 - across.0).x > 2.0, "plan.dxf's own Door: {across:?}");
+    let up = ends(symbol(doc, "Door"));
+    assert!((up.1 - up.0).x.abs() < 1e-9, "the host's Door: {up:?}");
+}
+
+#[test]
+fn a_referenced_anonymous_block_stays_grouped_art() {
+    // These synthetic blocks contain two lines so the anonymous art forms a group.
+    let mut blocks = vec![(0, "BLOCK"), (2, "*D1"), (70, "1"), (10, "0"), (20, "0")];
+    blocks.extend_from_slice(WALL);
+    blocks.extend([(0, "LINE"), (8, "Walls"), (10, "0"), (20, "0"), (11, "0"), (21, "7"), (0, "ENDBLK")]);
+    let plan = drawing(&[], &layer("Walls", "3"), &blocks, &insert("*D1", "0", "0"));
+    let r = Disk::new(&[("plan.dxf", plan)]).import(&host("4"), &points());
+    assert_eq!(names(&r.document), ["Plan"], "anonymous blocks don't become symbols");
+    let NodeKind::Group { children, .. } = &symbol(&r.document, "Plan").kind else { panic!("anonymous art isn't grouped") };
+    assert_eq!(children.len(), 2);
+    assert!(children.iter().all(|n| matches!(&n.kind, NodeKind::Path { .. })));
+}
+
+#[test]
+fn a_referenced_drawings_block_replaces_the_hosts_saved_copy_of_it() {
+    // The host saved `Plan|Door` as a line up; plan.dxf's Door is now a line across.
+    let block = |name: &'static str, flags: &'static str, x: &'static str, y: &'static str| {
+        let head = [(0, "BLOCK"), (8, "0"), (2, name), (70, flags), (10, "0"), (20, "0")];
+        let line = [(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, x), (21, y), (0, "ENDBLK")];
+        [&head[..], &line[..]].concat()
+    };
+    let mut blocks = xref_block("Plan", "plan.dxf", "4");
+    blocks.extend(block("Plan|Door", "48", "0", "7"));
+    let host = drawing(&[], &[], &blocks, &insert("Plan", "0", "0"));
+    let plan = drawing(&[], &[], &block("Door", "0", "3", "0"), &insert("Door", "0", "0"));
+    let r = Disk::new(&[("plan.dxf", plan)]).import(&host, &points());
+    let (a, b) = ends(symbol(&r.document, "Plan|Door"));
+    assert!((b - a).x > 2.0 && (b - a).y.abs() < 1e-9, "{a:?} {b:?}");
+}
+
+#[test]
+fn saved_dependent_references_are_read_only_through_their_owner() {
+    for (name, flags) in [("Plan|Rooms", "20"), ("SavedRooms", "20"), ("Plan|Rooms", "4")] {
+        let mut blocks = xref_block("Plan", "plans/plan.dxf", "4");
+        blocks.extend(xref_block(name, "rooms.dxf", flags));
+        let host = drawing(&[], &[], &blocks, &insert("Plan", "0", "0"));
+        let plan = drawing(&[], &[], &xref_block("Rooms", "rooms.dxf", "4"), &insert("Rooms", "0", "0"));
+        let disk = Disk::new(&[("plans/plan.dxf", plan), ("plans/rooms.dxf", drawing(&[], &[], &[], WALL))]);
+        let r = disk.import(&host, &points());
+        assert!(r.missing_xrefs.is_empty(), "{:?}", r.missing_xrefs);
+        assert!(r.warnings.iter().all(|w| !w.contains("wasn't found")), "{:?}", r.warnings);
+        assert_eq!(
+            disk.asked.borrow().as_slice(),
+            &[("plans/plan.dxf".to_string(), Some("/x/host.dxf".to_string())), ("rooms.dxf".to_string(), Some("/x/plans/plan.dxf".to_string())),]
+        );
+        let (a, b) = ends(symbol(&r.document, "Plan|Rooms"));
+        assert!(b.distance(a) > 0.0, "the nested drawing's art comes in");
+        assert_eq!(info(&host).unwrap().xrefs, vec![Xref { name: "Plan".into(), path: "plans/plan.dxf".into() }]);
+    }
+}
+
+#[test]
+fn a_referenced_drawings_linetype_replaces_the_hosts_saved_copy_of_it() {
+    let linetype = |name: &'static str, dash: &'static str, gap: &'static str| {
+        [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, name), (73, "2"), (49, dash), (49, gap), (0, "ENDTAB")]
+    };
+    let line = [(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")];
+    let plan = drawing(&[(9, "$LTSCALE"), (40, "3")], &linetype("DASHED", "10", "-5"), &[], &line);
+    let host =
+        drawing(&[(9, "$LTSCALE"), (40, "2")], &linetype("Plan|DASHED", "1", "-1"), &xref_block("Plan", "plan.dxf", "4"), &insert("Plan", "0", "0"));
+    let r = Disk::new(&[("plan.dxf", plan)]).import(&host, &points());
+    let dash = symbol(&r.document, "Plan").appearance.stroke().and_then(|s| s.dash.clone());
+    assert_eq!(dash.map(|d| d.pattern), Some(vec![30.0, 15.0]));
+}
+
+#[test]
+fn references_back_to_a_drawing_holding_them_and_overlays_inside_references_are_not_followed() {
+    // plan.dxf references the host back, and overlays notes.dxf.
+    let mut plan_blocks = xref_block("Back", "host.dxf", "4");
+    plan_blocks.extend(xref_block("Notes", "notes.dxf", "12"));
+    let mut plan_ents = insert("Back", "0", "0");
+    plan_ents.extend(insert("Notes", "0", "0"));
+    plan_ents.extend_from_slice(WALL);
+    let plan = drawing(&[], &[], &plan_blocks, &plan_ents);
+    let disk = Disk::new(&[("plan.dxf", plan), ("host.dxf", host("4")), ("notes.dxf", drawing(&[], &[], &[], WALL))]);
+    let r = disk.import(&host("4"), &points());
+    let asked: Vec<String> = disk.asked.borrow().iter().map(|(s, _)| s.clone()).collect();
+    assert_eq!(asked, ["plan.dxf", "host.dxf"], "the overlay inside plan.dxf isn't read");
+    assert!(r.warnings.iter().any(|w| w.contains("naming a drawing that holds them")), "{:?}", r.warnings);
+    // plan.dxf's own art still comes in.
+    assert!(names(&r.document).contains(&"Plan"));
+}
+
+#[test]
+fn a_reference_back_by_another_path_to_the_same_file_is_not_followed() {
+    // plan.dxf references the host as `alias/host.dxf`, another path to `/x/host.dxf`.
+    let plan = drawing(&[], &[], &xref_block("Back", "alias/host.dxf", "4"), &insert("Back", "0", "0"));
+    let disk = Disk::new(&[("plan.dxf", plan), ("alias/host.dxf", host("4"))]);
+    let r = disk.import(&host("4"), &points());
+    assert!(r.warnings.iter().any(|w| w.contains("naming a drawing that holds them")), "{:?}", r.warnings);
+    // The host read again isn't followed: plan.dxf isn't read a second time inside it.
+    let asked: Vec<String> = disk.asked.borrow().iter().map(|(s, _)| s.clone()).collect();
+    assert_eq!(asked, ["plan.dxf", "alias/host.dxf"]);
+}
+
+#[test]
+fn cyclic_reads_use_the_drawing_and_byte_allowances() {
+    let names: Vec<String> = (0..80).map(|i| format!("Back{i}")).collect();
+    let blocks: Vec<_> = names.iter().flat_map(|name| xref_block(name, "host.dxf", "4")).collect();
+    let host = drawing(&[], &[], &blocks, &[]);
+    let disk = Disk::new(&[("host.dxf", host.clone())]);
+    let allowances = RefCell::new(vec![]);
+    let read = |s: &str, f: Option<&str>, max: u64| {
+        allowances.borrow_mut().push(max);
+        disk.read(s, f, max)
+    };
+    let none = Xrefs::none();
+    let r = import_with(&host, &points(), &Xrefs { path: Some("/x/host.dxf"), read: &read, ..none }).unwrap();
+    assert!(disk.asked.borrow().len() <= 64, "{:?}", disk.asked.borrow());
+    assert!(allowances.borrow().len() > 1);
+    assert!(allowances.borrow().windows(2).all(|pair| pair[1] < pair[0]), "cyclic reads consume bytes");
+    assert!(r.warnings.iter().any(|w| w.contains("past 64 drawings")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("naming a drawing that holds them")), "{:?}", r.warnings);
+}
+
+#[test]
+fn an_overlay_in_the_imported_drawing_is_followed() {
+    let disk = Disk::new(&[("plan.dxf", plan())]);
+    let r = disk.import(&host("12"), &points());
+    assert_eq!(names(&r.document), ["Plan"]);
+}
+
+#[test]
+fn references_stop_eight_deep() {
+    // d0.dxf references d1.dxf, which references d2.dxf, and so on.
+    const PATHS: [&str; 12] =
+        ["d0.dxf", "d1.dxf", "d2.dxf", "d3.dxf", "d4.dxf", "d5.dxf", "d6.dxf", "d7.dxf", "d8.dxf", "d9.dxf", "d10.dxf", "d11.dxf"];
+    let chain = |next: &'static str| drawing(&[], &[], &xref_block("Next", next, "4"), &insert("Next", "0", "0"));
+    let files: Vec<(&'static str, Vec<u8>)> = PATHS.windows(2).map(|w| (w[0], chain(w[1]))).collect();
+    let disk = Disk::new(&files);
+    let r = disk.import(&chain("d0.dxf"), &points());
+    assert_eq!(disk.asked.borrow().len(), 8);
+    assert!(r.warnings.iter().any(|w| w.contains("nested more than 8 deep")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_drawing_in_another_unit_comes_in_at_the_imported_drawings_scale() {
+    // The host is in millimetres, plan.dxf in centimetres: its 10 units are 100 mm.
+    let mm = [(9, "$INSUNITS"), (70, "4")];
+    let host = drawing(&mm, &[], &xref_block("Plan", "plan.dxf", "4"), &insert("Plan", "0", "0"));
+    let plan = drawing(&[(9, "$INSUNITS"), (70, "5")], &[], &[], WALL);
+    let disk = Disk::new(&[("plan.dxf", plan)]);
+    let r = disk.import(&host, &ImportOptions { unit: Some(Unit::Millimeters), scale: Some(1.0), center: false, ..ImportOptions::default() });
+    let (_, xf) = instance(&r.document);
+    let (a, b) = ends(symbol(&r.document, "Plan"));
+    let len = (xf * b).distance(xf * a);
+    assert!((len - Unit::Millimeters.points() * 100.0).abs() < 1e-6, "{len}");
+}
+
+#[test]
+fn a_referenced_drawings_dashes_keep_its_own_linetype_scale() {
+    // plan.dxf draws its line DASHED (10 on, 5 off) at $LTSCALE 3; the host's $LTSCALE is 1.
+    let dashed = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    let line = [(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")];
+    let plan = drawing(&[(9, "$LTSCALE"), (40, "3")], &dashed, &[], &line);
+    let host = drawing(&[(9, "$LTSCALE"), (40, "1")], &[], &xref_block("Plan", "plan.dxf", "4"), &insert("Plan", "0", "0"));
+    let r = Disk::new(&[("plan.dxf", plan)]).import(&host, &points());
+    let dash = symbol(&r.document, "Plan").appearance.stroke().and_then(|s| s.dash.clone());
+    assert_eq!(dash.map(|d| d.pattern), Some(vec![30.0, 15.0]));
+}
+
+#[test]
+fn reads_stop_at_the_byte_allowance() {
+    let disk = Disk::new(&[("plan.dxf", plan())]);
+    let read = |s: &str, f: Option<&str>, _: u64| disk.read(s, f, 0);
+    let none = Xrefs::none();
+    let r = import_with(&host("4"), &points(), &Xrefs { path: None, read: &read, ..none }).unwrap();
+    assert!(r.document.symbols.is_empty());
+    assert!(r.warnings.iter().any(|w| w.contains("256 MB")), "{:?}", r.warnings);
+}
+
+#[test]
+fn info_lists_the_references() {
+    let i = info(&host("4")).unwrap();
+    assert_eq!(i.xrefs, vec![Xref { name: "Plan".into(), path: "plan.dxf".into() }]);
+}

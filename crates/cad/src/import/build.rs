@@ -14,7 +14,7 @@ use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect};
 
 use super::ImportOptions;
 use super::entity::{Alpha, Col, Converter, Geom, InsertItem, Item, Lw, Props, Span, TextItem};
-use super::reader::{Drawing, LayoutDef};
+use super::reader::{Drawing, LayoutDef, block_name};
 use crate::{CAP_HEIGHT, MAX_NEST};
 
 /// Points per millimetre.
@@ -40,7 +40,6 @@ const MAX_FAMILY_BYTES: usize = 256;
 pub(crate) const MAX_EXTENT: f64 = 4.0e6;
 
 const NESTED: &str = "blocks nested more than 8 deep, or inside themselves, are left out";
-const XREFS: &str = "blocks referencing other drawings (external references) are left out";
 const TOO_MANY: &str = "the drawing has more than 2,000,000 objects: the rest are left out";
 const TOO_MANY_POINTS: &str = "the drawing has more than 4,000,000 path points: the rest are left out";
 const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to place: the rest are left out";
@@ -252,13 +251,22 @@ impl<'d, 'a> Build<'d, 'a> {
             return Some(b.clone());
         }
         let def = self.d.blocks.get(name)?;
+        // An external reference that wasn't read (the import says why) has no art here.
         if def.xref {
-            self.warn(XREFS);
             return None;
         }
-        let items = Rc::new(self.conv.items(&def.records));
+        let mut items = self.conv.items(&def.records);
+        if let Some(prefix) = &def.prefix {
+            rename(&mut items, prefix);
+        }
+        let items = Rc::new(items);
         self.blocks.insert(name.to_string(), items.clone());
         Some(items)
+    }
+
+    /// From block `name`'s coordinates to its insert's, less its base point.
+    fn frame(&self, name: &str) -> Affine {
+        self.d.blocks.get(name).map_or(Affine::IDENTITY, |b| b.frame())
     }
 
     /// Enter block `name` `depth` deep; false (with a warning) when too deep or inside itself.
@@ -282,8 +290,8 @@ impl<'d, 'a> Build<'d, 'a> {
         }
         let b = items.iter().fold(None, |acc, it| vectorcraft_geom::union_opt(acc, self.item_bounds(it, depth + 1)));
         self.stack.pop();
-        let base = self.d.blocks.get(name).map_or(Point::ZERO, |b| b.base);
-        let b = b.map(|r| r - base.to_vec2());
+        let frame = self.frame(name);
+        let b = b.map(|r| frame.transform_rect_bbox(r));
         self.bounds.insert(name.to_string(), b);
         b
     }
@@ -594,9 +602,8 @@ impl<'d, 'a> Build<'d, 'a> {
     /// with its attributes.
     fn insert(&mut self, ins: &InsertItem, p: &Props, map: Affine, inh: &Inherit, depth: u32) -> Option<Node> {
         let child = self.inherit(p, inh);
-        let base = self.d.blocks.get(&ins.block).map_or(Point::ZERO, |b| b.base);
-        let unbase = Affine::translate(-base.to_vec2());
-        let anonymous = ins.block.starts_with('*');
+        let unbase = self.frame(&ins.block);
+        let anonymous = block_name(&ins.block).starts_with('*');
         let symbol = if anonymous { None } else { self.symbol(&ins.block, &child, depth) };
         let mut parts = vec![];
         for cell in &ins.cells {
@@ -671,8 +678,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if let Some(s) = self.symbols.get(&key) {
             return s.clone();
         }
-        let base = self.d.blocks.get(name).map_or(Point::ZERO, |b| b.base);
-        let map = self.symbol_map * Affine::translate(-base.to_vec2());
+        let map = self.symbol_map * self.frame(name);
         let art = self.art(name, map, &key.1, depth);
         let made = art.and_then(|art| {
             let label = self.d.blocks.get(name).map_or(name, |b| b.name.as_str());
@@ -700,6 +706,28 @@ fn fill_span(obj: &mut TextObject, span: Span, s: f64) {
         match span {
             Span::Fit(_) => r.style.h_scale *= k,
             Span::Aligned(_) => r.style.size *= k,
+        }
+    }
+}
+
+/// Name what `items` (art of a referenced drawing) use as this drawing knows it: `prefix|name` for
+/// layers (but layer 0), linetypes, text styles and blocks ([`super::reader::Drawing::attach`]).
+fn rename(items: &mut [Item], prefix: &str) {
+    let upper = prefix.to_uppercase();
+    for it in items {
+        if it.props.layer != "0" {
+            it.props.layer = format!("{prefix}|{}", it.props.layer);
+        }
+        if !super::reader::is_keyword_linetype(&it.props.linetype) {
+            it.props.linetype = format!("{upper}|{}", it.props.linetype);
+        }
+        match &mut it.geom {
+            Geom::Text(t) => t.style = format!("{upper}|{}", t.style),
+            Geom::Insert(ins) => {
+                ins.block = format!("{upper}|{}", ins.block);
+                rename(&mut ins.attribs, prefix);
+            }
+            Geom::Path { .. } => {}
         }
     }
 }
