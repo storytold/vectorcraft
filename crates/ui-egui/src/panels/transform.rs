@@ -75,8 +75,8 @@ pub struct TransformUi {
     gesture_origin: Value,
     /// The selection's edit target when a field's running gesture began ([`selection_target`]).
     gesture_target: egui::IdSalt,
-    /// The selection key left by the panel's last preview.
-    preview_selection: Option<egui::IdSalt>,
+    /// The selection key left by the panel's last preview, with the document and interaction that preview ran in.
+    preview_selection: Option<(egui::IdSalt, PreviewTarget)>,
     /// The edit target and owning interaction of the panel's running preview ([`show_for_target`]).
     preview_target: Option<PreviewTarget>,
     /// The selection the panel's last finished command left, until another selection replaces it ([`show_for_target`]).
@@ -99,13 +99,18 @@ impl PreviewTarget {
         app.session.active().is_some_and(|st| st.uid == self.document && st.interaction.as_ref().is_some_and(|it| it.id == self.interaction))
     }
 
+    /// `target` with the active document's open interaction; `None` when no interaction is open.
+    fn open(app: &VectorcraftApp, target: egui::IdSalt) -> Option<Self> {
+        let st = app.session.active()?;
+        Some(Self { target, document: st.uid, interaction: st.interaction.as_ref()?.id })
+    }
+
     /// The preview a running gesture leaves for `target`; `None` once the gesture is released or canceled.
     fn running(app: &VectorcraftApp, target: egui::IdSalt, live: Live) -> Option<Self> {
         if live != Live::Dragging {
             return None;
         }
-        let st = app.session.active()?;
-        Some(Self { target, document: st.uid, interaction: st.interaction.as_ref()?.id })
+        Self::open(app, target)
     }
 }
 
@@ -274,8 +279,9 @@ fn live_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value
     super::live_run(app, label, cmd, params, live);
     let key = selection_key(app);
     let preview_target = PreviewTarget::running(app, target, live);
+    let preview_selection = PreviewTarget::open(app, target).map(|preview| (key, preview));
     let panel = &mut app.ui.transform_panel;
-    panel.preview_selection = Some(key);
+    panel.preview_selection = preview_selection;
     panel.preview_target = preview_target;
     if live == Live::Released {
         panel.own_target = Some(key);
@@ -334,7 +340,7 @@ fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Opt
         const CMD: &str = "artboard.setProps";
         let label = vectorcraft_engine::find_command(CMD).map_or(CMD, |spec| spec.label);
         super::live_run(app, label, CMD, p, live);
-        app.ui.transform_panel.preview_selection = Some(selection_key(app));
+        app.ui.transform_panel.preview_selection = PreviewTarget::open(app, target).map(|preview| (selection_key(app), preview));
         app.ui.transform_panel.preview_target = PreviewTarget::running(app, target, live);
     }
 }
@@ -551,12 +557,14 @@ fn selection_key(app: &VectorcraftApp) -> egui::IdSalt {
 }
 
 /// The edit target of the X, Y, W, H, Rotate and Shear fields: a field drops a value typed and not yet entered when it
-/// changes, even where the new selection shows the same value. While a gesture runs and the selection is the one the
-/// panel's last preview left, it stays the target the gesture began with, since a preview that turns a selected ruler
-/// guide into a path changes the selection; any other selection change replaces it.
+/// changes, even where the new selection shows the same value. While the interaction of the panel's last preview is
+/// open and the selection is the one that preview left, it stays the target the gesture began with, since a preview
+/// that turns a selected ruler guide into a path changes the selection; any other selection change, or another
+/// interaction, replaces it.
 fn selection_target(app: &mut VectorcraftApp) -> egui::IdSalt {
     let target = selection_key(app);
-    if !app.session.in_interaction() || app.ui.transform_panel.preview_selection != Some(target) {
+    let kept = app.ui.transform_panel.preview_selection.is_some_and(|(key, preview)| key == target && preview.owns_interaction(app));
+    if !kept {
         app.ui.transform_panel.gesture_target = target;
     }
     app.ui.transform_panel.gesture_target

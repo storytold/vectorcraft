@@ -1417,6 +1417,23 @@ fn an_unfinished_rotate_value_keeps_its_preview_converted_guide_in_one_gesture()
 }
 
 #[test]
+fn a_preview_converted_target_ends_when_another_interaction_opens() {
+    let (mut app, a, _) = two_squares(100.0, 0.0);
+    app.run("guide.add", json!({"vertical": true, "pos": 60})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let mut p = panel(app);
+    finish_typing_after(&mut p, "Rotate", ["30", ".5"], |app| {
+        assert!(app.session.active().unwrap().selection.guides.is_empty(), "the oblique preview turns the guide into a path");
+        // The preview ends elsewhere, and another interaction opens on the same selection.
+        app.session.commit_interaction().unwrap();
+        app.session.begin_interaction("Opacity").unwrap();
+    });
+    let angle = box_of(&mut p.app(), a).angle;
+    assert!((angle - 30.5).abs() < 1e-9, "the square turns to 30.5°, not by the old gesture's 30.5° again on top of the committed 30°: {angle}");
+}
+
+#[test]
 fn an_unfinished_shear_value_does_not_reach_another_object() {
     let (app, a, b) = two_squares(100.0, 0.0);
     let mut p = panel(app);
