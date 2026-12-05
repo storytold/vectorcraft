@@ -1,6 +1,6 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
 //! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform fills and
-//! outlines, their hidden and locked states, fill rules and uniform transparency that
+//! outlines, bitmaps, their hidden and locked states, fill rules and uniform transparency that
 //! `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the
@@ -18,9 +18,10 @@ use vectorcraft_doc::{Artboard, ColorMode, Document, Guide, LayerColor, Node, No
 use super::load::err;
 use crate::Result;
 
+mod bitmaps;
 mod shapes;
 
-const UNSUPPORTED_OBJECTS: &str = "CDR text, bitmaps, blends, contours, brush strokes and other objects VectorCraft doesn't read yet were left out";
+const UNSUPPORTED_OBJECTS: &str = "CDR text, blends, contours, brush strokes and other objects VectorCraft doesn't read yet were left out";
 const UNSUPPORTED_FILLS: &str = "CDR fountain, pattern, texture and PostScript fills were left out";
 const UNKNOWN_COLORS: &str = "colors in CDR color models VectorCraft doesn't read were opened as black";
 const SPOT_LOOKS: &str = "CDR library colors that the drawing stores only by number were opened as black spot colors";
@@ -112,7 +113,7 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
     let (doc, mut warnings) = build(&d, note, PAGES_CUT);
-    // Objects the reader or the mapping left out (bitmaps are read but not placed), or content past the reader's limits.
+    // Objects the reader or the mapping left out, or content past the reader's limits.
     let left_out = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) || d.warnings.contains(&Warning::TooDeep);
     if d.version >= FRAMES_FROM && left_out {
         warnings.push(EMPTY_FRAMES.to_string());
@@ -425,7 +426,7 @@ fn copy_cost(objects: &[cd::Object]) -> usize {
         match o {
             cd::Object::Group { objects: kids, .. } => stack.extend(kids),
             cd::Object::Shape(s) => n = n.saturating_add(shape_cost(s)),
-            // A bitmap is not placed, so it takes nothing past the object itself.
+            // A bitmap takes one image object; its copies share one stored image.
             cd::Object::Image(_) => {}
             cd::Object::Clip { container, objects } => {
                 // A container whose outline is behind its fill is built twice, as that outline
