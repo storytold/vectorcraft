@@ -2007,6 +2007,51 @@ fn hiding_templates_filters_the_whole_object_raster_again_after_a_pan() {
     }
 }
 
+/// A new guide color or style, or turning the Layer Options' screen look on or off, filters the
+/// whole-object raster of a layer with effects that holds a guide and a sublayer with Preview
+/// off again after a pan by whole pixels.
+#[test]
+fn guide_style_and_layer_options_filter_the_whole_object_raster_again_after_a_pan() {
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let mut square =
+        |r: Rect, c: Color| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0)));
+    let white = square(Rect::new(100.0, 100.0, 300.0, 250.0), Color::WHITE);
+    let black = square(Rect::new(200.0, 100.0, 300.0, 250.0), Color::BLACK);
+    let mut guide = Arc::unwrap_or_clone(square(Rect::new(150.0, 120.0, 290.0, 230.0), Color::BLACK));
+    if let vectorcraft_doc::NodeKind::Path { guide: flag, .. } = &mut guide.kind {
+        *flag = true;
+    }
+    let mut outlined = Node::layer(d.alloc_id(), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    if let vectorcraft_doc::NodeKind::Layer { preview, children, .. } = &mut outlined.kind {
+        *preview = false;
+        children.push(black);
+    }
+    d.insert(Some(l), 0, Arc::unwrap_or_clone(white)).unwrap();
+    d.insert(Some(l), 1, outlined).unwrap();
+    d.insert(Some(l), 2, guide).unwrap();
+    d.node_mut(l).unwrap().appearance.effects =
+        vec![Effect { id: "blur.radial".into(), params: json!({"amount": 1, "quality": "draft"}), visible: true }];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), guide: ([0, 200, 255], false), ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let changes = [
+        (RenderOptions { guide: ([255, 0, 0], false), ..opts.clone() }, "a new guide color"),
+        (RenderOptions { guide: ([0, 200, 255], true), ..opts.clone() }, "dotted guides"),
+        (RenderOptions { dim_templates: false, ..opts.clone() }, "Layer Options turned off"),
+    ];
+    let unchanged = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    for (changed, what) in changes {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+        let kept = r.pixel_fx.values().next().unwrap();
+        assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+        let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &changed).pixels;
+        assert!(fresh != unchanged, "{what} changes the effect's pixels");
+        let pixels = r.render(&d, 1280, 800, view(40.0), &changed).pixels;
+        assert!(pixels == fresh, "{what} filters the content again");
+    }
+}
+
 /// A whole-object raster gives way to its view copy when the cache budget cannot hold both.
 /// The same view draws the copy again without filtering the content.
 #[test]
