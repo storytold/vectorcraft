@@ -19,7 +19,7 @@ use craft::ui::runtime::env::LengthUnits;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, Selection};
 
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview; // PLAN: assumed path of wg.A20's `LivePreview`
 use crate::VectorcraftApp;
 use crate::canvas::general_lengths;
@@ -119,7 +119,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let opening = Arc::new(());
     let cancelled = Arc::clone(&opening);
     let document = app.session.active().map(|st| (st.uid, st.reverts));
-    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| dialog(on_blend, lengths).values(Bind::bound(fields)));
+    let canvas = preview_canvas(app);
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| dialog(on_blend, lengths, canvas).values(Bind::bound(fields)));
     let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(move |app| {
         if app.object_dialogs.blend.as_ref().is_some_and(|open| Arc::ptr_eq(&open.opening, &cancelled))
             && let Some(open) = app.object_dialogs.blend.take()
@@ -138,7 +139,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
 }
 
 /// The dialog over its rows; Steps shows (disabled for Smooth Color) with the two modes that have a count of steps.
-fn dialog<'a>(on_blend: bool, lengths: LengthUnits) -> ParamDialog<'a> {
+/// It previews a blend on `canvas`.
+fn dialog<'a>(on_blend: bool, lengths: LengthUnits, canvas: Option<egui::Id>) -> ParamDialog<'a> {
     let spacing = SPACING.iter().map(|(value, label)| ((*value).to_owned(), tl!(label).into())).collect();
     let params = vec![
         Param::new("spacing", tl!("Spacing:"), ParamKind::choice(spacing, None)),
@@ -148,7 +150,7 @@ fn dialog<'a>(on_blend: bool, lengths: LengthUnits) -> ParamDialog<'a> {
         Param::number("distance", tl!("Distance"), 10.0, 1.0, 3).length(lengths).bounds(Some(0.001), None).visible_when("spacing", "distance"),
         Param::custom("orientation", tl!("Orientation:"), orientation_row),
     ];
-    ParamDialog::new(KIND, tl!("Blend Options"), params).previews(on_blend)
+    ParamDialog::new(KIND, tl!("Blend Options"), params).previews_on(on_blend, canvas)
 }
 
 /// The orientation the fields hold: `page` unless it is `path`.

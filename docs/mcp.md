@@ -8069,6 +8069,11 @@ become the `weights` field, which moves the rows' current colors and previews th
 beside the link button runs `swatch.newGroup` right away, as its own undo step: Save All Colors saves the new colors
 of the rows that are not excluded, hold current colors or were added on the Edit tab, and still have one, in row order, and Save Prominent Colors saves the bar's colors in the bar's order.
 
+While the Recolor Artwork dialog is open, the canvas of the window it opened in is not dimmed, so the preview shows the
+art's true colors; the wheel scrolls and zooms the view. While the Color Theme Picker is on, its clicks and
+Shift-drags on the art reach the canvas; other presses on the canvas stay blocked. A Color Picker opened from a row
+leaves the canvas undimmed too.
+
 The Recolor Artwork dialog lists the document's color groups on its right, or under the tabs in a window too narrow
 for both ([Advanced recolor options overview](https://helpx.adobe.com/illustrator/desktop/manage-colors/learn-color-basics/edit-colors-dialog-overview.html)).
 The Show Color Groups button beside the tabs shows or hides the list (the `groupStorage` field, true when the dialog
@@ -9486,6 +9491,14 @@ is not a whole number of 0 or more, such as 1.5, -1 or "1" ("`subpath` must be a
 an `anchor` or `segment` in the same way. The document does not change and no undo step is recorded.
 `path.moveAnchor` to the point the anchor is at, and `path.setHandle` to the point the handle is at on an anchor that
 keeps its kind, leave the document as it is and record no undo step.
+`path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
+`path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
+the Anchor Point, Add Anchor Point and Delete Anchor Point tools, the Pen with Alt and the Pen's Auto Add/Delete work
+on selected type on a path as on a path (#10862); the type lays out again along the edited path, and its brackets keep
+their fractions of the path. `path.removeAnchor` refuses to leave the type's path with fewer than two anchors, and an
+edit that would put it past the canvas is refused; the document does not change. `path.insertAnchor` leaves the type
+selected whole, with no direct-selected anchors, so the arrow keys and `path.moveAnchors` move the whole type. The
+Scissors tool does not cut type on a path.
 On a path with Live Corners that store a radius (rounded, or straightened by an earlier move), `path.moveAnchor` and
 `path.moveAnchors` (and the arrow keys) move the uncut corner
 each moved anchor belongs to by the drag delta and cut the corners again at their radii. The corners stay live; a live
@@ -11610,13 +11623,26 @@ a pin back restores the original; every pin must be on the art's mesh, and empty
 Initially (and after `paint.default`) new art has a white fill and a 1 pt black stroke.
 New objects take the fill and stroke proxies (`paint.setFill` / `paint.setStroke` and the weight, whatever is
 selected) on top of a template. With nothing selected, `stroke.set` / `stroke.setAdvanced` (cap, join, dashes,
-arrowheads, profile…) and `graphicStyle.apply` (every fill, stroke and effect, opacity, blend mode and the link to the
-style; `add: true` stacks it) set that template instead of editing art. With the Appearance panel's New Art Has Basic
+arrowheads, profile…) and `graphicStyle.apply` (every fill, stroke and effect, opacity, blend mode, isolate, knockout and
+the link to the style; `add: true` stacks it) set that template instead of editing art. With the Appearance panel's New Art Has Basic
 Appearance on (the default), a `select.*` command or `layer.target` that changes the selection loads the proxies and
 the weight from it: only a paint or weight the selected objects share, and art without paint (a placed image that isn't
 colorized) changes nothing. With the option off (`appearance.setNewArtBasic {on: false}`, the preference `newArtBasic`) new art takes the
 whole appearance of the last selected object. `appearance.newArt` reports what the next object gets; `paint.default`
 resets it.
+New type (`text.create`) takes the template's fills, strokes and effects when the template is more than one plain fill
+and stroke or comes from a graphic style; otherwise it has no fills or strokes of its own and its characters keep their
+color. The look `paint.default` gives in a document whose Default Graphic Style was redefined is the document's default,
+and new type made with it keeps its characters' color too. The same look taken from a selection (New Art Has Basic
+Appearance off) gives new type its fills, strokes and effects. With Override Character Color on, its characters lose the fill and stroke the template paints, as when a
+graphic style is applied to type; a `color` given to `text.create` keeps the characters' fill. Type made with a graphic
+style's look takes the style's opacity and blend mode and is linked to it; otherwise the type keeps its own opacity and
+blend mode. New art and type are linked to the style only in the document the style was picked in, or the selection
+it was taken from was in; in another document they take the look, with the style's opacity and blend mode, without
+the link. A style redefined after it was picked gives new art and type the look picked, without the link, its isolate
+or its knockout. When text wrap moves new area type as it is made (an Auto Size frame below a wrap object grows), the
+template's placed gradients fit the frame the type ends with. Area type made with `text.create` and `area` takes the
+template too; Type on a Path and area type made with `text.createInPath` keep the default appearance.
 `appearance.setNewArtBasic` rejects an `on` value that is not a boolean. Omitting `on` toggles the current preference.
 `appearance.setNewArt {fill?, stroke?, weight?, cap?, join?, miterLimit?, dash?, dashOffset?, fillOverprint?,
 strokeOverprint?}` sets new art's fill, stroke and stroke options whatever is selected, and leaves the selection, its
@@ -17592,6 +17618,9 @@ without `spacing` are errors that change
 nothing, and a call that changes no blend records no undo step. With no blend selected and no `id`, the call sets the
 spacing and orientation new blends start with. The Blend panel's Ramp and Shift sliders run it on the selected blends:
 a drag previews and its release records one undo step. Blend Options sends only the spacing or orientation set in the dialog.
+While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
+wheel over it still scrolls the view. Other dialogs with a Preview box on the canvas (envelope, path, Flare Tool,
+Justification, Proof Setup, Swatch Options, add-on and command dialogs) work the same way.
 
 `object.blend.setEasing {id?, easingType?, ramp?, colorShift?}` sets one blend's easing and color shift (the
 first selected blend without `id`) and returns `{id, easingType, ramp, colorShift, changed}`; omitted values are kept.
