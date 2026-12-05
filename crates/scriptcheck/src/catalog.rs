@@ -110,6 +110,34 @@ pub(crate) const DOM_DOCUMENTS: &[&str] = &[
     "app.open()",
 ];
 
+// Every collection inherits these Object.prototype members (ECMA-262 3rd edition, section 15.2.4).
+pub(crate) const OBJECT_PROTOTYPE_MEMBERS: &[&str] =
+    &["constructor", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"];
+
+// Each collection lists the members a string key names instead of looking up an item.
+// https://ai-scripting.docsforadobe.dev/jsobjref/Documents/ and the corresponding collection
+// pages list these properties and methods.
+pub(crate) const DOM_COLLECTIONS: &[(&str, &[&str])] = &[
+    ("artboards", &["add", "getActiveArtboardIndex", "getByName", "insert", "length", "parent", "remove", "setActiveArtboardIndex", "typename"]),
+    ("characterStyles", &["add", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("documents", &["add", "addDocument", "addDocumentNoUI", "getByName", "index", "length", "parent", "typename"]),
+    ("groupItems", &["add", "createFromFile", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("layers", &["add", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("pageItems", &["getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("paragraphStyles", &["add", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    (
+        "pathItems",
+        &["add", "ellipse", "getByName", "index", "length", "parent", "polygon", "rectangle", "removeAll", "roundedRectangle", "star", "typename"],
+    ),
+    ("pathPoints", &["add", "index", "length", "parent", "removeAll", "typename"]),
+    ("stories", &["index", "length", "parent", "typename"]),
+    ("swatches", &["add", "getByName", "getSelected", "index", "length", "parent", "removeAll", "typename"]),
+    ("symbols", &["add", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("tags", &["add", "getByName", "index", "length", "parent", "removeAll", "typename"]),
+    ("textFrames", &["add", "areaText", "getByName", "index", "length", "parent", "pathText", "pointText", "removeAll", "typename"]),
+    ("views", &["index", "length", "parent", "typename"]),
+];
+
 // The save option of `Document.close` that saves the document to its own file:
 // https://ai-scripting.docsforadobe.dev/jsobjref/Document/ and
 // https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/ (SaveOptions).
