@@ -300,10 +300,12 @@ fn selected_mid(app: &VectorcraftApp, stops: usize) -> Option<usize> {
 
 /// What the panel's number fields edit: the gradient behind the active proxy
 /// ([`vectorcraft_engine::Session::gradient_owner`], which names the selected part of a symbol instance) on the selected
-/// objects. Each field passes it to [`NumberField::edit_target`], with the stop, midpoint or point it shows, so a value
-/// left unfinished in the field is dropped when another one is selected.
+/// objects, with how many times File › Revert and Undo or Redo replaced the document's content (after which the same
+/// node id can name another object, or the object another gradient). Each field passes it to
+/// [`NumberField::edit_target`], with the stop, midpoint or point it shows, so a value left unfinished in the field is
+/// dropped when another one is selected or the content is replaced.
 fn field_target(app: &VectorcraftApp) -> egui::IdSalt {
-    let objects = app.session.active().map(|st| &st.selection.objects);
+    let objects = app.session.active().map(|st| (&st.selection.objects, st.reverts, st.history_restores));
     egui::IdSalt::new((app.session.gradient_owner(), objects))
 }
 

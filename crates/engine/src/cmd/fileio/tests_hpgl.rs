@@ -80,6 +80,34 @@ fn files_that_are_not_hpgl_are_refused() {
     assert_eq!(text["format"], "txt", "{text}");
 }
 
+/// A plot file copied in a file manager pastes as its paths, also one named as a plot file that
+/// starts with an instruction plot files seldom start with; a file of that name holding something
+/// else does not paste as a plot, and data that isn't one is refused.
+#[test]
+fn a_copied_plot_file_pastes_as_its_paths() {
+    use crate::cmd::clipboard::{BITMAP, HPGL, PASTE_ORDER, TEXT, file_flavour};
+    let script = b"set terminal png\nplot sin(x)\n";
+    assert_eq!(file_flavour("part.plt", PLOT, &PASTE_ORDER), Some(HPGL));
+    assert_eq!(file_flavour("part.plt", b"SI0.2,0.3;SP1;PA0,0;PD1016,0;", &PASTE_ORDER), Some(HPGL));
+    assert_eq!(file_flavour("graph.plt", script, &PASTE_ORDER), None);
+    assert_eq!(file_flavour("part.plt", PLOT, &[TEXT, BITMAP]), None);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    s.execute("clipboard.importCad", &json!({"dataBase64": b64(PLOT), "format": "hpgl"})).unwrap();
+    s.execute("edit.paste", &json!({"center": [150, 100]})).unwrap();
+    let mut paths = vec![];
+    s.doc().unwrap().doc.walk(|n| {
+        if let NodeKind::Path { .. } = n.kind {
+            paths.extend(n.geometric_bounds());
+        }
+    });
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(paths.iter().all(|b| (b.width() - 72.0).abs() < 0.5), "an inch wide: {paths:?}");
+    for (data, format) in [(&script[..], "hpgl"), (PLOT, "dwg")] {
+        assert!(s.execute("clipboard.importCad", &json!({"dataBase64": b64(data), "format": format})).is_err(), "{format}");
+    }
+}
+
 /// A plot file named as one opens when its first instruction is one a plot file seldom starts with;
 /// under another name it isn't taken for HP-GL.
 #[test]

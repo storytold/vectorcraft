@@ -346,7 +346,27 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
             }
             r
         }
-        _ => engine(app, "file.place", &p),
+        _ => match crate::placing::given_bytes(app, &p) {
+            // A drawing placed through its import options places the bytes the dialog showed.
+            Some(bytes) => {
+                // The edit the tool computes on another thread comes first; when it fails, nothing
+                // is placed, as `file.place` run as a command does.
+                let r = app.session.finish_tool_edit();
+                let failed = r.as_ref().err().map(ToString::to_string);
+                crate::canvas::apply_requests(app, r);
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(bytes).read());
+                let r = job.and_then(|read| app.session.place_read(read)).map_err(|e| e.to_string());
+                app.sync_views();
+                if let Err(e) = &r {
+                    app.status(e.clone());
+                }
+                r
+            }
+            None => engine(app, "file.place", &p),
+        },
     }
 }
 
@@ -735,7 +755,7 @@ fn set_aside_import_options(p: &mut Value) {
     let ext = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension).unwrap_or_default();
     let keys: &[&str] = match ext.as_str() {
         "pdf" | "ai" | "ait" => &["page", "crop"],
-        "dxf" | "dwg" => &["dxf"],
+        e if crate::dialogs::dxf_import::is_drawing_ext(e) => &["dxf"],
         "psd" | "pdd" | "psb" => &["layers", "hiddenLayers", "importSlices"],
         _ if crate::dialogs::text_import::is_text(p) => &["text"],
         _ => &[],
@@ -778,7 +798,8 @@ fn clicked_at_full_size(app: &VectorcraftApp, p: &Value) -> Value {
         return p;
     }
     let Some(name) = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::file_name) else { return p };
-    if !matches!(fileio::extension(&name).as_str(), "pdf" | "ai" | "ait" | "dxf" | "dwg") {
+    let ext = fileio::extension(&name);
+    if !matches!(ext.as_str(), "pdf" | "ai" | "ait") && !crate::dialogs::dxf_import::is_drawing_ext(&ext) {
         return p;
     }
     let r: Vec<f64> = p.get("rect").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();

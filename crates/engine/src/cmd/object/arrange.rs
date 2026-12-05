@@ -129,6 +129,10 @@ pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
     if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.extras().graph.is_some() {
         return Err(bad(C, format!("{} is not a layer or group", parent.0)));
     }
+    // A Shaper group rebuilds its contents from the source art it holds first.
+    if n.extras().shaper.is_some() {
+        return Err(bad(C, format!("{} is a Shaper group, whose contents are made from its source art", parent.0)));
+    }
     if !d.is_editable(parent) {
         return Err(bad(C, "the layer or group is hidden or locked"));
     }

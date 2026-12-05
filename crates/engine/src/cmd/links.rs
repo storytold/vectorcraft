@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{on?: bool (default: toggle)} show non-printing red outlines and badges on missing linked images and placed documents in the active document; transient view state, no undo step; reads no files (the desktop app scans in the background, links.marked inspects now) → {on}",
             has_doc, show_missing_links),
         cmd!(query "links.marked", "Marked Missing Links", [], None,
-            "{} inspect missing links now; only visible image objects and placed documents are marked, and none when the toggle is off → {on, images: [{id, bounds: [x0, y0, x1, y1]}]}",
+            "{} inspect missing links now; only visible image objects and placed documents are marked, and none when the toggle is off; a caller whose read folders do not cover the same files as the document's, or a script command, gets its own answer and the canvas markers stay as they are → {on, images: [{id, bounds: [x0, y0, x1, y1]}]}",
             has_doc, marked),
         cmd!(
             query "links.check",
@@ -2693,7 +2693,19 @@ fn marked(s: &mut Session, _: &Value) -> Result<Value> {
             Some(json!({"id": id.0, "bounds": [b.x0, b.y0, b.x1, b.y1]}))
         })
         .collect();
-    st.missing_link_markers = Some((st.doc.clone(), ids));
+    // The canvas draws the markers the link watch finds with the read roots the document was
+    // opened with ([`Session::start_link_scan`]). An answer found with other read roots stays the
+    // caller's, as is one found by a script command, whose file-read gate the link watch does
+    // not have.
+    let same_roots = !crate::file_access::in_script_command()
+        && match (crate::file_access::current(), &st.opened_by) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, b) || a.same_reads(b),
+            _ => false,
+        };
+    if same_roots {
+        st.missing_link_markers = Some((st.doc.clone(), ids));
+    }
     Ok(json!({"on": st.show_missing_links, "images": images}))
 }
 
@@ -3049,6 +3061,22 @@ fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str) -> std::result::R
     if same { Ok(blob.bytes.to_vec()) } else { convert_image(&blob.bytes, ext) }
 }
 
+/// `path` with `.ext` added when it has no extension: the file Unembed writes for a `path` given.
+fn with_unembed_extension(path: &str, ext: &str) -> String {
+    if fileio::extension(path).is_empty() { format!("{path}.{ext}") } else { path.to_string() }
+}
+
+/// The file `links.unembed {id, path}` writes embedded image `id` of the active document to: `path`
+/// with the extension of the format the image is stored in added when `path` has none. `None` when
+/// `id` is not an embedded image there.
+pub fn unembed_path(s: &Session, id: u64, path: &str) -> Option<String> {
+    let st = s.doc().ok()?;
+    let doc = with_brush_art(&st.doc);
+    let im = image_of(&doc, NodeId(id)).filter(|im| im.link.is_none())?;
+    let blob = st.doc.images.get(&im.key)?;
+    Some(with_unembed_extension(path, stored_extension(blob)))
+}
+
 fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.unembed";
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
@@ -3085,7 +3113,7 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
         let stem = Path::new(&name).file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
         return Ok(json!({ "name": format!("{stem}.{ext}"), "dataBase64": vectorcraft_format::base64_encode(&bytes) }));
     };
-    let path = absolute_path(&if fileio::extension(path).is_empty() { format!("{path}.{ext}") } else { path.to_string() });
+    let path = absolute_path(&with_unembed_extension(path, &ext));
     // Read before writing: pixels that can't be read leave no file behind.
     let img = linked_image(&bytes, Some(&path))?;
     write_file(&path, &bytes)?;

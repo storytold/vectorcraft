@@ -227,6 +227,10 @@ pub struct Placing {
     /// file is not placed: the user's selection before a DWG drawing's Replace selected the object
     /// it swaps again.
     pub(crate) select_on_failure: Option<Reselect>,
+    /// The path and the bytes of a drawing placed through its import options: the next place of
+    /// that path ([`crate::place::run_for_user`]) places these bytes, the ones the dialog showed,
+    /// instead of reading the file again.
+    pub(crate) bytes_next: Option<(String, vectorcraft_engine::cmd::place::GivenBytes)>,
     /// A deferred paste awaiting its own Swatch Conflict dialog.
     swatch_paste: Option<PendingSwatch>,
     /// Set by unit tests whose app reads the files the user places off the UI thread.
@@ -330,10 +334,21 @@ pub fn start(app: &mut VectorcraftApp, p: &Value, dropped: bool) -> Result<Value
     // one selected after it.
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
-    let job = app.session.prepare_place(p).map_err(|e| e.to_string())?;
+    let given = given_bytes(app, p);
+    let mut job = app.session.prepare_place(p).map_err(|e| e.to_string())?;
+    if let Some(bytes) = given {
+        job = job.with_bytes(bytes);
+    }
     let name = job.name();
     let insertion = Insertion::of(app).ok_or("no document")?;
     spawn(app, name.clone(), name, dropped, move || job.read().map(|r| Read::Place(Box::new(r), insertion)).map_err(|e| e.to_string()))
+}
+
+/// The bytes [`Placing::bytes_next`] holds for the file `p`'s `path` names, taken; `None` (and the
+/// bytes dropped) for any other place.
+pub(crate) fn given_bytes(app: &mut VectorcraftApp, p: &Value) -> Option<vectorcraft_engine::cmd::place::GivenBytes> {
+    let (path, bytes) = app.placing.bytes_next.take()?;
+    (p.get("path").and_then(Value::as_str) == Some(path.as_str())).then_some(bytes)
 }
 
 /// `file.place.queue` with `p` for the active document, its files read and their thumbnails made off

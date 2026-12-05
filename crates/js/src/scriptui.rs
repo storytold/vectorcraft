@@ -1802,7 +1802,13 @@ fn update_palette(i: &mut Interp, win: ObjId) -> JsResult<()> {
     if !slot(i, win, SHOWN)?.truthy() {
         return Ok(());
     }
+    let hides = number_slot(i, win, HIDES)?;
     let (desc, ..) = describe(i, win)?;
+    // A getter that hid or closed the palette leaves the host the controls it had then.
+    let same = matches!(slot(i, win, PALETTE_ID)?, Value::Number(now) if now == id);
+    if !same || !slot(i, win, SHOWN)?.truthy() || number_slot(i, win, HIDES)? != hides {
+        return Ok(());
+    }
     let f = host_fn(i, "paletteUpdate")?;
     i.rooted(std::slice::from_ref(&desc), |i| i.call(&f, &Value::Undefined, &[desc.clone(), Value::Number(id)]))?;
     Ok(())
