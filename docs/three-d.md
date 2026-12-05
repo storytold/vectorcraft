@@ -68,9 +68,13 @@ pages describe it.
   off, no light casts a shadow. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own
   values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution.
   **Render Settings › Raster Settings…** sets Use Document Raster Effects Resolution, Resolution (1 to 2400 ppi) and
-  Background (Transparent or White) for every selected object in one undo step, as the Render 3D vector artwork page
-  describes Raster Settings changing the resolution and background. A setting the selected objects hold differently
-  opens blank and is left as each object has it; Rendered and the qualities show unchecked for such a selection.
+  Background (Transparent or White). OK sets the objects selected when the dialog opened in one undo step.
+  When nothing changed, OK closes the dialog and records nothing. When there are changes to apply, OK keeps the
+  dialog open with the reason while its document is not active, after it was reverted or had an Undo,
+  a Redo or a canceled edit that put back an earlier state, if one of those objects was changed, deleted, locked or hidden, or while another edit is in progress.
+  The Render 3D vector artwork page describes Raster Settings changing the resolution and background. A setting
+  the selected objects hold differently opens blank and is left as each object has it; Rendered and the qualities
+  show unchecked for such a selection.
   The selection box, Use Preview Bounds, Align, hit testing and snapping measure the shaded faces, and the image is
   made only when the object is drawn, then reused until an input to it changes. A quality whose samples would pass
   16,777,216 pixels takes fewer; past that limit at one sample a pixel, or when the solid can't be placed in one

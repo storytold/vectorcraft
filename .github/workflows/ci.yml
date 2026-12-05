@@ -67,7 +67,8 @@ jobs:
       # The warm build runs as one `cache warm <k>/6` leg per shard, in parallel (each builds what
       # its shard builds), and `cache warm` puts their files into the one entry it saves.
       warm-split: true
-      # The dependency cache also keeps the compiled workspace crates and test executables, so a
+      # The dependency cache also keeps the compiled workspace crates and their library and binary
+      # test executables (not the integration tests' executables), so a
       # pull request's shards rebuild only the crates its changes reach. Each main run's `cache
       # warm` leg saves a rolling entry of its own, every leg restores the newest one, and
       # cache-prune.yml deletes the one it replaced after each attempt. The nightly run restores

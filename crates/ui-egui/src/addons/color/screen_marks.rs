@@ -29,7 +29,7 @@ pub const POSITIONS: [(&str, &str); 8] = [
 const TICKED: [&str; 4] = ["top", "bottom", "left", "right"];
 
 /// How the dialog's values reach the command.
-pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None };
+pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None, pin_opening_artboard: false };
 
 /// The positions ticked in `fields`, in the command's order.
 fn ticked(fields: &DialogFields) -> Vec<&'static str> {

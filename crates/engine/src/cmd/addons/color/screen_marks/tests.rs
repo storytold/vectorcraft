@@ -458,6 +458,7 @@ fn marks_and_art_from_a_layer_of_the_same_name_paste_into_separate_layers() {
             assert_eq!(items, paste, "each paste adds one item to each layer: paste {paste}, marks {}", l.id == marks);
         }
         let ordinary = doc.layers.iter().find(|l| l.name.as_deref() == Some(LAYER_NAME) && l.id != marks).unwrap();
+        assert_eq!(ordinary.children().unwrap().len(), paste, "the ordinary layer holds one rectangle per paste: paste {paste}");
         assert!(
             ordinary.children().unwrap().iter().all(|k| k.children().is_none()),
             "only the rectangle goes into the ordinary layer: paste {paste}"
@@ -929,5 +930,6 @@ fn marks_drawn_on_the_active_artboard_record_it_for_a_replay() {
     assert_eq!(replayed["changed"], json!(false), "the second artboard's marks are drawn again the same");
     // A recorded action leaves it out and marks the artboard active when it plays.
     let action = s.journal_for_action(start);
+    assert_eq!(action.len(), 2, "the action holds the first run and the replay");
     assert!(action.iter().all(|(_, p)| p.get("activeArtboard").is_none()));
 }
