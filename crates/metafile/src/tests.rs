@@ -11,6 +11,7 @@ use vectorcraft_geom::{Affine, PathData, Point, Rect, shapes};
 
 use crate::*;
 
+mod cgm;
 mod import;
 mod pict;
 

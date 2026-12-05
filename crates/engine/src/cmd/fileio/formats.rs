@@ -558,6 +558,9 @@ pub const FORMATS: &[Format] = &[
     Format { id: "cmx", label: "CMX", extensions: &["cmx"], mime: "image/x-cmx", read: true, write: true, raster: false, options: cmx::OPTIONS },
     // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images.
     reader("pict", "PICT", &["pct", "pic", "pict"], "image/x-pict", false),
+    // Binary Computer Graphics Metafiles, read by `vectorcraft_metafile::import_cgm` into paths,
+    // type and images.
+    reader("cgm", "CGM", &["cgm"], "image/cgm", false),
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
@@ -611,6 +614,7 @@ pub const OPEN_EXTS: &[&str] = &[
     "pct",
     "pic",
     "pict",
+    "cgm",
     "plt",
     "hpgl",
     "hgl",
@@ -633,11 +637,11 @@ pub const OPEN_EXTS: &[&str] = &[
 /// `.epsf`, `.ps`, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, JPEG XL, `.cdr` or `.cmx` type, nor one for the `.pns`, `.dib` and `.rle` names of
 /// PNG and BMP files (File › Open and Place still read them all). On Linux the desktop entry's EPS
 /// type (shared-mime-info's) also covers `.epsf`, so file managers offer VectorCraft for it.
-/// The packaging declares no type for HP-GL plot files, PICT pictures, layered raster `.pcraft`
-/// documents or DWG drawings either.
+/// The packaging declares no type for HP-GL plot files, PICT pictures, CGM files, layered raster
+/// `.pcraft` documents or DWG drawings either.
 pub const UNASSOCIATED_EXTS: &[&str] = &[
     "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx", "jp2", "j2k", "j2c", "jpc",
-    "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "pcraft", "dwg",
+    "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "cgm", "pcraft", "dwg",
 ];
 
 /// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
@@ -714,6 +718,7 @@ pub const PLACE_EXTS: &[&str] = &[
     "pct",
     "pic",
     "pict",
+    "cgm",
     "plt",
     "hpgl",
     "hgl",
