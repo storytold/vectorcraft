@@ -6,7 +6,7 @@
 The cold run (ci.yml, `cold-build`) never restores the rolling entry, so the old one only adds to
 the cache while the new one is saved: two entries of about 4.6 GB each, beside the others, go over
 the repository's 10 GB limit and GitHub evicts the corpus, SonarCloud and Windows ARM64 entries. The
-gate's `cache warm` leg saves in its `Post Setup` step; this deletes the old entries when that step
+gate's `build` leg saves in its `Post Setup` step; this deletes the old entries when that step
 starts, then waits for the step to finish. Pull requests and pushes that start in the minutes
 between restore nothing from the deleted entry and build cold once. Deleting is the only write; the
 entry the cold run saves does not exist yet when this runs. Only entries created before this run
@@ -35,7 +35,9 @@ import sys
 import time
 
 REF = 'refs/heads/main'
-WARM_JOB = re.compile(r'^gate / cache warm \(')
+# The leg that saves the rolling entry: the gate's `build` job (ci.yml's `archive-command`). While
+# the job is skipped, GitHub lists it as `gate / build (${{ matrix.os }})`.
+WARM_JOB = re.compile(r'^gate / build \((?!\$\{\{)')
 SPLIT_WARM_JOB = re.compile(r'^gate / cache warm \d+/\d+ \(')
 # The jobs the gate's legs need (craft-common-actions .github/workflows/gate.yml): when one of
 # them fails or is canceled, the legs are skipped and no warm leg is listed. With `warm-split` the
@@ -64,8 +66,8 @@ START_SECONDS = 180 * 60
 STOPPED = ('failure', 'cancelled', 'timed_out')
 # Steps with continue-on-error in craft-common-actions .github/workflows/gate.yml.
 TOLERATED_FAILURES = ('Trim the cache entry to this build',)
-NO_SAVE = 'the cache warm leg failed or was canceled and saves no entry; nothing deleted. Re-running the failed jobs runs this job again with the leg'
-SAVE_LOST = 'the cache warm leg did not finish its save after the old rolling entries were deleted; the next run starts cold'
+NO_SAVE = 'the build leg failed or was canceled and saves no entry; nothing deleted. Re-running the failed jobs runs this job again with the leg'
+SAVE_LOST = 'the build leg did not finish its save after the old rolling entries were deleted; the next run starts cold'
 
 
 def save_step(job):
@@ -194,7 +196,7 @@ def main():
         job = warm_job(jobs.get('jobs', []))
         ready = start_wait_began(jobs.get('jobs', []), began)
         if started_late(job, ready):
-            print(f'::error::the cache warm leg did not start within {START_SECONDS // 60} minutes; nothing deleted')
+            print(f'::error::the build leg did not start within {START_SECONDS // 60} minutes; nothing deleted')
             return 1
         if job and saving(job):
             break
@@ -206,7 +208,7 @@ def main():
                 if warm_job(earlier_jobs[earlier]) is not None:
                     break
             if not_in_attempt(jobs.get('jobs', []), earlier_jobs, (datetime.now(timezone.utc) - began).total_seconds()):
-                print('the cache warm leg is not part of this attempt (it succeeded in an earlier one); nothing deleted')
+                print('the build leg is not part of this attempt (it succeeded in an earlier one); nothing deleted')
                 return
             if legs_stopped(jobs.get('jobs', [])):
                 print('::error::the gate stopped before its cache warm leg started; nothing deleted')
@@ -216,14 +218,14 @@ def main():
             if job.get('conclusion') in STOPPED or job.get('conclusion') == 'skipped' and legs_stopped(jobs.get('jobs', [])):
                 print(f'::error::{NO_SAVE}')
                 return 1
-            print('the cache warm leg finished without a save step; nothing deleted')
+            print('the build leg finished without a save step; nothing deleted')
             return
         now = datetime.now(timezone.utc)
         if start_overdue(job, now, ready):
-            print(f'::error::the cache warm leg did not start within {START_SECONDS // 60} minutes; nothing deleted')
+            print(f'::error::the build leg did not start within {START_SECONDS // 60} minutes; nothing deleted')
             return 1
         if gave_up(job, now):
-            print('::error::the cache warm leg never reached its save; nothing deleted')
+            print('::error::the build leg never reached its save; nothing deleted')
             return 1
         time.sleep(POLL_SECONDS)
     if saves_nothing(job):
@@ -249,7 +251,7 @@ def main():
     if saves_nothing(job):
         print(f'::error::{SAVE_LOST}')
         return 1
-    print('the cache warm leg saved its entry')
+    print('the build leg saved its entry')
 
 
 if __name__ == '__main__':
