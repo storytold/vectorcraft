@@ -136,6 +136,20 @@ fn document_export_writes_a_dwg_that_opens_as_the_drawing_its_dxf_holds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A canceled export stops before converting any drawing to DWG.
+#[test]
+fn a_canceled_dwg_export_converts_no_drawing() {
+    vectorcraft_cad::dwg::allow_in_process();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let token = crate::cancel::CancelToken::new();
+    token.cancel();
+    let r = crate::cancel::scope(&token, None, || super::dxf::encode(doc, &json!({}), Some(true), true));
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{:?}", r.map(|e| e.files.len()));
+}
+
 #[test]
 fn a_dwg_version_before_2000_is_refused_and_nothing_is_written() {
     vectorcraft_cad::dwg::allow_in_process();

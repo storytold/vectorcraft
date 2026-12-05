@@ -277,6 +277,7 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg
     for ((board, _, _), out) in drawings.into_iter().zip(outs) {
         let mut warnings = out.warnings;
         let bytes = if dwg {
+            vectorcraft_doc::cancel::check()?;
             let (bytes, unwritten) = vectorcraft_cad::dwg::from_dxf(&out.bytes, opts.version).map_err(|e| bad(C, e))?;
             for (kind, n) in unwritten {
                 *left_out.entry(kind).or_insert(0) += n;
