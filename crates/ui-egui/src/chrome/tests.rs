@@ -528,7 +528,7 @@ fn the_title_bars_close_button_closes_the_window() {
     .textures_delta
     .clear();
     assert_eq!(decision, Some(craft::ui::shell::embed::CloseDecision::Hold), "the modified document keeps the window open");
-    let asks = app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.get::<craft::ui::dialog::UnsavedChangesDialog>().is_some()));
+    let asks = app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.get::<craft::ui::dialog::HostedUnsavedChangesDialog>().is_some()));
     assert!(asks, "the close asks about the modified document");
 }
 
