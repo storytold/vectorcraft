@@ -146,16 +146,15 @@ struct Writer {
 /// Write `ops` (no clips: [`crate::scene::Scene`] gives none for this format) as a PICT file of
 /// `region` (corners in order, finite, with an area, within [`check_region`]).
 pub(crate) fn write(ops: &[Op], region: Rect) -> Pict {
-    let k = units_per_point(region.width(), region.height());
     let size = |v: f64| (v.round()).clamp(1.0, MAX_I16) as i16;
     let (w, h) = (size(region.width()), size(region.height()));
-    let dev = |v: f64| (v * k).round().clamp(1.0, MAX_I16) as i16;
-    let (dw, dh) = (dev(region.width()), dev(region.height()));
+    let k = units_per_point(f64::from(w), f64::from(h));
+    let (dw, dh) = (w * k as i16, h * k as i16);
     let mut wr = Writer {
         out: Out(vec![0; FILE_HEADER]),
         to_dev: Affine::scale(k) * Affine::translate(-region.origin().to_vec2()),
         k,
-        cut: region.inflate(1.0, 1.0),
+        cut: Rect::from_origin_size(region.origin(), (f64::from(w), f64::from(h))).inflate(1.0, 1.0),
         frame: Rect::new(0.0, 0.0, f64::from(dw), f64::from(dh)),
         fg: None,
         lost: Pict::default(),

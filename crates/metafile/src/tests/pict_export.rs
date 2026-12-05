@@ -140,6 +140,18 @@ fn pict_frame_is_the_region_in_points_and_art_lands_within_a_sixteenth_of_a_poin
 }
 
 #[test]
+fn pict_fractional_artboards_keep_art_within_a_sixteenth_of_a_point() {
+    let r = Rect::new(20.25, 10.5, 80.0, 50.0);
+    let d = doc_with(100.4, 60.7, vec![path(shapes::rectangle(r), red(), Paint::None, 0.0)]);
+    let pic = read(&pict(&d));
+    let artboard = d.artboards[0].rect;
+    assert_eq!((pic.width, pic.height), (artboard.width().round() as f32, artboard.height().round() as f32));
+    let f = fills(&pic);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(near(f[0].0.bounding_box(), r, 1.0 / 16.0), "{:?}", f[0].0.bounding_box());
+}
+
+#[test]
 fn fills_keep_their_holes_and_non_zero_overlaps() {
     let even_odd = compound(&[square(10.0, 10.0, 90.0, 90.0, true), square(30.0, 30.0, 70.0, 70.0, true)], FillRule::EvenOdd);
     let mut d = doc_with(300.0, 100.0, vec![even_odd]);
