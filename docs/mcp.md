@@ -8069,6 +8069,11 @@ become the `weights` field, which moves the rows' current colors and previews th
 beside the link button runs `swatch.newGroup` right away, as its own undo step: Save All Colors saves the new colors
 of the rows that are not excluded, hold current colors or were added on the Edit tab, and still have one, in row order, and Save Prominent Colors saves the bar's colors in the bar's order.
 
+While the Recolor Artwork dialog is open, the canvas of the window it opened in is not dimmed, so the preview shows the
+art's true colors; the wheel scrolls and zooms the view. While the Color Theme Picker is on, its clicks and
+Shift-drags on the art reach the canvas; other presses on the canvas stay blocked. A Color Picker opened from a row
+leaves the canvas undimmed too.
+
 The Recolor Artwork dialog lists the document's color groups on its right, or under the tabs in a window too narrow
 for both ([Advanced recolor options overview](https://helpx.adobe.com/illustrator/desktop/manage-colors/learn-color-basics/edit-colors-dialog-overview.html)).
 The Show Color Groups button beside the tabs shows or hides the list (the `groupStorage` field, true when the dialog
