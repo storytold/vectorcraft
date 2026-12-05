@@ -423,6 +423,143 @@ fn malformed_results_panics_and_cancels_keep_no_job_and_change_nothing() {
     assert_eq!(run.run(&stop_later), Err(ProviderError::Canceled));
 }
 
+/// A script asked to stop stops a generate it runs, which keeps no job and changes nothing.
+#[test]
+fn a_stopped_script_stops_generate_and_keeps_no_job() {
+    let (mut s, _) = doc_with(&art());
+    let (before, depth) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    s.script_in_run = true;
+    let stop = s.script_interrupt();
+    stop.set();
+    let r = generate(&mut s, json!({"provider": ID, "styles": ["flatColor"]}));
+    stop.clear();
+    s.script_in_run = false;
+    assert!(matches!(r, Err(crate::EngineError::Cancelled)), "{r:?}");
+    assert!(s.doc().unwrap().doc == before && undo_len(&s) == depth);
+    assert!(s.execute("conceptVector.results", &json!({"job": 1})).is_err(), "no job kept");
+    // Outside a script, the same request makes its job.
+    assert_eq!(generate(&mut s, json!({"provider": ID, "styles": ["flatColor"]})).unwrap()["state"], "done");
+}
+
+/// Flat Color's abutting fills get seam fills under them: strokes in the colors of the fills,
+/// before every fill. Detailed Color stacks its fills and gets none.
+#[test]
+fn flat_color_lays_seam_fills_under_its_abutting_fills() {
+    let raster = art();
+    let req = |style: &str| Request {
+        image: Arc::new(raster.encode_png()),
+        width: raster.width,
+        height: raster.height,
+        prompt: None,
+        styles: vec![style.to_string()],
+        detail: 50,
+        output: Output::Vector,
+    };
+    let made = |style: &str| offline::TraceStyles.generate(&req(style), &|_, _| true).unwrap().remove(0);
+    let flat = made("flatColor");
+    check_result(&req("flatColor"), std::slice::from_ref(&flat)).unwrap();
+    let seams = flat.paths.iter().take_while(|p| p.fill.is_none()).count();
+    assert!(seams > 0, "no seam fills");
+    let fills: Vec<_> = flat.paths.iter().skip(seams).map(|p| p.fill).collect();
+    assert!(!fills.is_empty() && fills.iter().all(Option::is_some), "the fills follow the seam fills");
+    let fill_colors: std::collections::BTreeSet<_> = fills.into_iter().flatten().collect();
+    for p in flat.paths.iter().take(seams) {
+        let (color, width) = p.stroke.expect("a seam fill is a stroke");
+        assert!(fill_colors.contains(&color) && width > 0.0, "{color:?} {width}");
+    }
+    let detailed = made("detailedColor");
+    assert!(!detailed.paths.is_empty() && detailed.paths.iter().all(|p| p.stroke.is_none()), "stacked fills get no seam fills");
+}
+
+/// Seam fills are laid only in what the traced paths of every style leave of the limits, in the
+/// styles' order: a style whose seam fills do not fit goes without them, and a later trace never
+/// fails for an earlier style's seam fills.
+#[test]
+fn seam_fills_fit_in_what_every_styles_paths_leave() {
+    let line = |n: usize, fill: Option<[u8; 3]>, stroke: Option<([u8; 3], f64)>| VectorPath {
+        path: PathData::single(SubPath::polyline(&(0..n).map(|i| Point::new(i as f64, 1.0)).collect::<Vec<_>>(), false)),
+        fill,
+        stroke,
+        square_caps: false,
+    };
+    let made = || {
+        ["a", "b"]
+            .map(|style| offline::Made {
+                variation: Variation { style: style.into(), paths: vec![line(3, Some([9, 9, 9]), None)], warnings: vec![] },
+                seams: vec![line(2, None, Some(([9, 9, 9], 1.0)))],
+            })
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let seamed = |v: &[Variation]| v.iter().map(|v| v.paths.first().is_some_and(|p| p.stroke.is_some())).collect::<Vec<_>>();
+    // 6 anchors traced: the first style's 2 seam anchors fit in 9, the second's do not.
+    let v = offline::with_seams_within(made(), 9, 100);
+    assert_eq!(seamed(&v), [true, false]);
+    assert_eq!(v.first().map(|v| v.paths.len()), Some(2), "the seam fill goes under the traced path");
+    // 7 anchors: the first style's seam fills would take the room the second style's trace has.
+    assert_eq!(seamed(&offline::with_seams_within(made(), 7, 100)), [false, false]);
+    // Paths count too: 2 traced, one more fits in 3.
+    assert_eq!(seamed(&offline::with_seams_within(made(), 100, 3)), [true, false]);
+    assert_eq!(seamed(&offline::with_seams_within(made(), 100, 100)), [true, true]);
+}
+
+/// Seam fills stay inside the image: where two colors meet at its border, the part of the seam
+/// fill whose stroke would reach past the border is left out, and the rest is kept.
+#[test]
+fn seam_fills_stay_inside_the_image() {
+    // A red block against the top border, on white.
+    let raster = Raster::from_fn(80, 60, |x, y| if (20..60).contains(&x) && y < 30 { [220, 30, 30, 255] } else { [255, 255, 255, 255] });
+    let req = Request {
+        image: Arc::new(raster.encode_png()),
+        width: raster.width,
+        height: raster.height,
+        prompt: None,
+        styles: vec!["flatColor".into()],
+        detail: 50,
+        output: Output::Vector,
+    };
+    let flat = offline::TraceStyles.generate(&req, &|_, _| true).unwrap().remove(0);
+    let seams: Vec<_> = flat.paths.iter().filter(|p| p.fill.is_none()).collect();
+    assert!(!seams.is_empty(), "the block's lower edge keeps its seam fill");
+    for p in seams {
+        let half = p.stroke.map_or(0.0, |(_, w)| w / 2.0);
+        for (_, _, a) in p.path.anchors() {
+            for q in [a.p, a.h_in, a.h_out] {
+                assert!(q.x >= half && q.y >= half && q.x <= 80.0 - half && q.y <= 60.0 - half, "{q:?} reaches past the border");
+            }
+        }
+    }
+}
+
+/// A shared edge from the top border to the bottom keeps its interior seam fill.
+#[test]
+fn seam_fills_keep_the_interior_of_a_split_image_edge() {
+    let raster = Raster::from_fn(80, 60, |x, _| if x < 40 { [220, 30, 30, 255] } else { [30, 60, 220, 255] });
+    let req = Request {
+        image: Arc::new(raster.encode_png()),
+        width: raster.width,
+        height: raster.height,
+        prompt: None,
+        styles: vec!["flatColor".into()],
+        detail: 50,
+        output: Output::Vector,
+    };
+    let flat = offline::TraceStyles.generate(&req, &|_, _| true).unwrap().remove(0);
+    let seams: Vec<_> = flat.paths.iter().filter(|p| p.fill.is_none()).collect();
+    assert!(!seams.is_empty(), "the shared edge keeps its seam fill");
+    for p in seams {
+        let (_, width) = p.stroke.expect("a seam fill is a stroke");
+        let half = width / 2.0;
+        for (_, _, a) in p.path.anchors() {
+            assert!(
+                a.p.x >= half && a.p.y >= half && a.p.x <= f64::from(raster.width) - half && a.p.y <= f64::from(raster.height) - half,
+                "{:?} reaches past the border",
+                a.p
+            );
+        }
+    }
+}
+
 /// A part at a time (the web build's way): the built-in provider decodes the image in one part,
 /// finds a style's color layers in another and traces one layer a part (all of them in one part
 /// for a style that stacks them), and makes the variations

@@ -469,7 +469,13 @@ fn providers(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     let run = ConceptRun::prepare(s, p)?;
-    let made = run.run(&|_, _| true).map_err(provider_error)?;
+    // A script's run stops when the script is asked to stop, and keeps no job.
+    let stop = s.script_in_run.then(|| s.script_interrupt());
+    let stopped = || stop.as_ref().is_some_and(|i| i.is_set());
+    let made = run.run(&|_, _| !stopped()).map_err(provider_error)?;
+    if stopped() {
+        return Err(EngineError::Cancelled);
+    }
     run.finish(s, made).ok_or(EngineError::NoDocument)
 }
 

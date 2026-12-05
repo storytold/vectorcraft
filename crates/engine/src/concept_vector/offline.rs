@@ -7,10 +7,11 @@
 
 use std::sync::Arc;
 
-use vectorcraft_geom::Affine;
+use vectorcraft_geom::kurbo::common::solve_cubic;
+use vectorcraft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_trace as tr;
 
-use super::{Capabilities, MAX_ANCHORS, Output, Parts, ProviderError, Request, Steps, Style, Variation, VectorPath};
+use super::{Capabilities, MAX_ANCHORS, MAX_PATHS, Output, Parts, ProviderError, Request, Steps, Style, Variation, VectorPath};
 
 /// The built-in provider's id.
 pub const ID: &str = "offline.traceStyles";
@@ -156,12 +157,12 @@ impl super::Provider for TraceStyles {
             let go_on = |_: u64, _: u64| steps(i as u64, total);
             let res = tr::trace_watched(&image.raster, p, left, &go_on).map_err(trace_error)?;
             left = left.saturating_sub(res.anchor_count());
-            out.push(image.variation(style, res));
+            out.push(image.variation(style, p, res));
         }
         if !steps(total, total) {
             return Err(ProviderError::Canceled);
         }
-        Ok(out)
+        Ok(with_seams(out))
     }
 
     /// The image decoded in the first part; then for each style, its color layers found in one
@@ -219,21 +220,149 @@ impl Decoded {
         Ok(Self { raster: Arc::new(raster), back, unit, warnings })
     }
 
-    /// The variation of `style` that the trace `res` of this image makes.
-    fn variation(&self, style: &str, res: tr::TraceResult) -> Variation {
-        let paths = res
-            .paths
-            .into_iter()
-            .map(|tp| {
-                let path = tp.path.transformed(self.back);
-                match tp.stroke {
-                    Some(w) => VectorPath { path, fill: None, stroke: Some((tp.color, w * self.unit)), square_caps: tp.square_caps },
-                    None => VectorPath { path, fill: Some(tp.color), stroke: None, square_caps: false },
-                }
-            })
-            .collect();
-        Variation { style: style.to_string(), paths, warnings: self.warnings.clone() }
+    /// The variation of `style` that the trace `res` of this image, made with `params`, makes, and
+    /// the seam fills of an Abutting trace with fills ([`tr::seam_fills`]) kept inside the image
+    /// ([`within_image`]), for [`with_seams`] to lay under its paths.
+    fn variation(&self, style: &str, params: &tr::TraceParams, res: tr::TraceResult) -> Made {
+        let size = (self.raster.width, self.raster.height);
+        let seams = tr::seam_fills(&res.paths, params, size).map_or_else(Vec::new, |s| {
+            s.strokes.into_iter().map(|tp| within_image(tp, size)).filter(|tp| !tp.path.subpaths.is_empty()).map(|tp| self.vector_path(tp)).collect()
+        });
+        let paths = res.paths.into_iter().map(|tp| self.vector_path(tp)).collect();
+        Made { variation: Variation { style: style.to_string(), paths, warnings: self.warnings.clone() }, seams }
     }
+
+    /// Traced path `tp` in the image's own pixels.
+    fn vector_path(&self, tp: tr::TracedPath) -> VectorPath {
+        let path = tp.path.transformed(self.back);
+        match tp.stroke {
+            Some(w) => VectorPath { path, fill: None, stroke: Some((tp.color, w * self.unit)), square_caps: tp.square_caps },
+            None => VectorPath { path, fill: Some(tp.color), stroke: None, square_caps: false },
+        }
+    }
+}
+
+/// A variation made, and the seam fills to lay under its paths.
+pub(super) struct Made {
+    pub(super) variation: Variation,
+    pub(super) seams: Vec<VectorPath>,
+}
+
+/// [`with_seams_within`] [`MAX_ANCHORS`] and [`MAX_PATHS`].
+fn with_seams(made: Vec<Made>) -> Vec<Variation> {
+    with_seams_within(made, MAX_ANCHORS, MAX_PATHS)
+}
+
+/// The variations `made`, each with its seam fills under its paths, in order, while they fit in
+/// the `max_anchors` anchors and `max_paths` paths (each subpath counted as one) left once every
+/// variation is counted: the traced paths of every style come first, and a style whose seam fills
+/// do not fit goes without them.
+pub(super) fn with_seams_within(made: Vec<Made>, max_anchors: usize, max_paths: usize) -> Vec<Variation> {
+    let subpaths = |paths: &[VectorPath]| paths.iter().map(|p| p.path.subpaths.len().max(1)).sum::<usize>();
+    let mut anchors = made.iter().map(|m| m.variation.anchors()).sum::<usize>();
+    let mut paths = made.iter().map(|m| subpaths(&m.variation.paths)).sum::<usize>();
+    made.into_iter()
+        .map(|Made { mut variation, seams }| {
+            let (more_anchors, more_paths) = (seams.iter().map(|p| p.path.anchor_count()).sum::<usize>(), subpaths(&seams));
+            if !seams.is_empty() && anchors.saturating_add(more_anchors) <= max_anchors && paths.saturating_add(more_paths) <= max_paths {
+                anchors += more_anchors;
+                paths += more_paths;
+                variation.paths.splice(0..0, seams);
+            }
+            variation
+        })
+        .collect()
+}
+
+/// Seam stroke `tp` of a `size` raster trimmed to half its width inside the raster's border,
+/// so that its stroke, round caps and round joins stay inside the image. The pieces left form
+/// open runs; a closed subpath left whole stays closed.
+fn within_image(mut tp: tr::TracedPath, size: (u32, u32)) -> tr::TracedPath {
+    let half = tp.stroke.unwrap_or_default() / 2.0;
+    let (w, h) = (f64::from(size.0), f64::from(size.1));
+    let mut runs: Vec<SubPath> = vec![];
+    if !half.is_finite() || half < 0.0 || half * 2.0 > w || half * 2.0 > h {
+        tp.path = PathData::new(runs);
+        return tp;
+    }
+    let inside = |p: Point| p.x >= half && p.y >= half && p.x <= w - half && p.y <= h - half;
+    let clamp = |p: Point| Point::new(p.x.clamp(half, w - half), p.y.clamp(half, h - half));
+    for sp in &tp.path.subpaths {
+        let count = sp.segment_count();
+        let mut pieces = vec![];
+        for k in 0..count {
+            let c = sp.segment(k);
+            let mut cuts = vec![0.0, 1.0];
+            if ![c.p0, c.p1, c.p2, c.p3].into_iter().all(inside) {
+                for (p0, p1, p2, p3, side) in [
+                    (c.p0.x, c.p1.x, c.p2.x, c.p3.x, half),
+                    (c.p0.x, c.p1.x, c.p2.x, c.p3.x, w - half),
+                    (c.p0.y, c.p1.y, c.p2.y, c.p3.y, half),
+                    (c.p0.y, c.p1.y, c.p2.y, c.p3.y, h - half),
+                ] {
+                    // Intersections with the sides' supporting lines also cover corner crossings.
+                    cuts.extend(
+                        solve_cubic(p0 - side, 3.0 * (p1 - p0), 3.0 * (p0 - 2.0 * p1 + p2), p3 - p0 + 3.0 * (p1 - p2))
+                            .into_iter()
+                            .filter(|&t| t > 0.0 && t < 1.0),
+                    );
+                }
+                cuts.sort_by(f64::total_cmp);
+                cuts.dedup();
+            }
+            for pair in cuts.windows(2) {
+                let (t0, t1) = (pair[0], pair[1]);
+                pieces.push((k, t0, t1, inside(c.eval(t0 + (t1 - t0) / 2.0))));
+            }
+        }
+        if pieces.iter().all(|&(_, _, _, kept)| kept) {
+            if count > 0 {
+                runs.push(sp.clone());
+            }
+            continue;
+        }
+        // Start after a piece left out, so that a run across a closed subpath's first anchor
+        // stays one run.
+        let start = if sp.closed { pieces.iter().position(|&(_, _, _, kept)| !kept).map_or(0, |k| k + 1) } else { 0 };
+        let mut run: Vec<Anchor> = vec![];
+        for j in 0..pieces.len() {
+            let (k, t0, t1, kept) = pieces[(start + j) % pieces.len()];
+            if kept {
+                let (Some(&a), Some(&b)) = (sp.anchors.get(k), sp.anchors.get((k + 1) % sp.anchors.len())) else { continue };
+                let c = sp.segment(k);
+                let mut c = if t0 == 0.0 && t1 == 1.0 { c } else { c.subsegment(t0..t1) };
+                // Remove roundoff at the cut endpoints without constraining the curve's handles.
+                c.p0 = clamp(c.p0);
+                c.p3 = clamp(c.p3);
+                if sp.segment_is_line(k) {
+                    c = CubicBez::new(c.p0, c.p0, c.p3, c.p3);
+                }
+                if let Some(last) = run.last_mut() {
+                    last.h_out = c.p1;
+                } else {
+                    let a = if t0 == 0.0 { a } else { Anchor::corner(c.p0) };
+                    run.push(Anchor { p: c.p0, h_in: c.p0, h_out: c.p1, ..a });
+                }
+                let b = if t1 == 1.0 { b } else { Anchor::corner(c.p3) };
+                run.push(Anchor { p: c.p3, h_in: c.p2, h_out: c.p3, ..b });
+            } else if !run.is_empty() {
+                runs.push(open_run(std::mem::take(&mut run)));
+            }
+        }
+        if !run.is_empty() {
+            runs.push(open_run(run));
+        }
+    }
+    tp.path = PathData::new(runs);
+    tp
+}
+
+/// An open run of anchors: the last one has no handle out.
+fn open_run(mut run: Vec<Anchor>) -> SubPath {
+    if let Some(last) = run.last_mut() {
+        last.h_out = last.p;
+    }
+    SubPath::new(run, false)
 }
 
 /// [`TraceStyles`]' variations made a part at a time.
@@ -244,7 +373,7 @@ struct TraceParts {
     trace: Option<tr::TraceSteps>,
     /// The anchor points the styles not made yet may have.
     left: usize,
-    out: Vec<Variation>,
+    out: Vec<Made>,
     /// The variations or an error have been given.
     ended: bool,
 }
@@ -272,7 +401,7 @@ impl TraceParts {
             self.image = Some(Decoded::new(&self.request)?);
             return Ok(None);
         };
-        let Some(style) = self.request.styles.get(self.out.len()) else { return Ok(Some(std::mem::take(&mut self.out))) };
+        let Some(style) = self.request.styles.get(self.out.len()) else { return Ok(Some(with_seams(std::mem::take(&mut self.out)))) };
         let trace = match &mut self.trace {
             Some(t) => t,
             None => {
@@ -282,11 +411,12 @@ impl TraceParts {
         };
         let Some(res) = trace.step().map_err(trace_error)? else { return Ok(None) };
         self.trace = None;
+        let params = style_params(style, self.request.detail).ok_or(ProviderError::InvalidResult)?;
         self.left = self.left.saturating_sub(res.anchor_count());
-        self.out.push(image.variation(style, res));
+        self.out.push(image.variation(style, &params, res));
         if self.out.len() < self.request.styles.len() {
             return Ok(None);
         }
-        Ok(Some(std::mem::take(&mut self.out)))
+        Ok(Some(with_seams(std::mem::take(&mut self.out))))
     }
 }
