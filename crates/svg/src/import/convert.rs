@@ -297,3 +297,40 @@ pub(super) fn rule(r: usvg::FillRule) -> FillRule {
         usvg::FillRule::EvenOdd => FillRule::EvenOdd,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clip paths are shared, so children that each name the next one multiply at every level: ten
+    /// children on seven levels would take 10^7 reads unbounded. The paths read stay within ten (the
+    /// children of one clip path) per clip path read, and the clip still has shapes.
+    #[test]
+    fn clip_paths_whose_children_fan_out_are_read_a_bounded_number_of_times() {
+        let mut defs = String::from(r#"<clipPath id="c0"><rect width="10" height="10"/></clipPath>"#);
+        for n in 1..8 {
+            let kids = format!(r#"<rect width="10" height="10" clip-path="url(#c{})"/>"#, n - 1).repeat(10);
+            defs += &format!(r#"<clipPath id="c{n}">{kids}</clipPath>"#);
+        }
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs>{defs}</defs><rect width="20" height="20" clip-path="url(#c7)"/></svg>"#
+        );
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let cp = tree
+            .root()
+            .children()
+            .iter()
+            .find_map(|c| match c {
+                usvg::Node::Group(g) => g.clip_path(),
+                _ => None,
+            })
+            .unwrap();
+        let visits = std::cell::Cell::new(0usize);
+        let shapes = clip_shapes(cp, Affine::IDENTITY, &|_, _| {
+            visits.set(visits.get() + 1);
+            None
+        });
+        assert!(!shapes.is_empty());
+        assert!(visits.get() <= 10 * MAX_CLIP_READS, "{} paths read", visits.get());
+    }
+}

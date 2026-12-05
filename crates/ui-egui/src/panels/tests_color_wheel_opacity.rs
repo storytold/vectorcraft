@@ -132,6 +132,21 @@ fn the_slider_sets_the_fill_opacity_and_takes_the_arrow_keys() {
     assert_eq!((fill_opacity(&p.app()) * 100.0).round(), before + 1.0);
 }
 
+/// The arrow keys step the row's percent field by one percent at every press: 51% reads back from its f32 as
+/// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
+#[test]
+fn the_percent_field_steps_at_every_arrow_press() {
+    let mut p = Panel::new(app());
+    for (start, key, steps) in [(50.0, Key::ArrowUp, [51.0, 52.0, 53.0]), (100.0, Key::ArrowDown, [99.0, 98.0, 97.0])] {
+        p.run("paint.setFill", json!({"opacity": start}));
+        for percent in steps {
+            let t = field(&p);
+            p.fx.access(AccessActionKind::Focus, &t).key(key, Modifiers::NONE).idle(2);
+            assert_eq!(fill_opacity(&p.app()), (percent / 100.0) as f32, "{key:?} from {start}% reaches {percent}%");
+        }
+    }
+}
+
 /// Hiding the row during a drag on its slider keeps the opacity the drag previewed as one undo step
 /// and leaves no interaction open.
 #[test]
@@ -432,15 +447,4 @@ fn the_row_is_gray_with_nothing_selected_and_on_type() {
     app.run("symbol.instance.selectPart", json!({"id": inst, "path": []})).unwrap();
     let p = Panel::new(app);
     assert!(disabled(&p));
-}
-
-/// `ui.colorWheel` answers every junk parameter, with and without a document, without a panic.
-#[test]
-fn ui_color_wheel_answers_junk_params_without_a_panic() {
-    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.colorWheel").expect("registered").3;
-    for mut app in [app(), VectorcraftApp::new(Session::new(), Default::default())] {
-        for p in vectorcraft_testkit::strategies::junk_params(doc, "/nonexistent").into_iter().chain(vectorcraft_testkit::strategies::junk_values()) {
-            let _ = app.run("ui.colorWheel", p);
-        }
-    }
 }

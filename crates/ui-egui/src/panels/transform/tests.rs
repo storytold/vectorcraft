@@ -20,7 +20,7 @@ fn pt(v: f64) -> String {
 
 /// A shown angle, in degrees.
 fn degrees(p: &Panel, name: &str) -> Option<f64> {
-    p.value(name)?.trim_end_matches('°').trim_end().parse().ok()
+    vectorcraft_doc::parse_number(&vectorcraft_doc::decimal_point(p.value(name)?.trim_end_matches('°').trim_end()))
 }
 
 /// The state of panel-menu row `id`, as the panel menus' states give it.
@@ -243,6 +243,66 @@ fn unlinked_corner_labels_start_in_one_column() {
             assert!((label.left() - labels[0].left()).abs() < 0.5, "{name} starts at {}, Top Left at {}", label.left(), labels[0].left());
             assert!((field.left() - fields[0].left()).abs() < 0.5, "{name}'s field starts at {}, Top Left's at {}", field.left(), fields[0].left());
         }
+    }
+}
+
+/// An app with a live rectangle selected whose Corner Radius is linked.
+fn linked_rectangle_app() -> VectorcraftApp {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80, "radius": 10})).unwrap();
+    set_pref(&mut app, "singleCornerRadius", true);
+    app
+}
+
+/// An app with the Direct Selection tool chosen and corner 2 of a star selected.
+fn star_corner_app() -> VectorcraftApp {
+    let mut app = new_app();
+    let star = app.run("shape.star", json!({"cx": 200, "cy": 150, "radius1": 80, "radius2": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": star, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    app
+}
+
+/// A Corner select in a column of number fields is one number cell wide, as the Corner Radius field of its column
+/// is: a live rectangle's linked Corner and a live polygon's Corner, in the Transform panel and the Properties panel's
+/// Transform section, and the Corner of a path's Direct-Selected corners in the Properties panel. Each still opens,
+/// and Enter sets the kind highlighted in its list on the corner it reads.
+#[test]
+fn corner_selects_are_as_wide_as_the_corner_radius_field() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    use vectorcraft_doc::LiveCorners;
+    use vectorcraft_geom::shapes::CornerKind;
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    /// A case's name, the app it starts from, the panel it draws and the corner whose kind it reads.
+    type Case = (&'static str, fn() -> VectorcraftApp, Draw, usize);
+    let transform = show as Draw;
+    let properties = crate::panels::properties::transform_section as Draw;
+    let cases: [Case; 5] = [
+        ("Transform panel, linked rectangle", linked_rectangle_app, transform, 0),
+        ("Properties panel, linked rectangle", linked_rectangle_app, properties, 0),
+        ("Transform panel, polygon", || polygon_app(6), transform, 0),
+        ("Properties panel, polygon", || polygon_app(6), properties, 0),
+        ("Properties panel, Direct-Selected corner", star_corner_app, crate::panels::properties::show, 2),
+    ];
+    for (case, app, draw, corner) in cases {
+        let mut p = Panel::new(app(), draw);
+        let select = p.rect_role("Corner", Role::COMBO_BOX);
+        let field = p.rect_role("Corner Radius", Role::SPIN_BUTTON);
+        assert!(
+            (select.width() - field.width()).abs() < 0.5,
+            "{case}: the Corner select is {} wide, the Corner Radius field {}",
+            select.width(),
+            field.width()
+        );
+        let kind = |p: &Panel| LiveCorners::of(&first_selected(&p.app()).unwrap()).unwrap().kind(corner);
+        assert_eq!(kind(&p), CornerKind::ALL[0], "{case}");
+        let undo = undo_depth(&p.app());
+        p.click_role("Corner", Role::COMBO_BOX);
+        p.key(Key::ArrowDown, Modifiers::NONE);
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(kind(&p), CornerKind::ALL[1], "{case}: Enter sets the highlighted kind");
+        assert_eq!(undo_depth(&p.app()), undo + 1, "{case}: the kind is one undo step");
     }
 }
 
@@ -1073,6 +1133,35 @@ fn polygon_app(sides: u32) -> VectorcraftApp {
     app
 }
 
+/// The selected live star's point count and ratio.
+fn star_points(app: &VectorcraftApp) -> (u32, f64) {
+    let l = first_selected(app).unwrap().live_shape().cloned();
+    match l {
+        Some(l @ LiveShape::Star { points, .. }) => (points, l.star_ratio().unwrap()),
+        k => panic!("{k:?}"),
+    }
+}
+
+/// Star Properties' Points field sets a live star's point count past the slider's 20, and its Ratio field sets the
+/// inner radius against the outer one, each in one undo step.
+#[test]
+fn star_points_and_ratio_fields_edit_a_live_star() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    app.run("shape.star", json!({"cx": 150, "cy": 150, "radius1": 50, "radius2": 25, "points": 5})).unwrap();
+    let mut p = Panel::new(app, show);
+    assert_eq!(p.value_role("Points", Role::SLIDER).as_deref(), Some("5"));
+    let depth = undo_depth(&p.app());
+    p.type_into("Points", "12");
+    assert_eq!(star_points(&p.app()).0, 12);
+    assert_eq!(undo_depth(&p.app()), depth + 1);
+    p.type_into("Ratio", "0.3");
+    let (points, ratio) = star_points(&p.app());
+    assert_eq!(points, 12);
+    assert!((ratio - 0.3).abs() < 1e-9, "{ratio}");
+    assert_eq!(undo_depth(&p.app()), depth + 2);
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -1140,4 +1229,43 @@ fn polygon_sides_slider_drag_is_one_undo_step() {
     p.release();
     assert_eq!(polygon_sides(&p.app()), 6);
     assert_eq!(undo_depth(&p.app()), depth, "a canceled drag records no undo step");
+}
+
+/// The selected live polygon's corner kind and fill.
+fn polygon_corner_and_fill(app: &VectorcraftApp) -> (Option<vectorcraft_geom::shapes::CornerKind>, String) {
+    let n = first_selected(app).unwrap();
+    (crate::panels::corner_style(app, &n).1, format!("{:?}", n.appearance.fill()))
+}
+
+/// Escape in the polygon's open Corner list puts back the kind a highlighted row previewed and records no undo
+/// step. A fill set through automation while the list is open stays after Escape, as its own undo step, which Undo
+/// then takes back.
+#[test]
+fn escape_in_the_corner_list_keeps_an_edit_made_by_automation_meanwhile() {
+    use craft::automation::{ControlRequest, Reply};
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let mut p = Panel::new(polygon_app(6), show);
+    let (kind, fill) = polygon_corner_and_fill(&p.app());
+    let depth = undo_depth(&p.app());
+
+    p.click_role("Corner", Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    assert_ne!(polygon_corner_and_fill(&p.app()).0, kind, "the highlighted row previews its kind");
+    p.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(polygon_corner_and_fill(&p.app()), (kind, fill.clone()), "Escape puts the kind back");
+    assert_eq!(undo_depth(&p.app()), depth, "Escape records no undo step");
+
+    p.click_role("Corner", Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    let (req, _) = ControlRequest::new("engine.execute", json!({"command": "paint.setFill", "params": {"color": "#ff0000"}}));
+    let Reply::Done(reply) = crate::control::handle(&mut p.app(), p.ctx(), &req) else { panic!("expected an immediate reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    let red = polygon_corner_and_fill(&p.app()).1;
+    assert_ne!(red, fill, "automation sets the fill");
+    p.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(polygon_corner_and_fill(&p.app()), (kind, red), "Escape puts the kind back and keeps the fill");
+    assert_eq!(undo_depth(&p.app()), depth + 1, "the fill is one undo step");
+    p.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(polygon_corner_and_fill(&p.app()), (kind, fill), "Undo takes back the fill");
 }

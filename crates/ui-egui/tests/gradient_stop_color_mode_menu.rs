@@ -267,6 +267,44 @@ impl Scene {
     }
 }
 
+/// The pointer drifting a few points while the second press of a double click on a stop's marker is held leaves the
+/// stop where it was, so the popover the double click opened stays open (#10560).
+#[test]
+fn gradient_stop_popover_stays_open_when_the_double_click_drifts() {
+    let _globals = GlobalState::new();
+    let mut scene = Scene::new(vec2(960.0, 720.0), false);
+    scene.idle(8);
+    let marker = scene.nodes.iter().filter(|n| n.label() == Some("Color stop 1 of 2")).find_map(Scene::node_rect).expect("the stop's marker");
+    let before = scene.snapshot();
+    let at = marker.center();
+    let button = |pos: Pos2, pressed: bool| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    scene.frame(vec![Event::PointerMoved(at)]);
+    for pressed in [true, false, true] {
+        scene.frame(vec![button(at, pressed)]);
+    }
+    assert!(scene.editor_open(), "the second press opens the popover");
+    let mut to = at;
+    for step in 1..=6 {
+        to = at + vec2(step as f32, 0.0);
+        scene.frame(vec![Event::PointerMoved(to)]);
+    }
+    scene.frame(vec![button(to, false)]);
+    scene.idle(3);
+    assert!(scene.editor_open(), "the popover stays open after the drift and the release");
+    assert_eq!(scene.snapshot(), before, "the drift moves no stop and records no undo step");
+    // A drag of its own, after the double click's time, moves the stop again.
+    scene.escape();
+    scene.idle(30);
+    scene.frame(vec![Event::PointerMoved(at)]);
+    scene.frame(vec![button(at, true)]);
+    for step in 1..=4 {
+        scene.frame(vec![Event::PointerMoved(at + vec2(15.0 * step as f32, 0.0))]);
+    }
+    scene.frame(vec![button(at + vec2(60.0, 0.0), false)]);
+    scene.idle(3);
+    assert!(scene.gradient().gradient.stops[0].offset > 0.0, "the next drag moves the stop");
+}
+
 #[test]
 fn gradient_stop_mode_baseline_shift_and_menu_are_display_only() {
     let _globals = GlobalState::new();

@@ -9,6 +9,7 @@ use vectorcraft_color::Color;
 use vectorcraft_engine::Session;
 
 mod context_menu;
+mod lookups;
 
 fn app() -> VectorcraftApp {
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
@@ -55,7 +56,7 @@ fn key_of(app: &VectorcraftApp, name: &str) -> SwatchKey {
 
 /// The rows in panel order, as the browser shows every swatch.
 fn shown_rows(app: &VectorcraftApp) -> Vec<SwatchKey> {
-    shown_keys(&groups(app, Kind::All, ""))
+    shown_keys(&groups(app, &index_of(app), Kind::All, ""))
 }
 
 /// Feeds the browser event `event` to the panel's handler.
@@ -96,7 +97,7 @@ fn dropped_below(app: &mut VectorcraftApp, drag: PanelDrag, mods: Mods) {
 
 /// The drag the row `name` starts in the active document, carrying rows `names`.
 fn rows_drag(app: &VectorcraftApp, name: &str, names: &[&str]) -> PanelDrag {
-    let start = dnd::DragStart::of(app.session.active().expect("a document"));
+    let start = dnd::DragStart::of(app.session.active().expect("a document"), index_of(app));
     dnd::drag_of(&start, &key_of(app, name), names.iter().map(|n| n.to_string()).collect())
 }
 
@@ -229,6 +230,47 @@ fn the_footer_menu_buttons_report_that_they_open_a_menu() {
     for name in ["Delete Swatch", "New Swatch", "New Color Group"] {
         assert_eq!(panel.popup_kind(name), None, "{name}");
     }
+}
+
+/// Every footer action is announced as a button named by its label. Swatch Libraries and Show Swatch Kinds also
+/// announce a pressed state that follows the panel: Show Swatch Kinds is pressed while a kind other than All shows, and
+/// Swatch Libraries while a swatch library panel is open. The other actions announce no pressed state.
+#[test]
+fn the_footer_buttons_are_buttons_and_only_the_stateful_ones_announce_pressed() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut panel = Panel::new(app(), show);
+    for name in [SwatchLibraries::MENU, "Show Swatch Kinds", "Swatch Options", "Delete Swatch", "New Swatch", "New Color Group"] {
+        assert!(panel.shows_role(name, Role::BUTTON), "{name} is a button");
+    }
+    for name in ["Swatch Options", "Delete Swatch", "New Swatch", "New Color Group"] {
+        assert_eq!(panel.toggled(name), None, "{name} announces no pressed state");
+    }
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(false)), "every kind shows");
+    assert_eq!(panel.toggled(SwatchLibraries::MENU), Some(Mixed::Same(false)), "no library is open");
+
+    // Space on the focused footer button opens its menu; the footer sits below the harness's room.
+    let pick = |panel: &mut Panel, kind: &str| {
+        panel.focus("Show Swatch Kinds");
+        panel.key(Key::Space, Modifiers::NONE);
+        panel.frame();
+        panel.click_role(kind, Role::MENU_ITEM_RADIO);
+        panel.frame();
+    };
+    pick(&mut panel, "Show Color Swatches");
+    assert_eq!(panel.app().ui.swatches_panel.kind, Kind::Color);
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(true)), "a kind filter is on");
+    pick(&mut panel, "Show All Swatches");
+    assert_eq!(panel.app().ui.swatches_panel.kind, Kind::All);
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(false)), "the filter is off again");
+
+    let id = library_panel::tests::menu_library_ids::<SwatchLibraries>(&panel.app()).into_iter().next().expect("a swatch library");
+    panel.app().run("window.swatchLibrary", json!({"library": id})).unwrap();
+    panel.frame();
+    assert_eq!(panel.toggled(SwatchLibraries::MENU), Some(Mixed::Same(true)), "a library panel is open");
 }
 
 /// The footer reads the panel's selection while the browser holds the panel's model: with one swatch selected, Swatch
@@ -1082,6 +1124,25 @@ fn a_color_alt_dropped_on_registration_becomes_a_new_swatch() {
     assert_eq!(d.swatch(REGISTRATION).map(|w| w.paint.clone()), registration, "Registration is unchanged");
 }
 
+/// Of two Recent Colors chips that draw the same color, the one clicked paints the art, in its own model.
+#[test]
+fn a_recent_color_chip_paints_its_own_color_when_another_chip_draws_the_same() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "color": {"c": 10, "m": 60, "y": 20, "k": 5}, "keepModel": true})).unwrap();
+    let cmyk = app.session.recent_colors[0];
+    let hex = cmyk.to_hex();
+    app.run("paint.setFill", json!({"ids": [id], "color": hex})).unwrap();
+    assert_eq!(app.session.recent_colors[..2], [Color::from_hex(&hex).unwrap(), cmyk], "two chips of one drawn color");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click_role_nth(&hex, Role::LIST_BOX_OPTION, 1);
+    assert_eq!(fill_of(&panel.app(), vectorcraft_doc::NodeId(id)), Some(Paint::solid(cmyk)), "the second chip's CMYK color");
+}
+
 /// A rectangle filled with a CMYK color and then an RGB one, so Recent Colors holds the RGB color
 /// first and the CMYK one second; → its id and the CMYK color.
 fn art_with_two_recent_colors(app: &mut VectorcraftApp) -> (vectorcraft_doc::NodeId, Color) {
@@ -1328,7 +1389,7 @@ fn the_active_tint_or_gradient_swatch_is_highlighted_and_a_tint_edits_its_base()
     assert_eq!(active_swatch(&app).as_deref(), Some("Ink"), "no tint swatch yet: its base");
     app.run("swatch.new", json!({})).unwrap();
     assert_eq!(active_swatch(&app).as_deref(), Some("Ink 40%"));
-    let tint = groups(&app, Kind::Color, "Ink 40").into_iter().flat_map(|g| g.entries).find(|e| e.name == "Ink 40%").unwrap();
+    let tint = groups(&app, &index_of(&app), Kind::Color, "Ink 40").into_iter().flat_map(|g| g.entries).find(|e| e.name == "Ink 40%").unwrap();
     assert_eq!(tint.kind, SwatchKind::Spot, "a tint swatch shows its base's kind");
     app.run("paint.setFill", json!({"swatch": "Sunset"})).unwrap();
     assert_eq!(active_swatch(&app).as_deref(), Some("Sunset"), "the applied gradient swatch");
@@ -1457,7 +1518,7 @@ fn lab_spot_tiles_show_the_colour_the_spot_colors_options_pick() {
     app.run("swatch.new", json!({"name": "Ink", "color": lab, "spot": true})).unwrap();
     let tile = |app: &VectorcraftApp| {
         let d = doc(app);
-        shown(&d, d.swatch("Ink").expect("the Ink swatch")).0.color().unwrap()
+        shown(&d, &index_of(app), d.swatch("Ink").expect("the Ink swatch")).0.color().unwrap()
     };
     assert_eq!(tile(&app), lab);
     app.run("swatch.spotOptions", json!({"useLab": false})).unwrap();
@@ -1654,4 +1715,19 @@ fn idle_frames_replay_the_swatch_rows() {
     assert!(runs(&panel) > 0, "an undo runs the rows");
     assert!(panel.shows(red), "and they show the swatch again");
     idle(&mut panel, "after an undo");
+}
+
+/// A pattern swatch's image holds the pixels the swatch was rendered into; a pattern the document
+/// lacks has no image.
+#[test]
+fn a_pattern_swatch_image_is_handed_over_without_a_copy() {
+    let mut app = app();
+    let square = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.pattern.make", json!({"ids": [square], "name": "Dots", "edit": false})).unwrap();
+    let doc = doc(&app);
+    crate::canvas::clear_handed_over();
+    let image = pattern_image(&doc, "Dots", 24).expect("the pattern draws");
+    assert_eq!(image.size, [24, 24], "the swatch's size");
+    crate::canvas::assert_handed_over(&image, "the pattern swatch");
+    assert!(pattern_image(&doc, "Missing", 24).is_none(), "no image for a pattern the document lacks");
 }
