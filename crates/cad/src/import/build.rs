@@ -85,6 +85,12 @@ pub(crate) struct Build<'d, 'a> {
     next_suffix: HashMap<String, usize>,
     /// Blocks being drawn, outermost first.
     stack: Vec<String>,
+    /// How many symbols' art is being drawn: above 0, art is in a symbol's own space.
+    in_symbol: u32,
+    /// The box of the image clip points in the symbol being drawn, in its own space, and of each
+    /// symbol made (none: its art has no clips).
+    clip_reach: Option<Rect>,
+    symbol_reach: HashMap<String, Rect>,
     /// Document space per drawing unit, and its symbols' (no translation).
     map: Affine,
     symbol_map: Affine,
@@ -148,6 +154,9 @@ impl<'d, 'a> Build<'d, 'a> {
             symbol_names: HashSet::new(),
             next_suffix: HashMap::new(),
             stack: vec![],
+            in_symbol: 0,
+            clip_reach: None,
+            symbol_reach: HashMap::new(),
             map: Affine::IDENTITY,
             symbol_map: Affine::IDENTITY,
             lw_scale: 1.0,
@@ -652,10 +661,11 @@ impl<'d, 'a> Build<'d, 'a> {
             self.warn(TOO_MANY_POINTS);
             return None;
         }
-        // In document space.
+        // In document space, or in a symbol's own space, where each instance places it.
         let clip: Option<Vec<Point>> = clip.map(|c| c.iter().map(|p| xf * *p).collect());
-        let on_canvas = |p: &Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= MAX_EXTENT && p.y.abs() <= MAX_EXTENT;
-        if clip.as_ref().is_some_and(|c| !c.iter().all(on_canvas)) {
+        let local = self.in_symbol > 0;
+        let fits = |p: &Point| p.x.is_finite() && p.y.is_finite() && (local || (p.x.abs() <= MAX_EXTENT && p.y.abs() <= MAX_EXTENT));
+        if clip.as_ref().is_some_and(|c| !c.iter().all(fits)) {
             self.warn(FAR_CLIPS);
             return None;
         }
@@ -678,6 +688,10 @@ impl<'d, 'a> Build<'d, 'a> {
         let image = ImageObject { key, width: w_px, height: h_px, xf, link: Some(LinkInfo::new(path)), placement: Default::default(), pixels: None };
         let image = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(image)));
         let Some(clip) = clip else { return Some(image) };
+        // A symbol's clips are checked where each of its instances places them.
+        if local && let Some(b) = clip.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) {
+            self.clip_reach = Some(self.clip_reach.map_or(b, |r| r.union(b)));
+        }
         self.nodes += 2;
         self.elements += elements;
         let mut bp = BezPath::new();
@@ -706,10 +720,23 @@ impl<'d, 'a> Build<'d, 'a> {
                         self.warn(TOO_MANY);
                         break;
                     }
+                    let xf = map * *cell * self.symbol_map.inverse();
+                    // Its image clips where this instance places them: inside another symbol, their
+                    // box joins that symbol's; else, when it may leave the canvas, this placement
+                    // draws the block's art, which checks each clip where it lands.
+                    let reach = self.symbol_reach.get(name).map(|r| xf.transform_rect_bbox(*r));
+                    let leaves = reach.is_some_and(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_EXTENT));
+                    if let Some(b) = reach
+                        && self.in_symbol > 0
+                    {
+                        self.clip_reach = Some(self.clip_reach.map_or(b, |r| r.union(b)));
+                    } else if leaves {
+                        parts.extend(self.art(&ins.block, map * *cell * unbase, &child, depth));
+                        continue;
+                    }
                     if !self.charge_text(name.len()) {
                         break;
                     }
-                    let xf = map * *cell * self.symbol_map.inverse();
                     self.nodes += 1;
                     Some(Node::new(self.doc.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf }))
                 }
@@ -773,7 +800,11 @@ impl<'d, 'a> Build<'d, 'a> {
         }
         let base = self.d.blocks.get(name).map_or(Point::ZERO, |b| b.base);
         let map = self.symbol_map * Affine::translate(-base.to_vec2());
+        let outer = self.clip_reach.take();
+        self.in_symbol += 1;
         let art = self.art(name, map, &key.1, depth);
+        self.in_symbol -= 1;
+        let reach = std::mem::replace(&mut self.clip_reach, outer);
         let made = art.and_then(|art| {
             let label = self.d.blocks.get(name).map_or(name, |b| b.name.as_str());
             // The symbol keeps its name: text, as its instances' copies of it are.
@@ -782,6 +813,9 @@ impl<'d, 'a> Build<'d, 'a> {
             }
             let symbol = unique(label, &mut self.next_suffix, &self.symbol_names);
             self.symbol_names.insert(symbol.clone());
+            if let Some(b) = reach {
+                self.symbol_reach.insert(symbol.clone(), b);
+            }
             self.doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: Arc::new(art) });
             Some(symbol)
         });
