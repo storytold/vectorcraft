@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Direction Handle",
             [],
             None,
-            "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, at?: [x,y]} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); independent and symmetric cannot both be true, and link cannot go with either; all default false; with link false, at moves the anchor and both handles before placing the chosen handle",
+            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, at?: [x,y]} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); independent and symmetric cannot both be true, and link cannot go with either; all default false; with link false, at moves the anchor and both handles before placing the chosen handle",
             has_doc,
             set_handle
         ),
@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchor Point",
             [],
             None,
-            "{id, subpath?, anchor, x, y} move one anchor to (x, y), its handles with it; with Live Corners that store a radius (rounded, or straightened by an earlier move), the uncut corner moves by the delta from the drawn anchor to (x, y) and is recut at its radius, so the drawn anchor can finish away from (x, y), and a straightened corner that bends again rounds again",
+            "{id (a path, or type on a path), subpath?, anchor, x, y} move one anchor to (x, y), its handles with it; with Live Corners that store a radius (rounded, or straightened by an earlier move), the uncut corner moves by the delta from the drawn anchor to (x, y) and is recut at its radius, so the drawn anchor can finish away from (x, y), and a straightened corner that bends again rounds again",
             has_doc,
             move_anchor
         ),
@@ -149,7 +149,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Anchor Point",
             [],
             None,
-            "{id, subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected",
+            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection)",
             has_doc,
             insert_anchor
         ),
@@ -719,39 +719,42 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     s.edit("Reshape", |d, _| {
-        let path = path_mut(d, id)?;
-        let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-        let old_point = a.p;
-        let old_handle = if out { a.h_out } else { a.h_in };
-        if let Some(to) = at {
-            a.translate(to - a.p);
-        }
-        let handle = if out { a.h_out } else { a.h_in };
-        let kind_changes = independent && a.kind != AnchorKind::Corner;
-        // Ordinary decimal moves can round `at - old_point` differently from the handle's
-        // translation. Within that calculation's roundoff, place the selected point exactly
-        // without realigning the other stored Smooth handle. Real edits still use set_handle.
-        let translation_roundoff = at.is_some_and(|to| {
-            let matches = |actual: f64, requested: f64, owner: f64, old: f64, new: f64| {
-                let scale = owner.abs().max(old.abs()).max(new.abs()).max(requested.abs()).max(1.0);
-                (actual - requested).abs() <= 4.0 * f64::EPSILON * scale
-            };
-            to != old_point && matches(handle.x, pos.x, old_point.x, old_handle.x, to.x) && matches(handle.y, pos.y, old_point.y, old_handle.y, to.y)
-        });
-        if !kind_changes && (handle == pos || translation_roundoff) {
-            if out {
-                a.h_out = pos;
-            } else {
-                a.h_in = pos;
+        super::draw2::with_anchor_path(d, id, |path| {
+            let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+            let old_point = a.p;
+            let old_handle = if out { a.h_out } else { a.h_in };
+            if let Some(to) = at {
+                a.translate(to - a.p);
             }
-        } else {
-            a.set_handle(out, pos, independent);
-        }
-        if symmetric {
-            let opposite = a.p - (pos - a.p);
-            if out { a.h_in = opposite } else { a.h_out = opposite }
-        }
-        Ok(())
+            let handle = if out { a.h_out } else { a.h_in };
+            let kind_changes = independent && a.kind != AnchorKind::Corner;
+            // Ordinary decimal moves can round `at - old_point` differently from the handle's
+            // translation. Within that calculation's roundoff, place the selected point exactly
+            // without realigning the other stored Smooth handle. Real edits still use set_handle.
+            let translation_roundoff = at.is_some_and(|to| {
+                let matches = |actual: f64, requested: f64, owner: f64, old: f64, new: f64| {
+                    let scale = owner.abs().max(old.abs()).max(new.abs()).max(requested.abs()).max(1.0);
+                    (actual - requested).abs() <= 4.0 * f64::EPSILON * scale
+                };
+                to != old_point
+                    && matches(handle.x, pos.x, old_point.x, old_handle.x, to.x)
+                    && matches(handle.y, pos.y, old_point.y, old_handle.y, to.y)
+            });
+            if !kind_changes && (handle == pos || translation_roundoff) {
+                if out {
+                    a.h_out = pos;
+                } else {
+                    a.h_in = pos;
+                }
+            } else {
+                a.set_handle(out, pos, independent);
+            }
+            if symmetric {
+                let opposite = a.p - (pos - a.p);
+                if out { a.h_in = opposite } else { a.h_out = opposite }
+            }
+            Ok(())
+        })
     })?;
     ok()
 }
@@ -852,22 +855,26 @@ fn link_handle(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out
     if s.script_running() {
         return Err(EngineError::Busy);
     }
-    let unchanged = s.doc()?.doc.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)).is_some_and(|sp| {
-        sp.anchors.get(ai).is_some_and(|a| {
-            let mut linked = *a;
-            linked.link_handle(out, pos, sp.has_segment(ai, !out));
-            linked == *a || ((if out { a.has_in() } else { a.has_out() }) && linked_already(a, out, pos))
+    let unchanged = s.doc()?.doc.node(id).and_then(Node::anchor_path).is_some_and(|pd| {
+        pd.subpaths.get(si).is_some_and(|sp| {
+            sp.anchors.get(ai).is_some_and(|a| {
+                let mut linked = *a;
+                linked.link_handle(out, pos, sp.has_segment(ai, !out));
+                linked == *a || ((if out { a.has_in() } else { a.has_out() }) && linked_already(a, out, pos))
+            })
         })
     });
     if unchanged {
         return ok();
     }
     s.edit("Reshape", |d, _| {
-        let sp = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-        let pull_out = sp.has_segment(ai, !out);
-        let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-        a.link_handle(out, pos, pull_out);
-        Ok(())
+        super::draw2::with_anchor_path(d, id, |path| {
+            let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+            let pull_out = sp.has_segment(ai, !out);
+            let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+            a.link_handle(out, pos, pull_out);
+            Ok(())
+        })
     })?;
     ok()
 }
@@ -958,6 +965,13 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     s.edit("Move", |d, sel| {
+        if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+            return super::draw2::with_anchor_path(d, id, |path| {
+                let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+                *a = a.transform(vectorcraft_geom::Affine::translate(pos - a.p));
+                Ok(())
+            });
+        }
         let old = d.node(id).and_then(|n| n.path_data()).and_then(|p| p.subpaths.get(si)).and_then(|sp| sp.anchors.get(ai)).map(|a| a.p);
         let before = corner_sources(d, id);
         let moved = BTreeSet::from([(si, ai)]);
@@ -975,24 +989,25 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-/// Anchor `ai` of subpath `si` of path `id` in the active document, when `id` is a path that has it.
-/// Busy while a script runs, as [`Session::edit`] is.
+/// Anchor `ai` of subpath `si` of path `id` in the active document, when `id` is a path, or type
+/// on a path ([`Node::anchor_path`], in document space), that has it. Busy while a script runs, as
+/// [`Session::edit`] is.
 fn anchor_of(s: &Session, id: NodeId, si: usize, ai: usize) -> Result<Option<Anchor>> {
     if s.script_running() {
         return Err(EngineError::Busy);
     }
     let d = &s.doc()?.doc;
-    Ok(d.node(id).and_then(|n| n.path_data()).and_then(|path| path.subpaths.get(si)).and_then(|sp| sp.anchors.get(ai)).copied())
+    Ok(d.node(id).and_then(Node::anchor_path).and_then(|path| path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).copied()))
 }
 
-/// Whether anchor `ai` of subpath `si` of path `id` has a segment on its outgoing (`out`) or
-/// incoming side; false when the path, subpath or anchor is not there.
+/// Whether anchor `ai` of subpath `si` of path `id` (or of type on a path's path) has a segment on
+/// its outgoing (`out`) or incoming side; false when the path, subpath or anchor is not there.
 fn has_segment(s: &Session, id: NodeId, si: usize, ai: usize, out: bool) -> Result<bool> {
     if s.script_running() {
         return Err(EngineError::Busy);
     }
     let d = &s.doc()?.doc;
-    Ok(d.node(id).and_then(|n| n.path_data()).and_then(|path| path.subpaths.get(si)).is_some_and(|sp| sp.has_segment(ai, out)))
+    Ok(d.node(id).and_then(Node::anchor_path).is_some_and(|path| path.subpaths.get(si).is_some_and(|sp| sp.has_segment(ai, out))))
 }
 
 fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2610,12 +2625,27 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let t = number_or(p, "t", 0.5, "path.insertAnchor")?.clamp(0.0, 1.0);
     let select_anchor = switch_or(p, "selectAnchor", false, "path.insertAnchor")?;
     let idx = s.edit("Add Anchor Point", |d, sel| {
-        let path = path_mut(d, id)?;
-        let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-        if seg >= sp.segment_count() {
-            return Err(EngineError::Other("no such segment".into()));
+        let idx = super::draw2::with_anchor_path(d, id, |path| {
+            let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+            if seg >= sp.segment_count() {
+                return Err(EngineError::Other("no such segment".into()));
+            }
+            Ok(sp.insert_anchor(seg, t))
+        })?;
+        // Type on a path is selected whole and keeps no direct-selected anchors, as `path.removeAnchor`
+        // leaves it: the arrow keys and `path.moveAnchors` move anchors of paths only.
+        if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+            if select_anchor || !sel.contains(id) {
+                sel.clear();
+            }
+            sel.anchors.remove(&id);
+            sel.segments.remove(&id);
+            if sel.key_anchor.is_some_and(|(k, _)| k == id) {
+                sel.key_anchor = None;
+            }
+            sel.add(id);
+            return Ok(idx);
         }
-        let idx = sp.insert_anchor(seg, t);
         renumber_after_insert(sel, id, si, idx);
         // A path that wasn't selected becomes the selection, its new anchor direct-selected, so
         // the point added shows and can be edited at once (#4237). `selectAnchor` does the same
