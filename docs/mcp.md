@@ -1648,8 +1648,8 @@ their own size (`scale: "512w"`).
 WebP is lossless by default (`lossless: true`). `{"format": "webp", "lossless": false, "quality": 60}` writes a lossy
 WebP file: `quality` runs from 0 to 100 (default 90, VectorCraft's own value), and a higher value keeps more detail in
 a larger file. A lossy file keeps the alpha exactly when some pixels are not opaque. A WebP `quality` above 100, or one
-that is not a whole number, is refused; a lossless file ignores `quality`. Export for Screens takes both in a WebP row
-or in `settings.webp`.
+that is not a whole number, is refused; a lossless file ignores `quality`. A WebP file holds the sRGB profile in an
+`ICCP` chunk unless `embedIcc` is false. Export for Screens takes these options in a WebP row or in `settings.webp`.
 
 GIF and PNG-8 exports take Save for Web's `transparencyDither` (`none`, the default, `diffusion`, `pattern` or `noise`)
 and `transparencyDitherAmount` (0 to 100, default 100) next to `dither` and `ditherAmount`, and they change the file as
