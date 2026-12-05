@@ -7257,6 +7257,9 @@ something left a target out, the answer also has `skipped: [ids]` and a `warning
 `threeDType` is refused when a target left out has an effect of another kind at the index, and
 `effect.lightingPreset` when a target is left out. With a graph design's art given first, a target without the art's
 effect is left out as before, and the answer does not list it.
+`effect.remove` and `effect.duplicate` with `aligned: true` find each index's effect the same way, leave out a target
+that has another effect or none in its place, and answer with `skipped` and a `warning` when one was left out of every
+index.
 
 Effect dialogs use the targeted object, group, or layer shown in Appearance. The Transform dialog previews valid
 numbers as they are typed, including Copies, distances with units, and rotation. With Preview off, changes apply

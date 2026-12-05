@@ -71,7 +71,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Remove Effect",
             [],
             None,
-            "{index: int (position in the effect list), indices?: [int] (several positions in the same list instead of index, removed in one undo step; every one must exist), item?: appearance item index|null (that fill/stroke's effects; omitted: the active item, else the object's), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} → {ids}",
+            "{index: int (position in the effect list), indices?: [int] (several positions in the same list instead of index, removed in one undo step; every one must exist), item?: appearance item index|null (that fill/stroke's effects; omitted: the active item, else the object's), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} → {ids, skipped?: [ids], warning?: string (targets an aligned call left out, as effect.setParams does)}",
             has_doc,
             remove
         ),
@@ -107,7 +107,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Duplicate Effect",
             [],
             None,
-            "{index: int, indices?: [int] (several positions in the same list instead of index; every one must exist), item?: appearance item index|null (as effect.remove), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} insert a copy of each effect right after it, in one undo step → {ids}",
+            "{index: int, indices?: [int] (several positions in the same list instead of index; every one must exist), item?: appearance item index|null (as effect.remove), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} insert a copy of each effect right after it, in one undo step → {ids, skipped?: [ids], warning?: string (targets an aligned call left out, as effect.setParams does)}",
             has_doc,
             duplicate
         ),
@@ -440,9 +440,10 @@ fn edit_effects_in(
 }
 
 /// [`edit_effects`] for several effects of one list (`indices`): `f` gets each target's list and
-/// the positions of `indices` there, ascending; with `aligned`, a position a target doesn't share
-/// is left out of it, and a target sharing none of them is left out. A position no target has is
-/// an error with `none`, and nothing changes.
+/// the positions of `indices` there, ascending; with `aligned`, each position is the effect
+/// `effect.setParams` would edit there ([`effect_targets_where`]), so a target with another effect
+/// or none in its place is left out of that position, and a target left out of all of them comes
+/// second. A position no target has is an error with `none`, and nothing changes.
 #[allow(clippy::too_many_arguments)]
 fn edit_effects_at(
     s: &mut Session,
@@ -453,7 +454,7 @@ fn edit_effects_at(
     none: &str,
     indices: &[usize],
     mut f: impl FnMut(&mut Vec<Effect>, &[usize]) -> bool,
-) -> Result<Vec<NodeId>> {
+) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
     // With a graph design's art given first, the indices are effects of its list: one it doesn't have names no effect,
     // and the edit is refused as a whole, as it is in a list that lacks one of them.
     if let Some(of) = reference_of(s, p, item, cmd)?
@@ -470,8 +471,10 @@ fn edit_effects_at(
     }
     // Each target's list and the positions in it, in the order the targets first come up.
     let mut targets: Vec<(NodeId, Option<usize>, Vec<usize>)> = vec![];
+    let mut left_out: Vec<NodeId> = vec![];
     for &index in indices {
-        let found = effect_targets(s, p, item, index, cmd)?;
+        let (found, rest) = effect_targets_where(s, p, item, index, cmd, true)?;
+        left_out.extend(rest.iter().map(|at| at.0));
         // An aligned effect of a design's art that no other object has is refused, as it is given alone.
         if found.is_empty() {
             return Err(EngineError::Other(none.into()));
@@ -487,7 +490,9 @@ fn edit_effects_at(
         t.2.sort_unstable();
         t.2.dedup();
     }
-    s.edit(label, |d, _| {
+    left_out.retain(|id| targets.iter().all(|t| t.0 != *id));
+    left_out.dedup();
+    let done = s.edit(label, |d, _| {
         let mut done = vec![];
         for (id, at, idx) in &targets {
             let Some(n) = d.node_mut(*id) else { continue };
@@ -500,7 +505,20 @@ fn edit_effects_at(
             return Err(EngineError::Other(none.into()));
         }
         Ok(done)
-    })
+    })?;
+    Ok((done, left_out))
+}
+
+/// The reply of an aligned `effect.remove` or `effect.duplicate` that changed `ids`: with targets `left_out`, it was
+/// done in part, and the reply and the status bar say so (`done` is "Removed effects from" or "Duplicated effects in").
+fn reply_with_left_out(ids: &[NodeId], left_out: &[NodeId], done: &str) -> Value {
+    let mut out = json!({ "ids": ids_json(ids) });
+    if !left_out.is_empty() {
+        let (edited, all) = (ids.len(), ids.len() + left_out.len());
+        out["skipped"] = ids_json(left_out);
+        out["warning"] = json!(format!("{done} {edited} of {all} objects: the rest have no matching effect"));
+    }
+    out
 }
 
 fn check_revolve_count(n: &Node, cmd: &str) -> Result<()> {
@@ -718,7 +736,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let (idx, none) = effect_indices(p, C)?;
     let item = item_target(s, p, C)?;
     let label = if idx.len() == 1 { "Remove Effect" } else { "Remove Effects" };
-    let ids = edit_effects_at(s, p, item, C, label, &none, &idx, |fx, idx| {
+    let (ids, left_out) = edit_effects_at(s, p, item, C, label, &none, &idx, |fx, idx| {
         // Every effect must exist; from the top down, so the lower positions stay valid.
         if idx.iter().any(|i| *i >= fx.len()) {
             return false;
@@ -728,7 +746,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         }
         true
     })?;
-    Ok(json!({ "ids": ids_json(&ids) }))
+    Ok(reply_with_left_out(&ids, &left_out, "Removed effects from"))
 }
 
 /// `effect.duplicate`: copies effect `index`, or each of `indices`, right after its original, in one undo step.
@@ -737,7 +755,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let (idx, none) = effect_indices(p, C)?;
     let item = item_target(s, p, C)?;
     let label = if idx.len() == 1 { "Duplicate Effect" } else { "Duplicate Effects" };
-    let ids = edit_effects_at(s, p, item, C, label, &none, &idx, |fx, idx| {
+    let (ids, left_out) = edit_effects_at(s, p, item, C, label, &none, &idx, |fx, idx| {
         if idx.iter().any(|i| *i >= fx.len()) {
             return false;
         }
@@ -749,7 +767,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         }
         true
     })?;
-    Ok(json!({ "ids": ids_json(&ids) }))
+    Ok(reply_with_left_out(&ids, &left_out, "Duplicated effects in"))
 }
 
 impl Session {

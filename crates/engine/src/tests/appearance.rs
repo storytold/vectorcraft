@@ -874,6 +874,30 @@ fn an_aligned_edit_of_a_rows_effect_leaves_out_an_object_without_the_row() {
     assert_eq!((&reply["ids"], &reply["skipped"]), (&json!([a.0]), &json!([b.0])), "{reply}");
 }
 
+/// Aligned `effect.remove` and `effect.duplicate` reach the first target's effect and, in each
+/// other target, the one `effect.setParams` would edit: the equal effect wherever it sits. A
+/// target with another effect at that index keeps it as it is and is listed as left out.
+#[test]
+fn an_aligned_remove_or_duplicate_leaves_another_effect_at_its_index_alone() {
+    for command in ["effect.remove", "effect.duplicate"] {
+        let mut s = session();
+        let [a, b, c] = [rect(&mut s, 50.0), rect(&mut s, 200.0), rect(&mut s, 300.0)];
+        run(&mut s, "effect.apply", json!({"ids": [b.0, c.0], "effect": "stylize.feather", "item": null}));
+        run(&mut s, "effect.apply", json!({"ids": [a.0, c.0], "effect": "blur.gaussian", "item": null}));
+        // a has [blur], b [feather], c [feather, blur].
+        let ids = |s: &Session, id: NodeId| node(s, id).appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        let before = [a, b, c].map(|id| ids(&s, id));
+        let reply = run(&mut s, command, json!({"ids": [a.0, b.0, c.0], "index": 0, "item": null, "aligned": true}));
+        let blurs = |s: &Session, id: NodeId| ids(s, id).iter().filter(|e| *e == "blur.gaussian").count();
+        assert_ne!((blurs(&s, a), blurs(&s, c)), (1, 1), "{command}: a's blur and c's equal one, after its feather");
+        assert_eq!(blurs(&s, a), blurs(&s, c), "{command}");
+        assert_eq!(ids(&s, c)[0], before[2][0], "{command}: c's feather is at the first object's index");
+        assert_eq!(ids(&s, b), before[1], "{command}: b has a feather and no blur");
+        assert_eq!((&reply["ids"], &reply["skipped"]), (&json!([a.0, c.0]), &json!([b.0])), "{command}: {reply}");
+        assert!(reply["warning"].as_str().is_some_and(|w| !w.is_empty()), "{command}: {reply}");
+    }
+}
+
 /// b `[Fill red, Fill white, Stroke]` above a `[Fill white, Stroke]`, selected b first: b's rows 1
 /// and 2 equal a's rows 0 and 1.
 fn reversed_pair(s: &mut Session) -> (NodeId, NodeId) {
