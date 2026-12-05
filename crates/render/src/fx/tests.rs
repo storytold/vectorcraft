@@ -2082,6 +2082,55 @@ fn hiding_templates_filters_the_whole_object_raster_again_after_a_pan() {
     }
 }
 
+/// Show Images in Outline Mode filters the whole-object raster of a layer with Torn Edges and
+/// an embedded image in a sublayer with Preview off again after a pan by whole pixels.
+#[test]
+fn outline_images_filters_the_whole_object_raster_again_after_a_pan() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let white = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let rgba = [255, 0, 0, 255].repeat(200 * 150);
+    let png = crate::encode::png::encode(&rgba, 200, 150, &Default::default()).unwrap();
+    d.images.insert("red".into(), ImageBlob::new("image/png", png));
+    let im = ImageObject {
+        key: "red".into(),
+        width: 200,
+        height: 150,
+        xf: Affine::translate((100.0, 100.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(im))));
+    let mut outlined = Node::layer(d.alloc_id(), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    if let NodeKind::Layer { preview, children, .. } = &mut outlined.kind {
+        *preview = false;
+        children.push(image);
+    }
+    d.insert(Some(l), 0, white).unwrap();
+    d.insert(Some(l), 1, outlined).unwrap();
+    d.node_mut(l).unwrap().appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.pan.is_some(), "a raster of the whole object at a lower resolution");
+    let image = kept.image.clone();
+    let unchanged = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    d.setup.outline_images = true;
+    let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "Show Images in Outline Mode filters the content again");
+    assert!(pixels != unchanged, "Show Images in Outline Mode changes the image through the effect");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "Show Images in Outline Mode draws as a new renderer does");
+}
+
 /// A new guide color or style, or turning the Layer Options' screen look on or off, filters the
 /// whole-object raster of a layer with effects that holds a guide and a sublayer with Preview
 /// off again after a pan by whole pixels.

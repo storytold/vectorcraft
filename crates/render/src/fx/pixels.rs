@@ -598,10 +598,10 @@ impl Renderer {
     /// the hidden objects, whether guides and template layers are left out, the guide color and
     /// style, whether Layer Options show on screen, whether dashed strokes draw as solid lines,
     /// the document's raster effects resolution (which a Rasterize or De-Interlace anywhere in the
-    /// content follows), the knockout `n` inherits and,
-    /// while `n` holds the isolated group, isolation mode; the pattern definitions, symbols and
-    /// brush library it reads; for images and placed documents their pixels and files, the
-    /// layer's Dim Images and the options they are drawn with (with
+    /// content follows), the knockout `n` inherits and, while `n` holds the isolated group,
+    /// isolation mode; the pattern definitions, symbols and brush library it reads; for images and
+    /// placed documents their pixels and files, the layer's Dim Images, whether images show in
+    /// Outline mode ([`Self::shows_outline_images`]) and the options they are drawn with (with
     /// [`crate::RenderOptions::kept_images_only`], also which pixels and undecodable notes the
     /// image store holds); for content that holds placed documents, shows symbol art or uses
     /// brushed strokes, whether placed documents draw from background bitmaps
@@ -638,6 +638,7 @@ impl Renderer {
         if reads.images {
             let o = f.opts;
             (doc.images, self.dim_images.map(f32::to_bits), o.smooth_images, o.image_mips, o.trace_views, o.progressive_placed).hash(&mut h);
+            self.shows_outline_images(f).hash(&mut h);
             o.trace_source.as_deref().hash(&mut h);
             o.mark_undecoded_images.hash(&mut h);
             // With only kept pixels drawn, a raster is made again once the store holds more pixels
