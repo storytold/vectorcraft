@@ -1006,9 +1006,10 @@ fn take_changed_paints(
 }
 
 /// Whether command `id` acts on the drawing as a dialog's preview shows it (a copy, a save, a
-/// revert), so it runs inside that preview rather than as a step of its own.
+/// revert), so it runs inside that preview rather than as a step of its own. Place adds art, so
+/// it runs on the document without the preview, as other edits do.
 fn reads_preview(id: &str) -> bool {
-    id == "edit.copy" || (id.starts_with("file.") && id != "file.documentColorMode")
+    id == "edit.copy" || (id.starts_with("file.") && id != "file.documentColorMode" && id != "file.place")
 }
 
 /// The selection on show in a dialog's preview `shown`, as a command from outside the dialog acts
