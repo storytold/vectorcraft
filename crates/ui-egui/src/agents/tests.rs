@@ -180,3 +180,27 @@ fn agent_folders_reports_the_roots_a_request_runs_inside() {
     assert_eq!(super::folders(None)["unrestricted"], true);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// A control client started without automation roots runs unconfined, and it still can't change the
+// agent settings: only the person sets them.
+#[test]
+fn prefs_agents_refuses_changes_from_an_unconfined_control_client() {
+    let base = folders("prefs-unconfined");
+    let (app, saved) = app_with_agents(&base, AgentSwitch::fixed(true, false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = app.with_control(rx);
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    let mut request = |params: Value| {
+        let (req, reply) = craft::automation::ControlRequest::new("engine.execute", json!({"command": "prefs.agents", "params": params}));
+        tx.send(req).unwrap();
+        app.run_control(&ctx);
+        reply.try_recv().unwrap()
+    };
+    let widened = request(json!({"readRoot": s(base.clone())}));
+    assert_eq!(widened["ok"], false, "{widened}");
+    assert!(widened["error"].as_str().is_some_and(|e| e.contains("can't change the agent settings")), "{widened}");
+    assert!(saved.lock().unwrap().is_empty(), "nothing was saved");
+    let read = request(json!({}));
+    assert_ne!(read["ok"], false, "{read}");
+    let _ = std::fs::remove_dir_all(&base);
+}

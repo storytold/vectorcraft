@@ -70,7 +70,7 @@ const FOUR: [&str; 4] = [super::super::EXTRUDE, crate::REVOLVE, super::super::IN
 fn rendered_eligibility_ignores_fills_below_the_top_fill() {
     use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
     let doc = vectorcraft_doc::Document::new(400.0, 400.0);
-    for id in [super::super::EXTRUDE, super::super::INFLATE, super::super::ROTATE] {
+    for id in [super::super::EXTRUDE, super::super::INFLATE] {
         let mut n = solid_square(id, Color::BLACK, json!({"render": {"mode": "rendered", "quality": "low"}}));
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         let lower = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(
@@ -82,6 +82,28 @@ fn rendered_eligibility_ignores_fills_below_the_top_fill() {
         n.appearance.items.swap(0, 1);
         assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(OPAQUE_ONLY), "{id}");
         assert!(images(&drawn(&n)).is_empty(), "{id}");
+    }
+}
+
+/// Rotate draws a plane for every fill and stroke, so a gradient fill below the top fill keeps it
+/// from rendering, as a gradient top fill does.
+#[test]
+fn rotate_rendered_eligibility_checks_every_fill() {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let n = solid_square(super::super::ROTATE, Color::BLACK, json!({"render": {"mode": "rendered", "quality": "low"}}));
+    assert_eq!(crate::rendered_warning(&doc, &n), None);
+    assert_eq!(images(&drawn(&n)).len(), 1);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let lower = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Linear,
+        stops,
+    ))))));
+    for at in [0, 1] {
+        let mut n = n.clone();
+        n.appearance.items.insert(at, lower.clone());
+        assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(OPAQUE_ONLY), "gradient fill at {at}");
+        assert!(images(&drawn(&n)).is_empty(), "gradient fill at {at}");
     }
 }
 

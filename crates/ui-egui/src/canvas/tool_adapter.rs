@@ -149,11 +149,40 @@ struct SessionTool<'a> {
     /// The canvas's context and layer: a window over the canvas (a floating document's) hides it from the pointer.
     ctx: egui::Context,
     layer: egui::LayerId,
+    /// The drag samples of this pass for a tool that takes every position the pointer passed, handed to the session
+    /// together by [`Self::send_samples`].
+    samples: RefCell<Vec<PointerEvent>>,
 }
 
 impl<'a> SessionTool<'a> {
     fn new(app: &'a mut VectorcraftApp, view: ViewInfo, ui: &Ui) -> Self {
-        Self { app: RefCell::new(app), view, carrying: Cell::new(false), ctx: ui.ctx().clone(), layer: ui.layer_id() }
+        Self { app: RefCell::new(app), view, carrying: Cell::new(false), ctx: ui.ctx().clone(), layer: ui.layer_id(), samples: RefCell::new(vec![]) }
+    }
+
+    /// Keeps `ev`, a drag or the release, for [`Self::send_samples`] when the tool takes every position the pointer
+    /// passed; otherwise hands the kept samples and then `ev` to the session.
+    fn send_sample(&self, ev: PointerEvent) {
+        if self.app().session.tool_wants_samples() {
+            self.samples.borrow_mut().push(ev);
+        } else {
+            self.send_samples();
+            dispatch(&mut self.app(), &ev, self.view);
+        }
+    }
+
+    /// Hands the drag samples kept in this pass to the session ([`vectorcraft_engine::Session::pointer_samples`]),
+    /// which applies only the last of the tool's previews, and acts on what they ask of the UI. Each call on the tool
+    /// other than a drag runs it first, so every other event reaches the tool after the samples before it.
+    fn send_samples(&self) {
+        let samples = std::mem::take(&mut *self.samples.borrow_mut());
+        let mut rest = samples.as_slice();
+        while !rest.is_empty() {
+            let mut app = self.app();
+            let (fed, r) = app.session.pointer_samples(rest, self.view);
+            sync_artboard(&mut app);
+            apply_requests(&mut app, r);
+            rest = rest.get(fed.max(1)..).unwrap_or_default();
+        }
     }
 
     /// `ev` with Shift, Alt, Cmd and Ctrl as they were held when the gesture's button went up in this pass, latched ones
@@ -284,6 +313,7 @@ fn engine_key(chord: Chord) -> Option<(EngineKey, bool)> {
 
 impl CanvasTool for SessionTool<'_> {
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
+        self.send_samples();
         let mut app = self.app();
         if app.ui.screen_mode == 3 {
             // Presentation Mode: the tool gets nothing; the release of a click steps to the next artboard.
@@ -342,7 +372,7 @@ impl CanvasTool for SessionTool<'_> {
         if !carried {
             // The moves of the pass that releases the press came before its release, with the keys held then.
             let ev = self.at_release(pointer, pointer_event(PointerKind::Drag, pointer, cx));
-            dispatch(&mut self.app(), &ev, self.view);
+            self.send_sample(ev);
             self.app().canvas.last_drag = Some((pointer.pos, ev));
         }
         self.carrying.set(carried);
@@ -367,6 +397,7 @@ impl CanvasTool for SessionTool<'_> {
         let given_up = cx.over_drop_target() || carried.is_some();
         if given_up {
             // The art goes to the drop target, or nowhere off the canvas: the move is given up where it started.
+            self.send_samples();
             let _ = self.app().session.cancel_interaction();
         }
         if let Some(art) = carried.filter(|_| !cx.over_drop_target()) {
@@ -381,9 +412,11 @@ impl CanvasTool for SessionTool<'_> {
         // that pass still draws a square. A move that was given up gets none.
         let last = self.app().canvas.last_drag.map(|(_, ev)| ev);
         if !given_up && last.is_some_and(|last| (last.pos, last.mods, last.backquote) != (up.pos, up.mods, up.backquote)) {
-            dispatch(&mut self.app(), &PointerEvent { kind: PointerKind::Drag, ..up }, self.view);
+            self.send_sample(PointerEvent { kind: PointerKind::Drag, ..up });
         }
-        dispatch(&mut self.app(), &up, self.view);
+        // The release goes to the session after the samples of its pass, which preview the stroke once before it.
+        self.send_sample(up);
+        self.send_samples();
         if self.app().canvas.last_drag.is_some() {
             // A press that dragged is no click, and the framework counts presses: the next press starts a new run.
             self.app().ui.trace_pick_clicks = pointer.clicks;
@@ -412,10 +445,12 @@ impl CanvasTool for SessionTool<'_> {
     }
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        self.send_samples();
         self.send(PointerKind::Move, pointer, cx);
     }
 
     fn cancel(&mut self, reason: CancelReason, cx: &mut ToolContext<'_>) {
+        self.send_samples();
         let mut app = self.app();
         if app.ui.screen_mode == 3 {
             // The tool had no press of Presentation Mode's.
@@ -435,6 +470,7 @@ impl CanvasTool for SessionTool<'_> {
     }
 
     fn claims(&self) -> ToolClaims {
+        self.send_samples();
         let mut app = self.app();
         let view = self.view;
         let claim = |app: &mut VectorcraftApp, key: EngineKey| app.session.tool_claims_key(key, view);
@@ -477,6 +513,7 @@ impl CanvasTool for SessionTool<'_> {
     }
 
     fn key(&mut self, key: &ToolKey, cx: &mut ToolContext<'_>) -> bool {
+        self.send_samples();
         let space = cx.held(Key::Space);
         let held = tool_mods(cx.mods, space);
         match key {
@@ -564,6 +601,7 @@ impl CanvasTool for SessionTool<'_> {
     /// While the view moves under the pointer, the cursor the tool last gave for the same tool and keys stays: asking
     /// the tool again would hit-test the art under the pointer in every frame of a pan or zoom (#2452).
     fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
+        self.send_samples();
         let Some(space) = cx.space() else { return tool_cursor(vectorcraft_tools::Cursor::Arrow) };
         let at = cx.pointer.map_or(Point::ZERO, |p| space.view.to_doc(p.pos));
         let mods = tool_mods(cx.mods, cx.held(Key::Space));
@@ -730,6 +768,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
         app.canvas.zoom_tool = None;
         let mut tool = SessionTool::new(app, view_info, ui);
         let response = host_run_session(&mut tool, ui, pass);
+        tool.send_samples();
         drop(tool);
         response
     };

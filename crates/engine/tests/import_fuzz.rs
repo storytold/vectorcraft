@@ -3920,6 +3920,16 @@ proptest! {
     fn pasted_metafiles_never_panic(which in 0usize..2, cut in 0usize..200_000, edits in prop::collection::vec((0usize..200_000, any::<u8>()), 0..12)) {
         paste_from_elsewhere("clipboard.importEmf", json!({"dataBase64": mutated_b64(metafile_samples()[which].clone(), cut, &edits)}))?;
     }
+
+    #[test]
+    fn pasted_cad_files_never_panic(r12 in any::<bool>(), cut in 0usize..60_000, edits in prop::collection::vec((0usize..60_000, any::<u8>()), 0..12)) {
+        static SAMPLES: std::sync::OnceLock<[Vec<u8>; 2]> = std::sync::OnceLock::new();
+        let samples = SAMPLES.get_or_init(|| [rich_dxf("2018"), rich_dxf("R12")]);
+        let dxf = mutated_b64(samples[usize::from(r12)].clone(), cut, &edits);
+        paste_from_elsewhere("clipboard.importCad", json!({"dataBase64": dxf, "format": "dxf"}))?;
+        let plot = mutated_b64(b"IN;SP1;PA0,0;PD1016,0,1016,1016,0,1016,0,0;PU;LBText\x03;".to_vec(), cut % 64, &edits);
+        paste_from_elsewhere("clipboard.importCad", json!({"dataBase64": plot, "format": "hpgl"}))?;
+    }
 }
 
 // ---------- PICT pictures: opened and placed ----------
