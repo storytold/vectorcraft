@@ -185,6 +185,7 @@ pub(crate) fn open_from_menu(app: &mut VectorcraftApp, id: &str) -> Option<Resul
         typetools::numbers::COMMAND => typetools::numbers::open,
         color::legend::COMMAND => color::legend::open,
         color::nearest::COMMAND => color::nearest::open,
+        color::screen_marks::COMMAND => color::screen_marks::open,
         color::random_fill::COMMAND => color::random_fill::open,
         select::COMMAND => select::open,
         select::points_only::COMMAND => select::points_only::open,
