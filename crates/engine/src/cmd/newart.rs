@@ -294,13 +294,7 @@ impl NewArt {
     /// it links to the style, taking its isolate and knockout too (type keeps its own transparency
     /// unless the look is a graphic style's).
     pub(crate) fn apply(&self, d: &mut vectorcraft_doc::Document, n: &mut Node) {
-        n.appearance = self.appearance.clone().into();
-        if self.unit_box
-            && n.appearance.has_placed_gradient()
-            && let Some(b) = n.geometric_bounds()
-        {
-            n.appearance.rebase_gradients(GraphicStyle::UNIT_BOX, b);
-        }
+        self.place(n);
         if matches!(n.kind, NodeKind::Text(_)) && self.style.is_none() {
             return;
         }
@@ -310,6 +304,21 @@ impl NewArt {
             (n.isolate, n.knockout) = (g.isolate, g.knockout);
         }
         n.extras_mut().graphic_style = style.map(|i| d.graphic_style_id(i));
+    }
+
+    /// Give `n` this look's appearance, its placed gradients relative to `n`'s bounds now.
+    pub(crate) fn place(&self, n: &mut Node) {
+        n.appearance = self.appearance.clone().into();
+        if self.places_gradients()
+            && let Some(b) = n.geometric_bounds()
+        {
+            n.appearance.rebase_gradients(GraphicStyle::UNIT_BOX, b);
+        }
+    }
+
+    /// Does this look place gradients on the bounds of the object it is given to?
+    pub(crate) fn places_gradients(&self) -> bool {
+        self.unit_box && self.appearance.has_placed_gradient()
     }
 }
 
@@ -360,9 +369,16 @@ impl Session {
         self.new_art_look(self.paint.fill.clone(), self.paint.stroke.clone(), self.paint.stroke_width).appearance
     }
 
-    /// The opacity, blend mode and graphic style (name) of the next object drawn.
+    /// The opacity, blend mode and graphic style (name) of the next object drawn. The style is
+    /// left out in a document other than the one it was taken from, so new art there is not
+    /// linked to a style of the same name.
     pub fn new_art_transparency(&self) -> (f32, BlendMode, Option<&str>) {
-        if self.basic_only() { (1.0, BlendMode::Normal, None) } else { (self.paint.opacity, self.paint.blend, self.paint.style.as_deref()) }
+        if self.basic_only() {
+            return (1.0, BlendMode::Normal, None);
+        }
+        let here = self.active().map(|st| st.uid);
+        let style = self.paint.style.as_deref().filter(|_| self.paint.style_doc.is_some() && self.paint.style_doc == here);
+        (self.paint.opacity, self.paint.blend, style)
     }
 
     /// The stroke of the next object drawn (the Stroke panel shows it with nothing selected).
@@ -409,14 +425,16 @@ impl Session {
     }
 
     /// Make `ap` (placed gradients relative to the unit box) and this transparency the template,
-    /// and its top fill, stroke and weight the proxies.
+    /// and its top fill, stroke and weight the proxies. `style` is a graphic style of the
+    /// document in front.
     fn take_new_art(&mut self, ap: Appearance, opacity: f32, blend: BlendMode, style: Option<String>, inherited: bool) {
+        let style_doc = style.as_ref().and_then(|_| self.active().map(|st| st.uid));
         let p = &mut self.paint;
         (p.fill, p.stroke) = (unplaced(&ap.fill_paint()), unplaced(&ap.stroke_paint()));
         if let Some(st) = ap.stroke() {
             p.stroke_width = st.width;
         }
-        (p.appearance, p.opacity, p.blend, p.style, p.inherited) = (Some(ap), opacity, blend, style, inherited);
+        (p.appearance, p.opacity, p.blend, p.style, p.style_doc, p.inherited) = (Some(ap), opacity, blend, style, style_doc, inherited);
     }
 
     /// After each command: with New Art Has Basic Appearance off, new art takes the appearance of

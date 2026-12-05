@@ -592,3 +592,60 @@ fn a_basic_graphic_style_picked_with_basic_appearance_off_styles_each_new_type()
         run(&mut s, "select.none", json!({}));
     }
 }
+
+#[test]
+fn new_type_that_text_wrap_moves_takes_the_styles_gradient_on_the_frame_it_ends_with() {
+    let mut s = session();
+    let group = run(&mut s, "object.newGroup", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 80}));
+    // A placed vertical gradient, top to bottom of the rectangle.
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    run(&mut s, "paint.setFill", json!({"gradient": {"stops": stops, "start": [50, 0], "end": [50, 80]}}));
+    let name = run(&mut s, "graphicStyle.new", json!({"name": "Vertical"}))["name"].as_str().unwrap().to_string();
+    run(&mut s, "object.textWrap.make", json!({"offset": 0}));
+    let style = s.doc().unwrap().doc.graphic_styles.iter().find(|g| g.name == name).unwrap().clone();
+    assert!(style.unit_box && style.appearance.has_placed_gradient());
+    let area = json!({"width": 100, "height": 20, "fit": "autoHeight"});
+    // Drawn behind the wrap object, and placed into a group below it.
+    for p in [
+        json!({"x": 0, "y": 0, "text": "a", "size": 12, "area": area}),
+        json!({"x": 0, "y": 0, "text": "a", "size": 12, "area": area, "parent": group}),
+    ] {
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, "view.drawMode", json!({"mode": if p.get("parent").is_some() { "normal" } else { "behind" }}));
+        run(&mut s, "graphicStyle.apply", json!({"name": name}));
+        let n = new_type(&mut s, p.clone());
+        let b = n.geometric_bounds().unwrap();
+        assert!(b.height() > 80.0, "the frame grows below the wrap object: {b:?} ({p})");
+        let mut placed = style.appearance.clone();
+        placed.rebase_gradients(vectorcraft_doc::GraphicStyle::UNIT_BOX, b);
+        assert_eq!(*n.appearance, placed, "{p}");
+    }
+}
+
+#[test]
+fn new_art_in_another_document_is_not_linked_to_a_style_of_the_same_name() {
+    let mut s = session();
+    fancy(&mut s);
+    run(&mut s, "transparency.set", json!({"knockout": "on", "isolate": true}));
+    run(&mut s, "graphicStyle.new", json!({"name": "Shared"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "graphicStyle.apply", json!({"name": "Shared"}));
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    rect(&mut s, 20.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "Shared"}));
+    for (make, p) in
+        [("shape.rectangle", json!({"x": 200, "y": 200, "width": 40, "height": 30})), ("text.create", json!({"x": 200, "y": 200, "text": "k"}))]
+    {
+        run(&mut s, "select.none", json!({}));
+        let id = NodeId(run(&mut s, make, p)["id"].as_u64().unwrap());
+        let n = node(&s, id);
+        assert_eq!((n.extras().graphic_style, n.isolate), (None, false), "{make}");
+        assert_eq!(n.appearance.effects.len(), 1, "{make} keeps the template's look");
+    }
+    // Back in the document the style came from, new art is linked to it again.
+    s.set_active(0);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "text.create", json!({"x": 200, "y": 200, "text": "k"}));
+    assert_eq!(s.selection_graphic_style().map(|(g, linked)| (g.name.clone(), linked)), Some(("Shared".to_string(), true)));
+}
