@@ -493,6 +493,16 @@ fn the_loaded_place_cursor_shows_its_file_and_the_files_left_beside_the_pointer(
     load(&mut app, &["only.png"]);
     let (thumbs, counts) = shown(&mut app, Some(pointer), "only.png");
     beside(&thumbs, &counts, None);
+
+    // A press on the canvas dragged across it keeps the thumbnail, and dragged off the canvas shows nothing.
+    let press = egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw_input(vec![egui::Event::PointerMoved(pointer), press], vec![], vec![]));
+    let (thumbs, _) = shown(&mut app, Some(pointer + vec2(10.0, 10.0)), "only.png");
+    assert_eq!(thumbs.len(), 1, "dragged on the canvas: {thumbs:?}");
+    let outside = egui::pos2(pointer.x, canvas.min.y - 4.0);
+    assert!(outside.y > 0.0, "{canvas:?} leaves room above it");
+    let (thumbs, counts) = shown(&mut app, Some(outside), "only.png");
+    assert!(thumbs.is_empty() && counts.is_empty(), "dragged off the canvas: {thumbs:?} {counts:?}");
 }
 
 /// A tiny SVG document.

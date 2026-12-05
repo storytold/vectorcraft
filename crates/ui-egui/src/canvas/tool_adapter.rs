@@ -894,12 +894,14 @@ fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass, view_in
     }
     super::overlays::show(app, ui, &space, &list, &extra);
     // The loaded place cursor shows its current file and the files left beside the pointer, while the canvas has the
-    // pointer and no view tool is held.
+    // pointer and no view tool is held. A press that began on the canvas keeps `hover_doc` while it is dragged off it,
+    // so the pointer must also be over the canvas.
     if app.session.tool_id() == "place"
         && app.ui.screen_mode < 3
         && app.hover_doc.is_some()
         && !view_tool_held(app)
         && let Some(at) = ui.input(|i| i.pointer.hover_pos())
+        && space.view.rect.contains(at)
     {
         crate::place::cursor_overlay(app, ui, at, space.view.rect, super::overlays::BADGE_OFFSET);
     }
