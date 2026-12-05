@@ -257,7 +257,12 @@ pub(crate) fn captured(n: &Node) -> Appearance {
 /// fills, and their stroke when it has strokes.
 fn override_chars(n: &mut Node, ap: &Appearance) {
     let NodeKind::Text(t) = &mut n.kind else { return };
-    let (fills, strokes) = (ap.items.iter().any(|i| i.is_fill()), ap.items.iter().any(|i| !i.is_fill()));
+    override_text_chars(t, ap, true);
+}
+
+/// [`override_chars`] for type `t`; with `fill` false its characters keep their fill.
+pub(crate) fn override_text_chars(t: &mut vectorcraft_doc::TextObject, ap: &Appearance, fill: bool) {
+    let (fills, strokes) = (fill && ap.items.iter().any(|i| i.is_fill()), ap.items.iter().any(|i| !i.is_fill()));
     for r in &mut t.runs {
         if fills {
             r.style.fill = Paint::None;
