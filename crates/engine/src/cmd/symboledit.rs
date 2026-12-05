@@ -231,6 +231,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         st.selection.prune(&st.doc);
         st.history.redo = Arc::unwrap_or_clone(redo);
         st.revision += 1;
+        st.rollbacks += 1;
     } else {
         s.edit("Exit Symbol Editing Mode", |d, sel| {
             finish(d, sel);
