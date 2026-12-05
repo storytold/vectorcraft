@@ -1351,9 +1351,12 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
         });
     }
     Row::new().fit_rank(rank::GROUP).show(ui, |ui, _| crate::panels::image_trace::trace_button(app, ui));
-    for (label, cmd) in
-        [(tl!("Mask"), "object.maskImage"), (tl!("Crop Image"), "ui.cropImage"), (tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND)]
-    {
+    for (label, cmd) in [
+        (tl!("Mask"), "object.maskImage"),
+        (tl!("Crop Image"), "ui.cropImage"),
+        (tl!("Concept to Vector"), crate::panels::concept_vector::OPEN),
+        (tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND),
+    ] {
         Row::new().fit_rank(rank::GROUP).show(ui, |ui, _| {
             if clicked(&Button::new(label.to_string()).show(ui)) {
                 crate::menus::invoke(app, cmd, json!({}));
