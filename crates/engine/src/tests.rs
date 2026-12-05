@@ -201,6 +201,7 @@ mod script_print;
 mod script_raster_capture;
 mod script_run;
 mod script_save_open;
+mod script_screens;
 mod script_scriptui;
 mod script_styles;
 mod script_tags;
