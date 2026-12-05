@@ -507,7 +507,8 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         // Tools without options answer with an error; a double click on one does nothing more.
         app.run("tool.options", json!({ "tool": tool })).ok();
     }
-    if out.edit_toolbar.as_ref().is_some_and(|button| button.clicked()) {
+    // A measuring pass of the rail reports the same click as the pass that shows it, and the command toggles the drawer.
+    if out.edit_toolbar.as_ref().is_some_and(|button| button.clicked()) && !craft::ui::runtime::measure::active(ui.ctx()) {
         let params = match &owner {
             Owner::Toolbar(id) => json!({ "toolbar": bar_of(&app.ui, *id).map(|bar| bar.name.clone()) }),
             _ => json!({}),
