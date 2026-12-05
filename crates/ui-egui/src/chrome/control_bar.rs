@@ -289,7 +289,7 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
     let target = crate::panels::transparency_target(app);
     group(ui, rank::OPACITY, |ui| {
         Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
-            let number = NumberField::new(label, Bind::given(Some(crate::panels::shown_percent(opacity))))
+            let number = NumberField::new(label, Bind::given(Some(f64::from(opacity) * 100.0)))
                 .range(0.0..=100.0)
                 .unit("%")
                 .scrub_by_label()
