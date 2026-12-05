@@ -67,10 +67,17 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("file.objects", "var f = new File(path);", "var f = new Filer(path);"),
     ("file.places", "var t = Folder.temp;", "var t = cache.temp;"),
     ("file.read", "var f = new File(p); f.open('r');", "var f = new File(p);"),
+    ("file.read", "app.open(f);", "var f = app.open;"),
+    ("file.read", "app.open(f);", "cache.app.open(f);"),
+    ("file.read", "app.open(f);", "var app = cache; app.open(f);"),
+    ("file.read", "app['open'](f);", "var f = app['open'];"),
+    ("file.read", "app['open'](f);", "cache.app['open'](f);"),
+    ("file.read", "app['open'](f);", "var app = cache; app['open'](f);"),
     ("file.read", "var f = new File(p); var s = f.read();", "var s = cache.read();"),
     ("file.read", "var all = folder.getFiles();", "var all = folder.files;"),
     ("file.read", "var s = File(p).read();", "var s = Cache(p).read();"),
     ("file.write", "var f = new File(p); f.open('w');", "var f = new File(p); f.open('r');"),
+    ("file.write", "var app = new File(p); app.open('w');", "var app = new File(p); app.open('r');"),
     ("file.write", "var f = File.saveDialog(); f.write(s);", "var f = picker(); f.write(s);"),
     ("file.write", "new File(p).remove();", "new Thing(p).remove();"),
     ("file.write", "var a = new File(p); var b = a; b.remove();", "var a = new File(p); var b = a.parent; b.remove();"),
@@ -560,6 +567,7 @@ fn save_as_and_export_file_write_a_file() {
         "d.saveAs(f);\n",
         "app.activeDocument.exportFile(f, ExportType.PNG24);\n",
     ));
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[2][..]));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4][..]));
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3, 4][..])]);
 }
@@ -746,6 +754,74 @@ fn print_writes_a_file() {
     let lines = &[2, 3, 5, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21][..];
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines));
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)]);
+}
+
+/// A document reached with its member names in brackets prints to a file as one reached with dots
+/// does, and so does one a collection looks up by its name; a bracketed name that is not a
+/// document's member, and a computed one, do not. The report shows a member named in brackets
+/// after a dot.
+#[test]
+fn print_on_bracketed_document_chains_writes_a_file() {
+    let r = report(concat!(
+        "var o = new PrintOptions(); o.jobOptions.file = new File(p);\n",
+        "app['activeDocument'].print(o);\n",
+        "app[\"activeDocument\"][\"print\"](o);\n",
+        "app[\"documents\"][0].print(o);\n",
+        "app.documents['Draft'].print(o);\n",
+        "app['preferences'].print(o);\n",
+        "app[key].print(o);\n",
+        "app['open'](new File(p));\n",
+        "var d = app['activeDocument']; d.print(o);\n",
+        "app.documents['getByName']('Draft').print(o);\n",
+        "app['documents']['length'].print(o);\n",
+        "var grouped = (app['activeDocument']); grouped.print(o);\n",
+        "var scoped = app['activeDocument']; function f(scoped) {} scoped.print(o);\n",
+        "var caught = app['activeDocument']; try {} catch (caught) {} caught.print(o);\n",
+        "function later() { future.print(o); } var future = app['activeDocument'];\n",
+        "app.documents['removeAll'].print(o);\n",
+        "app['documents']['remove'].print(o);\n",
+        "app.documents['addDocumentNoUI']('Print').print(o);\n",
+        "app.documents['index'](0).print(o);\n",
+        "app.documents['parent'].print(o); app.documents['typename'].print(o);\n",
+        "app['documents']['toString'].print(o);\n",
+    ));
+    let lines = &[2, 3, 4, 5, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19][..];
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)]);
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[8][..]));
+    assert!(r.members.iter().any(|m| m.name == "app.activeDocument.print()"));
+}
+
+/// The document `app.open` returns prints to a file when `open` is named in brackets too, and the
+/// call reads the opened file.
+#[test]
+fn print_on_a_document_app_open_returns_writes_a_file() {
+    let r = report(concat!(
+        "var o = new PrintOptions(); o.jobOptions.file = new File(p);\n",
+        "app['open'](new File(p)).print(o);\n",
+        "app.open(new File(p))['print'](o);\n",
+        "app[\"open\"](new File(p))[\"print\"](o);\n",
+    ));
+    let lines = &[2, 3, 4][..];
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)]);
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(lines));
+}
+
+/// A bracketed document chain keeps its member names across scans and included files.
+#[test]
+fn print_on_bracketed_document_chains_in_included_files_writes_a_file() {
+    for order in [["doc.jsxinc", "alias.jsxinc"], ["alias.jsxinc", "doc.jsxinc"]] {
+        let mut m = mem(&[("doc.jsxinc", "var doc = app['activeDocument'];\n"), ("alias.jsxinc", "var alias = doc;\n")]);
+        let main = format!("#include '{}'\n#include '{}'\ndoc.print(o);\nalias.print(o);\n", order[0], order[1]);
+        let r = check("main.jsx", main.as_bytes(), Some(&mut m), &Limits::default());
+        let lines = &[3, 4][..];
+        assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines), "{order:?}");
+        assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)], "{order:?}");
+        let mut members: Vec<&str> = r.members.iter().map(|m| m.name.as_str()).collect();
+        members.sort_unstable();
+        assert_eq!(members, ["app.activeDocument", "app.activeDocument.print()"], "{order:?}");
+    }
 }
 
 /// A string literal in brackets that names `activeDocument` or `documents` reads that property, so the
