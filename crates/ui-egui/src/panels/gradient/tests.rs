@@ -617,6 +617,7 @@ fn a_location_step_moves_the_stop_from_the_stops_shown() {
         interaction: None,
         opened: true,
         from: 1,
+        start: 2,
         at: 2,
         stop,
         began: stops.clone(),
@@ -883,6 +884,44 @@ fn a_location_gesture_keeps_to_the_gradient_it_began_on() {
     apply_location(&mut app, &end, true);
     let expected = vec![(0.0, "#ff0000".to_owned()), (30.0, "#00ff00".to_owned()), (70.0, "#0000ff".to_owned()), (100.0, "#ffff00".to_owned())];
     assert_eq!(stroke_stops(&app), expected, "the fill gesture's Commit leaves the stroke's stops unchanged");
+}
+
+/// Removing a Location gesture whose preview it opened commits that preview with the moved stop.
+#[test]
+fn a_removed_location_gesture_commits_the_preview_it_opened() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert!(app.session.in_interaction(), "the Location gesture opens a preview");
+    crate::edits::end_removed(&mut app, &[GestureId::default()]);
+    assert!(!app.session.in_interaction(), "removing the gesture ends the preview it opened");
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the removed preview keeps the moved stop, selected");
+}
+
+/// A Location scrub that begins inside another edit's preview and loses its stop before its first write leaves that
+/// preview open on its Commit.
+#[test]
+fn a_location_commit_before_its_first_write_leaves_another_edits_preview_open() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[]), true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#ff0000"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    apply_location(&mut app, &end, true);
+    assert!(app.session.in_interaction(), "the Commit leaves the other edit's preview open");
+    app.session.cancel_interaction().unwrap();
+    assert_eq!(fill(&app).gradient.stops, before, "canceling the other edit restores the original four stops");
 }
 
 #[test]
@@ -1424,14 +1463,134 @@ fn a_committed_joined_preview_selects_the_released_location_stop() {
 #[test]
 fn a_second_location_scrub_in_a_joined_preview_moves_the_shown_stop() {
     let (mut app, _) = released_into_a_joined_preview();
-    let id = GestureId::default();
+    let id = GestureId::new(1);
     let mut events = EditEvents::new();
     events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
     events.push(EditEvent::update(id, Some(90.0)));
-    events.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(90.0)));
     apply_location(&mut app, &events, true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
     let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (90.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
     assert_eq!(stops_and_selection(&app).0, expected, "the moved stop moves again and its neighbor stays");
+}
+
+/// When the owner of a joined preview recolors the stop a second Location scrub moved and commits, the selection is
+/// cleared rather than left on the unchanged neighbor at the selected index.
+#[test]
+fn a_second_location_scrubs_stop_recolored_in_its_joined_preview_clears_the_selection() {
+    let (mut app, _) = released_into_a_joined_preview();
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(90.0)));
+    apply_location(&mut app, &events, true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    let changed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.9, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": changed})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), None, "the #404040 neighbor is not left selected");
+}
+
+/// When the owner of a joined preview puts the stop a second Location scrub moved back where that scrub began, edits
+/// the neighbor and commits, the restored stop is selected rather than the neighbor at the selected index.
+#[test]
+fn a_second_location_scrubs_stop_restored_in_its_joined_preview_is_selected() {
+    let (mut app, _) = released_into_a_joined_preview();
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(90.0)));
+    apply_location(&mut app, &events, true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    let restored = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#505050"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": restored})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), Some(2), "the restored #808080 stop at 80 percent is selected");
+}
+
+/// When the owner of a joined preview restores the stop a second Location scrub moved twice over, the restored stop
+/// cannot be identified and the selection is cleared.
+#[test]
+fn a_second_location_scrubs_stop_restored_twice_in_its_joined_preview_clears_the_selection() {
+    let (mut app, _) = released_into_a_joined_preview();
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(90.0)));
+    apply_location(&mut app, &events, true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    let restored = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": restored})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), None, "neither #808080 stop at 80 percent is selected");
+}
+
+/// When a second Location scrub begins on one of two identical stops in a joined preview and its stop is recolored
+/// there, the unchanged twin is not selected in its place.
+#[test]
+fn a_second_location_scrub_begun_on_one_of_two_identical_stops_does_not_select_the_twin() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    let twins = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": twins})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    apply_location(&mut app, &end, true);
+    let id = GestureId::new(1);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(id, Some(50.0)));
+    apply_location(&mut app, &events, true);
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(80.0)), Some(50.0)));
+    apply_location(&mut app, &end, true);
+    let recolored: Vec<Value> = fill(&app)
+        .gradient
+        .stops
+        .iter()
+        .map(|s| {
+            let color = if percent(s.offset) == 50.0 { "#ff0000".to_owned() } else { s.color.to_hex() };
+            json!({"offset": s.offset, "color": color})
+        })
+        .collect();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), None, "the unchanged #808080 twin at 80 percent is not selected");
 }
 
 /// A canceled Location preview followed by a recolor of the restored stop cannot be told from a kept preview whose
