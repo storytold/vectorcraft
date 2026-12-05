@@ -414,6 +414,63 @@ fn an_automated_place_queue_keeps_same_named_file_bytes_in_order() {
     }
 }
 
+#[test]
+fn place_queue_badge_follows_the_canvas_pointer_and_remaining_files() {
+    let mut app = app();
+    app.ui.task_bar = false;
+    let ctx = window(&app);
+    let center = laid_out(&mut app, &ctx).center();
+    let at = center + vec2(60.0, -40.0);
+    let empty = center + vec2(20.0, -70.0);
+    let files = [("first.png", 8, 5), ("second.png", 3, 2), ("third.png", 6, 9)];
+    let draw = |app: &mut VectorcraftApp, events| crate::testing::app_frame(app, &ctx, raw_input(events, vec![], vec![]));
+    let load = |app: &mut VectorcraftApp, files: &[(&str, u32, u32)]| {
+        let files: Vec<_> =
+            files.iter().map(|&(name, w, h)| json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&png(w, h, 72.0))})).collect();
+        app.run("file.place.queue", json!({"link": false, "files": files})).unwrap();
+    };
+    let badge = |out: &egui::FullOutput, expected: Option<(&str, Pos2)>| {
+        let counts: Vec<_> = crate::tests_labels::text_shapes(out)
+            .into_iter()
+            .filter(|(shape, _)| matches!(shape.galley.text(), "3/3" | "2/3" | "1/3" | "2/2" | "1/2"))
+            .collect();
+        assert_eq!(counts.len(), usize::from(expected.is_some()));
+        if let Some((text, pos)) = expected {
+            let (shape, transform) = counts[0];
+            assert_eq!(shape.galley.text(), text);
+            let bounds = transform * shape.visual_bounding_rect();
+            assert!((bounds.min.x - pos.x).abs() < 85.0 && (bounds.min.y - pos.y).abs() < 55.0, "{bounds:?} near {pos:?}");
+        }
+    };
+    let ordinary_cursor = draw(&mut app, vec![egui::Event::PointerMoved(empty)]).platform_output.cursor_icon;
+    load(&mut app, &files);
+    badge(&draw(&mut app, vec![egui::Event::PointerGone]), None);
+    for (index, ((name, w, h), count)) in files.into_iter().zip(["3/3", "2/3", "1/3"]).enumerate() {
+        let pos = at + vec2(0.0, index as f32 * 40.0);
+        badge(&draw(&mut app, vec![egui::Event::PointerMoved(pos)]), Some((count, pos)));
+        assert_eq!(app.place.cursor_thumbnail(&app.session.tool_options()).unwrap().0, index);
+        for pressed in [true, false] {
+            draw(&mut app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        let node = selected_image(&app);
+        assert_eq!(node.name.as_deref(), Some(name));
+        let NodeKind::Image(image) = node.kind else { panic!("Place selects the raster just placed") };
+        assert_eq!((image.width, image.height), (w, h));
+    }
+    let out = draw(&mut app, vec![egui::Event::PointerMoved(empty)]);
+    badge(&out, None);
+    assert_eq!(out.platform_output.cursor_icon, ordinary_cursor);
+
+    load(&mut app, &files[1..]);
+    badge(&draw(&mut app, vec![]), Some(("2/2", empty)));
+    let escape = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    draw(&mut app, vec![escape(true)]);
+    badge(&draw(&mut app, vec![escape(false)]), Some(("1/2", empty)));
+    draw(&mut app, vec![escape(true)]);
+    badge(&draw(&mut app, vec![escape(false)]), None);
+    assert_eq!(images(&app, 0), files.len());
+}
+
 /// A tiny SVG document.
 const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><path d="M5 5 L45 5 L30 30 Z"/></svg>"#;
 

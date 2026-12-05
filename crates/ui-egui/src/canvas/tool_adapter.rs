@@ -823,6 +823,13 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
         crate::dialogs::rearrange_artboards::arm(app);
     }
     show_overlays(app, ui, pass, view_info);
+    if app.session.tool_id() == "place"
+        && !view_tool_held(app)
+        && !matches!(pass.press.phase, PressPhase::Idle | PressPhase::Cancel { .. })
+        && let Some(at) = ui.input(|i| i.pointer.hover_pos()).filter(|at| ui.clip_rect().contains(*at))
+    {
+        crate::place::cursor_overlay(app, ui, at);
+    }
     response
 }
 

@@ -818,35 +818,41 @@ pub(crate) fn show_thumbnails(app: &mut VectorcraftApp, r: &Value, asks: bool) {
         .collect();
 }
 
-/// The loaded place cursor at `at` in the overlay layer `ui`: the current file's thumbnail with the
-/// number of files loaded. A thumbnail is named by its place in the cursor's list, which
+/// The loaded place cursor near `at`: the current file's thumbnail and the remaining/total count
+/// for a multi-file load. A thumbnail is named by its place in the cursor's list, which
 /// [`show_thumbnails`] replaces only together with a new load number.
-pub fn cursor_overlay(app: &mut VectorcraftApp, ui: &mut egui::Ui, at: egui::Pos2) {
+pub(crate) fn cursor_overlay(app: &VectorcraftApp, ui: &mut egui::Ui, at: egui::Pos2) {
     let opts = app.session.tool_options();
     let count = opts["count"].as_u64().unwrap_or(0);
+    if count == 0 {
+        return;
+    }
+    let total = opts["total"].as_u64().unwrap_or(count);
     let name = opts["name"].as_str().unwrap_or_default();
     let found = (app.place.queue_load == app.session.place_queue_loads()).then(|| app.place.cursor_thumbnail(&opts)).flatten();
     let revision = Revision::new(app.place.queue_load);
-    let room = egui::Rect::from_min_max(at, ui.max_rect().max.max(at));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
-        match found {
-            Some((key, image)) => {
-                let side = |n: usize| u16::try_from(n.max(1)).unwrap_or(u16::MAX);
-                let [w, h] = image.size;
-                Picture::new(name.to_string(), key as u64, &|| image.clone())
-                    .revision(revision)
-                    .aspect(ThumbAspect::new(side(w), side(h)))
-                    .extent(PictureSize::Thumb(ThumbSize::Medium))
-                    .show(ui);
-            }
-            None => {
-                Text::new(name.to_string()).shade(Shade::Muted).show(ui);
-            }
+    let clip = ui.clip_rect();
+    // Keep room for the badge near the edges; the preview stays clipped to the canvas.
+    let origin = (at + egui::vec2(12.0, 16.0)).min((clip.max - egui::vec2(88.0, 28.0)).max(clip.min));
+    let room = egui::Rect::from_min_max(origin, clip.max);
+    let mut overlay = ui.new_child(egui::UiBuilder::new().id_salt("place-cursor-overlay").max_rect(room));
+    if total > 1 {
+        Badge::new(format!("{count}/{total}")).show(&mut overlay);
+    }
+    match found {
+        Some((key, image)) => {
+            let side = |n: usize| u16::try_from(n.max(1)).unwrap_or(u16::MAX);
+            let [w, h] = image.size;
+            Picture::new(name.to_string(), key as u64, &|| image.clone())
+                .revision(revision)
+                .aspect(ThumbAspect::new(side(w), side(h)))
+                .extent(PictureSize::Thumb(ThumbSize::Medium))
+                .show(&mut overlay);
         }
-        if count > 1 {
-            Badge::count(u32::try_from(count).unwrap_or(u32::MAX)).show(ui);
+        None => {
+            Text::new(name.to_string()).shade(Shade::Muted).show(&mut overlay);
         }
-    });
+    }
 }
 
 // ---------- drops ----------

@@ -32,6 +32,8 @@ struct Entry {
 #[derive(Default)]
 pub struct PlaceTool {
     entries: Vec<Entry>,
+    /// The original size of the current load, before placing or discarding anything.
+    total: usize,
     current: usize,
     /// The tool to return to when the last file is placed or discarded.
     prev: Option<String>,
@@ -153,11 +155,12 @@ impl Tool for PlaceTool {
         Cursor::Crosshair
     }
 
-    /// `{count, current, sourceIndex, name, width, height, names}`: what the cursor holds (no file data).
+    /// `{count, total, current, sourceIndex, name, width, height, names}`: what the cursor holds (no file data).
     fn options(&self) -> Value {
         let e = self.entry();
         json!({
             "count": self.entries.len(),
+            "total": self.total,
             "current": self.current,
             "sourceIndex": e.map(|e| e.source_index),
             "name": e.map(|e| &e.name),
@@ -187,6 +190,7 @@ impl Tool for PlaceTool {
                         })
                     })
                     .collect();
+                self.total = entries.len();
                 self.entries = entries;
                 self.current = 0;
                 self.drag = None;
