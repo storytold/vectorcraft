@@ -494,3 +494,18 @@ fn the_canvas_stays_open_under_the_picker() {
     step(&mut app, &ctx, vec![]);
     assert_eq!(app.session.doc().unwrap().selection, selected, "the click under the picker leaves the selection");
 }
+
+#[test]
+fn a_script_picker_shows_cmyk_in_the_scripts_document_profile() {
+    // The front document keeps the working CMYK profile; the script's document is assigned another.
+    let (mut app, _ctx) = app();
+    assert_ne!(cms::active().settings().cmyk, cms::FOGRA52_CMYK, "the front document uses another CMYK profile");
+    let color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
+    open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())));
+    let open = app.color_dialogs.pickers.last().unwrap();
+    let [r, g, b] = cms::for_document(None, Some(cms::FOGRA52_CMYK)).display_rgb(&color);
+    assert_eq!(open.start, Srgba::rgb(r, g, b), "the picker shows the color through the script document's profile");
+    assert_ne!(open.start, srgba(&color), "the front document's profile shows the color differently");
+    let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
+    assert_eq!(inks.settings().cmyk, cms::FOGRA52_CMYK, "the CMYK fields and gamut use the script document's profile");
+}
