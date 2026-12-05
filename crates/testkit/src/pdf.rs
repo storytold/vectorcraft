@@ -87,8 +87,10 @@ pub fn spot_overprint_images(overprint: bool, repeat_knockout: bool) -> Vec<u8> 
          /XObject << /Base {first} 0 R /Blue {} 0 R >>",
         first + 1
     );
-    let blue_state = if overprint { "On" } else { "Knockout" };
-    let mut content = format!("q 1 g 0 0 96 96 re f Q\nq /On gs 96 0 0 96 0 0 cm /Base Do Q\nq /{blue_state} gs 96 0 0 96 0 0 cm /Blue Do Q");
+    // In the knockout control, limit the draw to Blue's inked bounds. A zero tint
+    // outside those bounds would otherwise also knock out the underbase.
+    let blue_state = if overprint { "/On gs" } else { "36 30 48 36 re W n /Knockout gs" };
+    let mut content = format!("q 1 g 0 0 96 96 re f Q\nq /On gs 96 0 0 96 0 0 cm /Base Do Q\nq {blue_state} 96 0 0 96 0 0 cm /Blue Do Q");
     if repeat_knockout {
         content.push_str("\nq 0 0 12 24 re W n /Knockout gs 24 0 0 24 0 0 cm /Blue Do Q");
     }
