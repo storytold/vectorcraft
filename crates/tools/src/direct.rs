@@ -1431,7 +1431,7 @@ impl Tool for DirectSelectionTool {
                     out.extend(type_path_handles(cx));
                     out.extend(picked_handle_overlays(cx, &self.picked_handles(cx)));
                     let drag = if let State::Bracket(b) = &self.state { Some(b) } else { None };
-                    out.extend(pathtype::overlays(cx, self.bracket_hover, drag));
+                    out.extend(pathtype::overlays(cx, self.bracket_hover, |_, _| true, drag));
                 }
                 if matches!(self.state, State::Handle { .. } | State::Handles { .. } | State::MoveAnchors { .. } | State::MoveObject { .. }) {
                     out.extend(self.guides.iter().cloned());
