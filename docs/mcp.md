@@ -7595,10 +7595,12 @@ values), `resolution` (`null` for Document Raster Effects Settings › Resolutio
 `background` (`"transparent"`, the default, or `"white"`). A quality whose samples would pass 16,777,216 pixels
 takes fewer, and an image past that limit at one sample a pixel draws the shaded faces. The shaded faces are also
 drawn for a scene past the renderer's limits on triangles, vertices, lights or work, for a mesh point at or behind
-the eye, for Revolve on a group or on a fill or stroke, for solids painted with a gradient, a pattern, graphics, an
+the eye, for solids painted with a gradient, a pattern, graphics, an
 opacity below 100% or a blending mode other than Normal, and for a later geometry effect that reshapes paths but
 leaves images unchanged. Extrude & Bevel and Inflate check the top fill and the strokes they build solids from; Rotate
-checks every fill and stroke, since it draws a plane for each. The status bar and
+checks every fill and stroke, since it draws a plane for each. Revolve on a group draws every member's surface in one
+image and checks each member's surface fill or stroke; Revolve on a fill or stroke draws that fill's or stroke's
+surface as an image under the effects after it. The status bar and
 the command result's `warning` field report when the shaded faces are drawn instead. A `render` that is not an
 object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic)
 are refused before the document changes. In wireframe mode the graphics' art is not checked against the graphics
