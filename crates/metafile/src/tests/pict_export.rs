@@ -378,6 +378,28 @@ fn pict_coarse_flattening_keeps_small_curved_figures() {
 }
 
 #[test]
+fn pict_coarse_flattening_keeps_figures_that_become_one_line() {
+    // At the coarsest flatness the curve becomes a line, and its three points lie on one line.
+    let bumps: Vec<BezPath> = (0..2200)
+        .map(|i| {
+            let (x, y) = (f64::from(i % 50) * 1.5 + 1.0, f64::from(i / 50) * 1.5 + 1.0);
+            let mut bp = BezPath::new();
+            bp.move_to((x, y));
+            bp.quad_to((x + 0.5, y - 0.5), (x + 1.0, y));
+            bp.line_to((x + 0.5, y));
+            bp.close_path();
+            bp
+        })
+        .collect();
+    let out = pict(&doc_with(100.0, 100.0, vec![compound(&bumps, FillRule::EvenOdd)]));
+    let pic = read(&out);
+    for i in [0_u32, 1100, 2199] {
+        let (x, y) = (f64::from(i % 50) * 1.5 + 1.0, f64::from(i / 50) * 1.5 + 1.0);
+        assert!(painted(&pic, (x + 0.5, y - 0.1)), "bump {i} was lost");
+    }
+}
+
+#[test]
 fn a_fill_past_one_polygon_is_split_or_thinned() {
     // 3,000 separate squares: more points than one polygon holds.
     let squares: Vec<BezPath> = (0..3000)

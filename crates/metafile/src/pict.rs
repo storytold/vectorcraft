@@ -79,6 +79,15 @@ fn i16_of(v: f64) -> i16 {
     v.round().clamp(-MAX_I16, MAX_I16) as i16
 }
 
+/// Whether every point of `fig` lies on one line, so that it encloses no area.
+fn collinear(fig: &[[i16; 2]]) -> bool {
+    let Some(&[x0, y0]) = fig.first() else { return true };
+    let (x0, y0) = (i64::from(x0), i64::from(y0));
+    let Some(&[x1, y1]) = fig.iter().find(|p| **p != fig[0]) else { return true };
+    let (dx, dy) = (i64::from(x1) - x0, i64::from(y1) - y0);
+    fig.iter().all(|&[x, y]| dx * (i64::from(y) - y0) == dy * (i64::from(x) - x0))
+}
+
 struct Writer {
     pic: PictWriter,
     /// Document space to device units.
@@ -229,9 +238,10 @@ impl Writer {
                 .flat_map(|(range, _)| {
                     let subpath = BezPath::from_vec(path.elements()[range].to_vec());
                     let coarse = self.figures(&subpath, flatness);
-                    // A small curved figure can collapse to two points. Keep its finer outline
-                    // rather than leave it out; splitting and thinning still bound polygon size.
-                    if coarse.is_empty() {
+                    // A small curved figure can collapse to two points, or to points on one line.
+                    // Keep its finer outline rather than lose its area; splitting and thinning
+                    // still bound polygon size.
+                    if coarse.is_empty() || coarse.iter().any(|fig| collinear(fig)) {
                         self.figures(&subpath, FLATNESS)
                     } else {
                         coarsened |= subpath.elements().iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..)));
