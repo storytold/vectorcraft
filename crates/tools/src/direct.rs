@@ -776,7 +776,8 @@ pub(crate) fn selected_type_path_anchor(cx: &ToolContext, p: Point) -> Option<(N
         .filter(|&&id| cx.doc.is_editable(id))
         .filter_map(|&id| {
             let node = cx.doc.node(id).filter(|n| is_path_type(n))?;
-            let (si, ai, at) = nearest_anchor(&editable_path(node)?, p, cx.point_tol(), cx.selection.partial(id))?;
+            let path = editable_path(node)?;
+            let (si, ai, at) = nearest_anchor(&path, p, cx.point_tol(), cx.selection.partial(id))?;
             Some((id, si, ai, at))
         })
         .max_by_key(|(id, ..)| cx.doc.index_path(*id))
