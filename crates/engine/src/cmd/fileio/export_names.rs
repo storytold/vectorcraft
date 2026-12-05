@@ -45,9 +45,10 @@ pub(crate) fn unique_file_names_keeping_dots<'a>(names: impl IntoIterator<Item =
     }))
 }
 
-/// `names` with `-2`, `-3`… after a name already used (compared without case).
+/// `names` with `-2`, `-3`… after a name already used (compared without case, as
+/// [`super::screens::fold`] compares them).
 pub(super) fn distinct_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
-    distinct_names_by(names, str::to_lowercase)
+    distinct_names_by(names, super::screens::fold)
 }
 
 /// `names` with `-2`, `-3`… after a name already used, two names matching when `key` gives the same
@@ -115,41 +116,26 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
 
 /// An error when two of `paths` are the same file. A link that leads nowhere is compared by the file
 /// its write creates; another path whose real path cannot be found (a folder that may not be read)
-/// is compared as written, and its write then reports its own error.
+/// is compared as written, and its write then reports its own error. Two names in one folder that
+/// differ only in letter case are treated as the same file on every volume.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
-    // Files that exist are compared by their real paths. A file a write would create is also
-    // compared with every other destination by `target_key`.
-    let mut exact = std::collections::HashSet::new();
-    let mut folded: std::collections::HashMap<std::path::PathBuf, bool> = std::collections::HashMap::new();
+    let mut targets = std::collections::HashSet::new();
     for path in paths {
         let real = crate::file_access::resolve(path)
             .ok()
             .or_else(|| dangling_target(path))
             .or_else(|| std::path::absolute(path).ok())
             .unwrap_or_else(|| std::path::PathBuf::from(path));
-        let exists = std::fs::symlink_metadata(&real).is_ok();
-        let same_new_file = match folded.insert(target_key(real.clone(), FOLD_CASE), exists) {
-            Some(other_exists) => !(exists && other_exists),
-            None => false,
+        let key = match (real.parent(), real.file_name().and_then(|n| n.to_str())) {
+            (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
+            _ => real,
         };
-        if !exact.insert(real) || same_new_file {
+        if !targets.insert(key) {
             return Err(EngineError::Other("output destinations resolve to the same file".into()));
         }
     }
     Ok(())
-}
-
-/// Whether file names ignore letter case: Windows and macOS file systems do by default, so `A.png`
-/// and `a.png` name one file there. Files that already exist are compared by their real paths, so a
-/// case-sensitive folder's `A.png` and `a.png` stay two files.
-#[cfg(not(target_arch = "wasm32"))]
-const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
-
-/// `real` as compared with the other destinations: in lowercase when `fold_case`.
-#[cfg(not(target_arch = "wasm32"))]
-fn target_key(real: std::path::PathBuf, fold_case: bool) -> std::path::PathBuf {
-    if fold_case { std::path::PathBuf::from(real.to_string_lossy().to_lowercase()) } else { real }
 }
 
 /// The file a write to `path` creates when `path` is a link (or a chain of at most 40 links) that
@@ -184,18 +170,6 @@ fn dangling_target(path: &str) -> Option<std::path::PathBuf> {
     .or_else(|| std::path::absolute(&at).ok())
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod case_tests {
-    use std::path::PathBuf;
-
-    #[test]
-    fn names_that_differ_only_in_case_are_the_same_file_where_case_is_ignored() {
-        let key = |p: &str, fold| super::target_key(PathBuf::from(p), fold);
-        assert_eq!(key("/out/Out.png", true), key("/out/out.png", true), "one file where case is ignored");
-        assert_ne!(key("/out/Out.png", false), key("/out/out.png", false), "two files where case counts");
-    }
-}
-
 /// `a` with the fields of `b`.
 pub(crate) fn merge(mut a: Value, b: Value) -> Value {
     if let (Some(a), Value::Object(b)) = (a.as_object_mut(), b) {
@@ -226,4 +200,38 @@ pub(crate) fn write_or_return(path: Option<&str>, bytes: &[u8], extra: Value) ->
         None => json!({ "dataBase64": vectorcraft_format::base64_encode(bytes), "bytes": bytes.len() }),
     };
     Ok(merge(out, extra))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn folder(tag: &str) -> std::io::Result<std::path::PathBuf> {
+        let d = std::env::temp_dir().join(format!("vc-export-names-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d)?;
+        Ok(d)
+    }
+
+    #[test]
+    fn names_differing_only_in_case_are_one_file() {
+        let d = folder("case").unwrap();
+        let s = |n: &str| d.join(n).to_str().unwrap().to_string();
+        assert!(distinct_write_targets([s("a.svg").as_str(), s("A.svg").as_str()]).is_err());
+        assert!(distinct_write_targets([s("ας.svg").as_str(), s("ΑΣ.svg").as_str()]).is_err(), "a final sigma");
+        assert!(distinct_write_targets([s("S.svg").as_str(), s("ſ.svg").as_str()]).is_err(), "a long s");
+        assert_eq!(distinct_names(["ας".to_string(), "ασ".to_string()]), ["ας", "ασ-2"]);
+        assert!(distinct_write_targets([s("a.svg").as_str(), s("b.svg").as_str()]).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_to_a_case_variant_of_another_destination_is_the_same_file() {
+        let d = folder("link").unwrap();
+        std::os::unix::fs::symlink("A.svg", d.join("side.svg")).unwrap();
+        let (a, side) = (d.join("a.svg"), d.join("side.svg"));
+        assert!(distinct_write_targets([a.to_str().unwrap(), side.to_str().unwrap()]).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

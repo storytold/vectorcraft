@@ -1582,6 +1582,12 @@ proptest::proptest! {
 /// setter records each path it is given and refuses one containing `bad`; `clear()` sets the
 /// property to null and `touch()` does nothing.
 fn file_property_realm() -> (Realm, Rc<RefCell<Vec<String>>>) {
+    file_property_realm_indexed(false)
+}
+
+/// [`file_property_realm`], with an indexer on `Child` when `indexed` that gives the last path the
+/// setter was given when it is called.
+fn file_property_realm_indexed(indexed: bool) -> (Realm, Rc<RefCell<Vec<String>>>) {
     let mut r = realm(10_000_000);
     let parse: HostFunction = Rc::new(|a| {
         let fs = match a.first() {
@@ -1630,7 +1636,10 @@ fn file_property_realm() -> (Realm, Rc<RefCell<Vec<String>>>) {
         index: None,
         construct: None,
     };
-    let child = HostClass { name: "Child".into(), parent: Some("Base".into()), members: vec![], info: Vec::new(), index: None, construct: None };
+    let last = seen.clone();
+    let index: Option<HostFunction> =
+        indexed.then(|| -> HostFunction { Rc::new(move |_| Ok(last.borrow().last().map_or(Data::Null, |p| Data::String(p.clone())))) });
+    let child = HostClass { name: "Child".into(), parent: Some("Base".into()), members: vec![], info: Vec::new(), index, construct: None };
     r.define_host_classes(vec![base, child], vec![("it".into(), host_ref("Child", &[1.0]))]).unwrap();
     (r, seen)
 }
@@ -1639,6 +1648,13 @@ fn file_property_realm() -> (Realm, Rc<RefCell<Vec<String>>>) {
 fn an_inherited_file_property_follows_its_files_new_path() {
     let (mut r, seen) = file_property_realm();
     r.run("var f = new File('/a'); it.file = f; f.changePath('/b'); it.touch();").unwrap();
+    assert_eq!(*seen.borrow(), ["/a", "/b"]);
+}
+
+#[test]
+fn an_indexed_read_follows_a_file_propertys_new_path() {
+    let (mut r, seen) = file_property_realm_indexed(true);
+    assert_eq!(r.run("var f = new File('/a'); it.file = f; f.changePath('/b'); it[0]").unwrap(), JsValue::String("/b".into()));
     assert_eq!(*seen.borrow(), ["/a", "/b"]);
 }
 

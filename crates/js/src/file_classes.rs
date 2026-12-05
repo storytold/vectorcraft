@@ -111,21 +111,6 @@ fn own_path(i: &Interp, o: ObjId) -> JsResult<Option<Value>> {
     })
 }
 
-/// The path of `id` when it is a `File` the `File` class made: its prototype is `File.prototype`
-/// and it holds its path in its [`Class::FsEntry`]. `None` for anything else, a `Folder` and an
-/// object made with `Object.create(File.prototype)` included.
-pub(crate) fn file_path(i: &Interp, id: ObjId) -> JsResult<Option<String>> {
-    let Some(c) = &i.files else { return Ok(None) };
-    let o = i.object(id)?;
-    if o.proto != Some(c.file_proto) {
-        return Ok(None);
-    }
-    Ok(match own_path(i, id)? {
-        Some(Value::String(s)) => Some(s.to_rust_string()),
-        _ => None,
-    })
-}
-
 /// Sets the path of the `File` or `Folder` `o` to `fs`, a path the host gave.
 fn set_path(i: &mut Interp, o: ObjId, fs: Value) -> JsResult<()> {
     let Value::String(s) = fs else { return Err(i.type_error("File: the host gave no path")) };
@@ -166,7 +151,8 @@ fn message(i: &mut Interp, name: &str) -> JsResult<Value> {
 }
 
 /// The field `name` of a record the host gave: its own data property, `undefined` when it has none,
-/// so that a property a script put on `Object.prototype` is not read as part of it.
+/// so that a property a script put on `Object.prototype` is not read as part of it. A proxy's traps
+/// do not run: a proxy has no such property.
 fn field(i: &mut Interp, v: &Value, name: &str) -> JsResult<Value> {
     match v.as_object() {
         Some(o) => Ok(match i.ordinary_own_property(o, &key(name))? {
@@ -182,6 +168,21 @@ fn slot(i: &Interp, o: ObjId, name: &str) -> JsResult<Value> {
     Ok(match &i.object(o)?.class {
         Class::FsEntry(_, fields) => fields.get(&key(name)).cloned().unwrap_or(Value::Undefined),
         _ => Value::Undefined,
+    })
+}
+
+/// The path of `id` when it is a `File` the `File` class made: its prototype is `File.prototype`
+/// and it holds its path in its [`Class::FsEntry`]. `None` for anything else, a `Folder` and an
+/// object made with `Object.create(File.prototype)` included.
+pub(crate) fn file_path(i: &Interp, id: ObjId) -> JsResult<Option<String>> {
+    let Some(c) = &i.files else { return Ok(None) };
+    let o = i.object(id)?;
+    if o.proto != Some(c.file_proto) {
+        return Ok(None);
+    }
+    Ok(match own_path(i, id)? {
+        Some(Value::String(s)) => Some(s.to_rust_string()),
+        _ => None,
     })
 }
 

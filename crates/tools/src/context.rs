@@ -25,6 +25,8 @@ pub struct PaintDefaults {
     pub blend: vectorcraft_color::BlendMode,
     /// The graphic style the template came from (by name): new art is linked to it.
     pub style: Option<String>,
+    /// The document `style` is in (its session id): new art in another document is not linked.
+    pub style_doc: Option<u64>,
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
     /// the option on again, new art takes only its basic fill and stroke.
     pub inherited: bool,
@@ -41,6 +43,7 @@ impl Default for PaintDefaults {
             opacity: 1.0,
             blend: Default::default(),
             style: None,
+            style_doc: None,
             inherited: false,
         }
     }

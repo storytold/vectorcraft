@@ -43,7 +43,6 @@ fn app_open_refuses_an_oversized_document() {
     assert_eq!(s.documents().len(), before);
     let out = logged(&mut s, &base, &format!("Folder.userData; var f = new File({}); vc.log([f.open('r'), f.error]);", quoted(&input)));
     assert_eq!(out, json!([[false, crate::script::files::TOO_LARGE]]));
-    let _ = std::fs::remove_dir_all(base);
 }
 
 #[test]

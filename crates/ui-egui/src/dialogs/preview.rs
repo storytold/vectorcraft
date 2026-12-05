@@ -92,7 +92,7 @@ impl LivePreview {
             app.status(e);
             return None;
         }
-        let answer = match app.session.preview(cmd, params) {
+        let answer = match crate::addons::dialogs::with_opening_artboard(app, cmd, |app| app.session.preview(cmd, params)) {
             Ok(v) => Ok(v),
             Err(e) => {
                 app.status(e.to_string());
@@ -123,9 +123,9 @@ impl LivePreview {
             if app.session.in_interaction() {
                 return Err(tl!("Finish the active edit first.").to_owned());
             }
-            return app.run(cmd, params);
+            return crate::addons::dialogs::with_opening_artboard(app, cmd, |app| app.run(cmd, params));
         }
-        let result = app.session.preview(cmd, &params).and_then(|answer| {
+        let result = crate::addons::dialogs::with_opening_artboard(app, cmd, |app| app.session.preview(cmd, &params)).and_then(|answer| {
             app.session.commit_interaction()?;
             Ok(answer)
         });

@@ -432,6 +432,13 @@ impl Interp {
         if self.host_ref_size(id)?.is_none() {
             return Ok(Value::Undefined);
         }
+        // The host reads File properties as the script left them, as it does for a method call. The
+        // receiver may be held only here, so it stays rooted while the files sync.
+        let mark = self.temp_roots.len();
+        self.temp_roots.push(Value::Object(id));
+        let synced = self.sync_host_files();
+        self.temp_roots.truncate(mark);
+        synced?;
         let args = self.read_index_args(id, k, probe)?;
         match f(args) {
             Ok(d) => self.write_hosted(d),

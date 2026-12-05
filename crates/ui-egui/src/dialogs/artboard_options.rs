@@ -825,7 +825,7 @@ mod tests {
             assert_eq!(pending.size_choice, Some(ArtboardSizeChoice::Orientation(true)));
             panel.click_role(label, Role::SPIN_BUTTON);
             panel.key(Key::A, Modifiers::COMMAND);
-            panel.type_text(typed);
+            panel.type_text(&crate::tests::regional_text(typed));
             assert_eq!(actual_value(&panel), pending, "typing must not discard the pending orientation or reference-point policy");
             panel.key(Key::Escape, Modifiers::NONE);
             assert!(!is_open(&panel.app()), "Escape discards the modal for {label}");
@@ -875,7 +875,7 @@ mod tests {
             panel.frame();
             panel.click_role(label, Role::SPIN_BUTTON);
             panel.key(Key::A, Modifiers::COMMAND);
-            panel.type_text(typed);
+            panel.type_text(&crate::tests::regional_text(typed));
             if blur {
                 panel.key(Key::Tab, Modifiers::NONE);
             }

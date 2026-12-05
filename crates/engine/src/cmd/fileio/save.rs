@@ -1098,20 +1098,14 @@ impl SaveJob {
             }
             super::export_names::distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
         }
-        // An existing destination that is a folder or a read-only file is refused before any file
-        // is written too.
+        // An existing destination that is a read-only file is refused before any file is written too.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
             for (p, _) in &files {
-                let Ok(meta) = std::fs::metadata(p) else { continue };
-                let refused = if meta.is_dir() {
-                    crate::EngineError::Other(format!("{p}: is a folder, not a file"))
-                } else if meta.is_file() && meta.permissions().readonly() {
-                    super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-                } else {
-                    continue;
-                };
-                return Err(if self.redact_paths { super::access::naming_in_error(refused, p) } else { refused });
+                if std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
+                    let refused = super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                    return Err(if self.redact_paths { super::access::naming_in_error(refused, p) } else { refused });
+                }
             }
         }
         for (i, (p, bytes)) in files.iter().enumerate() {

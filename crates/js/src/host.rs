@@ -561,7 +561,7 @@ impl Interp {
         Ok((same, Some(got)))
     }
 
-    fn sync_host_files(&mut self) -> JsResult<()> {
+    pub(crate) fn sync_host_files(&mut self) -> JsResult<()> {
         let mut updates = Vec::new();
         let mut untracked = Vec::new();
         for id in self.host_file_objects.clone() {

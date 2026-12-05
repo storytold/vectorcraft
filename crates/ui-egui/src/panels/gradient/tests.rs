@@ -361,6 +361,23 @@ fn an_unfinished_stop_value_does_not_reach_another_stop() {
     assert_eq!((stops_of(&rig, a)[0].1, stops_of(&rig, b)[0].1), (1.0, 0.01), "the other object's stop takes 1%");
 }
 
+/// The arrow keys step a stop's Opacity by one percent at every press: 51% reads back from its f32 as 50.999999%, and
+/// the next Up still goes to 52%, as 99% going Down goes to 98%.
+#[test]
+fn a_stops_opacity_steps_at_every_arrow_press() {
+    let mut app = app(json!({"gradient": {"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}}));
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let mut rig = Rig::new(app);
+    let opacity = |rig: &Rig| fill(&rig.app()).gradient.stops[0].opacity;
+    for (start, key, steps) in [("50", Key::ArrowUp, [51.0, 52.0, 53.0]), ("100", Key::ArrowDown, [99.0, 98.0, 97.0])] {
+        rig.type_into("Opacity", start);
+        for percent in steps {
+            rig.fixture.key(key, Modifiers::NONE).settle();
+            assert_eq!(opacity(&rig), (percent / 100.0) as f32, "{key:?} from {start}% reaches {percent}%");
+        }
+    }
+}
+
 /// An unfinished value in a freeform point's Opacity or Spread field does not reach the next point selected, and one
 /// in Angle does not reach another object's gradient.
 #[test]
