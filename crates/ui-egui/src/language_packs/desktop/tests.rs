@@ -3,8 +3,9 @@
 //! each test that sets it runs in a process of its own ([`crate::testing::in_own_process`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use egui::accesskit::TreeUpdate;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
@@ -22,6 +23,7 @@ struct Fake {
     dir: PathBuf,
     network: AtomicBool,
     fetched: AtomicBool,
+    install_gate: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl Fake {
@@ -29,7 +31,7 @@ impl Fake {
         let dir = std::env::temp_dir().join(format!("vc-ui-packs-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let fake = Arc::new(Fake { dir, network: AtomicBool::new(false), fetched: AtomicBool::new(fetched) });
+        let fake = Arc::new(Fake { dir, network: AtomicBool::new(false), fetched: AtomicBool::new(fetched), install_gate: Mutex::default() });
         packs::set_backend(Some(fake.clone()));
         fake
     }
@@ -89,6 +91,10 @@ impl Backend for Fake {
     fn install(&self, locale: &str, _: &Cancel, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
         assert!(self.downloads(), "an install only once downloading is on");
         assert_eq!(locale, "kok");
+        let gate = self.install_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+        }
         progress(1, 1);
         write_konkani_pack(&self.dir);
         Ok(())
@@ -109,6 +115,7 @@ struct NoBackend;
 
 impl Drop for NoBackend {
     fn drop(&mut self) {
+        packs::run_in_background(false);
         packs::set_backend(None);
     }
 }
@@ -278,6 +285,75 @@ fn a_failure_after_a_refusal_outlasts_downloading_coming_on() {
     fake.enable_downloads().unwrap();
     settled(&mut a);
     assert_eq!(a.language_packs.errors.get("kok"), Some(&failure), "the failure stays once downloading is on");
+}
+
+#[test]
+fn immediate_pack_errors_reach_the_status_bar() {
+    if !crate::testing::in_own_process("language_packs::desktop::tests::immediate_pack_errors_reach_the_status_bar") {
+        return;
+    }
+    let _none = NoBackend;
+    let _fake = Fake::new("immediate-errors", true);
+    let mut a = app();
+
+    // The engine rejects the install before starting a worker because downloading is off.
+    install(&mut a, "kok");
+    let install_error = &a.language_packs.errors["kok"];
+    assert!(a.ui.status.contains("Couldn't install") && a.ui.status.contains(install_error), "{}", a.ui.status);
+    assert!(packs::status().installing.is_empty());
+
+    // The backend rejects removal synchronously because the pack does not exist.
+    remove(&mut a, "kok");
+    let remove_error = &a.language_packs.errors["kok"];
+    assert!(a.ui.status.contains("Couldn't remove") && a.ui.status.contains(remove_error), "{}", a.ui.status);
+}
+
+#[test]
+fn a_deferred_install_schedules_its_completion_frame() {
+    if !crate::testing::in_own_process("language_packs::desktop::tests::a_deferred_install_schedules_its_completion_frame") {
+        return;
+    }
+    let _none = NoBackend;
+    let fake = Fake::new("deferred-repaint", false);
+    fake.enable_downloads().unwrap();
+    packs::run_in_background(true);
+    let (finish, gate) = mpsc::channel();
+    *fake.install_gate.lock().unwrap() = Some(gate);
+    let mut a = app();
+    let ctx = a.ui_ctx.clone().expect("a window context");
+
+    // Tick the host without drawing widgets, which can independently ask for repaints.
+    let tick = |app: &mut VectorcraftApp| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.tick(ui.ctx()));
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    for _ in 0..3 {
+        tick(&mut a);
+    }
+    assert_eq!(tick(&mut a), Duration::MAX, "the idle host does not request a frame");
+
+    // The bar's request is pending when the fetch finishes and the host next ticks.
+    assert!(refresh(&mut a, "kok"));
+    a.language_packs.wanted = Some("kok".into());
+    wait_for_pack_worker(|| !packs::status().refreshing);
+    let repaint_delay = tick(&mut a);
+    assert!(!packs::status().installing.is_empty(), "the deferred install started during the tick");
+    assert!(repaint_delay < Duration::MAX, "the host must wake with no further input");
+
+    finish.send(()).unwrap();
+    wait_for_pack_worker(|| packs::status().installing.is_empty());
+    frame(&mut a, vec![]);
+    assert_eq!(installed(), ["kok"]);
+    assert!(a.ui.status.contains("is installed"), "the scheduled frame announces completion: {}", a.ui.status);
+}
+
+fn wait_for_pack_worker(done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(10), "the pack worker did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

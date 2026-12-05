@@ -108,7 +108,7 @@ fn provides(p: &Pack) -> String {
 
 /// Once a frame: announces the installs that ended, and installs the pack the bar asked the list for once it
 /// arrives.
-pub(crate) fn tick(app: &mut VectorcraftApp) {
+pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if !app.language_packs.refused.is_empty() && packs::backend().is_some_and(|b| b.downloads_on()) {
         // Downloading came on (Refresh List, the bar, another Craft app): the refusals no longer hold.
         let refused = std::mem::take(&mut app.language_packs.refused);
@@ -139,6 +139,8 @@ pub(crate) fn tick(app: &mut VectorcraftApp) {
     } else if let Some(pack) = packs::pack_for_tag(&tag, &packs::available()).cloned() {
         // The person's click asked for it, and turned downloading on.
         install(app, &pack.locale);
+        // The session already checked for work this frame. Wake it even if the install ends before the next check.
+        ctx.request_repaint();
     } else {
         let name = language_name(&tag, None);
         app.status(crate::i18n::fmt(tl!("There is no Language pack for {language} yet."), &[("language", &name)]));
@@ -170,6 +172,7 @@ fn install(app: &mut VectorcraftApp, locale: &str) {
         }
         Err(e) => {
             app.language_packs.fail(locale.to_string(), shown_error(&e));
+            announce_end(app, locale, Some(&e));
         }
     }
     app.language_packs.missing = None;
@@ -188,19 +191,20 @@ fn announce_end(app: &mut VectorcraftApp, locale: &str, error: Option<&str>) {
     app.status(message);
 }
 
-/// `proof.removePack` for `locale`; a refusal is kept for its row.
+/// Removes through `proof.removePack`; a failure is kept for its row and announced.
 fn remove(app: &mut VectorcraftApp, locale: &str) {
     app.language_packs.clear(locale);
     let own = packs::installed().into_iter().find(|p| p.locale == locale).map(|p| p.name);
-    match app.run("proof.removePack", json!({ "locale": locale })) {
-        Ok(_) => {
-            let name = language_name(locale, own.as_deref());
-            app.status(crate::i18n::fmt(tl!("The {language} Language pack is removed."), &[("language", &name)]));
-        }
+    let name = language_name(locale, own.as_deref());
+    let message = match app.run("proof.removePack", json!({ "locale": locale })) {
+        Ok(_) => crate::i18n::fmt(tl!("The {language} Language pack is removed."), &[("language", &name)]),
         Err(e) => {
-            app.language_packs.fail(locale.to_string(), shown_error(&e));
+            let error = shown_error(&e);
+            app.language_packs.fail(locale.to_string(), error.clone());
+            crate::i18n::fmt(tl!("Couldn't remove the {language} Language pack: {error}"), &[("language", &name), ("error", &error)])
         }
-    }
+    };
+    app.status(message);
     app.language_packs.missing = None;
 }
 

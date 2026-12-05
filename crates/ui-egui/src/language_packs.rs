@@ -34,7 +34,7 @@ pub const PAGE: &str = "Language Packs";
 
 /// Once a frame: nothing on the web.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn tick(_app: &mut VectorcraftApp) {}
+pub(crate) fn tick(_app: &mut VectorcraftApp, _ctx: &egui::Context) {}
 
 /// The missing-pack bar: never on the web, which can't install packs.
 #[cfg(target_arch = "wasm32")]
