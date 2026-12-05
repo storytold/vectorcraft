@@ -5,9 +5,10 @@
 
 use std::sync::Arc;
 
+use kurbo::Shape;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_geom::{Rect, shapes};
+use vectorcraft_geom::{FillRule, PathData, Rect, shapes};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use crate::*;
@@ -912,6 +913,78 @@ fn a_shading_that_does_not_extend_paints_only_between_its_ends() {
     let d = open(&one_page("/Sh0 sh", &shading("true false"), &[]));
     let b = all(&d).into_iter().find(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).unwrap().geometric_bounds().unwrap();
     assert!(b.x0 <= 0.0 && (b.x1 - 80.0).abs() < 0.01, "{b:?}");
+}
+
+/// ISO 32000-1 Type 3 radial shadings allow `r0 > r1` (outer-to-inner): the imported gradient must
+/// orient stops monotonically from the inner radius to the outer radius with the outer radius as
+/// its extent, and `extend_clip` must map `Extend[0]` to the outer circle and `Extend[1]` to the
+/// inner hole.
+#[test]
+fn a_decreasing_radial_shading_keeps_its_stops_radius_and_extend_clip() {
+    let shading = |coords: &str, extend: &str| {
+        format!(
+            "/Shading << /Sh0 << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [{extend}] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"
+        )
+    };
+    let find_grad = |d: &Document| {
+        all(d)
+            .into_iter()
+            .find_map(|n| n.appearance.items.iter().find_map(|i| if let Paint::Gradient(g) = i.paint() { Some(g.clone()) } else { None }))
+            .expect("a radial gradient")
+    };
+
+    // r0=50 -> r1=0: red at outer rim (offset 1), blue at center (offset 0), radius 50.
+    let d = open(&one_page("/Sh0 sh", &shading("50 50 50 50 50 0", "true true"), &[]));
+    let g = find_grad(&d);
+    let geom = g.geom.expect("radial geom");
+    assert!((geom.length() - 50.0).abs() < 0.05, "{geom:?}");
+    let (center, _) = g.gradient.sample(0.0);
+    let (mid, _) = g.gradient.sample(0.5);
+    let (rim, _) = g.gradient.sample(1.0);
+    assert_eq!(center.to_rgb(), [0.0, 0.0, 1.0]);
+    assert!((mid.to_rgb()[0] - 0.5).abs() < 0.02 && (mid.to_rgb()[2] - 0.5).abs() < 0.02, "{mid:?}");
+    assert_eq!(rim.to_rgb(), [1.0, 0.0, 0.0]);
+
+    // r0=50 -> r1=10 with Extend [false true]: bounded by outer circle r=50, no inner hole,
+    // stops run monotonically from offset 0.2 (blue) to 1.0 (red).
+    let d = open(&one_page("/Sh0 sh", &shading("50 50 50 50 50 10", "false true"), &[]));
+    let g = find_grad(&d);
+    let geom = g.geom.expect("radial geom");
+    assert!((geom.length() - 50.0).abs() < 0.05, "{geom:?}");
+    assert!(g.gradient.stops.windows(2).all(|w| w[0].offset <= w[1].offset), "{:?}", g.gradient.stops);
+    assert!((g.gradient.stops.first().unwrap().offset - 0.2).abs() < 0.01, "{:?}", g.gradient.stops);
+    assert!((g.gradient.stops.last().unwrap().offset - 1.0).abs() < 0.01, "{:?}", g.gradient.stops);
+    let (inner_col, _) = g.gradient.sample(0.2);
+    let (outer_col, _) = g.gradient.sample(1.0);
+    assert_eq!(inner_col.to_rgb(), [0.0, 0.0, 1.0]);
+    assert_eq!(outer_col.to_rgb(), [1.0, 0.0, 0.0]);
+    let even_odd_clip = |d: &Document| -> PathData {
+        all(d)
+            .into_iter()
+            .find_map(|n| {
+                let NodeKind::Group { children, clip: true } = &n.kind else { return None };
+                let NodeKind::Path { path, rule: FillRule::EvenOdd, .. } = &children.first()?.kind else { return None };
+                Some(path.clone())
+            })
+            .expect("extend_clip even-odd path")
+    };
+    let clip_path = even_odd_clip(&d);
+    let b = clip_path.to_bezpath().bounding_box();
+    assert!((b.x0 - 0.0).abs() < 0.5 && (b.x1 - 100.0).abs() < 0.5 && (b.y0 - 0.0).abs() < 0.5 && (b.y1 - 100.0).abs() < 0.5, "{b:?}");
+    assert_eq!(clip_path.subpaths.len(), 1, "Extend [false true] must not punch an inner hole");
+
+    // r0=50 -> r1=10 with Extend [true false]: extends past outer circle, punches inner hole r=10.
+    let d = open(&one_page("/Sh0 sh", &shading("50 50 50 50 50 10", "true false"), &[]));
+    let clip_path = even_odd_clip(&d);
+    assert_eq!(clip_path.subpaths.len(), 2, "Extend [true false] must include outer rect and inner hole");
+    let hole = PathData { subpaths: vec![clip_path.subpaths[1].clone()] }.to_bezpath().bounding_box();
+    assert!((hole.x0 - 40.0).abs() < 0.5 && (hole.x1 - 60.0).abs() < 0.5 && (hole.y0 - 40.0).abs() < 0.5 && (hole.y1 - 60.0).abs() < 0.5, "{hole:?}");
+
+    // Off-center r0=50 at (50, 50) -> r1=10 at (60, 50): cone apex is at (62.5, 50).
+    let d = open(&one_page("/Sh0 sh", &shading("50 50 50 60 50 10", "true true"), &[]));
+    let geom = find_grad(&d).geom.expect("off-center geom");
+    let focal = geom.focal.expect("off-center focal point");
+    assert!((focal.x - 62.5).abs() < 0.1 && (focal.y - 50.0).abs() < 0.1, "{focal:?}");
 }
 
 /// GUARDS: an exponential function with N off 1 (how a gradient midpoint is written) keeps its
