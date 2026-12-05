@@ -300,6 +300,9 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
     }
     if let Some(c) = vectorcraft_engine::find_command(id) {
         return match (c.enabled)(&app.session) {
+            Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
+                (!vectorcraft_engine::has_graph_selection(&app.session)).then(|| Some("select a graph".into()))
+            }
             Ok(()) => None,
             // The system clipboard's contents can be pasted into an open document with an empty
             // internal clipboard.
