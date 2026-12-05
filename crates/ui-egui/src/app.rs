@@ -167,6 +167,7 @@ impl VectorcraftApp {
                 hover_object: None,
                 grab: None,
                 carry_target: None,
+                removed_press: false,
                 last_drag: None,
                 escaped_press: false,
                 pressed_at: None,
@@ -180,6 +181,8 @@ impl VectorcraftApp {
                 multi_color: None,
                 global_edit_count: None,
                 shape_angle: None,
+                radius_corners: None,
+                selected_rectangles: None,
                 trace_presets: None,
                 trace_target: None,
                 attributes_info: None,
@@ -213,6 +216,9 @@ impl VectorcraftApp {
             run_count: 0,
             channel: None,
             deferred_control: None,
+            held_set: None,
+            held_before: crate::control::Hiding::default(),
+            held_confirms: Vec::new(),
             control_rotate_press: None,
             pointer_waits: Vec::new(),
             context: 0,
@@ -287,6 +293,7 @@ impl VectorcraftApp {
             prefs_changed: false,
             touch_screen: false,
             automation_roots: None,
+            confined_drop: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             pending_plugin_install: None,
@@ -361,9 +368,19 @@ impl VectorcraftApp {
     }
 
     /// The folders this pass may read and write: the automation roots while the pass carries
-    /// input the control channel injected, anywhere otherwise.
+    /// input the control channel injected, or delivers files the OS dropped in such a pass;
+    /// anywhere otherwise.
     fn automation_scope(&self, ctx: &egui::Context) -> Option<Arc<AutomationRoots>> {
-        WindowHost::of(ctx).injected_pass().then(|| self.automation_roots.clone()).flatten()
+        let delivers = self.confined_drop.is_some_and(|last| ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT) <= last);
+        (WindowHost::of(ctx).injected_pass() || delivers).then(|| self.automation_roots.clone()).flatten()
+    }
+
+    /// Notes files the OS dropped in a pass that carries injected input: the drag session delivers
+    /// them in the next root frame, which [`Self::automation_scope`] confines too.
+    fn note_confined_drop(&mut self, ctx: &egui::Context) {
+        if WindowHost::of(ctx).injected_pass() && ctx.input(|i| !i.raw.dropped_files.is_empty()) {
+            self.confined_drop = Some(ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT) + 1);
+        }
     }
 }
 
@@ -718,10 +735,6 @@ impl VectorcraftApp {
                 let Ok(mut app) = app.try_borrow_mut() else { return };
                 let app: &mut VectorcraftApp = &mut app;
                 app.canvas.windows.area = Some(ui.available_rect_before_wrap());
-                // Only the shown pass starts the frame's panes: a measuring run before it would drop the last frame's.
-                if !craft::ui::runtime::measure::active(ui.ctx()) {
-                    app.canvas.windows.last_noted = std::mem::take(&mut app.canvas.windows.noted);
-                }
                 let floats = crate::doc_windows::current_floats(app);
                 // The current window's body is in its floating window, drawn after this pane: the pane's drop catcher
                 // waits for it ([`crate::doc_windows::show`]).
@@ -757,6 +770,7 @@ impl VectorcraftApp {
             self.perf.early_events_ms = 0.0;
         }
         self.adopt_context(&ctx);
+        self.note_confined_drop(&ctx);
         let confined = self.automation_scope(&ctx);
         if let Err(msg) = file_access::confine(confined.as_ref(), || {
             vectorcraft_engine::guard::catch_panic(|| {
@@ -849,6 +863,9 @@ impl VectorcraftApp {
         panel_docking::close_overlays_for_modal(self, &ctx);
         let drawn_document = self.session.active().map(|st| (st.uid, st.revision));
         dialogs::host::pump(self, &ctx);
+        // The pump answered the held OKs it could: the confirms waiting on them reply before the next pass's shell
+        // closes an accepted dialog.
+        self.poll_held();
         // The canvas has already painted. A dialog can apply or roll back its preview
         // on the final input frame, with no further mouse movement to wake the window.
         if self.session.active().map(|st| (st.uid, st.revision)) != drawn_document {

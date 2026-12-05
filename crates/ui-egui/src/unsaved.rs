@@ -3,13 +3,13 @@
 //! question per document); Cancel stops the whole operation and a cancelled Save As keeps the
 //! document open.
 //!
-//! The question is the framework's `UnsavedChangesDialog` on the dialog host, and a `CloseGuard`
+//! The question is the framework's `HostedUnsavedChangesDialog` on the dialog host, and a `CloseGuard`
 //! (`VectorcraftApp::closing`) decides what comes next. Agents answer it like any other dialog:
 //! `ui.dialog.set {field: "choice", value: "dontSave"}` then `ui.dialog.confirm`, or
 //! `ui.dialog.cancel`. [`pump`] reads the answer each frame.
 
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
-use craft::ui::dialog::UnsavedChangesDialog;
+use craft::ui::dialog::{HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::SaveMode;
 
@@ -137,7 +137,7 @@ fn show_question(app: &mut VectorcraftApp, guard: &CloseGuard<u64>, uid: u64) ->
     // PLAN: assumed `VectorcraftApp::dialogs() -> Option<handle>` whose `with(|host: &mut DialogHost| ..)` runs on the host (wg.S1).
     let dialogs = app.dialogs().ok_or("no window")?;
     dialogs.with(|h| {
-        h.open(UnsavedChangesDialog::new(scope, name).remaining(remaining));
+        h.open(HostedUnsavedChangesDialog::new(UnsavedChangesDialog::new(scope, name).remaining(remaining)));
     });
     Ok(())
 }
@@ -190,7 +190,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ctx.request_repaint();
         return;
     }
-    let Some(result) = app.dialogs().and_then(|d| d.with(|h| h.take::<UnsavedChangesDialog>())) else { return };
+    let Some(result) = app.dialogs().and_then(|d| d.with(|h| h.take::<HostedUnsavedChangesDialog>())) else { return };
     let Some(mut closing) = app.closing.take() else { return };
     // Closed from outside: the same as Cancel.
     let (answer, all) = result.ok().map_or((CloseAnswer::Cancel, false), |a| (a.answer, a.apply_to_all));
@@ -334,14 +334,14 @@ mod tests {
     }
 
     fn question_open(app: &VectorcraftApp) -> bool {
-        app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<UnsavedChangesDialog>()))
+        app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<HostedUnsavedChangesDialog>()))
     }
 
     /// Answers the open question on the host as its button would, then runs the pump.
     fn answer(app: &mut VectorcraftApp, ctx: &egui::Context, answer: CloseAnswer) {
         app.dialogs().unwrap().with(|h| {
-            h.get_mut::<UnsavedChangesDialog>().unwrap().set_answer(answer);
-            assert!(h.confirm::<UnsavedChangesDialog>(ctx), "a question is open");
+            h.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(answer);
+            assert!(h.confirm::<HostedUnsavedChangesDialog>(ctx), "a question is open");
         });
         pump(app, ctx);
     }
@@ -397,6 +397,100 @@ mod tests {
         save_as_out(&mut app, &ctx, &picker);
         assert_eq!(picker.written(), vec!["out.vectorcraft".to_string()]);
         assert_eq!((docs(&app), app.views.len()), (1, 1));
+    }
+
+    const CONTROL_DONT_SAVE: &str = r#"`ui.dialog.set {field: "choice", value: "dontSave"}` then confirm"#;
+    const CONTROL_APPLY_TO_ALL: &str = r#"`ui.dialog.set {field: "applyToAll", value: true}` before confirm"#;
+    const CONTROL_ONE_REQUEST: &str = r#"`ui.dialog.set {fields: [{field: "choice", value: "dontSave"}], action: "confirm"}`"#;
+    const MCP_DONT_SAVE: &str = r#"`{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}`"#;
+    const MCP_APPLY_TO_ALL: &str = r#"adding `{field: "applyToAll", value: true}` to `set`"#;
+
+    /// Each documented Don't Save sequence closes the requested documents without writing a file,
+    /// including Apply to All for multiple modified documents. The documented requests are read
+    /// from the lines describing the `{"pending": "saveChanges"}` reply.
+    #[test]
+    fn the_documented_dont_save_answer_closes_without_saving() {
+        for (name, text, snippets) in [
+            (
+                "docs/control-protocol.md",
+                include_str!("../../../docs/control-protocol.md"),
+                &[CONTROL_DONT_SAVE, CONTROL_APPLY_TO_ALL, CONTROL_ONE_REQUEST][..],
+            ),
+            ("docs/mcp.md", include_str!("../../../docs/mcp.md"), &[MCP_DONT_SAVE, MCP_APPLY_TO_ALL][..]),
+        ] {
+            // Check the requests on every line describing the pending Save Changes reply.
+            let lines: Vec<_> = text.lines().filter(|line| line.contains(r#"{"pending": "saveChanges"}"#)).collect();
+            assert!(!lines.is_empty(), "{name}: missing a line describing the pending Save Changes reply");
+            for line in lines {
+                for snippet in snippets {
+                    assert!(line.contains(snippet), "{name}: missing {snippet}; the test's requests must be updated with the docs");
+                }
+                assert!(!line.contains("\"discard\""), "{name}: saveChanges must use choice instead of discard: {line}");
+            }
+        }
+
+        let control = |app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, params: Value| {
+            let (req, _) = craft::automation::ControlRequest::new(method, params);
+            let craft::automation::Reply::Done(r) = crate::control::handle(app, ctx, &req) else { panic!("{method} answers at once") };
+            r
+        };
+        for (name, apply_to_all, requests) in [
+            (
+                "control protocol Don't Save",
+                false,
+                vec![("ui.dialog.set", json!({ "field": "choice", "value": "dontSave" })), ("ui.dialog.confirm", json!({}))],
+            ),
+            (
+                "control protocol applyToAll",
+                true,
+                vec![
+                    ("ui.dialog.set", json!({ "field": "choice", "value": "dontSave" })),
+                    ("ui.dialog.set", json!({ "field": "applyToAll", "value": true })),
+                    ("ui.dialog.confirm", json!({})),
+                ],
+            ),
+            (
+                "control protocol one request",
+                false,
+                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }], "action": "confirm" }))],
+            ),
+            (
+                "control protocol one request applyToAll",
+                true,
+                vec![(
+                    "ui.dialog.set",
+                    json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }], "action": "confirm" }),
+                )],
+            ),
+            (
+                "MCP Don't Save",
+                false,
+                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }] })), ("ui.dialog.confirm", json!({}))],
+            ),
+            (
+                "MCP applyToAll",
+                true,
+                vec![
+                    ("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }] })),
+                    ("ui.dialog.confirm", json!({})),
+                ],
+            ),
+        ] {
+            let mut app = app();
+            new_doc(&mut app, true);
+            new_doc(&mut app, apply_to_all);
+            let (ctx, picker) = ready_with_picks(&mut app);
+            let (method, params) = if apply_to_all { ("file.closeAll", json!({})) } else { ("file.close", json!({ "index": 0 })) };
+            assert_eq!(app.run(method, params).unwrap(), json!({ "pending": KIND }), "{name}: closing asks first");
+            for (method, params) in requests {
+                let r = control(&mut app, &ctx, method, params.clone());
+                assert!(r.get("error").is_none_or(Value::is_null), "{name}: {method} {params} is refused: {r}");
+            }
+            pump(&mut app, &ctx);
+            assert_eq!(docs(&app), if apply_to_all { 0 } else { 1 }, "{name}: the requested documents close");
+            assert!(picker.written().is_empty(), "{name}: no file is written");
+            assert!(app.closing.is_none() && !question_open(&app), "{name}: no question remains open");
+        }
     }
 
     #[test]
