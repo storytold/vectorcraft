@@ -108,15 +108,18 @@ pub fn is_dxf(bytes: &[u8]) -> bool {
 /// The tags of a DXF file, or of a DWG file converted to DXF ([`crate::dwg`]), and what the read
 /// left out: where the file is damaged, and what the DWG conversion couldn't read.
 fn tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
+    if let Some(why) = crate::dwg::unreadable(bytes) {
+        return Err(why);
+    }
     if crate::dwg::is_dwg(bytes) {
         let converted = crate::dwg::to_dxf(bytes)?;
         let (tags, mut notes) = dxf_tags(&converted.dxf)?;
         notes.extend(converted.notes.iter().cloned());
         return Ok((tags, notes));
     }
-    // R1.x and R2.x drawings (MC0.0, AC1.2 to AC2.10), and an AC10 header with no version number.
-    if [&b"AC10"[..], b"AC1.", b"AC2.", b"MC0."].iter().any(|magic| bytes.starts_with(magic)) {
-        return Err("this DWG drawing's version can't be read: save it from the CAD app as a DXF and open that".into());
+    // A DWG version code with nothing after it.
+    if [&b"AC10"[..], b"AD10"].iter().any(|magic| bytes.starts_with(magic)) {
+        return Err("DWG: the file is cut short".into());
     }
     dxf_tags(bytes)
 }
