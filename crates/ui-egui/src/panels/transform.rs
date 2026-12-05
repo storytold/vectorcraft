@@ -401,7 +401,7 @@ fn fields<'a>(app: &VectorcraftApp, state: Option<BoxState>, start: Rect, groups
 /// focus, and a preview that value left running is committed to what it was typed for. When one of the fields had the
 /// keyboard focus, the change is announced.
 ///
-/// This stands in for `TransformFields::edit_target` (storytold/craft-libs#<N>) and is removed when the craft-libs pin
+/// This stands in for `TransformFields::edit_target` (storytold/craft-libs#5680) and is removed when the craft-libs pin
 /// includes it.
 fn show_for_target(app: &mut VectorcraftApp, ui: &mut Ui, fields: TransformFields<'_>, target: egui::IdSalt) -> TransformFieldsOutput {
     let memory = ui.scope_id().with("transform-fields-target");
