@@ -558,6 +558,11 @@ fn suggested_name(picker: &Picker) -> Option<String> {
     picker.requests().last()?.file_name.clone()
 }
 
+/// The folder the last save panel opened in.
+fn panel_folder(picker: &Picker) -> Option<PathBuf> {
+    picker.requests().last()?.directory.clone()
+}
+
 /// In a Flatpak sandbox the save panel answers with a path in the document portal, which puts only
 /// that name into the folder picked. A name the export has to change (`poster` for a PDF) is not
 /// written: the save panel opens again suggesting `poster.pdf`, and its answer is written. A
@@ -570,6 +575,7 @@ fn an_export_asks_again_for_a_name_the_document_portal_did_not_grant() {
         assert!(w.borrow().is_empty(), "nothing is written under a name the portal did not grant: {:?}", w.borrow());
         assert_eq!(picker.requests().len(), 2, "the save panel opens again");
         assert_eq!(suggested_name(&picker).as_deref(), Some("poster.pdf"));
+        assert_eq!(panel_folder(&picker).as_deref(), Some(Path::new(portal)), "the folder of the last answer");
         assert!(app.ui.status.contains("poster.pdf"), "{}", app.ui.status);
         picker.answer_saved(&format!("{portal}/poster.pdf"), None);
         poll(&mut app);
@@ -597,6 +603,7 @@ fn save_as_asks_again_for_a_name_the_document_portal_did_not_grant() {
     assert!(dialog_path(&app).is_none(), "no PDF options before the name is granted");
     assert_eq!(picker.requests().len(), 2, "the save panel opens again");
     assert_eq!(suggested_name(&picker).as_deref(), Some("Untitled-1.pdf"));
+    assert_eq!(panel_folder(&picker).as_deref(), Some(Path::new(portal)), "the folder of the last answer");
     assert_eq!(type_index(&picker, "pdf"), Some(0), "PDF is the first file type offered");
     picker.answer_saved(&format!("{portal}/Untitled-1.pdf"), Some(0));
     poll(&mut app);

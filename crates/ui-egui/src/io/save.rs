@@ -237,16 +237,17 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
     app.saves.release(uid);
     if portal_renamed(&answered, &path) {
         let name = confirm_portal_name(app, &answered, &path);
-        return ask_again(app, mode, &params, ask, target, retrying, name);
+        let folder = Path::new(&answered).parent().map(Path::to_path_buf);
+        return ask_again(app, mode, &params, ask, target, retrying, (name, folder));
     }
     replaces_unasked(app, &answered, &path, move |app, path| finish_picked(app, mode, &params, ask, &path, retrying))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// The save panel again for the active document's save (`mode`, `params`), suggesting `name` in the
-/// format its extension names, as a new flow with the same options question (`ask_options`) and
-/// `target`. A read-only retry (`retrying`) that changes format drops the options it carries and
-/// asks for the new format's, as [`finish_picked`] does.
+/// The save panel again for the active document's save (`mode`, `params`), in the folder the last
+/// answer was in and suggesting `name` in the format its extension names, as a new flow with the
+/// same options question (`ask_options`) and `target`. A read-only retry (`retrying`) that changes
+/// format drops the options it carries and asks for the new format's, as [`finish_picked`] does.
 fn ask_again(
     app: &mut VectorcraftApp,
     mode: SaveMode,
@@ -254,7 +255,7 @@ fn ask_again(
     mut ask_options: bool,
     target: SaveTarget,
     retrying: bool,
-    name: String,
+    (name, directory): (String, Option<PathBuf>),
 ) -> Result<Value, String> {
     let original = plan(app, mode, &acknowledged(params))?.format.id;
     let mut q = if params.is_object() { params.clone() } else { json!({}) };
@@ -268,11 +269,6 @@ fn ask_again(
         q["format"] = json!(f.id);
     }
     let first = plan(app, mode, &acknowledged(&q))?;
-    let directory = if mode == SaveMode::Template {
-        fileio::templates_dialog_folder(&app.session.prefs).map(PathBuf::from)
-    } else {
-        first.folder.clone().map(PathBuf::from)
-    };
     start_flow(app, &first, Start { mode, params: &q, ask_options, target, retry: None, name, directory, retrying })
 }
 
@@ -495,7 +491,7 @@ fn ask_path(
     }
     let mut request = PickRequest::save("export").file_name(name);
     request.filters = filters.clone();
-    if let Some(folder) = folder.clone() {
+    if let Some(folder) = folder {
         request = request.directory(folder);
     }
     Ok(file_asks::ask(app, request, Owner::Document, move |app, picked| {
@@ -504,6 +500,8 @@ fn ask_path(
         let path = with_written_extension(&picked, &ext, &keeps);
         if portal_renamed(&picked, &path) {
             let name = confirm_portal_name(app, &picked, &path);
+            // The panel opens again in the folder of its last answer.
+            let folder = std::path::Path::new(&picked).parent().map(|p| p.to_string_lossy().into_owned());
             return ask_path(app, None, name, folder, filters, ext, keeps, then);
         }
         replaces_unasked(app, &picked, &path, then)
