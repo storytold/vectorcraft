@@ -2,6 +2,8 @@
 //! Options, Dynamic Text, Fill with Placeholder Text, Insert Special/Whitespace/Break characters)
 //! and the text commands of the Edit menu (Find and Replace, Find Next, Paste without Formatting).
 
+use std::ops::ControlFlow;
+
 use serde_json::{Value, json};
 use vectorcraft_doc::{AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun};
 use vectorcraft_geom::{Affine, Rect, shapes};
@@ -40,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type"],
             None,
             "{ids?|id?} point type → area type framed by its current layout bounds → {ids}",
-            has_selection,
+            |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Point), "select point type"),
             to_area
         ),
         cmd!(
@@ -49,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type"],
             None,
             "{ids?|id?} area type → point type; soft line wraps become line breaks, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
-            has_selection,
+            |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Area { .. }), "select area type"),
             to_point
         ),
         cmd!(
@@ -152,6 +154,18 @@ pub fn specs() -> Vec<CommandSpec> {
             paste_plain
         ),
     ]
+}
+
+/// A selected object or one of its descendants has the source kind a conversion needs.
+fn has_selected_text_kind(s: &Session, matches_kind: fn(&TextKind) -> bool, reason: &str) -> std::result::Result<(), String> {
+    let st = s.active().ok_or("no document open")?;
+    let found = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).any(|node| {
+        node.try_walk(&mut |child| {
+            if matches!(&child.kind, NodeKind::Text(text) if matches_kind(&text.kind)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        })
+        .is_break()
+    });
+    found.then_some(()).ok_or_else(|| reason.into())
 }
 
 /// Text objects among `ids` and their descendants.
