@@ -8177,6 +8177,34 @@ fn a_calling_run_made_away_from_the_session_is_one_undo_step() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
+/// While a run made away from the session holds the documents, a panel's answer with commands is
+/// refused before it touches the run's undo step, which stays one step.
+#[test]
+fn a_panel_event_waits_for_a_calling_run_made_away_from_the_session() {
+    use cmd::plugin::FilterRun;
+    let (id, panel) = ("test.engine.callsawaypanel", "test.engine.callsawaypanel.panel");
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    let manifest = tpl::panel(panel, r#"["shape.rectangle"]"#, "[]");
+    let answer = r#"{"panel":{},"commands":[{"command":"shape.rectangle","params":{"x":0,"y":0,"width":5,"height":5}}]}"#;
+    let wasm = wat::parse_str(tpl::returning(&manifest, answer)).unwrap();
+    let grant: Value = serde_json::from_str(tpl::PANEL_PERMISSIONS).unwrap();
+    run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+    let (a, b) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let before = s.doc().unwrap().history.undo.len();
+    let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
+    let click = json!({"id": panel, "event": {"type": "click", "target": "add"}});
+    assert!(matches!(s.execute("plugin.panelEvent", &click), Err(EngineError::PluginBusy)));
+    let output = run_job_away(&mut s, &job);
+    s.hand_in_plugin_calls(output);
+    run(&mut s, "plugin.run", json!({"id": id}));
+    assert!(s.doc().unwrap().doc.node(a).is_none() && s.doc().unwrap().doc.node(b).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 1, "the run is still one undo step");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+    run(&mut s, "plugin.remove", json!({"id": panel}));
+}
+
 /// A run made away from the session that ends without an output changes nothing: what its calls
 /// did is undone and the documents are free again. `plugin.run` without its output is refused
 /// while it holds them.

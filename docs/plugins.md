@@ -341,13 +341,13 @@ own.
   them are rolled back and the panel keeps what it kept. The batch is journaled, not the event, so replaying the
   journal needs no plug-in. A command can't refer to the results of the ones before it; those that make art select
   it, so the next one acts on it. `plugin.panelEvent` runs on its own: as a step of a `command.batch` or an action it
-  is refused.
+  is refused, and so is an answer with commands while a filter's run holds the documents.
 - **Window › Plug-ins** lists the installed panels as panel `plugin:<id>`. Its items work as the Window menu's other
   panel items do (`window.panel {"panel": "plugin:<id>", "toggle": true}`): checked while the panel shows, an item
   hides it, else shows it, floating the first time, then where it was, with its group when they were hidden together.
   It docks, tabs and closes as any panel. `window.pluginPanel {id}` shows a panel and leaves it be when it shows.
-- **Events.** Closed or hidden, a panel forgets what it showed. Drawn for the first time since it opened, it sends its
-  plug-in an `open` event; a button clicked, a checkbox or dropdown changed, a text or number field committed and a
+- **Events.** Closed or hidden, a panel forgets what it showed, and so does an open panel whose plug-in is installed
+  again. Drawn for the first time since it opened or since then, it sends its plug-in an `open` event; a button clicked, a checkbox or dropdown changed, a text or number field committed and a
   file picked with a file field are events too, sent with the values of all its fields. A number field sends its
   value once a scrub or a run of wheel steps ends, not at each step.
 - **Files.** A file field hands the plug-in the file picked, never where it is: `{"type": "file", "target": "pick",

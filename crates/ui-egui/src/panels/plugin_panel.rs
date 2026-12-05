@@ -76,6 +76,8 @@ pub struct PluginPanel {
     pub seen: Option<u64>,
     /// When it was last sent a selection event (egui's input time, in seconds).
     pub selection_at: Option<f64>,
+    /// The installation of the plug-in that answered ([`Plugin::serial`]).
+    pub serial: u64,
 }
 
 /// The id of plug-in `plugin`'s panel (`plugin:org.example.shapes`).
@@ -149,7 +151,8 @@ pub(crate) fn float(app: &mut VectorcraftApp, panel: &str) -> Result<Value, Stri
 
 /// Per frame, before the panels are drawn: close the panels of plug-ins that are gone, and forget
 /// what each panel that isn't open (closed, or hidden with its group) showed, so that opened again,
-/// however it is, it asks its plug-in afresh. A panel behind another tab is open and remembers.
+/// however it is, it asks its plug-in afresh. A panel behind another tab is open and remembers. A
+/// panel whose plug-in was installed again since it answered forgets too, and asks the new one.
 pub fn tidy(app: &mut VectorcraftApp) {
     for panel in open_panels(&app.ui) {
         if parse(&panel).is_none_or(|id| installed(id).is_none())
@@ -159,7 +162,7 @@ pub fn tidy(app: &mut VectorcraftApp) {
         }
     }
     let open = open_panels(&app.ui);
-    app.ui.plugin_panels.retain(|id, _| open.contains(&panel_id(id)));
+    app.ui.plugin_panels.retain(|id, view| open.contains(&panel_id(id)) && installed(id).is_some_and(|p| p.serial() == view.serial));
 }
 
 /// Sends `event` to panel plug-in `id` with its fields' values, and keeps the answer, or why it
@@ -168,10 +171,12 @@ pub fn tidy(app: &mut VectorcraftApp) {
 fn send(app: &mut VectorcraftApp, id: &str, event: Value) {
     let values = app.ui.plugin_panels.get(id).map_or_else(|| json!({}), |p| Value::Object(p.values.clone()));
     let seen = selection_key(app);
+    let serial = installed(id).map_or(0, |p| p.serial());
     let r = app.run("plugin.panelEvent", json!({ "id": id, "event": event, "values": values }));
     let view = app.ui.plugin_panels.entry(id.to_string()).or_default();
     // Also when it failed: the same selection isn't sent again and again.
     view.seen = Some(seen);
+    view.serial = serial;
     match r {
         Ok(v) => {
             view.panel = v.get("panel").cloned().unwrap_or(Value::Null);

@@ -175,6 +175,14 @@ fn a_panel_asks_its_plug_in_afresh_each_time_it_opens() {
     panel.app().run("window.panel", item.clone()).unwrap();
     plugin_panel::tidy(&mut panel.app());
     assert!(!panel.app().ui.plugin_panels.contains_key(AFRESH));
+
+    // Its plug-in installed again while it shows, it asks the new one and draws its answer.
+    panel.app().run("window.panel", item.clone()).unwrap();
+    panel.frame();
+    assert!(panel.shows("Hello"));
+    install(&mut panel.app(), AFRESH, &json!({"panel": {"items": [{"type": "text", "text": "Hello again"}]}}));
+    panel.frame();
+    assert!(panel.shows("Hello again"));
 }
 
 const FIELDS: &str = "test.ui.fields";
