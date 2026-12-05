@@ -680,39 +680,41 @@ fn spline(c: &Rec, from: P3, to: P3, closed: bool, back: bool, xf: &Xf) -> Optio
     let segs: Vec<PathSeg> = full.segments().collect();
     let (first, last) = (segs.first()?.start(), segs.last()?.end());
     let ring = first.distance(last) <= 1e-9 * (1.0 + first.to_vec2().hypot());
+    let mut lengths = vec![0.0];
+    for s in &segs {
+        lengths.push(lengths.last()? + s.arclen(1e-9));
+    }
+    let total = *lengths.last()?;
+    let at = |p: P3| {
+        let p = flat(xf.point(p));
+        let near: Vec<_> = segs.iter().enumerate().map(|(i, s)| (s.nearest(p, 1e-9), i)).collect();
+        let (n, i) = near.iter().min_by(|a, b| a.0.distance_sq.total_cmp(&b.0.distance_sq))?;
+        let along = |i: usize, t: f64| lengths[i] + segs[i].subsegment(0.0..t).arclen(1e-9);
+        let tolerance = 1e-6 * (1.0 + p.x.hypot(p.y));
+        let mut locations: Vec<_> =
+            near.iter().filter(|(n, i)| !endpoints_apart(p, segs[*i].eval(n.t))).map(|(n, i)| (*i as f64 + n.t, along(*i, n.t))).collect();
+        for (i, s) in segs.iter().enumerate() {
+            if let PathSeg::Cubic(cubic) = s
+                && let Some((a, b)) = cubic_crossing(*cubic)
+                && !endpoints_apart(p, cubic.eval(a))
+            {
+                locations.extend([a, b].map(|t| (i as f64 + t, along(i, t))));
+            }
+        }
+        // Nearby ends at a segment joint, or at a closed curve's seam, are one location.
+        locations.sort_by(|a, b| a.0.total_cmp(&b.0));
+        locations.dedup_by(|a, b| (a.1 - b.1).abs() <= 4.0 * tolerance);
+        if ring && locations.len() > 1 && (total - (locations.last()?.1 - locations.first()?.1)).abs() <= 4.0 * tolerance {
+            locations.pop();
+        }
+        Some((*i as f64 + n.t, locations))
+    };
     let mut ambiguous = false;
     let part = if closed && ring {
+        let (_, locations) = at(from)?;
+        ambiguous = locations.len() > 1;
         full
     } else {
-        let mut lengths = vec![0.0];
-        for s in &segs {
-            lengths.push(lengths.last()? + s.arclen(1e-9));
-        }
-        let total = *lengths.last()?;
-        let at = |p: P3| {
-            let p = flat(xf.point(p));
-            let near: Vec<_> = segs.iter().enumerate().map(|(i, s)| (s.nearest(p, 1e-9), i)).collect();
-            let (n, i) = near.iter().min_by(|a, b| a.0.distance_sq.total_cmp(&b.0.distance_sq))?;
-            let along = |i: usize, t: f64| lengths[i] + segs[i].subsegment(0.0..t).arclen(1e-9);
-            let tolerance = 1e-6 * (1.0 + p.x.hypot(p.y));
-            let mut locations: Vec<_> =
-                near.iter().filter(|(n, i)| !endpoints_apart(p, segs[*i].eval(n.t))).map(|(n, i)| (*i as f64 + n.t, along(*i, n.t))).collect();
-            for (i, s) in segs.iter().enumerate() {
-                if let PathSeg::Cubic(cubic) = s
-                    && let Some((a, b)) = cubic_crossing(*cubic)
-                    && !endpoints_apart(p, cubic.eval(a))
-                {
-                    locations.extend([a, b].map(|t| (i as f64 + t, along(i, t))));
-                }
-            }
-            // Nearby ends at a segment joint, or at a closed curve's seam, are one location.
-            locations.sort_by(|a, b| a.0.total_cmp(&b.0));
-            locations.dedup_by(|a, b| (a.1 - b.1).abs() <= 4.0 * tolerance);
-            if ring && locations.len() > 1 && (total - (locations.last()?.1 - locations.first()?.1)).abs() <= 4.0 * tolerance {
-                locations.pop();
-            }
-            Some((*i as f64 + n.t, locations))
-        };
         let bounds = if closed {
             let (_, locations) = at(from)?;
             if let [a, b] = locations.as_slice() {

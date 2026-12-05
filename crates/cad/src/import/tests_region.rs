@@ -442,6 +442,24 @@ fn a_closed_spline_edge_keeps_the_loop_at_one_cubic_spans_crossing() {
 }
 
 #[test]
+fn a_closed_spline_ring_warns_only_when_its_vertex_is_at_the_crossing() {
+    // The first and third spans cross (0, 0) halfway along each; the seam is (-100, -100).
+    let curve = "intcurve-curve $-1 -1 $-1 forward { exactcur 0 nubs 1 closed 5 0 2 1 1 2 1 3 1 4 2 -100 -100 0 100 100 0 -100 100 0 100 -100 0 -100 -100 0 } I I";
+    for a in [[0.0, 0.0], [-100.0, -100.0]] {
+        for back in [false, true] {
+            let edge = E { a, b: a, curve: Curve::Raw(curve.into()), flip: false, against: back };
+            let r = import(&drawing("AC1015", &region_text(&sat(&[vec![edge]], None), false), &[]), &points()).unwrap();
+            if a == [0.0, 0.0] {
+                assert_eq!(r.warnings, ["region edges on curves that cross themselves may come in along the wrong part of the curve"]);
+            } else {
+                assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+            }
+            check(&r.document, &[[0.0, 50.0], [0.0, -50.0]], &[[75.0, 0.0], [-75.0, 0.0]]);
+        }
+    }
+}
+
+#[test]
 fn spline_joints_and_a_closed_curves_seam_do_not_warn() {
     for (curve, a) in [
         ("intcurve-curve $-1 -1 $-1 forward { exactcur 0 nubs 1 open 3 0 2 1 1 2 2 0 0 0 100 0 0 100 100 0 } I I", [100.0, 0.0]),
