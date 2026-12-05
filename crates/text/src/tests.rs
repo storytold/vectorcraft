@@ -25,6 +25,7 @@ mod justify;
 mod kept_layouts;
 mod kerning_before;
 mod ligature_carets;
+mod path_effects;
 mod path_joins;
 mod recently_added;
 mod ruby;
