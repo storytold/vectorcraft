@@ -534,6 +534,7 @@ fn export_extensions_name_every_writable_format() {
             "tga",
             "psd",
             "cmx",
+            "pct",
             "dwg"
         ]
     );
@@ -572,6 +573,7 @@ fn formats_query_lists_readers_writers_and_options() {
             "tga",
             "psd",
             "cmx",
+            "pict",
             "dwg"
         ]
     );

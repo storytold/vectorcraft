@@ -575,8 +575,18 @@ pub const FORMATS: &[Format] = &[
     // `.cmx` exchange files with 32-bit coordinates, read and written by `craft-cdr`: a page for
     // each chosen artboard, with the art's fills and strokes in their colors.
     Format { id: "cmx", label: "CMX", extensions: &["cmx"], mime: "image/x-cmx", read: true, write: true, raster: false, options: cmx::OPTIONS },
-    // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images.
-    reader("pict", "PICT", &["pct", "pic", "pict"], "image/x-pict", false),
+    // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images,
+    // and written by `vectorcraft_metafile::export` as version 2 pictures (`.pct`).
+    Format {
+        id: "pict",
+        label: "PICT",
+        extensions: &["pct", "pic", "pict"],
+        mime: "image/x-pict",
+        read: true,
+        write: true,
+        raster: false,
+        options: metafile::OPTIONS,
+    },
     // Binary Computer Graphics Metafiles, read by `vectorcraft_metafile::import_cgm` into paths,
     // type and images. Behind the `cgm` feature until craft-libs#5410 merges.
     #[cfg(feature = "cgm")]
