@@ -53,7 +53,9 @@ pub(in crate::ai_editing) const SYMBOL_COUNT: &str = "symbols past 4,096 are lef
 pub(super) fn redrawn(n: &Node) -> bool {
     let rounded = |l: &vectorcraft_doc::LiveShape| match l {
         vectorcraft_doc::LiveShape::Rectangle { radii, .. } => radii.iter().any(|r| *r > 0.0),
-        vectorcraft_doc::LiveShape::Polygon { radii, .. } | vectorcraft_doc::LiveShape::Path { radii, .. } => radii.iter().any(|r| *r > 0.0),
+        vectorcraft_doc::LiveShape::Polygon { radii, .. }
+        | vectorcraft_doc::LiveShape::Star { radii, .. }
+        | vectorcraft_doc::LiveShape::Path { radii, .. } => radii.iter().any(|r| *r > 0.0),
         vectorcraft_doc::LiveShape::Ellipse { .. } | vectorcraft_doc::LiveShape::Line { .. } => false,
     };
     match &n.kind {

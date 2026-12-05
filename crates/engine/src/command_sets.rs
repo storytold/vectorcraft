@@ -4,8 +4,10 @@ use super::{NodeId, Value, cmd, find_command};
 /// Paste in Place, in Front and in Back paste onto it, Align to Artboard aligns to it, Distribute
 /// Objects and Distribute Spacing with Align to Artboard distribute objects across it, All on
 /// Active Artboard selects on it, and Edit Symbol from the Symbols panel centers the symbol's art
-/// on it. A `command.batch` given `artboard` passes it on to each of their steps that names none.
-pub const ON_ACTIVE_ARTBOARD: [&str; 10] = [
+/// on it, and Add Artboard Guides puts its guide around it. A `command.batch` given `artboard`
+/// passes it on to each of their steps that names none.
+pub const ON_ACTIVE_ARTBOARD: [&str; 11] = [
+    "addon.arrange.artboardGuides",
     "edit.copy",
     "edit.cut",
     "edit.pasteInPlace",
@@ -41,6 +43,7 @@ const REPLAY_ONLY: [(&str, &str); 39] = [
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
     ("file.new", "created"),
+    ("addon.arrange.artboardGuides", "artboard"),
     ("edit.newDocumentFromState", "created"),
     ("document.save", "modified"),
     ("file.saveAs", "modified"),

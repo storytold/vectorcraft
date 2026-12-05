@@ -131,6 +131,7 @@
 //! `await` (ECMA-262 2017 section 25.5, <https://262.ecma-international.org/8.0/#sec-async-function-objects>).
 //! An `await` suspends its function's frame until the value settles, and a promise job resumes it.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod ast;
 mod builtins;

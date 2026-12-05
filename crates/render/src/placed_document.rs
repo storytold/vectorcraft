@@ -49,9 +49,14 @@ const MAX_BYTES: usize = 4 * BUDGET;
 /// The smallest zoom step (device pixels per point).
 const MIN_STEP: f64 = 1.0 / 64.0;
 
-/// A bitmap's identity: the file shown (its key), the zoom step's bits, and whether images whose
-/// pixels can't be decoded are marked ([`crate::RenderOptions::mark_undecoded_images`]).
-type BitmapKey = (String, u64, bool);
+/// A bitmap's identity: the file shown (its key), the zoom step's bits, and how its images are
+/// drawn: whether images whose pixels can't be decoded are marked
+/// ([`crate::RenderOptions::mark_undecoded_images`]) and whether images are smoothed
+/// ([`crate::RenderOptions::smooth_images`]).
+type BitmapKey = (String, u64, Images);
+
+/// How a bitmap's images are drawn: (marked when undecoded, smoothed).
+type Images = (bool, bool);
 
 struct Bitmap {
     pm: Arc<Pixmap>,
@@ -160,14 +165,16 @@ pub(crate) fn scheduled(key: &str) -> usize {
 #[cfg(test)]
 pub(crate) fn mark_unkept(key: &str, step: f64) {
     for mark in [false, true] {
-        lock(&UNKEPT).insert((key.to_string(), step.to_bits(), mark));
+        for smooth in [false, true] {
+            lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, smooth)));
+        }
     }
 }
 
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point, made here and now.
 #[cfg(test)]
 pub(crate) fn bitmap(object: &PlacedDocument, blob: &ImageBlob, step: f64, mark_undecoded_images: bool) -> Option<Pixmap> {
-    make(&mut Renderer::new(), object, blob, step, mark_undecoded_images)
+    make(&mut Renderer::new(), object, blob, step, (mark_undecoded_images, true))
 }
 
 /// The zoom step for `scale` device pixels per point: the power of two at or above it.
@@ -184,9 +191,9 @@ impl Bitmaps {
         Some(b.pm.clone())
     }
 
-    /// The bitmap of another step of the same file, with the same marks on undecoded images, the
+    /// The bitmap of another step of the same file, with its images drawn the same way, the
     /// nearest to `step`.
-    fn nearest(&self, key: &str, step: f64, mark: bool) -> Option<(Arc<Pixmap>, f64)> {
+    fn nearest(&self, key: &str, step: f64, mark: Images) -> Option<(Arc<Pixmap>, f64)> {
         self.map
             .iter()
             .filter(|((k, _, m), _)| k == key && *m == mark)
@@ -368,11 +375,12 @@ pub(crate) fn enter_layer(n: &Node) -> Option<InMode> {
 /// Render `art` of a placed document's file (`doc`, its resources) into `w`×`h` transparent
 /// pixels through `view`, the placed documents inside it one level deeper.
 pub fn render_inside(r: &mut Renderer, doc: &vectorcraft_doc::Document, art: &Arc<Node>, w: u16, h: u16, view: Affine) -> Option<crate::Rendered> {
-    render_inside_marked(r, doc, art, w, h, view, false)
+    render_inside_marked(r, doc, art, w, h, view, (false, true))
 }
 
 /// [`render_inside`], drawing images whose pixels can't be decoded as crossed boxes when
-/// `mark_undecoded_images` is set ([`crate::RenderOptions::mark_undecoded_images`]).
+/// `mark_undecoded_images` is set ([`crate::RenderOptions::mark_undecoded_images`]), and images
+/// smoothed when `smooth_images` is set ([`crate::RenderOptions::smooth_images`]).
 fn render_inside_marked(
     r: &mut Renderer,
     doc: &vectorcraft_doc::Document,
@@ -380,18 +388,18 @@ fn render_inside_marked(
     w: u16,
     h: u16,
     view: Affine,
-    mark_undecoded_images: bool,
+    (mark_undecoded_images, smooth_images): Images,
 ) -> Option<crate::Rendered> {
     let _inside = Inside::enter();
-    let opts = crate::RenderOptions { mark_undecoded_images, ..Default::default() };
+    let opts = crate::RenderOptions { mark_undecoded_images, smooth_images, ..Default::default() };
     r.render_node_with(doc, art, w, h, view, &opts)
 }
 
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point of its box: from its
 /// preview when that is all there is and is fine enough, else from the file (read again when
 /// needed; the preview when it can't be). Images whose pixels can't be decoded are drawn as
-/// crossed boxes when `mark_undecoded_images` is set.
-fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, mark_undecoded_images: bool) -> Option<Pixmap> {
+/// crossed boxes when its first flag is set, and images are smoothed when its second is.
+fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, images: Images) -> Option<Pixmap> {
     let (w, h) = (pixels(object.width * step), pixels(object.height * step));
     let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
     let full = match blob.is_proxy() {
@@ -404,7 +412,7 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let f = e.frame;
     let (sx, sy) = (w as f64 / f.width(), h as f64 / f.height());
     let view = Affine::scale_non_uniform(sx, sy) * Affine::translate((-f.x0, -f.y0));
-    let img = render_inside_marked(r, &e.doc, &e.art, w, h, view, mark_undecoded_images)?;
+    let img = render_inside_marked(r, &e.doc, &e.art, w, h, view, images)?;
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
     Some(Pixmap::from_parts(data, w, h))
 }
@@ -514,7 +522,7 @@ fn run_here(job: Job) {
 /// does where no worker starts, inside `scope`.
 #[cfg(test)]
 pub(crate) fn make_here(object: &PlacedDocument, blob: ImageBlob, step: f64, scope: Scoped) {
-    let key = (object.key.clone(), step.to_bits(), false);
+    let key = (object.key.clone(), step.to_bits(), (false, true));
     lock(&PENDING).insert(key.clone());
     run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope) });
 }
@@ -608,7 +616,8 @@ impl Renderer {
             return false;
         }
         let Some(blob) = f.doc.images.get(&p.key).cloned() else { return true };
-        let key = (p.key.clone(), step.to_bits(), f.opts.mark_undecoded_images);
+        let images = (f.opts.mark_undecoded_images, f.opts.smooth_images);
+        let key = (p.key.clone(), step.to_bits(), images);
         // Not kept past [`MAX_BYTES`]: drawn exactly.
         if lock(&UNKEPT).contains(&key) {
             return false;
@@ -618,7 +627,7 @@ impl Renderer {
             // The clock when this frame first drew a placed document's bitmap.
             let keep = *self.placed_frame.get_or_insert(b.clock);
             let found = b.get(&key);
-            let nearest = if found.is_none() { b.nearest(&p.key, step, f.opts.mark_undecoded_images) } else { None };
+            let nearest = if found.is_none() { b.nearest(&p.key, step, images) } else { None };
             (found, nearest, keep)
         };
         let shown = match found {
@@ -629,14 +638,18 @@ impl Renderer {
                 schedule(Job { key, object: p.clone(), blob, step, keep, scope: SCOPE_CAPTURE.get().map(|capture| capture()) });
                 // Made here and now (no threads) or meanwhile another step's.
                 let mut b = lock(&BITMAPS);
-                b.get(&(p.key.clone(), step.to_bits(), f.opts.mark_undecoded_images)).or(nearest.map(|n| n.0))
+                b.get(&(p.key.clone(), step.to_bits(), images)).or(nearest.map(|n| n.0))
             }
         };
         let rect = Rect::new(0.0, 0.0, p.width, p.height);
         match shown {
             Some(pm) => {
                 let (sx, sy) = (p.width / pm.width().max(1) as f64, p.height / pm.height().max(1) as f64);
-                ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler: peniko::ImageSampler::default() });
+                // With image smoothing off a bitmap (or a saved preview standing in for the file)
+                // keeps hard pixel edges when it is scaled.
+                let quality = if f.opts.smooth_images { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
+                let sampler = peniko::ImageSampler { quality, ..Default::default() };
+                ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler });
                 ctx.set_transform(m);
                 ctx.set_paint_transform(Affine::scale_non_uniform(sx, sy));
                 ctx.fill_rect(&kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1));
@@ -675,7 +688,7 @@ mod tests {
         let mut b = Bitmaps::default();
         // 400 bytes each: a budget of 1,000 bytes and at most 2,000.
         let limits = (1000, 2000);
-        let key = |name: &str| (name.to_string(), 1f64.to_bits(), false);
+        let key = |name: &str| (name.to_string(), 1f64.to_bits(), (false, true));
         for name in ["a", "b", "c"] {
             assert!(b.insert(key(name), Pixmap::new(10, 10), 1.0, 0, limits));
         }
@@ -696,15 +709,16 @@ mod tests {
     }
 
     /// While a bitmap is made, another step's bitmap stands in only when it has the same marks on
-    /// undecoded images.
+    /// undecoded images and the same image smoothing.
     #[test]
     fn a_stand_in_bitmap_has_the_same_marks() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        assert!(b.insert(("a".into(), 1f64.to_bits(), false), Pixmap::new(10, 10), 1.0, 0, limits));
-        assert!(b.insert(("a".into(), 4f64.to_bits(), true), Pixmap::new(40, 40), 4.0, 0, limits));
-        assert_eq!(b.nearest("a", 2.0, false).map(|n| n.1), Some(1.0));
-        assert_eq!(b.nearest("a", 2.0, true).map(|n| n.1), Some(4.0));
-        assert!(b.nearest("b", 2.0, false).is_none());
+        assert!(b.insert(("a".into(), 1f64.to_bits(), (false, true)), Pixmap::new(10, 10), 1.0, 0, limits));
+        assert!(b.insert(("a".into(), 4f64.to_bits(), (true, true)), Pixmap::new(40, 40), 4.0, 0, limits));
+        assert_eq!(b.nearest("a", 2.0, (false, true)).map(|n| n.1), Some(1.0));
+        assert_eq!(b.nearest("a", 2.0, (true, true)).map(|n| n.1), Some(4.0));
+        assert!(b.nearest("b", 2.0, (false, true)).is_none());
+        assert!(b.nearest("a", 2.0, (false, false)).is_none(), "smoothed bitmaps don't stand in for hard-edged ones");
     }
 }
