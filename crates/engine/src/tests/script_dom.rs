@@ -4909,6 +4909,20 @@ fn a_stale_containers_list_throws_its_stale_error_for_any_index() {
     }
 }
 
+/// A stale `layers` or `artboards` collection's `index(n)` throws the stale error for every
+/// number, a negative or fractional one included, as the art collections do.
+#[test]
+fn stale_layers_and_artboards_throw_their_stale_error_for_any_index() {
+    let (mut s, ..) = doc();
+    run(&mut s, "#targetengine keep\nvar d = app.activeDocument, L = d.layers, A = d.artboards;").unwrap();
+    for list in ["L", "A"] {
+        for n in ["-1", "1.5", "0"] {
+            let e = failure(&mut s, &format!("#targetengine keep\n{list}.index({n});"));
+            assert!(e.contains("Stale document"), "{list}.index({n}): {e}");
+        }
+    }
+}
+
 /// `removeAll()` on a clip group releases its mask, so an object added to the group afterwards is
 /// not its clipping path; the run's one undo step puts everything back.
 #[test]
