@@ -1,7 +1,8 @@
 //! Entities to drawing items: their geometry in world coordinates (drawing units, y up) and the
 //! properties they take from their layer or block (resolved when the items become art).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use kurbo::{BezPath, PathEl};
 use vectorcraft_doc::Justify;
@@ -9,6 +10,7 @@ use vectorcraft_geom::{Affine, Point, Vec2};
 
 use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
 
+use super::acis;
 use super::curve::{self, Vertex};
 use super::reader::{aci_paper, point};
 
@@ -200,6 +202,8 @@ pub(crate) struct Converter {
     pub warnings: Vec<String>,
     /// Array insert copies made so far, against [`MAX_TOTAL_CELLS`].
     cells: i64,
+    /// The binary solid-modeler data of regions, by handle (DXF 2013 and later).
+    regions: Rc<HashMap<u64, Vec<u8>>>,
 }
 
 const PATTERN_HATCH: &str = "pattern hatches come in as their boundaries";
@@ -212,8 +216,16 @@ const FLAT_IMAGES: &str = "images with no width or height are left out";
 const IMAGE_ADJUSTMENTS: &str = "the brightness, contrast and fade of images are left out";
 const OPAQUE_IMAGES: &str = "images set to show opaque keep their file's transparency";
 const INVERTED_CLIPS: &str = "inverted image clips are left out: those images show whole";
+const REGION_CURVES: &str = "region edges of some curve types come in as straight lines";
+const REGION_BROKEN: &str = "regions whose outlines break off are closed with straight lines";
+const REGION_AMBIGUOUS: &str = "region edges on curves that cross themselves may come in along the wrong part of the curve";
 
 impl Converter {
+    /// A converter reading regions' binary data from `regions`.
+    pub fn new(regions: Rc<HashMap<u64, Vec<u8>>>) -> Self {
+        Self { regions, ..Self::default() }
+    }
+
     fn warn(&mut self, w: &str) {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
@@ -288,6 +300,7 @@ impl Converter {
             // Group 70 without its Show Image bit: a hidden image (an IMAGE without group 70 shows).
             model::EntityKind::Image(_) if g.i(70).is_some_and(|flags| flags & 1 == 0) => None,
             model::EntityKind::Image(im) => self.image(im, g.i(70).is_some()),
+            _ if e.kind == "REGION" => self.region(e),
             _ => None,
         }
     }
@@ -434,6 +447,41 @@ impl Converter {
             }
         }
         out
+    }
+
+    /// A region as a filled path: its solid-modeler data as text in groups 1 (a line each) and 3
+    /// (the rest of a long line), or, from DXF 2013 on, binary data kept by handle.
+    fn region(&mut self, e: &EntityRecord<'_>) -> Option<Geom> {
+        let g = e.groups();
+        let own = g.subclass("AcDbModelerGeometry");
+        let tags = if own.0.is_empty() { g.0 } else { own.0 };
+        let mut text = String::new();
+        for t in tags {
+            match t.code {
+                1 => {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(t.str_ref().unwrap_or_default());
+                }
+                3 => text.push_str(t.str_ref().unwrap_or_default()),
+                _ => {}
+            }
+            if text.len() > acis::MAX_BYTES {
+                return None;
+            }
+        }
+        let outline = if text.trim().is_empty() { acis::from_binary(self.regions.get(&e.record().handle()?)?) } else { acis::from_text(&text) }?;
+        if outline.approximated {
+            self.warn(REGION_CURVES);
+        }
+        if outline.broken {
+            self.warn(REGION_BROKEN);
+        }
+        if outline.ambiguous {
+            self.warn(REGION_AMBIGUOUS);
+        }
+        Some(Geom::Path { bp: outline.path, fill: true, width: 0.0 })
     }
 
     fn hatch(&mut self, h: &model::Hatch, ocs: Affine) -> Option<Geom> {
@@ -681,7 +729,7 @@ fn boundary(path: &HatchPath) -> Option<BezPath> {
 }
 
 /// `seg` continuing `bp`: joined by a line when it starts elsewhere.
-fn append(bp: &mut BezPath, seg: &BezPath) {
+pub(super) fn append(bp: &mut BezPath, seg: &BezPath) {
     for el in seg.elements() {
         match *el {
             PathEl::MoveTo(p) => {

@@ -190,9 +190,16 @@ struct Plan {
 }
 
 fn plan(app: &VectorcraftApp) -> Plan {
+    let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    plan_of(app, &selection)
+}
+
+/// The plan of a change to the objects `ids` of the active document, with the current selection
+/// as its selection; ids no longer in the document are left out.
+fn plan_of(app: &VectorcraftApp, ids: &[u64]) -> Plan {
     let Some(st) = app.session.active() else { return Plan { selection: vec![], targets: vec![] } };
     let selection: Vec<u64> = st.selection.objects.iter().map(|id| id.0).collect();
-    let found: Vec<(u64, Target)> = st.selection.objects.iter().filter_map(|id| Some((id.0, find(st.doc.node(*id)?)?))).collect();
+    let found: Vec<(u64, Target)> = ids.iter().filter_map(|id| Some((*id, find(st.doc.node(NodeId(*id))?)?))).collect();
     let lights = |t: &Target| vectorcraft_effects::merged_params(&t.effect, &t.params).get("lights").cloned();
     let first = found.first().map(|(_, t)| lights(t));
     let targets = found
@@ -203,6 +210,20 @@ fn plan(app: &VectorcraftApp) -> Plan {
         })
         .collect();
     Plan { selection, targets }
+}
+
+/// Commits the settings `changed` to the 3D effects of the objects `ids` as one undo step.
+/// An active edit is left in progress and returns an error; ids no longer in the document are left out.
+pub(crate) fn send_to(app: &mut VectorcraftApp, changed: Map<String, Value>, ids: &[u64]) -> Result<(), String> {
+    if app.session.in_interaction() {
+        return Err(tl!("Finish the active edit first.").to_owned());
+    }
+    let steps = settings_steps(&plan_of(app, ids), &changed);
+    match steps.as_slice() {
+        [] => Ok(()),
+        [step] => app.run("effect.setParams", step["params"].clone()).map(|_| ()),
+        _ => app.run("command.batch", json!({"label": LABEL, "commands": steps})).map(|_| ()),
+    }
 }
 
 /// Sends the settings `changed` to the 3D effect of each selected object (only the settings its
@@ -227,8 +248,20 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
     let held = app.three_d.plan.take().unwrap_or_else(|| plan(app));
     let mut pending = std::mem::take(&mut app.three_d.pending);
     pending.extend(changed);
-    let steps: Vec<Value> = held
-        .targets
+    let steps = settings_steps(&held, &pending);
+    match steps.as_slice() {
+        [] => {}
+        [step] => live_run(app, LABEL, "effect.setParams", step["params"].clone(), phase),
+        _ => live_run(app, LABEL, "command.batch", json!({"label": LABEL, "commands": steps}), phase),
+    }
+    if dragging {
+        app.three_d.pending = pending;
+        app.three_d.plan = Some(held);
+    }
+}
+
+fn settings_steps(held: &Plan, pending: &Map<String, Value>) -> Vec<Value> {
+    held.targets
         .iter()
         .filter_map(|(id, t, same_lights)| {
             let takes = vectorcraft_effects::default_params(&t.effect).unwrap_or(Value::Null);
@@ -262,16 +295,7 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
             (!params.is_empty())
                 .then(|| json!({"command": "effect.setParams", "params": {"ids": [id], "index": t.index, "item": t.item, "params": params}}))
         })
-        .collect();
-    match steps.as_slice() {
-        [] => {}
-        [step] => live_run(app, LABEL, "effect.setParams", step["params"].clone(), phase),
-        _ => live_run(app, LABEL, "command.batch", json!({"label": LABEL, "commands": steps}), phase),
-    }
-    if dragging {
-        app.three_d.pending = pending;
-        app.three_d.plan = Some(held);
-    }
+        .collect()
 }
 
 /// Applies the edits of one pass of the panel's rows: `Begin` takes the plan and the settings as
@@ -606,19 +630,32 @@ pub(crate) fn set_render(app: &mut VectorcraftApp, mode: &str, quality: Option<&
 
 /// Shows the first rendered fallback warning for selected objects whose effects take render settings.
 pub(crate) fn show_rendered_warning(app: &mut VectorcraftApp) {
-    if let Some(st) = app.session.active()
-        && let Some(message) = st
-            .selection
-            .objects
-            .iter()
-            .filter_map(|id| st.doc.node(*id))
-            .filter(|n| {
-                find(n).is_some_and(|t| vectorcraft_effects::default_params(&t.effect).is_some_and(|p| p.get(vectorcraft_effects::RENDER).is_some()))
-            })
-            .find_map(|n| vectorcraft_effects::rendered_warning(&st.doc, n))
-    {
+    let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    show_rendered_warning_of(app, &selection);
+}
+
+/// Shows the first rendered fallback warning for the objects `ids` whose effects take render settings.
+pub(crate) fn show_rendered_warning_of(app: &mut VectorcraftApp, ids: &[u64]) {
+    if let Some(message) = rendered_warning_of(app, ids) {
         app.ui.status = message;
     }
+}
+
+/// The first rendered fallback warning for the objects `ids` whose effects take render settings.
+pub(crate) fn rendered_warning_of(app: &VectorcraftApp, ids: &[u64]) -> Option<String> {
+    rendered_warnings(app, ids).next()
+}
+
+/// The rendered fallback warnings for the objects `ids` whose effects take render settings, in
+/// their order, each checked only when it is asked for.
+pub(crate) fn rendered_warnings<'a>(app: &'a VectorcraftApp, ids: &'a [u64]) -> impl Iterator<Item = String> + 'a {
+    let st = app.session.active();
+    ids.iter()
+        .filter_map(move |id| Some((st?, st?.doc.node(NodeId(*id))?)))
+        .filter(|(_, n)| {
+            find(n).is_some_and(|t| vectorcraft_effects::default_params(&t.effect).is_some_and(|p| p.get(vectorcraft_effects::RENDER).is_some()))
+        })
+        .filter_map(|(st, n)| vectorcraft_effects::rendered_warning(&st.doc, n))
 }
 
 /// Runs what a click in the Materials page's Graphics asked for: maps the graphic onto the selected
