@@ -161,7 +161,9 @@ impl Renderer {
             _ => full,
         };
         let (x0, y0) = (region.x0.floor(), region.y0.floor());
-        let (rw, rh) = ((region.x1 - x0).max(1.0), (region.y1 - y0).max(1.0));
+        // Sizes rounded to 2^-20 device pixels keep raster dimensions and filter scales stable across whole-pixel pans.
+        let size = |v: f64| v.trunc() + (v.fract() * 1_048_576.0).round() / 1_048_576.0;
+        let (rw, rh) = (size((region.x1 - x0).max(1.0)), size((region.y1 - y0).max(1.0)));
         // (vello_cpu panics drawing near `u16::MAX` pixels a side.)
         let side = f64::from(crate::MAX_RASTER_SIDE);
         let k = (PIXEL_BUDGET / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);

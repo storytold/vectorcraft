@@ -2043,6 +2043,79 @@ fn a_pan_by_part_of_a_pixel_filters_a_width_capped_whole_object_raster_again() {
     }
 }
 
+/// The canvas centers its view on a document point and pans by moving that point by the pan's
+/// device pixels over the scale. At 9600% and 5000% each whole-pixel pan keeps the raster's scale
+/// and size bit-identical to a fresh render's and draws the kept raster.
+#[test]
+fn pans_of_a_centered_view_draw_the_whole_object_raster_again() {
+    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |scale: f64, c: Point| Affine::translate((640.0, 400.0)) * Affine::scale(scale) * Affine::translate((-c.x, -c.y));
+    for (scale, c) in [(96.0, Point::new(295.3, 175.7)), (96.0, Point::new(291.137, 171.913)), (50.0, Point::new(291.137, 171.913))] {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view(scale, c), &opts);
+        let kept = r.pixel_fx.values().next().unwrap();
+        assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+        let image = kept.image.clone();
+        let mut at = c;
+        for i in 1..=4 {
+            at.x -= 40.0 / scale;
+            let pixels = r.render(&d, 1280, 800, view(scale, at), &opts).pixels;
+            assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "pan {i} of 40 px at scale {scale} from {c:?} draws the kept raster");
+            let mut fresh = Renderer::new();
+            assert!(pixels == fresh.render(&d, 1280, 800, view(scale, at), &opts).pixels, "pan {i} at scale {scale} from {c:?}");
+            let made = fresh.pixel_fx.values().next().unwrap();
+            let kept = r.pixel_fx.values().next().unwrap();
+            assert_eq!(kept.k.to_bits(), made.k.to_bits(), "pan {i} at scale {scale} from {c:?}");
+            assert_eq!((kept.image.width(), kept.image.height()), (made.image.width(), made.image.height()));
+        }
+    }
+}
+
+/// A whole-object raster kept for pans draws again only while its scale, its size, and the zoom,
+/// rotation and whole-pixel pan of the output it was made for match the frame's.
+#[test]
+fn a_whole_object_raster_draws_after_a_pan_only_as_made_for_this_output_scale_and_size() {
+    use super::linear_key;
+    let d = doc_with(Rect::new(100.0, 100.0, 2100.0, 101.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |dy: f64| Affine::translate((640.0, 400.0 + dy)) * Affine::scale(64.0) * Affine::translate((-1100.0, -100.5));
+    type Change = fn(&mut super::PixelEntry);
+    let changes: [(&str, Change); 6] = [
+        ("the same output scale and size", |_| {}),
+        ("an output at another zoom", |e| {
+            if let Some(pan) = &mut e.pan {
+                pan.2 = linear_key(Affine::scale(2.0) * Affine::scale(64.0));
+            }
+        }),
+        ("an output panned by part of a pixel", |e| {
+            if let Some(pan) = &mut e.pan {
+                pan.1.y += 0.5;
+            }
+        }),
+        ("a scale off by a small relative amount", |e| e.k *= 1.0 + 1e-6),
+        ("another width", |e| {
+            e.image = Arc::new(vello_cpu::Pixmap::new(e.image.width() + 1, e.image.height()));
+        }),
+        ("another height", |e| {
+            e.image = Arc::new(vello_cpu::Pixmap::new(e.image.width(), e.image.height() + 1));
+        }),
+    ];
+    for (case, (what, change)) in changes.into_iter().enumerate() {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+        let e = r.pixel_fx.values_mut().next().unwrap();
+        assert!(e.k < 1.0 && e.pan.is_some(), "a raster of the whole object kept for pans");
+        assert_eq!(u32::from(e.image.width()), crate::MAX_RASTER_SIDE, "the raster is as wide as a raster can be");
+        change(e);
+        let image = e.image.clone();
+        let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+        let reused = r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image));
+        assert_eq!(reused, case == 0, "reuse after a pan, for {what}");
+        assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "after a pan, for {what}");
+    }
+}
+
 /// A width-capped whole-object raster draws after a whole-pixel pan, but filters again when the
 /// pan differs from whole pixels by more than floating-point rounding.
 #[test]

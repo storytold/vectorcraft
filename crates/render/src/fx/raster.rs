@@ -106,7 +106,8 @@ pub(crate) struct PixelEntry {
     /// pans of the view and output it was made through, and the output's linear coefficients: it
     /// draws when both grids pan by whole pixels ([`panned_exactly_whole`]), the output's linear
     /// coefficients stay the same, its rounded origin matches a fresh render's floored origin,
-    /// and its scale and size match a fresh render's. `None` for other rasters.
+    /// its scale is bit-identical to a fresh render's, and its size matches a fresh render's.
+    /// `None` for other rasters.
     pub(super) pan: Option<(Vec2, Vec2, [u64; 4])>,
     /// For such a raster, its pixels resampled to the device pixels of the last frame that drew it,
     /// the view and rect they were made for, and their top-left against the anchor's view position:
