@@ -11745,7 +11745,9 @@ artboard size fields while the tool is in use.
 `artboard.setProps {artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…], scaleArt?, moveArt?, …}` sets several
 artboards in one undo step, each with its own fields; the other params apply to all of them. The art that moves or
 scales with each artboard is the art inside it before any of them changes, and an object inside several of them goes
-with the first one listed that moves or scales its art. An empty list and a list that names an artboard twice are
+with the first one listed that moves or scales its art. An artboard whose new `x` or `y` at the same size moves its art (`moveArt`) takes its own
+screen print marks group wherever it lies, and leaves another artboard's group lying on it to that artboard
+([Create Screen Print Marks](#create-screen-print-marks)). An empty list and a list that names an artboard twice are
 refused.
 
 With several artboards selected with the Artboard tool, the desktop app gives a new size to each of them in one such
@@ -18525,12 +18527,14 @@ The marks of each artboard are one group, on the top-level marks layer the comma
 the layer's data and not by its name. The command makes that layer, named "Screen Print Marks", at the bottom of the
 stack, locked, when the document has none. Another layer with that name is not used, and the marks layer keeps its
 role when renamed. A marks layer moved, unlocked or hidden stays as it is.
-`artboard` is an artboard's index (default: the active artboard) and `allArtboards: true` marks every artboard;
+`artboard` is an artboard's index (default: the active artboard; the journal records it as `activeArtboard` for a replay, and recorded actions leave it
+out) and `allArtboards: true` marks every artboard;
 giving both is an error. Running the command again replaces that artboard's group and leaves the other artboards'
 groups alone. A group copied with an artboard duplicated, Alt-dragged or pasted in the same document belongs to the copy.
 Another artboard's group lying on an artboard that is duplicated, Alt-dragged, copied or cut goes with its own artboard:
-it is copied with that artboard when that one is copied too, and otherwise stays where it is. A group whose artboard was
-deleted is copied like other art. With art enabled, moves and cuts also take marks by their recorded owner, even when
+it is copied with that artboard when that one is copied too, and otherwise stays where it is. Deleting an artboard makes its group ordinary art on the marks layer, so a new artboard never takes it over;
+it is copied like other art. With art enabled, moves (`artboard.move`, and `artboard.setProps` with `moveArt` and a
+new `x` or `y` at the same size) and cuts also take marks by their recorded owner (marks lying on another locked artboard stay, as other art does), even when
 the marks lie outside every artboard, subject to `lockedAndHidden`. When the marks layer was
 deleted, or the document pasted into has none, pasting an artboard with its marks makes a new marks layer named "Screen Print Marks" at the top level, and the command uses that layer. Marks
 outside the artboard (a negative `inset`) appear in an export or a print clipped to the artboard only as far as its

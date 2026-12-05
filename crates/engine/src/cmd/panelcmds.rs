@@ -310,7 +310,12 @@ pub(crate) fn artboard_art(s: &Session, i: usize, art: bool, all: bool, moving: 
 /// own artboard's entry: another artboard's group lying on one of them goes with its own artboard
 /// when that one is among `arts`, and is left out when it is not. Only the groups on the marks
 /// layer count; a group whose artboard was deleted stays where it is.
-pub(crate) fn marks_with_owners(d: &vectorcraft_doc::Document, arts: Vec<(usize, Vec<NodeId>)>) -> Vec<(usize, Vec<NodeId>)> {
+/// `held(i, id)` says group `id` stays put for artboard `i`.
+pub(crate) fn marks_with_owners(
+    d: &vectorcraft_doc::Document,
+    arts: Vec<(usize, Vec<NodeId>)>,
+    held: impl Fn(usize, NodeId) -> bool,
+) -> Vec<(usize, Vec<NodeId>)> {
     let owners = super::addons::screen_marks_owners(d);
     if owners.is_empty() {
         return arts;
@@ -335,7 +340,9 @@ pub(crate) fn marks_with_owners(d: &vectorcraft_doc::Document, arts: Vec<(usize,
         })
         .collect();
     for (o, id) in moved {
-        if let Some((_, art)) = arts.iter_mut().find(|(i, _)| board(*i) == Some(o)) {
+        if let Some((i, art)) = arts.iter_mut().find(|(i, _)| board(*i) == Some(o))
+            && !held(*i, id)
+        {
             art.push(id);
         }
     }
@@ -353,16 +360,20 @@ pub(crate) fn artboards_art(s: &Session, indices: &[usize], art: bool, all: bool
         arts.push((i, art));
     }
     let d = &s.doc()?.doc;
+    // A move or a cut leaves a group lying on an artboard locked other than its own, as it leaves
+    // other art there, unless locked and hidden art goes too.
+    let held = |i: usize, id: NodeId| moving && !all && d.node(id).is_some_and(|n| d.locked_artboards_except(i).holds(n));
     if art {
         for (id, o) in super::addons::screen_marks_copied(d, all) {
-            if let Some((_, own)) = arts.iter_mut().find(|(i, _)| d.artboards.get(*i).is_some_and(|a| a.id == o))
+            if let Some((i, own)) = arts.iter_mut().find(|(i, _)| d.artboards.get(*i).is_some_and(|a| a.id == o))
+                && !held(*i, id)
                 && seen.insert(id)
             {
                 own.push(id);
             }
         }
     }
-    Ok(marks_with_owners(d, arts))
+    Ok(marks_with_owners(d, arts, held))
 }
 
 /// How far a copy of `rect` moves to sit right of the last artboard (Duplicate Artboards, Paste).

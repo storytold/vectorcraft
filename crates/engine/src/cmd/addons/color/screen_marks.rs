@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Create Screen Print Marks",
         ["Object", "Plug-ins", "Color Effects"],
         None,
-        "{positions?: [topLeft|top|topRight|left|right|bottomLeft|bottom|bottomRight…] (each at most once; default: [top, bottom, left, right]; [] draws no targets), size?: target width in pt 4..1000 (36), weight?: stroke weight in pt 0.1..20 (1), inset?: pt from the artboard's edge to the target's outer edge -1000..1000 (18; below 0 the targets sit outside the artboard), ink?: \"[Registration]\" (default) or a spot swatch's name (the targets and the file line), inks?: false (a line naming the document's spot inks, each name in its own ink; tints and [Registration] left out), info?: false (a line with the file name, or the title of a document never saved, and the date and time in UTC), time?: Unix seconds (default: now; null, or no clock as on the web: no date), textSize?: pt 4..72 (9), textPlace?: \"top\"|\"bottom\" (default), textAlign?: \"left\" (default)|\"right\" (the lines start past a target ticked in that corner, and move in past the top or bottom target they would cross; they stay where they are when moving would cross another target or leave the artboard), artboard?: index (default: the active artboard), allArtboards?: false; null is refused except for time} draw registration targets (a circle half the target's width with a cross through it, stroked) inside each artboard, and the lines asked for, as one group per artboard on the layer \"Screen Print Marks\", which is made locked at the bottom of the stack when there is none; running it again replaces that artboard's group. Another artboard's group lying on a copied artboard goes with its own artboard. One undo step, none when the marks come out the same; the selection is kept → {changed, layer, ids: [group id…], inks: [spot ink name…]}",
+        "{positions?: [topLeft|top|topRight|left|right|bottomLeft|bottom|bottomRight…] (each at most once; default: [top, bottom, left, right]; [] draws no targets), size?: target width in pt 4..1000 (36), weight?: stroke weight in pt 0.1..20 (1), inset?: pt from the artboard's edge to the target's outer edge -1000..1000 (18; below 0 the targets sit outside the artboard), ink?: \"[Registration]\" (default) or a spot swatch's name (the targets and the file line), inks?: false (a line naming the document's spot inks, each name in its own ink; tints and [Registration] left out), info?: false (a line with the file name, or the title of a document never saved, and the date and time in UTC), time?: Unix seconds (default: now; null, or no clock as on the web: no date), textSize?: pt 4..72 (9), textPlace?: \"top\"|\"bottom\" (default), textAlign?: \"left\" (default)|\"right\" (the lines start past a target ticked in that corner, and move in past the top or bottom target they would cross; they stay where they are when moving would cross another target or leave the artboard), artboard?: index (default: the active artboard), activeArtboard?: index (the active artboard the journal records for a replay; used when artboard is left out; omitted from recorded actions), allArtboards?: false; null is refused except for time} draw registration targets (a circle half the target's width with a cross through it, stroked) inside each artboard, and the lines asked for, as one group per artboard on the layer \"Screen Print Marks\", which is made locked at the bottom of the stack when there is none; running it again replaces that artboard's group. Another artboard's group lying on a copied artboard goes with its own artboard. One undo step, none when the marks come out the same; the selection is kept → {changed, layer, ids: [group id…], inks: [spot ink name…]}",
         has_doc,
         screen_marks
     )]
@@ -307,6 +307,25 @@ pub(crate) fn retag(n: &mut Node, from: u32, to: u32) -> bool {
     true
 }
 
+/// Make the marks groups of the deleted artboards with ids `gone` ordinary art: a file opened
+/// again can give a new artboard one of those ids, and its marks are drawn afresh.
+pub(crate) fn release(d: &mut Document, gone: &std::collections::HashSet<u32>) {
+    // Groups moved off the marks layer keep their tag and count too.
+    let mut groups: Vec<NodeId> = vec![];
+    for l in &d.layers {
+        l.walk(&mut |n: &Node| {
+            if owner(n).is_some_and(|o| gone.contains(&o)) {
+                groups.push(n.id);
+            }
+        });
+    }
+    for id in groups {
+        if let Some(n) = d.node_mut(id) {
+            n.edit_attrs(|a| a.data.retain(|(k, _)| k != KEY));
+        }
+    }
+}
+
 /// Make top-level layer `layer`, which a paste made for a marks group it copied with an artboard,
 /// the marks layer, when the document has none.
 pub(crate) fn adopt_layer(d: &mut Document, layer: NodeId) {
@@ -352,6 +371,22 @@ fn screen_marks(s: &mut Session, p: &Value) -> Result<Value> {
     if all && artboard.is_some() {
         return Err(bad(C, "give `artboard` or `allArtboards`, not both"));
     }
+    // The active artboard, noted in the journal (`activeArtboard`) so a replay marks the same one;
+    // recorded actions leave it out and use the active artboard when played.
+    let recorded = index_opt(p, "activeArtboard", C)?;
+    let artboard = match artboard {
+        None if !all => {
+            let i = match recorded {
+                Some(i) => Some(i),
+                None => active_artboard(s.doc()?),
+            };
+            if let Some(i) = i {
+                s.note_journal("activeArtboard", json!(i));
+            }
+            i
+        }
+        given => given,
+    };
     let st = s.doc()?;
     let doc = &st.doc;
     if doc.artboards.is_empty() {
@@ -360,10 +395,7 @@ fn screen_marks(s: &mut Session, p: &Value) -> Result<Value> {
     let boards: Vec<(Rect, u32)> = if all {
         doc.artboards.iter().map(|a| (a.rect, a.id)).collect()
     } else {
-        let i = match artboard {
-            Some(i) => i,
-            None => active_artboard(st).unwrap_or(0),
-        };
+        let i = artboard.unwrap_or(0);
         let a = doc.artboards.get(i).ok_or_else(|| bad(C, format!("there is no artboard {i}")))?;
         vec![(a.rect, a.id)]
     };

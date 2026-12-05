@@ -812,3 +812,122 @@ fn bad_params_are_refused_and_leave_the_document_unchanged() {
     assert_eq!(r["inks"], json!([]));
     assert!(lines(&node(&s, r["ids"][0].as_u64().unwrap())).is_empty());
 }
+
+#[test]
+fn marks_of_a_deleted_artboard_belong_to_no_artboard_that_later_takes_its_id() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 600, "height": 400})).unwrap();
+    let r = run(&mut s, json!({"artboard": 1, "positions": ["right"]}));
+    let gone = s.doc().unwrap().doc.artboards[1].id;
+    s.execute("artboard.delete", &json!({"indices": [1]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).is_some(), "the marks stay as art");
+    // A reopened file does not remember the deleted id, so a new artboard can take it.
+    assert!(!super::managed_owners(&s.doc().unwrap().doc).values().any(|o| *o == gone), "no marks group names the deleted artboard");
+}
+
+#[test]
+fn marks_moved_off_the_marks_layer_forget_their_deleted_artboard() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 600, "height": 400})).unwrap();
+    let r = run(&mut s, json!({"artboard": 1, "positions": ["right"]}));
+    s.execute("layer.setProps", &json!({"id": r["layer"], "locked": false})).unwrap();
+    let other = s.doc().unwrap().doc.layers[1].id.0;
+    s.execute("layer.move", &json!({"ids": [r["ids"][0]], "target": other})).unwrap();
+    s.execute("artboard.delete", &json!({"indices": [1]})).unwrap();
+    assert_eq!(super::owner(&node(&s, r["ids"][0].as_u64().unwrap())), None);
+}
+
+#[test]
+fn moving_an_artboard_leaves_its_marks_lying_on_another_locked_artboard() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 600, "height": 400})).unwrap();
+    let r = run(&mut s, json!({"artboard": 0, "positions": ["right"], "inset": -200}));
+    let own = node(&s, r["ids"][0].as_u64().unwrap());
+    s.execute("layer.setProps", &json!({"id": r["layer"], "locked": false})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    s.execute("artboard.move", &json!({"index": 0, "dy": 500, "moveArt": true, "lockedAndHidden": false})).unwrap();
+    assert!(node(&s, own.id.0) == own, "Move Artboard leaves them on the locked artboard");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "y": 500, "moveArt": true, "lockedAndHidden": false})).unwrap();
+    assert!(node(&s, own.id.0) == own, "a new position leaves them on the locked artboard");
+}
+
+#[test]
+fn an_artboard_scaled_in_the_same_call_leaves_a_moving_artboards_marks_to_it() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 600, "height": 400})).unwrap();
+    let r = run(&mut s, json!({"artboard": 0, "positions": ["right"], "inset": -200}));
+    let start = bounds(&node(&s, r["ids"][0].as_u64().unwrap()));
+    let edits = json!([{"index": 1, "width": 1200}, {"index": 0, "y": 500}]);
+    s.execute("artboard.setProps", &json!({"artboards": edits, "scaleArt": true, "moveArt": true, "lockedAndHidden": true})).unwrap();
+    let moved = bounds(&node(&s, r["ids"][0].as_u64().unwrap()));
+    assert_eq!((moved.x0, moved.y0, moved.width()), (start.x0, start.y0 + 500.0, start.width()), "the marks move with their own artboard, unscaled");
+}
+
+#[test]
+fn marks_on_an_artboard_unlocked_in_the_same_call_stay_when_their_own_artboard_moves() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 600, "height": 400})).unwrap();
+    let r = run(&mut s, json!({"artboard": 0, "positions": ["right"], "inset": -200}));
+    let own = node(&s, r["ids"][0].as_u64().unwrap());
+    s.execute("layer.setProps", &json!({"id": r["layer"], "locked": false})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    let edits = json!([{"index": 0, "y": 500}, {"index": 1, "locked": false, "y": 500}]);
+    s.execute("artboard.setProps", &json!({"artboards": edits, "moveArt": true, "lockedAndHidden": false})).unwrap();
+    assert!(node(&s, own.id.0) == own, "the marks lay on a locked artboard when the call began");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let edits = json!([{"index": 0, "y": 500}, {"index": 1, "locked": false, "width": 1200}]);
+    s.execute("artboard.setProps", &json!({"artboards": edits, "scaleArt": true, "moveArt": true, "lockedAndHidden": false})).unwrap();
+    assert!(node(&s, own.id.0) == own, "the artboard scaled in the same call leaves them too");
+}
+
+#[test]
+fn a_marks_group_of_a_missing_artboard_goes_with_the_first_listed_artboard() {
+    let mut s = session();
+    for _ in 0..2 {
+        s.execute("artboard.new", &json!({"x": 0, "y": 0, "width": 600, "height": 400})).unwrap();
+    }
+    let r = run(&mut s, json!({"artboard": 2, "positions": ["top"]}));
+    // A file saved before deleting an artboard cleared its marks' tag.
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards.remove(2);
+    let start = bounds(&node(&s, r["ids"][0].as_u64().unwrap()));
+    let edits = json!([{"index": 0, "width": 1200}, {"index": 1, "y": 500}]);
+    s.execute("artboard.setProps", &json!({"artboards": edits, "scaleArt": true, "moveArt": true, "lockedAndHidden": true})).unwrap();
+    let now = bounds(&node(&s, r["ids"][0].as_u64().unwrap()));
+    assert!(close(now.width(), start.width() * 2.0), "it scales with the first artboard listed");
+}
+
+#[test]
+fn moving_an_artboard_by_its_position_takes_its_own_marks_and_leaves_others() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 600, "height": 400})).unwrap();
+    let own = run(&mut s, json!({"artboard": 0, "positions": ["top"], "inset": -200}))["ids"][0].as_u64().unwrap();
+    let foreign = run(&mut s, json!({"artboard": 1, "positions": ["left"], "inset": -200}))["ids"][0].as_u64().unwrap();
+    let (own, foreign) = (node(&s, own), node(&s, foreign));
+    s.execute("artboard.setProps", &json!({"index": 0, "y": 500, "moveArt": true, "lockedAndHidden": true})).unwrap();
+    let start = bounds(&own);
+    let moved = bounds(&node(&s, own.id.0));
+    assert_eq!((moved.x0, moved.y0), (start.x0, start.y0 + 500.0), "the marks lying above the artboard move with it");
+    assert!(node(&s, foreign.id.0) == foreign, "another artboard's marks lying on it stay");
+}
+
+#[test]
+fn marks_drawn_on_the_active_artboard_record_it_for_a_replay() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 600, "height": 400})).unwrap();
+    let second = s.doc().unwrap().doc.artboards[1].id;
+    s.doc_mut().unwrap().active_artboard = Some(second);
+    let start = s.journal.len();
+    run(&mut s, json!({"positions": ["right"]}));
+    let (cmd, recorded) = s.journal.last().unwrap().clone();
+    assert_eq!(cmd, COMMAND);
+    assert_eq!(recorded["activeArtboard"], json!(1), "the journal names the artboard the marks went on");
+    // A replay on another active artboard marks the recorded one.
+    let first = s.doc().unwrap().doc.artboards[0].id;
+    s.doc_mut().unwrap().active_artboard = Some(first);
+    let replayed = run(&mut s, recorded);
+    assert_eq!(replayed["changed"], json!(false), "the second artboard's marks are drawn again the same");
+    // A recorded action leaves it out and marks the artboard active when it plays.
+    let action = s.journal_for_action(start);
+    assert!(action.iter().all(|(_, p)| p.get("activeArtboard").is_none()));
+}
