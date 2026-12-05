@@ -7387,6 +7387,11 @@ limits, so art too complex for the shaded surface does not refuse the wireframe.
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"render":{"mode":"rendered","quality":"high","background":"white"}}}}}
 ```
 
+The 3D and Materials panel's Render Settings › Raster Settings dialog sets resolution and background on the objects
+selected when the dialog opened. OK applies the changes in one undo step and records nothing when nothing changes.
+OK keeps the dialog open with the reason while its document is not active, after it was reverted or had an Undo
+or Redo, if one of those objects was changed, deleted, locked or hidden, or while another edit is in progress.
+
 ## 3D material
 
 Revolve, Extrude & Bevel, Inflate and Rotate take `material`, an object with `roughness` (0..1, default 1) and
