@@ -77,8 +77,8 @@ fn samples_show_the_text_in_the_family_or_a_generic_sample() {
 
 /// A face with no hinting instructions draws a sample in a context the app has adopted, as the font list and the
 /// font picker draw each family's sample in its own face (a document face of the context): a Hebrew letter that is a
-/// bar 20 by 700 thousandths of an em, whose blue zones the automatic hinter of skrifa 0.44 never finishes measuring.
-/// The face is served to the fixture's context only, so the font database other tests read does not change. The
+/// bar 20 by 700 thousandths of an em. The context hints text in both themes, so the sample goes through skrifa's
+/// automatic hinter, whose blue-zone search for such a letter ends with the pinned skrifa. The face is served to the fixture's context only, so the font database other tests read does not change. The
 /// sample is one rasterized glyph from that face. It is drawn on a thread of its own, and the test fails when it has
 /// not ended after 300 s.
 #[test]
@@ -145,9 +145,9 @@ fn a_face_without_hinting_instructions_draws_its_sample() {
     let (texts, [hinting, light_hinting, dark_hinting], fixture_has_glyph, nonempty_glyph) =
         rx.recv_timeout(std::time::Duration::from_secs(300)).unwrap_or_else(|e| panic!("drawing the sample: {e}"));
     assert!(texts.iter().any(|t| t == "\u{5d1}"), "the sample is the letter, in the face: {texts:?}");
-    assert!(!hinting, "a context the app adopts draws text without hinting");
-    assert!(!light_hinting, "the light theme draws text without hinting");
-    assert!(!dark_hinting, "the dark theme draws text without hinting");
+    assert!(hinting, "a context the app adopts hints text");
+    assert!(light_hinting, "the light theme hints text");
+    assert!(dark_hinting, "the dark theme hints text");
     assert!(fixture_has_glyph, "the sample's face maps U+05D1");
     assert!(nonempty_glyph, "the sample is one rasterized glyph for U+05D1");
 }
