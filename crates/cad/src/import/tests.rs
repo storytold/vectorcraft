@@ -858,6 +858,128 @@ fn by_block_colours_make_a_symbol_per_look() {
     assert_eq!(doc.symbols.len(), 1);
 }
 
+/// The dash pattern and weight of the stroke of `n` (a path) or its first loop (a compound path).
+fn dash_and_weight(n: &Node) -> (Vec<f64>, f64) {
+    let n = match &n.kind {
+        NodeKind::Path { .. } => n,
+        _ => n.children().and_then(|c| c.first()).map(|c| &**c).unwrap_or_else(|| panic!("no path: {:?}", n.kind)),
+    };
+    let s = n.appearance.stroke().unwrap_or_else(|| panic!("no stroke: {:?}", n.appearance));
+    (s.dash.as_ref().map(|d| d.pattern.clone()).unwrap_or_default(), s.width)
+}
+
+/// The strokes of `inst`'s symbol's art (and of the symbols it places): each path's dash
+/// pattern and weight, in paint order.
+fn instance_strokes(doc: &Document, inst: &Node) -> Vec<(Vec<f64>, f64)> {
+    let NodeKind::SymbolInstance { symbol, .. } = &inst.kind else { panic!("{:?}", inst.kind) };
+    let art = &doc.symbols.iter().find(|s| &s.name == symbol).unwrap().art;
+    let mut out = vec![];
+    let mut walk = vec![art.clone()];
+    while let Some(n) = walk.pop() {
+        match &n.kind {
+            NodeKind::Path { .. } => out.push(dash_and_weight(&n)),
+            NodeKind::SymbolInstance { .. } => out.extend(instance_strokes(doc, &n)),
+            _ => walk.extend(n.children().into_iter().flatten().rev().cloned()),
+        }
+    }
+    out
+}
+
+#[test]
+fn scaled_inserts_scale_their_blocks_dashes_and_polyline_widths() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "Mark": a dashed line with a 0.5 mm lineweight and a polyline 2 units wide. "Pair" places
+    // "Mark" at scale 1, so the scale of an insert of "Pair" reaches it.
+    let blocks = [
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Mark"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (6, "DASHED"),
+        (370, "50"),
+        (10, "0"),
+        (20, "0"),
+        (11, "100"),
+        (21, "0"),
+        (0, "LWPOLYLINE"),
+        (8, "0"),
+        (90, "2"),
+        (70, "0"),
+        (43, "2"),
+        (10, "0"),
+        (20, "10"),
+        (10, "100"),
+        (20, "10"),
+        (0, "ENDBLK"),
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Pair"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (8, "0"),
+        (2, "Mark"),
+        (10, "0"),
+        (20, "0"),
+        (0, "ENDBLK"),
+    ];
+    let inserts = [
+        (0, "INSERT"),
+        (2, "Mark"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (2, "Mark"),
+        (10, "0"),
+        (20, "100"),
+        (41, "10"),
+        (42, "10"),
+        (0, "INSERT"),
+        (2, "Pair"),
+        (10, "0"),
+        (20, "300"),
+        (41, "10"),
+        (42, "10"),
+        (0, "INSERT"),
+        (2, "Mark"),
+        (10, "0"),
+        (20, "500"),
+        (41, "10"),
+        (42, "10"),
+    ];
+    let doc = open(&drawing(&[], &tables, &blocks, &inserts), &points()).document;
+    let insts = leaves(&doc);
+    let [one, ten, nested, ten_again] = &insts[..] else { panic!("{insts:?}") };
+    let at_one = instance_strokes(&doc, one);
+    let [(dash, lw), (no_dash, width)] = &at_one[..] else { panic!("{at_one:?}") };
+    assert!(dash.len() >= 2 && no_dash.is_empty() && *width > 0.0, "{at_one:?}");
+    // Instances leave the strokes in their art as they are, so the art carries the insert's scale.
+    let tenfold: Vec<f64> = dash.iter().map(|v| v * 10.0).collect();
+    for inst in [ten, nested] {
+        let got = instance_strokes(&doc, inst);
+        let [(d, w_lw), (_, w)] = &got[..] else { panic!("{got:?}") };
+        assert_eq!(d.len(), tenfold.len());
+        assert!(d.iter().zip(&tenfold).all(|(a, b)| (a - b).abs() < 1e-9), "dashes {d:?}, want {tenfold:?}");
+        assert!((w - width * 10.0).abs() < 1e-9, "polyline width {w}, want {}", width * 10.0);
+        assert!((w_lw - lw).abs() < 1e-12, "a lineweight is a physical width: {w_lw}, want {lw}");
+    }
+    // The copies still land where their inserts put them.
+    let NodeKind::SymbolInstance { symbol, xf } = &ten.kind else { panic!() };
+    let art = &doc.symbols.iter().find(|s| &s.name == symbol).unwrap().art;
+    let line = art.children().and_then(|c| c.first()).unwrap();
+    let end = *xf * *path_points(line).last().unwrap();
+    assert!(end.distance(Point::new(1000.0, height(&doc) - 100.0)) < 1e-6, "{end:?}");
+    // Inserts at one scale share a symbol.
+    let symbol_of = |n: &Node| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { symbol.clone() } else { panic!() };
+    assert_eq!(symbol_of(ten), symbol_of(ten_again));
+    assert_ne!(symbol_of(one), symbol_of(ten));
+}
+
 #[test]
 fn many_by_block_looks_import_in_linear_time() {
     let by_block: &[(i32, &str)] = &[(0, "LINE"), (8, "0"), (62, "0"), (10, "5"), (20, "5"), (11, "15"), (21, "5")];

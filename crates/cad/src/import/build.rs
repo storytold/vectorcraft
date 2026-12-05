@@ -67,8 +67,12 @@ pub(crate) struct Build<'d, 'a> {
     blocks: HashMap<String, Rc<Vec<Item>>>,
     bounds: HashMap<String, Option<Rect>>,
     sensitive: HashMap<String, bool>,
-    /// Symbol names by block and what it inherits (`None`: the block has no art).
-    symbols: HashMap<(String, Inherit), Option<String>>,
+    /// Symbol names by block, what it inherits and the scale its art is drawn at (the bits of
+    /// [`symbol_scale`]'s answer; `None`: the block has no art).
+    symbols: HashMap<(String, Inherit, u64), Option<String>>,
+    /// Whether a block placed with what it inherits draws dashes or wide polylines, whose
+    /// lengths and widths follow the insert's scale.
+    scaled_looks: HashMap<(String, Inherit), bool>,
     /// Names of the symbols made so far, and the next suffix to try for each label.
     symbol_names: HashSet<String>,
     next_suffix: HashMap<String, usize>,
@@ -134,6 +138,7 @@ impl<'d, 'a> Build<'d, 'a> {
             bounds: HashMap::new(),
             sensitive: HashMap::new(),
             symbols: HashMap::new(),
+            scaled_looks: HashMap::new(),
             symbol_names: HashSet::new(),
             next_suffix: HashMap::new(),
             stack: vec![],
@@ -597,24 +602,39 @@ impl<'d, 'a> Build<'d, 'a> {
         let base = self.d.blocks.get(&ins.block).map_or(Point::ZERO, |b| b.base);
         let unbase = Affine::translate(-base.to_vec2());
         let anonymous = ins.block.starts_with('*');
-        let symbol = if anonymous { None } else { self.symbol(&ins.block, &child, depth) };
         let mut parts = vec![];
+        // An array's cells share their scale: the symbol is looked up again only when it changes.
+        let mut last: Option<(f64, Option<(String, f64)>)> = None;
         for cell in &ins.cells {
-            let node = match &symbol {
-                Some(name) => {
-                    if self.nodes >= MAX_NODES {
-                        self.warn(TOO_MANY);
-                        break;
+            let node = if anonymous {
+                self.art(&ins.block, map * *cell * unbase, &child, depth)
+            } else {
+                let scale = symbol_scale(map * *cell, self.symbol_map);
+                let symbol = match &last {
+                    Some((s, symbol)) if s.to_bits() == scale.to_bits() => symbol.clone(),
+                    _ => {
+                        let symbol = self.symbol(&ins.block, &child, scale, depth);
+                        last = Some((scale, symbol.clone()));
+                        symbol
                     }
-                    if !self.charge_text(name.len()) {
-                        break;
+                };
+                match symbol {
+                    Some((name, drawn_at)) => {
+                        if self.nodes >= MAX_NODES {
+                            self.warn(TOO_MANY);
+                            break;
+                        }
+                        if !self.charge_text(name.len()) {
+                            break;
+                        }
+                        // The symbol's art is drawn `drawn_at` times larger than a drawing unit
+                        // at the import's scale; the instance takes the rest of the transform.
+                        let xf = map * *cell * (self.symbol_map * Affine::scale(drawn_at)).inverse();
+                        self.nodes += 1;
+                        Some(Node::new(self.doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf }))
                     }
-                    let xf = map * *cell * self.symbol_map.inverse();
-                    self.nodes += 1;
-                    Some(Node::new(self.doc.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf }))
+                    None => None,
                 }
-                None if anonymous => self.art(&ins.block, map * *cell * unbase, &child, depth),
-                None => None,
             };
             parts.extend(node);
         }
@@ -664,15 +684,52 @@ impl<'d, 'a> Build<'d, 'a> {
         }
     }
 
-    /// The symbol for block `name` placed with `inh` (made once per look).
-    fn symbol(&mut self, name: &str, inh: &Inherit, depth: u32) -> Option<String> {
+    /// Does block `name` placed with `inh` draw dashes or wide polylines (its own art or that of
+    /// the blocks it places)?
+    fn is_scaled_look(&mut self, name: &str, inh: &Inherit, depth: u32) -> bool {
+        let key = (name.to_string(), inh.clone());
+        if let Some(s) = self.scaled_looks.get(&key) {
+            return *s;
+        }
+        let Some(items) = self.block(name) else { return false };
+        if !self.enter(name, depth) {
+            return false;
+        }
+        let mut s = false;
+        for it in items.iter() {
+            s = match &it.geom {
+                Geom::Path { fill: true, .. } => false,
+                Geom::Path { width, .. } => {
+                    *width > 0.0 || self.d.linetypes.get(&self.linetype(&it.props, inh)).is_some_and(|p| p.iter().take(64).any(|v| *v < 0.0))
+                }
+                Geom::Text(_) => false,
+                Geom::Insert(ins) => {
+                    let child = self.inherit(&it.props, inh);
+                    let child = if self.is_sensitive(&ins.block, depth + 1) { child } else { Inherit::default() };
+                    self.is_scaled_look(&ins.block, &child, depth + 1)
+                }
+            };
+            if s {
+                break;
+            }
+        }
+        self.stack.pop();
+        self.scaled_looks.insert(key, s);
+        s
+    }
+
+    /// The symbol for block `name` placed with `inh` at `scale` (from [`symbol_scale`]), made
+    /// once per look, with the scale its art is drawn at: `scale` when the block draws dashes or
+    /// wide polylines, else 1.
+    fn symbol(&mut self, name: &str, inh: &Inherit, scale: f64, depth: u32) -> Option<(String, f64)> {
         let inh = if self.is_sensitive(name, depth) { inh.clone() } else { Inherit::default() };
-        let key = (name.to_string(), inh);
+        let scale = if self.is_scaled_look(name, &inh, depth) { scale } else { 1.0 };
+        let key = (name.to_string(), inh, scale.to_bits());
         if let Some(s) = self.symbols.get(&key) {
-            return s.clone();
+            return s.clone().map(|s| (s, scale));
         }
         let base = self.d.blocks.get(name).map_or(Point::ZERO, |b| b.base);
-        let map = self.symbol_map * Affine::translate(-base.to_vec2());
+        let map = self.symbol_map * Affine::scale(scale) * Affine::translate(-base.to_vec2());
         let art = self.art(name, map, &key.1, depth);
         let made = art.and_then(|art| {
             let label = self.d.blocks.get(name).map_or(name, |b| b.name.as_str());
@@ -686,8 +743,21 @@ impl<'d, 'a> Build<'d, 'a> {
             Some(symbol)
         });
         self.symbols.insert(key, made.clone());
-        made
+        made.map(|s| (s, scale))
     }
+}
+
+/// How much larger than `symbol_map` an insert copy drawn by `placed` is (the square root of the
+/// ratio of their areas), rounded to 9 significant digits so that copies at one scale share a
+/// symbol; 1 when either is degenerate.
+fn symbol_scale(placed: Affine, symbol_map: Affine) -> f64 {
+    let s = (placed.determinant().abs() / symbol_map.determinant().abs()).sqrt();
+    if !(s.is_finite() && s > 0.0) {
+        return 1.0;
+    }
+    let digits = 10f64.powi(8 - s.log10().floor() as i32);
+    let r = (s * digits).round() / digits;
+    if r.is_finite() && r > 0.0 { r } else { 1.0 }
 }
 
 /// Fit text stretched or squeezed across, aligned text scaled as a whole, to run its span
