@@ -9,14 +9,14 @@ use std::collections::HashSet;
 use craft::behavior::nav::{StepResult, ValueAxes, ValueSteps};
 use craft::behavior::overlay::MinWidth;
 use craft::behavior::{
-    CancelReason, ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, HitLevel, HitPriority, IconId, ItemSource, Metrics, NavMove, PartKey,
-    Proposal, Selection, Sense, TypeAhead, WheelPhase, wheel_step,
+    CancelReason, ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, HitLevel, HitPriority, IconId, ItemSource, Metrics, NavMove, PartKey, Proposal,
+    Selection, Sense, TypeAhead, WheelPhase, wheel_step,
 };
 use craft::ui::contract::overlay::OverlayFit;
 use craft::ui::contract::{
     Access, ActivateOn, Bind, BindMut, CollectionEvent, ColumnSpec, Common, Component, Cx, Edit as _, EditResponse, Focus as _, HoverLead, Input,
-    LeadOnOpen, LeadSource, MeasureCx, Outcome, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Popup, PopupHandle, Props, Role,
-    Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _,
+    LeadOnOpen, LeadSource, MeasureCx, Numeric, Outcome, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Popup, PopupHandle,
+    Props, Role, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _,
 };
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize};
@@ -385,8 +385,17 @@ impl Component for ProfileSelect {
         if popup.is_open(cx) {
             return;
         }
-        if !cx.is_focused() {
-            return;
+        // A screen reader sets the pick by its place in the list, and steps it with Increment and Decrement (moves),
+        // without the keyboard focus, as the framework's `Select` takes them.
+        if let Some(at) = cx.intents().take_set_value() {
+            if cx.in_wheel_run() {
+                cx.commit();
+            }
+            let to = (at.round().max(0.0) as usize).min(self.entries.len().saturating_sub(1));
+            if let Some(entry) = self.entries.get(to) {
+                cx.propose(entry.id.clone());
+                cx.commit();
+            }
         }
         while let Some((mv, _)) = cx.intents().take_move() {
             if cx.in_wheel_run() {
@@ -396,6 +405,9 @@ impl Component for ProfileSelect {
                 cx.propose(target);
                 cx.commit();
             }
+        }
+        if !cx.is_focused() {
+            return;
         }
         if let Some(typed) = cx.intents().take_text() {
             let folder = cx.env.folder();
@@ -473,9 +485,16 @@ impl Component for ProfileSelect {
         }
     }
 
+    /// The picked entry's place in the list, read as its label, so a screen reader steps and sets it. A value no
+    /// entry holds reads as the label the face shows.
     fn access(&self, access: &mut Access, cx: &Cx<'_, Self>) {
         let (text, _, _) = self.display_for(cx.value());
-        access.value(text);
+        let range = 0.0..=self.entries.len().saturating_sub(1) as f64;
+        let numeric = match cx.value().and_then(|id| self.entries.iter().position(|e| &e.id == id)) {
+            Some(at) => Numeric::new(at as f64, range),
+            None => Numeric::empty(range),
+        };
+        access.numeric(numeric.text(text).step(1.0));
     }
 
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {

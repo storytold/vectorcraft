@@ -512,3 +512,26 @@ fn dropdown_keeps_sentinel_named_profile_interactive_and_commits_tab_preview() {
     panel.scroll_at(face_center, -0.5);
     assert_ne!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Lens"));
 }
+
+#[test]
+fn a_screen_reader_sets_and_steps_the_profile() {
+    use craft::ui::contract::Role;
+    use craft::ui::testing::focus::AccessActionKind;
+
+    let mut panel = Panel::new(app_with_line(), stroke::profile_select);
+    let picked = |panel: &Panel| current_stroke(&panel.app()).and_then(|s| s.profile);
+    let preset = |id: &str| WidthProfile::PRESETS.iter().find(|p| p.id == id).map(|p| p.points.to_vec());
+
+    // The value is the row's place in the list: Uniform, Lens, Taper Start, ...
+    let numeric = panel.numeric_role("Profile", Role::COMBO_BOX).expect("the drop-down reports a numeric value");
+    assert_eq!(numeric.value, Some(0.0), "Uniform is the first row");
+    assert_eq!(*numeric.range.end(), (WidthProfile::PRESETS.len() - 1) as f64, "the range ends at the last row");
+    assert_eq!(numeric.text.as_deref(), Some("Uniform"), "the value reads as the row's label");
+    panel.access_role("Profile", Role::COMBO_BOX, AccessActionKind::SetValue(2.0));
+    assert_eq!(picked(&panel).map(|p| p.points), preset("taperStart"), "SetValue picks the third row");
+    assert_eq!(panel.numeric_role("Profile", Role::COMBO_BOX).and_then(|n| n.value), Some(2.0), "the value follows the pick");
+    panel.access_role("Profile", Role::COMBO_BOX, AccessActionKind::Decrement);
+    assert_eq!(picked(&panel).map(|p| p.points), preset("lens"), "Decrement picks the row above");
+    panel.access_role("Profile", Role::COMBO_BOX, AccessActionKind::Increment);
+    assert_eq!(picked(&panel).map(|p| p.points), preset("taperStart"), "Increment picks the row below");
+}
