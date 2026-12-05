@@ -741,8 +741,9 @@ fn assigning_the_reported_opacity_changes_nothing() {
     let (mut s, a, _) = doc();
     s.execute("object.setProps", &json!({"id": a.0, "opacity": 100.0 / 3.0})).unwrap();
     let (before, steps) = (s.active().unwrap().doc.node(a).unwrap().opacity, undo_steps(&s));
-    let out = log(&mut s, "var i = app.activeDocument.pageItems[1]; vc.log(i.opacity); i.opacity = i.opacity;");
-    assert_eq!(out, vec![json!(33.3333)]);
+    let r = run(&mut s, "var i = app.activeDocument.pageItems[1]; vc.log(i.opacity); i.opacity = i.opacity;").unwrap();
+    assert_eq!(r["log"], json!([33.3333]));
+    assert_eq!(r["slowestCommands"], json!([]), "no command runs for the opacity the item has");
     assert_eq!(s.active().unwrap().doc.node(a).unwrap().opacity, before);
     assert_eq!(undo_steps(&s), steps);
     assert_eq!(s.script_report().unwrap()["slowestCommands"], json!([]), "the assignment runs no command");
@@ -842,8 +843,14 @@ fn a_layer_opacity_close_to_the_current_one_is_set() {
 fn selection_assignment_is_atomic_across_invalid_items() {
     let (mut s, a, b) = doc();
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": true})).unwrap();
-    let e = failure(&mut s, "var p = app.activeDocument.pageItems; app.activeDocument.selection = [p[0], p[1]];");
-    assert!(e.contains("Cannot select PathItem"), "{e}");
+    // The script catches the error and reads the selection before the run ends.
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pageItems, e = '';\
+         try { d.selection = [p[0], p[1]]; } catch (x) { e = String(x); } vc.log(e); vc.log(d.selection.length);",
+    );
+    assert!(out[0].as_str().is_some_and(|e| e.contains("Cannot select PathItem")), "{out:?}");
+    assert_eq!(out[1], json!(0));
     assert!(s.active().unwrap().selection.objects.is_empty());
     // In either order, the refused assignment leaves nothing selected while the script runs.
     let out = log(
@@ -875,6 +882,9 @@ fn selection_assignment_is_atomic_across_invalid_items() {
     );
     assert_eq!(out, vec![json!(true), json!(2), json!(true), json!(1), json!(1)]);
     assert_eq!(s.active().unwrap().selection.objects, vec![a]);
+    // A list with an item repeated thousands of times selects it once.
+    log(&mut s, "var d = app.activeDocument, p = d.pageItems, l = []; for (var i = 0; i < 5000; i++) l.push(p[0], p[1]); d.selection = l;");
+    assert_eq!(s.active().unwrap().selection.objects, vec![b, a]);
     // An item of another document cannot be selected here.
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let e = failure(&mut s, "app.activeDocument.selection = app.documents[1].pageItems[0];");
@@ -1828,7 +1838,7 @@ fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     ] {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
-    assert!(failure(&mut s, "app.activeDocument.swatches = 1;").contains("Document.swatches is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.gradients = 1;").contains("Document.gradients is not available yet"));
     // A deleted item or an earlier run's document is stale first.
     let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
     assert!(e.contains("Stale page item"), "{e}");
@@ -3217,7 +3227,7 @@ fn select_tool_makes_the_named_tool_current_when_the_run_ends() {
 #[test]
 fn unsupported_members_say_so() {
     let (mut s, _, _) = doc();
-    assert!(failure(&mut s, "app.activeDocument.swatches;").contains("Document.swatches is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.gradients;").contains("Document.gradients is not available yet"));
 }
 
 fn layer_names(s: &Session) -> Vec<String> {
@@ -4908,6 +4918,20 @@ fn a_stale_containers_list_throws_its_stale_error_for_any_index() {
     }
 }
 
+/// A stale `layers` or `artboards` collection's `index(n)` throws the stale error for every
+/// number, a negative or fractional one included, as the art collections do.
+#[test]
+fn stale_layers_and_artboards_throw_their_stale_error_for_any_index() {
+    let (mut s, ..) = doc();
+    run(&mut s, "#targetengine keep\nvar d = app.activeDocument, L = d.layers, A = d.artboards;").unwrap();
+    for list in ["L", "A"] {
+        for n in ["-1", "1.5", "0"] {
+            let e = failure(&mut s, &format!("#targetengine keep\n{list}.index({n});"));
+            assert!(e.contains("Stale document"), "{list}.index({n}): {e}");
+        }
+    }
+}
+
 /// `removeAll()` on a clip group releases its mask, so an object added to the group afterwards is
 /// not its clipping path; the run's one undo step puts everything back.
 #[test]
@@ -5429,7 +5453,7 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('swatches'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('gradients'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
          vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );

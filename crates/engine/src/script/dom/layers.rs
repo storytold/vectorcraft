@@ -634,8 +634,12 @@ fn layers_by_name(h: &Host, a: &[Data]) -> Answer {
 fn layers_index(h: &Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => layers_by_name(h, a),
-        // A number is a position here, never a name ([`layers_at`]).
-        Data::Number(n) if super::position(*n).is_none() => Err(HostError::Error(NOT_FOUND.into())),
+        // A number is a position here, never a name ([`layers_at`]). A stale collection throws its
+        // stale error first.
+        Data::Number(n) if super::position(*n).is_none() => {
+            layers_scope(h, arg(a, 0))?;
+            Err(HostError::Error(NOT_FOUND.into()))
+        }
         Data::Number(_) => match layers_at(h, a)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
@@ -1482,8 +1486,12 @@ fn boards_by_name(h: &Host, a: &[Data]) -> Answer {
 fn boards_index(h: &Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => boards_by_name(h, a),
-        // A number is a position here, never a name ([`boards_at`]).
-        Data::Number(n) if super::position(*n).is_none() => Err(HostError::Error(NOT_FOUND.into())),
+        // A number is a position here, never a name ([`boards_at`]). A stale collection throws its
+        // stale error first.
+        Data::Number(n) if super::position(*n).is_none() => {
+            boards_doc(h, a)?;
+            Err(HostError::Error(NOT_FOUND.into()))
+        }
         Data::Number(_) => match boards_at(h, a)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
