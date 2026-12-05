@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use kurbo::BezPath;
-use vectorcraft_color::{Color, Paint};
+use kurbo::{BezPath, PathEl};
+use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, ImageBlob, ImageObject, LAYER_COLORS, LayerColor, LineCap, LinkInfo, Node, NodeKind,
     Symbol, TextObject,
@@ -16,7 +16,8 @@ use vectorcraft_doc::{
 use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect};
 
 use super::ImportOptions;
-use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw, Props, Span, TextItem};
+use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw, Props, Shade, Span, TextItem};
+use super::hatch::{Grad, Second};
 use super::reader::{Drawing, LayoutDef};
 use crate::{CAP_HEIGHT, MAX_NEST};
 
@@ -60,6 +61,19 @@ const MAX_IMAGE_SIDE: f64 = 1_048_576.0;
 /// The key of the image data of the images showing the file at a path: the placeholder, until
 /// the file is read.
 const IMAGE_KEY: &str = "dxf-image-";
+
+/// How a path paints.
+#[derive(Clone, Copy)]
+enum Look<'g> {
+    /// Stroked at its width or lineweight, in its linetype.
+    Line,
+    /// Filled with its color.
+    Fill,
+    /// Filled with a gradient hatch's gradient.
+    Gradient(&'g Grad),
+    /// Pattern hatch lines: stroked without the linetype; `dots` take round caps.
+    Pattern { dots: bool },
+}
 
 /// What a block's art takes from the insert that places it: its colour, lineweight, linetype
 /// and opacity where the art says "by block", and its layer for art on layer 0.
@@ -424,7 +438,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// An item's bounds in world coordinates (type: an estimate from its height and length).
     fn item_bounds(&mut self, it: &Item, depth: u32) -> Option<Rect> {
         match &it.geom {
-            Geom::Path { bp, .. } => super::curve::bounds(bp),
+            Geom::Path { bp, .. } | Geom::Shaded { bp, .. } => super::curve::bounds(bp),
             Geom::Text(t) => {
                 let lines = t.text.lines().count().max(1) as f64;
                 let longest = t.text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f64;
@@ -472,8 +486,17 @@ impl<'d, 'a> Build<'d, 'a> {
         for it in items.iter() {
             let p = &it.props;
             let on_zero = p.layer == "0";
-            s |= p.color == Col::ByBlock || p.lineweight == Lw::ByBlock || p.linetype == "BYBLOCK" || p.alpha == Alpha::ByBlock;
-            s |= on_zero && (p.color == Col::ByLayer || p.lineweight == Lw::ByLayer || p.linetype == "BYLAYER");
+            // Fills draw no stroke, and pattern lines carry their own dashes.
+            let filled = matches!(&it.geom, Geom::Path { fill: true, .. } | Geom::Shaded { shade: Shade::Gradient(_), .. });
+            let stroked = !filled;
+            let in_linetype = !filled && !matches!(&it.geom, Geom::Shaded { shade: Shade::Pattern { .. }, .. });
+            s |= p.color == Col::ByBlock || p.alpha == Alpha::ByBlock;
+            s |= (stroked && p.lineweight == Lw::ByBlock) || (in_linetype && p.linetype == "BYBLOCK");
+            s |= on_zero && (p.color == Col::ByLayer || (stroked && p.lineweight == Lw::ByLayer) || (in_linetype && p.linetype == "BYLAYER"));
+            if let Geom::Shaded { shade: Shade::Gradient(g), .. } = &it.geom {
+                let inherited = |c| c == Col::ByBlock || (on_zero && c == Col::ByLayer);
+                s |= inherited(g.first) || matches!(g.second, Second::Col(c) if inherited(c));
+            }
             if let Geom::Insert(ins) = &it.geom {
                 s |= !ins.attribs.is_empty() || self.is_sensitive(&ins.block, depth + 1);
             }
@@ -530,6 +553,23 @@ impl<'d, 'a> Build<'d, 'a> {
             Alpha::ByBlock => inh.alpha.map_or(1.0, |a| f32::from(a) / 255.0),
             Alpha::ByLayer => 1.0,
         }
+    }
+
+    /// Gradient `g` as paint, placed by `map`; its colors resolved as the hatch's own would be.
+    fn gradient(&self, g: &Grad, p: &Props, map: Affine, inh: &Inherit) -> Paint {
+        let rgb = |c: Col| self.rgb(&Props { color: c, ..p.clone() }, inh);
+        let first = rgb(g.first);
+        let second = match g.second {
+            Second::Col(c) => rgb(c),
+            Second::Tint(t) => Grad::tinted(first, t),
+        };
+        let stops = g.stops.iter().map(|(at, two)| GradientStop::new(*at, rgb_color(if *two { second } else { first }))).collect();
+        let mut geom = g.geom;
+        geom.transform(map, g.kind);
+        let mut paint = GradientPaint::new(Gradient::new(g.kind, stops));
+        paint.angle = geom.angle_deg();
+        paint.geom = Some(geom);
+        Paint::Gradient(Box::new(paint))
     }
 
     /// What a block placed by an insert with `p` inherits.
@@ -620,7 +660,9 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         let mut node = match &it.geom {
-            Geom::Path { bp, fill, width } => self.path(bp, *fill, *width, &it.props, map, inh)?,
+            Geom::Path { bp, fill, width } => self.path(bp, if *fill { Look::Fill } else { Look::Line }, *width, &it.props, map, inh)?,
+            Geom::Shaded { bp, shade: Shade::Gradient(g) } => self.path(bp, Look::Gradient(g), 0.0, &it.props, map, inh)?,
+            Geom::Shaded { bp, shade: Shade::Pattern { dots } } => self.pattern(bp, *dots, &it.props, map, inh)?,
             Geom::Text(t) => self.text(t, &it.props, map, inh)?,
             Geom::Insert(ins) => return self.insert(ins, &it.props, map, inh, depth),
             Geom::Image(im) => self.image(im, map)?,
@@ -630,7 +672,63 @@ impl<'d, 'a> Build<'d, 'a> {
         Some(node)
     }
 
-    fn path(&mut self, bp: &BezPath, fill: bool, width: f64, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
+    /// Pattern hatch lines (`bp`, a move and a line per piece). With `dots`, the pieces of no
+    /// length go on a path of their own with round caps, grouped with the dashes, which keep
+    /// butt caps and their lengths.
+    fn pattern(&mut self, bp: &BezPath, dots: bool, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
+        if !dots {
+            return self.path(bp, Look::Pattern { dots: false }, 0.0, p, map, inh);
+        }
+        let (mut dashes, mut points) = (BezPath::new(), BezPath::new());
+        let (mut dash_count, mut dot_count) = (0usize, 0usize);
+        let mut from = None;
+        for el in bp.elements() {
+            match *el {
+                PathEl::MoveTo(a) => from = Some(a),
+                PathEl::LineTo(b) => {
+                    if let Some(a) = from {
+                        let (out, count) = if a == b { (&mut points, &mut dot_count) } else { (&mut dashes, &mut dash_count) };
+                        out.move_to(a);
+                        out.line_to(b);
+                        *count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if dashes.elements().is_empty() {
+            return self.path(&points, Look::Pattern { dots: true }, 0.0, p, map, inh);
+        }
+        if points.elements().is_empty() {
+            return self.path(&dashes, Look::Pattern { dots: false }, 0.0, p, map, inh);
+        }
+        // Every object the split makes: the group (`item` counts it), the two paths, and each
+        // piece of a path with more than one (`path` counts those).
+        let loops = |count: usize| if count > 1 { count } else { 0 };
+        if loops(dash_count).saturating_add(loops(dot_count)).saturating_add(3) > MAX_NODES.saturating_sub(self.nodes) {
+            self.warn(TOO_MANY);
+            return None;
+        }
+        if dashes.elements().len().saturating_add(points.elements().len()) > MAX_ELEMENTS.saturating_sub(self.elements) {
+            self.warn(TOO_MANY_POINTS);
+            return None;
+        }
+        // A split that loses either path is left out whole, and charges nothing.
+        let (nodes, elements) = (self.nodes, self.elements);
+        let lines = self.path(&dashes, Look::Pattern { dots: false }, 0.0, p, map, inh);
+        let dots = lines.as_ref().and_then(|_| self.path(&points, Look::Pattern { dots: true }, 0.0, p, map, inh));
+        let (Some(lines), Some(dots)) = (lines, dots) else {
+            (self.nodes, self.elements) = (nodes, elements);
+            return None;
+        };
+        self.nodes += 2;
+        Some(Node::group(self.doc.alloc_id(), vec![Arc::new(lines), Arc::new(dots)]))
+    }
+
+    /// A path painted as `look` says; `width`: a line's width in drawing units (0: the
+    /// lineweight).
+    fn path(&mut self, bp: &BezPath, look: Look<'_>, width: f64, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
+        let fill = matches!(look, Look::Fill | Look::Gradient(_));
         let n = bp.elements().len();
         if self.elements.saturating_add(n) > MAX_ELEMENTS {
             self.warn(TOO_MANY_POINTS);
@@ -640,7 +738,14 @@ impl<'d, 'a> Build<'d, 'a> {
         let mut bp = bp.clone();
         bp.apply_affine(map);
         super::curve::bounds(&bp)?;
-        let paint = Paint::solid(rgb_color(self.rgb(p, inh)));
+        let paint = match look {
+            Look::Gradient(g) => self.gradient(g, p, map, inh),
+            _ => Paint::solid(rgb_color(self.rgb(p, inh))),
+        };
+        let pattern = match look {
+            Look::Pattern { dots } => Some(dots),
+            _ => None,
+        };
         let scale = map.determinant().abs().sqrt();
         let path = PathData::from_bezpath(&bp);
         // A compound path's loops each keep a copy of its appearance, beside its own.
@@ -657,7 +762,14 @@ impl<'d, 'a> Build<'d, 'a> {
                 f64::from(lw) / 100.0 * PT_PER_MM * self.lw_scale
             };
             let mut ap = Appearance::basic(Paint::None, paint, w);
-            if let Some(AppearanceItem::Stroke(s)) = ap.items.last_mut()
+            // Pattern lines carry their own dashes; dots of no length show with round caps.
+            if let Some(dots) = pattern {
+                if let Some(AppearanceItem::Stroke(s)) = ap.items.last_mut()
+                    && dots
+                {
+                    s.cap = LineCap::Round;
+                }
+            } else if let Some(AppearanceItem::Stroke(s)) = ap.items.last_mut()
                 && let Some((dash, dots)) = self.dash(&self.linetype(p, inh), p, scale)
             {
                 match dash.pattern.len().checked_mul(copies).and_then(|v| self.dash_values.checked_add(v)).filter(|n| *n <= MAX_DASH_VALUES) {
@@ -1116,5 +1228,61 @@ fn unique(base: &str, next: &mut HashMap<String, usize>, taken: &HashSet<String>
         if !is_taken(taken, &name) {
             return name;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMPTY: &[u8] = b"  0\nSECTION\n  2\nENTITIES\n  0\nENDSEC\n  0\nEOF\n";
+
+    fn props() -> Props {
+        Props {
+            layer: "0".into(),
+            color: Col::Rgb([0, 0, 0]),
+            lineweight: Lw::Default,
+            linetype: "CONTINUOUS".into(),
+            ltscale: 1.0,
+            alpha: Alpha::Opacity(1.0),
+        }
+    }
+
+    /// Two dashes and two dots: the group, its two paths and four pieces, in 8 path elements.
+    fn mixed() -> BezPath {
+        let mut bp = BezPath::new();
+        for (a, b) in [((0.0, 0.0), (1.0, 0.0)), ((0.0, 1.0), (1.0, 1.0)), ((2.0, 0.0), (2.0, 0.0)), ((2.0, 1.0), (2.0, 1.0))] {
+            bp.move_to(a);
+            bp.line_to(b);
+        }
+        bp
+    }
+
+    #[test]
+    fn mixed_patterns_fit_every_object_and_point_or_charge_nothing() {
+        let (tags, _) = super::super::tags(EMPTY).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let (p, inh) = (props(), Inherit::default());
+        // Seven objects with six slots free: refused; with seven: drawn, the group left to `item`.
+        let mut b = Build::new(&d, &o);
+        b.nodes = MAX_NODES - 6;
+        assert!(b.pattern(&mixed(), true, &p, Affine::IDENTITY, &inh).is_none());
+        assert_eq!(b.nodes, MAX_NODES - 6);
+        b.nodes = MAX_NODES - 7;
+        assert!(b.pattern(&mixed(), true, &p, Affine::IDENTITY, &inh).is_some());
+        assert_eq!(b.nodes, MAX_NODES - 1);
+        // Eight points with seven left: refused without charging them, so a 4-point path that
+        // follows still fits.
+        let mut b = Build::new(&d, &o);
+        b.elements = MAX_ELEMENTS - 7;
+        assert!(b.pattern(&mixed(), true, &p, Affine::IDENTITY, &inh).is_none());
+        assert_eq!(b.elements, MAX_ELEMENTS - 7);
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((1.0, 0.0));
+        line.line_to((1.0, 1.0));
+        line.line_to((0.0, 1.0));
+        assert!(b.path(&line, Look::Line, 0.0, &p, Affine::IDENTITY, &inh).is_some());
     }
 }
