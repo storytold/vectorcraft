@@ -3194,6 +3194,30 @@ fn the_control_bar_opacity_drops_an_unfinished_value_when_the_selection_changes(
     assert_eq!((opacity(&bar, &a), opacity(&bar, &b)), (0.5, 0.01), "the typing gives the other object 1%, not 20+1");
 }
 
+/// The arrow keys step the Control bar's Opacity by one percent at every press: 51% reads back from its f32 as
+/// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
+#[test]
+fn the_control_bar_opacity_steps_at_every_arrow_press() {
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 20, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let node = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    for (start, key, steps) in [(50, Key::ArrowUp, [51.0, 52.0, 53.0]), (100, Key::ArrowDown, [99.0, 98.0, 97.0])] {
+        bar.app().run("transparency.set", json!({"ids": [id], "opacity": start})).unwrap();
+        bar.frame();
+        bar.click_role("Opacity:", Role::SPIN_BUTTON);
+        for percent in steps {
+            bar.key(key, Modifiers::NONE);
+            let opacity = bar.app().session.active().unwrap().doc.node(node).unwrap().opacity;
+            assert_eq!(opacity, (percent / 100.0) as f32, "{key:?} from {start}% reaches {percent}%");
+        }
+    }
+}
+
 /// File › Revert drops an unfinished Opacity expression in the Control bar, though the reverted document has the same
 /// object, with the same opacity, selected again before the next frame.
 #[test]
