@@ -77,8 +77,9 @@ pages describe it.
   image, the effect draws its shaded faces. The image keeps transparency where no surface is, or is white with
   `background: white`. The image shows opaque solid colors only: a solid painted with a gradient or a pattern, one
   with graphics, a paint with an opacity below 100% or in a blending mode other than Normal, and a group member whose opacity mask or blending mode
-  applies to its solid draw the shaded faces, as do Revolve on a group, Revolve on a fill or stroke, and a later
-  geometry effect that reshapes paths but leaves images unchanged. The mode
+  applies to its solid draw the shaded faces, as does a later geometry effect that reshapes paths but leaves images
+  unchanged. Revolve on a group draws every member's surface in one image, and Revolve on a fill or stroke draws an
+  image of that fill's or stroke's surface under the effects after it. The mode
   is saved with the effect. The status bar and the command result's `warning` field report when the shaded faces
   are drawn instead. The lighting follows the same lights as the shaded faces but in linear light, so lit
   areas differ from the shaded faces' colors. Ambient Light keeps its full range from 0 to 200%;
