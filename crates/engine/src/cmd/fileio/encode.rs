@@ -352,6 +352,7 @@ impl RasterOptions {
             interlaced: self.interlaced.unwrap_or(false),
             quality: self.quality()?.unwrap_or(90).min(100),
             webp_lossless: self.lossless.unwrap_or(true),
+            webp_embed_icc: embed_icc,
             jpeg: JpegOptions {
                 color_model,
                 method: parse(self.method.as_deref(), jpeg::Method::from_id, "method", "baseline, optimized or progressive")?,
@@ -388,7 +389,10 @@ impl RasterOptions {
                 top_down: self.flip_rows.unwrap_or(false),
                 gray: color_model == jpeg::ColorModel::Gray,
             },
-            tga: tga::TgaOptions { depth: self.depth.unwrap_or(24) },
+            tga: {
+                let gray = color_model == jpeg::ColorModel::Gray;
+                tga::TgaOptions { depth: self.depth.unwrap_or_else(|| tga::TgaOptions::default_depth(gray)), gray }
+            },
             psd: psd::PsdOptions {
                 color_model,
                 layers: self.layers.unwrap_or(true),
@@ -412,12 +416,12 @@ fn bmp_layout(s: &str) -> Option<bool> {
 }
 
 /// Refuse options `format` can't write together: BMP and Targa depths and layouts, and colour
-/// models (BMP is RGB or grey, Targa RGB).
+/// models (BMP and Targa are RGB or grey).
 fn check_options(format: RasterFormat, o: &RasterExportOptions) -> Result<()> {
     let model = o.jpeg.color_model;
     let r = match format {
         RasterFormat::Bmp if model == jpeg::ColorModel::Cmyk => Err("BMP files are RGB or grayscale: colorModel rgb or gray".to_string()),
-        RasterFormat::Tga if model != jpeg::ColorModel::Rgb => Err("Targa files are RGB: colorModel rgb".to_string()),
+        RasterFormat::Tga if model == jpeg::ColorModel::Cmyk => Err("Targa files are RGB or grayscale: colorModel rgb or gray".to_string()),
         RasterFormat::Psd if o.psd.preserve_text && !o.psd.layers => Err("preserveText writes type layers: it needs layers: true".to_string()),
         RasterFormat::Bmp => o.bmp.check(),
         RasterFormat::Tga => o.tga.check(),
@@ -1210,12 +1214,29 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
                 vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
                 let region = doc.artboards.get(b).ok_or_else(|| bad(C, format!("no artboard {}", b + 1)))?.rect;
                 // `width` or `height`: each file gets the scale that makes its region that size.
-                if let Some(size) = size {
-                    settings.ppi = clamped_ppi(72.0 * size.scale_for(C, region)?);
+                let requested_scale = size.map(|size| size.scale_for(C, region)).transpose()?;
+                if let Some(scale) = requested_scale {
+                    settings.ppi = clamped_ppi(72.0 * scale);
                 }
                 let scale = settings.scale();
                 check_format_size(f, region.width() * scale, region.height() * scale)?;
-                vectorcraft_render::raster_size(region, scale).map_err(|e| bad(C, e))?;
+                let (width, height) = vectorcraft_render::raster_size(region, scale).map_err(|e| bad(C, e))?;
+                if let Some(requested_scale) = requested_scale.filter(|scale| !(0.01..=64.0).contains(scale)) {
+                    let dimension = match size {
+                        Some(ScreenSize::Width(requested)) => Some(("width", requested, width, "wide")),
+                        Some(ScreenSize::Height(requested)) => Some(("height", requested, height, "high")),
+                        _ => None,
+                    };
+                    if let Some((axis, requested, written, direction)) = dimension
+                        && f64::from(written) != requested
+                    {
+                        let limit = if requested_scale > 64.0 { "more than 64" } else { "less than 0.01" };
+                        enc.add_setting_notes([format!(
+                            "{axis} {requested} px needs {limit} pixels per point: artboard {} was written {written} px {direction}",
+                            b + 1
+                        )]);
+                    }
+                }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
                 let bytes = renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?;
                 // File Info as PNG text chunks.

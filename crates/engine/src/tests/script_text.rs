@@ -235,6 +235,10 @@ fn bad_attribute_values_are_refused_without_a_change() {
         ("r.size = NaN;", "not a finite number"),
         ("r.leading = 0;", "leading must be from 0.1"),
         ("r.characterAttributes.tracking = 1e9;", "tracking"),
+        ("r.baselineShift = -1297;", "baselineShift must be from -1296 to 1296"),
+        ("r.horizontalScale = 0.9;", "horizontalScale must be from 1 to 10000"),
+        ("r.characterAttributes.verticalScale = 10001;", "verticalScale must be from 1 to 10000"),
+        ("r.rotation = 361;", "rotation must be from -360 to 360"),
         ("r.underline = 1;", "underline must be true or false"),
         ("r.textFont = 'Arial';", "textFont must be a TextFont"),
         ("r.paragraphAttributes.justification = 'LEFT';", "Justification value"),
@@ -300,6 +304,39 @@ fn character_attributes_paint_only_their_own_characters() {
     assert_eq!(undo_steps(&s), steps, "setting the paint a range has records no undo step");
     log(&mut s, "app.activeDocument.textFrames[0].textRange.characters[1].strokeColor = new NoColor();");
     assert!(paints(&s, id).iter().all(|r| r.2 == Paint::None), "a NoColor takes the stroke away");
+}
+
+#[test]
+fn an_rgb_paint_a_cmyk_document_already_stores_records_no_undo_step() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    s.execute("text.create", &json!({"x": 20, "y": 100, "text": "abc", "size": 12})).unwrap();
+    let out = log(
+        &mut s,
+        "var r = app.activeDocument.textFrames[0].textRange, red = new RGBColor(); red.red = 255; r.fillColor = red; vc.log(r.fillColor.typename);",
+    );
+    assert_eq!(out[0], json!("CMYKColor"), "the document stores the color as CMYK");
+    let steps = undo_steps(&s);
+    log(&mut s, "var r = app.activeDocument.textFrames[0].textRange, red = new RGBColor(); red.red = 255; r.fillColor = red;");
+    assert_eq!(undo_steps(&s), steps, "assigning the color the text already stores records no undo step");
+}
+
+#[test]
+fn an_rgb_paint_on_text_in_a_background_rgb_document_is_kept_as_rgb() {
+    let (mut s, id) = doc_with("abc");
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    s.execute("text.create", &json!({"x": 20, "y": 100, "text": "abc", "size": 12})).unwrap();
+    let out = log(
+        &mut s,
+        "var front = app.activeDocument, back = app.documents[0] === front ? app.documents[1] : app.documents[0];\
+         var red = new RGBColor(); red.red = 255;\
+         var f = front.textFrames[0].textRange, b = back.textFrames[0].textRange;\
+         f.fillColor = red; b.fillColor = f.fillColor; b.fillColor = red; vc.log(b.fillColor.typename);",
+    );
+    assert_eq!(out[0], json!("RGBColor"), "the RGB document keeps the RGB color it is given: {out:?}");
+    let rgb = s.documents().iter().find(|d| d.doc.color_mode == vectorcraft_doc::ColorMode::Rgb).expect("the RGB document");
+    let NodeKind::Text(t) = &rgb.doc.node(id).expect("the RGB document's text").kind else { panic!("not text") };
+    assert!(t.runs.iter().all(|r| r.style.fill == Paint::solid(Color::rgb(1.0, 0.0, 0.0))), "{:?}", t.runs);
 }
 
 #[test]

@@ -21,7 +21,7 @@ const SEEDS: u64 = 1_000_000;
 /// The schemes the Colors choice offers: (`scheme`, label).
 const SCHEMES: [(&str, &str); 3] = [("color", "Any Color"), ("tint", "Tints of a Swatch"), ("gray", "Grays")];
 
-static SPEC: Spec = Spec { command: COMMAND, params, found: None };
+static SPEC: Spec = Spec { command: COMMAND, params, found: None, pin_opening_artboard: false };
 
 fn percent(key: &str, label: &'static str, default: f64) -> Param {
     Param::number(key, tl!(label), default, 1.0, 0).bounds(Some(0.0), Some(100.0)).unit(UnitKind::Percent).enabled_when_in("scheme", ["tint", "gray"])

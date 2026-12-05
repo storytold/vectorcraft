@@ -44,7 +44,7 @@ pub mod jxlread;
 mod legacy_ai;
 mod load;
 mod mesh3d;
-pub(crate) use load::{MAX_RASTER_ALLOC, file_clipped, image_clip, preview_with_clip, size_note};
+pub(crate) use load::{MAX_RASTER_ALLOC, file_clipped, image_clip, pixels_png, preview_with_clip, size_note};
 mod heifread;
 pub mod hpgl;
 mod jp2read;
@@ -74,7 +74,7 @@ use serde_json::{Value, json};
 
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
-pub use dxf::{UNSUPPORTED, Unsupported, unsupported};
+pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_with_notes, encode_with_warnings, export_art_bounds,
     note_texts,
@@ -87,6 +87,7 @@ pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;
 pub(crate) use load::is_placeholder;
+pub(crate) use load::is_raster_image;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::source;
 pub use load::{
@@ -116,8 +117,8 @@ pub use save::{
 };
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, ROW_KEYS as SCREEN_ROW_KEYS, UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS,
-    check_settings as check_screen_settings, export as export_screens, safe_file_name, store_settings as store_screen_settings,
-    with_export_preset as with_screen_export_preset,
+    check_settings as check_screen_settings, export as export_screens, safe_file_name, sharing_names as sharing_screen_names,
+    store_settings as store_screen_settings, with_export_preset as with_screen_export_preset,
 };
 pub use screens::{
     PRESET_FILE_EXTS as SCREEN_EXPORT_PRESET_EXTS, PRESET_FILE_FORMAT as SCREEN_EXPORT_PRESET_FORMAT, PRESET_KEYS as SCREEN_EXPORT_PRESET_KEYS,
@@ -146,6 +147,8 @@ mod commands;
 mod export_names;
 mod formats;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use access::FILES_READ;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -175,14 +178,14 @@ pub(crate) use export_names::{
     artboard_file_names_keeping_dots, default_name, merge, unique_file_names_keeping_dots, with_black_output, write_or_return,
 };
 use export_names::{distinct_names_by, write_encoded};
-pub(crate) use formats::is_own_title;
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};
 pub use formats::{
     DOC_EXTS, DOCX_EXTS, FORMATS, Format, FormatOption, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_EXTS, UNASSOCIATED_EXTS, builtin_open_filters,
     export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats, library_open_filters, open_extensions,
-    open_filters, opens_as_other, opens_with_importer, place_dialog_filters, place_filters, places_with_importer, plugin_formats, read_extensions,
-    readable_format, readable_format_for_name, titled_for_export, writable_format,
+    open_exts, open_filters, opens_as_other, opens_with_importer, place_dialog_filters, place_exts, place_filters, places_with_importer,
+    plugin_formats, read_extensions, readable_format, readable_format_for_name, reads_as_dwg, titled_for_export, writable_format,
 };
+pub(crate) use formats::{is_own_title, reads};
 
 #[cfg(test)]
 mod tests;
@@ -243,6 +246,8 @@ mod tests_svgimport;
 #[cfg(test)]
 mod tests_eps;
 
+#[cfg(test)]
+mod tests_dwgimport;
 #[cfg(test)]
 mod tests_dxfimport;
 #[cfg(test)]

@@ -1257,6 +1257,20 @@ fn the_overflow_menu_of_a_docked_group_is_reached_and_used_from_the_keyboard() {
     assert!(h.strip_has_focus(), "the focus stays on the strip after the pick");
 }
 
+/// A key that a panel's control takes builds the menus' states again: the control can change what a panel menu row
+/// reads without running a command.
+#[test]
+fn a_key_a_panel_control_takes_rebuilds_the_menus() {
+    let mut h = Harness::new();
+    let strip = h.named("Panels", egui::accesskit::Role::TabList).expect("a group's tab strip");
+    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip");
+    let before = h.app.menus.rebuilds;
+    h.press(egui::Key::F20, egui::Modifiers::NONE);
+    h.frames(2);
+    assert!(h.app.menus.rebuilds > before, "the key the strip took rebuilds the menus");
+}
+
 /// A tab group dragged out of the icon column by its grip floats as an expanded panel: its tabs show
 /// in the window, and a click on each tab shows that panel.
 #[test]
@@ -1288,4 +1302,87 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
             assert!(showing(&h.app.ui, panel), "{icon}: a click on the {panel} tab shows it");
         }
     }
+}
+
+/// Right-click `panel`'s tab and return the label of each menu row drawn with the x of its first
+/// glyph, on the screen and within the row's bounds.
+fn tab_menu_texts(h: &mut Harness, panel: &str) -> Vec<(String, f32, f32)> {
+    let tab = h.tab(panel).expect("the tab is drawn").center();
+    let secondary = |pressed| Event::PointerButton { pos: tab, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    h.frame(vec![Event::PointerMoved(tab), secondary(true)]);
+    h.frame(vec![secondary(false)]);
+    h.frames(2);
+    // Each menu row's label with the x of its first glyph, and that x within the row's bounds.
+    let shown = crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| {
+            let egui::Shape::Text(t) = shape else { return None };
+            let text = t.galley.text().to_string();
+            let first = t.galley.rows.first().and_then(|r| Some(r.pos.x + r.row.glyphs.first()?.pos.x))?;
+            let x = (transform * t.pos).x + first * transform.scaling;
+            let row = h
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some(text.as_str()))
+                .find_map(|(_, n)| n.bounds())?;
+            Some((text, x, x - row.x0 as f32))
+        })
+        .collect();
+    h.press(egui::Key::Escape, Default::default());
+    shown
+}
+
+#[test]
+fn a_tab_menus_stock_items_start_at_the_panel_items_check_column() {
+    let mut h = Harness::new();
+    let find = |shown: &[(String, f32, f32)], label: &str| {
+        shown.iter().find(|(t, ..)| t == label).map(|(_, x, within)| (*x, *within)).unwrap_or_else(|| panic!("{label} missing from {shown:?}"))
+    };
+    let shown = tab_menu_texts(&mut h, "layers");
+    let (panel_item, stock) = (find(&shown, "New Layer…"), find(&shown, "Float"));
+    assert!((panel_item.0 - stock.0).abs() < 0.5, "\"Float\" starts at {}, the panel's \"New Layer…\" at {}", stock.0, panel_item.0);
+    // With no document the Layers menu has no rows of its own, so nothing is indented for them.
+    h.app.run("file.close", json!({})).unwrap();
+    h.frame(vec![]);
+    let shown = tab_menu_texts(&mut h, "layers");
+    assert!(!shown.iter().any(|(t, ..)| t == "New Layer…"), "no Layers rows without a document");
+    let within = find(&shown, "Float").1;
+    assert!(within < stock.1 - 0.5, "\"Float\" starts {within} into its row with no rows before it, as far as {} after them", stock.1);
+}
+
+/// With Auto-Collapse Iconic Panels on, the popover the Gradient panel's stop chip opens from the panel's flyout leaves
+/// the flyout open while it shows; once it closes, a click away from the flyout still closes it.
+#[test]
+fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
+    let mut h = Harness::new();
+    h.app.session.prefs.auto_collapse_icon_panels = true;
+    h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#2468ac"}, {"offset": 1, "color": "#e09020"}]);
+    h.app.run("paint.setFill", json!({"keepModel": true, "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    h.app.run("paint.setStroke", json!({"none": true, "focus": false})).unwrap();
+    h.app.select_tool("directSelection");
+    h.app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    h.app.run("window.panel", json!({"panel": "gradient"})).unwrap();
+    h.frames(3);
+    let flyout = h.app.ui.open_panel.clone();
+    assert!(flyout.is_some(), "the Gradient panel opens in its icon column's flyout");
+    let popover = craft::ui::dialog::dialog_id(crate::dialogs::gradient_stop::KIND);
+    let popover_open = |h: &Harness| h.app.dialogs().unwrap().with(|host| host.stack().contains(popover));
+    let chip = h
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Edit the stop"))
+        .find_map(|(_, node)| node.bounds())
+        .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+        .expect("the flyout's stop chip");
+    h.click(chip.center());
+    h.frames(3);
+    assert!(popover_open(&h), "the chip opens the stop popover");
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout stays open while its panel's popover shows");
+    h.press(egui::Key::Escape, Default::default());
+    h.frames(2);
+    assert!(!popover_open(&h), "Escape closes the popover");
+    assert_eq!(h.app.ui.open_panel, flyout, "closing the popover leaves the flyout open");
+    h.click(h.canvas().center());
+    assert_eq!(h.app.ui.open_panel, None, "a click away from the flyout still closes it");
 }

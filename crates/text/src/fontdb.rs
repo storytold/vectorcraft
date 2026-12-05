@@ -100,8 +100,11 @@ pub struct FontDb {
     colours: Mutex<GlyphColours>,
     /// The installed fonts: the system font scan's faces, found by any of their names
     /// ([`FontDb::catalog`]). Lookups by family name wait for its first scan, so what they find
-    /// never depends on what ran before them.
+    /// never depends on what ran before them. The bundled faces join it on the first call of
+    /// [`FontDb::catalog`], so its faces are read through that call.
     catalog: Arc<Catalog>,
+    /// The bundled faces were added to [`Self::catalog`].
+    bundled_cataloged: std::sync::Once,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
     pub(super) file_faces: RwLock<FileFaces>,
@@ -384,6 +387,28 @@ mod race_tests {
         for t in threads {
             assert_eq!(t.join().unwrap().as_deref(), Some("Inter"));
         }
+    }
+}
+
+#[cfg(all(test, feature = "bundled-fonts"))]
+mod bundled_catalog_tests {
+    use super::*;
+
+    fn bundled_in_catalog(catalog: &Catalog) -> usize {
+        catalog.faces().iter().filter(|f| f.source == craft::font_catalog::Source::Bundled).count()
+    }
+
+    #[test]
+    fn the_bundled_fonts_join_the_catalog_when_it_is_first_read() {
+        let db = FontDb::with_font_dirs(Vec::new());
+        assert!(!db.read_faces().is_empty(), "the database draws with its bundled faces from the start");
+        assert_eq!(bundled_in_catalog(&db.catalog), 0, "making the database copies no bundled font into the catalog");
+        // A lookup that only the catalog answers finds a bundled face.
+        assert_eq!(db.by_postscript_name("SourceSans3-Bold"), Some(("Source Sans 3".to_string(), "Bold".to_string())));
+        let added = bundled_in_catalog(&db.catalog);
+        assert!(added > 0, "the first read of the catalog adds the bundled fonts");
+        assert!(db.catalog().families().iter().any(|f| f == "Inter"), "font pickers list a bundled family");
+        assert_eq!(bundled_in_catalog(db.catalog()), added, "later reads add them no second time");
     }
 }
 

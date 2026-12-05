@@ -13,26 +13,30 @@
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/> describe.
 //!
 //! Each method runs a command (`file.saveAs`, `document.export`, `document.open`) inside the run's
-//! transaction. The file is a `File` object, and the method reads and writes only where that
+//! transaction and writes command warnings to the run's console.
+//! The file is a `File` object, and the method reads and writes only where that
 //! `File` may ([`super::super::files`]): the path is checked before the command runs, and the
 //! command's own reads and writes leave out the files of the open documents that `vc.run`'s
 //! commands may use.
 //!
 //! VectorCraft's own rules, which the help pages do not state:
-//! - `saveAs` without options saves in the format the path's extension names; it writes the file
-//!   at the path as given. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
+//! - `saveAs` without options selects the format from the script's file name before resolving
+//!   symbolic links. A name without a recognized extension uses the document's current format.
+//!   Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
 //!   `exportFile` as PNG24, JPEG or SVG use the defaults a new options object of that class holds.
 //!   `exportFile` adds the format's extension unless the name already ends
 //!   with it (`.png`, `.jpg` or `.jpeg`, `.gif`, `.tif` or `.tiff`, `.svg`, `.svgz`), and writes
 //!   one file: the active artboard with `artBoardClipping`, otherwise the bounds of the visible art.
+//!   An SVG export writes a compressed file when `compressed` is true, which adds `.svgz`, and
+//!   when the name ends with `.svgz`.
 //!   An SVG with `embedRasterImages` false also writes the document's embedded images beside it,
 //!   and when one of those files may not be written, none of them is.
 //! - `ExportType.AUTOCAD` is the same value as `ExportType.AutoCAD`. An AutoCAD export writes DXF
 //!   (`.dxf`) only: `AutoCADExportFileFormat.DWG`, the default, throws an error that says DWG is not
 //!   available. An option an `ExportOptionsAutoCAD` object leaves out takes the default its help page
 //!   gives; `colors`, `rasterFormat`, `unit` and `unitScaleRatio`, which have none there, default to
-//!   true colors, PNG, millimeters and 1. `unitScaleRatio` is the number of drawing units for one
-//!   `unit`, more than 0 and at most 1000.
+//!   true colors, PNG, millimeters and 100. `unitScaleRatio` is a percentage: at 100 one `unit` is
+//!   one drawing unit. It is at least 0.0001 and at most 1000.
 //! - An option the classes here map is applied; a listed option that is not mapped is accepted at
 //!   the default its help page gives and throws an error that says it is not available yet at any
 //!   other value; a property the help pages do not list throws an error that names it, unless it is
@@ -73,6 +77,8 @@ use std::rc::Rc;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
+
+pub(super) mod screens;
 
 use super::{
     Answer, Described, Host, Link, MAX_TEXT_BYTES, NO_ACTIVE_DOCUMENT, arg, boolean, class, command, current, doc_ref, get, given, method, named,
@@ -641,6 +647,16 @@ fn svg_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Res
         "compressed" => {
             p.insert("_svgz".into(), json!(boolean(d, &what)?));
         }
+        "cssProperties" => {
+            let locations = ["ENTITIES", "PRESENTATIONATTRIBUTES", "STYLEATTRIBUTES", "STYLEELEMENTS"];
+            let styling = match member(d, "SVGCSSPropertyLocation", &locations, &what)? {
+                "ENTITIES" => "entities",
+                "PRESENTATIONATTRIBUTES" => "presentation",
+                "STYLEELEMENTS" => "css",
+                _ => "style",
+            };
+            p.insert("styling".into(), json!(styling));
+        }
         "preserveEditability" => {
             p.insert("preserveEditing".into(), json!(boolean(d, &what)?));
         }
@@ -654,7 +670,6 @@ fn svg_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Res
 
 const SVG_KEPT: &[(&str, Default)] = &[
     ("artboardRange", Default::Text("")),
-    ("cssProperties", Default::Member("SVGCSSPropertyLocation", "STYLEATTRIBUTES")),
     ("documentEncoding", Default::Member("SVGDocumentEncoding", "ASCII")),
     ("DTD", Default::Member("SVGDTDVersion", "SVG1_1")),
     ("fontSubsetting", Default::Member("SVGFontSubsetting", "ALLGLYPHS")),
@@ -672,6 +687,7 @@ fn svg_starts() -> Vec<(&'static str, Data)> {
     vec![
         ("compressed", Data::Bool(false)),
         ("coordinatePrecision", num(3.0)),
+        ("cssProperties", text("SVGCSSPropertyLocation.STYLEATTRIBUTES")),
         ("embedRasterImages", Data::Bool(false)),
         ("includeVariablesAndDatasets", Data::Bool(false)),
         ("preserveEditability", Data::Bool(false)),
@@ -738,10 +754,12 @@ fn autocad_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result:
                 Data::Number(n) if n.is_finite() => *n,
                 _ => return Err(HostError::Type(format!("{what} must be a finite number"))),
             };
-            if !(n > 0.0 && n <= 1000.0) {
-                return Err(HostError::Range(format!("{what} must be more than 0 and at most 1000")));
+            // A percentage: the DXF writer's `scale` is `n / 100`, and its smallest scale (1e-6) is
+            // 0.0001%.
+            if !(0.0001..=1000.0).contains(&n) {
+                return Err(HostError::Range(format!("{what} must be at least 0.0001 and at most 1000")));
             }
-            p.insert("scale".into(), json!(n));
+            p.insert("scale".into(), json!((n / 100.0).max(*vectorcraft_cad::SCALE_RANGE.start())));
         }
         "version" => {
             let version = match pick("AutoCADCompatibility")? {
@@ -878,6 +896,24 @@ pub(super) fn exactly<T>(h: &Host, f: impl FnOnce() -> Result<T, HostError>) -> 
     r
 }
 
+/// Writes each warning in a command's answer `result` to the console after `method`'s name.
+pub(super) fn command_warnings(h: &Host, method: &str, result: &Data) {
+    if let Data::Object(items) = result {
+        for (key, value) in items {
+            let warnings: &[Data] = match (key.as_str(), value) {
+                ("warning", Data::String(_)) => std::slice::from_ref(value),
+                ("warnings", Data::Array(warnings)) => warnings,
+                _ => continue,
+            };
+            for warning in warnings {
+                if let Data::String(warning) = warning {
+                    super::super::each_line(&format!("{method}: {warning}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+                }
+            }
+        }
+    }
+}
+
 /// Runs command `id` with `p` and writes each warning it gives to the console after `method`'s
 /// name, as `app.documents.addDocument` does: what a save or an export leaves out of its file, or
 /// a linked image an open could not read. → the command's answer.
@@ -999,14 +1035,16 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
             Some(_) => {}
         }
     }
-    let svgz = p.remove("_svgz").and_then(|v| v.as_bool()).unwrap_or(false);
+    // An SVG export to a name that ends with `.svgz` writes a compressed file, whatever `compressed` holds.
+    let svgz_name = path.rsplit(['/', '\\']).next().is_some_and(|n| n.to_lowercase().ends_with(".svgz"));
+    let svgz = p.remove("_svgz").and_then(|v| v.as_bool()).unwrap_or(false) || (kind.format == "svg" && svgz_name);
     let clip = p.remove("_clip").and_then(|v| v.as_bool()).unwrap_or(false);
     let (hs, vs) = (p.remove("_h").and_then(|v| v.as_f64()).unwrap_or(100.0), p.remove("_v").and_then(|v| v.as_f64()).unwrap_or(100.0));
     if (hs - vs).abs() > 1e-9 {
         return Err(HostError::Error("different horizontalScale and verticalScale are not available yet".into()));
     }
     // A raster file has one pixel per point at 100%, whatever the document's raster effects resolution.
-    // A DXF's `scale` is its drawing units per unit, from `unitScaleRatio`.
+    // A DXF's `scale` is its drawing units per unit, from `unitScaleRatio` divided by 100.
     if !matches!(kind.format, "svg" | "dxf") {
         p.insert("scale".into(), json!(hs / 100.0));
     }
@@ -1282,6 +1320,9 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
         ("saved", property(l, doc_saved, doc_set_saved), typed("boolean")),
         ("close", method(l, doc_close), returns("undefined", &[("saveOptions", "SaveOptions")])),
     ])
+    .into_iter()
+    .chain(screens::document_members(l))
+    .collect()
 }
 
 /// The option classes: each `new Name()` gives a record with its `typename` and the defaults its
@@ -1296,5 +1337,6 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
         });
         HostClass { construct: Some(f), ..class(c.name, None, Vec::new(), None) }
     })
+    .chain(screens::classes(link))
     .collect()
 }

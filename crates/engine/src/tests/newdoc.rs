@@ -138,6 +138,45 @@ fn a_preset_starts_the_document_and_params_change_it() {
 }
 
 #[test]
+fn a_bad_preset_or_preset_category_is_an_error() {
+    let s = new_doc(json!({"preset": "A4", "presetCategory": "print"}));
+    assert!((s.doc().unwrap().doc.artboards[0].rect.height() - 841.89).abs() < 0.01);
+    for p in [
+        json!({"preset": "A4", "presetCategory": "Napkins"}),
+        json!({"preset": "A4", "presetCategory": 5}),
+        json!({"preset": "A4", "presetCategory": ""}),
+        json!({"preset": "A4", "presetCategory": " Print "}),
+        json!({"presetCategory": "Print"}),
+        json!({"presetCategory": "Napkins"}),
+        json!({"preset": 5}),
+        json!({"preset": true, "presetCategory": "Print"}),
+    ] {
+        assert!(Session::new().execute("file.new", &p).is_err(), "file.new {p}");
+        let mut save = p.clone();
+        save["name"] = json!("Mine");
+        assert!(Session::new().execute("file.newPresets.save", &save).is_err(), "file.newPresets.save {save}");
+    }
+    let e = Session::new().execute("file.new", &json!({"preset": "A4", "presetCategory": "Napkins"})).unwrap_err().to_string();
+    assert!(e.contains("unknown category `Napkins`"), "{e}");
+    // Null leaves a param out.
+    Session::new().execute("file.new", &json!({"preset": null, "presetCategory": null})).unwrap();
+    // A step this version took replays, and one an earlier version took still plays as it did then.
+    let recorded = new_doc(json!({"preset": "A4", "presetCategory": "print"}));
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
+    let mut recorded = new_doc(json!({}));
+    recorded.journal.last_mut().unwrap().1["presetCategory"] = json!("Print");
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
+}
+
+#[test]
 fn ppi_overprint_preview_and_bad_params() {
     // Overprint Preview is process-wide.
     let _view = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -517,6 +556,22 @@ fn align_new_objects_to_pixel_grid_follows_the_preset() {
     assert_eq!(presets(&mut old, "Saved")[0]["alignNewObjectsToPixelGrid"], false);
     old.execute("file.new", &json!({"preset": "My Web"})).unwrap();
     assert!(!align(&old));
+}
+
+#[test]
+fn saved_rows_past_the_limit_read_as_the_limit_and_others_stay() {
+    let mut s = Session::new();
+    let saved = json!({"newDocPresets": [
+        {"name": "Many", "width": 100, "height": 100, "artboards": 2, "layout": "gridByColumn", "rows": 1001},
+        {"name": "Four", "width": 100, "height": 100, "artboards": 2, "layout": "gridByColumn", "rows": 4},
+    ]});
+    s.apply_prefs(serde_json::from_value(saved).unwrap());
+    for (name, rows) in [("Many", 1000), ("Four", 4)] {
+        let layout = presets(&mut s, "Saved").iter().find(|p| p["name"] == name).unwrap()["artboardLayout"].clone();
+        assert_eq!(layout["rows"], json!(rows), "{name}");
+        // `file.new` takes the layout `file.newPresets` lists.
+        s.execute("file.new", &json!({"preset": name, "artboardLayout": layout})).unwrap();
+    }
 }
 
 #[test]

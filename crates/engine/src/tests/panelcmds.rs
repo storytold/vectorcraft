@@ -1136,6 +1136,30 @@ fn new_art_on_a_locked_artboard_stays_editable_until_the_selection_leaves_it() {
     batches_and_isolation_keep_new_art_protected(&mut s, pasted);
 }
 
+/// A compound path pasted onto a locked artboard takes a path through node.move while it is still
+/// selected, and is refused as a destination once the selection leaves it out.
+#[test]
+fn node_move_into_new_compound_path_on_a_locked_artboard() {
+    let mut s = session();
+    let p = rect(&mut s);
+    let q = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 200, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    let c = NodeId(s.execute("shape.rectangle", &json!({"x": 300, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let e = NodeId(s.execute("shape.rectangle", &json!({"x": 340, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [c.0, e.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 400, "height": 400})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    let pasted = ids(&s.execute("edit.paste", &json!({"center": [1200, 200]})).unwrap()["ids"]);
+    assert_eq!(pasted.len(), 2);
+    let compound = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>(), [compound], "the new compound path is selected");
+    s.execute("node.move", &json!({"id": p.0, "parent": compound, "index": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(p), Some(NodeId(compound)), "new art takes the path");
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("node.move", &json!({"id": q.0, "parent": compound, "index": 0})).is_err(), "no longer new art");
+    assert_ne!(s.doc().unwrap().doc.parent_of(q), Some(NodeId(compound)));
+}
+
 /// The batch, isolation and group cases of [`new_art_on_a_locked_artboard_stays_editable_until_the_selection_leaves_it`],
 /// with the pasted art `pasted` selected.
 fn batches_and_isolation_keep_new_art_protected(s: &mut Session, pasted: Vec<u64>) {

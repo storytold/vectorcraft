@@ -129,7 +129,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reorder",
             [],
             None,
-            "{id, parent?: id (null = top level), index} put a row at `index` (0 = bottom) of `parent` (layers only at the top level or in layers; the clipping path of a clip group or clipping layer stays at its bottom: it does not move until the mask is released, and a row put below it goes just above it; a path other than a clip group's or clipping layer's clipping path also goes into a shown, unlocked compound path and gives up its own paint (the compound path becomes pixel-aligned when the path or the compound path it leaves was), and an empty compound path takes the paint the first path that goes in was drawn with; a path that leaves a compound path for a layer or a group takes its paint and pixel alignment; an Intertwine group takes and gives up members as layer.move does), deselecting every selected object left hidden or locked (the key object too); a Live Paint group or its paths take a row as layer.move does",
+            "{id, parent?: id (null = top level), index} put a row at `index` (0 = bottom) of `parent` (layers only at the top level or in layers; the clipping path of a clip group or clipping layer stays at its bottom: it does not move until the mask is released, and a row put below it goes just above it; a path other than a clip group's or clipping layer's clipping path also goes into a shown, unlocked compound path whose layer and groups are shown and unlocked and that is not on a locked artboard (unless it is new art there that is still selected), and gives up its own paint (the compound path becomes pixel-aligned when the path or the compound path it leaves was), and an empty compound path takes the paint the first path that goes in was drawn with; a path that leaves a compound path for a layer or a group takes its paint and pixel alignment; an Intertwine group takes and gives up members as layer.move does), deselecting every selected object left hidden or locked (the key object too); a Live Paint group or its paths take a row as layer.move does",
             has_doc,
             move_node
         ),
@@ -147,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Artboard",
             ["Window", "Artboards"],
             None,
-            "{index | indices: [index…]} delete artboards (with their guides) in one step; one is always left, and a locked one is an error",
+            "{index | indices: [index…]} delete artboards (with their guides) in one step; one is always left, and a locked one, or the one an open Create Font Sheet dialog uses, is an error",
             has_doc,
             artboard_delete
         ),
@@ -156,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Empty Artboards",
             ["Window", "Artboards"],
             None,
-            "{} delete every artboard with no artwork on it (no object, hidden, locked and template art included, whose visual bounds meet or touch it, clip groups and clipping layers by their members inside the clip; guides don't count), with its guides, in one step; locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked one left, artboard 1 can go) → {deleted: [index…]} (the indices before deleting)",
+            "{} delete every artboard with no artwork on it (no object, hidden, locked and template art included, whose visual bounds meet or touch it, clip groups and clipping layers by their members inside the clip; guides don't count), with its guides, in one step; locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked one left, artboard 1 can go); an error, with nothing deleted, when one of them is the artboard an open Create Font Sheet dialog uses → {deleted: [index…]} (the indices before deleting)",
             has_empty_artboards,
             artboard_delete_empty
         ),
@@ -192,7 +192,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make/Release Clipping Mask",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and moves to the bottom (new art added on top is clipped); release: it stops clipping, the clipping path stays unpainted → {clip}",
+            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and moves to the bottom (new art added on top is clipped; a Shaper group is refused and changes nothing); release: it stops clipping, the clipping path stays unpainted → {clip}",
             has_doc,
             clip_toggle
         ),
@@ -526,6 +526,11 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let id = given.or(row).or(group).or(st.current_layer()).ok_or_else(|| bad("layer.clippingMask.toggle", "no layer"))?;
+    // A Shaper group keeps its source art first; a clipping path there would replace it. The
+    // check comes before the edit so that a refused call leaves any typing as it is.
+    if st.doc.node(id).is_some_and(|n| !n.clips() && n.extras().shaper.is_some()) {
+        return Err(bad("layer.clippingMask.toggle", format!("{} is a Shaper group, whose contents are made from its source art", id.0)));
+    }
     let clip = s.edit("Make/Release Clipping Mask", |d, _| {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
@@ -1051,7 +1056,8 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A path in a compound path keeps no paint, live shape or pixel alignment of its own, as
         // Make Compound Path leaves its paths; the compound path becomes pixel-aligned instead when
-        // the path was, or when the compound path it leaves was.
+        // the path was, or when the compound path it leaves was. A compound path that is
+        // pixel-aligned snaps the path it takes in.
         if let Some(c) = into {
             let mut aligned = from_aligned;
             if let Some(m) = d.node_mut(id) {
@@ -1061,9 +1067,12 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
                     *live = None;
                 }
             }
-            if aligned && let Some(cn) = d.node_mut(c) {
-                cn.extras_mut().pixel_aligned = true;
-                super::object::snap_if_aligned(cn);
+            if let Some(cn) = d.node_mut(c) {
+                aligned |= cn.extras().pixel_aligned;
+                if aligned {
+                    cn.extras_mut().pixel_aligned = true;
+                    super::object::snap_if_aligned(cn);
+                }
             }
         }
         if let Some((appearance, aligned)) = out_of
@@ -1216,9 +1225,23 @@ fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn artboard_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let indices = super::panelcmds::artboard_indices(&s.doc()?.doc, p, "artboard.delete")?;
+    refuse_guarded(s, &indices)?;
     super::panelcmds::refuse_locked(&s.doc()?.doc, &indices)?;
     s.edit("Delete Artboard", |d, sel| remove_artboards(d, sel, &indices))?;
     ok()
+}
+
+/// The session's artboard deletion guard's message when deleting artboards `indices` of the
+/// active document would delete the artboard it protects.
+pub(crate) fn refuse_guarded(s: &Session, indices: &[usize]) -> Result<()> {
+    let Some(guard) = &s.artboard_deletion_guard else { return Ok(()) };
+    let state = s.doc()?;
+    if (state.uid, state.reverts) == guard.document
+        && indices.iter().any(|&index| state.doc.artboards.get(index).is_some_and(|a| a.id == guard.artboard))
+    {
+        return Err(EngineError::Other(guard.message.clone()));
+    }
+    Ok(())
 }
 
 /// Delete artboards `indices` (sorted, each once) of `d` with their guides; at least one must be
@@ -1297,6 +1320,7 @@ fn artboard_delete_empty(s: &mut Session, _: &Value) -> Result<Value> {
     if indices.is_empty() {
         return Err(EngineError::Other("no empty artboards to delete".into()));
     }
+    refuse_guarded(s, &indices)?;
     s.edit("Delete Empty Artboards", |d, sel| remove_artboards(d, sel, &indices))?;
     Ok(json!({ "deleted": indices }))
 }
