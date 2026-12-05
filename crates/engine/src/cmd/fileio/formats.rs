@@ -724,8 +724,17 @@ pub const DOCX_EXTS: &[&str] = &["docx"];
 /// Word 97-2003 documents: File → Place sets them as area type with their formatting.
 pub const DOC_EXTS: &[&str] = &["doc"];
 
-/// The Place dialog's Word filter: Word documents and Word 97-2003 documents.
+/// The Open and Place dialogs' Word filter: Word documents and Word 97-2003 documents.
 const WORD_EXTS: &[&str] = &["docx", "doc"];
+
+/// Text, RTF and Word files: File › Open makes a new document of their text, set as File › Place
+/// sets it ([`TEXT_EXTS`], [`RTF_EXTS`], [`DOCX_EXTS`] and [`DOC_EXTS`]).
+pub const TEXT_DOCUMENT_EXTS: &[&str] = &["txt", "rtf", "docx", "doc"];
+
+/// The Open and Place dialogs' filters of text, RTF and Word files, after the document formats.
+fn text_document_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    [("Text", TEXT_EXTS), ("RTF", RTF_EXTS), ("Word", WORD_EXTS)].into_iter()
+}
 
 /// Every extension File → Place reads: [`OPEN_EXTS`], [`TEXT_EXTS`], [`RTF_EXTS`],
 /// [`DOCX_EXTS`] and [`DOC_EXTS`].
@@ -925,15 +934,20 @@ pub fn opens_as_other(ext: &str) -> bool {
 /// File › Open's extensions and filters for the installed importer plug-ins.
 type ImporterPart = (&'static [&'static str], Vec<(&'static str, &'static [&'static str])>);
 
-/// File › Open's part for the installed importer plug-ins: the extensions of "All readable files"
-/// ([`OPEN_EXTS`], then the importers' extensions in plug-in id order) and one filter per importer
+/// File › Open's part for the installed importer plug-ins ([`importer_open_part`]): the
+/// extensions [`open_extensions`] gives, those of "All readable files", and the importers' filters.
+type ImporterOpenPart = (&'static [&'static str], &'static [&'static str], Vec<(&'static str, &'static [&'static str])>);
+
+/// File › Open's part for the installed importer plug-ins: the extensions of the documents it reads
+/// ([`OPEN_EXTS`], then the importers' extensions in plug-in id order), those of "All readable
+/// files" (the same, with [`TEXT_DOCUMENT_EXTS`] after [`OPEN_EXTS`]), and one filter per importer
 /// that has extensions left, under its name. An importer's extensions leave out those a built-in
-/// format reads, which File › Open reads with that format, and those File › Open opens as something
-/// else ([`opens_as_other`]). Made once for each set of installed plug-ins, so it lives as long as
-/// the dialogs that hold it.
-fn importer_open_part() -> ImporterPart {
+/// format reads, which File › Open reads with that format, those of text, RTF and Word files, which
+/// File › Open reads as text, and those File › Open opens as something else ([`opens_as_other`]).
+/// Made once for each set of installed plug-ins, so it lives as long as the dialogs that hold it.
+fn importer_open_part() -> ImporterOpenPart {
     use vectorcraft_plugins::registry;
-    static MADE: std::sync::Mutex<Option<(u64, ImporterPart)>> = std::sync::Mutex::new(None);
+    static MADE: std::sync::Mutex<Option<(u64, ImporterOpenPart)>> = std::sync::Mutex::new(None);
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let revision = registry::revision();
     if let Some((r, part)) = made.as_ref()
@@ -944,7 +958,8 @@ fn importer_open_part() -> ImporterPart {
     let mut exts: Vec<&'static str> = open_exts().to_vec();
     let mut filters = Vec::new();
     for f in importer_formats() {
-        let own: Vec<&'static str> = f.extensions.iter().copied().filter(|e| readable_format(e).is_none() && !opens_as_other(e)).collect();
+        let own: Vec<&'static str> =
+            f.extensions.iter().copied().filter(|e| readable_format(e).is_none() && !TEXT_DOCUMENT_EXTS.contains(e) && !opens_as_other(e)).collect();
         if own.is_empty() {
             continue;
         }
@@ -956,27 +971,31 @@ fn importer_open_part() -> ImporterPart {
         let own: &'static [&'static str] = if own.len() == f.extensions.len() { f.extensions } else { Box::leak(own.into_boxed_slice()) };
         filters.push((f.label, own));
     }
+    let all: Vec<&'static str> = open_exts().iter().chain(TEXT_DOCUMENT_EXTS).chain(&exts[open_exts().len()..]).copied().collect();
     let exts: &'static [&'static str] = if exts.len() == open_exts().len() { open_exts() } else { Box::leak(exts.into_boxed_slice()) };
-    let part = (exts, filters);
+    let part = (exts, &*Box::leak(all.into_boxed_slice()), filters);
     *made = Some((revision, part.clone()));
     part
 }
 
 /// Every extension File › Open reads as a document: [`OPEN_EXTS`], then the extensions the
 /// installed importer plug-ins list that no built-in format reads and that File › Open doesn't open
-/// as something else ([`opens_as_other`]), in plug-in id order.
+/// as something else ([`opens_as_other`]), in plug-in id order. Text, RTF and Word files
+/// ([`TEXT_DOCUMENT_EXTS`]), which File › Open makes a document of, are not among them.
 pub fn open_extensions() -> &'static [&'static str] {
     importer_open_part().0
 }
 
-/// File › Open's filters: "All readable files" first, then one per readable format, then one per
-/// importer plug-in (under its name, with the extensions [`open_extensions`] takes from it), then
-/// swatch and graphic style libraries (which open in their library panels), Libraries panel
-/// libraries, flattener, PDF, print, perspective grid and export presets and composite fonts
-/// (imported), shortcut sets, scripts (checked without running them) and plug-ins (installed).
+/// File › Open's filters: "All readable files" first ([`open_extensions`] with
+/// [`TEXT_DOCUMENT_EXTS`]), then one per readable format, then text, RTF and Word (`.docx` and
+/// `.doc`), then one per importer plug-in (under its name, with the extensions [`open_extensions`]
+/// takes from it), then swatch and graphic style libraries (which open in their library panels),
+/// Libraries panel libraries, flattener, PDF, print, perspective grid and export presets and
+/// composite fonts (imported), shortcut sets, scripts (checked without running them) and plug-ins
+/// (installed).
 pub fn open_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    let (all, importers) = importer_open_part();
-    std::iter::once(("All readable files", all)).chain(format_filters()).chain(importers).chain(other_open_filters())
+    let (_, all, importers) = importer_open_part();
+    std::iter::once(("All readable files", all)).chain(format_filters()).chain(text_document_filters()).chain(importers).chain(other_open_filters())
 }
 
 /// [`open_filters`] without the importer plug-ins: "All readable files" lists [`OPEN_EXTS`]. For
@@ -1021,9 +1040,7 @@ pub fn library_open_filters(
 pub fn place_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     std::iter::once(("All placeable files", place_exts()))
         .chain(format_filters().filter(|(_, exts)| exts.iter().all(|ext| PLACE_EXTS.contains(ext))))
-        .chain(std::iter::once(("Text", TEXT_EXTS)))
-        .chain(std::iter::once(("RTF", RTF_EXTS)))
-        .chain(std::iter::once(("Word", WORD_EXTS)))
+        .chain(text_document_filters())
 }
 
 /// File › Place's part for the installed importer plug-ins whose manifests set `place`: the

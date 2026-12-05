@@ -56,6 +56,7 @@ pub mod icon_data;
 pub mod icons;
 pub mod io;
 pub mod keymap;
+pub mod language_packs;
 pub mod layout_migration;
 pub mod menus;
 pub mod opening;
@@ -270,6 +271,9 @@ pub struct VectorcraftApp {
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
     pub retype_runs: retype_runs::RetypeRuns,
+    /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) language_packs: language_packs::Runtime,
     /// Data Recovery's timer and startup question ([`recovery`]).
     pub recovery: recovery::Timer,
     /// The Close, Close All or Quit in progress, which asks about each unsaved document in turn.

@@ -688,6 +688,89 @@ struct MeshKey {
 pub(crate) struct KeptMesh {
     key: MeshKey,
     mesh: Arc<egui::Mesh>,
+    /// How far the marks moved on screen since they were tessellated, in physical pixels, unrounded
+    /// ([`KeptMesh::translate`]). The mesh moved by this distance rounded.
+    moved: [f64; 2],
+}
+
+/// How far from a whole number of physical pixels the marks' move since they were tessellated may be on screen, and
+/// still count as whole: rounding noise of the screen position, well under what the tessellator's `f32` positions hold.
+const PIXEL_SLACK: f64 = 1e-6;
+
+impl KeptMesh {
+    /// Moves the mesh by `by` in the document when tessellating the moved marks would give the same mesh moved, and
+    /// returns whether it did. `points` are the marks' anchors and direction handles before the move ([`knot_points`]),
+    /// and `options` the Path Options they are drawn with. The mesh moves when the marks' whole move since they were
+    /// tessellated is a whole number of physical pixels on screen, and when every point's `f32` screen position moves
+    /// by this move's whole pixels too. Every square [`mark_shapes`] could draw at a point, at the anchor side and at
+    /// the handle side, must keep its `f32` size and have each edge round to pixels as the tessellator rounds it, moved
+    /// by the same whole pixels; a square thin enough for the tessellator to draw as a line is tessellated again. It
+    /// also needs every point inside the canvas before and after the move, so the marks are drawn near and inside the
+    /// clip on both sides and no anchor, handle or outline is left out or culled.
+    fn translate(&mut self, by: Vec2, points: impl IntoIterator<Item = Point>, options: &PathOptionsSettings) -> bool {
+        let key = &self.key;
+        let ppp = f64::from(key.pixels_per_point);
+        let view = key.view.affine();
+        let shift = (view * (Point::ZERO + by)) - (view * Point::ZERO);
+        let moved = [self.moved[0] + shift.x * ppp, self.moved[1] + shift.y * ppp];
+        if moved.iter().any(|p| !p.is_finite() || (p - p.round()).abs() > PIXEL_SLACK) {
+            return false;
+        }
+        // This move in whole physical pixels.
+        let pixels = [moved[0].round() - self.moved[0].round(), moved[1].round() - self.moved[1].round()];
+        let area = key.rect.expand(key.look.reach).intersect(key.clip);
+        // `CanvasView::to_screen` with the affine computed once.
+        let screen = |p: Point| {
+            let s = view * p;
+            egui::pos2(s.x as f32, s.y as f32)
+        };
+        let whole = |from: f32, to: f32, px: f64| ((f64::from(to) - f64::from(from)) * ppp - px).abs() <= PIXEL_SLACK;
+        // The tessellator's `f32` rounding of an edge to pixels (`GuiRounding::round_to_pixels`), in whole pixels.
+        let ppp_f32 = key.pixels_per_point;
+        let snapped = |edge: f32| f64::from((edge * ppp_f32).round());
+        let lands = |from: f32, to: f32, px: f64| snapped(to) - snapped(from) == px;
+        let sides = mark_sides(options, &key.look);
+        // Below this side the tessellator draws a filled square as a line, which it rounds other ways.
+        let feathering = if key.options.feathering { key.options.feathering_size_in_pixels / ppp_f32 } else { 0.0 };
+        if sides.iter().any(|side| *side <= 2.0 * feathering) {
+            return false;
+        }
+        for p in points {
+            let (from, to) = (screen(p), screen(p + by));
+            if !(area.contains(from) && area.contains(to) && whole(from.x, to.x, pixels[0]) && whole(from.y, to.y, pixels[1])) {
+                return false;
+            }
+            for side in sides {
+                let (a, b) = (Rect::from_center_size(from, egui::Vec2::splat(side)), Rect::from_center_size(to, egui::Vec2::splat(side)));
+                // The tessellator tests the built square's `f32` width and height, which can come out below `side`.
+                if a.size() != b.size()
+                    || [a, b].iter().any(|r| r.width() <= 2.0 * feathering || r.height() <= 2.0 * feathering)
+                    || !(lands(a.min.x, b.min.x, pixels[0])
+                        && lands(a.max.x, b.max.x, pixels[0])
+                        && lands(a.min.y, b.min.y, pixels[1])
+                        && lands(a.max.y, b.max.y, pixels[1]))
+                {
+                    return false;
+                }
+            }
+        }
+        let offset = vec2((pixels[0] / ppp) as f32, (pixels[1] / ppp) as f32);
+        self.moved = moved;
+        Arc::make_mut(&mut self.mesh).translate(offset);
+        true
+    }
+}
+
+/// Every anchor and direction handle of `anchors`, in document units. The outlines lie inside the hull of these
+/// points, as a curve lies inside the hull of its points.
+fn knot_points(anchors: &Anchors) -> impl Iterator<Item = Point> + '_ {
+    anchors
+        .paths
+        .iter()
+        .chain(&anchors.plain)
+        .flat_map(|p| &p.subpaths)
+        .flat_map(|sp| &sp.knots)
+        .flat_map(|knot| [knot.anchor, knot.in_ctrl, knot.out_ctrl])
 }
 
 /// One set of anchors as `BezierOverlay` took it: the paths, which anchors are selected and how they show.
@@ -809,7 +892,7 @@ impl Component for AnchorMarks<'_> {
             None => {
                 let shapes = shapes();
                 let mesh = Arc::new(tessellate(shapes, &key));
-                *kept = Some(KeptMesh { key, mesh: Arc::clone(&mesh) });
+                *kept = Some(KeptMesh { key, mesh: Arc::clone(&mesh), moved: [0.0; 2] });
                 mesh
             }
         };
@@ -864,14 +947,20 @@ enum MarkFill {
     Path,
 }
 
+/// The side of an anchor's mark, then of a direction handle's end, under `options`.
+fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
+    let anchor = options.anchor_size.unwrap_or(look.anchor);
+    let handle = if options.handles == HandleStyle::Large { look.large } else { look.anchor };
+    [anchor, handle]
+}
+
 /// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order: every outline, the
 /// selected segment, then the anchors and handles near `rect`, then the handles of the other paths' selected anchors.
 fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect: Rect, look: &MarkLook) {
     let options = set.options;
     let option_color = options.color.map(|[r, g, b]| Color32::from(Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0)));
     let path_color = |path: &EditPath| path.color.map(Color32::from);
-    let anchor_side = options.anchor_size.unwrap_or(look.anchor);
-    let handle_side = if options.handles == HandleStyle::Large { look.large } else { look.anchor };
+    let [anchor_side, handle_side] = mark_sides(options, look);
     let circles = set.shown == AnchorsShown::Curvature;
     let line = |out: &mut Vec<Shape>, points: Vec<egui::Pos2>, closed: bool, segment: bool, color: Option<Color32>| {
         let named = if segment { look.thick } else { look.medium };
@@ -1198,12 +1287,22 @@ impl SelectionMarks {
             self.from = (moved.from.clone(), moved.by);
             self.doc = moved.to.clone();
         }
+        // The kept mesh shows these marks, so it stays theirs under the new key.
+        let was = self.key;
+        if let Some(kept) = self.mesh.get_mut().as_mut().filter(|kept| kept.key.marks == was) {
+            kept.key.marks = key;
+        }
         self.key = key;
         Some(self)
     }
 
-    /// Moves every mark by `by`.
+    /// Moves every mark by `by`, and the kept mesh of the anchor marks with them when it can move as it is
+    /// ([`KeptMesh::translate`]); otherwise the next paint tessellates the marks again.
     fn translate(&mut self, by: Vec2) {
+        let mesh = self.mesh.get_mut();
+        if mesh.as_mut().is_some_and(|kept| !kept.translate(by, knot_points(&self.anchors), &self.anchors.options)) {
+            *mesh = None;
+        }
         let shift = vectorcraft_geom::Affine::translate(by);
         for o in &mut self.outlines {
             o.paths.iter_mut().chain(o.key.as_mut()).for_each(|path| path.apply_affine(shift));
