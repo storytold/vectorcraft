@@ -164,11 +164,12 @@ fn shown_image_node(n: &Node) -> Option<&Node> {
 }
 
 /// Is `n` a group whose members are made or placed from data it holds (a graph, an Objects on
-/// Path, Shaper, dimension, flare or Live Paint group, a compound shape), so that a member added
-/// to it would be placed again, replaced or combined with the others?
+/// Path, Shaper, dimension, flare or Live Paint group, a compound shape, a plug-in's generated
+/// art), so that a member added to it would be placed again, replaced or combined with the others?
 fn generated(n: &Node) -> bool {
     let e = n.extras();
-    e.graph.is_some()
+    e.generated.is_some()
+        || e.graph.is_some()
         || e.objects_on_path.is_some()
         || e.shaper.is_some()
         || e.dimension.is_some()

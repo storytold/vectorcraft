@@ -1077,13 +1077,16 @@ fn insert_puts_the_results_outside_a_live_paint_group() {
     assert!(*d.node(group).unwrap() == before, "the group is unchanged");
 }
 
-/// For an image in a graph, Shaper, dimension or flare group or a compound shape, the results go
-/// beside the group, whose members stay as they are.
+/// For an image in a graph, Shaper, dimension or flare group, a compound shape or a plug-in's
+/// generated art, the results go beside the group, whose members stay as they are.
 #[test]
 fn insert_puts_the_results_outside_the_other_generated_groups() {
     use vectorcraft_doc::dimension::{Dimension, DimensionMode, DimensionOptions};
     type Mark = fn(&mut Node);
-    let kinds: [(&str, Mark); 5] = [
+    let kinds: [(&str, Mark); 6] = [
+        ("plug-in generated art", |g| {
+            g.extras_mut().generated = Some(Box::new(vectorcraft_doc::generated::GeneratedArt::new("test.plugin", "Test", serde_json::Map::new())));
+        }),
         ("graph", |g| g.extras_mut().graph = Some(Box::default())),
         ("Shaper", |g| g.extras_mut().shaper = Some(Box::default())),
         ("dimension", |g| {
