@@ -586,8 +586,18 @@ pub const FORMATS: &[Format] = &[
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
     // DWG drawings, converted to DXF by craft-dwg (`vectorcraft_cad::dwg`) and read by the DXF
     // reader with the DXF import options; `.dws` drawing standards files are DWG drawings too.
-    // Exports don't write them.
-    reader("dwg", "DWG", &["dwg", "dws"], "image/vnd.dwg", false),
+    // Exports write the DXF writer's drawing, converted by craft-dwg, as versions 2000 to 2018,
+    // to `.dwg` only: exporting to `dws` answers with the read-only hint.
+    Format {
+        id: "dwg",
+        label: "DWG",
+        extensions: &["dwg", "dws"],
+        mime: "image/vnd.dwg",
+        read: true,
+        write: true,
+        raster: false,
+        options: dxf::DWG_OPTIONS,
+    },
     // `.dwt` drawing templates, DWG drawings read as `dwg` is; a template opens as a new untitled
     // document. Exports don't write them.
     reader("dwt", "DWG Template", &["dwt"], "image/vnd.dwg", false),
@@ -1179,6 +1189,12 @@ pub fn format_for_name(name: &str) -> Option<&'static Format> {
 pub fn writable_format(format_param: Option<&str>, path: Option<&str>) -> std::result::Result<&'static Format, String> {
     // Formats that can't be written say what to use instead.
     let unknown = |what: String, key: &str| unsupported(key).map_or(what, |u| u.hint.to_string());
+    // A read-only kind of file read under a written format's id (`.dws` is read as `dwg`), named by
+    // the format or by the path the file would be written to.
+    let path_ext = path.map(extension).filter(|e| !e.is_empty());
+    if let Some(hint) = format_param.into_iter().chain(path_ext.as_deref()).find_map(super::dxf::read_only_hint) {
+        return Err(hint.to_string());
+    }
     let f = match (format_param, path.map(extension).filter(|e| !e.is_empty())) {
         (Some(f), _) => format(f).ok_or_else(|| unknown(format!("unknown format `{f}` (see document.formats)"), f))?,
         (None, Some(e)) => format(&e).ok_or_else(|| unknown(format!("unknown extension `.{e}`: pass `format` (see document.formats)"), &e))?,
