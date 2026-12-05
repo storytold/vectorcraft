@@ -571,7 +571,12 @@ impl Writer<'_> {
                 continue;
             };
             if !font.subset {
-                self.note_setting(&format!("the font {name} is embedded whole: its licence doesn't allow subsetting"));
+                let why = if u.face.embedding() == vectorcraft_text::embed::Embedding::Whole {
+                    "its licence doesn't allow subsetting"
+                } else {
+                    "a subset would lose the layout features that place Thai marks"
+                };
+                self.note_setting(&format!("the font {name} is embedded whole: {why}"));
             }
             let shared = uses.iter().filter(|o| described(o) == described(u)).count() > 1;
             let range = if shared { format!(";unicode-range:{}", unicode_range(&u.chars)) } else { String::new() };
