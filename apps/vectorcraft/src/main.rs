@@ -91,7 +91,6 @@ use craft::ui::shell::embed;
 use craft::window::Prefix;
 use craft::window::policy::{TitleBarPref, decide_for};
 use craft::window::restore::Store;
-use craft::window::system::SystemWindows;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
@@ -896,7 +895,8 @@ fn main() -> std::process::ExitCode {
                 if let Some(window) = &winit_window {
                     restore_main_window(window, &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
-                let spec = main_window_spec(shell_info, Arc::new(SystemWindows), host_services::open_link)
+                // A pen or a finger in contact counts as the primary button (`windows_stylus`).
+                let spec = main_window_spec(shell_info, Arc::new(windows_stylus::ContactWindows), host_services::open_link)
                     .placement(Arc::new(Mutex::new(placement)))
                     .frame(decision);
                 let spec = match start_pen(&winit_window) {
