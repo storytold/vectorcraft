@@ -1527,6 +1527,33 @@ fn an_unfinished_position_or_size_does_not_reach_another_object() {
     }
 }
 
+/// A new selection, or none, drops the keyboard focus of a position or size field with the value typed in it, and the
+/// change is announced. A new selection while no field has the focus is not announced.
+#[test]
+fn a_new_selection_that_drops_a_focused_position_field_is_announced() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    const RESET: &str = "The position and size fields were reset";
+    for deselect in [false, true] {
+        let (app, a, b) = two_squares(100.0, 0.0);
+        let mut p = panel(app);
+        p.frame();
+        p.app().run("select.set", json!({"ids": [b]})).unwrap();
+        p.frame();
+        assert!(!p.announces(RESET), "a new selection with no field focused is not announced");
+        p.click_role("X position", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("3+");
+        if deselect {
+            p.app().run("select.none", json!({})).unwrap();
+        } else {
+            p.app().run("select.set", json!({"ids": [a]})).unwrap();
+        }
+        p.frame();
+        assert!(p.announces(RESET), "deselect {deselect}: the change that drops the focused X position field is announced");
+    }
+}
+
 /// After Undo removes the object a value was typed for, a new object can take its node ID. The value is dropped when
 /// that object is selected, so it does not reach an object it was not typed for.
 #[test]

@@ -15,7 +15,9 @@ use craft::draw::ui::transform::{
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, EditResponse, Entry, GlyphLabel, LabelKind, LabelPress, Props, Show, ShowContainer, SideLabel, Sizing};
+use craft::ui::contract::{
+    Bind, EditResponse, Entry, GlyphLabel, LabelKind, LabelPress, Politeness, Props, Show, ShowContainer, SideLabel, Sizing, announce,
+};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
@@ -390,13 +392,18 @@ fn fields<'a>(app: &VectorcraftApp, state: Option<BoxState>, start: Rect, groups
 
 /// Shows `fields` for the edit target `target`. When the target changes by anything but the panel's own command, the
 /// fields are shown under an ID they have not had before: a value typed and not yet entered is dropped with the field's
-/// focus, and a preview that value left running is committed to what it was typed for.
+/// focus, and a preview that value left running is committed to what it was typed for. When one of the fields had the
+/// keyboard focus, the change is announced.
 ///
 /// This stands in for `TransformFields::edit_target` (storytold/craft-libs#<N>) and is removed when the craft-libs pin
 /// includes it.
 fn show_for_target(app: &mut VectorcraftApp, ui: &mut Ui, fields: TransformFields<'_>, target: egui::IdSalt) -> TransformFieldsOutput {
     let memory = ui.scope_id().with("transform-fields-target");
+    let focus_memory = ui.scope_id().with("transform-fields-focus");
     let (last, scope) = ui.data(|d| d.get_temp::<(egui::IdSalt, u64)>(memory)).unwrap_or((target, 0));
+    // The field that had the focus at the end of the last pass, and still has it.
+    let focused_field = ui.data(|d| d.get_temp::<Option<egui::Id>>(focus_memory)).flatten();
+    let had_focus = focused_field.is_some() && ui.ctx().memory(|m| m.focused()) == focused_field;
     if let Some(preview) = app.ui.transform_panel.preview_target {
         // A stale target cannot settle an interaction that replaced the Transform preview.
         if !preview.owns_interaction(app) {
@@ -409,14 +416,24 @@ fn show_for_target(app: &mut VectorcraftApp, ui: &mut Ui, fields: TransformField
             app.ui.transform_panel.preview_target = None;
         }
     }
-    let scope = if last == target || app.ui.transform_panel.own_target == Some(target) {
-        scope
-    } else {
+    let reset = last != target && app.ui.transform_panel.own_target != Some(target);
+    let scope = if reset {
         app.ui.transform_panel.own_target = None;
+        if had_focus {
+            announce(ui.ctx(), tl!("The position and size fields were reset"), Politeness::Polite);
+        }
         scope.wrapping_add(1)
+    } else {
+        scope
     };
     ui.data_mut(|d| d.insert_temp(memory, (target, scope)));
-    ui.push_id(scope, |ui| fields.show(ui)).inner
+    let out = ui.push_id(scope, |ui| fields.show(ui)).inner;
+    // Only a field drawn in this pass counts: after a reset, egui still reports the focus of a field no longer shown.
+    let ctx = ui.ctx().clone();
+    let drawn = |id: egui::Id| ctx.viewport(|vp| vp.this_pass.widgets.get(id).map(|w| w.rect));
+    let focused = ctx.memory(|m| m.focused()).filter(|&id| drawn(id).is_some_and(|rect| out.response.rect.contains_rect(rect)));
+    ui.data_mut(|d| d.insert_temp(focus_memory, focused));
+    out
 }
 
 /// The width and height of the box a row reports, along its own sides.
