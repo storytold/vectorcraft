@@ -608,7 +608,8 @@ fn drop_is_confined(method: &str, params: Value, pointer: bool) {
             std::fs::read(&self.0).map_err(|e| e.to_string())
         }
     }
-    let (mut app, tx, base) = confined(&format!("synthetic-{method}"));
+    // Each scenario has its own directory, so tests running in parallel do not remove each other's files.
+    let (mut app, tx, base) = confined(&format!("synthetic-{method}-{}", if pointer { "pointer" } else { "nopointer" }));
     let ctx = crate::testing::ui_context();
     let outside = base.join("outside/b.svg");
     // The OS holds the file over the window in the pass before it drops it (`hovered`), as a desktop drag does.
