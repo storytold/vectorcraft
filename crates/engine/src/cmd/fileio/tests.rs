@@ -453,14 +453,14 @@ fn open_exts_cover_every_readable_format() {
             assert!(OPEN_EXTS.contains(e), "OPEN_EXTS lacks .{e} ({})", f.label);
         }
     }
-    for e in OPEN_EXTS {
-        assert!(readable_format(e).is_some(), ".{e} in OPEN_EXTS is no readable format");
+    for e in open_exts() {
+        assert!(readable_format(e).is_some(), ".{e} in open_exts() is no readable format");
     }
     let filters: Vec<_> = open_filters().collect();
-    assert_eq!(filters[0], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[0], ("All readable files", open_exts()));
     assert_eq!(
         filters.len(),
-        13 + FORMATS.iter().filter(|f| f.read).count(),
+        13 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
         "and swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export presets, composite \
          fonts, shortcut sets, scripts, plug-ins"
     );
@@ -484,7 +484,7 @@ fn library_open_filters_list_library_formats_first() {
     let filters: Vec<_> = library_open_filters("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS).collect();
     assert_eq!(filters[0], ("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS));
     assert!(filters[0].1.contains(&"ase"));
-    assert_eq!(filters[1], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[1], ("All readable files", open_exts()));
     let styles: &'static [&'static str] = std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT);
     for (label, exts) in [("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS), ("Graphic Style Libraries", styles)] {
         let filters: Vec<_> = library_open_filters(label, exts).collect();
@@ -576,7 +576,7 @@ fn formats_query_lists_readers_writers_and_options() {
     assert!(ids("readable").contains(&"tiff".to_string()) && ids("readable").contains(&"ait".to_string()));
     let png = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "png").unwrap();
     assert_eq!(png["options"]["scale"]["default"], Value::Null);
-    assert_eq!(r["openExtensions"].as_array().unwrap().len(), OPEN_EXTS.len());
+    assert_eq!(r["openExtensions"].as_array().unwrap().len(), open_exts().len());
 }
 
 /// The format ids `command`'s params text lists for `format` (`a|b (default)|c (…)`, up to the

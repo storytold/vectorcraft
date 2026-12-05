@@ -138,8 +138,38 @@ fn targa_depth_reaches_the_file() {
     }
     let tga = export(&mut s, json!({"format": "tga"}));
     assert_eq!(tga[16], 24, "24 bits by default");
-    for bad in [json!({"depth": 8}), json!({"colorModel": "gray"})] {
-        assert!(s.execute("document.export", &merge(json!({"format": "tga"}), bad.clone())).is_err(), "{bad}");
+    for bad in [
+        json!({"depth": 8}),
+        json!({"colorModel": "cmyk"}),
+        json!({"colorModel": "lab"}),
+        json!({"colorModel": "gray", "depth": 24}),
+        json!({"colorModel": "gray", "depth": 32}),
+    ] {
+        let e = s.execute("document.export", &merge(json!({"format": "tga"}), bad.clone())).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn targa_color_model_gray_writes_grayscale() {
+    let mut s = session();
+    let gray = export(&mut s, json!({"format": "tga", "colorModel": "gray"}));
+    assert_eq!((gray[2], gray[16], gray[17]), (3, 8, 0), "grayscale, 8 bits by default, no alpha");
+    let img = image::load_from_memory_with_format(&gray, image::ImageFormat::Tga).unwrap().to_rgba8();
+    assert_eq!(img.dimensions(), (60, 40));
+    assert_eq!(img.get_pixel(5, 5).0, [255; 4], "flattened on white");
+    let black = img.get_pixel(40, 20).0;
+    assert!(black[0] == black[1] && black[1] == black[2] && black[0] < 80, "{black:?}");
+
+    let alpha = export(&mut s, json!({"format": "tga", "colorModel": "gray", "depth": 16}));
+    assert_eq!((alpha[2], alpha[16], alpha[17]), (3, 16, 8), "grayscale with an 8-bit alpha");
+    let img = image::load_from_memory_with_format(&alpha, image::ImageFormat::Tga).unwrap().to_rgba8();
+    assert_eq!(img.get_pixel(5, 5).0[3], 0, "transparent where nothing is drawn");
+    assert_eq!(img.get_pixel(40, 20).0[3], 255);
+
+    for file in [gray, alpha] {
+        let r = s.execute("document.open", &json!({"name": "back.tga", "dataBase64": vectorcraft_format::base64_encode(&file)})).unwrap();
+        assert_eq!(r["format"], "tga");
     }
 }
 

@@ -6,8 +6,8 @@
 //! or with the drawing's origin on the artboard's bottom-left corner. Each DXF layer holding art
 //! becomes a layer (hidden, frozen, locked and non-plotting layers keep that), or all art goes on
 //! one. Lines, polylines with arc segments, circles, arcs, ellipses, splines (NURBS), solid and
-//! gradient hatches, pattern hatches' lines and solids become paths; text and multiline text
-//! point type; named blocks symbols
+//! gradient hatches, pattern hatches' lines, solids and regions become paths; text and multiline
+//! text point type; named blocks symbols
 //! (anonymous ones, such as dimensions, groups of their art). Colours (indexed and true colour),
 //! lineweights, linetypes and transparency come through layers and blocks as CAD apps resolve
 //! them. What can't come in is listed in the warnings.
@@ -18,8 +18,10 @@
 //! - `curve`: bulges, arcs, ellipses and NURBS as Bézier paths.
 //! - `hatch`: pattern hatches' lines and gradient hatches' fills.
 //! - `text`: text values to plain text.
+//! - `acis`: a region's solid-modeler data as its outline.
 //! - `build`: items to the document.
 
+mod acis;
 mod build;
 mod curve;
 mod entity;
@@ -240,3 +242,5 @@ pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
 mod tests;
 #[cfg(test)]
 mod tests_dwg;
+#[cfg(test)]
+mod tests_region;
