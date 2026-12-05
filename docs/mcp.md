@@ -12908,16 +12908,21 @@ separator, then by its file name in that folder. Its model space comes in at its
 unit to the host's, as a symbol named after the reference; its layers, linetypes, text styles and blocks are named
 `<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. Its layer `0` is not
 renamed: art on it takes the layer of the insert that places the reference. References nest up to
-8 deep; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
+8 deep, and the blocks of each referenced drawing nest up to 8 deep within it, as the imported drawing's do; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
 drawing, are not followed. One import reads at most 64 referenced drawings and 256 MB. A reference that isn't found is left out with a warning naming
-it. `dxf.xrefPaths: {name: path}` reads a reference (by its name, `Plan|Doors` for one nested in `Plan`) from another
+it. A drawing placed by the user shows its warnings in the status bar ("Placed with 2 notes: …", each warning in the
+message's hover), and a drawing with no art left to place names the warnings in its error. `dxf.xrefPaths: {name: path}` reads a reference (by its name, `Plan|Doors` for one nested in `Plan`) from another
 file, a relative path from the working folder. `document.dxfInfo` lists `xrefs: [{name, path, found}]`, `found`
 being the file found at the stored path, or `null`: it does not read the file or apply `xrefPaths`, so the import can
 still leave out a file it lists (one past the 256 MB allowance, or one that can't be read). The DXF Import Options
 dialog lists the drawing's own references and the nested ones its preview did not find; a nested reference that was
-found has no row. Locate… picks the drawing for a listed reference, which shows as found once the preview has read it.
+found has no row. Locate… picks the drawing for a listed reference. A reference shows as found once the preview has read
+its drawing; a file that isn't there, isn't a drawing or is past the allowance shows as not found. OK waits while a
+Locate… picker is open, and takes the drawing it gave.
 Where files are read off the UI thread, the preview reads the references on a background job and Cancel closes the
-dialog at once; elsewhere (the web, `VECTORCRAFT_SYNC_OPEN`) it reads them on the UI thread, and Cancel and Escape wait
+dialog at once. A change to the layout or a located file starts its preview at once; a preview of earlier choices still
+running is left to end, and while one is, a further change waits for it. Elsewhere (the web, `VECTORCRAFT_SYNC_OPEN`)
+the preview reads the references on the UI thread, and Cancel and Escape wait
 for that read.
 
 DWG drawings (by content or the `.dwg` extension) open, place and answer `document.dxfInfo` the same way, with the

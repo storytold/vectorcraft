@@ -69,6 +69,8 @@ pub(super) struct File {
     pub parent: Option<usize>,
     /// Its block in the parent (upper case).
     pub block: String,
+    /// The reference's name (a nested one's with its parents': `Plan|Doors`).
+    pub name: String,
     /// What the read of it left out.
     pub notes: Vec<String>,
 }
@@ -174,7 +176,7 @@ impl<'o, 'r> Loader<'o, 'r> {
                 continue;
             };
             let index = self.files.len();
-            self.files.push(File { tags, parent, block: key, notes });
+            self.files.push(File { tags, parent, block: key, name: full.clone(), notes });
             self.chain.push(identity);
             self.load(inner, Some(index), Some(&found), &format!("{full}|"), depth + 1);
             self.chain.pop();

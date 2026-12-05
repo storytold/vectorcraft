@@ -400,7 +400,11 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
         (on_artboard(&symbols, &layers, board), crop.then_some(board))
     };
     let natural = clip.or_else(|| shown_bounds(&symbols, &nodes));
-    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
+    // What the read left out (a referenced drawing not found) can be why nothing is left.
+    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| {
+        let none = format!("`{name}` has no art to place");
+        bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
+    })?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
 }
 

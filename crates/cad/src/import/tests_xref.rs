@@ -450,6 +450,46 @@ fn references_stop_eight_deep() {
     assert!(r.warnings.iter().any(|w| w.contains("nested more than 8 deep")), "{:?}", r.warnings);
 }
 
+/// Drawings `d0.dxf` to `d6.dxf`, each referencing the next as `Next`, and `d7.dxf` holding `last`:
+/// eight referenced drawings in all.
+fn eight_deep(last: Vec<u8>) -> Disk {
+    const PATHS: [&str; 8] = ["d0.dxf", "d1.dxf", "d2.dxf", "d3.dxf", "d4.dxf", "d5.dxf", "d6.dxf", "d7.dxf"];
+    let chain = |next: &'static str| drawing(&[], &[], &xref_block("Next", next, "4"), &insert("Next", "0", "0"));
+    let mut files: Vec<(&'static str, Vec<u8>)> = PATHS.windows(2).map(|w| (w[0], chain(w[1]))).collect();
+    files.push(("d7.dxf", last));
+    Disk::new(&files)
+}
+
+#[test]
+fn a_named_block_in_the_eighth_referenced_drawing_is_drawn() {
+    let mut door = vec![(0, "BLOCK"), (8, "0"), (2, "Door"), (70, "0"), (10, "0"), (20, "0")];
+    door.extend_from_slice(WALL);
+    door.push((0, "ENDBLK"));
+    let disk = eight_deep(drawing(&[], &[], &door, &insert("Door", "0", "0")));
+    let host = drawing(&[], &[], &xref_block("Next", "d0.dxf", "4"), &insert("Next", "0", "0"));
+    let r = disk.import(&host, &points());
+    assert_eq!(disk.asked.borrow().len(), 8);
+    assert!(r.warnings.iter().all(|w| !w.contains("nested")), "{:?}", r.warnings);
+    let door = format!("{}Door", "Next|".repeat(8));
+    assert!(matches!(symbol(&r.document, &door).kind, NodeKind::Path { .. }), "{:?}", names(&r.document));
+}
+
+#[test]
+fn the_eighth_reference_placed_through_a_block_is_drawn() {
+    let disk = eight_deep(drawing(&[], &[], &[], WALL));
+    // The host places `Next` inside its own block `Wrap`.
+    let mut blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Wrap"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend(insert("Next", "0", "0"));
+    blocks.push((0, "ENDBLK"));
+    blocks.extend(xref_block("Next", "d0.dxf", "4"));
+    let host = drawing(&[], &[], &blocks, &insert("Wrap", "0", "0"));
+    let r = disk.import(&host, &points());
+    assert_eq!(disk.asked.borrow().len(), 8);
+    assert!(r.warnings.iter().all(|w| !w.contains("nested")), "{:?}", r.warnings);
+    let eighth = vec!["Next"; 8].join("|");
+    assert!(matches!(symbol(&r.document, &eighth).kind, NodeKind::Path { .. }), "{:?}", names(&r.document));
+}
+
 #[test]
 fn a_drawing_in_another_unit_comes_in_at_the_imported_drawings_scale() {
     // The host is in millimetres, plan.dxf in centimetres: its 10 units are 100 mm.
@@ -535,11 +575,30 @@ fn a_referenced_drawings_dashes_keep_its_own_linetype_scale() {
 
 #[test]
 fn reads_stop_at_the_byte_allowance() {
-    let disk = Disk::new(&[("plan.dxf", plan())]);
-    let read = |s: &str, f: Option<&str>, _: u64| disk.read(s, f, 0);
+    // `at.dxf` and `over.dxf` stand for files of the sizes given here: `at.dxf` takes the whole
+    // allowance, and `over.dxf` one byte more than what is left after `at.dxf`'s real bytes.
+    let at = plan();
+    let left = MAX_XREF_BYTES - at.len() as u64;
+    let sizes = HashMap::from([("at.dxf", MAX_XREF_BYTES), ("over.dxf", left + 1)]);
+    let disk = Disk::new(&[("at.dxf", at), ("over.dxf", plan())]);
+    let allowances = RefCell::new(vec![]);
+    let read = |s: &str, f: Option<&str>, max: u64| {
+        allowances.borrow_mut().push((s.to_string(), max));
+        match sizes.get(s) {
+            Some(size) if *size > max => XrefFile::TooLarge { path: format!("/x/{s}") },
+            _ => disk.read(s, f, u64::MAX),
+        }
+    };
+    let mut blocks = xref_block("At", "at.dxf", "4");
+    blocks.extend(xref_block("Over", "over.dxf", "4"));
+    let mut entities = insert("At", "0", "0");
+    entities.extend(insert("Over", "0", "0"));
+    let host = drawing(&[], &[], &blocks, &entities);
     let none = Xrefs::none();
-    let r = import_with(&host("4"), &points(), &Xrefs { path: None, read: &read, ..none }).unwrap();
-    assert!(r.document.symbols.is_empty());
+    let r = import_with(&host, &points(), &Xrefs { path: None, read: &read, ..none }).unwrap();
+    assert_eq!(allowances.into_inner(), [("at.dxf".to_string(), MAX_XREF_BYTES), ("over.dxf".to_string(), left)]);
+    // The file at the allowance is drawn; the one a byte over it is left out.
+    assert_eq!(names(&r.document), ["At"]);
     assert!(r.warnings.iter().any(|w| w.contains("256 MB")), "{:?}", r.warnings);
 }
 

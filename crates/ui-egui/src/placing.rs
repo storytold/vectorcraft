@@ -597,14 +597,18 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
     match r {
         Err(e) if p.dropped => app.status(format!("Couldn't place {name}: {e}")),
         Err(e) => app.status(e),
-        // What didn't come in (a referenced drawing that went missing after its preview) shows
-        // in the status bar, each warning in turn; the last stays.
-        Ok(warnings) => {
-            for w in warnings {
-                app.status(w);
-            }
-        }
+        // What didn't come in (a referenced drawing that went missing after its preview).
+        Ok(warnings) => report_warnings(app, warnings),
     }
+}
+
+/// Show the `warnings` of a place in the status bar: the first, with how many there are, and all
+/// of them in the status bar's hover ([`crate::io::show_with_notes`]). A place without warnings
+/// shows nothing.
+pub(crate) fn report_warnings(app: &mut VectorcraftApp, warnings: Vec<String>) {
+    let Some(first) = warnings.first() else { return };
+    let status = crate::i18n::msg_n(warnings.len() as u64, "Placed with {n} note: {first}", "Placed with {n} notes: {first}", &[("first", first)]);
+    crate::io::show_with_notes(app, status, warnings);
 }
 
 /// The `warnings` of a `file.place` result.

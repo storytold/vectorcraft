@@ -199,3 +199,13 @@ fn placing_a_drawing_reads_its_references() {
     s.execute("file.place", &json!({"path": path, "dxf": {}})).unwrap();
     assert_eq!(symbols(&s), ["Plan"]);
 }
+
+#[test]
+fn a_drawing_with_only_a_missing_reference_names_it_when_it_cannot_be_placed() {
+    let dir = Folder::new("place-missing");
+    let path = dir.write("host.dxf", &host("plan.dxf"));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let e = s.execute("file.place", &json!({"path": path, "dxf": {}})).unwrap_err().to_string();
+    assert!(e.contains("has no art to place") && e.contains("`Plan`") && e.contains("wasn't found"), "{e}");
+}

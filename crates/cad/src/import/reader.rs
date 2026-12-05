@@ -52,6 +52,8 @@ pub(crate) struct BlockDef<'a> {
     pub regions: Rc<HashMap<u64, Vec<u8>>>,
     /// A reference to another drawing whose art isn't in this file (not found, or not read).
     pub xref: bool,
+    /// An external reference whose drawing was read: its art is that drawing's model space.
+    pub attached: bool,
     /// An overlay: a reference that is not followed when the drawing holding it is itself referenced.
     pub overlay: bool,
     /// A saved block owned by an external reference.
@@ -149,6 +151,7 @@ impl<'a> Drawing<'a> {
                 name: b.name.to_string(),
                 base: point(b.base()),
                 xref: b.is_xref(),
+                attached: false,
                 overlay: b.flags() & 8 != 0,
                 dependent: b.flags() & 16 != 0,
                 xref_path: b.xref_path().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
@@ -231,6 +234,7 @@ impl<'a> Drawing<'a> {
             b.records = records;
             b.regions = child.regions;
             b.xref = false;
+            b.attached = true;
             b.prefix = Some(name);
             b.scale = scale;
             // The base point is in `child`'s units: this drawing's base point, measured in them.

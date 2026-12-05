@@ -274,14 +274,27 @@ impl<'d, 'a> Build<'d, 'a> {
         self.d.blocks.get(name).map_or(Affine::IDENTITY, |b| b.frame())
     }
 
-    /// Enter block `name` `depth` deep; false (with a warning) when too deep or inside itself.
+    /// Enter block `name` `depth` deep; false (with a warning) when too deep or inside itself. An
+    /// external reference read in isn't counted: it holds another drawing, whose blocks nest from 0
+    /// again ([`Self::inner`]), and the import reads references at most [`MAX_NEST`] deep.
     fn enter(&mut self, name: &str, depth: u32) -> bool {
-        if depth >= MAX_NEST || self.stack.iter().any(|s| s == name) {
+        if (depth >= MAX_NEST && !self.is_attached(name)) || self.stack.iter().any(|s| s == name) {
             self.warn(NESTED);
             return false;
         }
         self.stack.push(name.to_string());
         true
+    }
+
+    /// Whether block `name` is an external reference whose drawing was read in.
+    fn is_attached(&self, name: &str) -> bool {
+        self.d.blocks.get(name).is_some_and(|b| b.attached)
+    }
+
+    /// How deep the items of block `name`, entered `depth` deep, are: those of an external
+    /// reference read in start from 0, as its drawing's own model space does.
+    fn inner(&self, name: &str, depth: u32) -> u32 {
+        if self.is_attached(name) { 0 } else { depth + 1 }
     }
 
     /// A block's bounds in its coordinates less its base point.
@@ -293,7 +306,8 @@ impl<'d, 'a> Build<'d, 'a> {
         if !self.enter(name, depth) {
             return None;
         }
-        let b = items.iter().fold(None, |acc, it| vectorcraft_geom::union_opt(acc, self.item_bounds(it, depth + 1)));
+        let inner = self.inner(name, depth);
+        let b = items.iter().fold(None, |acc, it| vectorcraft_geom::union_opt(acc, self.item_bounds(it, inner)));
         self.stack.pop();
         let frame = self.frame(name);
         let b = b.map(|r| frame.transform_rect_bbox(r));
@@ -340,6 +354,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if !self.enter(name, depth) {
             return false;
         }
+        let inner = self.inner(name, depth);
         let mut s = false;
         for it in items.iter() {
             let p = &it.props;
@@ -347,7 +362,7 @@ impl<'d, 'a> Build<'d, 'a> {
             s |= p.color == Col::ByBlock || p.lineweight == Lw::ByBlock || p.linetype == "BYBLOCK" || p.alpha == Alpha::ByBlock;
             s |= on_zero && (p.color == Col::ByLayer || p.lineweight == Lw::ByLayer || p.linetype == "BYLAYER");
             if let Geom::Insert(ins) = &it.geom {
-                s |= !ins.attribs.is_empty() || self.is_sensitive(&ins.block, depth + 1);
+                s |= !ins.attribs.is_empty() || self.is_sensitive(&ins.block, inner);
             }
             if s {
                 break;
@@ -665,13 +680,14 @@ impl<'d, 'a> Build<'d, 'a> {
         // Symbols of blocks inside an external reference are drawn at its unit scale.
         let outer = self.unit;
         self.unit *= self.d.blocks.get(name).map_or(1.0, |b| b.scale);
+        let inner = self.inner(name, depth);
         let mut nodes = vec![];
         for it in items.iter() {
             // Art on a hidden layer stays hidden inside blocks.
             if self.d.layer(self.layer_name(&it.props, inh)).is_some_and(|l| l.hidden) && it.props.layer != "0" {
                 continue;
             }
-            nodes.extend(self.item(it, map, inh, depth + 1));
+            nodes.extend(self.item(it, map, inh, inner));
         }
         self.unit = outer;
         self.stack.pop();
