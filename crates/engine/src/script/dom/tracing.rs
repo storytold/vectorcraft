@@ -898,7 +898,11 @@ fn options_load(h: &Host, a: &[Data]) -> Answer {
     let wanted = vectorcraft_trace::preset(name).or_else(|| h.session.borrow().trace_preset(name).map(|q| q.params.clone()));
     let wanted = wanted.ok_or_else(|| HostError::Error("TracingOptions.loadFromPreset: no built-in or saved preset has that name".into()))?;
     let same = serde_json::to_value(&wanted).ok().as_ref().and_then(Value::as_object) == Some(&params);
-    if !(same && preset.eq_ignore_ascii_case(name)) {
+    // A built-in preset answers to its name with or without brackets (`[Default]`).
+    let key = |n: &str| {
+        if vectorcraft_trace::preset(n).is_some() { n.trim().trim_start_matches('[').trim_end_matches(']').to_string() } else { n.to_string() }
+    };
+    if !(same && key(&preset).eq_ignore_ascii_case(&key(name))) {
         let mut p = Map::new();
         p.insert("preset".into(), json!(name));
         retrace(h, item, p)?;

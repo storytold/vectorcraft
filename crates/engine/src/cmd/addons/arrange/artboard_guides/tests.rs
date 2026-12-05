@@ -199,6 +199,30 @@ fn collinear_midpoints_do_not_add_another_guide_or_history_step() {
 }
 
 #[test]
+fn a_closing_anchor_on_the_first_one_does_not_add_another_guide_or_history_step() {
+    let mut s = session();
+    let r = s.execute(COMMAND, &json!({})).unwrap();
+    let [id] = ids(&r)[..] else { panic!("one guide: {r}") };
+    let b = board(&s, 0);
+    let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)];
+    for reverse in [false, true] {
+        let mut points = corners.to_vec();
+        if reverse {
+            points.reverse();
+        }
+        points.push(points[0]);
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("guide path") };
+        *path = PathData::single(SubPath::polyline(&points, true));
+        let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+        let again = s.execute(COMMAND, &json!({})).unwrap();
+        assert_eq!(again, json!({"ids": [], "layer": r["layer"], "skipped": 1}), "reverse: {reverse}");
+        assert_eq!(steps(&s), n);
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
 fn handles_along_a_side_still_match_and_handles_off_it_do_not() {
     let mut s = session();
     let r = s.execute(COMMAND, &json!({})).unwrap();

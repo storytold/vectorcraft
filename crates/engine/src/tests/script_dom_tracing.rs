@@ -1658,3 +1658,28 @@ fn retraced_plugin_is_the_same_object_as_its_collection_handle() {
     assert_eq!(out, vec![json!(true); 5]);
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn loading_the_same_preset_in_bracket_form_does_not_trace_again() {
+    let base = folder("retrace-bracket-preset");
+    // Silhouettes then [Default] leaves the tracing with the stored name `[Default]`.
+    for (first, second) in [("Default", "[Default]"), ("Silhouettes', '[Default]", "Default"), ("Silhouettes", "[silhouettes]")] {
+        let (mut s, _) = session(&base, false);
+        let out = log(
+            &mut s,
+            &base,
+            &format!(
+                "var o = app.activeDocument.rasterItems[0].trace().tracing.tracingOptions, names = ['{first}'];\
+                 for (var i = 0; i < names.length; i++) o.loadFromPreset(names[i]); vc.log(o.preset);"
+            ),
+        );
+        assert_eq!(out, [json!(first.rsplit('\'').next().unwrap())], "{first}");
+        let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+        let steps = undo_steps(&s);
+        let out = log(&mut s, &base, &format!("vc.log(app.activeDocument.pageItems[0].tracing.tracingOptions.loadFromPreset('{second}'));"));
+        assert_eq!(out, [json!(true)], "{first} then {second}");
+        assert!(vectorcraft_format::save(&s.active().unwrap().doc, false) == before, "{first} then {second}: the document changed");
+        assert_eq!(undo_steps(&s), steps, "{first} then {second}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
