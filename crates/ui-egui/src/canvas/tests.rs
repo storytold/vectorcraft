@@ -6371,6 +6371,23 @@ fn a_drag_s_views_stay_within_half_a_pixel_of_the_pointer() {
     }
 }
 
+/// A drag's rounding is not owed to the pans after it: a drag by 0.4 device pixels leaves the view where it was and
+/// nothing owed, so a later step of 0.2 device pixels does not move the view either.
+#[test]
+fn a_drag_leaves_nothing_owed_to_later_pans() {
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    let start = CanvasView::new(rect, Point::new(100.0, 80.0), 1.0);
+    let mut asked = start;
+    asked.center = start.center - start.unmap_vec(vec2(0.4, 0.0));
+    let (view, rest) = super::settled_on_device_pixels(Some(super::PanRest::none(start, 1.0)), asked, false);
+    assert_eq!(view.center, start.center, "a drag by 0.4 device pixels rounds to no move");
+    assert_eq!(rest.map(|rest| rest.owed), Some((0.0, 0.0)), "the drag leaves nothing owed");
+    let mut stepped = view;
+    stepped.center = view.center - view.unmap_vec(vec2(0.2, 0.0));
+    let (after, _) = super::settled_on_device_pixels(rest, stepped, true);
+    assert_eq!(after.center, view.center, "a step of 0.2 device pixels alone does not move the view");
+}
+
 /// Steps a tool takes from where the view was (a drag's autoscroll, the Hand's glide) keep the parts of a pixel they
 /// leave: after each pass the view is within half a device pixel of all the steps together.
 #[test]
