@@ -354,14 +354,26 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
     panel.click_role("Profile", Role::COMBO_BOX);
     assert!(!panel.enabled("Delete Profile"), "Uniform profile cannot be deleted");
 
-    // Custom profile: clicking Add to Profiles saves immediately without opening a name dialog,
-    // and user-added rows hide their text captions in the dropdown.
+    // Custom profile: Add to Profiles asks for a name and saves the profile under it, and user-added rows hide
+    // their text captions in the dropdown.
     panel.app().session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
     panel.frame();
     assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Custom"));
     panel.click("Add to Profiles");
-    assert!(crate::tests::picks::open_dialogs(&panel.app()).is_empty(), "Add to Profiles does not prompt for a name");
+    assert!(panel.app().session.prefs.width_profiles.is_empty(), "Add to Profiles saves nothing before the name is given");
+    {
+        let mut app = panel.app();
+        let dialog = crate::tests::picks::open_dialogs(&app).first().map(|d| d.id).expect("Add to Profiles asks for a name");
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("name", serde_json::json!("Ribbon"))], true);
+    }
+    panel.frame();
     let saved_label = panel.app().session.profile_entries().find(|e| !e.built_in).map(|e| e.label.to_owned()).unwrap();
+    assert_eq!(saved_label, "Ribbon", "the profile is saved under the name given");
+    // The name dialog may have closed the list on taking focus; the checks below read the open list.
+    if !panel.shows("Reset Profiles") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    assert!(panel.enabled("Delete Profile"), "the saved profile the stroke uses can be deleted");
     let face_rect = panel.rect("Profile");
     let popup_captions: Vec<_> = panel.painted(&saved_label).into_iter().filter(|r| !face_rect.contains(r.center())).collect();
     assert!(popup_captions.is_empty(), "user-added profile shows no caption text in the pulldown: {popup_captions:?}");

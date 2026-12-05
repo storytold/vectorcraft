@@ -941,8 +941,10 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 fn apply_profile_action(app: &mut VectorcraftApp, action: ProfileAction) {
     match action {
+        // Asks for the new profile's name, as the ≡ menu's Add to Profiles… does.
         ProfileAction::Add => {
-            crate::menus::invoke(app, "stroke.widthProfile.add", json!({"name": app.session.next_profile_name()}));
+            let params = add_profile_params(app);
+            crate::menus::invoke(app, "ui.paramDialog", params);
         }
         ProfileAction::Delete(Some(name)) => {
             crate::menus::invoke(app, "stroke.widthProfile.delete", json!({"name": name}));
@@ -956,11 +958,14 @@ fn apply_profile_action(app: &mut VectorcraftApp, action: ProfileAction) {
     }
 }
 
+/// The `ui.paramDialog` params that ask for the name of a new saved profile.
+fn add_profile_params(app: &VectorcraftApp) -> Value {
+    json!({"command": "stroke.widthProfile.add", "label": "Variable Width Profile", "params": {"name": app.session.next_profile_name()}})
+}
+
 /// The command a ≡ menu row runs to ask for the name of a new saved profile.
 fn add_profile(app: &VectorcraftApp) -> CommandRef {
-    let params =
-        json!({"command": "stroke.widthProfile.add", "label": "Variable Width Profile", "params": {"name": app.session.next_profile_name()}});
-    CommandRef::with_params("ui.paramDialog", params)
+    CommandRef::with_params("ui.paramDialog", add_profile_params(app))
 }
 
 /// The rows of the Stroke panel's ≡ menu; their titles and enabled flags come from [`menu_states`].
