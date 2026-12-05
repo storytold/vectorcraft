@@ -406,6 +406,31 @@ fn tool_keys_choose_their_tools() {
     }
 }
 
+/// E with the Extend Path tool and no drag cycles the tool's shape; with another tool E still chooses Free Transform.
+#[test]
+fn e_with_the_extend_path_tool_cycles_its_shape_without_a_drag() {
+    let press_e = |tool: &str| {
+        let mut app = new_app();
+        let ctx = ready(&mut app);
+        app.select_tool(tool);
+        focus_canvas(&mut app, &ctx);
+        assert!(!app.session.tool_busy());
+        key_frame(&mut app, &ctx, typed(Key::E, Modifiers::NONE, "e"));
+        app
+    };
+    let app = press_e("selection");
+    assert_eq!(app.session.tool_id(), "freeTransform", "E's shortcut with a tool that does not use E");
+
+    let extend = vectorcraft_tools::addons::extend_path::ID;
+    let mut app = press_e(extend);
+    assert_eq!(app.session.tool_id(), extend, "E is the tool's key");
+    assert_eq!(app.session.tool_options()["mode"], "bezier", "E cycles straight to bezier");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    key_frame(&mut app, &ctx, typed(Key::E, Modifiers::NONE, "e"));
+    assert_eq!(app.session.tool_options()["mode"], "arc", "a second E cycles on");
+}
+
 /// A tool bound to a key that types nothing, a panel and a command, and a held Cmd+= zooms on.
 #[test]
 fn shortcuts_run_tools_panels_and_commands() {
