@@ -284,7 +284,7 @@ fn highlighted<'a>(d: &'a Document, sel: &'a [String]) -> Vec<&'a str> {
 
 /// The `swatch`'s paint as the panel shows it, and whether it is global and spot. A tint swatch shows its base's kind;
 /// a spot colour shows the colour its art shows (a Lab one's CMYK equivalent when the Spot Colors options use those).
-fn shown(d: &Document, s: &Swatch) -> (Paint, bool, bool) {
+pub(crate) fn shown(d: &Document, s: &Swatch) -> (Paint, bool, bool) {
     let (global, spot) = s.tint_of().and_then(|(base, _)| d.swatch(base)).map_or((s.global, s.spot), |b| (b.global, b.spot));
     let paint = match s.paint {
         Paint::Solid { color, swatch: None, .. } if spot => Paint::solid(d.linked_color(color, true)),
