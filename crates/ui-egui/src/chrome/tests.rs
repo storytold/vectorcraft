@@ -3629,3 +3629,60 @@ fn the_control_bar_selects_similar_objects() {
     bar.app().run("window.control.options", json!({"group": "objectOptions"})).unwrap();
     assert!(bar.settle().find("Select Similar Objects").is_some(), "Object Options on again");
 }
+
+/// Clicking Stroke:, Opacity: or Style: on the Control bar opens its panel in a popover anchored to that link rather
+/// than at the window's left edge or in the dock flyout; Stroke: in the Control bar stays independent of Properties'
+/// Stroke row.
+#[test]
+fn control_bar_panel_links_open_anchored_popovers() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(2400.0, 700.0), |app, ui| {
+        super::control_bar(app, ui);
+        crate::panels::properties::show(app, ui);
+    });
+    bar.room(egui::vec2(2400.0, 700.0)).settle();
+
+    let assert_anchored = |bar: &Shown, link: &Target, content: &Target, label: &str| {
+        assert!(link.rect.left() > 80.0, "{label}: link {:?} sits past the left edge", link.rect);
+        assert!(content.rect.top() >= link.rect.bottom() - 2.0, "{label}: popover {:?} opens below {:?}", content.rect, link.rect);
+        assert!(
+            (content.rect.center().x - link.rect.center().x).abs() < 220.0 && content.rect.left() > 40.0,
+            "{label}: popover {:?} anchors horizontally near {:?}, not on the left side",
+            content.rect,
+            link.rect
+        );
+        assert!(bar.app().ui.open_panel.is_none(), "{label}: opens as a popover rather than a dock flyout");
+    };
+
+    // Stroke: opens its popover under the Control bar's link and leaves Properties' Stroke row closed.
+    let stroke_link = caption(&bar, "Stroke:").expect("Stroke: link");
+    assert!(bar.find("Dashed line").is_none(), "Stroke popover starts closed");
+    bar.click_on(&stroke_link).settle();
+    let dashed: Vec<_> = bar.fixture.by_role(Role::CHECK_BOX).into_iter().filter(|t| bar.tree().name_of(t.node) == Some("Dashed line")).collect();
+    assert_eq!(dashed.len(), 1, "Control bar and Properties keep separate Stroke popovers: {dashed:?}, names: {:?}", bar.names());
+    assert_anchored(&bar, &stroke_link, &dashed[0], "Stroke:");
+    bar.click_on(&stroke_link).settle();
+    assert!(bar.find("Dashed line").is_none(), "a second click closes the Stroke popover");
+
+    // Opacity: opens Transparency in an anchored popover.
+    let opacity_link = caption(&bar, "Opacity:").expect("Opacity: link");
+    assert!(bar.find("Isolate Blending").is_none(), "Transparency popover starts closed");
+    bar.click_on(&opacity_link).settle();
+    let isolate = bar.find("Isolate Blending").unwrap_or_else(|| panic!("Transparency popover opens: {:?}", bar.names()));
+    assert_anchored(&bar, &opacity_link, &isolate, "Opacity:");
+    bar.click_on(&opacity_link).settle();
+    assert!(bar.find("Isolate Blending").is_none(), "a second click closes Transparency");
+
+    // Style: opens Graphic Styles in an anchored popover.
+    let style_link = caption(&bar, "Style:").expect("Style: link");
+    assert!(bar.find("Break Link to Graphic Style").is_none(), "Graphic Styles popover starts closed");
+    bar.click_on(&style_link).settle();
+    let break_link = bar.find("Break Link to Graphic Style").unwrap_or_else(|| panic!("Graphic Styles popover opens: {:?}", bar.names()));
+    assert_anchored(&bar, &style_link, &break_link, "Style:");
+    bar.click_on(&style_link).settle();
+    assert!(bar.find("Break Link to Graphic Style").is_none(), "a second click closes Graphic Styles");
+}
