@@ -885,6 +885,7 @@ fn main() -> std::process::ExitCode {
                 if let Some(window) = &winit_window {
                     restore_main_window(window, &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
+                // A pen or a finger in contact counts as the primary button (`windows_stylus`).
                 let spec =
                     main_window_spec(shell_info, Arc::new(window_system::DesktopWindows::new(winit_window.as_ref())), host_services::open_link)
                         .placement(Arc::new(Mutex::new(placement)))

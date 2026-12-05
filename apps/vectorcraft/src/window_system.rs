@@ -6,8 +6,10 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use craft::behavior::{Monitor, MonitorKey};
-use craft::window::system::{HeldButtons, SystemWindows, WindowSystem};
+use craft::window::system::{HeldButtons, WindowSystem};
 use winit::window::Window;
+
+use crate::windows_stylus::ContactWindows;
 
 /// How long one listing of the monitors is used. Placement asks for the monitors several times a frame; a display
 /// that is added, removed or moved shows up in the first listing after this.
@@ -67,7 +69,8 @@ fn from_edges(left: i32, top: i32, right: i32, bottom: i32) -> Option<([i32; 2],
     Some(([left, top], [width, height]))
 }
 
-/// The platform's window services, with the monitors listed through winit. On macOS no monitors are listed: winit
+/// The platform's window services with a pen or a finger in contact counted as the primary button
+/// ([`ContactWindows`]), and the monitors listed through winit. On macOS no monitors are listed: winit
 /// gives each display's position in that display's own scale, so the pixel areas of displays with different scales
 /// overlap and placement could pick the wrong one. Elsewhere monitors with different scales are not listed either
 /// ([`one_scale`]).
@@ -93,23 +96,23 @@ impl DesktopWindows {
 
 impl WindowSystem for DesktopWindows {
     fn desktop_pointer(&self) -> Option<[f32; 2]> {
-        SystemWindows.desktop_pointer()
+        ContactWindows.desktop_pointer()
     }
 
     fn buttons_held(&self) -> Option<HeldButtons> {
-        SystemWindows.buttons_held()
+        ContactWindows.buttons_held()
     }
 
     fn discard_marked_text(&self) -> bool {
-        SystemWindows.discard_marked_text()
+        ContactWindows.discard_marked_text()
     }
 
     fn command_held(&self) -> Option<bool> {
-        SystemWindows.command_held()
+        ContactWindows.command_held()
     }
 
     fn warp_pointer(&self, to: [f32; 2]) -> bool {
-        SystemWindows.warp_pointer(to)
+        ContactWindows.warp_pointer(to)
     }
 
     /// The monitors of the last listing, listed again once [`RELIST_AFTER`] has passed. A listing that fails keeps

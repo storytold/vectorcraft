@@ -98,6 +98,7 @@ fn rasters_of_type_follow_image_smoothing() {
             visible: vectorcraft_geom::Rect::new(0.0, 0.0, 160.0, 160.0),
             px: 1.0,
             opts: &opts,
+            hidden_inputs: Frame::hidden_inputs(&opts),
             ink: crate::ink::Ink::Display,
             output: Affine::IDENTITY,
             plates: None,
