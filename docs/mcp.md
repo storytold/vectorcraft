@@ -3214,8 +3214,8 @@ through `$`:
   its tracing` and changes nothing; a hidden source image (the default) throws `Cannot move`. Moving or duplicating
   an image to the bottom of an ordinary group named `Image Trace` throws `Only Image Trace can make a tracing` before
   the document changes, as renaming such a group does. `move`, `remove()` and `zOrder` throw the same error, with
-  nothing changed, when they would leave an image at the bottom of such a group, and so do `groupItems.removeAll()`
-  and `compoundPathItems.removeAll()`. An object of
+  nothing changed, when they would leave an image at the bottom of such a group, and so do `groupItems.removeAll()`,
+  `compoundPathItems.removeAll()`, `pathItems.removeAll()` and `textFrames.removeAll()`. An object of
   another document throws `Cross-document placement is not available`, and when
   `node.move` refuses the place of a copy, `duplicate` throws that error and leaves the documents, the selection and
   the undo history as they were before the call. `move` on an object that is hidden or locked, inside a hidden or
@@ -3741,12 +3741,13 @@ through `$`:
   count the seam fills of an Abutting trace, `usedColorCount` counts the different fill and stroke paints, and
   `imageResolution` is the image's pixels per inch as placed, an error for an image placed at different resolutions
   across and down. Assigning an option, or `loadFromPreset(name)`, traces again with `imageTrace.make`, keeps the
-  source image and the view, and a value the tracing already has runs no command. `loadFromPreset(name)` runs no
-  command only when the tracing's preset is `name` and its current parameters equal that preset's. Preset names match
-  without regard to letter case, and a built-in preset's name with or without brackets, such as `Default` and
-  `[Default]`, counts as the same preset. Assigning `viewRaster` or
-  `viewVector` does not trace again: it runs `imageTrace.setView`. The `PluginItem`, `TracingObject`
-  and `TracingOptions` follow the new object, and a run traces again at most 10,000 times. Tracing again throws
+  source image, the view, and the tracing's attributes (its note, tags and URL), and a value the tracing already has
+  runs no command. `loadFromPreset(name)` runs no command only when the tracing's preset is `name` and its current
+  parameters equal that preset's. Preset names match without regard to letter case, and a built-in preset's name with
+  or without brackets, such as `Default` and `[Default]`, counts as the same preset. Assigning `viewRaster` or
+  `viewVector` does not trace again: it runs `imageTrace.setView`. The `PluginItem`, `TracingObject`,
+  `TracingOptions` and the tracing's `Tags` and `Tag` objects follow the new object, and a run traces again at most
+  10,000 times. Tracing again throws
   `Cannot retrace a tracing containing added artwork`, with nothing changed, when the tracing holds an object its trace
   did not make, whether this run, an earlier run or a command added it (any opacity mask on the tracing or on an object
   the trace made counts, whether or not the trace made its art; the source image's own mask does not, since both keep
