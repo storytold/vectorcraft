@@ -124,10 +124,11 @@ impl VectorcraftApp {
         }
     }
 
-    /// Paste in place, in front and in back (#693), Select › All on Active Artboard (#1006), and Align,
-    /// Distribute Objects and Distribute Spacing with Align to Artboard, and Edit Symbol from the Symbols
-    /// panel act on the active artboard, the view's, which the app adds to command `id`'s `params` as
-    /// `artboard`. A batch passes it on to those steps. While the Artboard tool has several artboards
+    /// Add Artboard Guides (Object › Plug-ins › Arrange Tools), Paste in place, in front and in
+    /// back (#693), Select › All on Active Artboard (#1006), and Align, Distribute Objects and
+    /// Distribute Spacing with Align to Artboard, and Edit Symbol from the Symbols panel act on the
+    /// active artboard, the view's, which the app adds to command `id`'s `params` as `artboard`. A
+    /// batch passes it on to those steps. While the Artboard tool has several artboards
     /// selected, the paste commands get those as `artboards` instead, and paste a copy on each; in a
     /// document without artboards they get neither.
     fn add_active_artboard(&self, id: &str, params: &mut Value) {
