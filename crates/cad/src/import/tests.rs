@@ -568,19 +568,25 @@ fn hatch_island_styles_select_nested_boundary_levels() {
         ]);
     }
     e.splice(count + 1..end, loops);
-    for (style, expected) in [("0", 3), ("1", 2), ("2", 1), ("3", 3)] {
+    // The sides of the squares each style keeps: normal and unknown styles all three, outer the
+    // outermost and middle ones, ignore the outermost alone.
+    for (style, expected) in [("0", &[20.0, 60.0, 100.0][..]), ("1", &[60.0, 100.0]), ("2", &[100.0]), ("3", &[20.0, 60.0, 100.0])] {
         *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, style);
         let r = open(&entities(&e), &points());
         assert!(r.warnings.is_empty(), "style {style}: {:?}", r.warnings);
         let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
-        let count = match &area.kind {
+        let mut sides: Vec<f64> = match &area.kind {
             NodeKind::Compound { children, rule } => {
                 assert_eq!(*rule, FillRule::EvenOdd);
-                children.len()
+                children.iter().map(|c| bounds(c).width().round()).collect()
             }
-            _ => area.path_data().unwrap().subpaths.len(),
+            _ => {
+                assert_eq!(area.path_data().unwrap().subpaths.len(), 1);
+                vec![bounds(area).width().round()]
+            }
         };
-        assert_eq!(count, expected, "boundary loops for island style {style}");
+        sides.sort_by(f64::total_cmp);
+        assert_eq!(sides, expected, "boundary loops for island style {style}");
         assert!(area.appearance.fill().is_some_and(|f| !f.paint.is_none()));
     }
 }
@@ -1001,6 +1007,57 @@ fn block_gradient_stops_keep_the_inserts_color() {
 }
 
 #[test]
+fn gradient_hatches_far_out_keep_their_fill() {
+    // A sphere hatch on a strip 10 wide ending 1e12 out: its circle reaches past 1e12, and the
+    // strip still comes in, centered on the artboard.
+    let mut e = vec![(0, "HATCH"), (62, "1"), (10, "0"), (20, "0"), (30, "0"), (2, "SOLID"), (70, "1"), (71, "0"), (91, "1")];
+    e.extend([(92, "3"), (72, "0"), (73, "1"), (93, "4")]);
+    for (x, y) in [("999999999990", "0"), ("1000000000000", "0"), ("1000000000000", "100"), ("999999999990", "100")] {
+        e.extend([(10, x), (20, y)]);
+    }
+    e.extend([(97, "0"), (75, "0"), (76, "1"), (98, "0")]);
+    e.extend([(450, "1"), (451, "0"), (452, "0"), (453, "2"), (460, "0"), (461, "0")]);
+    e.extend([(462, "0"), (463, "0"), (63, "1"), (463, "1"), (63, "5"), (470, "SPHERICAL")]);
+    let r = open(&entities(&e), &ImportOptions { center: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    assert_eq!(gradient_of(area).gradient.kind, vectorcraft_color::GradientKind::Radial);
+    assert_eq!(bounds(area).width().round(), 10.0);
+}
+
+/// [`with_door`] with a dashed linetype `DASHED` in the drawing.
+fn with_dashed_door(block_art: &[(i32, &'static str)], inserts: &[(i32, &'static str)]) -> Vec<u8> {
+    let mut blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Door"), (70, "0"), (10, "5"), (20, "5"), (3, "Door")];
+    blocks.extend_from_slice(block_art);
+    blocks.push((0, "ENDBLK"));
+    let tables = [
+        (0, "TABLE"),
+        (2, "LTYPE"),
+        (0, "LTYPE"),
+        (2, "DASHED"),
+        (73, "2"),
+        (40, "15"),
+        (49, "10"),
+        (49, "-5"),
+        (0, "ENDTAB"),
+        (0, "TABLE"),
+        (2, "LAYER"),
+        (0, "LAYER"),
+        (2, "Doors"),
+        (70, "0"),
+        (62, "5"),
+        (6, "CONTINUOUS"),
+        (0, "ENDTAB"),
+    ];
+    drawing(&[], &tables, &blocks, inserts)
+}
+
+/// Whether `n` or any object inside it has a dashed stroke.
+fn dashed(n: &Node) -> bool {
+    n.appearance.stroke().is_some_and(|s| s.dash.is_some()) || n.children().is_some_and(|c| c.iter().any(|c| dashed(c)))
+}
+
+#[test]
 fn block_pattern_hatches_ignore_the_inserts_linetype() {
     let inserts = [(0, "INSERT"), (2, "Door"), (62, "1"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Door"), (62, "3"), (10, "200"), (20, "0")];
     // Pattern lines draw without a linetype: inserts of other colors share one symbol.
@@ -1014,6 +1071,25 @@ fn block_pattern_hatches_ignore_the_inserts_linetype() {
     boundary.splice(1..1, [(8, "Doors"), (370, "25"), (6, "BYBLOCK")]);
     let r = open(&with_door(&boundary, &inserts), &points());
     assert_eq!(r.document.symbols.len(), 2, "{:?}", r.warnings);
+
+    // Inserts of one color, one dashed and one continuous.
+    let inserts =
+        [(0, "INSERT"), (2, "Door"), (6, "DASHED"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Door"), (6, "CONTINUOUS"), (10, "200"), (20, "0")];
+    let r = open(&with_dashed_door(&lines, &inserts), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [symbol] = &r.document.symbols[..] else { panic!("one symbol for both linetypes") };
+    assert!(!dashed(&symbol.art), "pattern lines carry no linetype dashes");
+    // The boundary drawn for each insert takes that insert's linetype.
+    let r = open(&with_dashed_door(&boundary, &inserts), &points());
+    assert_eq!(r.document.symbols.len(), 2, "{:?}", r.warnings);
+    let looks: Vec<bool> = leaves(&r.document)
+        .iter()
+        .map(|n| {
+            let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { panic!("{:?}", n.kind) };
+            dashed(&r.document.symbols.iter().find(|s| s.name == *symbol).unwrap().art)
+        })
+        .collect();
+    assert_eq!(looks, [true, false], "the dashed insert's boundary is dashed, the continuous one's is not");
 }
 
 #[test]

@@ -203,7 +203,8 @@ pub(crate) struct Converter {
 }
 
 const PATTERN_HATCH: &str = "pattern hatches without usable pattern lines come in as their boundaries";
-const DENSE_PATTERN: &str = "pattern hatches of more than 20,000 dashes come in as their boundaries";
+const DENSE_PATTERN: &str =
+    "pattern hatches of more than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping steps come in as their boundaries";
 const MANY_PATTERNS: &str = "the drawing's pattern hatches have more than 2,000,000 dashes in all: the rest come in as their boundaries";
 const MUCH_PATTERN_WORK: &str = "the drawing's pattern hatches take too much work to clip: the rest come in as their boundaries";
 const MUCH_ISLAND_WORK: &str = "hatches with too many boundary points to sort into islands are filled as if every loop were a boundary";
@@ -240,7 +241,7 @@ impl Converter {
             if !m.common.visible {
                 continue;
             }
-            match self.geom(e, &m) {
+            match self.geom(e, &m).map(usable_paint) {
                 Some(geom) if !in_range(&geom) => self.warn(FAR_AWAY),
                 Some(geom) => out.push(Item { props: Props::read(&m.common), geom }),
                 None if is_known(e.kind) => {}
@@ -581,7 +582,23 @@ impl Converter {
     }
 }
 
-/// Is the geometry within [`MAX_COORD`] of the origin?
+/// A gradient hatch whose gradient cannot be placed (numbers out of range) as a solid fill.
+fn usable_paint(g: Geom) -> Geom {
+    match g {
+        Geom::Shaded { bp, shade: Shade::Gradient(grad) } => {
+            let geom = &grad.geom;
+            let finite = |p: Point| p.x.is_finite() && p.y.is_finite();
+            if finite(geom.start) && finite(geom.end) && geom.aspect.is_finite() && geom.focal.is_none_or(finite) {
+                Geom::Shaded { bp, shade: Shade::Gradient(grad) }
+            } else {
+                Geom::Path { bp, fill: true, width: 0.0 }
+            }
+        }
+        g => g,
+    }
+}
+
+/// Is the geometry within [`MAX_COORD`] of the origin? A gradient's handles may lie beyond it.
 fn in_range(g: &Geom) -> bool {
     let near = |p: Point| p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD;
     let origin = |m: &Affine| near(m.translation().to_point());
@@ -589,10 +606,7 @@ fn in_range(g: &Geom) -> bool {
         Geom::Path { bp, width, .. } => {
             curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1))) && *width <= MAX_COORD
         }
-        Geom::Shaded { bp, shade } => {
-            let far = matches!(shade, Shade::Gradient(g) if !near(g.geom.start) || !near(g.geom.end) || !g.geom.aspect.is_finite());
-            !far && curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1)))
-        }
+        Geom::Shaded { bp, .. } => curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1))),
         Geom::Text(t) => origin(&t.xf) && t.height <= MAX_COORD,
         Geom::Insert(i) => i.cells.iter().all(|m| origin(m) && m.as_coeffs().iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)),
     }

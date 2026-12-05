@@ -538,15 +538,17 @@ impl<'d, 'a> Build<'d, 'a> {
             return self.path(bp, Look::Pattern { dots: false }, 0.0, p, map, inh);
         }
         let (mut dashes, mut points) = (BezPath::new(), BezPath::new());
+        let (mut dash_count, mut dot_count) = (0usize, 0usize);
         let mut from = None;
         for el in bp.elements() {
             match *el {
                 PathEl::MoveTo(a) => from = Some(a),
                 PathEl::LineTo(b) => {
                     if let Some(a) = from {
-                        let out = if a == b { &mut points } else { &mut dashes };
+                        let (out, count) = if a == b { (&mut points, &mut dot_count) } else { (&mut dashes, &mut dash_count) };
                         out.move_to(a);
                         out.line_to(b);
+                        *count += 1;
                     }
                 }
                 _ => {}
@@ -558,13 +560,25 @@ impl<'d, 'a> Build<'d, 'a> {
         if points.elements().is_empty() {
             return self.path(&dashes, Look::Pattern { dots: false }, 0.0, p, map, inh);
         }
-        // The two paths are objects of their own inside the group that `item` counts.
-        if self.nodes.saturating_add(2) >= MAX_NODES {
+        // Every object the split makes: the group (`item` counts it), the two paths, and each
+        // piece of a path with more than one (`path` counts those).
+        let loops = |count: usize| if count > 1 { count } else { 0 };
+        if loops(dash_count).saturating_add(loops(dot_count)).saturating_add(3) > MAX_NODES.saturating_sub(self.nodes) {
             self.warn(TOO_MANY);
             return None;
         }
-        let lines = self.path(&dashes, Look::Pattern { dots: false }, 0.0, p, map, inh)?;
-        let dots = self.path(&points, Look::Pattern { dots: true }, 0.0, p, map, inh)?;
+        if dashes.elements().len().saturating_add(points.elements().len()) > MAX_ELEMENTS.saturating_sub(self.elements) {
+            self.warn(TOO_MANY_POINTS);
+            return None;
+        }
+        // A split that loses either path is left out whole, and charges nothing.
+        let (nodes, elements) = (self.nodes, self.elements);
+        let lines = self.path(&dashes, Look::Pattern { dots: false }, 0.0, p, map, inh);
+        let dots = lines.as_ref().and_then(|_| self.path(&points, Look::Pattern { dots: true }, 0.0, p, map, inh));
+        let (Some(lines), Some(dots)) = (lines, dots) else {
+            (self.nodes, self.elements) = (nodes, elements);
+            return None;
+        };
         self.nodes += 2;
         Some(Node::group(self.doc.alloc_id(), vec![Arc::new(lines), Arc::new(dots)]))
     }
@@ -831,5 +845,61 @@ fn unique(base: &str, next: &mut HashMap<String, usize>, taken: &HashSet<String>
         if !is_taken(taken, &name) {
             return name;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMPTY: &[u8] = b"  0\nSECTION\n  2\nENTITIES\n  0\nENDSEC\n  0\nEOF\n";
+
+    fn props() -> Props {
+        Props {
+            layer: "0".into(),
+            color: Col::Rgb([0, 0, 0]),
+            lineweight: Lw::Default,
+            linetype: "CONTINUOUS".into(),
+            ltscale: 1.0,
+            alpha: Alpha::Opacity(1.0),
+        }
+    }
+
+    /// Two dashes and two dots: the group, its two paths and four pieces, in 8 path elements.
+    fn mixed() -> BezPath {
+        let mut bp = BezPath::new();
+        for (a, b) in [((0.0, 0.0), (1.0, 0.0)), ((0.0, 1.0), (1.0, 1.0)), ((2.0, 0.0), (2.0, 0.0)), ((2.0, 1.0), (2.0, 1.0))] {
+            bp.move_to(a);
+            bp.line_to(b);
+        }
+        bp
+    }
+
+    #[test]
+    fn mixed_patterns_fit_every_object_and_point_or_charge_nothing() {
+        let (tags, _) = super::super::tags(EMPTY).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let (p, inh) = (props(), Inherit::default());
+        // Seven objects with six slots free: refused; with seven: drawn, the group left to `item`.
+        let mut b = Build::new(&d, &o);
+        b.nodes = MAX_NODES - 6;
+        assert!(b.pattern(&mixed(), true, &p, Affine::IDENTITY, &inh).is_none());
+        assert_eq!(b.nodes, MAX_NODES - 6);
+        b.nodes = MAX_NODES - 7;
+        assert!(b.pattern(&mixed(), true, &p, Affine::IDENTITY, &inh).is_some());
+        assert_eq!(b.nodes, MAX_NODES - 1);
+        // Eight points with seven left: refused without charging them, so a 4-point path that
+        // follows still fits.
+        let mut b = Build::new(&d, &o);
+        b.elements = MAX_ELEMENTS - 7;
+        assert!(b.pattern(&mixed(), true, &p, Affine::IDENTITY, &inh).is_none());
+        assert_eq!(b.elements, MAX_ELEMENTS - 7);
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((1.0, 0.0));
+        line.line_to((1.0, 1.0));
+        line.line_to((0.0, 1.0));
+        assert!(b.path(&line, Look::Line, 0.0, &p, Affine::IDENTITY, &inh).is_some());
     }
 }

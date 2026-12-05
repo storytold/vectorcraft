@@ -24,10 +24,8 @@ pub(crate) const MAX_TOTAL_PIECES: usize = if cfg!(test) { 1_000 } else { 2_000_
 pub(crate) const MAX_TOTAL_WORK: usize = if cfg!(test) { 200_000 } else { 200_000_000 };
 /// How far flattened boundary curves may stray, as a fraction of their loop's larger side.
 const FLATNESS: f64 = 1e-4;
-/// Line spacings and dash periods below this fraction of the boundary's larger side count as
-/// none.
-const TINY: f64 = 1e-9;
-/// Spans shorter than this many units of the last place of their coordinates count as none.
+/// Spans, line spacings and dash periods shorter than this many units of the last place of their
+/// coordinates count as none.
 const LOCAL_TINY: f64 = 64.0 * f64::EPSILON;
 
 /// Why a pattern hatch is not drawn as its pattern.
@@ -35,7 +33,8 @@ const LOCAL_TINY: f64 = 64.0 * f64::EPSILON;
 pub(crate) enum NoPattern {
     /// The hatch holds no pattern lines.
     Undefined,
-    /// Drawing it would take more than [`MAX_PIECES`] pieces or [`MAX_WORK`] steps.
+    /// Drawing it would take more than [`MAX_PIECES`] pieces, [`MAX_EDGES`] boundary edges or
+    /// [`MAX_WORK`] steps.
     TooDense,
     /// The drawing reaches its total piece limit.
     DrawingPieces,
@@ -122,7 +121,9 @@ pub(crate) fn pattern(lines: &[PatternLine], boundary: &BezPath, budget: &mut Bu
         return Ok((out, false));
     }
     let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x0, b.y1), Point::new(b.x1, b.y1)];
-    let tiny = size * TINY;
+    let center = b.center();
+    // The precision of the boundary's coordinates: spacings and periods below it draw nothing apart.
+    let tiny = LOCAL_TINY * center.to_vec2().hypot().max(size);
     let (mut work, mut pieces, mut dots, mut usable) = (0usize, 0usize, false, false);
     for l in lines {
         let a = l.angle.to_radians();
@@ -136,10 +137,26 @@ pub(crate) fn pattern(lines: &[PatternLine], boundary: &BezPath, budget: &mut Bu
             continue;
         }
         usable = true;
-        // Lines no distance apart, or as good as none, fill the area past what can be drawn.
+        // Lines no distance apart, or closer than the coordinates can tell apart, fill the area
+        // past what can be drawn.
         if step.abs() <= tiny {
             return Err(NoPattern::TooDense);
         }
+        let period: f64 = l.dashes.iter().map(|v| v.abs()).sum();
+        if !l.dashes.is_empty() && period <= tiny {
+            return Err(NoPattern::TooDense);
+        }
+        // The same family from the line nearest the boundary's center: a whole number of offsets
+        // along, so each line keeps its dashes' phase, and then a whole number of dash periods
+        // along the line.
+        let (across, along) = ((base - center).dot(n), (base - center).dot(d));
+        let shift = -(across / step).round();
+        let across = across + shift * step;
+        let along = if l.dashes.is_empty() { 0.0 } else { (along + shift * offset.dot(d)).rem_euclid(period) };
+        if !(across.is_finite() && along.is_finite()) {
+            continue;
+        }
+        let base = center + n * across + d * along;
         // The lines crossing the boundary's box: base + k * offset for whole k.
         let h = corners.map(|c| (c - base).dot(n) / step);
         let lo = h.iter().copied().fold(f64::INFINITY, f64::min).ceil();
@@ -149,10 +166,6 @@ pub(crate) fn pattern(lines: &[PatternLine], boundary: &BezPath, budget: &mut Bu
         }
         let count = hi - lo + 1.0;
         if count * (edges.len() as f64) + work as f64 > MAX_WORK as f64 {
-            return Err(NoPattern::TooDense);
-        }
-        let period: f64 = l.dashes.iter().map(|v| v.abs()).sum();
-        if !l.dashes.is_empty() && period <= tiny {
             return Err(NoPattern::TooDense);
         }
         let mut t = Vec::new();
@@ -175,9 +188,19 @@ pub(crate) fn pattern(lines: &[PatternLine], boundary: &BezPath, budget: &mut Bu
                     emit(ta, tb, budget)?;
                     continue;
                 }
-                // The dashes run from the line's base point: the first period that reaches the
-                // span, element by element.
+                // The dashes run from the line's base point, element by element, from the period
+                // before the one the span starts in, so a dot that ends that period (on the span's
+                // start) is kept.
                 let mut at = (ta / period).floor() * period;
+                if at >= ta {
+                    at -= period;
+                }
+                // Periods too short to move along the span, or more dashes than one hatch may
+                // look at, are refused before any of them is looked at.
+                let steps = ((tb - at) / period + 1.0) * l.dashes.len() as f64;
+                if period <= LOCAL_TINY * at.abs().max(tb.abs()) || steps + work as f64 > MAX_WORK as f64 {
+                    return Err(NoPattern::TooDense);
+                }
                 'span: loop {
                     for v in &l.dashes {
                         if at > tb {
@@ -499,7 +522,7 @@ mod tests {
         let mut boundary = strip(0.0);
         boundary.extend(strip(1e10));
         let l = PatternLine { angle: 0.0, base: [0.0, 25.0], offset: [0.0, 50.0], dashes: vec![] };
-        let (bp, _) = pattern(&[l.clone()], &boundary).unwrap();
+        let (bp, _) = pattern(std::slice::from_ref(&l), &boundary).unwrap();
         let p = pieces(&bp);
         assert_eq!(p.len(), 4, "{p:?}");
         assert!(p.iter().all(|(a, b)| ((b.x - a.x) - 1.0).abs() < 1e-3), "{p:?}");
@@ -514,6 +537,54 @@ mod tests {
         assert_eq!(p.len(), 2, "{p:?}");
         let chord = 2.0 * 0.75f64.sqrt();
         assert!(p.iter().all(|(a, b)| ((b.x - a.x).abs() - chord).abs() < chord * 1e-2), "{p:?}");
+    }
+
+    #[test]
+    fn close_lines_across_squares_far_apart_are_drawn() {
+        // Two unit squares 10 billion units apart, lines 0.5 apart: two lines cross each square.
+        let mut boundary = square(1.0);
+        let mut far = square(1.0);
+        far.apply_affine(Affine::translate((1e10, 0.0)));
+        boundary.extend(far);
+        let (bp, _) = pattern(&[line(0.0, [0.0, 0.5], &[])], &boundary).unwrap();
+        assert_eq!(pieces(&bp).len(), 4, "{:?}", pieces(&bp));
+        // Dashes 0.25 long with 0.25 gaps: two per line in each square.
+        let (bp, _) = pattern(&[line(0.0, [0.0, 0.5], &[0.25, -0.25])], &boundary).unwrap();
+        assert_eq!(pieces(&bp).len(), 8, "{:?}", pieces(&bp));
+    }
+
+    #[test]
+    fn families_based_far_away_draw_the_same_lines() {
+        // Lines one apart from a base 1e19 up are the lines one apart from the origin.
+        let mut far = line(0.0, [0.0, 1.0], &[]);
+        far.base = [0.0, 1e19];
+        let (bp, _) = pattern(&[far], &square(100.0)).unwrap();
+        let p = pieces(&bp);
+        assert_eq!(p.len(), 100, "{p:?}");
+        assert!(p.iter().all(|(a, b)| a.y == b.y && a.y.fract() == 0.0 && (0.0..100.0).contains(&a.y)), "{p:?}");
+        // A staggered family based 100 lines away keeps each line's dash phase.
+        let mut near = line(0.0, [5.0, 10.0], &[3.0, -7.0]);
+        near.base = [-497.0, 0.0];
+        let mut away = near.clone();
+        away.base = [3.0, 1000.0];
+        let sorted = |l: PatternLine| {
+            let mut p = pieces(&pattern(&[l], &square(100.0)).unwrap().0);
+            p.sort_by(|a, b| (a.0.y, a.0.x).partial_cmp(&(b.0.y, b.0.x)).unwrap_or(std::cmp::Ordering::Equal));
+            p
+        };
+        let (a, b) = (sorted(near), sorted(away));
+        assert_eq!(a.len(), b.len());
+        assert!(!a.is_empty());
+        assert!(a.iter().zip(&b).all(|(x, y)| x.0.distance(y.0) < 1e-9 && x.1.distance(y.1) < 1e-9), "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn a_dot_on_the_start_of_a_span_is_kept() {
+        // A gap of 5 then a dot, from x 0: dots at 0, 5 and 10 on the line along the bottom.
+        let (bp, dots) = pattern(&[line(0.0, [0.0, 20.0], &[-5.0, 0.0])], &square(10.0)).unwrap();
+        assert!(dots);
+        let xs: Vec<f64> = pieces(&bp).iter().filter(|(a, _)| a.y == 0.0).map(|(a, _)| a.x).collect();
+        assert_eq!(xs, [0.0, 5.0, 10.0]);
     }
 
     #[test]
@@ -536,9 +607,13 @@ mod tests {
         // Few lines, but dashes far shorter than the square: more pieces than allowed.
         assert_eq!(pattern(&[line(0.0, [0.0, 10.0], &[0.01, -0.01])], &square(1000.0)), Err(NoPattern::TooDense));
         // A tiny nonempty dash period is too dense; only an empty list draws continuous lines.
-        // It is refused before any line is clipped or dashed.
+        // It is refused once the first line is clipped, before any of its dashes is looked at.
         let mut budget = Budget { pieces: usize::MAX, work: usize::MAX, stopped: None };
         assert_eq!(super::pattern(&[line(0.0, [0.0, 1.0], &[-1e-12])], &square(10.0), &mut budget), Err(NoPattern::TooDense));
+        assert_eq!(budget.work, usize::MAX - 4, "one line clipped against four edges, no dashes looked at");
+        // A period below the coordinates' precision is refused before any line is clipped.
+        let mut budget = Budget { pieces: usize::MAX, work: usize::MAX, stopped: None };
+        assert_eq!(super::pattern(&[line(0.0, [0.0, 1.0], &[-1e-15])], &square(10.0), &mut budget), Err(NoPattern::TooDense));
         assert_eq!(budget.work, usize::MAX, "no work done");
         let (bp, _) = pattern(&[line(0.0, [0.0, 1.0], &[])], &square(10.0)).unwrap();
         assert!(!pieces(&bp).is_empty());
