@@ -217,6 +217,23 @@ impl Panel {
         self.after();
     }
 
+    /// Presses at `pos` in the next frame without a preceding hover frame and keeps the button down until [`Panel::release`].
+    pub(crate) fn press_at_next_frame(&mut self, pos: Pos2) {
+        self.frame_with(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+    }
+
+    /// Clicks at `pos` with a primary press and release in the next frame, without a preceding hover frame.
+    pub(crate) fn click_at_next_frame(&mut self, pos: Pos2) {
+        self.frame_with(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]);
+    }
+
     /// Presses on the control named `name` and keeps the button down until [`Panel::release`].
     pub(crate) fn press(&mut self, name: &str) {
         let target = self.find_aimed(name);
@@ -447,6 +464,17 @@ impl Panel {
         part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())
     }
 
+    /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
+    pub(crate) fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
+        let tree = self.fixture.tree();
+        self.fixture
+            .by_role(role)
+            .into_iter()
+            .find(|target| tree.value_of(target.node) == Some(value))
+            .unwrap_or_else(|| panic!("no {role:?} with value {value:?}"))
+            .rect
+    }
+
     /// The value text of the control named `name`.
     pub(crate) fn value(&self, name: &str) -> Option<String> {
         self.fixture.tree().value_of(self.look(name).node).map(str::to_owned)
@@ -508,6 +536,11 @@ impl Panel {
     /// Whether the control named `name` has the focus.
     pub(crate) fn focused(&self, name: &str) -> bool {
         self.fixture.tree().focused_key() == self.look(name).node
+    }
+
+    /// Whether the control of `role` named `name` has the focus, where nodes of other roles share the name.
+    pub(crate) fn focused_role(&self, name: &str, role: Role) -> bool {
+        self.fixture.tree().focused_key() == self.look_role(name, role).node
     }
 
     /// Whether the row or item named `name` reports itself selected.

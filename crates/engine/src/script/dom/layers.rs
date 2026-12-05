@@ -634,8 +634,12 @@ fn layers_by_name(h: &Host, a: &[Data]) -> Answer {
 fn layers_index(h: &Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => layers_by_name(h, a),
-        // A number is a position here, never a name ([`layers_at`]).
-        Data::Number(n) if super::position(*n).is_none() => Err(HostError::Error(NOT_FOUND.into())),
+        // A number is a position here, never a name ([`layers_at`]). A stale collection throws its
+        // stale error first.
+        Data::Number(n) if super::position(*n).is_none() => {
+            layers_scope(h, arg(a, 0))?;
+            Err(HostError::Error(NOT_FOUND.into()))
+        }
         Data::Number(_) => match layers_at(h, a)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
@@ -1397,7 +1401,10 @@ fn board_set_safe_areas(h: &Host, a: &[Data]) -> Answer {
 
 fn board_remove(h: &Host, a: &[Data]) -> Answer {
     let (b, i) = this_board(h, a)?;
+    let active = active_board_id(h, b.doc);
     on_doc(h, b.doc.uid, true, |h| command(h, "artboard.delete", &json!({"index": i})))?;
+    keep_active_board(h, b.doc.uid, active);
+    follow_active_board(h, b.doc.uid);
     Ok(Data::Undefined)
 }
 
@@ -1479,8 +1486,12 @@ fn boards_by_name(h: &Host, a: &[Data]) -> Answer {
 fn boards_index(h: &Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => boards_by_name(h, a),
-        // A number is a position here, never a name ([`boards_at`]).
-        Data::Number(n) if super::position(*n).is_none() => Err(HostError::Error(NOT_FOUND.into())),
+        // A number is a position here, never a name ([`boards_at`]). A stale collection throws its
+        // stale error first.
+        Data::Number(n) if super::position(*n).is_none() => {
+            boards_doc(h, a)?;
+            Err(HostError::Error(NOT_FOUND.into()))
+        }
         Data::Number(_) => match boards_at(h, a)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
@@ -1505,6 +1516,7 @@ fn add_board(h: &Host, a: &[Data], at: Option<&Data>) -> Answer {
     if len >= max {
         return Err(HostError::Range(format!("a document has at most {max} artboards")));
     }
+    let active = active_board_id(h, doc);
     let id = super::atomically(h, |h| {
         on_doc(h, doc.uid, true, |h| {
             let (_, made) = command_value(h, "artboard.new", &json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height(), "name": name}))?;
@@ -1521,6 +1533,8 @@ fn add_board(h: &Host, a: &[Data], at: Option<&Data>) -> Answer {
             st.doc.artboards.get(to.unwrap_or(index)).map(|ab| ab.id).ok_or_else(|| HostError::Error("the artboard was not made".into()))
         })
     })?;
+    keep_active_board(h, doc.uid, active);
+    follow_active_board(h, doc.uid);
     Ok(board_ref(h, doc.uid, id))
 }
 
@@ -1542,8 +1556,56 @@ fn boards_remove(h: &Host, a: &[Data]) -> Answer {
     let doc = boards_doc(h, a)?;
     let len = with_doc(h, doc, |_, st| st.doc.artboards.len());
     let i = board_index_arg(arg(a, 1), len, "index")?;
+    let active = active_board_id(h, doc);
     on_doc(h, doc.uid, true, |h| command(h, "artboard.delete", &json!({"index": i})))?;
+    keep_active_board(h, doc.uid, active);
+    follow_active_board(h, doc.uid);
     Ok(Data::Undefined)
+}
+
+/// The id and index of the artboard that is active in `doc` now, chosen or only the fallback.
+fn active_board_id(h: &Host, doc: Doc) -> Option<(u32, usize)> {
+    with_doc(h, doc, |_, st| {
+        let i = active_artboard(st);
+        st.doc.artboards.get(i).map(|ab| (ab.id, i))
+    })
+}
+
+/// Keeps artboard `id` active in document `uid` by its id when it is still there, as
+/// `setActiveArtboardIndex` does, so an artboard added or removed before it moves its index
+/// instead of making another artboard the active one.
+/// A stored id of an artboard that is gone is replaced as well. In a document made during the run,
+/// the index the artboard had before the change is recorded for the run's report, as the first
+/// `setActiveArtboardIndex` records it.
+fn keep_active_board(h: &Host, uid: u64, active: Option<(u32, usize)>) {
+    let Some((id, index)) = active else { return };
+    {
+        let mut s = h.session.borrow_mut();
+        let Some(st) = s.document_mut(uid) else { return };
+        if !st.doc.artboards.iter().any(|ab| ab.id == id) {
+            return;
+        }
+        st.active_artboard = Some(id);
+    }
+    if !h.dom.boards_at_start.iter().any(|(u, _)| *u == uid) {
+        let mut made = h.dom.boards_chosen_in_new.borrow_mut();
+        if !made.iter().any(|(u, _)| *u == uid) {
+            made.push((uid, index));
+        }
+    }
+}
+
+/// After the script adds or removes an artboard in document `uid`, the steps `app.doScript` plays
+/// act on the document's active artboard by id, at the index the run's report gives it, as after
+/// `setActiveArtboardIndex`, until the document is reverted.
+fn follow_active_board(h: &Host, uid: u64) {
+    let reverts = h.session.borrow().documents().iter().find(|d| d.uid == uid).map_or(0, |d| d.reverts);
+    let mut chosen = h.dom.chosen_artboards.borrow_mut();
+    if let Some((_, generation)) = chosen.iter_mut().find(|(u, _)| *u == uid) {
+        *generation = reverts;
+    } else {
+        chosen.push((uid, reverts));
+    }
 }
 
 fn boards_active(h: &Host, a: &[Data]) -> Answer {
@@ -1564,15 +1626,7 @@ fn boards_set_active(h: &Host, a: &[Data]) -> Answer {
         let st = s.document_mut(doc.uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
         st.active_artboard = st.doc.artboards.get(i).map(|ab| ab.id);
     }
-    {
-        let mut chosen = h.dom.chosen_artboards.borrow_mut();
-        let reverts = with_doc(h, doc, |_, st| st.reverts);
-        if let Some((_, generation)) = chosen.iter_mut().find(|(uid, _)| *uid == doc.uid) {
-            *generation = reverts;
-        } else {
-            chosen.push((doc.uid, reverts));
-        }
-    }
+    follow_active_board(h, doc.uid);
     // A document made during the run has no index from the start of the run, so the first choice
     // records one; an artboard inserted before it later still puts it in the report.
     if !h.dom.boards_at_start.iter().any(|(uid, _)| *uid == doc.uid) {

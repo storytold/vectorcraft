@@ -104,13 +104,6 @@ pub struct GradientUi {
     /// `paint.editGradient` sorts the stops, so the gradient shown mid-gesture is the last preview
     /// re-sorted: the editor's tags name stops of this one.
     pub(crate) begun: Option<Vec<GradientStop>>,
-    /// The press of a double click that asked for a stop's color is still held. Until craft-libs#5131 reaches the
-    /// pin, the slider also drags the stop when the pointer drifts during that press, and the moved stop closes the
-    /// popover the double click opened: the panel drops that press's slider edits.
-    pub(crate) color_press: bool,
-    /// The slider's gesture that the press above began, dropped until its `Commit` or `Cancel`, which can arrive in a
-    /// pass after the button is up.
-    pub(crate) color_drag: bool,
     /// The Location field's open gesture on the selected stop (a scrub or steps), from its `Begin` until its
     /// `Commit` or `Cancel`, or until the end of another edit's preview it joined. When its recorded interaction is
     /// no longer open, the record stays retired to discard the gesture's remaining events.
@@ -957,7 +950,7 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
     Row::new().wrap(true).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             Text::new(tl!("Opacity:")).shade(Shade::Muted).show(ui);
-            let shown = stop.map_or(100.0, |s| f64::from(s.opacity) * 100.0);
+            let shown = stop.map_or(100.0, |s| super::shown_percent(s.opacity));
             let opacity = NumberField::new(tl!("Opacity"), Bind::given(Some(shown)))
                 .range(0.0..=100.0)
                 .unit("%")
@@ -1179,21 +1172,6 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         .shared_selection(Bind::bound(&mut shared))
         .drop_target::<PanelDrag>()
         .show(ui);
-    let panel = &mut app.ui.gradient_panel;
-    let color_press = panel.color_press || out.color_requested.is_some();
-    let held = craft::ui::runtime::pointer::press_state(ui.ctx()).buttons.contains(craft::behavior::Buttons::PRIMARY);
-    let dropping = panel.color_drag || (color_press && out.edit.events.began());
-    let ended = matches!(out.edit.events.last(), Some(EditEvent::Commit { .. } | EditEvent::Cancel { .. } | EditEvent::Set { .. }));
-    panel.color_press = color_press && held;
-    panel.color_drag = dropping && !ended;
-    if color_press || dropping {
-        // The drift of the press that asked for the color moves no stop (craft-libs#5131).
-        if is_grad && let Some(request) = &out.color_requested {
-            let at = request.rect.map_or(out.edit.response.rect.left_bottom(), |r| r.left_bottom());
-            open_popover(app, request.index, at);
-        }
-        return;
-    }
     let events = &out.edit.events;
     if !is_grad {
         // The slider shows the default gradient: an edit of it applies a gradient first.

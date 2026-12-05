@@ -405,10 +405,12 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
         }
         // The document as the edit's step keeps it, read after the switch to it, which can measure
         // its type again.
-        let doc = super::edit_item_with(h, item, |h| {
-            let doc = h.session.borrow().active().map(|st| st.doc.clone());
-            super::command(h, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))?;
-            Ok(doc)
+        let doc = keeping_paths(h, item, || {
+            super::edit_item_with(h, item, |h| {
+                let doc = h.session.borrow().active().map(|st| st.doc.clone());
+                super::command(h, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))?;
+                Ok(doc)
+            })
         })?;
         if let Some((doc, selection)) = doc.zip(kept)
             && let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid)
@@ -421,10 +423,67 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
     Ok(())
 }
 
-/// The object whose paint the path `n` with id `id` shows: its compound path or compound shape
-/// when it is a member of one, since the paint commands paint that owner in its place.
-fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) -> &'a crate::doc::Node {
-    d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }) || p.is_compound_shape()).unwrap_or(n)
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread listed a document's paths ([`path_items`]), for the tests.
+    pub(crate) static PATH_LIST_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f`, a command that changes the paint, stroke or points of the path `item` and adds,
+/// removes and reorders no object of its own. When it succeeds, the document made no new object,
+/// and the path is not inside a Shaper group, the lists of the document's, its layers' and its
+/// groups' paths ([`path_items`]) stay kept. An edit inside a Shaper group regenerates the group's
+/// paths, which can drop a path without making a new id.
+fn keeping_paths<T>(h: &super::Host, item: Item, f: impl FnOnce() -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
+    let doc_state = |h: &super::Host, run: &mut dyn FnMut(&DocState)| {
+        let s = h.session.borrow();
+        if let Some(st) = s.documents().iter().find(|d| d.uid == item.doc.uid) {
+            run(st);
+        }
+    };
+    let mut kept = None;
+    doc_state(h, &mut |st| {
+        let in_shaper = st.doc.ancestry(item.id).unwrap_or_default().iter().filter_map(|i| st.doc.node(*i)).any(|a| a.extras().shaper.is_some());
+        if !in_shaper {
+            let listed = h.dom.paths.borrow().iter().any(|(uid, doc, ..)| *uid == st.uid && Arc::ptr_eq(doc, &st.doc));
+            if listed {
+                kept = Some((st.doc.clone(), st.doc.peek_next_id()));
+            }
+        }
+    });
+    let r = f()?;
+    if let Some((before, next)) = kept {
+        doc_state(h, &mut |st| {
+            if st.doc.peek_next_id() == next {
+                for list in h.dom.paths.borrow_mut().iter_mut().filter(|(uid, doc, ..)| *uid == st.uid && Arc::ptr_eq(doc, &before)) {
+                    list.1 = st.doc.clone();
+                }
+            }
+        });
+    }
+    Ok(r)
+}
+
+/// The object whose paint the path `n` with id `id` shows: the outermost compound shape it is
+/// inside, at any depth, or else its compound path when it is a member of one. The paint setters
+/// paint that owner ([`edit_paint`]).
+pub(super) fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) -> &'a crate::doc::Node {
+    let ancestors = d.ancestry(id).unwrap_or_default();
+    let above = ancestors.split_last().map_or(&[][..], |(_, rest)| rest);
+    if let Some(shape) = above.iter().filter_map(|i| d.node(*i)).find(|p| p.is_compound_shape()) {
+        return shape;
+    }
+    d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. })).unwrap_or(n)
+}
+
+/// Runs the paint command `id` with `params` on the object whose paint the path shows
+/// ([`paint_owner`]).
+fn edit_paint(h: &super::Host, item: Item, id: &str, mut params: Value) -> std::result::Result<Data, HostError> {
+    let owner = read_path(h, item, |st, n, _| paint_owner(&st.doc, item.id, n).id)?;
+    if let Some(o) = params.as_object_mut() {
+        o.insert("ids".into(), json!([owner.0]));
+    }
+    edit_path(h, item, id, params)
 }
 
 /// A script's new path goes on the active layer while it is shown and unlocked, or the topmost
@@ -462,7 +521,11 @@ fn edit_path(h: &super::Host, item: Item, id: &str, mut params: Value) -> std::r
             o.insert("objectOnly".into(), json!(true));
         }
     }
-    let result = keeping_paint(h, || edit_item(h, item, id, &params))?;
+    let result = if KEEP_PATHS.contains(&id) {
+        keeping_paint(h, || keeping_paths(h, item, || edit_item(h, item, id, &params)))?
+    } else {
+        keeping_paint(h, || edit_item(h, item, id, &params))?
+    };
     let count = if id == "object.setOverprint" { "changed" } else { "objects" };
     if matches!(id, "paint.setFill" | "paint.setStroke" | "stroke.set" | "object.setOverprint")
         && matches!(&result, Data::Object(o) if o.iter().any(|(k, v)| k == count && *v == Data::Number(0.0)))
@@ -471,6 +534,10 @@ fn edit_path(h: &super::Host, item: Item, id: &str, mut params: Value) -> std::r
     }
     Ok(result)
 }
+
+/// The commands [`edit_path`] runs that change only paint, stroke or fill rule, after which the
+/// document's paths are the ones listed before ([`keeping_paths`]).
+const KEEP_PATHS: &[&str] = &["paint.setFill", "paint.setStroke", "stroke.set", "object.setOverprint", "path.setFillRule"];
 
 /// Runs `f`, then puts back the paint for new art, the active Fill or Stroke proxy, the last color
 /// and gradient and the recent colors as they were before it.
@@ -508,6 +575,8 @@ fn path_items(h: &super::Host, st: &DocState, container: Option<NodeId>) -> std:
             return Ok(ids);
         }
     }
+    #[cfg(test)]
+    PATH_LIST_BUILDS.with(|n| n.set(n.get() + 1));
     let is_path = |n: &crate::doc::Node| matches!(n.kind, NodeKind::Path { .. });
     let ids: Rc<Vec<NodeId>> = match container {
         Some(c) => {
@@ -638,13 +707,20 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`items_remove_all`] walked on this thread, for the tests.
+    pub(crate) static REMOVE_ALL_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// `pathItems.removeAll()`: deletes every path the collection lists in one command. A hidden or
 /// locked path, one in a hidden or locked layer or group, or one on a locked artboard stops it
 /// before anything is deleted, as `PageItems.removeAll()` does. A compound path's
 /// `pathItems.removeAll()` leaves the compound path, empty, as `remove()` of its last path does.
 /// It also throws and deletes nothing when it would delete the clipping path of a group or layer
-/// that keeps other objects, or leave a compound path or group that clips one with no visible path
-/// or visible type that lays out glyphs to clip by.
+/// that keeps other objects, or leave a compound path or group that clips one with no visible path,
+/// image, placed document or visible type that lays out glyphs to clip by, or leave an image first
+/// in an ordinary group named as a tracing.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     let (doc, c) = items_scope(h, a)?;
     let (ids, refused, on_locked, masks, tracing) = with_doc(h, doc, |_, st| {
@@ -658,9 +734,42 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         let refused: Vec<u64> = ids.iter().filter(|i| !editable(d, **i)).map(|i| i.0).take(20).collect();
         let locks = d.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        let mut next: Vec<_> = d.layers.iter().collect();
+        // The document's list is checked against every object. A layer's or group's list is checked
+        // against the container's subtree, or, when the container lies in the clipping path of a
+        // clipping group above it, against the subtree of the highest such clipping path and the
+        // group it clips; no other outline holds its paths. An empty list is not walked.
+        let mut next: Vec<&Arc<crate::doc::Node>> = Vec::new();
         let mut nodes = Vec::new();
+        if !ids.is_empty() {
+            match c.and_then(|c| d.index_path(c)) {
+                None => next.extend(d.layers.iter()),
+                Some(at) => {
+                    // A damaged file can give two objects one id; a path that the id finds outside
+                    // the container would be deleted in place of the container's own.
+                    if let Some(id) = ids.iter().find(|i| d.index_path(**i).is_none_or(|p| p.len() != at.len() + 1 || !p.starts_with(&at))) {
+                        return Err(HostError::Error(format!("cannot delete PathItem {}: its id also names another object", id.0)));
+                    }
+                    let mut line: Vec<&Arc<crate::doc::Node>> = Vec::with_capacity(at.len());
+                    let mut kids = d.layers.as_slice();
+                    for &i in &at {
+                        let Some(n) = kids.get(i) else { break };
+                        line.push(n);
+                        kids = n.children().map_or(&[][..], Vec::as_slice);
+                    }
+                    // A clipping path is its group's first child, found by place, not by id.
+                    let clip = (1..line.len()).find(|&k| line[k - 1].clips() && at[k] == 0);
+                    if let Some(k) = clip {
+                        #[cfg(test)]
+                        REMOVE_ALL_VISITS.with(|v| v.set(v.get() + 1));
+                        nodes.push(line[k - 1]);
+                    }
+                    next.extend(line.get(clip.unwrap_or(line.len().saturating_sub(1))).copied());
+                }
+            }
+        }
         while let Some(n) = next.pop() {
+            #[cfg(test)]
+            REMOVE_ALL_VISITS.with(|v| v.set(v.get() + 1));
             nodes.push(n);
             next.extend(n.children().into_iter().flatten());
         }
@@ -690,21 +799,21 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         let mut masks = Vec::new();
         for n in nodes.into_iter().rev() {
             let kids = n.children().map_or(&[][..], Vec::as_slice);
-            // Without `keepEmpty`, clear removes compound paths emptied of direct members, but keeps
-            // empty groups. A compound path's own `pathItems.removeAll()` keeps it, empty.
-            if c.is_none()
-                && matches!(n.kind, NodeKind::Compound { .. })
-                && !kids.is_empty()
-                && kids.iter().all(|k| matches!(k.kind, NodeKind::Path { .. }) && going.contains(&k.id))
-            {
+            // Without `keepEmpty`, clear removes compound paths whose members all go, emptied inner
+            // compound paths included (`emptied_compounds`), but keeps empty groups. A compound
+            // path's own `pathItems.removeAll()` keeps it, empty.
+            if c.is_none() && matches!(n.kind, NodeKind::Compound { .. }) && !kids.is_empty() && kids.iter().all(|k| going.contains(&k.id)) {
                 going.insert(n.id);
             }
-            // A clip outline takes in visible paths and the glyphs of visible type, as
-            // `push_clip_shapes` does; type that lays out no glyphs (blank, or overset) gives no
-            // outline. A list marker is a glyph too, so whitespace-only type is laid out as well.
+            // A clip outline takes in visible paths, the frames of visible images and placed
+            // documents that enclose an area, and the glyphs of visible type, as `push_clip_shapes` does; type that lays
+            // out no glyphs (blank, or overset) gives no outline. A list marker is a glyph too, so
+            // whitespace-only type is laid out as well.
             let shape = n.visible
                 && match &n.kind {
                     NodeKind::Path { .. } => true,
+                    // A frame collapsed to a line or a point encloses nothing to clip by.
+                    NodeKind::Image(_) | NodeKind::PlacedDocument(_) => n.clip_shapes(None).iter().any(|(frame, _)| encloses(frame)),
                     NodeKind::Text(t) => {
                         in_mask.contains(&n.id) && !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).to_bezpath().elements().is_empty()
                     }
@@ -716,10 +825,18 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
             if n.visible && ((shape && !going.contains(&n.id)) || inner) {
                 geometry.insert(n.id);
             }
+            // The live geometry effects of what stays in the clipping path reshape the region it
+            // clips by, as the renderer draws it; deleting paths that lets an effect shrink the
+            // region to nothing leaves no outline. A region that was empty before is left as it is.
+            // The region is the area the outline fills under its fill rule, so outlines that run
+            // opposite ways over the same area under nonzero fill nothing.
+            let reshaped_empty = |m: &vectorcraft_doc::Node| {
+                vectorcraft_render::effects::reshaped_clip_outline(m).is_some_and(|o| !o.is_some_and(|(bp, rule)| fills(&bp, rule)))
+            };
             if n.clips()
                 && let Some(mask) = kids.first()
                 && affected.contains(&mask.id)
-                && !geometry.contains(&mask.id)
+                && (!geometry.contains(&mask.id) || (reshaped_empty(&without(mask, &going, &affected)) && !reshaped_empty(mask)))
                 && kids.iter().skip(1).any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
                 && masks.len() < 20
             {
@@ -748,6 +865,57 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &params))?;
     }
     Ok(Data::Undefined)
+}
+
+/// Whether a subpath of `outline` encloses an area. Each subpath's area is measured from its first
+/// point, so its position does not change the result, and an area within roundoff of its own
+/// bounding box's is counted as none.
+fn encloses(outline: &kurbo::BezPath) -> bool {
+    let mut subpaths: Vec<kurbo::BezPath> = Vec::new();
+    for el in outline.elements() {
+        if matches!(el, kurbo::PathEl::MoveTo(_)) || subpaths.is_empty() {
+            subpaths.push(kurbo::BezPath::new());
+        }
+        if let Some(last) = subpaths.last_mut() {
+            last.push(*el);
+        }
+    }
+    subpaths.into_iter().any(|mut sub| {
+        let Some(start) = sub.elements().iter().find_map(|e| e.end_point()) else { return false };
+        sub.apply_affine(kurbo::Affine::translate(-start.to_vec2()));
+        let area = kurbo::Shape::area(&sub).abs();
+        area > 0.0 && area > 64.0 * f64::EPSILON * kurbo::Shape::bounding_box(&sub).area()
+    })
+}
+
+/// Whether `outline` fills an area under `rule`: a subpath encloses an area ([`encloses`]) and the
+/// outline with its overlaps resolved, thin strips included, has an area. An outline the path
+/// operations refuse is judged by [`encloses`] alone.
+fn fills(outline: &kurbo::BezPath, rule: vectorcraft_geom::FillRule) -> bool {
+    if !encloses(outline) {
+        return false;
+    }
+    match vectorcraft_pathops::try_area(&vectorcraft_geom::PathData::from_bezpath(outline), rule) {
+        Ok(area) => area > 0.0,
+        Err(_) => true,
+    }
+}
+
+/// `n` without the members in `going`, at every depth. Only the members in `affected` (those that
+/// hold a member in `going`) are copied; the others are shared.
+fn without(
+    n: &vectorcraft_doc::Node,
+    going: &std::collections::HashSet<NodeId>,
+    affected: &std::collections::HashSet<NodeId>,
+) -> vectorcraft_doc::Node {
+    let mut m = n.clone();
+    if let Some(kids) = m.children_mut() {
+        kids.retain(|k| !going.contains(&k.id));
+        for k in kids.iter_mut().filter(|k| affected.contains(&k.id)) {
+            *k = Arc::new(without(k, going, affected));
+        }
+    }
+    m
 }
 
 /// The id in the JSON result of a command that made an object, read exactly, as the text creators
@@ -998,9 +1166,15 @@ fn path_points(h: &super::Host, a: &[Data]) -> Answer {
     Ok(host_ref("PathPoints", &handle))
 }
 
+/// Whether the path of `item` is closed: it has a subpath and every subpath is. Setting `closed` on
+/// a path with no subpath gives it an empty closed one ([`path_set_closed`]).
+fn is_closed(h: &super::Host, item: Item) -> std::result::Result<bool, HostError> {
+    read_points(h, item, |subs| !subs.is_empty() && subs.iter().all(|sp| sp.closed))
+}
+
 fn path_closed(h: &super::Host, a: &[Data]) -> Answer {
     let item = this_path(h, a)?;
-    read_points(h, item, |subs| Data::Bool(!subs.is_empty() && subs.iter().all(|sp| sp.closed)))
+    Ok(Data::Bool(is_closed(h, item)?))
 }
 
 fn path_set_closed(h: &super::Host, a: &[Data]) -> Answer {
@@ -1116,7 +1290,7 @@ fn path_set_entire(h: &super::Host, a: &[Data]) -> Answer {
     }
     let script: Vec<[f64; 2]> = list.iter().map(|d| point(d, "each point")).collect::<std::result::Result<_, _>>()?;
     let f = with_doc(h, item.doc, |_, st| frame(st))?;
-    let closed = read_points(h, item, |subs| !subs.is_empty() && subs.iter().all(|sp| sp.closed))?;
+    let closed = is_closed(h, item)?;
     let c = h.dom.coords.get();
     let anchors: Vec<Anchor> =
         script.iter().map(|p| in_canvas(f.to_document(c, *p), "each point").map(Anchor::corner)).collect::<std::result::Result<_, _>>()?;
@@ -1186,7 +1360,7 @@ fn set_paint(h: &super::Host, item: Item, fill: bool, color: Option<Color>) -> s
         Some(c) => json!({"color": colors::param(&c)}),
         None => json!({"none": true}),
     };
-    edit_path(h, item, id, params)?;
+    edit_paint(h, item, id, params)?;
     Ok(())
 }
 
@@ -1249,7 +1423,7 @@ fn set_painted(h: &super::Host, a: &[Data], fill: bool) -> Answer {
     let now = if fill { !look.fill.is_none() } else { !look.stroke.is_none() };
     if now != on {
         let params = if on { new_art_params(h, item, fill)? } else { json!({"none": true}) };
-        edit_path(h, item, if fill { "paint.setFill" } else { "paint.setStroke" }, params)?;
+        edit_paint(h, item, if fill { "paint.setFill" } else { "paint.setStroke" }, params)?;
     }
     Ok(Data::Undefined)
 }
@@ -1263,14 +1437,37 @@ fn path_set_stroked(h: &super::Host, a: &[Data]) -> Answer {
 }
 
 fn path_fill_color(h: &super::Host, a: &[Data]) -> Answer {
-    Ok(colors::of_paint(&this_look(h, a)?.1.fill))
+    let (item, look) = this_look(h, a)?;
+    super::resources::paint_color(h, item.doc, &look.fill)
 }
 
 fn path_stroke_color(h: &super::Host, a: &[Data]) -> Answer {
-    Ok(colors::of_paint(&this_look(h, a)?.1.stroke))
+    let (item, look) = this_look(h, a)?;
+    super::resources::paint_color(h, item.doc, &look.stroke)
+}
+
+/// Links the fill (`fill`) or the stroke to the Spot `spot` at `tint` (0 to 100), unless it is
+/// linked to it at that tint already. A `SpotColor` without a `spot`, as a color linked to a global
+/// process swatch reads, throws: it does not name the swatch it was read from.
+fn set_spot_color(h: &super::Host, a: &[Data], fill: bool, spot: &Data, tint: f64) -> Answer {
+    if matches!(spot, Data::Undefined) {
+        return Err(HostError::Error("SpotColor.spot must be a Spot; a color read from a global process swatch cannot be assigned yet".into()));
+    }
+    let (item, look) = this_look(h, a)?;
+    let now = if fill { &look.fill } else { &look.stroke };
+    let at_tint = |t: &f32| *t == colors::unit(tint, 100.0);
+    let name = super::resources::assigned_spot(h, spot, item.doc)?;
+    let same = matches!(now, Paint::Solid { swatch: Some(n), tint: t, .. } if *n == name && at_tint(t));
+    if !same {
+        edit_paint(h, item, if fill { "paint.setFill" } else { "paint.setStroke" }, json!({"swatch": name, "tint": tint}))?;
+    }
+    Ok(Data::Undefined)
 }
 
 fn set_color(h: &super::Host, a: &[Data], fill: bool) -> Answer {
+    if let Some((spot, tint)) = colors::spot_parts(arg(a, 1))? {
+        return set_spot_color(h, a, fill, spot, tint);
+    }
     let color = colors::assigned(arg(a, 1), if fill { "fillColor" } else { "strokeColor" })?;
     let (item, look) = this_look(h, a)?;
     let now = if fill { &look.fill } else { &look.stroke };
@@ -1291,7 +1488,7 @@ fn path_set_stroke_color(h: &super::Host, a: &[Data]) -> Answer {
 /// Runs `stroke.set` with `params` on the path, unless `same`.
 fn set_stroke_option(h: &super::Host, item: Item, same: bool, params: Value) -> Answer {
     if !same {
-        edit_path(h, item, "stroke.set", params)?;
+        edit_paint(h, item, "stroke.set", params)?;
     }
     Ok(Data::Undefined)
 }
@@ -1489,9 +1686,10 @@ pub(super) fn paint_held_by_compound(h: &super::Host, item: Item) -> bool {
     with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| paint_owner(&st.doc, item.id, n).id != item.id))
 }
 
-/// Sets the stroke weight of the path `item` to `weight` points.
+/// Sets the stroke weight of the path `item` to `weight` points, on the object whose paint the
+/// path shows ([`edit_paint`]).
 pub(super) fn set_stroke_weight(h: &super::Host, item: Item, weight: f64) -> std::result::Result<(), HostError> {
-    edit_path(h, item, "stroke.set", json!({"weight": weight})).map(|_| ())
+    edit_paint(h, item, "stroke.set", json!({"weight": weight})).map(|_| ())
 }
 
 // ---- PathPoints ----
@@ -1769,11 +1967,12 @@ fn points_add(h: &super::Host, a: &[Data]) -> Answer {
         Some(p) => p,
         None => origin?,
     };
+    let closed = last.is_none() && is_closed(h, item)?;
     // The kept starts are dropped, so that `counted` is their only copy and grows in place.
     *h.dom.point_starts.borrow_mut() = None;
     edit_points(h, item, |subs| match subs.last_mut() {
         Some(sp) => sp.anchors.push(Anchor::corner(p)),
-        None => subs.push(SubPath::new(vec![Anchor::corner(p)], false)),
+        None => subs.push(SubPath::new(vec![Anchor::corner(p)], closed)),
     })?;
     if matches!(&*h.dom.pending.borrow(), Some((w, _)) if same_path(*w, item)) {
         let grown = Rc::make_mut(&mut counted);

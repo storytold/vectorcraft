@@ -1076,6 +1076,12 @@ fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<St
         if layout_of(&app.ui).opens_in_flyout(&panel) {
             app.ui.open_panel = Some(panel);
         } else {
+            // An open flyout is a popup layer of the main window, and palette windows stay hidden while one shows: a
+            // floating window revealed with a flyout open (a built-in workspace opens its panel's flyout) would open
+            // hidden, so the flyout closes.
+            if floating_window(layout_of(&app.ui), &panel).is_some() {
+                app.ui.open_panel = None;
+            }
             app.dock_rt.raise = Some(panel);
         }
     }
@@ -1326,19 +1332,15 @@ pub(crate) fn os_window_at(app: &VectorcraftApp, ctx: &egui::Context, pos: egui:
     if app.dock_rt.windows.is_empty() {
         return false;
     }
-    // Workaround for craft-libs#4739: `WindowHost::viewports_at` still lists palette windows that are minimized, or
-    // hidden while a dialog or popup shows. Remove these checks when the craft-libs pin includes craft-libs#4739.
+    // A dialog hides the palette windows a few passes after it opens, and `WindowHost::viewports_at` lists them until
+    // then: while a dialog is open, none counts.
     if app.any_dialog_open() {
         return false;
     }
     let origin = ctx.input(|i| i.raw.viewports.get(&i.raw.viewport_id).and_then(|v| v.inner_rect).map(|r| r.min.to_vec2()));
     let Some(origin) = origin else { return false };
-    let host = craft::ui::runtime::windows::WindowHost::of(ctx);
-    let under = host.viewports_at(pos + origin);
-    // Workaround for craft-libs#4739 (see above).
-    let restored =
-        |viewport: &egui::ViewportId| host.facts(*viewport).is_some_and(|facts| facts.state != craft::host::target::WindowState::Minimized);
-    under.iter().filter(|viewport| restored(viewport)).any(|viewport| app.dock_rt.windows.iter().any(|(_, shown)| shown == viewport))
+    let under = craft::ui::runtime::windows::WindowHost::of(ctx).viewports_at(pos + origin);
+    under.iter().any(|viewport| app.dock_rt.windows.iter().any(|(_, shown)| shown == viewport))
 }
 
 /// Brings the OS window of the floating window holding `panel` forward, as it was last drawn.

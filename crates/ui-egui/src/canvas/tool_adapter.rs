@@ -1,15 +1,20 @@
 //! The document tool as the framework's `CanvasTool`: the pointer and key calls of the tool host go to the engine
 //! session, and what the session asks of the UI is applied here.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell, RefMut};
+use std::sync::Arc;
 
-use craft::behavior::{CancelReason, CanvasView, Cursor, DropOperation, PointerKind as Device, PressPhase};
+use craft::behavior::{CancelReason, CanvasView, Cursor, PointerKind as Device, PressPhase};
 use craft::keymap::{Chord, Key};
 use craft::ui::canvas::ToolPath;
 use craft::ui::canvas::{
-    Autoscroll, CanvasTool, Momentary, MomentaryCommands, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey,
-    ToolPass, ToolPointer,
+    Autoscroll, CanvasTool, Momentary, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey, ToolPass,
+    ToolPointer,
 };
+use craft::ui::contract::DragPreview;
+use craft::ui::runtime::drag;
+use craft::ui::runtime::env::Env;
 use serde_json::json;
 use vectorcraft_engine::ViewInfo;
 use vectorcraft_geom::Point;
@@ -42,6 +47,7 @@ const PLANES: &[Chord] =
     &[Chord::plain(Key::Num1), Chord::plain(Key::Num2), Chord::plain(Key::Num3), Chord::plain(Key::Num4), Chord::plain(Key::Num5)];
 const TAB: &[Chord] = &[Chord::plain(Key::Tab)];
 const HOME_END: &[Chord] = &[Chord::plain(Key::Home), Chord::plain(Key::End)];
+const LETTER_E: &[Chord] = &[Chord::plain(Key::E)];
 
 /// The modifiers of an egui key event, as the engine's tools read them.
 pub fn mods(m: egui::Modifiers, space: bool) -> Mods {
@@ -392,19 +398,14 @@ impl CanvasTool for SessionTool<'_> {
         // The press ends where it went up, with the keys held at its release.
         let up = self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx));
         let covered = self.covered(pointer);
-        let carried = super::drops::carried(&self.app(), cx, pointer, covered);
-        self.app().canvas.panes.released_from = carried.as_ref().map(|art| (art.document, art.revision));
-        let given_up = cx.over_drop_target() || carried.is_some();
+        // Carried art released off the canvas goes to the target the drag session resolves in this pass, a pane drawn
+        // later in the pass included: the session delivers the drop in the next pass.
+        let carried = super::drops::carried(&self.app(), cx, pointer, covered).is_some();
+        let given_up = cx.over_drop_target() || carried;
         if given_up {
             // The art goes to the drop target, or nowhere off the canvas: the move is given up where it started.
             self.send_samples();
             let _ = self.app().session.cancel_interaction();
-        }
-        if let Some(art) = carried.filter(|_| !cx.over_drop_target()) {
-            // Released over a pane in the frame the pointer reached it: no target could take it yet.
-            let op = if up.mods.alt { DropOperation::Copy } else { DropOperation::Move };
-            let mut app = self.app();
-            app.canvas.panes.released = super::drops::released_on_pane(&app, art, pointer.pos, op);
         }
         self.app().canvas.grab = None;
         // When the pointer moved or the keys changed since the drag's last move, the tool gets a move where the press went
@@ -452,6 +453,9 @@ impl CanvasTool for SessionTool<'_> {
     fn cancel(&mut self, reason: CancelReason, cx: &mut ToolContext<'_>) {
         self.send_samples();
         let mut app = self.app();
+        if reason == CancelReason::Removed {
+            app.canvas.removed_press = true;
+        }
         if app.ui.screen_mode == 3 {
             // The tool had no press of Presentation Mode's.
             app.canvas.last_drag = None;
@@ -486,6 +490,8 @@ impl CanvasTool for SessionTool<'_> {
             _ if claim(&mut app, EngineKey::Digit(1)) => PLANES,
             _ if claim(&mut app, EngineKey::Tab) => TAB,
             _ if claim(&mut app, EngineKey::Home) => HOME_END,
+            // The Extend Path tool's E cycles its shape with no drag running too.
+            _ if claim(&mut app, EngineKey::Letter('e')) => LETTER_E,
             _ => &[],
         };
         let mut claims = ToolClaims::NONE.keys(keys);
@@ -653,37 +659,6 @@ impl CanvasTool for SessionTool<'_> {
     }
 }
 
-/// Ends the held momentary command (Space's Hand, Cmd+Space's Zoom...) once none of the keys that were down when it
-/// started is down, and returns the command still held. The shortcut board drops a queued release when the canvas
-/// does not run on the frame the key goes up (a dialog or another tab in front). A hold that started with no key down
-/// (automation) lasts until its release.
-///
-/// Temporary: craft-libs#5056 ends the hold inside the tool host. Remove this function, [`note_momentary_keys`],
-/// their calls and `CanvasCache::momentary_keys` once the craft-libs pin includes that change.
-fn end_missed_momentary(ctx: &egui::Context, momentary: &mut Momentary, keys: &mut Vec<Key>) -> Option<MomentaryCommands> {
-    let held = momentary.held()?;
-    if keys.is_empty() {
-        return Some(held);
-    }
-    let down = craft::ui::runtime::keys::held(ctx);
-    if keys.iter().any(|key| down.contains(key)) {
-        return Some(held);
-    }
-    momentary.fired(held, craft::ui::runtime::commands::FirePhase::Release);
-    keys.clear();
-    None
-}
-
-/// Notes the keys down when a momentary command starts (or changes), for [`end_missed_momentary`]; `before` is the
-/// command held before the tool host's pass.
-fn note_momentary_keys(ctx: &egui::Context, before: Option<MomentaryCommands>, momentary: &Momentary, keys: &mut Vec<Key>) {
-    match momentary.held() {
-        None => keys.clear(),
-        Some(held) if before != Some(held) => *keys = craft::ui::runtime::keys::held(ctx),
-        Some(_) => {}
-    }
-}
-
 /// Runs the tool host on `tool` with the app's momentary set, which the app keeps across passes. A finger, once a pen
 /// has been seen, only navigates (palm rejection).
 fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn CanvasTool) -> ToolHostResponse {
@@ -691,9 +666,7 @@ fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn C
     let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
-    let before = end_missed_momentary(ui.ctx(), &mut momentary, &mut app.canvas.momentary_keys);
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
-    note_momentary_keys(ui.ctx(), before, &momentary, &mut app.canvas.momentary_keys);
     app.canvas.momentary = Some(momentary);
     response
 }
@@ -739,6 +712,8 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
         app.canvas.keys_at = Some(ui.input(|i| i.time));
     }
     let view_info = app.view_info();
+    let carry = carried_session(ui.ctx());
+    app.canvas.removed_press = false;
     let mut picked = ToolHostResponse::default();
     let mut response = if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool)) {
         picked
@@ -772,6 +747,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
         drop(tool);
         response
     };
+    resume_carry(app, ui, pass, carry);
     // The framework ends a press at Escape; the engine's tool still takes the release that ends it.
     if app.canvas.escaped_press && !ui.input(|i| i.pointer.primary_down()) {
         app.canvas.escaped_press = false;
@@ -820,6 +796,28 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     response
 }
 
+/// The art a move carries off the canvas and what the panels see of it, while that drag session runs.
+type Carry = (Arc<super::drops::CarriedArt>, Arc<crate::panel_drag::PanelDrag>);
+
+/// The drag session of art carried off the canvas, when one runs.
+fn carried_session(ctx: &egui::Context) -> Option<Carry> {
+    Some((drag::active::<super::drops::CarriedArt>(ctx)?, drag::active::<crate::panel_drag::PanelDrag>(ctx)?))
+}
+
+/// Starts the drag session `carry` again when the tool host ended it in this pass with the press's `Removed` cancel
+/// while the button is still held. The canvas was hidden for a pass, as when the art rests on another document's tab
+/// and comes back, and the release then drops the art where it lands.
+// Workaround: storytold/craft-libs#5281 keeps the session running; remove this with the pin bump that takes it.
+fn resume_carry(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, carry: Option<Carry>) {
+    let removed = std::mem::take(&mut app.canvas.removed_press);
+    let Some((art, panel)) = carry else { return };
+    if !removed || drag::active::<super::drops::CarriedArt>(ui.ctx()).is_some() || !ui.input(|i| i.pointer.primary_down()) {
+        return;
+    }
+    let also: Arc<dyn Any + Send + Sync> = panel;
+    drag::start(ui.ctx(), pass.id, &Env::of(ui).view(), art, vec![also], DragPreview::None);
+}
+
 fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> ToolHostResponse {
     let mut app = tool.app();
     // The host borrows the tool and the app both through the cell, one call at a time.
@@ -827,18 +825,14 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
-    let mut keys = std::mem::take(&mut app.canvas.momentary_keys);
     drop(app);
-    let before = end_missed_momentary(ui.ctx(), &mut momentary, &mut keys);
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
-    note_momentary_keys(ui.ctx(), before, &momentary, &mut keys);
-    let mut app = tool.app();
-    app.canvas.momentary = Some(momentary);
-    app.canvas.momentary_keys = keys;
+    tool.app().canvas.momentary = Some(momentary);
     response
 }
 
-/// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture.
+/// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture, and the
+/// loaded place cursor's file over them.
 fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass, view_info: ViewInfo) {
     let Some(space) = pass.space else { return };
     let revolve = crate::dialogs::three_d::gizmo_shown(app);
@@ -864,6 +858,18 @@ fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass, view_in
         }
     }
     super::overlays::show(app, ui, &space, &list, &extra);
+    // The loaded place cursor shows its current file and the files left beside the pointer, while the canvas has the
+    // pointer and no view tool is held. A press that began on the canvas keeps `hover_doc` while it is dragged off it,
+    // so the pointer must also be over the canvas.
+    if app.session.tool_id() == "place"
+        && app.ui.screen_mode < 3
+        && app.hover_doc.is_some()
+        && !view_tool_held(app)
+        && let Some(at) = ui.input(|i| i.pointer.hover_pos())
+        && space.view.rect.contains(at)
+    {
+        crate::place::cursor_overlay(app, ui, at, space.view.rect, super::overlays::BADGE_OFFSET);
+    }
 }
 
 /// Whether the canvas has a tool gesture in progress. Only the current window's body is live: panes and the other

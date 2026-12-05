@@ -76,6 +76,16 @@ pub(super) fn import(bytes: &[u8], o: &ImportOptions) -> Result<(Document, Vec<S
     Ok((r.document, r.warnings))
 }
 
+/// A note for each linked image of a DXF or DWG drawing whose file is missing (the `missing` rows
+/// of [`crate::cmd::links::resolve`]): it shows a placeholder.
+pub(crate) fn missing_image_notes(missing: &[Value]) -> Vec<String> {
+    missing
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .map(|name| format!("linked image '{name}' wasn't found: a placeholder keeps its place until it is relinked"))
+        .collect()
+}
+
 const INFO: &str = "document.dxfInfo";
 
 fn dxf_info(_: &mut Session, p: &Value) -> Result<Value> {

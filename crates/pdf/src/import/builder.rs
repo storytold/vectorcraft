@@ -1,7 +1,7 @@
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE,
-    UNNAMED_CHARACTERS_NOTE, max_objects,
+    CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS,
+    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, max_objects,
 };
 use super::reshaped;
 use super::state::{
@@ -83,6 +83,7 @@ impl<'p> Builder<'p> {
             cmyk_keys: HashSet::new(),
             intent_cmyk: None,
             separation_paints: HashMap::new(),
+            fill_overprint: (false, 0),
             opaque: HashSet::new(),
             warnings: vec![],
             fonts: HashMap::new(),
@@ -155,6 +156,7 @@ impl<'p> Builder<'p> {
         self.stack = vec![Frame::new(FrameKind::Root)];
         self.root_groups.clear();
         self.blend = BlendMode::Normal;
+        self.fill_overprint = (false, 0);
         self.glyphs = None;
         self.type3_run = None;
         self.text = None;
@@ -182,6 +184,21 @@ impl<'p> Builder<'p> {
         self.scan.overprints && self.scan.paints.get(self.paint_at - 1).copied().unwrap_or(false)
     }
 
+    /// Whether the image the interpreter draws now, colorized by `paint`, overprints: its fill
+    /// overprint, as the interpreter reported it for this image. Off in a nested reading, as for
+    /// paths. A process color (one without a swatch) overprinting in mode 0 is reported as paths
+    /// are ([`OVERPRINT_ZERO_MODE`]).
+    pub(super) fn image_overprint(&mut self, paint: &Paint) -> bool {
+        let (on, mode) = self.fill_overprint;
+        if !on || self.nested > 0 {
+            return false;
+        }
+        if mode == 0 && matches!(paint, Paint::Solid { swatch: None, .. }) {
+            self.warn(OVERPRINT_ZERO_MODE);
+        }
+        true
+    }
+
     /// What the interpreter draws now, as the page's walk counts it: the path whose turn comes
     /// next, or the `text` before it. `None` in a nested reading, which the walk doesn't follow.
     pub(super) fn walked(&self, text: bool) -> Option<Walked> {
@@ -207,9 +224,10 @@ impl<'p> Builder<'p> {
     pub(super) fn end_page(&mut self) -> Vec<(Option<usize>, Vec<Arc<Node>>)> {
         let mut children = self.close_frames();
         // The interpreter drew another number of paths than the file was read to paint: which
-        // of them overprint can't be trusted.
+        // of them overprint can't be trusted. An image's overprint comes from the interpreter
+        // itself, so it stays.
         if self.scan.overprints && self.paint_at != self.scan.paints.len() {
-            children.iter_mut().for_each(vectorcraft_doc::overprint::clear_overprints);
+            children.iter_mut().for_each(vectorcraft_doc::overprint::clear_paint_overprints);
             self.warn(OVERPRINT_UNREAD);
         }
         let groups = std::mem::take(&mut self.root_groups);
@@ -801,7 +819,13 @@ impl<'p> Builder<'p> {
             // A line with a glyph the file's font can't keep (another glyph for the same character)
             // is kept as outlines too, so each glyph draws as the file does.
             let conflict = line_conflict && !glyphs.is_empty() && !line_type3;
-            if conflict || (checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink)) {
+            // The warning names why: the glyph conflict, else type that reshapes as it is set.
+            let note = if conflict {
+                Some(CONFLICTING_GLYPHS_NOTE)
+            } else {
+                (checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink)).then_some(RESHAPED_TEXT_NOTE)
+            };
+            if let Some(note) = note {
                 outlined = true;
                 if self.mask.is_some() {
                     self.flush_glyphs();
@@ -834,7 +858,7 @@ impl<'p> Builder<'p> {
                         self.flush_masked();
                     }
                 }
-                self.warn(RESHAPED_TEXT_NOTE);
+                self.warn(note);
             } else {
                 let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
                 n.opacity = opacity;
@@ -1114,7 +1138,8 @@ impl<'p> Builder<'p> {
     }
 
     /// An image of key `key` (its blob made by `make` the first time), placed by `xf`, with opacity
-    /// mask `mask` and the solid paint that colorizes it (`colorize`, for a grayscale image).
+    /// mask `mask` and the solid paint that colorizes it (`colorize`, for a grayscale image), which
+    /// overprints when the interpreter says the image does ([`Self::image_overprint`]).
     pub(super) fn add_image_masked(
         &mut self,
         key: u128,
@@ -1123,6 +1148,7 @@ impl<'p> Builder<'p> {
         mask: Option<OpacityMask>,
         colorize: Option<Paint>,
     ) {
+        let overprint = colorize.as_ref().is_some_and(|p| self.image_overprint(p));
         let (k, w, h) = if let Some(v) = self.image_keys.get(&key).cloned() {
             v
         } else {
@@ -1143,6 +1169,7 @@ impl<'p> Builder<'p> {
         );
         n.extras_mut().mask = mask.map(Box::new);
         n.extras_mut().colorize = colorize.map(Box::new);
+        n.extras_mut().colorize_overprint = overprint;
         self.push_node(n);
     }
 
@@ -1616,14 +1643,15 @@ fn visual_glyph_text(text: String) -> String {
     order.iter().filter_map(|&i| chars.get(i)).collect()
 }
 
-/// Whether a visible fill or stroke among `children` overprints, characters' too, directly or
-/// through children that don't isolate. In an isolated group an overprinting object is drawn on
-/// the group's empty backdrop, so it covers the inks of the art below the group that it does not
-/// paint; without isolation it leaves them.
+/// Whether a visible fill or stroke among `children` overprints, characters' and colorized
+/// images' too, directly or through children that don't isolate. In an isolated group an
+/// overprinting object is drawn on the group's empty backdrop, so it covers the inks of the art
+/// below the group that it does not paint; without isolation it leaves them.
 fn children_overprint(children: &[Arc<Node>]) -> bool {
     children.iter().any(|c| {
         c.visible
-            && (c.appearance.items.iter().any(|i| i.visible() && i.overprint())
+            && (c.colorize_overprints()
+                || c.appearance.items.iter().any(|i| i.visible() && i.overprint())
                 || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
                 || (!c.isolate && c.children().is_some_and(|ch| children_overprint(ch))))
     })

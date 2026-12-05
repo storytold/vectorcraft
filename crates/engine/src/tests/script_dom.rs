@@ -741,8 +741,9 @@ fn assigning_the_reported_opacity_changes_nothing() {
     let (mut s, a, _) = doc();
     s.execute("object.setProps", &json!({"id": a.0, "opacity": 100.0 / 3.0})).unwrap();
     let (before, steps) = (s.active().unwrap().doc.node(a).unwrap().opacity, undo_steps(&s));
-    let out = log(&mut s, "var i = app.activeDocument.pageItems[1]; vc.log(i.opacity); i.opacity = i.opacity;");
-    assert_eq!(out, vec![json!(33.3333)]);
+    let r = run(&mut s, "var i = app.activeDocument.pageItems[1]; vc.log(i.opacity); i.opacity = i.opacity;").unwrap();
+    assert_eq!(r["log"], json!([33.3333]));
+    assert_eq!(r["slowestCommands"], json!([]), "no command runs for the opacity the item has");
     assert_eq!(s.active().unwrap().doc.node(a).unwrap().opacity, before);
     assert_eq!(undo_steps(&s), steps);
     assert_eq!(s.script_report().unwrap()["slowestCommands"], json!([]), "the assignment runs no command");
@@ -842,8 +843,14 @@ fn a_layer_opacity_close_to_the_current_one_is_set() {
 fn selection_assignment_is_atomic_across_invalid_items() {
     let (mut s, a, b) = doc();
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": true})).unwrap();
-    let e = failure(&mut s, "var p = app.activeDocument.pageItems; app.activeDocument.selection = [p[0], p[1]];");
-    assert!(e.contains("Cannot select PathItem"), "{e}");
+    // The script catches the error and reads the selection before the run ends.
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pageItems, e = '';\
+         try { d.selection = [p[0], p[1]]; } catch (x) { e = String(x); } vc.log(e); vc.log(d.selection.length);",
+    );
+    assert!(out[0].as_str().is_some_and(|e| e.contains("Cannot select PathItem")), "{out:?}");
+    assert_eq!(out[1], json!(0));
     assert!(s.active().unwrap().selection.objects.is_empty());
     // In either order, the refused assignment leaves nothing selected while the script runs.
     let out = log(
@@ -875,6 +882,9 @@ fn selection_assignment_is_atomic_across_invalid_items() {
     );
     assert_eq!(out, vec![json!(true), json!(2), json!(true), json!(1), json!(1)]);
     assert_eq!(s.active().unwrap().selection.objects, vec![a]);
+    // A list with an item repeated thousands of times selects it once.
+    log(&mut s, "var d = app.activeDocument, p = d.pageItems, l = []; for (var i = 0; i < 5000; i++) l.push(p[0], p[1]); d.selection = l;");
+    assert_eq!(s.active().unwrap().selection.objects, vec![b, a]);
     // An item of another document cannot be selected here.
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let e = failure(&mut s, "app.activeDocument.selection = app.documents[1].pageItems[0];");
@@ -1828,7 +1838,7 @@ fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     ] {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
-    assert!(failure(&mut s, "app.activeDocument.swatches = 1;").contains("Document.swatches is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.gradients = 1;").contains("Document.gradients is not available yet"));
     // A deleted item or an earlier run's document is stale first.
     let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
     assert!(e.contains("Stale page item"), "{e}");
@@ -2794,6 +2804,11 @@ fn scoped_remove_all_refuses_art_on_a_locked_artboard() {
     s.execute("select.none", &json!({})).unwrap();
     let before = format!("{:?}", s.active().unwrap().doc.layers);
     let steps = undo_steps(&s);
+    // The lengths are read inside the run, after the refusal is caught, so a delete that ran before
+    // the refusal shows here even though a failed run would put the tree back.
+    let lengths = "vc.log([d.pageItems.length, d.layers[0].pageItems.length, d.groupItems.length, d.groupItems.length && d.groupItems[0].pageItems.length, \
+                   d.compoundPathItems.length]);";
+    let counts = log(&mut s, &format!("var d = app.activeDocument; {lengths}"));
     for scope in [
         "app.activeDocument.layers[0].pageItems",
         "app.activeDocument.layers[0].groupItems",
@@ -2805,9 +2820,13 @@ fn scoped_remove_all_refuses_art_on_a_locked_artboard() {
         "app.activeDocument.groupItems.getByName('locked').pathItems",
         "app.activeDocument.compoundPathItems[0].pathItems",
     ] {
-        // The error is caught, so the run keeps whatever `removeAll()` did before it threw.
-        let out = log(&mut s, &format!("var m = ''; try {{ {scope}.removeAll(); }} catch (e) {{ m = e.message; }} vc.log(m);"));
-        assert!(out[0].as_str().is_some_and(|m| m.contains("cannot delete objects on a locked artboard")), "{scope}: {out:?}");
+        let out = log(
+            &mut s,
+            &format!("var d = app.activeDocument; try {{ {scope}.removeAll(); vc.log('ok'); }} catch (e) {{ vc.log(e.message); }} {lengths}"),
+        );
+        let err = out[0].as_str().unwrap_or_default();
+        assert!(err.contains("cannot delete objects on a locked artboard"), "{scope}: {err}");
+        assert_eq!(out[1..], counts[..], "{scope}: nothing is deleted before the refusal");
         assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before, "{scope}");
         assert_eq!(undo_steps(&s), steps, "{scope}");
         let doc = &s.active().unwrap().doc;
@@ -3208,7 +3227,7 @@ fn select_tool_makes_the_named_tool_current_when_the_run_ends() {
 #[test]
 fn unsupported_members_say_so() {
     let (mut s, _, _) = doc();
-    assert!(failure(&mut s, "app.activeDocument.swatches;").contains("Document.swatches is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.gradients;").contains("Document.gradients is not available yet"));
 }
 
 fn layer_names(s: &Session) -> Vec<String> {
@@ -3683,6 +3702,33 @@ fn compound_path_items_add_makes_an_empty_compound_path_that_takes_paths() {
     assert!(s.execute("object.newGroup", &json!({"compound": 1})).unwrap_err().to_string().contains("true or false"));
 }
 
+/// A Shaper group rebuilds its contents from the source art it holds first, so `object.newGroup`
+/// refuses it as a parent: at index 0 the empty group would take the sources' place and the
+/// Shaper group would be deleted.
+#[test]
+fn new_group_refuses_a_shaper_group_as_its_parent() {
+    let (mut s, a, _) = doc();
+    let b = rect(&mut s, 30.0, 20.0, 30.0, 40.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let shaper = NodeId(s.execute("shaper.scribble", &json!({"points": [[25, 40], [50, 40]]})).unwrap()["id"].as_u64().unwrap());
+    let before = s.active().unwrap().doc.node(shaper).cloned().unwrap();
+    for index in [json!(0), json!(1), Value::Null] {
+        let mut p = json!({"parent": shaper.0});
+        if !index.is_null() {
+            p["index"] = index;
+        }
+        let err = s.execute("object.newGroup", &p).unwrap_err().to_string();
+        assert!(err.contains("Shaper group"), "{p}: {err}");
+        assert_eq!(s.active().unwrap().doc.node(shaper), Some(&before), "{p}");
+    }
+    // Making a clipping mask moves the topmost object to index 0 the same way.
+    let err = s.execute("layer.clippingMask.toggle", &json!({"id": shaper.0})).unwrap_err().to_string();
+    assert!(err.contains("Shaper group"), "{err}");
+    let src = "var g = app.activeDocument.groupItems[0]; try { g.clipped = true; vc.log('clipped'); } catch (e) { vc.log(String(e).indexOf('Shaper group') >= 0); }";
+    assert_eq!(log(&mut s, src), [json!(true)]);
+    assert_eq!(s.active().unwrap().doc.node(shaper), Some(&before));
+}
+
 /// The paint of a compound path's only path is the compound path's: moved into an empty compound
 /// path, the path gives it that paint, not its own default one.
 #[test]
@@ -4058,6 +4104,55 @@ const CAUGHT_PATHS_REMOVE_ALL: &str = "var p = app.activeDocument.pathItems, m =
                                        try { p.removeAll(); } catch (e) { m = e.message; }\
                                        vc.log(m); vc.log(p.length);";
 
+/// A group's `pathItems.removeAll()` walks the group, not the document: emptying a group of two
+/// paths beside 500 other paths looks at a handful of objects, and an empty group's looks at none.
+#[test]
+fn group_path_items_remove_all_walks_only_the_group() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    for i in 0..500 {
+        rect(&mut s, f64::from(i % 25) * 10.0, f64::from(i / 25) * 10.0, 5.0, 5.0);
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let start = crate::script::dom::REMOVE_ALL_VISITS.with(|n| n.get());
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.groupItems[0]; g.pathItems.removeAll(); g.pathItems.removeAll();\
+         vc.log(g.pathItems.length); vc.log(app.activeDocument.pathItems.length);",
+    );
+    let visits = crate::script::dom::REMOVE_ALL_VISITS.with(|n| n.get()) - start;
+    assert_eq!(out, vec![json!(0), json!(500)]);
+    assert!(visits <= 3, "{visits} objects walked to empty a group of two paths");
+}
+
+/// In a damaged document where a path outside a group has the same id as a path in it, the
+/// group's `pathItems.removeAll()` throws and deletes nothing, instead of deleting the outside path.
+#[test]
+fn group_path_items_remove_all_refuses_an_id_found_outside_the_group() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let c = rect(&mut s, 200.0, 200.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+    d.node_mut(c).unwrap().id = a;
+    d.drop_lookup_cache();
+    // The first object in tree order with the id is the one outside the group.
+    assert_eq!(d.index_path(a).map(|p| p.len()), Some(2));
+    let n = d.layers[0].children().map_or(0, Vec::len);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, m = ''; try { d.groupItems[0].pathItems.removeAll(); } catch (e) { m = e.message; }\
+         vc.log(m); vc.log(d.groupItems[0].pathItems.length);",
+    );
+    assert_eq!(out, vec![json!(format!("cannot delete PathItem {}: its id also names another object", a.0)), json!(2)]);
+    let d = &s.active().unwrap().doc;
+    assert_eq!(d.layers[0].children().map_or(0, Vec::len), n, "the path outside the group is kept");
+}
+
 /// The document's `pathItems.removeAll()` refuses to delete the path that clips a group while the
 /// group keeps other art, and deletes nothing, as the scoped collections do.
 #[test]
@@ -4381,6 +4476,103 @@ fn document_path_items_remove_all_refuses_to_empty_a_clipping_group_with_an_empt
     assert_eq!(out[1], json!(2));
     assert_eq!(s.active().unwrap().doc, before);
     assert_eq!(undo_steps(&s), steps);
+}
+
+/// An image's frame clips as a clipping path does, so a clipping group whose clipping path keeps
+/// an image still has an outline after its paths are deleted.
+#[test]
+fn document_path_items_remove_all_keeps_a_clipping_group_whose_clipping_path_keeps_an_image() {
+    for frame in [Frame::Square, Frame::Line, Frame::Far, Frame::Inset, Frame::Mirrored, Frame::Strip] {
+        remove_all_beside_an_image(frame);
+    }
+}
+
+/// The image frame of [`remove_all_beside_an_image`].
+#[derive(Clone, Copy, PartialEq)]
+enum Frame {
+    /// 40 pt square.
+    Square,
+    /// Collapsed to a line.
+    Line,
+    /// 1/64 pt square 3,500,000 pt from the origin.
+    Far,
+    /// 40 pt square with a live Offset Path of -30 pt, which leaves nothing.
+    Inset,
+    /// 40 pt square with a live Transform effect that adds one copy reflected about its center:
+    /// the two outlines run opposite ways over the same area and fill nothing under nonzero.
+    Mirrored,
+    /// 40 pt square with a live Transform effect that scales it to 0.004 pt high, which still
+    /// clips to a thin strip.
+    Strip,
+}
+
+/// A clipping group whose clipping path is a group of one path and an image with `frame`, then the
+/// document's `pathItems.removeAll()`.
+fn remove_all_beside_an_image(frame: Frame) {
+    let flat = matches!(frame, Frame::Line | Frame::Inset | Frame::Mirrored);
+    let (mut s, a, b) = doc();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let image = s
+        .edit("Place", |d, _| {
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "pic".into(),
+                width: 4,
+                height: 4,
+                xf: match frame {
+                    Frame::Square | Frame::Inset | Frame::Mirrored | Frame::Strip => kurbo::Affine::scale(10.0),
+                    Frame::Line => kurbo::Affine::scale_non_uniform(10.0, 0.0),
+                    Frame::Far => kurbo::Affine::translate((3_500_000.0, 3_500_000.0)) * kurbo::Affine::scale(1.0 / 256.0),
+                },
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(Some(mask), 0, vectorcraft_doc::Node::new(id, NodeKind::Image(Box::new(im))))?;
+            Ok(id)
+        })
+        .unwrap();
+    if frame == Frame::Inset {
+        s.execute("effect.apply", &json!({"effect": "path.offsetPath", "params": {"offset": -30}, "ids": [image.0], "item": null})).unwrap();
+    }
+    if frame == Frame::Mirrored {
+        s.execute(
+            "effect.apply",
+            &json!({"effect": "distort.transform", "params": {"reflectX": true, "copies": 1, "reference": 4}, "ids": [image.0], "item": null}),
+        )
+        .unwrap();
+    }
+    if frame == Frame::Strip {
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"scaleV": 0.01}, "ids": [image.0], "item": null})).unwrap();
+    }
+    s.execute("select.set", &json!({"ids": [mask.0, t.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
+    if flat {
+        assert_eq!(
+            out[0],
+            json!(format!("cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {}", mask.0))
+        );
+        assert_eq!(s.active().unwrap().doc, before);
+        return;
+    }
+    assert_eq!(out, [json!(""), json!(0)]);
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(a).is_none() && d.node(b).is_none());
+    assert!(d.node(outer).unwrap().clips());
+    assert_eq!(d.parent_of(image), Some(mask));
+    assert!(d.node(t).is_some());
 }
 
 #[test]
@@ -4899,6 +5091,20 @@ fn a_stale_containers_list_throws_its_stale_error_for_any_index() {
     }
 }
 
+/// A stale `layers` or `artboards` collection's `index(n)` throws the stale error for every
+/// number, a negative or fractional one included, as the art collections do.
+#[test]
+fn stale_layers_and_artboards_throw_their_stale_error_for_any_index() {
+    let (mut s, ..) = doc();
+    run(&mut s, "#targetengine keep\nvar d = app.activeDocument, L = d.layers, A = d.artboards;").unwrap();
+    for list in ["L", "A"] {
+        for n in ["-1", "1.5", "0"] {
+            let e = failure(&mut s, &format!("#targetengine keep\n{list}.index({n});"));
+            assert!(e.contains("Stale document"), "{list}.index({n}): {e}");
+        }
+    }
+}
+
 /// `removeAll()` on a clip group releases its mask, so an object added to the group afterwards is
 /// not its clipping path; the run's one undo step puts everything back.
 #[test]
@@ -4991,6 +5197,38 @@ fn a_new_documents_chosen_artboard_is_reported_after_an_insert_before_it() {
     assert_eq!(r["log"], json!([1]));
     let list = r["activeArtboards"].as_array().cloned().unwrap_or_default();
     assert!(list.iter().any(|e| e["artboard"] == json!(1)), "{r}");
+}
+
+/// Without a chosen artboard, an artboard inserted before the default active one moves it to the
+/// next index, in an open document and in one the run makes, and the report gives that index.
+#[test]
+fn inserting_before_the_default_active_artboard_keeps_it() {
+    let (mut s, _, _) = doc();
+    let first = s.active().unwrap().doc.artboards[0].id;
+    let r = run(&mut s, "var A = app.activeDocument.artboards; A.insert([800, 300, 900, 100], 0); vc.log(A.getActiveArtboardIndex());").unwrap();
+    assert_eq!(r["log"], json!([1]));
+    assert_eq!(r["activeArtboards"], json!([{"document": 0, "artboard": 1}]));
+    assert_eq!(s.active().unwrap().active_artboard, Some(first));
+    let r = run(&mut s, "var d = app.documents.add(); var A = d.artboards; A.insert([800, 300, 900, 100], 0); vc.log(A.getActiveArtboardIndex());")
+        .unwrap();
+    assert_eq!(r["log"], json!([1]));
+    let list = r["activeArtboards"].as_array().cloned().unwrap_or_default();
+    assert!(list.iter().any(|e| e["artboard"] == json!(1)), "{r}");
+}
+
+/// After the chosen artboard is removed, the artboard active in its place stays active when one is
+/// inserted before it.
+#[test]
+fn inserting_before_the_fallback_after_the_chosen_artboard_is_removed_keeps_it() {
+    let (mut s, _, _) = doc();
+    let r = run(
+        &mut s,
+        "var A = app.activeDocument.artboards; A.add([800, 300, 900, 100]); A.setActiveArtboardIndex(1); A.remove(1);\
+         var was = A[A.getActiveArtboardIndex()].name; A.insert([1000, 300, 1100, 100], 0);\
+         vc.log(A[A.getActiveArtboardIndex()].name == was);",
+    )
+    .unwrap();
+    assert_eq!(r["log"], json!([true]), "{r}");
 }
 
 /// `artboards.insert` gives nothing back; `artboards.add` gives the new artboard.
@@ -5388,7 +5626,7 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('swatches'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('gradients'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
          vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );
