@@ -236,17 +236,33 @@ pub fn import_pict(bytes: &[u8]) -> Result<Picture, String> {
     Ok(p)
 }
 
-/// Do `bytes` start like a binary CGM: BEGIN METAFILE, then METAFILE VERSION?
+/// Do `bytes` start like a binary CGM: BEGIN METAFILE, then METAFILE VERSION? Always false
+/// without the `cgm` feature (craft-libs#5410).
 pub fn is_cgm(bytes: &[u8]) -> bool {
-    craft_metafile::is_cgm(bytes)
+    #[cfg(feature = "cgm")]
+    return craft_metafile::is_cgm(bytes);
+    #[cfg(not(feature = "cgm"))]
+    {
+        let _ = bytes;
+        false
+    }
 }
 
 /// Read the first picture of a binary Computer Graphics Metafile (CGM, ISO/IEC 8632-3) into a
-/// document whose one artboard is the picture's VDC extent.
+/// document whose one artboard is the picture's VDC extent. Without the `cgm` feature
+/// (craft-libs#5410), every file is refused.
 pub fn import_cgm(bytes: &[u8]) -> Result<Picture, String> {
-    let mut p = import::import_cgm(bytes)?;
-    p.document.limit_depth_noting(&mut p.warnings);
-    Ok(p)
+    #[cfg(feature = "cgm")]
+    {
+        let mut p = import::import_cgm(bytes)?;
+        p.document.limit_depth_noting(&mut p.warnings);
+        Ok(p)
+    }
+    #[cfg(not(feature = "cgm"))]
+    {
+        let _ = bytes;
+        Err("CGM files can't be read in this build".to_string())
+    }
 }
 
 #[cfg(test)]

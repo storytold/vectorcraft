@@ -8,6 +8,11 @@ description = "VectorCraft metafiles: EMF and WMF export and EMF, EMF+, WMF, Qui
 [lints]
 workspace = true
 
+[features]
+# The binary CGM reader (`import_cgm`). Off until the craft-metafile CGM reader (craft-libs#5410)
+# merges and the workspace pins it; without it, `is_cgm` is false and `import_cgm` is refused.
+cgm = []
+
 [dependencies]
 vectorcraft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }

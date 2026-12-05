@@ -95,9 +95,12 @@ pub(crate) fn import_pict(bytes: &[u8]) -> Result<crate::Picture, String> {
 }
 
 /// The longer side of a CGM picture without a metric scale, points (8 inches).
+#[cfg(feature = "cgm")]
 const CGM_SIDE: f64 = 576.0;
 
 /// Read the first picture of a binary CGM (ISO/IEC 8632-3) through `craft_metafile`.
+/// `craft_metafile::parse_cgm` comes with craft-libs#5410, so this waits on the `cgm` feature.
+#[cfg(feature = "cgm")]
 pub(crate) fn import_cgm(bytes: &[u8]) -> Result<crate::Picture, String> {
     let cgm = craft_metafile::parse_cgm(bytes, CGM_SIDE).map_err(|e| e.to_string())?;
     let n = cgm.notes;

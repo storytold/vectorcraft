@@ -47,12 +47,14 @@ impl Loaded {
     /// PDF, an EPS or `.ai` without ruler units, a raster image, a metafile, an Affinity file or
     /// what an importer plug-in reads, as the reference app opens such files (#5820). A native
     /// document (also one that an SVG, PDF, `.ai` or EPS file carries, `restored`), an SVG (the
-    /// units of its root's size, pixels when it gives none), a DXF or DWG drawing (the unit it was
-    /// read in) and a `.ai` or EPS with ruler units keep theirs. Only the units the document shows
-    /// change, not its art.
+    /// units of its root's size, pixels when it gives none), a DXF or DWG drawing (also a DWG
+    /// template; the unit it was read in) and a `.ai` or EPS with ruler units keep theirs. Only the
+    /// units the document shows change, not its art.
     pub(crate) fn with_unit_prefs(mut self, prefs: &Prefs) -> Self {
-        let records_units =
-            self.restored || self.doc.units_from_file || matches!(self.format.id, "vectorcraft" | "template" | "svg" | "svgz" | "dxf" | "dwg");
+        let records_units = self.restored
+            || self.doc.units_from_file
+            || matches!(self.format.id, "vectorcraft" | "template" | "svg" | "svgz" | "dxf")
+            || super::reads_as_dwg(self.format.id);
         if !records_units {
             self.doc.units = crate::units::pref_unit(&prefs.units_general);
         }
@@ -126,7 +128,8 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
         return format("dxf");
     }
     if vectorcraft_cad::is_dwg(bytes) {
-        return format("dwg");
+        // A template keeps its meaning from the extension.
+        return by_name.filter(|f| f.id == "dwt").or_else(|| format("dwg"));
     }
     if let Some(kind) = vectorcraft_metafile::sniff(bytes) {
         return format(kind.id());
@@ -566,8 +569,8 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             }
             read
         }
-        // A DWG drawing is read as the DXF craft-dwg converts it to.
-        "dxf" | "dwg" => {
+        // A DWG drawing (or template) is read as the DXF craft-dwg converts it to.
+        "dxf" | "dwg" | "dwt" => {
             let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf)?;
             (doc, warnings, false)
         }
@@ -1028,9 +1031,9 @@ fn open_loaded(
         .cloned()
         .collect();
     let source_path = path.clone().filter(|_| !losses.is_empty());
-    // A template (saved by Save as Template, or an .ait, .vctemplate or .cdt file) opens as a new
-    // untitled document.
-    let template = as_template || doc.template || matches!(format.id, "ait" | "template" | "cdt");
+    // A template (saved by Save as Template, or an .ait, .vctemplate, .cdt or .dwt file) opens as a
+    // new untitled document.
+    let template = as_template || doc.template || matches!(format.id, "ait" | "template" | "cdt" | "dwt");
     if template {
         doc.template = false;
         doc.title = s.next_untitled();

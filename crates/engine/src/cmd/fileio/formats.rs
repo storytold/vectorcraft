@@ -159,7 +159,7 @@ const EMBED_ICC: FormatOption = FormatOption {
     name: "embedIcc",
     ty: "boolean",
     default: "true",
-    description: "embed the colour profile: sRGB (RGB), the working CMYK space (CMYK) or gray with sRGB's tone curve; PNG: mark the file as sRGB (an sRGB chunk)",
+    description: "embed the colour profile: sRGB (RGB), the working CMYK space (CMYK) or gray with sRGB's tone curve; PNG: mark the file as sRGB (an sRGB chunk); WebP: the sRGB profile in an ICCP chunk",
 };
 
 const IMAGE_MAP: FormatOption = FormatOption {
@@ -470,7 +470,22 @@ pub const FORMATS: &[Format] = &[
         read: true,
         write: true,
         raster: true,
-        options: &[ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, RECT, PPI, SCALE, WIDTH, HEIGHT, BACKGROUND, ANTI_ALIAS, LOSSLESS, WEBP_QUALITY],
+        options: &[
+            ARTBOARD,
+            ARTBOARDS,
+            RANGE,
+            USE_ARTBOARDS,
+            RECT,
+            PPI,
+            SCALE,
+            WIDTH,
+            HEIGHT,
+            BACKGROUND,
+            ANTI_ALIAS,
+            LOSSLESS,
+            WEBP_QUALITY,
+            EMBED_ICC,
+        ],
     },
     Format {
         id: "tiff",
@@ -559,15 +574,25 @@ pub const FORMATS: &[Format] = &[
     // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images.
     reader("pict", "PICT", &["pct", "pic", "pict"], "image/x-pict", false),
     // Binary Computer Graphics Metafiles, read by `vectorcraft_metafile::import_cgm` into paths,
-    // type and images.
+    // type and images. Behind the `cgm` feature until craft-libs#5410 merges.
+    #[cfg(feature = "cgm")]
     reader("cgm", "CGM", &["cgm"], "image/cgm", false),
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
     // DWG drawings, converted to DXF by craft-dwg (`vectorcraft_cad::dwg`) and read by the DXF
-    // reader with the DXF import options. Exports don't write them.
-    reader("dwg", "DWG", &["dwg"], "image/vnd.dwg", false),
+    // reader with the DXF import options; `.dws` drawing standards files are DWG drawings too.
+    // Exports don't write them.
+    reader("dwg", "DWG", &["dwg", "dws"], "image/vnd.dwg", false),
+    // `.dwt` drawing templates, DWG drawings read as `dwg` is; a template opens as a new untitled
+    // document. Exports don't write them.
+    reader("dwt", "DWG Template", &["dwt"], "image/vnd.dwg", false),
 ];
+
+/// Is `id` a format read as a DWG drawing: `dwg` (also `.dws` files) or a `dwt` template?
+pub fn reads_as_dwg(id: &str) -> bool {
+    matches!(id, "dwg" | "dwt")
+}
 
 /// Every extension `document.open` reads (the "All readable files" filter of open dialogs).
 pub const OPEN_EXTS: &[&str] = &[
@@ -614,6 +639,7 @@ pub const OPEN_EXTS: &[&str] = &[
     "pct",
     "pic",
     "pict",
+    #[cfg(feature = "cgm")]
     "cgm",
     "plt",
     "hpgl",
@@ -630,6 +656,8 @@ pub const OPEN_EXTS: &[&str] = &[
     "cmx",
     "pcraft",
     "dwg",
+    "dws",
+    "dwt",
 ];
 
 /// Extensions in [`OPEN_EXTS`] the packaging declares no type for: Photoshop documents belong to
@@ -637,11 +665,12 @@ pub const OPEN_EXTS: &[&str] = &[
 /// `.epsf`, `.ps`, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, JPEG XL, `.cdr` or `.cmx` type, nor one for the `.pns`, `.dib` and `.rle` names of
 /// PNG and BMP files (File › Open and Place still read them all). On Linux the desktop entry's EPS
 /// type (shared-mime-info's) also covers `.epsf`, so file managers offer VectorCraft for it.
-/// The packaging declares no type for HP-GL plot files, PICT pictures, CGM files, layered raster
-/// `.pcraft` documents or DWG drawings either.
+/// The packaging declares no type for HP-GL plot files, PICT pictures, layered raster `.pcraft`
+/// documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either. CGM files are added here
+/// when the `cgm` feature is turned on (craft-libs#5410).
 pub const UNASSOCIATED_EXTS: &[&str] = &[
     "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx", "jp2", "j2k", "j2c", "jpc",
-    "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "cgm", "pcraft", "dwg",
+    "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "pcraft", "dwg", "dws", "dwt",
 ];
 
 /// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
@@ -718,6 +747,7 @@ pub const PLACE_EXTS: &[&str] = &[
     "pct",
     "pic",
     "pict",
+    #[cfg(feature = "cgm")]
     "cgm",
     "plt",
     "hpgl",
@@ -734,6 +764,8 @@ pub const PLACE_EXTS: &[&str] = &[
     "cmx",
     "pcraft",
     "dwg",
+    "dws",
+    "dwt",
     "txt",
     "rtf",
     "docx",

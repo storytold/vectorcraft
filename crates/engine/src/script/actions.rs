@@ -274,6 +274,7 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         let outer = h.session.borrow_mut().set_replaying(true);
         let r = command(h, &s.id, &params);
         h.session.borrow_mut().set_replaying(outer);
+        super::dom::forget_removed(h)?;
         if let Err(e) = r {
             let named = |m: String| format!("action step {} of “{}” (`{}`) failed: {m}", s.place, shown(&p.name), shown(&s.id));
             return Err(match e {

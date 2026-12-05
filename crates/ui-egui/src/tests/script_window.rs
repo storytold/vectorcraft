@@ -853,6 +853,9 @@ fn ui_dialog_set_with_an_action_gives_the_event() {
     let fields = json!({"fields": [{"field": "event", "value": "change"}, {"field": "control", "value": "name"}, {"field": "value", "value": "Ann"}], "action": "confirm"});
     let r = run(&mut app, "ui.dialog.set", fields);
     assert_eq!(r["ok"], true, "{r}");
+    // A set with an `action` replies `{dialog, result}`: the dialog as the set left it, and the answer's result.
+    assert!(r["result"]["dialog"]["fields"].is_object(), "{r}");
+    assert!(r["result"].get("result").is_some(), "{r}");
     assert!(until_window(&mut app));
     let r = run(&mut app, "ui.dialog.set", json!({"field": "title", "value": "x"}));
     assert_eq!(r["ok"], false, "the title is read only: {r}");
