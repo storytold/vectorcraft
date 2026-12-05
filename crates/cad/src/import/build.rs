@@ -30,6 +30,9 @@ const MAX_NODES: usize = if cfg!(test) { 100_000 } else { 2_000_000 };
 /// per item of the block looked at for it (art on hidden layers too), and the same for each block
 /// whose dashes and widths are checked for a symbol's scale.
 const MAX_VISITS: usize = if cfg!(test) { 1_000_000 } else { 20_000_000 };
+/// The most scale checks kept for one block at one depth that left out a block inside itself
+/// under different ancestors.
+const MAX_SCANS_HERE: usize = 16;
 /// The most path elements an import makes (blocks drawn as art are copied for every placement).
 pub(crate) const MAX_ELEMENTS: usize = if cfg!(test) { 1_000_000 } else { 4_000_000 };
 /// The most dash lengths an import keeps (every dashed path holds its own copy of its pattern).
@@ -74,6 +77,33 @@ struct Inherit {
     layer: Option<String>,
 }
 
+/// A scale scan of a block that left out a block inside itself: its answer, whether the nesting
+/// limit cut off art, the blocks it went into and the ones it left out.
+#[derive(Debug)]
+struct ScanHere {
+    scaled: bool,
+    cut: bool,
+    reached: HashSet<String>,
+    left_out: HashSet<String>,
+}
+
+/// A step of the scale scan in progress: a block it went into, a block it left out as a block
+/// inside itself, or a kept scan it reused.
+#[derive(Debug)]
+enum Trail {
+    Went(String),
+    LeftOut(String),
+    Reused(Rc<ScanHere>),
+}
+
+/// What tells two [`Trail`] steps apart: a block's name, or which kept scan was reused.
+#[derive(PartialEq, Eq, Hash)]
+enum TrailKey {
+    Went(String),
+    LeftOut(String),
+    Reused(*const ScanHere),
+}
+
 /// Objects, path elements, dash lengths and text bytes taken from the import's limits.
 #[derive(Clone, Copy, Debug, Default)]
 struct Cost {
@@ -113,11 +143,17 @@ pub(crate) struct Build<'d, 'a> {
     bounds: HashMap<String, Option<Rect>>,
     sensitive: HashMap<String, bool>,
     /// Symbol names by block, what it inherits and the scale its art is drawn at (the bits of
-    /// [`symbol_scale`]'s answer; `None`: the block has no art).
+    /// [`symbol_scale`]'s answer, or of -1 - depth for art the nesting limit may have cut off at
+    /// that depth; `None`: the block has no art).
     symbols: HashMap<(String, Inherit, u64), Option<String>>,
     /// Whether a block placed with what it inherits draws dashes or wide polylines, whose
-    /// lengths and widths follow the insert's scale.
-    scaled_looks: HashMap<(String, Inherit), bool>,
+    /// lengths and widths follow the insert's scale: the depths each answer holds at, and whether
+    /// the nesting limit cut off art (see [`Build::scaled_look`]).
+    scaled_looks: HashMap<(String, Inherit, bool), (u32, u32, bool)>,
+    /// The same answers for scans that left out a block inside itself, by depth.
+    scaled_looks_here: HashMap<(String, Inherit, u32), Vec<Rc<ScanHere>>>,
+    /// The steps of the scale scan in progress.
+    scan_trail: Vec<Trail>,
     /// Names of the symbols made so far, and the next suffix to try for each label.
     symbol_names: HashSet<String>,
     next_suffix: HashMap<String, usize>,
@@ -199,6 +235,8 @@ impl<'d, 'a> Build<'d, 'a> {
             sensitive: HashMap::new(),
             symbols: HashMap::new(),
             scaled_looks: HashMap::new(),
+            scaled_looks_here: HashMap::new(),
+            scan_trail: Vec::new(),
             symbol_names: HashSet::new(),
             next_suffix: HashMap::new(),
             stack: vec![],
@@ -971,26 +1009,77 @@ impl<'d, 'a> Build<'d, 'a> {
         }
     }
 
-    /// Does block `name` placed with `inh` draw dashes or wide polylines (its own art or that of
-    /// the blocks it places)?
-    fn is_scaled_look(&mut self, name: &str, inh: &Inherit, depth: u32) -> bool {
-        let key = (name.to_string(), inh.clone());
-        if let Some(s) = self.scaled_looks.get(&key) {
-            return *s;
+    /// Does block `name` placed with `inh` at `depth` draw dashes or wide polylines (its own art
+    /// or that of the blocks it places)? Also the depths the answer holds at (shallowest,
+    /// deepest). A scan cut short by the nesting limit may miss art that a shallower placement
+    /// draws, so a "no" holds only from the depth it was made at; a complete "no" holds from
+    /// depth 0. A "yes" holds at every depth from which the dashes or wide polylines it found are
+    /// still within the nesting limit. A "no" that left out a block inside itself, or that the
+    /// work budget stopped, holds nowhere. Last, whether the nesting limit cut off any of the
+    /// block's art at this depth. `nested` is set when the scan of an enclosing block asks.
+    fn scaled_look(&mut self, name: &str, inh: &Inherit, depth: u32, nested: bool) -> (bool, (u32, u32), bool) {
+        // A block inside itself is left out only under this chain of ancestors, so the answer
+        // holds nowhere else. It is left out at any depth, so the nesting limit cuts off nothing.
+        if self.stack.iter().any(|s| s == name) {
+            self.warn(NESTED);
+            self.scan_trail.push(Trail::LeftOut(name.to_string()));
+            return (false, (u32::MAX, 0), false);
         }
         let items = self.block(name);
+        // A placement past the nesting limit draws none of the block, so its items are not
+        // looked at or charged for, and no answer made at a shallower depth applies.
+        if items.is_some() && depth >= MAX_NEST {
+            self.warn(NESTED);
+            return (false, (depth, u32::MAX), true);
+        }
+        // A block can have a "yes" for shallow placements and a "no" for deep ones, so each answer
+        // is kept with its own depths.
+        let key = (name.to_string(), inh.clone());
+        for s in [true, false] {
+            if let Some(&(lo, hi, cut)) = self.scaled_looks.get(&(key.0.clone(), key.1.clone(), s))
+                && (lo..=hi).contains(&depth)
+            {
+                return (s, (lo, hi), cut);
+            }
+        }
+        let context = (key.0.clone(), key.1.clone(), depth);
+        let stack = &self.stack;
+        let here = self.scaled_looks_here.get(&context).and_then(|answers| {
+            // The scan holds again when it would leave out the same ancestors: each block it
+            // left out is still an ancestor, and no block it went into is one.
+            answers.iter().find(|a| a.left_out.iter().all(|l| stack.contains(l)) && !stack.iter().any(|s| a.reached.contains(s)))
+        });
+        if let Some(a) = here.cloned() {
+            if !nested {
+                return (a.scaled, (u32::MAX, 0), a.cut);
+            }
+            let (scaled, cut) = (a.scaled, a.cut);
+            // The scan in progress keeps one reference to it, not a copy of its names (see
+            // `keep_new_steps`).
+            self.scan_trail.push(Trail::Reused(a));
+            return (scaled, (u32::MAX, 0), cut);
+        }
+        let trail_start = self.scan_trail.len();
         // Looking at a block's items counts against the block work as placing it does, so the
         // scan stops at the same limit as `art`.
         self.visits = self.visits.saturating_add(1 + items.as_ref().map_or(0, |i| i.len()));
         if self.visits > MAX_VISITS {
             self.warn(TOO_MUCH_BLOCK_WORK);
-            return false;
+            return (false, (u32::MAX, 0), false);
         }
-        let Some(items) = items else { return false };
+        let Some(items) = items else { return (false, (0, u32::MAX), false) };
         if !self.enter(name, depth) {
-            return false;
+            return (false, (depth, u32::MAX), true);
         }
+        self.scan_trail.push(Trail::Went(name.to_string()));
+        // The steps this scan has recorded, so that each is kept once.
+        let mut seen = HashSet::from([TrailKey::Went(name.to_string())]);
+        let mut stopped = false;
         let mut s = false;
+        let mut from = 0;
+        let mut cut = false;
+        // The deepest placement at which the art that made `s` is still drawn.
+        let mut until = MAX_NEST - 1;
         for it in items.iter() {
             #[cfg(test)]
             SCALED_LOOK_ITEMS.with(|n| n.set(n.get().saturating_add(1)));
@@ -1008,7 +1097,19 @@ impl<'d, 'a> Build<'d, 'a> {
                 Geom::Insert(ins) => {
                     let child = self.inherit(&it.props, inh);
                     let child = if self.is_sensitive(&ins.block, depth + 1) { child } else { Inherit::default() };
-                    self.is_scaled_look(&ins.block, &child, depth + 1)
+                    let mark = self.scan_trail.len();
+                    let (scaled, (child_lo, child_hi), child_cut) = self.scaled_look(&ins.block, &child, depth + 1, true);
+                    if !self.keep_new_steps(mark, &mut seen) {
+                        stopped = true;
+                        break;
+                    }
+                    cut |= child_cut;
+                    if scaled {
+                        until = child_hi.saturating_sub(1);
+                    } else {
+                        from = from.max(child_lo.saturating_sub(1));
+                    }
+                    scaled
                 }
             };
             if s {
@@ -1016,8 +1117,76 @@ impl<'d, 'a> Build<'d, 'a> {
             }
         }
         self.stack.pop();
-        self.scaled_looks.insert(key, s);
-        s
+        if stopped {
+            return (false, (u32::MAX, 0), false);
+        }
+        let holds = if s { (0, until) } else { (from, u32::MAX) };
+        if (holds.0..=holds.1).contains(&depth) {
+            self.scaled_looks.insert((key.0, key.1, s), (holds.0, holds.1, cut));
+        } else {
+            // An answer that left out a block inside itself holds again wherever it would leave
+            // out the same ancestors. A block left out because the scan itself went into it
+            // is left out under any ancestors.
+            let mut reached = HashSet::new();
+            let mut hits = HashSet::new();
+            let mut reused = HashSet::new();
+            for step in self.scan_trail.get(trail_start..).unwrap_or_default() {
+                match step {
+                    Trail::Went(n) => {
+                        reached.insert(n.clone());
+                    }
+                    Trail::LeftOut(n) => {
+                        hits.insert(n.clone());
+                    }
+                    Trail::Reused(a) => {
+                        if reused.insert(Rc::as_ptr(a)) {
+                            reached.extend(a.reached.iter().cloned());
+                            hits.extend(a.left_out.iter().cloned());
+                        }
+                    }
+                }
+            }
+            let left_out = hits.into_iter().filter(|n| !reached.contains(n)).collect();
+            let answer = Rc::new(ScanHere { scaled: s, cut, reached, left_out });
+            // Each lookup tries the kept answers one by one, so few are kept for each block and
+            // depth: a new one replaces the oldest.
+            let answers = self.scaled_looks_here.entry(context).or_default();
+            if answers.len() >= MAX_SCANS_HERE {
+                answers.remove(0);
+            }
+            answers.push(answer);
+            #[cfg(test)]
+            SCANS_HERE_MOST.with(|n| n.set(n.get().max(answers.len())));
+        }
+        (s, holds, cut)
+    }
+
+    /// Keeps the steps recorded on the scan trail from `mark` on that the scan has not recorded
+    /// yet (`seen`), and drops the rest. A kept reuse of a scan counts against the block work
+    /// for each block it names, like looking at them. False when that work goes past the budget.
+    fn keep_new_steps(&mut self, mark: usize, seen: &mut HashSet<TrailKey>) -> bool {
+        let steps: Vec<Trail> = self.scan_trail.drain(mark..).collect();
+        for step in steps {
+            let key = match &step {
+                Trail::Went(n) => TrailKey::Went(n.clone()),
+                Trail::LeftOut(n) => TrailKey::LeftOut(n.clone()),
+                Trail::Reused(a) => TrailKey::Reused(Rc::as_ptr(a)),
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            if let Trail::Reused(a) = &step {
+                self.visits = self.visits.saturating_add(a.reached.len() + a.left_out.len());
+                if self.visits > MAX_VISITS {
+                    self.warn(TOO_MUCH_BLOCK_WORK);
+                    return false;
+                }
+            }
+            self.scan_trail.push(step);
+        }
+        #[cfg(test)]
+        SCAN_TRAIL_MOST.with(|n| n.set(n.get().max(self.scan_trail.len())));
+        true
     }
 
     /// The symbol for block `name` placed with `inh` at `scale` (from [`symbol_scale`]), made
@@ -1025,9 +1194,20 @@ impl<'d, 'a> Build<'d, 'a> {
     /// wide polylines, else 1. One whose art was taken out is drawn again when `draw` is set, and
     /// else returned empty.
     fn symbol(&mut self, name: &str, inh: &Inherit, scale: f64, depth: u32, draw: bool) -> Option<(String, f64)> {
+        // A block inside itself is left out here, without a symbol that other placements would
+        // find.
+        if self.stack.iter().any(|s| s == name) {
+            self.warn(NESTED);
+            return None;
+        }
         let inh = if self.is_sensitive(name, depth) { inh.clone() } else { Inherit::default() };
-        let scale = if self.is_scaled_look(name, &inh, depth) { scale } else { 1.0 };
-        let key = (name.to_string(), inh, scale.to_bits());
+        self.scan_trail.clear();
+        let (scaled, _, cut) = self.scaled_look(name, &inh, depth, false);
+        let scale = if scaled { scale } else { 1.0 };
+        // A "no" for art the nesting limit cut off keeps its symbol apart from those drawn at
+        // other depths, by the depth (as -1 - depth).
+        let slot = if !scaled && cut { (-1.0 - f64::from(depth)).to_bits() } else { scale.to_bits() };
+        let key = (name.to_string(), inh, slot);
         if let Some(s) = self.symbols.get(&key) {
             let s = s.clone()?;
             if !draw || !self.empty.contains(&s) {
@@ -1194,8 +1374,14 @@ fn rgb_color([r, g, b]: [u8; 3]) -> Color {
 thread_local! {
     /// How many names [`unique`] tried on this thread (tests).
     pub(crate) static SYMBOL_NAMES_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many block items [`Build::is_scaled_look`] looked at on this thread (tests).
+    /// How many block items [`Build::scaled_look`] looked at on this thread (tests).
     pub(crate) static SCALED_LOOK_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most scale checks [`Build::scaled_look`] kept for one block at one depth on this
+    /// thread (tests).
+    pub(crate) static SCANS_HERE_MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most steps the scan trail of [`Build::scaled_look`] held after reusing a kept scan on
+    /// this thread (tests).
+    pub(crate) static SCAN_TRAIL_MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `taken` holds `name`, counted as one name tried (tests).
