@@ -5,7 +5,8 @@
 //! file on disk still holds the bytes the app wrote, Save writes without asking.
 //!
 //! Files are read and digested on threads of their own: a file in a cloud folder may have to be
-//! downloaded first.
+//! downloaded first. Each thread reads under the file-access scope of the call that started it: a
+//! file that scope may not read leaves no digest, and Save asks as it does on a change.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -18,6 +19,7 @@ use std::thread::JoinHandle;
 use craft::host::Wake;
 use craft::platform::watch::FileStamp;
 use sha2::{Digest, Sha256};
+use vectorcraft_engine::file_access::{self, ScopeHandle};
 
 /// A version of a document's file: its path, its stamp when read, and the digest of its bytes.
 #[derive(Clone)]
@@ -65,7 +67,11 @@ impl SavedContents {
         };
         let state = Arc::clone(&self.state);
         let path = path.to_path_buf();
+        let scope = ScopeHandle::capture_now();
         let work = move || {
+            if !readable(scope, &path) {
+                return;
+            }
             let Ok(file) = File::open(&path) else { return };
             let Some(digest) = digest_of(file, stamp) else { return };
             let mut state = lock(&state);
@@ -82,20 +88,23 @@ impl SavedContents {
     /// Starts comparing document `key`'s file at `path` with the version the app last read or
     /// wrote, on a thread of its own that first waits for that version's digest. The answer is
     /// the file's version now when it holds the same bytes, and `None` when the bytes differ, the
-    /// file can't be read, or no digest of `path` was taken. `wake` runs once the answer is sent,
-    /// so a frame collects it. `None` here when no thread starts.
+    /// file can't be read (or the caller's scope may not read it), or no digest of `path` was
+    /// taken. `wake` runs once the answer is sent, so a frame collects it. `None` here when no
+    /// thread starts.
     pub(crate) fn check(&self, key: u64, path: &Path, wake: Wake) -> Option<Receiver<Option<FileStamp>>> {
         let pending = lock(&self.state).pending.remove(&key);
         let state = Arc::clone(&self.state);
         let path = path.to_path_buf();
+        let scope = ScopeHandle::capture_now();
         let (send, answer) = mpsc::channel();
         let work = move || {
             if let Some(handle) = pending {
                 // A digest thread that panicked recorded nothing.
                 let _ = handle.join();
             }
+            let same = if readable(scope, &path) { unchanged(&state, key, &path) } else { None };
             // The caller may be gone (its document closed): the answer is dropped.
-            let _ = send.send(unchanged(&state, key, &path));
+            let _ = send.send(same);
             wake.wake();
         };
         std::thread::Builder::new().name("vectorcraft-file-check".into()).spawn(work).ok().map(|_| answer)
@@ -121,6 +130,11 @@ impl SavedContents {
             state.notes.retain(|key, _| is_open(key));
         }
     }
+}
+
+/// May `scope`, the file-access scope of the call that started a thread, read `path`?
+fn readable(scope: ScopeHandle, path: &Path) -> bool {
+    scope.run(|| file_access::check_read(&path.to_string_lossy()).is_ok())
 }
 
 /// [`SavedContents::check`]'s answer, on its thread.
@@ -184,5 +198,27 @@ mod tests {
         assert!(contents.check(1, path, Wake::none()).unwrap().recv().unwrap().is_none());
         assert!(contents.check(3, path, Wake::none()).unwrap().recv().unwrap().is_none());
         assert!(contents.check(2, path, Wake::none()).unwrap().recv().unwrap().is_some());
+    }
+
+    /// A file in a folder the caller may write but not read is neither digested nor compared.
+    #[test]
+    fn a_file_the_callers_scope_may_not_read_is_not_read() {
+        let folder = crate::tests_folder::Folder::new("saved-contents-write-only");
+        let file = folder.file("document", b"saved contents");
+        let path = Path::new(&file);
+        let stamp = FileStamp::at(path).unwrap();
+        let roots = file_access::AutomationRoots::new(&[], &[path.parent().unwrap()]).unwrap();
+        let contents = SavedContents::new();
+
+        file_access::confine(roots.as_ref(), || contents.note(1, path, stamp));
+        let noted_confined = contents.check(1, path, Wake::none()).unwrap().recv().unwrap();
+
+        contents.note(2, path, stamp);
+        let confined = file_access::confine(roots.as_ref(), || contents.check(2, path, Wake::none())).unwrap().recv().unwrap();
+        let unconfined = contents.check(2, path, Wake::none()).unwrap().recv().unwrap();
+
+        assert!(noted_confined.is_none(), "no digest is taken of a file the scope may not read");
+        assert!(confined.is_none(), "a comparison in a scope that may not read the file does not read it");
+        assert!(unconfined.is_some(), "the digest taken outside that scope still compares");
     }
 }

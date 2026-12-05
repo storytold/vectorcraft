@@ -171,7 +171,7 @@ pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
 /// Whether document `uid`'s save has to wait: the document shows a dialog's preview or a drag not
 /// yet committed, which the save would write (typing in progress is saved, as by any Save), or
 /// writing it activates its document, which would put it under an open dialog or file picker of
-/// another document, or cancel a drag in progress in the active one.
+/// another document, cancel a drag in progress in the active one, or fail while a script runs.
 #[cfg(not(target_arch = "wasm32"))]
 fn held(app: &VectorcraftApp, uid: u64) -> bool {
     if app.session.documents().iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label != "Typing")) {
@@ -179,7 +179,23 @@ fn held(app: &VectorcraftApp, uid: u64) -> bool {
     }
     let active = app.session.active();
     active.map(|d| d.uid) != Some(uid)
-        && (app.any_dialog_open() || app.file_dialog_open() || active.is_some_and(|d| d.interaction.is_some()) || app.canvas.grab.is_some())
+        && (app.any_dialog_open()
+            || app.file_dialog_open()
+            || active.is_some_and(|d| d.interaction.is_some())
+            || app.canvas.grab.is_some()
+            || app.session.script_running())
+}
+
+/// Whether document `uid`'s save waits for the comparison of its file.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn checking(app: &VectorcraftApp, uid: u64) -> bool {
+    app.saves.checks.contains_key(&uid)
+}
+
+/// The web has no file comparisons.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn checking(_: &VectorcraftApp, _: u64) -> bool {
+    false
 }
 
 /// Asks for one frame when a save waited in the last pass and this pass's UI closed what it
@@ -293,7 +309,8 @@ fn resume_checked(app: &mut VectorcraftApp, wait: bool) {
             continue;
         };
         // Writing activates the save's document: while a dialog or file picker of another document
-        // is open, or a drag goes on in it, the answer stays in its channel for a later pass.
+        // is open, a drag goes on in it, or a script runs, the answer stays in its channel for a
+        // later pass.
         if !wait && held(app, uid) {
             app.saves.held = true;
             continue;

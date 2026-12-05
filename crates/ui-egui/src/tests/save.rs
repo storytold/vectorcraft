@@ -859,3 +859,61 @@ fn a_save_that_ends_first_drops_the_pending_comparison() {
     assert!(!pending, "the comparison is dropped");
     assert!(next.is_ok(), "the next save starts: {next:?}");
 }
+
+/// A comparison that answers while a script runs waits for the script to end, since writing
+/// activates the save's document and the engine refuses that while a script runs.
+#[test]
+fn a_comparison_waits_while_a_script_runs() {
+    let (d, path, mut app) = opened_then_put_back("compare-under-script", true);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.session.execute("script.run", &json!({"source": "1", "name": "t.js"})).unwrap();
+    io::save::wait_for_answers(&mut app);
+    let ctx = egui::Context::default();
+    io::save::pump(&mut app, &ctx);
+    let running = app.session.script_running();
+    let pending = io::save::checks_pending(&app);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    // Once the script ends, the save goes on and writes the file.
+    for _ in 0..10_000 {
+        if app.session.script_pump().is_some() {
+            break;
+        }
+    }
+    let ended = !app.session.script_running();
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(running, "the script runs while the comparison answers");
+    assert!(!pending, "no frames are asked for while the save waits for the script");
+    assert!(unwritten, "nothing is written while the script runs");
+    assert!(ended, "the script ended");
+    assert!(written, "the save finishes once the script ends");
+}
+
+/// Close with Save waits while the save compares the document's file, then closes the document
+/// once the save has written it.
+#[test]
+fn close_waits_while_its_save_compares_the_file() {
+    let (d, path, mut app) = opened_then_put_back("compare-close", true);
+    let before = std::fs::read(&path).unwrap();
+    let uid = app.session.active().unwrap().uid;
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    crate::unsaved::saving_for_test(&mut app, uid);
+    let ctx = egui::Context::default();
+    crate::unsaved::pump(&mut app, &ctx);
+    let waiting = app.closing.is_some();
+    let open = app.session.documents().len();
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    crate::unsaved::pump(&mut app, &ctx);
+    let closed = app.session.documents().is_empty();
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(waiting, "Close waits for the comparison");
+    assert_eq!(open, 1, "the document stays open while its file is compared");
+    assert!(written, "the save writes the file");
+    assert!(closed, "the document closes once it is saved");
+}
