@@ -430,6 +430,18 @@ fn a_spline_edge_warns_when_an_endpoint_is_at_one_cubic_spans_crossing() {
 }
 
 #[test]
+fn a_closed_spline_edge_keeps_the_loop_at_one_cubic_spans_crossing() {
+    // The curve crosses (0, 0) at 0.25 and 0.75; the loop reaches (-12, 0) at 0.5.
+    let curve = "intcurve-curve $-1 -1 $-1 forward { exactcur 0 nubs 3 open 2 0 3 1 3 36 -18 0 -28 26 0 -28 -26 0 36 18 0 } I I";
+    for back in [false, true] {
+        let edge = E { a: [0.0, 0.0], b: [0.0, 0.0], curve: Curve::Raw(curve.into()), flip: false, against: back };
+        let r = import(&drawing("AC1015", &region_text(&sat(&[vec![edge]], None), false), &[]), &points()).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        check(&r.document, &[[-6.0, 0.0]], &[[30.0, 0.0]]);
+    }
+}
+
+#[test]
 fn spline_joints_and_a_closed_curves_seam_do_not_warn() {
     for (curve, a) in [
         ("intcurve-curve $-1 -1 $-1 forward { exactcur 0 nubs 1 open 3 0 2 1 1 2 2 0 0 0 100 0 0 100 100 0 } I I", [100.0, 0.0]),

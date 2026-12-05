@@ -509,6 +509,14 @@ fn outline(m: &Model) -> Option<Outline> {
                             {
                                 o.broken |= endpoints_apart(end, start);
                             }
+                            // A loop of one curve ending where it starts is split in two: as one
+                            // segment, its start and end would become one anchor.
+                            if let [seg] = bp.segments().collect::<Vec<_>>()[..]
+                                && !matches!(seg, PathSeg::Line(_))
+                            {
+                                let (a, b) = seg.subdivide();
+                                bp = BezPath::from_path_segments([a, b].into_iter());
+                            }
                             bp.close_path();
                             if o.path.elements().len().saturating_add(bp.elements().len()) > super::build::MAX_ELEMENTS {
                                 return None;
@@ -660,7 +668,7 @@ fn cubic_crossing(cubic: kurbo::CubicBez) -> Option<(f64, f64)> {
 }
 
 /// An `intcurve-curve` from `from` to `to` (the part of its spline between them), the whole
-/// curve when the edge starts and ends at one vertex; also whether trimming is ambiguous.
+/// ring when the edge starts and ends at one vertex; also whether trimming is ambiguous.
 fn spline(c: &Rec, from: P3, to: P3, closed: bool, back: bool, xf: &Xf) -> Option<(BezPath, bool)> {
     // The curve's own sense comes before its data.
     let open = c.toks.iter().position(|t| *t == Tok::Open)?;
@@ -671,11 +679,11 @@ fn spline(c: &Rec, from: P3, to: P3, closed: bool, back: bool, xf: &Xf) -> Optio
     let back = back != curve_back;
     let segs: Vec<PathSeg> = full.segments().collect();
     let (first, last) = (segs.first()?.start(), segs.last()?.end());
+    let ring = first.distance(last) <= 1e-9 * (1.0 + first.to_vec2().hypot());
     let mut ambiguous = false;
-    let part = if closed {
+    let part = if closed && ring {
         full
     } else {
-        let ring = first.distance(last) <= 1e-9 * (1.0 + first.to_vec2().hypot());
         let mut lengths = vec![0.0];
         for s in &segs {
             lengths.push(lengths.last()? + s.arclen(1e-9));
@@ -686,34 +694,52 @@ fn spline(c: &Rec, from: P3, to: P3, closed: bool, back: bool, xf: &Xf) -> Optio
             let near: Vec<_> = segs.iter().enumerate().map(|(i, s)| (s.nearest(p, 1e-9), i)).collect();
             let (n, i) = near.iter().min_by(|a, b| a.0.distance_sq.total_cmp(&b.0.distance_sq))?;
             let along = |i: usize, t: f64| lengths[i] + segs[i].subsegment(0.0..t).arclen(1e-9);
-            let start = along(*i, n.t);
             let tolerance = 1e-6 * (1.0 + p.x.hypot(p.y));
-            // Nearby ends at a segment joint, or at a closed curve's seam, are one location.
-            let ambiguous = near.iter().any(|(other, j)| {
-                if endpoints_apart(p, segs[*j].eval(other.t)) {
-                    return false;
+            let mut locations: Vec<_> =
+                near.iter().filter(|(n, i)| !endpoints_apart(p, segs[*i].eval(n.t))).map(|(n, i)| (*i as f64 + n.t, along(*i, n.t))).collect();
+            for (i, s) in segs.iter().enumerate() {
+                if let PathSeg::Cubic(cubic) = s
+                    && let Some((a, b)) = cubic_crossing(*cubic)
+                    && !endpoints_apart(p, cubic.eval(a))
+                {
+                    locations.extend([a, b].map(|t| (i as f64 + t, along(i, t))));
                 }
-                let distance = (along(*j, other.t) - start).abs();
-                let distance = if ring { distance.min((total - distance).abs()) } else { distance };
-                distance > 4.0 * tolerance
-            }) || segs.iter().any(|s| match s {
-                PathSeg::Cubic(cubic) => cubic_crossing(*cubic).is_some_and(|(t, _)| !endpoints_apart(p, cubic.eval(t))),
-                _ => false,
-            });
-            Some((*i as f64 + n.t, ambiguous))
+            }
+            // Nearby ends at a segment joint, or at a closed curve's seam, are one location.
+            locations.sort_by(|a, b| a.0.total_cmp(&b.0));
+            locations.dedup_by(|a, b| (a.1 - b.1).abs() <= 4.0 * tolerance);
+            if ring && locations.len() > 1 && (total - (locations.last()?.1 - locations.first()?.1)).abs() <= 4.0 * tolerance {
+                locations.pop();
+            }
+            Some((*i as f64 + n.t, locations))
         };
-        let ((ga, a), (gb, b)) = (at(from)?, at(to)?);
-        ambiguous = a || b;
-        let (lo, hi) = if back { (gb, ga) } else { (ga, gb) };
-        let pieces = if lo <= hi || !ring {
-            piece(&segs, lo.min(hi), hi.max(lo))
+        let bounds = if closed {
+            let (_, locations) = at(from)?;
+            if let [a, b] = locations.as_slice() {
+                Some((a.0, b.0))
+            } else {
+                ambiguous = true;
+                None
+            }
         } else {
-            [piece(&segs, lo, segs.len() as f64), piece(&segs, 0.0, hi)].concat()
+            let ((ga, a), (gb, b)) = (at(from)?, at(to)?);
+            ambiguous = a.len() > 1 || b.len() > 1;
+            Some((ga, gb))
         };
-        if pieces.is_empty() {
-            return None;
+        if let Some((ga, gb)) = bounds {
+            let (lo, hi) = if back { (gb, ga) } else { (ga, gb) };
+            let pieces = if lo <= hi || !ring {
+                piece(&segs, lo.min(hi), hi.max(lo))
+            } else {
+                [piece(&segs, lo, segs.len() as f64), piece(&segs, 0.0, hi)].concat()
+            };
+            if pieces.is_empty() {
+                return None;
+            }
+            BezPath::from_path_segments(pieces.into_iter())
+        } else {
+            full
         }
-        BezPath::from_path_segments(pieces.into_iter())
     };
     Some((if back { part.reverse_subpaths() } else { part }, ambiguous))
 }
