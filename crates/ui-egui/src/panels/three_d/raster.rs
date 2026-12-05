@@ -3,14 +3,17 @@
 //!
 //! Fields: `document` (Use Document Raster Effects Resolution), `resolution` (1 to 2400 ppi) and
 //! `background` (`transparent` or `white`). A field the selected objects hold differently opens
-//! blank, and OK leaves it as each object has it. OK runs one `effect.setParams` over the
-//! selection, one undo step, which records none when every object already holds what it sets.
+//! blank, and OK leaves it as each object has it. OK runs one `effect.setParams` over the objects
+//! selected when the dialog opened, one undo step, which records none when every object already
+//! holds what it sets. While another document is the active one, or after the document was
+//! reverted or had an Undo, Redo or canceled edit, OK keeps the dialog open with the reason.
 
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::Node;
 
-use super::{Live, finish, selected_renders, send, shared_render, show_rendered_warning};
+use super::{find, rendered_warning_of, rendered_warnings, selected_renders, send_to, shared_render, takes_render};
 use crate::VectorcraftApp;
 use crate::dialogs::host::open_held;
 
@@ -53,7 +56,22 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<(), String> {
     }
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, |fields| dialog().values(Bind::bound(fields)));
-    let opened = Opened { document, resolution: opening, background };
+    let (doc, targets) = app
+        .session
+        .active()
+        .map(|st| {
+            let targets = st
+                .selection
+                .objects
+                .iter()
+                .filter_map(|id| st.doc.node(*id))
+                .filter(|n| find(n).is_some_and(|t| takes_render(&t.effect)))
+                .cloned()
+                .collect();
+            (Some((st.uid, st.reverts, st.history_restores)), targets)
+        })
+        .unwrap_or_default();
+    let opened = Opened { document, resolution: opening, background, doc, targets };
     open_held(app, dialog, move |app, answer| ok(app, answer, &opened)).ok_or("no window")?;
     Ok(())
 }
@@ -83,6 +101,11 @@ struct Opened {
     document: Option<bool>,
     resolution: Option<f64>,
     background: Option<String>,
+    /// The document the dialog opened on: its uid, and its revert count and history restore count (Undo, Redo or a canceled edit) then.
+    doc: Option<(u64, u64, u64)>,
+    /// The selected objects whose render settings the dialog opened on, as they were then: OK sets
+    /// these.
+    targets: Vec<Node>,
 }
 
 /// The render settings the answer `f` sets, given the values the dialog opened on: a field left
@@ -115,17 +138,63 @@ fn edited(f: &DialogFields, opened: &Opened) -> Result<Map<String, Value>, Strin
     Ok(render)
 }
 
-/// OK: sets the edited render settings on every selected object's 3D effect, one undo step.
+/// OK: sets the edited render settings on the 3D effect of every object the dialog opened on, one
+/// undo step. While another document is the active one, after that document was reverted or had an
+/// Undo, Redo or canceled edit, once one of those objects was changed, deleted, locked or hidden, or while another
+/// edit is in progress, OK keeps the dialog open with the reason.
 fn ok(app: &mut VectorcraftApp, answer: &ParamResult, opened: &Opened) -> Result<(), String> {
     let render = edited(&answer.fields, opened)?;
     if render.is_empty() {
         return Ok(());
     }
-    finish(app);
+    let Some((uid, reverts, restores)) = opened.doc else { return Ok(()) };
+    let st = app
+        .session
+        .active()
+        .filter(|st| st.uid == uid)
+        .ok_or_else(|| tl!("Return to the original drawing to change its raster settings.").to_owned())?;
+    if st.reverts != reverts {
+        return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+    }
+    if st.history_restores != restores {
+        return Err(tl!("Reopen Raster Settings after Undo, Redo or a canceled edit.").to_owned());
+    }
+    let stale = {
+        let editable = st.doc.editable();
+        opened.targets.is_empty() || opened.targets.iter().any(|t| st.doc.node(t.id) != Some(t) || !editable(t.id))
+    };
+    if stale {
+        return Err(tl!("The objects were changed, deleted or locked. Reopen Raster Settings to continue.").to_owned());
+    }
+    // A pending tool edit would be applied before the change, after these checks.
+    if app.session.tool_editing() {
+        return Err(tl!("Finish the active edit first.").to_owned());
+    }
+    let ids: Vec<u64> = opened.targets.iter().map(|t| t.id.0).collect();
+    let status = app.ui.status.clone();
+    let shown = (!status.is_empty() && rendered_warnings(app, &ids).any(|w| w == status)).then_some(status);
     let mut changed = Map::new();
     changed.insert(vectorcraft_effects::RENDER.into(), Value::Object(render));
-    send(app, changed, Live::Released);
-    show_rendered_warning(app);
+    send_to(app, changed, &ids)?;
+    match rendered_warning_of(app, &ids) {
+        Some(message) => app.ui.status = message,
+        // The objects' earlier warning goes once they render, while the status line still shows it:
+        // a selected object that still gives it keeps it, and otherwise the selection's first
+        // warning, if any, takes its place.
+        None if shown.is_some_and(|w| w == app.ui.status) => {
+            let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+            let mut first = None;
+            let kept = rendered_warnings(app, &selection).any(|w| {
+                let same = w == app.ui.status;
+                first.get_or_insert(w);
+                same
+            });
+            if !kept {
+                app.ui.status = first.unwrap_or_default();
+            }
+        }
+        None => {}
+    }
     Ok(())
 }
 
@@ -157,12 +226,12 @@ mod tests {
     /// resolution sets nothing and a changed one sets it.
     #[test]
     fn ok_needs_a_resolution_and_keeps_blank_fields() {
-        let on = Opened { document: Some(true), resolution: Some(72.0), background: Some("transparent".into()) };
+        let on = Opened { document: Some(true), resolution: Some(72.0), background: Some("transparent".into()), doc: None, targets: vec![] };
         assert_eq!(edited(&fields(&[("document", FieldValue::Bool(false))]), &on), Err(NO_RESOLUTION.to_string()));
-        let own = Opened { document: Some(false), resolution: None, background: Some("transparent".into()) };
+        let own = Opened { document: Some(false), resolution: None, background: Some("transparent".into()), doc: None, targets: vec![] };
         let kept = edited(&fields(&[("document", FieldValue::Bool(false)), ("background", FieldValue::Text("white".into()))]), &own).unwrap();
         assert_eq!(kept, Map::from_iter([("background".to_string(), json!("white"))]));
-        let mixed = Opened { document: None, resolution: Some(150.0), background: None };
+        let mixed = Opened { document: None, resolution: Some(150.0), background: None, doc: None, targets: vec![] };
         assert_eq!(edited(&fields(&[("resolution", FieldValue::Number(150.0))]), &mixed), Ok(Map::new()));
         let changed = edited(&fields(&[("resolution", FieldValue::Number(200.0))]), &mixed).unwrap();
         assert_eq!(changed.get("resolution").and_then(Value::as_f64), Some(200.0));
@@ -174,14 +243,14 @@ mod tests {
     /// mixed one sets it.
     #[test]
     fn ok_on_unchanged_values_sets_nothing() {
-        let on = Opened { document: Some(true), resolution: Some(72.0), background: Some("transparent".into()) };
+        let on = Opened { document: Some(true), resolution: Some(72.0), background: Some("transparent".into()), doc: None, targets: vec![] };
         let unchanged = fields(&[
             ("document", FieldValue::Bool(true)),
             ("resolution", FieldValue::Number(72.0)),
             ("background", FieldValue::Text("transparent".into())),
         ]);
         assert_eq!(edited(&unchanged, &on), Ok(Map::new()));
-        let own = Opened { document: Some(false), resolution: Some(150.0), background: Some("transparent".into()) };
+        let own = Opened { document: Some(false), resolution: Some(150.0), background: Some("transparent".into()), doc: None, targets: vec![] };
         let kept = fields(&[("document", FieldValue::Bool(false)), ("resolution", FieldValue::Number(150.0))]);
         assert_eq!(edited(&kept, &own), Ok(Map::new()));
         let raised = edited(&fields(&[("document", FieldValue::Bool(false)), ("resolution", FieldValue::Number(200.0))]), &own).unwrap();
@@ -190,7 +259,7 @@ mod tests {
         assert_eq!(switched, Map::from_iter([("resolution".to_string(), Value::Null)]));
         let white = edited(&fields(&[("background", FieldValue::Text("white".into()))]), &on).unwrap();
         assert_eq!(white, Map::from_iter([("background".to_string(), json!("white"))]));
-        let mixed = Opened { document: Some(true), resolution: Some(72.0), background: None };
+        let mixed = Opened { document: Some(true), resolution: Some(72.0), background: None, doc: None, targets: vec![] };
         let picked = edited(&fields(&[("background", FieldValue::Text("transparent".into()))]), &mixed).unwrap();
         assert_eq!(picked, Map::from_iter([("background".to_string(), json!("transparent"))]));
     }

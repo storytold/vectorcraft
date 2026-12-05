@@ -1289,9 +1289,9 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
     let out = controls.show(ui);
     hold.store(app, &before);
-    let CharacterControlsOutput { picker, preview_family, edits, .. } = out;
+    let CharacterControlsOutput { picker, preview_family, preview_style, edits, .. } = out;
     if let Some(owner) = picker {
-        font_menu::apply_preview(app, owner, preview_family);
+        font_menu::apply_preview(app, owner, preview_family, preview_style.as_deref());
     }
     for event in edits {
         apply_character_event(app, event);
