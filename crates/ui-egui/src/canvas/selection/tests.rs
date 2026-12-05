@@ -1438,6 +1438,10 @@ fn a_move_tessellates_the_marks_again_when_a_square_is_drawn_as_a_line() {
     let mut options = PathOptionsSettings::default();
     options.anchor_size = Some(2.0);
     assert!(!kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "a 2 pt anchor at 1 pixel per point");
+    // The `f32` just over 2 passes the check on the side, but the square built at x = 252.5 spans 251.5 to 253.5 in
+    // `f32`, 2 pixels wide, so the tessellator draws it as a line.
+    options.anchor_size = Some(f32::from_bits(2.0_f32.to_bits() + 1));
+    assert!(!kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "a square built 2 pixels wide");
     options.anchor_size = Some(3.0);
     assert!(kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "a 3 pt anchor");
 }

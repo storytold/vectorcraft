@@ -742,7 +742,9 @@ impl KeptMesh {
             }
             for side in sides {
                 let (a, b) = (Rect::from_center_size(from, egui::Vec2::splat(side)), Rect::from_center_size(to, egui::Vec2::splat(side)));
+                // The tessellator tests the built square's `f32` width and height, which can come out below `side`.
                 if a.size() != b.size()
+                    || [a, b].iter().any(|r| r.width() <= 2.0 * feathering || r.height() <= 2.0 * feathering)
                     || !(lands(a.min.x, b.min.x, pixels[0])
                         && lands(a.max.x, b.max.x, pixels[0])
                         && lands(a.min.y, b.min.y, pixels[1])
