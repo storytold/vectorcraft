@@ -457,10 +457,14 @@ fn cmd_ci_shard() -> Result<(), String> {
 
 /// `cargo xtask ci archive`: the shared gate's `build` job (`archive-command` with
 /// `shard-archives`). After the shard checks it builds every shard's tests in one workspace build,
-/// which records its units in a leg that saves the cache, then writes the test binaries of shard
-/// k (1-based, [`shards::Shard::filterset`]) to the nextest archive
-/// `$NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME` for every k up to `GATE_SHARDS`. A split's
-/// later parts run the same binaries as part 1, so their archive is a copy of part 1's.
+/// then writes the test binaries of shard k (1-based, [`shards::Shard::filterset`]) to the nextest
+/// archive `$NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME` for every k up to `GATE_SHARDS`. A
+/// split's later parts run the same binaries as part 1, so their archive is a copy of part 1's.
+///
+/// In a leg that saves the cache, the library and binary tests' build records its units in
+/// `CRAFT_CACHE_UNITS` (xtask/src/cache_units.rs), xtask's own build included, and the
+/// integration tests' build does not, so the saved entry holds every dependency and
+/// dev-dependency the tests build with and none of the integration tests' executables.
 fn cmd_ci_archive() -> Result<(), String> {
     let var = |key: &str| {
         std::env::var(key).ok().filter(|v| !v.is_empty()).ok_or_else(|| format!("ci archive: {key} is not set (the gate workflow sets it)"))
@@ -473,8 +477,11 @@ fn cmd_ci_archive() -> Result<(), String> {
     cache_units::record_xtask()?;
     let checked = shards::run()?;
     let mut c = cargo();
+    c.args(["test", "--workspace", "--lib", "--bins", "--no-run"]);
+    cache_units::run(c, "cargo test --workspace --lib --bins --no-run")?;
+    let mut c = cargo();
     c.args(["test", "--workspace", "--lib", "--bins", "--tests", "--no-run"]);
-    cache_units::run(c, "cargo test --workspace --lib --bins --tests --no-run")?;
+    run(c, "cargo test --workspace --lib --bins --tests --no-run")?;
     for (i, shard) in checked.iter().enumerate() {
         let file = dir.join((i + 1).to_string()).join(&name);
         let parent = file.parent().unwrap_or(&dir);
