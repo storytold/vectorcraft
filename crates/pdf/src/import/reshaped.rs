@@ -8,11 +8,18 @@
 use kurbo::{Rect, Shape};
 use vectorcraft_doc::TextObject;
 
-/// Does `text` have a character of a script whose letters reorder and join into conjuncts: the
-/// Brahmic scripts of U+0900 to U+0DFF (Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil,
-/// Telugu, Kannada, Malayalam, Sinhala)?
+/// The scripts whose letters reorder, join or stack marks as they are set (#9949): Hebrew, Arabic,
+/// Syriac, Thaana, NKo and the others up to U+08FF, many of them right to left; the Brahmic scripts
+/// of U+0900 to U+0DFF (Devanagari to Sinhala); Thai, Lao and Tibetan; Myanmar; Khmer and
+/// Mongolian; and the Hebrew and Arabic presentation forms.
+const SHAPED: [std::ops::RangeInclusive<char>; 5] =
+    ['\u{0590}'..='\u{0FFF}', '\u{1000}'..='\u{109F}', '\u{1780}'..='\u{18AF}', '\u{FB1D}'..='\u{FDFF}', '\u{FE70}'..='\u{FEFC}'];
+
+/// Does `text` have a character of a script whose letters reorder, join or stack marks
+/// ([`SHAPED`])? Its line is compared with what the file drew by where each glyph draws, so a
+/// right-to-left line, which the file draws from left to right, compares in that visual order.
 pub(super) fn reshapes(text: &str) -> bool {
-    text.chars().any(|c| ('\u{0900}'..='\u{0DFF}').contains(&c))
+    text.chars().any(|c| SHAPED.iter().any(|r| r.contains(&c)))
 }
 
 /// Would type `t` draw its glyphs where the file drew them (`ink`: each glyph's ink box in
