@@ -18,7 +18,9 @@ fn targa_depths_alpha_and_footer() {
         assert_eq!(img.dimensions(), (w, h));
         let want = on_white(px[(2 * w as usize + 3) * 4..][..4].try_into().unwrap());
         let got = img.get_pixel(3, 2).0;
-        assert!(got[..3].iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 8), "depth {depth}: {got:?} vs {want:?}");
+        for c in 0..3 {
+            assert!(got[c].abs_diff(want[c]) <= 8, "depth {depth}, channel {c}: {got:?} vs {want:?}");
+        }
         match depth {
             32 => assert_eq!((img.get_pixel(0, 0).0[3], img.get_pixel(1, 0).0[3]), (0, 128), "8-bit alpha"),
             24 => assert_eq!(img.get_pixel(0, 0).0, [255; 4], "flattened on white"),
