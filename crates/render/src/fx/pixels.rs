@@ -4,7 +4,7 @@ use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGe
 use super::raster::RASTERIZED;
 use super::raster::{
     DRAG_PIXEL_BUDGET, PIXEL_BUDGET, PixelEntry, ViewCrop, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, filter_region,
-    filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin, panned_whole,
+    filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin, panned_exactly_whole,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, DefaultHasher, Document, FillRule, Frame, GeomContext, Hash, Hasher, Ink, Node, PixelFx,
@@ -206,9 +206,9 @@ impl Renderer {
             None => e.pan.map_or(whole, |(pan, output_pan, output_linear)| {
                 let p = f.view * e.anchor;
                 entire
-                    && panned_whole(pan, f.view)
+                    && panned_exactly_whole(pan, f.view)
                     && output_linear == linear_key(f.output)
-                    && panned_whole(output_pan, f.output)
+                    && panned_exactly_whole(output_pan, f.output)
                     && e.k.to_bits() == k.to_bits()
                     && f64::from(e.image.width()) == w
                     && f64::from(e.image.height()) == h

@@ -2025,6 +2025,33 @@ fn a_pan_by_part_of_a_pixel_filters_a_width_capped_whole_object_raster_again() {
     }
 }
 
+/// A width-capped whole-object raster draws after a whole-pixel pan, but filters again when the
+/// pan differs from whole pixels by more than floating-point rounding.
+#[test]
+fn a_pan_near_a_whole_pixel_filters_a_width_capped_whole_object_raster_again() {
+    let d = doc_with(Rect::new(100.0, 100.0, 2100.0, 101.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |y: f64| Affine::translate((640.0, y)) * Affine::scale(64.0) * Affine::translate((-1100.0, -100.5));
+    let drawn = |r: &Renderer, image: &Arc<vello_cpu::Pixmap>| r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image));
+    for start in [400.1, 400.3] {
+        for pan in [40.0000001, 39.9999999, 40.0] {
+            let mut r = Renderer::new();
+            let _ = r.render(&d, 1280, 800, view(start), &opts);
+            let kept = r.pixel_fx.values().next().unwrap();
+            assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+            assert_eq!(u32::from(kept.image.width()), crate::MAX_RASTER_SIDE, "the raster is as wide as a raster can be");
+            let image = kept.image.clone();
+            let pixels = r.render(&d, 1280, 800, view(start + pan), &opts).pixels;
+            if pan == 40.0 {
+                assert!(drawn(&r, &image), "a whole-pixel pan of the width-capped raster draws the kept raster");
+            } else {
+                assert!(!drawn(&r, &image), "a pan within 1e-6 px of whole but off the grid filters the content again");
+            }
+            assert!(pixels == Renderer::new().render(&d, 1280, 800, view(start + pan), &opts).pixels, "after a pan of {pan} px from {start}");
+        }
+    }
+}
+
 /// Hiding a member of a group filters its whole-object raster again after a pan by whole pixels.
 #[test]
 fn hiding_a_member_filters_the_whole_object_raster_again_after_a_pan() {

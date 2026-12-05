@@ -104,7 +104,7 @@ pub(crate) struct PixelEntry {
     pub(super) valid: Option<Rect>,
     /// For a raster of the content's whole reach made at a lower resolution than the view's, the
     /// pans of the view and output it was made through, and the output's linear coefficients: it
-    /// draws when both grids pan by whole pixels ([`panned_whole`]), the output's linear
+    /// draws when both grids pan by whole pixels ([`panned_exactly_whole`]), the output's linear
     /// coefficients stay the same, its rounded origin matches a fresh render's floored origin,
     /// and its scale and size match a fresh render's. `None` for other rasters.
     pub(super) pan: Option<(Vec2, Vec2, [u64; 4])>,
@@ -144,6 +144,18 @@ impl PixelEntry {
 pub(super) fn panned_whole(pan: Vec2, view: Affine) -> bool {
     let d = view.translation() - pan;
     (d - Vec2::new(d.x.round(), d.y.round())).hypot() < 1e-6
+}
+
+/// Is `view` panned by whole device pixels from `pan`, allowing floating-point rounding
+/// with a tolerance between 1e-9 and 1e-6 device pixels per axis and a combined error
+/// below 1e-6 device pixels, as required by [`panned_whole`]?
+pub(super) fn panned_exactly_whole(pan: Vec2, view: Affine) -> bool {
+    let at = view.translation();
+    let whole = |a: f64, b: f64| {
+        let d = b - a;
+        (d - d.round()).abs() <= (f64::EPSILON * 64.0 * (a.abs() + b.abs())).clamp(1e-9, 1e-6)
+    };
+    panned_whole(pan, view) && whole(pan.x, at.x) && whole(pan.y, at.y)
 }
 
 /// The four linear coefficients of `view` (zoom and rotation, not the pan), as cache keys.
