@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use craft::ui::dialog::UnsavedChangesDialog;
+use craft::ui::dialog::HostedUnsavedChangesDialog;
 use craft::ui::shell::embed::{self, CloseDecision};
 use craft::ui::testing::Fixture;
 use serde_json::json;
@@ -57,9 +57,9 @@ fn close_frame(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<CloseDec
 }
 
 /// Whether the window's dialog host shows the Unsaved Changes question.
-// PLAN: assumed shell-w15's `unsaved::close_all` opens `UnsavedChangesDialog` itself on the window's host (the sheet's Tests row names it).
+// PLAN: assumed shell-w15's `unsaved::close_all` opens `HostedUnsavedChangesDialog` itself on the window's host (the sheet's Tests row names it).
 fn asks_about_unsaved(app: &VectorcraftApp) -> bool {
-    app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.get::<UnsavedChangesDialog>().is_some()))
+    app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.get::<HostedUnsavedChangesDialog>().is_some()))
 }
 
 /// The window's close asks about unsaved documents instead of closing the window: with a modified
