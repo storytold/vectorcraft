@@ -37,6 +37,7 @@
 //! already; [`save_with`] writes a version 1 document with them negated back for an older file
 //! version ([`vectorcraft_doc::twist`]).
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 #[cfg(not(target_arch = "wasm32"))]
 mod atomic;
@@ -58,7 +59,7 @@ use vectorcraft_doc::{Document, ImageBlob};
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
-pub use atomic::{keep_permissions, read_only_location, sync_file, write_atomic, write_atomic_with, write_new_with};
+pub use atomic::{keep_permissions, read_only_location, sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_with};
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
@@ -273,6 +274,10 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if version < VERSION {
         d.halftone_radii_to_points();
         d.store_legacy_twist_angles();
+    }
+    // Older apps don't know live stars: they get the outline a star draws as a plain path.
+    if version < VERSION {
+        d.live_stars_to_paths();
     }
     let v1 = if version == 1 {
         let mut v = serde_json::to_value(&d).map_err(encode_err)?;

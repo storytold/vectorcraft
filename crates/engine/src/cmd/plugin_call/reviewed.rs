@@ -4,6 +4,7 @@
 
 /// Commands a plug-in may call when its manifest lists them, in order.
 pub(super) const ALLOWED: &[&str] = &[
+    "addon.arrange.artboardGuides",
     "addon.arrange.grid",
     "addon.arrange.groupOverlapping",
     "addon.arrange.groupRows",
@@ -23,6 +24,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.cleanup.fix",
     "addon.cleanup.joinText",
     "addon.cleanup.rejoin",
+    "addon.cleanup.releaseAll",
     "addon.cleanup.removeBreaks",
     "addon.cleanup.replaceFonts",
     "addon.cleanup.resetTextTransform",
@@ -346,6 +348,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "object.mesh.movePoints",
     "object.mesh.setPointColor",
     "object.move",
+    "object.newGroup",
     "object.nudge",
     "object.objectsOnPath.attach",
     "object.objectsOnPath.detach",
@@ -758,12 +761,13 @@ pub(super) const ALLOWED: &[&str] = &[
 
 /// Commands a plug-in may not call although no rule refuses them, in order: they change the
 /// preferences, a tool's options, a drag's state or the font names the whole app knows, list the
-/// fonts installed on the system as `text.fontList` does, run plug-ins again, or read a file and
-/// report where it is on disk.
+/// fonts installed on the system as `text.fontList` does, run plug-ins again, read a file and
+/// report where it is on disk, or edit text once per match with no limit on the matches in one call.
 pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
     "addon.pathtools.movePointsTogether",
     "addon.pen.nextSegment",
+    "addon.type.numbers",
     "color.contrast",
     "effect.refreshDeferred",
     "graphicStyle.setOptions",

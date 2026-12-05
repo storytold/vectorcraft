@@ -51,16 +51,28 @@ def run_smoke(results):
                     time.sleep(1)
             channel.settimeout(30)
             with channel, channel.makefile("rwb") as stream:
-                for request_id, method, params in (
-                    (0, "auth", {"token": token}),
-                    (1, "ui.inspect", {}),
-                ):
+                def request(request_id, method, params):
                     stream.write((json.dumps(dict(id=request_id, method=method, params=params)) + "\n").encode())
                     stream.flush()
                     response = json.loads(stream.readline())
                     (results / f"{method}.json").write_text(json.dumps(response, indent=2))
                     if response.get("id") != request_id or response.get("ok") is not True:
                         raise RuntimeError(f"GUI request failed: {method}")
+                    return response.get("result") or {}
+
+                request(0, "auth", {"token": token})
+                # The fixture opens off the UI thread: inspect until it is listed as an open document.
+                deadline = time.monotonic() + 90
+                request_id = 1
+                while True:
+                    state = request(request_id, "ui.inspect", {})
+                    titles = [d.get("title", "") for d in state.get("documents", [])]
+                    if not state.get("opening") and fixture.name in titles:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"GUI did not open the fixture; open documents: {titles}")
+                    request_id += 1
+                    time.sleep(1)
         finally:
             app.terminate()
             try:

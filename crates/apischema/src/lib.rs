@@ -18,6 +18,7 @@
 //!
 //! The crate knows no command and depends on no other VectorCraft crate.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 use std::fmt;
 

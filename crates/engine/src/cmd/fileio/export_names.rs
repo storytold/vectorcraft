@@ -74,8 +74,9 @@ pub(super) fn distinct_names_by(names: impl IntoIterator<Item = String>, key: im
 /// Write an export's files for the destination `path` → `{path, bytes, files?, linked?, …extra}`
 /// (`files`: every file when there are several; `linked`: the images it links to); with no path
 /// → the same with `dataBase64` and `{name, dataBase64}` rows, named after `name`. Every path is
-/// checked against the file access in force before the first file is written, so a refused path
-/// writes none of them.
+/// checked against the file access in force before the first file is written, so a path that
+/// check refuses writes none of them. A write that fails after that check leaves the files
+/// written before it.
 pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_doc::Document, enc: &Encoded, extra: Value) -> Result<Value> {
     let files = enc.named(doc, path.unwrap_or(name));
     let (main, linked) = files.split_at(enc.files.len());
@@ -87,7 +88,10 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
             for (p, _) in &files {
-                super::may_write(p)?;
+                super::access::may_write_file(p)?;
+                if std::fs::metadata(p).is_ok_and(|meta| meta.permissions().readonly()) {
+                    return Err(super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+                }
             }
         }
         for (p, bytes) in &files {
