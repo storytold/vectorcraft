@@ -789,6 +789,24 @@ fn independently_reopened_tab_is_not_restored_by_the_group_key() {
 }
 
 #[test]
+fn new_window_panels_cascade_and_reopened_panels_keep_their_positions() {
+    let mut h = Harness::new();
+    let show = |h: &mut Harness, panel: &str| {
+        h.app.run("window.panel", json!({"panel": panel, "toggle": true})).unwrap();
+        floating_window(&h.layout(), panel).unwrap().rect
+    };
+    let trace = show(&mut h, "imageTrace");
+    let preview = show(&mut h, "separations");
+    assert_ne!(trace.min, preview.min, "the second panel must leave the first title bar visible");
+
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 180, "y": 100})).unwrap();
+    let moved = floating_window(&h.layout(), "imageTrace").unwrap().rect;
+    assert_ne!(moved.min, trace.min);
+    h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+    assert_eq!(show(&mut h, "imageTrace"), moved, "reopening a placed panel restores its chosen position");
+}
+
+#[test]
 fn showing_a_hidden_floating_group_returns_its_window_panels() {
     let mut h = Harness::new();
     h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
