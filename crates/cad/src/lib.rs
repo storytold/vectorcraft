@@ -5,7 +5,8 @@
 //! layer (hidden ones switched off, locked ones locked, non-printing ones not plotted), paths
 //! become polylines (straight segments) or cubic splines (curves), fills their outlines and solid
 //! hatches, type text entities or glyph outlines, and placed images image entities linked to PNG
-//! or JPEG files the caller writes next to the drawing. Coordinates are y-up, in drawing units: `scale` units per
+//! or JPEG files the caller writes next to the drawing; with [`DxfOptions::group_blocks`] groups
+//! become blocks placed by INSERT entities. Coordinates are y-up, in drawing units: `scale` units per
 //! `unit` of the art, with the origin at the bottom-left corner of [`DxfOptions::region`].
 //! [`export_drawings`] writes one such drawing for each of several regions, applying the live
 //! effects once for all of them.
@@ -14,16 +15,21 @@
 //! clipping) is approximated or left out, and each such loss comes back as a warning.
 //!
 //! [`import()`] reads a DXF drawing (ASCII or binary, any version) into a document: see [`import`].
+//! It reads a DWG drawing too, converted to DXF by [`dwg`].
 //! [`hpgl::import`] reads an HP-GL plotter file, and [`hpgl::export`] writes one: see [`hpgl`].
 //!
 //! - `aci`: the 256-colour index palette and the nearest index of a colour.
 //! - The ASCII file around those entities is written by `craft_dxf::drawing`.
 //! - `scene`: the document walk that turns objects into entities.
 //! - `import`: the reader, entities to art, blocks to symbols.
+//! - `dwg`: DWG drawings converted to DXF by craft-dwg, in a child process on desktop builds.
 //! - `hpgl`: the HP-GL reader, the pen's moves to paths, and the writer, paths to pen moves.
 #![doc(test(attr(deny(unsafe_code))))]
 
 mod aci;
+// Temporary until storytold/craft-libs#5381 merges and the craft-libs pin moves past it.
+mod blocks_compat;
+pub mod dwg;
 #[cfg(test)]
 mod expansion_test;
 pub mod hpgl;
@@ -34,6 +40,7 @@ use vectorcraft_doc::{Document, Unit};
 use vectorcraft_geom::Rect;
 
 pub use aci::{aci_rgb, nearest_aci};
+pub use dwg::is_dwg;
 pub use import::{DxfInfo, ImportOptions, Imported, import, info, is_dxf};
 
 /// How deep symbols, blocks and brush art may nest in one another (deeper art is left out).
@@ -312,6 +319,10 @@ pub struct DxfOptions {
     pub alter_paths: bool,
     /// Type is written as glyph outlines (always with [`Preserve::Appearance`]).
     pub outline_text: bool,
+    /// Always Export Group as Block Reference: each group is written as a block definition of its
+    /// contents, placed by an INSERT entity on the group's layer (groups inside it are blocks
+    /// placed inside that block). Off: a group's contents are written as plain entities.
+    pub group_blocks: bool,
     /// The drawing's origin is this region's bottom-left corner (document space).
     pub region: Rect,
     /// Leave out objects entirely outside `region` (one drawing per artboard).
@@ -332,6 +343,7 @@ impl Default for DxfOptions {
             preserve: Preserve::default(),
             alter_paths: false,
             outline_text: false,
+            group_blocks: false,
             region: Rect::ZERO,
             crop: false,
         }

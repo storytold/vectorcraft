@@ -834,6 +834,23 @@ fn type_path_handles(cx: &ToolContext) -> Vec<Overlay> {
     out
 }
 
+/// The anchors and direction handles of selected, editable type on a path's path, for the tools
+/// that edit them besides Direct Selection (the Anchor Point, Add and Delete Anchor Point tools and
+/// the Pen, #10862): the canvas draws only a path's own.
+pub(crate) fn type_path_overlays(cx: &ToolContext) -> Vec<Overlay> {
+    let editable = cx.doc.editable();
+    let mut out = vec![];
+    for &id in &cx.selection.objects {
+        let Some(path) = cx.doc.node(id).filter(|n| is_path_type(n) && editable(id)).and_then(editable_path) else { continue };
+        let color = cx.doc.layer_color(id);
+        out.extend(path.anchors().map(|(_, _, a)| Overlay::Anchor { p: a.p, color, filled: false, size: 5.0 }));
+    }
+    if !out.is_empty() {
+        out.extend(type_path_handles(cx));
+    }
+    out
+}
+
 /// The end of a shown direction handle ([`handle_anchors`]) nearest to `p` within `tol`, and
 /// nearer to it than the handle's anchor (a short handle leaves its anchor to be picked): (path,
 /// subpath, anchor, is_out).

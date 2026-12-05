@@ -83,6 +83,7 @@ Artboard Options forwards the active Artboard tool's Scale Artwork with Artboard
 |---|---|---|
 | 2026-12-02 | minor | G12: Retype panel font rows have an item context menu: a secondary click or Shift+F10 selects the row and offers Apply Font (what a click on the row does; off without live text selected), the panel menu's Small, Medium and Large sample sizes and Reset Retype Panel; the menu closes when the list or the document changes. Headless regressions: `panels::retype::tests`. Scores and estimates unchanged. |
 | 2026-12-02 | minor | G12: SVG Interactivity event rows have an item menu: a right-click (or Shift+F10 on the focused row) picks that event and offers Remove Event (`svgInteractivity.removeEvent` for that row, one undo step), Clear Events (`svgInteractivity.clearEvents`, enabled like the panel menu row) and Link JavaScript Files… (`ui.javascriptFilesDialog`). Headless regressions: `panels::svg_interactivity::tests`. Scores and estimates unchanged. |
+| 2026-11-26 | minor | Show Missing Links in View and the Links panel marks missing linked images and placed documents on the canvas; the link watcher scans them in the background, so turning it on never waits on a file; transient overlays stay out of artwork, export and undo history; command API controls and lists markers (#5547). Scores and estimates unchanged. |
 | 2026-11-25 | minor | Document Info › Objects: total enclosed area (`pathArea` in pt²) for closed and compound paths (holes subtracted per fill rule; guides and open paths left out) and formatted Path Area in document units, beyond reference panel (#6965). Worked out only when the request covers Objects (`pathArea` null otherwise or with `pathArea: false`); the panel asks for it only while Objects or All Categories is shown. Tests: `info_gives_the_paths_total_area`, `info_works_out_the_path_area_only_for_the_objects_category`, `the_path_area_is_worked_out_only_while_objects_is_shown`, `format_area_formats_and_trims_cleanly`. Scores and estimates unchanged. |
 | 2026-11-24 | minor | G12: History row context menus use shared Craft List and Menu controls after rebasing onto the panel migration. App-specific actions retain the chosen snapshot across pending edits and dismiss on document switches; keyboard context requests and focus restoration use the shared runtime. Regression cases retained (#8845); scores and estimates unchanged. |
 | 2026-11-21 | minor | G12: Document Info › Selection Only (`ui.docInfo.selectionOnly`) counts objects in the selection through `document.info`; with no artwork selected it shows (No artwork selected) and artboards the Artboard tool has selected still show. Headless regressions: `panels::doc_info::tests::test_doc_info_counts_entire_document`, `test_doc_info_selection_only_toggles_and_filters_counts`, `test_doc_info_selection_only_keeps_selected_artboard`, `test_doc_info_panel_menu_toggles_state`. Scores and estimates unchanged. |
@@ -867,11 +868,11 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   `#engine` script directive (#1183 is open). Scripts have `app`, the open documents, new documents, each document's
   selection, its page items, layers, groups, compound paths and artboards, its text frames with their text ranges and
   character and paragraph attributes, their links to each other and the stories they form, its character and
-  paragraph styles, the installed fonts, each document's variables, data sets and variable libraries, and its
-  linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem` and `RasterItem`).
+  paragraph styles, the installed fonts, and each document's variables, data sets and variable libraries.
   `Document.pathItems` makes paths and reads and changes their points, colors, stroke options and transforms.
-  Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile` and `app.open`, read a
-  document's `fullName`, `path` and `saved`, and close it with `Document.close`.
+  Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile`,
+  `Document.exportForScreens` and `app.open`, read a document's `fullName`, `path` and `saved`, and close it with
+  `Document.close`.
   Scripts also have each document's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
   and `RasterItem`), and trace them with `trace()`, which gives the Image Trace object as a `PluginItem` with its
   `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for are still missing.
@@ -1013,9 +1014,13 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G18 Generative AI features
 
+- **Done:** Concept to Vector in part: Window › Concept to Vector makes 1 to 5 styles of one selected image
+  side by side and inserts the ticked ones beside it as one undo step (`conceptVector.*`). Providers plug in
+  by id (`crates/engine/src/concept_vector.rs`), and a request to any provider makes up to 8 variations; the
+  only provider is built in and makes five offline Image Trace styles.
 - **Missing:** Text to Vector Graphic, Generative Recolor, Generative Shape Fill (#766), Generative Expand,
-  Concept to Vector, Prompt to Edit, Rewrite Text. Adobe's run on its cloud models; ours would be a pluggable
-  provider.
+  Concept to Vector's prompt-led generation and raster output, Prompt to Edit, Rewrite Text. In the reference
+  app these run on cloud models; ours would be a pluggable provider.
 - **Needs:** an owner decision on models and providers.
 - **Estimate:** 30–60 h after that decision.
 

@@ -116,10 +116,11 @@ pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         panels::set_picked_corners(app, &picked, json!({"kind": kind}));
     }
     let lengths = crate::canvas::general_lengths(app);
+    let target = panels::corner_target(app, &picked.corners);
     let mut edit = None;
     Field::new(tl!("Corner Radius")).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            edit = Some(NumberField::length(tl!("Corner Radius"), Bind::given(picked.radius), lengths).show(ui).edit);
+            edit = Some(NumberField::length(tl!("Corner Radius"), Bind::given(picked.radius), lengths).edit_target(target).show(ui).edit);
             panels::corners_link(app, ui);
         });
     });

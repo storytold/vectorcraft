@@ -14,7 +14,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // The active artboard the app passes, for the steps that act on it.
     let artboard = p.get("artboard").and_then(Value::as_u64);
     // What an error rolls back besides the documents: session-level state a step may change
-    // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group).
+    // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the
+    // Concept to Vector jobs).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
@@ -24,10 +25,12 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let saved = (s.paint.clone(), s.fill_active, s.draw_mode, s.draw_inside, s.clipboard.clone(), s.untitled_counter, s.explicit_undo_group.clone());
     let (clipboard_copied, copies) = (s.clipboard_copied, s.copies);
+    let concept_jobs = s.concept_jobs_snapshot();
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
     let active = s.active;
+    let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
     // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
     let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
@@ -41,11 +44,16 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(results) => {
             s.notify_text_tool("batch.end");
             s.batch_steps = Some(grouped);
+            s.prune_concept_jobs();
             results
         }
         Err(e) => {
             s.swatch_renames = swatch_renames;
             roll_back(s, start, &stash);
+            if let Some(mut trail) = style_trail {
+                trail.resources_scanned = s.script_style_trail.resources_scanned;
+                s.script_style_trail = trail;
+            }
             // The documents the steps opened are closed again: plug-ins are not told of them.
             s.forget_plugin_opens_since(opens);
             s.notify_text_tool("batch.rollBack");
@@ -54,6 +62,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies) = (clipboard_copied, copies);
             s.pending_paint = None;
+            s.restore_concept_jobs(concept_jobs);
             return Err(e);
         }
     };

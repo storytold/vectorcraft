@@ -189,6 +189,15 @@ pub(crate) use export_for_screens::{
 };
 pub(crate) use new_document::preset_name;
 pub use new_document::{create_without_dialog as new_document_without_dialog, open as open_new_document};
+
+/// The words the window's shell shows its dialogs under: the rows of the open dialogs whose framework words VectorCraft
+/// changes for now (`print::title_words`, `new_document::name_words`), or `None` when no such dialog is open.
+pub(crate) fn shell_words(app: &crate::VectorcraftApp) -> Option<craft::ui::runtime::env::WordRows> {
+    [print::title_words(app), new_document::name_words(app)]
+        .into_iter()
+        .flatten()
+        .reduce(|rows, more| more.iter().fold(rows, |rows, (word, text)| rows.row(word, text)))
+}
 pub use png_options::open as open_raster_options;
 pub use save_pdf::{open as open_save_pdf, open_preset as open_pdf_preset};
 pub use tools::open_tool_dialog;

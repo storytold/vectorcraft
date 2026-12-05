@@ -377,6 +377,11 @@ impl DocSettings {
     /// `artboardLayout: {layout?, columns?, rows?, spacing?, rightToLeft?}` or just a layout id.
     fn layout_params(&mut self, l: &Value, cmd: &str, replaying: bool) -> Result<()> {
         let bad_layout = || bad(cmd, "artboardLayout.layout must be gridByRow, gridByColumn, row or column");
+        // The columns that rows give the artboards as they are now, which a layout that replaces the
+        // rows without its own `columns` keeps.
+        if self.grid_rows().is_some() {
+            self.columns = u32::try_from(self.grid_columns()).unwrap_or(u32::MAX);
+        }
         if let Some(id) = l.as_str() {
             self.layout = ArtboardLayout::parse(id).ok_or_else(bad_layout)?;
             if self.layout != ArtboardLayout::GridByColumn {
@@ -896,7 +901,7 @@ fn preset_param(s: &Session, p: &Value, cmd: &str) -> Result<DocSettings> {
 
 impl Session {
     /// New Document's starting settings: Letter in Preferences ▸ Units ▸ General.
-    fn default_settings(&self) -> DocSettings {
+    pub(crate) fn default_settings(&self) -> DocSettings {
         DocSettings { units: self.default_units(), ..DocSettings::default() }
     }
 }
