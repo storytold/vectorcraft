@@ -785,6 +785,25 @@ fn fonts_the_platform_lists_outside_the_font_folders_are_cataloged() {
     assert_eq!(dirs.iter().filter(|d| **d == file).count(), 1, "{dirs:?}");
 }
 
+/// With a complete platform lister the catalog does not compare the fonts the Windows registry
+/// lists, so the database does: a font registered from a folder no scan has read is a change, and
+/// the scan that follows notes it.
+#[test]
+fn a_font_registered_since_the_scan_is_a_change_with_a_complete_lister() {
+    use crate::fontdb::REGISTERED_IN_TESTS;
+    REGISTERED_IN_TESTS.set(Some(Vec::new()));
+    let db = FontDb::for_complete_lister_scan_test();
+    assert!(!db.installed_fonts_changed(), "nothing to compare with before the first scan");
+    db.load_system_fonts();
+    assert!(!db.installed_fonts_changed());
+    let registered = std::env::temp_dir().join(format!("vc-sysfonts-{}-registered", std::process::id())).join("Registered.ttf");
+    REGISTERED_IN_TESTS.set(Some(vec![registered]));
+    assert!(db.installed_fonts_changed(), "a font registered since the scan");
+    db.load_system_fonts();
+    assert!(!db.installed_fonts_changed(), "the scan noted the registered font");
+    REGISTERED_IN_TESTS.set(None);
+}
+
 #[test]
 fn a_resource_fork_gives_up_its_font_files() {
     let (regular, bold) = (renamed("SourceSans3-Regular.ttf"), renamed("SourceSans3-Bold.ttf"));

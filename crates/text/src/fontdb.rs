@@ -51,7 +51,7 @@ pub use dirs::{
     set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
 };
 #[cfg(test)]
-pub(crate) use dirs::{sfnt_of, uses_font_service};
+pub(crate) use dirs::{REGISTERED_IN_TESTS, sfnt_of, uses_font_service};
 use face::Instances;
 pub(crate) use face::PathAlignHeights;
 pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};
@@ -103,6 +103,9 @@ pub struct FontDb {
     /// never depends on what ran before them. The bundled faces join it on the first call of
     /// [`FontDb::catalog`], so its faces are read through that call.
     catalog: Arc<Catalog>,
+    /// The registry's fonts as the catalog's last scan saw them, when the catalog does not compare
+    /// them itself ([`FontDb::installed_fonts_changed`]).
+    registered: Option<Arc<dirs::RegisteredFonts>>,
     /// The bundled faces were added to [`Self::catalog`].
     bundled_cataloged: std::sync::Once,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
