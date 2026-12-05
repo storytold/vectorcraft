@@ -997,6 +997,10 @@ pub struct UiState {
     /// The Text Import Options confirmed last (`file.place`'s `text` options; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub text_import: Value,
+    /// The text files File › Open opened while Text Import Options was already open, each asked
+    /// about once it closes, the next one first.
+    #[serde(skip)]
+    pub(crate) text_opens: Vec<crate::dialogs::text_import::TextOpen>,
     /// The documents (uids) whose Missing Fonts dialog waits until no dialog is open, the next one to
     /// show first.
     #[serde(skip)]
@@ -1635,6 +1639,7 @@ impl Default for UiState {
             place_link: true,
             place_import_options: true,
             text_import: Value::Null,
+            text_opens: vec![],
             pending_fonts: vec![],
             stopped_plugin: None,
             proof_setup: None,
