@@ -821,6 +821,14 @@ pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, 
     read_for_open_asking(name, bytes, path, p, update_links, low_res_proxy_eps, false)
 }
 
+/// A text, RTF or Word file as a new document of its text, decoded with the `text` options of
+/// `document.open`'s params `p` ([`crate::cmd::place::text_document`]); any other file as
+/// [`load_with`] reads it with `opts`.
+fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Result<Loaded> {
+    let Some((doc, format, warnings)) = crate::cmd::place::text_document(name, bytes, p)? else { return load_with(name, bytes, opts) };
+    Ok(Loaded { doc, format, warnings, restored: false, converted: false, preview_only: false, editing_data: false, native_pdf_compatible: None })
+}
+
 /// [`read_for_open`]; with `ask` (the desktop app's File › Open), a document whose profile
 /// question ([`ReadFile::question`]) Edit › Color Settings asks, and that `p` gives no
 /// `profileChoice` for, stops after it is decoded: the app asks, and [`ReadFile::answer`] (or
@@ -843,7 +851,7 @@ pub fn read_for_open_asking(
             Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.
-            None => (load_with(name, bytes, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
+            None => (text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
         }
     };
     let mut file = ReadFile {
