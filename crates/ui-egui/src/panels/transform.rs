@@ -7,15 +7,17 @@
 use std::ops::RangeInclusive;
 
 use craft::behavior::IconId;
-use craft::behavior::Mixed;
 use craft::behavior::geometry::BoxState;
+use craft::behavior::{EditEvent, Mixed};
 use craft::draw::ui::transform::{
     FieldArrangement, SizeUnit, TransformField, TransformFields, TransformFieldsOutput, TransformGroups, TransformRow, TransformSource,
 };
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, GlyphLabel, LabelKind, LabelPress, Props, Show, ShowContainer, SideLabel, Sizing};
+use craft::ui::contract::{
+    Bind, EditResponse, Entry, GlyphLabel, LabelKind, LabelPress, Politeness, Props, Show, ShowContainer, SideLabel, Sizing, announce,
+};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
@@ -71,13 +73,60 @@ pub struct TransformUi {
     closed_by_press: bool,
     /// The point a field's running gesture turns or shears about ([`gesture_origin`]).
     gesture_origin: Value,
+    /// The selection's edit target when a field's running gesture began ([`selection_target`]).
+    gesture_target: egui::IdSalt,
+    /// The selection key left by the panel's last preview, with the document and interaction that preview ran in.
+    preview_selection: Option<(egui::IdSalt, PreviewTarget)>,
+    /// The edit target and owning interaction of the panel's running preview ([`show_for_target`]).
+    preview_target: Option<PreviewTarget>,
+    /// The selection the panel's last finished command left, until another selection replaces it ([`show_for_target`]).
+    own_target: Option<egui::IdSalt>,
     /// The artboards' rectangles when a field's running gesture began ([`live_artboard`]).
     gesture_boards: Vec<Rect>,
 }
 
+/// The target a Transform preview edits and the document interaction it belongs to.
+#[derive(Clone, Copy, Debug)]
+struct PreviewTarget {
+    target: egui::IdSalt,
+    document: u64,
+    interaction: u64,
+}
+
+impl PreviewTarget {
+    /// Whether the active document's open interaction is the one this preview started.
+    fn owns_interaction(self, app: &VectorcraftApp) -> bool {
+        app.session.active().is_some_and(|st| st.uid == self.document && st.interaction.as_ref().is_some_and(|it| it.id == self.interaction))
+    }
+
+    /// `target` with the active document's open interaction; `None` when no interaction is open.
+    fn open(app: &VectorcraftApp, target: egui::IdSalt) -> Option<Self> {
+        let st = app.session.active()?;
+        Some(Self { target, document: st.uid, interaction: st.interaction.as_ref()?.id })
+    }
+
+    /// The preview a running gesture leaves for `target`; `None` once the gesture is released or canceled.
+    fn running(app: &VectorcraftApp, target: egui::IdSalt, live: Live) -> Option<Self> {
+        if live != Live::Dragging {
+            return None;
+        }
+        Self::open(app, target)
+    }
+}
+
 impl Default for TransformUi {
     fn default() -> Self {
-        TransformUi { reference_point: 4, popover: false, closed_by_press: false, gesture_origin: Value::Null, gesture_boards: Vec::new() }
+        TransformUi {
+            reference_point: 4,
+            popover: false,
+            closed_by_press: false,
+            gesture_origin: Value::Null,
+            gesture_target: egui::IdSalt::new(()),
+            preview_selection: None,
+            preview_target: None,
+            own_target: None,
+            gesture_boards: Vec::new(),
+        }
     }
 }
 
@@ -224,9 +273,19 @@ fn try_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value)
 /// again with its Enter's modifiers (Alt: to a copy), and a relative transform (a shear, a pattern-only move) applies
 /// once. An error shows in the status bar.
 fn live_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value, live: Live) {
+    let target = selection_target(app);
     let params = with_pattern_switches(app, params);
     let label = vectorcraft_engine::find_command(cmd).map_or(cmd, |spec| spec.label);
     super::live_run(app, label, cmd, params, live);
+    let key = selection_key(app);
+    let preview_target = PreviewTarget::running(app, target, live);
+    let preview_selection = PreviewTarget::open(app, target).map(|preview| (key, preview));
+    let panel = &mut app.ui.transform_panel;
+    panel.preview_selection = preview_selection;
+    panel.preview_target = preview_target;
+    if live == Live::Released {
+        panel.own_target = Some(key);
+    }
 }
 
 /// `params` with the `objects` and `patterns` switches [`try_transform`] adds.
@@ -272,7 +331,7 @@ pub fn set_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [
 /// [`set_artboard`] for a value of a field's gesture in its phase `live`: each value previews from the artboards as the
 /// gesture began, and the release keeps the last as one undo step, so Cmd+Enter keeps the proportions the artboard had
 /// before the typed value previewed.
-fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Option<f64>; 4], link: bool, live: Live) {
+fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Option<f64>; 4], link: bool, live: Live, target: egui::IdSalt) {
     if !app.session.in_interaction() {
         app.ui.transform_panel.gesture_boards = app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.rect).collect()).unwrap_or_default();
     }
@@ -281,6 +340,8 @@ fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Opt
         const CMD: &str = "artboard.setProps";
         let label = vectorcraft_engine::find_command(CMD).map_or(CMD, |spec| spec.label);
         super::live_run(app, label, CMD, p, live);
+        app.ui.transform_panel.preview_selection = PreviewTarget::open(app, target).map(|preview| (selection_key(app), preview));
+        app.ui.transform_panel.preview_target = PreviewTarget::running(app, target, live);
     }
 }
 
@@ -335,6 +396,52 @@ fn fields<'a>(app: &VectorcraftApp, state: Option<BoxState>, start: Rect, groups
     if bar { fields.bar() } else { fields.arrangement(FieldArrangement::PositionFirst) }
 }
 
+/// Shows `fields` for the edit target `target`. When the target changes by anything but the panel's own command, the
+/// fields are shown under an ID they have not had before: a value typed and not yet entered is dropped with the field's
+/// focus, and a preview that value left running is committed to what it was typed for. When one of the fields had the
+/// keyboard focus, the change is announced.
+///
+/// This stands in for `TransformFields::edit_target` (storytold/craft-libs#5680) and is removed when the craft-libs pin
+/// includes it.
+fn show_for_target(app: &mut VectorcraftApp, ui: &mut Ui, fields: TransformFields<'_>, target: egui::IdSalt) -> TransformFieldsOutput {
+    let memory = ui.scope_id().with("transform-fields-target");
+    let focus_memory = ui.scope_id().with("transform-fields-focus");
+    let (last, scope) = ui.data(|d| d.get_temp::<(egui::IdSalt, u64)>(memory)).unwrap_or((target, 0));
+    // The field that had the focus at the end of the last pass, and still has it.
+    let focused_field = ui.data(|d| d.get_temp::<Option<egui::Id>>(focus_memory)).flatten();
+    let had_focus = focused_field.is_some() && ui.ctx().memory(|m| m.focused()) == focused_field;
+    if let Some(preview) = app.ui.transform_panel.preview_target {
+        // A stale target cannot settle an interaction that replaced the Transform preview.
+        if !preview.owns_interaction(app) {
+            app.ui.transform_panel.preview_target = None;
+        } else if preview.target != target && app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
+            if let Err(e) = app.session.commit_interaction() {
+                app.ui.status = e.to_string();
+            }
+            app.sync_views();
+            app.ui.transform_panel.preview_target = None;
+        }
+    }
+    let reset = last != target && app.ui.transform_panel.own_target != Some(target);
+    let scope = if reset {
+        app.ui.transform_panel.own_target = None;
+        if had_focus {
+            announce(ui.ctx(), tl!("The position and size fields were reset"), Politeness::Polite);
+        }
+        scope.wrapping_add(1)
+    } else {
+        scope
+    };
+    ui.data_mut(|d| d.insert_temp(memory, (target, scope)));
+    let out = ui.push_id(scope, |ui| fields.show(ui)).inner;
+    // Only a field drawn in this pass counts: after a reset, egui still reports the focus of a field no longer shown.
+    let ctx = ui.ctx().clone();
+    let drawn = |id: egui::Id| ctx.viewport(|vp| vp.this_pass.widgets.get(id).map(|w| w.rect));
+    let focused = ctx.memory(|m| m.focused()).filter(|&id| drawn(id).is_some_and(|rect| out.response.rect.contains_rect(rect)));
+    ui.data_mut(|d| d.insert_temp(focus_memory, focused));
+    out
+}
+
 /// The width and height of the box a row reports, along its own sides.
 fn sides(row: &TransformRow) -> (f64, f64) {
     let q = row.state.quad;
@@ -348,12 +455,26 @@ fn pick_reference(app: &mut VectorcraftApp, row: &TransformRow) {
     }
 }
 
-/// Applies what the fields reported along `path`, one undo step per gesture: `run` gets each edit with the field it came
+/// Applies a Transform preview event, settling a canceled gesture only while its interaction is still active.
+fn apply_preview_event<V: Clone>(app: &mut VectorcraftApp, event: &EditEvent<V>, apply: &mut impl FnMut(&mut VectorcraftApp, &V, Live)) {
+    if matches!(event, EditEvent::Cancel { .. }) && !app.ui.transform_panel.preview_target.is_some_and(|preview| preview.owns_interaction(app)) {
+        return;
+    }
+    apply_event(app, event, &EditPath::Preview, apply);
+}
+
+/// Applies the angle field's events in order, checking preview ownership before a cancellation.
+fn apply_preview_edits<V: Clone>(app: &mut VectorcraftApp, response: &EditResponse<V>, mut apply: impl FnMut(&mut VectorcraftApp, &V, Live)) {
+    for event in response.events.iter() {
+        apply_preview_event(app, event, &mut apply);
+    }
+}
+
+/// Applies what the fields reported as previews, one undo step per gesture: `run` gets each edit with the field it came
 /// from, how it was made and its phase. A changed link is saved first.
 fn apply_fields(
     app: &mut VectorcraftApp,
     out: &TransformFieldsOutput,
-    path: EditPath,
     mut run: impl FnMut(&mut VectorcraftApp, TransformSource, &TransformRow, Intent, Live),
 ) {
     if let Some(on) = out.linked {
@@ -368,7 +489,7 @@ fn apply_fields(
             proportional: linked || entered.is_some_and(|(field, mods)| mods.cmd && matches!(field, TransformField::W | TransformField::H)),
             copy: entered.is_some_and(|(_, mods)| mods.alt) && no_anchors,
         };
-        apply_event(app, event, &path, &mut |app, row, live| run(app, source, row, intent, live));
+        apply_preview_event(app, event, &mut |app, row, live| run(app, source, row, intent, live));
     }
 }
 
@@ -400,8 +521,9 @@ pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: Trans
     let bx = app.selection_box();
     let state = bx.as_ref().map(|b| box_state(app, b));
     let start = bx.map_or(Rect::ZERO, |b| b.rect);
-    let out = fields(app, state, start, groups, false).show(ui);
-    apply_fields(app, &out, EditPath::Preview, set_object_bounds);
+    let target = selection_target(app);
+    let out = show_for_target(app, ui, fields(app, state, start, groups, false), target);
+    apply_fields(app, &out, set_object_bounds);
 }
 
 /// The Control bar's form of the selection's fields; `None` with nothing selected. The output's `submitted` carries
@@ -409,8 +531,9 @@ pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: Trans
 pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui) -> Option<TransformFieldsOutput> {
     let bx = app.selection_box()?;
     let state = box_state(app, &bx);
-    let out = fields(app, Some(state), bx.rect, panel_groups(), true).caption_press(LabelPress::Link).show(ui);
-    apply_fields(app, &out, EditPath::Preview, set_object_bounds);
+    let target = selection_target(app);
+    let out = show_for_target(app, ui, fields(app, Some(state), bx.rect, panel_groups(), true).caption_press(LabelPress::Link), target);
+    apply_fields(app, &out, set_object_bounds);
     // A click on a caption opens the Transform popover as the Transform link does, or closes it.
     if out.link.is_some() {
         let panel = &mut app.ui.transform_panel;
@@ -419,8 +542,37 @@ pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui) -> Option
     Some(out)
 }
 
+/// The selection the X, Y, W, H, Rotate and Shear fields read and transform: the document, how many times File › Revert
+/// replaced its content and Undo or Redo restored it (an object made after an Undo can take a removed object's node
+/// ID), the selected objects, direct-selected anchors and the object picked in a symbol instance, and the selected ruler
+/// guides with their axes, which move with them.
+fn selection_key(app: &VectorcraftApp) -> egui::IdSalt {
+    let target = app.session.active().map(|st| {
+        let sel = &st.selection;
+        let guides: Vec<_> = sel.guides.iter().map(|i| (*i, st.doc.ruler_guide(*i).map(|g| g.vertical))).collect();
+        let part = sel.symbol_part.as_ref().map(|p| (p.instance, &p.path));
+        (st.uid, st.reverts, st.history_restores, &sel.objects, &sel.anchors, part, guides)
+    });
+    egui::IdSalt::new(target)
+}
+
+/// The edit target of the X, Y, W, H, Rotate and Shear fields: a field drops a value typed and not yet entered when it
+/// changes, even where the new selection shows the same value. While the interaction of the panel's last preview is
+/// open and the selection is the one that preview left, it stays the target the gesture began with, since a preview
+/// that turns a selected ruler guide into a path changes the selection; any other selection change, or another
+/// interaction, replaces it.
+fn selection_target(app: &mut VectorcraftApp) -> egui::IdSalt {
+    let target = selection_key(app);
+    let kept = app.ui.transform_panel.preview_selection.is_some_and(|(key, preview)| key == target && preview.owns_interaction(app));
+    if !kept {
+        app.ui.transform_panel.gesture_target = target;
+    }
+    app.ui.transform_panel.gesture_target
+}
+
 /// A field of an angle: its icon in place of its label, which scrubs it, the value in degrees and the presets on a
-/// ladder of stops.
+/// ladder of stops. `target` is what the field edits ([`selection_target`]), `None` while nothing is selected, which
+/// disables the field; a value typed and not yet entered is dropped when it changes.
 fn angle_field(
     ui: &mut Ui,
     label: &'static str,
@@ -428,15 +580,15 @@ fn angle_field(
     shown: f64,
     range: RangeInclusive<f64>,
     presets: &[f64],
-    enabled: bool,
+    target: Option<egui::IdSalt>,
 ) -> Option<NumberOutput> {
     let entries: Vec<Entry<NumberPick>> = presets.iter().map(|v| Entry::new(NumberPick::Number(*v), format!("{v}°"))).collect();
     Field::new(label)
         .sizing(Sizing::Content)
         .side(SideLabel::new().kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new(icon)))).tooltip(label).scrub(true))
-        .enabled(enabled)
+        .enabled(target.is_some())
         .show(ui, |ui, _| {
-            let field = NumberField::new(label, Bind::given(Some(shown))).unit("°").commit_decimals(2).range(range.clone());
+            let field = NumberField::new(label, Bind::given(Some(shown))).unit("°").commit_decimals(2).range(range.clone()).edit_target(target);
             // No presets: the plain field production's Properties panel shows.
             if presets.is_empty() {
                 field.show(ui)
@@ -452,9 +604,10 @@ fn angle_field(
 pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64]) {
     let bx = app.selection_box();
     let angle = bx.as_ref().map_or(0.0, |b| b.angle);
-    let Some(out) = angle_field(ui, tl!("Rotate"), "rotate-ccw", angle, -360.0..=f64::INFINITY, presets, bx.is_some()) else { return };
+    let target = bx.is_some().then(|| selection_target(app));
+    let Some(out) = angle_field(ui, tl!("Rotate"), "rotate-ccw", angle, -360.0..=f64::INFINITY, presets, target) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
-    apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
+    apply_preview_edits(app, &out.edit, |app, v, live| {
         // The angle shown is the preview's while the gesture runs: its release keeps it.
         if let Some(a) = *v
             && (a != angle || app.session.in_interaction())
@@ -469,10 +622,10 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
 /// so `object.shear` checks every value: it refuses ±90°, ±270° and a value outside -359° to 359°, and the status bar
 /// shows its error.
 fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let has = app.selection_box().is_some();
-    let Some(out) = angle_field(ui, tl!("Shear"), "dc-shear", 0.0, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, has) else { return };
+    let target = app.selection_box().is_some().then(|| selection_target(app));
+    let Some(out) = angle_field(ui, tl!("Shear"), "dc-shear", 0.0, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, target) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
-    apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
+    apply_preview_edits(app, &out.edit, |app, v, live| {
         if let Some(a) = *v
             && a != 0.0
         {
@@ -487,8 +640,16 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
     let refi = app.ui.transform_panel.reference_point;
     let mut state = BoxState::from_rect(r);
     state.pivot = vectorcraft_geom::reference_point(r, refi);
-    let out = fields(app, Some(state), r, panel_groups(), bar).show(ui);
-    apply_fields(app, &out, EditPath::Preview, |app, source, row, intent, live| {
+    // The artboards a value goes to, by index and id: artboard `index`, and for W and H the other selected artboards it
+    // resizes. A value typed for one set is dropped when another artboard becomes active or the selection changes.
+    let target = app.session.active().map(|st| {
+        let ids: Vec<Option<u32>> =
+            crate::panels::artboards::resized_with(app, index).into_iter().map(|i| st.doc.artboards.get(i).map(|a| a.id)).collect();
+        (st.uid, st.reverts, index, ids)
+    });
+    let target = egui::IdSalt::new(target);
+    let out = show_for_target(app, ui, fields(app, Some(state), r, panel_groups(), bar), target);
+    apply_fields(app, &out, |app, source, row, intent, live| {
         let (w, h) = sides(row);
         let p = row.state.pivot;
         let xywh = match source {
@@ -499,7 +660,7 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
             TransformSource::Field(TransformField::H) => [None, None, None, Some(h)],
             _ => return,
         };
-        live_artboard(app, index, refi, xywh, intent.proportional, live);
+        live_artboard(app, index, refi, xywh, intent.proportional, live, target);
     });
     out
 }
@@ -530,14 +691,23 @@ pub(crate) fn selected_guides(app: &VectorcraftApp) -> Option<(Option<f64>, Opti
 }
 
 /// The selected ruler guides' view of the panel (#1597), also the Properties panel's Transform
-/// section for them: X moves the vertical ones and Y the horizontal ones, together.
+/// section for them: X moves the vertical ones and Y the horizontal ones, together. Each field drops a value typed and
+/// not yet entered when the document, its File › Revert or Undo and Redo restore counts, or the selected guides on
+/// that field's axis change.
 pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Option<f64>, Option<f64>)) {
     let lengths = general_lengths(app);
     let origin = app.ruler_origin();
-    for (label, pos, zero, by, vertical) in [("X", x, origin.x, "dx", true), ("Y", y, origin.y, "dy", false)] {
+    let targets = [true, false].map(|vertical| {
+        egui::IdSalt::new(app.session.active().map(|st| {
+            let guides: Vec<_> =
+                st.selection.guides.iter().copied().filter(|i| st.doc.ruler_guide(*i).is_some_and(|g| g.vertical == vertical)).collect();
+            (st.uid, st.reverts, st.history_restores, guides)
+        }))
+    });
+    for ((label, pos, zero, by, vertical), target) in [("X", x, origin.x, "dx", true), ("Y", y, origin.y, "dy", false)].into_iter().zip(targets) {
         let edit = Field::new(tl!(label))
             .enabled(pos.is_some())
-            .show(ui, |ui, _| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).show(ui).edit)
+            .show(ui, |ui, _| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).edit_target(target).show(ui).edit)
             .inner;
         let Some(edit) = edit else { continue };
         apply_edits(app, &edit, EditPath::Scope, |app, v, _| {

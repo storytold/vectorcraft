@@ -3,6 +3,8 @@ use super::{Affine, Arc, Document, NodeId, Selection, Value};
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// Identifies this interaction across previews, including when it is held aside for another command.
+    pub id: u64,
     pub label: String,
     /// The built-in effect the last preview applied or edited ([`crate::Session::edit_effect`]):
     /// the step the interaction records keeps it when `label` is the effect's name.
