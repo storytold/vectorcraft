@@ -436,6 +436,12 @@ pub fn ascii_digits(text: &str) -> Option<Cow<'_, str>> {
     craft_i18n::ascii_digits(text, |c| matches!(c, '.' | ',')).ok()
 }
 
+/// [`ascii_digits`] for text that holds a single number, exponent and unit included: every digit
+/// must come from one set, so `१e२` is `1e2` and `१e2` is `None`.
+pub fn ascii_digits_one_number(text: &str) -> Option<Cow<'_, str>> {
+    craft_i18n::ascii_digits(text, |_| true).ok()
+}
+
 /// Does the operand contain a thousands comma? Check both parts of a compact pica value and
 /// read a percentage's number without its percent sign.
 fn thousands_operand(operand: &str) -> bool {
