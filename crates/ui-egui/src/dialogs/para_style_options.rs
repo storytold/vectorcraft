@@ -28,6 +28,7 @@ use vectorcraft_engine::cmd::textstyles::NORMAL_PARA;
 use super::char_style_options::{
     Refusals, Values, canonical_map, general_rows, pump_in_opening_document, rows, select, style_dialog, text, to_fields, tri_state, value_of,
 };
+use super::host::preview_canvas;
 use crate::VectorcraftApp;
 
 pub const KIND: &str = "paraStyleOptions";
@@ -809,13 +810,19 @@ pub(crate) fn tabs(fields: &DialogFields, opening: &Opening) -> Vec<PropertiesTa
         .collect()
 }
 
-/// The dialog of style `name` over `opening`, which `title` heads, kept open by a held OK.
-pub(crate) fn hosted(key: &'static str, title: &'static str, opening: &Arc<Opening>, name: &str) -> HostedPropertiesDialog {
+/// The dialog of style `name` over `opening`, which `title` heads, kept open by a held OK. A dialog that previews on
+/// the document passes its `canvas` (from [`preview_canvas`]): the modal layer leaves it undimmed, and the wheel still
+/// moves its view.
+pub(crate) fn hosted(key: &'static str, title: &'static str, opening: &Arc<Opening>, name: &str, canvas: Option<egui::Id>) -> HostedPropertiesDialog {
     let rows_of = Arc::clone(opening);
     HostedPropertiesDialog::new(key, opening.fields(name), move |values| {
         let now = values.value().cloned().unwrap_or_else(DialogFields::new);
-        craft::ui::patterns::form_dialogs::PropertiesDialog::new(key, title, tabs(&now, &rows_of), values)
-            .tab_layout(craft::ui::patterns::form_dialogs::TabLayout::List)
+        let dialog = craft::ui::patterns::form_dialogs::PropertiesDialog::new(key, title, tabs(&now, &rows_of), values)
+            .tab_layout(craft::ui::patterns::form_dialogs::TabLayout::List);
+        match canvas {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        }
     })
     .held_ok()
 }
@@ -844,6 +851,7 @@ style_dialog!(ParaStyleOptions, KIND);
 pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
     crate::panels::character::end_typing(app);
     let unit = app.session.general_unit();
+    let canvas = preview_canvas(app);
     let state = app.session.active().ok_or("no document open")?;
     let (document, doc) = ((state.uid, state.reverts), &state.doc);
     // [Normal Paragraph Style] has no definition until it is first redefined: it sets nothing.
@@ -853,7 +861,7 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
         None => return Err(format!("no style `{name}`")),
     };
     let opening = Arc::new(Opening::new(name, attrs, unit, vertical_text(app)));
-    let dialog = ParaStyleOptions { inner: hosted(KIND, tl!("Paragraph Style Options"), &opening, name).previews(), opening, document };
+    let dialog = ParaStyleOptions { inner: hosted(KIND, tl!("Paragraph Style Options"), &opening, name, canvas).previews(), opening, document };
     app.dialogs().ok_or("no window")?.with(|host| host.open(dialog));
     Ok(json!({"dialog": KIND}))
 }

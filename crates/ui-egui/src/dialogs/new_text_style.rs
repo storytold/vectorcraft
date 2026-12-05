@@ -65,11 +65,11 @@ pub fn open(app: &mut VectorcraftApp, para: bool, target: Value) -> Result<Value
     target["attrs"] = Value::Object(attrs.clone());
     let (opening, inner) = if para {
         let opening = Arc::new(para_style_options::Opening::new("", attrs, app.session.general_unit(), para_style_options::vertical_text(app)));
-        let inner = para_style_options::hosted(KIND, tl!("New Paragraph Style"), &opening, &name);
+        let inner = para_style_options::hosted(KIND, tl!("New Paragraph Style"), &opening, &name, None);
         (Opening::Para(opening), inner)
     } else {
         let opening = Arc::new(char_style_options::Opening::new("", attrs, &doc.setup, char_style_options::swatch_choices(doc)));
-        let inner = char_style_options::hosted(KIND, tl!("New Character Style"), &opening, &name);
+        let inner = char_style_options::hosted(KIND, tl!("New Character Style"), &opening, &name, None);
         (Opening::Char(opening), inner)
     };
     app.dialogs().ok_or("no window")?.with(|host| host.open(NewTextStyle { inner, opening, para, document, target }));
