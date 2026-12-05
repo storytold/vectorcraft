@@ -147,8 +147,10 @@ const KEYS: [&str; 4] = ["controlPort", "readRoot", "writeRoot", "whenAppClosed"
 /// `prefs.agents`: the agent settings of Preferences › AI Integrations, the link's status and the
 /// launcher's switch. `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` changes and saves those
 /// settings first. Agents can't change them: their requests run confined to the agent folders, and
-/// widening those is the person's choice.
+/// widening those is the person's choice. A control client started without automation roots can't
+/// change them either.
 pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let automated = app.automation_is_acting() || file_access::current().is_some();
     let Some(agents) = app.agents.as_mut() else {
         return Err("agents can't use this window: it keeps no preferences (VECTORCRAFT_NO_PREFS), or it is a nightly".into());
     };
@@ -157,7 +159,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
         if let Some(unknown) = given.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return Err(format!("unknown agent setting `{unknown}` ({})", KEYS.join(", ")));
         }
-        if file_access::current().is_some() {
+        if automated {
             return Err("agents can't change the agent settings: the person sets them in Preferences › AI Integrations".into());
         }
         let mut next = serde_json::to_value(agents.settings()).map_err(|e| e.to_string())?;

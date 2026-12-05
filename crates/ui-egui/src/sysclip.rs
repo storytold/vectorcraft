@@ -1,8 +1,8 @@
 //! The system clipboard's formats: Copy and Cut publish every flavour the engine makes
 //! ([`Session::clipboard_flavours`](vectorcraft_engine::Session::clipboard_flavours): text, SVG,
 //! PDF, PNG), and a Paste first turns what another app copied (SVG, PDF, EPS, an EMF, text, a bitmap,
-//! or a copied file that is one of them) into the internal clipboard with the `clipboard.import*`
-//! commands. Both go through [`VectorcraftApp::clipboard`]. Where the host can read its clipboard only
+//! or a copied file that is one of them or a DXF, DWG or HP-GL file) into the internal clipboard
+//! with the `clipboard.import*` commands. Both go through [`VectorcraftApp::clipboard`]. Where the host can read its clipboard only
 //! inside a paste event (the web) Copy publishes SVG text and Paste takes SVG text, and the pictures
 //! and files the host reads from a paste itself ([`VectorcraftApp::paste_from_host`]).
 
@@ -15,7 +15,8 @@ use std::sync::mpsc::channel;
 use craft::platform::clipboard::{Clipboard, Flavor, RGBA8, Written};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::clipboard::{
-    AI, BITMAP, EMF, EPS, Flavour, ImageRead, PASTE_ORDER, PDF, PNG, SVG, TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
+    AI, BITMAP, DWG, DXF, EMF, EPS, Flavour, HPGL, ImageRead, PASTE_ORDER, PDF, PNG, SVG, TEXT, looks_like_svg, names_a_picture, read_image,
+    read_pixels,
 };
 
 use crate::VectorcraftApp;
@@ -45,7 +46,7 @@ pub(crate) fn engine_flavour(f: Flavor) -> Option<Flavour> {
     if f.mime == RGBA8 {
         return rgba8_png(&f.data);
     }
-    let own = [TEXT, SVG, PDF, EPS, EMF, AI, PNG].into_iter().find(|m| *m == f.mime);
+    let own = [TEXT, SVG, PDF, EPS, EMF, AI, DXF, DWG, HPGL, PNG].into_iter().find(|m| *m == f.mime);
     let mime = own.or(match f.mime {
         Cow::Borrowed(m) if m.starts_with("image/") => Some(m),
         _ => None,
@@ -230,7 +231,7 @@ pub(crate) fn show_copy_notes(app: &mut VectorcraftApp, cut: bool, notes: Vec<St
 
 /// Does a flavour of type `mime` load with `clipboard.importImage` ([`import_command`])?
 pub(crate) fn imports_as_image(mime: &str) -> bool {
-    ![TEXT, SVG, PDF, AI, EPS, EMF].contains(&mime)
+    ![TEXT, SVG, PDF, AI, EPS, EMF, DXF, DWG, HPGL].contains(&mime)
 }
 
 /// The command (and its params) that loads `f` into the internal clipboard, centred on `center`.
@@ -250,6 +251,9 @@ pub(crate) fn import_command(f: &Flavour, center: Option<[f64; 2]>) -> (&'static
         AI => ("clipboard.importPdf", json!({ "dataBase64": b64(), "editingData": true, "center": center })),
         EPS => ("clipboard.importEps", json!({ "dataBase64": b64(), "center": center })),
         EMF => ("clipboard.importEmf", json!({ "dataBase64": b64(), "center": center })),
+        DXF => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dxf", "center": center })),
+        DWG => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dwg", "center": center })),
+        HPGL => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "hpgl", "center": center })),
         mime => ("clipboard.importImage", json!({ "dataBase64": b64(), "mime": mime, "center": center })),
     }
 }

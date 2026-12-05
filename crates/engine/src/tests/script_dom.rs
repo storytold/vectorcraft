@@ -741,8 +741,9 @@ fn assigning_the_reported_opacity_changes_nothing() {
     let (mut s, a, _) = doc();
     s.execute("object.setProps", &json!({"id": a.0, "opacity": 100.0 / 3.0})).unwrap();
     let (before, steps) = (s.active().unwrap().doc.node(a).unwrap().opacity, undo_steps(&s));
-    let out = log(&mut s, "var i = app.activeDocument.pageItems[1]; vc.log(i.opacity); i.opacity = i.opacity;");
-    assert_eq!(out, vec![json!(33.3333)]);
+    let r = run(&mut s, "var i = app.activeDocument.pageItems[1]; vc.log(i.opacity); i.opacity = i.opacity;").unwrap();
+    assert_eq!(r["log"], json!([33.3333]));
+    assert_eq!(r["slowestCommands"], json!([]), "no command runs for the opacity the item has");
     assert_eq!(s.active().unwrap().doc.node(a).unwrap().opacity, before);
     assert_eq!(undo_steps(&s), steps);
     assert_eq!(s.script_report().unwrap()["slowestCommands"], json!([]), "the assignment runs no command");
@@ -842,8 +843,14 @@ fn a_layer_opacity_close_to_the_current_one_is_set() {
 fn selection_assignment_is_atomic_across_invalid_items() {
     let (mut s, a, b) = doc();
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": true})).unwrap();
-    let e = failure(&mut s, "var p = app.activeDocument.pageItems; app.activeDocument.selection = [p[0], p[1]];");
-    assert!(e.contains("Cannot select PathItem"), "{e}");
+    // The script catches the error and reads the selection before the run ends.
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pageItems, e = '';\
+         try { d.selection = [p[0], p[1]]; } catch (x) { e = String(x); } vc.log(e); vc.log(d.selection.length);",
+    );
+    assert!(out[0].as_str().is_some_and(|e| e.contains("Cannot select PathItem")), "{out:?}");
+    assert_eq!(out[1], json!(0));
     assert!(s.active().unwrap().selection.objects.is_empty());
     // In either order, the refused assignment leaves nothing selected while the script runs.
     let out = log(
@@ -875,6 +882,9 @@ fn selection_assignment_is_atomic_across_invalid_items() {
     );
     assert_eq!(out, vec![json!(true), json!(2), json!(true), json!(1), json!(1)]);
     assert_eq!(s.active().unwrap().selection.objects, vec![a]);
+    // A list with an item repeated thousands of times selects it once.
+    log(&mut s, "var d = app.activeDocument, p = d.pageItems, l = []; for (var i = 0; i < 5000; i++) l.push(p[0], p[1]); d.selection = l;");
+    assert_eq!(s.active().unwrap().selection.objects, vec![b, a]);
     // An item of another document cannot be selected here.
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let e = failure(&mut s, "app.activeDocument.selection = app.documents[1].pageItems[0];");
@@ -1828,7 +1838,7 @@ fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     ] {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
-    assert!(failure(&mut s, "app.activeDocument.swatches = 1;").contains("Document.swatches is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.gradients = 1;").contains("Document.gradients is not available yet"));
     // A deleted item or an earlier run's document is stale first.
     let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
     assert!(e.contains("Stale page item"), "{e}");
@@ -1876,6 +1886,32 @@ fn a_page_item_with_a_large_id_keeps_its_id() {
     let out = log(&mut s, "var i = app.activeDocument.pageItems[0]; i.name = 'big'; vc.log(i.name); i.remove();");
     assert_eq!(out, vec![json!("big")]);
     assert!(s.active().unwrap().doc.node(a).is_none());
+}
+
+/// A path the script makes keeps its id when the id is past 2^53, where the script's numbers round.
+#[test]
+fn a_path_made_with_a_large_id_keeps_its_id() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let big = (1u64 << 53) + 1;
+    s.active_mut().unwrap().change_unsaved(|d| std::sync::Arc::make_mut(d).raise_next_id(big));
+    let out = log(&mut s, "var p = app.activeDocument.pathItems.rectangle(10, 10, 20, 20); p.name = 'big'; vc.log(p.name);");
+    assert_eq!(out, vec![json!("big")]);
+    let d = &s.active().unwrap().doc;
+    assert_eq!(d.node(NodeId(big)).and_then(|n| n.name.clone()).as_deref(), Some("big"));
+}
+
+/// Assigning `undefined` to the selection, as a lookup past the end of a list gives, throws and
+/// leaves the selection as it was; `null` still clears it.
+#[test]
+fn assigning_undefined_to_the_selection_throws() {
+    let (mut s, a, _) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let e = failure(&mut s, "var d = app.activeDocument; d.selection = d.pageItems[99];");
+    assert!(e.contains("TypeError") || e.contains("not undefined"), "{e}");
+    assert_eq!(s.active().unwrap().selection.objects, vec![a]);
+    log(&mut s, "app.activeDocument.selection = null;");
+    assert!(s.active().unwrap().selection.objects.is_empty());
 }
 
 #[test]
@@ -2024,13 +2060,40 @@ fn note_is_the_attributes_note() {
 }
 
 #[test]
+fn add_document_starts_from_the_built_in_preset_when_a_saved_one_has_its_name() {
+    let mut s = Session::new();
+    s.execute("file.newPresets.save", &json!({"name": "Letter", "width": 100, "height": 50, "colorMode": "rgb"})).unwrap();
+    let out = log(&mut s, "var d = app.documents.addDocument('Print'); vc.log([d.width, d.height, d.documentColorSpace]);");
+    assert_eq!(out[0], json!([612, 792, "DocumentColorSpace.CMYK"]));
+    // Recent keeps the built-in preset's name, as it does when no saved preset has it.
+    assert_eq!(s.prefs.recent_new_docs[0].name, "Letter");
+    let out = log(&mut s, "var p = new DocumentPreset(); p.width = 300; var e = app.documents.addDocument('Print', p); vc.log([e.width, e.height]);");
+    assert_eq!(out[0], json!([300, 792]));
+    assert_eq!(s.prefs.recent_new_docs[0].name, "Custom");
+}
+
+#[test]
 fn a_profile_starts_from_its_built_in_preset_and_not_a_saved_one_of_the_same_name() {
     let mut s = Session::new();
-    s.execute("file.newPresets.save", &json!({"name": "Letter", "width": 100, "height": 50, "units": "Millimeters", "colorMode": "rgb"})).unwrap();
+    s.execute(
+        "file.newPresets.save",
+        &json!({"name": "Letter", "width": 100, "height": 50, "units": "Millimeters", "colorMode": "rgb", "artboardLayout": "row"}),
+    )
+    .unwrap();
     let out = log(&mut s, "var d = app.documents.addDocument('Print'); vc.log([d.width, d.height, d.documentColorSpace]);");
     assert_eq!(out, vec![json!([612, 792, "DocumentColorSpace.CMYK"])]);
     let out = log(&mut s, "var p = new DocumentPreset(); p.width = 300; var d = app.documents.addDocument('Print', p); vc.log([d.width, d.height]);");
     assert_eq!(out, vec![json!([300, 792])], "presetSettings goes over the built-in preset");
+    // Several artboards are laid out as the built-in preset lays them out when no saved preset
+    // has its name, and the title is kept.
+    let three = "var p = new DocumentPreset(); p.numArtboards = 3; p.title = 'Three';\
+         p.artboardLayout = undefined; p.artboardRowsOrCols = undefined; p.artboardSpacing = undefined; var d = app.documents.addDocument('Print', p);\
+         var r = []; for (var i = 0; i < d.artboards.length; i++) r.push(d.artboards[i].artboardRect); vc.log([d.name, r]);";
+    let out = log(&mut s, three);
+    let unshadowed = log(&mut Session::new(), three);
+    assert_eq!(out[0][0], json!("Three"));
+    assert_eq!(out[0][1].as_array().map(Vec::len), Some(3), "{out:?}");
+    assert_eq!(out, unshadowed, "the saved preset changes nothing");
 }
 
 #[test]
@@ -2511,6 +2574,57 @@ fn wrappers_go_stale_after_revert() {
     }
 }
 
+/// A layer's collections read before File › Revert do not list the loaded document's art, even
+/// where the loaded layer has the same id.
+#[test]
+fn a_layers_collections_read_before_a_revert_are_stale() {
+    let (mut s, ..) = doc();
+    let folder = vectorcraft_testkit::TempDir::new("script-dom-revert-lists");
+    let path = folder.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    for list in ["pathItems", "pageItems", "groupItems", "compoundPathItems", "layers"] {
+        let source = format!(
+            "var d = app.activeDocument, c = d.layers[0].{list}; vc.log(c.length >= 0); d.pageItems[0].name = 'changed'; vc.run('file.revert');\
+             try {{ c.length; vc.log('ran'); }} catch (e) {{ vc.log('stale'); }} vc.log(d.layers[0].{list}.length >= 0);"
+        );
+        assert_eq!(log(&mut s, &source), vec![json!(true), json!("stale"), json!(true)], "{list}");
+    }
+}
+
+/// An artboard read before File › Revert is stale, even though the loaded artboard has the same
+/// id; the document's `artboards` read before it lists the loaded ones.
+#[test]
+fn an_artboard_read_before_a_revert_is_stale() {
+    let (mut s, ..) = doc();
+    let folder = vectorcraft_testkit::TempDir::new("script-dom-revert-artboard");
+    let path = folder.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, bs = d.artboards, b = bs[0], saved = b.name; b.name = 'changed'; vc.run('file.revert');\
+         try { b.name = 'wrong'; vc.log('ran'); } catch (e) { vc.log(e.message); } vc.log(bs[0].name == saved);",
+    );
+    assert_eq!(out, vec![json!("Stale artboard"), json!(true)]);
+}
+
+/// A key that is the text of a number but not an array index reaches an indexer as a number, and
+/// a layer's collections and `artboards` look it up as a name, as the document's `pageItems` does.
+/// `index()` still takes a number as a position.
+#[test]
+fn scoped_collections_find_names_that_are_numbers() {
+    let (mut s, ..) = doc();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, l = d.layers[0], i = l.pageItems[0]; i.name = '-1'; l.layers.add().name = '1.5';\
+         d.artboards[0].name = '-1';\
+         vc.log(l.pageItems['-1'] === i); vc.log(l.pathItems['-1'] === i); vc.log(l.layers['1.5'].name);\
+         vc.log(d.artboards['-1'].name); vc.log(l.pageItems['-2'] === undefined); vc.log(l.pageItems.index(0) === i);\
+         try { l.pageItems.index(-1); vc.log('ran'); } catch (e) { vc.log(e.message); }\
+         try { d.artboards.index(-1); vc.log('ran'); } catch (e) { vc.log(e.message); }",
+    );
+    assert_eq!(out, vec![json!(true), json!(true), json!("1.5"), json!("-1"), json!(true), json!(true), json!("Not found"), json!("Not found")]);
+}
+
 /// A layer's or group's `pageItems` reads a name, `index` and `toString` as the document's does.
 #[test]
 fn a_layers_page_items_read_names_as_the_documents_do() {
@@ -2697,6 +2811,9 @@ fn scoped_remove_all_refuses_art_on_a_locked_artboard() {
         "app.activeDocument.groupItems.getByName('locked').pageItems",
         "app.activeDocument.layers[0].compoundPathItems",
         "app.activeDocument.compoundPathItems",
+        "app.activeDocument.pathItems",
+        "app.activeDocument.groupItems.getByName('locked').pathItems",
+        "app.activeDocument.compoundPathItems[0].pathItems",
     ] {
         // The error is caught, so the run keeps whatever `removeAll()` did before it threw.
         let out = log(&mut s, &format!("var m = ''; try {{ {scope}.removeAll(); }} catch (e) {{ m = e.message; }} vc.log(m);"));
@@ -3021,6 +3138,18 @@ fn an_unknown_menu_command_throws_and_names_it() {
     assert!(failure(&mut s, "app.executeMenuCommand('acmeNoSuchMenu');").contains("acmeNoSuchMenu"));
 }
 
+/// `getIsFileOpen` folds `\` into `/` and letter case only by Windows' rules: on macOS and Linux a
+/// `\` is part of a file name, so `a\b.svg` is not the file `b.svg` in the folder `a`.
+#[test]
+fn get_is_file_open_compares_paths_by_the_platform_s_rules() {
+    use crate::script::dom::path_key_on;
+    assert_ne!(path_key_on("/tmp/work/a\\b.svg", false), path_key_on("/tmp/work/a/b.svg", false));
+    assert_ne!(path_key_on("/tmp/work/A.svg", false), path_key_on("/tmp/work/a.svg", false));
+    assert_eq!(path_key_on("/tmp/work/", false), path_key_on("/tmp/work", false));
+    assert_eq!(path_key_on("C:\\Work\\A.svg", true), path_key_on("c:/work/a.svg", true));
+    assert_eq!(path_key_on("C:\\Work\\", true), path_key_on("c:/work", true));
+}
+
 #[test]
 fn hostile_dom_values_do_not_reenter_or_exceed_limits() {
     let (mut s, _, _) = doc();
@@ -3089,7 +3218,7 @@ fn select_tool_makes_the_named_tool_current_when_the_run_ends() {
 #[test]
 fn unsupported_members_say_so() {
     let (mut s, _, _) = doc();
-    assert!(failure(&mut s, "app.activeDocument.swatches;").contains("Document.swatches is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.gradients;").contains("Document.gradients is not available yet"));
 }
 
 fn layer_names(s: &Session) -> Vec<String> {
@@ -3313,6 +3442,202 @@ fn a_layers_and_a_groups_lists_give_the_topmost_object_first() {
 }
 
 #[test]
+fn a_layers_and_a_groups_path_items_list_only_the_paths_directly_in_them_topmost_first() {
+    let (mut s, _, b) = doc();
+    let c = rect(&mut s, 200.0, 100.0, 70.0, 20.0);
+    s.execute("select.set", &json!({"ids": [b.0, c.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    // The layer holds `a` (30 pt wide) and a group of `b` (50 pt wide) and `c` (70 pt wide); the
+    // document's list holds all three, the layer's only `a`, and a sublayer's path is its own.
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, L = d.layers[0], g = L.groupItems[0], P = L.pathItems, G = g.pathItems;\
+         vc.log(P.length); vc.log(P[0].width); vc.log(P.typename); vc.log(P.parent.typename);\
+         vc.log(G.length); vc.log(G[0].width); vc.log(G[1].width); vc.log(G.parent.typename); vc.log(d.pathItems.length);\
+         var sub = L.layers.add(); sub.pathItems.rectangle(10, 10, 5, 5); vc.log(L.pathItems.length); vc.log(sub.pathItems.length);\
+         sub.pathItems[0].name = 'B'; P[0].name = 'B'; G[1].name = 'B'; G[0].name = 'B';\
+         vc.log(G.getByName('B') === G[0]); vc.log(G.index('B') === G[0]); vc.log(P.getByName('B') === P[0]); vc.log(P[1] === undefined);",
+    );
+    let expected =
+        [json!(1), json!(30), json!("PathItems"), json!("Layer"), json!(2), json!(70), json!(50), json!("GroupItem"), json!(3), json!(1), json!(1)];
+    assert_eq!(out[..11], expected);
+    // With the sublayer's path above the group, the layer's own path and both of the group's paths
+    // named `B`, each collection's named lookups give its own topmost path.
+    assert_eq!(out[11..], [json!(true), json!(true), json!(true), json!(true)]);
+}
+
+#[test]
+fn a_loop_over_a_groups_path_items_builds_the_list_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let ids: Vec<u64> = (0..1000).map(|i| rect(&mut s, f64::from(i % 40) * 10.0, 10.0, 5.0, 5.0).0).collect();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    // Reading `length` and `[i]` 1,000 times each stays within 512 KiB of data only when the list
+    // of 1,000 paths is not built again for each read.
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 19)));
+    let r = run(&mut s, "var P = app.activeDocument.groupItems[0].pathItems, n = 0; for (var i = 0; i < P.length; i++) if (P[i]) n++; vc.log(n);");
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    assert_eq!(r.unwrap()["log"], json!([1000]));
+}
+
+#[test]
+fn a_layers_path_items_make_their_paths_on_top_of_that_layer() {
+    let (mut s, ..) = doc();
+    let bottom = s.active().unwrap().doc.layers[0].id;
+    let selected = s.active().unwrap().selection.clone();
+    let steps = undo_steps(&s);
+    // A new layer becomes the current one; each creator of the first layer's `pathItems` still
+    // puts its path on top of that layer.
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, top = d.layers.add(), L = d.layers[1], P = L.pathItems;\
+         var make = [function () { return P.rectangle(100, 100, 20, 10); }, function () { return P.roundedRectangle(100, 100, 20, 10); },\
+           function () { return P.ellipse(); }, function () { return P.polygon(); }, function () { return P.star(); }, function () { return P.add(); }];\
+         for (var i = 0; i < make.length; i++) { var p = make[i](); p.name = 'm' + i; vc.log(p.layer.name === L.name); vc.log(L.pageItems[0].name); }\
+         vc.log(d.activeLayer.name === top.name); vc.log(top.pageItems.length); vc.log(P.length);",
+    );
+    let mut expected = Vec::new();
+    for i in 0..6 {
+        expected.extend([json!(true), json!(format!("m{i}"))]);
+    }
+    expected.extend([json!(true), json!(0), json!(8)]);
+    assert_eq!(out, expected);
+    assert_eq!(undo_steps(&s), steps + 1);
+    let st = s.active().unwrap();
+    let kids = st.doc.node(bottom).unwrap().children().unwrap();
+    assert_eq!(kids.last().unwrap().name.as_deref(), Some("m5"));
+    assert!(st.selection == selected);
+}
+
+#[test]
+fn a_groups_path_items_add_puts_the_path_in_the_group() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let gid = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let steps = undo_steps(&s);
+    let before = format!("{:?}", s.active().unwrap().doc.layers);
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.groupItems[0], n = g.pathItems.add(); n.name = 'N';\
+         vc.log(n.parent.typename); vc.log(g.pageItems[0].name); vc.log(n.pathPoints.length);\
+         var r = g.pathItems.rectangle(50, 50, 10, 10); r.name = 'R'; vc.log(g.pathItems[0].name); vc.log(g.pathItems.length);",
+    );
+    assert_eq!(out, [json!("GroupItem"), json!("N"), json!(0), json!("R"), json!(4)]);
+    assert_eq!(undo_steps(&s), steps + 1);
+    let d = &s.active().unwrap().doc;
+    let top: Vec<Option<&str>> = d.node(gid).unwrap().children().unwrap().iter().rev().take(2).map(|n| n.name.as_deref()).collect();
+    assert_eq!(top, [Some("R"), Some("N")]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
+}
+
+#[test]
+fn path_items_of_a_hidden_or_locked_layer_or_group_make_no_path() {
+    const REFUSED: &str = "Cannot add a path to a hidden or locked layer or group";
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let gid = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let lid = s.active().unwrap().doc.layers[0].id;
+    let before = format!("{:?}", s.active().unwrap().doc.layers);
+    s.execute("layer.setProps", &json!({"id": lid.0, "locked": true})).unwrap();
+    let locked = format!("{:?}", s.active().unwrap().doc.layers);
+    for src in ["app.activeDocument.layers[0].pathItems.rectangle(10, 10, 5, 5);", "app.activeDocument.layers[0].pathItems.add();"] {
+        assert!(failure(&mut s, src).contains(REFUSED), "{src}");
+        assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), locked);
+    }
+    // Caught inside the script, each refusal leaves both collections as they were, and the group,
+    // shown and unlocked itself, is refused for its locked layer.
+    let out = log(
+        &mut s,
+        "var L = app.activeDocument.layers[0], g = app.activeDocument.groupItems[0], m = [];\
+         var n = [L.pathItems.length, g.pathItems.length];\
+         try { L.pathItems.rectangle(10, 10, 5, 5); } catch (e) { m.push(e.message); }\
+         try { g.pathItems.add(); } catch (e) { m.push(e.message); }\
+         try { g.pathItems.ellipse(); } catch (e) { m.push(e.message); }\
+         vc.log(m); vc.log([L.pathItems.length, g.pathItems.length]); vc.log(n);",
+    );
+    let refused: Vec<&str> = out[0].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(refused.len(), 3, "{out:?}");
+    assert!(refused.iter().all(|m| m.contains(REFUSED)), "{out:?}");
+    assert_eq!(out[1], out[2], "the collections are unchanged inside the script");
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), locked);
+    s.execute("layer.setProps", &json!({"id": lid.0, "locked": false})).unwrap();
+    s.execute("layer.setProps", &json!({"id": gid.0, "visible": false})).unwrap();
+    let hidden = format!("{:?}", s.active().unwrap().doc.layers);
+    assert!(failure(&mut s, "app.activeDocument.groupItems[0].pathItems.ellipse();").contains(REFUSED));
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), hidden);
+    s.execute("layer.setProps", &json!({"id": gid.0, "visible": true})).unwrap();
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
+    // A group's `pathItems` read after the group is gone throw.
+    let msg = failure(&mut s, "var g = app.activeDocument.groupItems[0], P = g.pathItems; g.remove(); P.length;");
+    assert!(msg.contains("Stale page item"), "{msg}");
+}
+
+/// A collection read with a name gives what its `getByName` gives, in a layer's or a group's
+/// collections as in the document's, and a name nothing has is not `in` it.
+#[test]
+fn collections_read_with_a_name_give_the_named_object() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.groupItems[0], r = g.pageItems[0]; r.name = 'Logo'; g.name = 'G';\
+         vc.log([g.pageItems['Logo'] === r, g.pathItems['Logo'] === r, d.pathItems['Logo'] === r, d.groupItems['G'] === g,\
+                 d.layers[0].groupItems['G'] === g, d.layers['Layer 1'] === d.layers[0], d.artboards[d.artboards[0].name] === d.artboards[0]]);\
+         vc.log(['Logo' in g.pageItems, 'missing' in g.pageItems, 'missing' in g.pathItems, 'missing' in d.layers, 'missing' in d.artboards]);\
+         var m = ''; try { g.pageItems['missing']; } catch (e) { m = e.message; } vc.log(m);",
+    );
+    assert_eq!(out[0], json!([true, true, true, true, true, true, true]), "{out:?}");
+    assert_eq!(out[1], json!([true, false, false, false, false]), "{out:?}");
+    assert_eq!(out[2], json!("Not found"), "{out:?}");
+}
+
+/// A compound path's `pathItems.removeAll()` leaves it, empty, as `remove()` of its last path
+/// does.
+#[test]
+fn clearing_the_paths_of_a_compound_path_keeps_the_compound_path() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let compound = layer_order(&s)[0];
+    let out = log(&mut s, "var c = app.activeDocument.compoundPathItems[0]; c.pathItems.removeAll(); vc.log([c.typename, c.pathItems.length]);");
+    assert_eq!(out, vec![json!(["CompoundPathItem", 0])]);
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(compound).is_some_and(|n| n.children().is_some_and(|c| c.is_empty())), "the compound path stays, empty");
+}
+
+/// A Live Paint group's collections make nothing in it: what they made would join the group's
+/// paths instead of being one of its objects.
+#[test]
+fn collections_of_a_live_paint_group_make_nothing() {
+    const REFUSED: &str = "Cannot add an object to a Live Paint group";
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("livePaint.make", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = format!("{:?}", s.active().unwrap().doc.layers);
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.pageItems[0], m = [];\
+         try { g.pathItems.rectangle(10, 10, 5, 5); } catch (e) { m.push(e.message); }\
+         try { g.pathItems.add(); } catch (e) { m.push(e.message); }\
+         try { g.groupItems.add(); } catch (e) { m.push(e.message); }\
+         try { g.compoundPathItems.add(); } catch (e) { m.push(e.message); }\
+         vc.log(m);",
+    );
+    let refused: Vec<&str> = out[0].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(refused.len(), 4, "{out:?}");
+    assert!(refused.iter().all(|m| m.contains(REFUSED)), "{out:?}");
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
+}
+
+#[test]
 fn compound_path_items_add_makes_an_empty_compound_path_that_takes_paths() {
     let (mut s, a, b) = doc();
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
@@ -3353,6 +3678,18 @@ fn compound_path_items_add_makes_an_empty_compound_path_that_takes_paths() {
         assert!(failure(&mut s, src).contains("only paths"), "{src}");
     }
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
+    // Caught inside the run, the refused move leaves the object where it was and the compound
+    // path's members as they were.
+    for (make, to) in
+        [("d.groupItems.add()", "C"), ("d.groupItems.add()", "C.pathItems[0], ElementPlacement.PLACEBEFORE"), ("d.compoundPathItems.add()", "C")]
+    {
+        let src = format!(
+            "var d = app.activeDocument, C = d.compoundPathItems.getByName('C'), o = {make};\
+             try {{ o.move({to}); vc.log('moved'); }} catch (e) {{ vc.log(String(e).indexOf('only paths') >= 0); }}\
+             vc.log(o.parent.typename); vc.log(C.pathItems.length); vc.log(C.pathItems[0].parent.typename);"
+        );
+        assert_eq!(log(&mut s, &src), [json!(true), json!("Layer"), json!(2), json!("CompoundPathItem")], "{src}");
+    }
     assert!(s.execute("object.newGroup", &json!({"compound": 1})).unwrap_err().to_string().contains("true or false"));
 }
 
@@ -4143,6 +4480,29 @@ fn a_path_moved_between_compound_paths_keeps_its_pixel_alignment() {
     assert!(!d.node(a).unwrap().extras().pixel_aligned);
 }
 
+/// A pixel-aligned compound path snaps a path that was not aligned when it takes it in.
+#[test]
+fn a_pixel_aligned_compound_path_snaps_a_path_moved_into_it() {
+    let (mut s, a, _) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let cid = s.active().unwrap().doc.parent_of(a).unwrap();
+    let loose = rect(&mut s, 200.25, 20.5, 30.0, 40.0);
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(!s.active().unwrap().doc.node(loose).unwrap().extras().pixel_aligned);
+    s.execute("node.move", &json!({"id": loose.0, "parent": cid.0, "index": 0})).unwrap();
+    let d = &s.active().unwrap().doc;
+    assert_eq!(d.parent_of(loose), Some(cid));
+    // Both paths have a 1 pt stroke, so the grid puts their edges where it put the aligned path's.
+    let (b, at) = (d.node(loose).unwrap().geometric_bounds().unwrap(), d.node(a).unwrap().geometric_bounds().unwrap());
+    assert_ne!(b.x0, 200.25);
+    for (v, w) in [(b.x0, at.x0), (b.y0, at.y0), (b.x1, at.x1), (b.y1, at.y1)] {
+        assert_eq!(v.fract(), w.fract(), "{b:?} is on the pixel grid as {at:?} is");
+    }
+}
+
 /// A path off the pixel grid that moves into a pixel-aligned compound path is snapped to the grid
 /// with the compound path's other paths.
 #[test]
@@ -4186,16 +4546,37 @@ fn a_compound_paths_path_items_are_page_items() {
         out,
         [json!("PathItems"), json!(2), json!("PathItem"), json!("PageItems"), json!(true), json!(false), json!(true), json!(true), json!(true)]
     );
-    for call in ["add()", "rectangle(100, 100, 10, 10)", "roundedRectangle(100, 100, 10, 10)", "ellipse(100, 100, 10, 10)", "polygon()", "star()"] {
+    // The path creation methods make the new path inside the compound path.
+    for (made, call) in
+        ["add()", "rectangle(100, 100, 10, 10)", "roundedRectangle(100, 100, 10, 10)", "ellipse(100, 100, 10, 10)", "polygon()", "star()"]
+            .into_iter()
+            .enumerate()
+    {
         let source = format!(
             "var p = app.activeDocument.compoundPathItems[0].pathItems; try {{ p.{call}; vc.log('made'); }} catch (e) {{ vc.log(e.message); }} vc.log(p.length);"
         );
         let out = log(&mut s, &source);
-        assert!(out[0].as_str().unwrap().contains("not available yet"), "{call}: {out:?}");
-        assert_eq!(out[1], json!(2));
+        assert_eq!(out, [json!("made"), json!(made + 3)], "{call}");
     }
     run(&mut s, "var c = app.activeDocument.compoundPathItems[0]; c.pathItems.removeAll(); vc.log(c.pathItems.length);").unwrap();
     assert!(s.active().unwrap().doc.node(a).is_none() && s.active().unwrap().doc.node(b).is_none());
+}
+
+#[test]
+fn a_compound_paths_path_items_add_makes_the_path_inside_it() {
+    let (mut s, _, _) = doc();
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var c = app.activeDocument.layers[0].compoundPathItems.add(); var p = c.pathItems.add(); p.setEntirePath([[0, 0], [10, 0], [10, 10]]);\
+         var r = c.pathItems.rectangle(50, 20, 10, 10); vc.log(c.pathItems.length); vc.log(p.parent.typename); vc.log(r.parent.typename);\
+         vc.log(c.pathItems[0].width);",
+    );
+    assert_eq!(out, [json!(2), json!("CompoundPathItem"), json!("CompoundPathItem"), json!(10)]);
+    let d = &s.active().unwrap().doc;
+    let compound = d.layers[0].children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Compound { .. })).unwrap();
+    assert_eq!(compound.children().unwrap().len(), 2);
+    assert_eq!(undo_steps(&s), steps + 1, "the run is one undo step");
 }
 
 #[test]
@@ -4341,6 +4722,18 @@ fn has_selected_artwork_keeps_selected_objects_in_other_layers() {
         let selected = &s.active().unwrap().selection.objects;
         assert_eq!((selected.contains(&a), selected.contains(&b)), (a_selected, b_selected), "{operation}");
     }
+}
+
+#[test]
+fn layer_lists_follow_edits_between_reads() {
+    let (mut s, _, _) = doc();
+    let out = log(
+        &mut s,
+        "var L = app.activeDocument.layers, n = L.length; for (var i = 0; i < L.length; i++) L[i];\
+         var made = L.add(); made.name = 'Top'; vc.log(L.length - n); vc.log(L[0].name); vc.log(L.getByName('Top').name);\
+         made.remove(); vc.log(L.length - n);",
+    );
+    assert_eq!(out, [json!(1), json!("Top"), json!("Top"), json!(0)]);
 }
 
 #[test]
@@ -4513,6 +4906,20 @@ fn a_stale_containers_list_throws_its_stale_error_for_any_index() {
             format!("var d = app.activeDocument, p = d.layers[0].{list}; d.pageItems[0].name = 'changed'; vc.run('file.revert'); p.index(-1);");
         let e = failure(&mut s, &source);
         assert!(e.contains("Stale page item"), "{list}: {e}");
+    }
+}
+
+/// A stale `layers` or `artboards` collection's `index(n)` throws the stale error for every
+/// number, a negative or fractional one included, as the art collections do.
+#[test]
+fn stale_layers_and_artboards_throw_their_stale_error_for_any_index() {
+    let (mut s, ..) = doc();
+    run(&mut s, "#targetengine keep\nvar d = app.activeDocument, L = d.layers, A = d.artboards;").unwrap();
+    for list in ["L", "A"] {
+        for n in ["-1", "1.5", "0"] {
+            let e = failure(&mut s, &format!("#targetengine keep\n{list}.index({n});"));
+            assert!(e.contains("Stale document"), "{list}.index({n}): {e}");
+        }
     }
 }
 
@@ -5005,7 +5412,7 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('swatches'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('gradients'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
          vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );

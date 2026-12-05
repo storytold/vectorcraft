@@ -1164,6 +1164,28 @@ fn the_source_image_cannot_leave_its_tracing() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A tracing's shown source image cannot be removed, which would leave the tracing without it, and
+/// the refused remove leaves the document as it was.
+#[test]
+fn a_shown_source_image_cannot_be_removed() {
+    let base = folder("source-removed");
+    let (mut s, _) = session(&base, false);
+    log(&mut s, &base, "app.activeDocument.rasterItems[0].trace().tracing.sourceArt.hidden = false;");
+    let saved = vectorcraft_format::save(&s.active().unwrap().doc, false);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, p = d.pageItems[0], m = 'none';\
+         try { p.tracing.sourceArt.remove(); } catch (e) { m = e.message; }\
+         vc.log(m); vc.log(p.isTracing);",
+    );
+    assert_eq!(out, [json!("a tracing's source image cannot leave its tracing"), json!(true)]);
+    assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), saved);
+    assert_eq!(undo_steps(&s), steps);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn trace_source_art_is_not_listed_with_the_images() {
     let base = folder("lists");
@@ -1502,5 +1524,30 @@ fn retraced_plugin_is_the_same_object_as_its_collection_handle() {
          p.tracing.tracingOptions.threshold = 100; vc.log(d.pageItems[0] === p); vc.log(p.tracing.parent === d.pageItems[0]);",
     );
     assert_eq!(out, vec![json!(true); 5]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn loading_the_same_preset_in_bracket_form_does_not_trace_again() {
+    let base = folder("retrace-bracket-preset");
+    // Silhouettes then [Default] leaves the tracing with the stored name `[Default]`.
+    for (first, second) in [("Default", "[Default]"), ("Silhouettes', '[Default]", "Default"), ("Silhouettes", "[silhouettes]")] {
+        let (mut s, _) = session(&base, false);
+        let out = log(
+            &mut s,
+            &base,
+            &format!(
+                "var o = app.activeDocument.rasterItems[0].trace().tracing.tracingOptions, names = ['{first}'];\
+                 for (var i = 0; i < names.length; i++) o.loadFromPreset(names[i]); vc.log(o.preset);"
+            ),
+        );
+        assert_eq!(out, [json!(first.rsplit('\'').next().unwrap())], "{first}");
+        let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+        let steps = undo_steps(&s);
+        let out = log(&mut s, &base, &format!("vc.log(app.activeDocument.pageItems[0].tracing.tracingOptions.loadFromPreset('{second}'));"));
+        assert_eq!(out, [json!(true)], "{first} then {second}");
+        assert!(vectorcraft_format::save(&s.active().unwrap().doc, false) == before, "{first} then {second}: the document changed");
+        assert_eq!(undo_steps(&s), steps, "{first} then {second}");
+    }
     let _ = std::fs::remove_dir_all(base);
 }
