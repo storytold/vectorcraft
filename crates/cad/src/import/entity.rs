@@ -153,6 +153,31 @@ pub(crate) struct InsertItem {
     pub attribs: Vec<Item>,
 }
 
+/// A raster image: the file its IMAGEDEF names, shown on a parallelogram.
+#[derive(Clone, Debug)]
+pub(crate) struct ImageItem {
+    /// The handle of its IMAGEDEF.
+    pub def: Option<u64>,
+    /// The lower-left corner, and one pixel along the width and up the height (world
+    /// coordinates, drawing units).
+    pub insert: Point,
+    pub u: Vec2,
+    pub v: Vec2,
+    /// Its size in pixels (0: its IMAGEDEF's).
+    pub size: [f64; 2],
+    /// The clip boundary in pixel space ([`ImageItem::placement`]); `None`: the whole image.
+    pub clip: Option<Vec<Point>>,
+}
+
+impl ImageItem {
+    /// Pixel space (the top-left corner at the origin, x right, y down, one unit a pixel) to world
+    /// coordinates, for an image `height` pixels high.
+    pub fn placement(&self, height: f64) -> Affine {
+        let top = self.insert + self.v * height;
+        Affine::new([self.u.x, self.u.y, -self.v.x, -self.v.y, top.x, top.y])
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Geom {
     /// A path in world coordinates; `fill`: a filled area (hatch, solid), else a line of
@@ -169,6 +194,7 @@ pub(crate) enum Geom {
     },
     Text(TextItem),
     Insert(InsertItem),
+    Image(ImageItem),
 }
 
 /// How a [`Geom::Shaded`] path paints.
@@ -212,6 +238,10 @@ const MESH_VERTICES: &str = "polygon meshes and polyface mesh faces whose vertic
 const BIG_ARRAY: &str = "array inserts are limited to 10,000 copies each";
 const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all";
 const FAR_AWAY: &str = "entities with coordinates out of range are left out";
+const FLAT_IMAGES: &str = "images with no width or height are left out";
+const IMAGE_ADJUSTMENTS: &str = "the brightness, contrast and fade of images are left out";
+const OPAQUE_IMAGES: &str = "images set to show opaque keep their file's transparency";
+const INVERTED_CLIPS: &str = "inverted image clips are left out: those images show whole";
 const REGION_CURVES: &str = "region edges of some curve types come in as straight lines";
 const REGION_BROKEN: &str = "regions whose outlines break off are closed with straight lines";
 const REGION_AMBIGUOUS: &str = "region edges on curves that cross themselves may come in along the wrong part of the curve";
@@ -293,9 +323,37 @@ impl Converter {
             model::EntityKind::Dimension(d) => {
                 Some(Geom::Insert(InsertItem { block: d.block.as_ref()?.to_uppercase(), cells: vec![Affine::IDENTITY], attribs: vec![] }))
             }
+            // Group 70 without its Show Image bit: a hidden image (an IMAGE without group 70 shows).
+            model::EntityKind::Image(_) if g.i(70).is_some_and(|flags| flags & 1 == 0) => None,
+            model::EntityKind::Image(im) => self.image(im, g.i(70).is_some()),
             _ if e.kind == "REGION" => self.region(e),
             _ => None,
         }
+    }
+
+    /// An IMAGE (its points are in world coordinates).
+    fn image(&mut self, im: &model::Image, has_display: bool) -> Option<Geom> {
+        let (u, v) = (point(im.u).to_vec2(), point(im.v).to_vec2());
+        let area = u.cross(v);
+        if !(area.is_finite() && area != 0.0) {
+            self.warn(FLAT_IMAGES);
+            return None;
+        }
+        if (im.brightness, im.contrast, im.fade) != (50, 50, 0) {
+            self.warn(IMAGE_ADJUSTMENTS);
+        }
+        if has_display && im.display & 8 == 0 {
+            self.warn(OPAQUE_IMAGES);
+        }
+        let clip = if !im.clipping || (has_display && im.display & 4 == 0) {
+            None
+        } else if im.clip_inverted {
+            self.warn(INVERTED_CLIPS);
+            None
+        } else {
+            image_clip(im)
+        };
+        Some(Geom::Image(ImageItem { def: im.image_def, insert: point(im.insert), u, v, size: im.size, clip }))
     }
 
     fn polyline(&mut self, p: &model::Polyline, g: &Groups<'_>, ocs: Affine) -> Option<Geom> {
@@ -609,6 +667,27 @@ fn in_range(g: &Geom) -> bool {
         Geom::Shaded { bp, .. } => curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1))),
         Geom::Text(t) => origin(&t.xf) && t.height <= MAX_COORD,
         Geom::Insert(i) => i.cells.iter().all(|m| origin(m) && m.as_coeffs().iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)),
+        Geom::Image(i) => {
+            let [w, h] = i.size;
+            let far = i.insert + i.u * w + i.v * h;
+            near(i.insert) && near(far) && [i.u.x, i.u.y, i.v.x, i.v.y, w, h].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+        }
+    }
+}
+
+/// The clip boundary of IMAGE `im` in pixel space ([`ImageItem::placement`]): two opposite corners
+/// of a rectangle, or a polygon of three points or more. The boundary's points are pixel centres
+/// counted from the top-left pixel, so the image's own corners are at (−0.5, −0.5) and
+/// (width − 0.5, height − 0.5). `None` when it has too few points.
+fn image_clip(im: &model::Image) -> Option<Vec<Point>> {
+    let pts: Vec<Point> = im.clip.iter().map(|[x, y]| Point::new(x + 0.5, y + 0.5)).collect();
+    match pts.as_slice() {
+        [a, b] if im.clip_type == 1 => {
+            let (x0, x1, y0, y1) = (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y));
+            Some(vec![Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)])
+        }
+        p if p.len() >= 3 => Some(p.to_vec()),
+        _ => None,
     }
 }
 
@@ -632,6 +711,7 @@ fn is_known(kind: &str) -> bool {
             | "MTEXT"
             | "INSERT"
             | "DIMENSION"
+            | "IMAGE"
             | "ATTDEF"
             | "SEQEND"
             | "VERTEX"

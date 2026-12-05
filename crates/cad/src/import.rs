@@ -8,7 +8,8 @@
 //! one. Lines, polylines with arc segments, circles, arcs, ellipses, splines (NURBS), solid and
 //! gradient hatches, pattern hatches' lines, solids and regions become paths; text and multiline
 //! text point type; named blocks symbols
-//! (anonymous ones, such as dimensions, groups of their art). Colours (indexed and true colour),
+//! (anonymous ones, such as dimensions, groups of their art); raster images linked images of the
+//! files they name, clipped by their clip boundaries. Colours (indexed and true colour),
 //! lineweights, linetypes and transparency come through layers and blocks as CAD apps resolve
 //! them. What can't come in is listed in the warnings.
 //!
@@ -242,5 +243,7 @@ pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
 mod tests;
 #[cfg(test)]
 mod tests_dwg;
+#[cfg(test)]
+mod tests_image;
 #[cfg(test)]
 mod tests_region;

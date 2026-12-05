@@ -103,7 +103,7 @@ pub(crate) fn install(interp: &mut Interp) -> JsResult<()> {
 /// The text of the localization object `id` for the current locale: the string value of the first
 /// of [`Localization::keys`] that the object has as its own data property. No getter runs.
 pub(crate) fn localized_text(interp: &mut Interp, id: ObjId) -> JsResult<Option<Value>> {
-    if !matches!(interp.object(id)?.class, Class::Ordinary) {
+    if !matches!(interp.object(id)?.class, Class::Ordinary | Class::FsEntry(..)) {
         return Ok(None);
     }
     for k in interp.localization.keys() {
@@ -293,11 +293,13 @@ impl Source {
                 Some(Err(*length))
             }
             Class::Array { .. } => return Err(interp.type_error(NOT_PLAIN_ARRAY)),
-            Class::Ordinary if has_symbols => return Err(interp.type_error("toSource: an object with a Symbol property cannot be written as source")),
-            Class::Ordinary if o.proto == Some(object_proto) && enumerable => {
+            Class::Ordinary | Class::FsEntry(..) if has_symbols => {
+                return Err(interp.type_error("toSource: an object with a Symbol property cannot be written as source"));
+            }
+            Class::Ordinary | Class::FsEntry(..) if o.proto == Some(object_proto) && enumerable => {
                 Some(Ok(o.props.iter().map(|(k, p)| (k.clone(), p.clone())).collect::<Vec<_>>()))
             }
-            Class::Ordinary => return Err(interp.type_error(NOT_PLAIN_OBJECT)),
+            Class::Ordinary | Class::FsEntry(..) => return Err(interp.type_error(NOT_PLAIN_OBJECT)),
             _ => None,
         };
         let fixed = shape.as_ref().and(fixed_state(o));
@@ -449,5 +451,55 @@ fn function_name(code: &Code) -> String {
     match code.self_name.as_ref().or(code.decl_name.as_ref()) {
         Some(name) => String::from_utf16_lossy(name.get(..STACK_NAME_UNITS).unwrap_or(&**name)),
         None => "[anonymous]".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heap::{OPEN, PropMap};
+    use crate::interp::Abrupt;
+
+    fn source_error(interp: &mut Interp, id: ObjId) -> String {
+        let Err(Abrupt::Throw(error)) = write_source(interp, Value::Object(id)) else { panic!("expected a source error") };
+        let Value::String(message) = interp.get_value(&error, &key("message")).unwrap() else { panic!("expected an error message") };
+        message.to_rust_string()
+    }
+
+    #[test]
+    fn to_source_uses_ordinary_properties_and_guards_for_files() {
+        for file in [false, true] {
+            let mut interp = Interp::new(crate::Options { es2015: true, ..crate::Options::default() }, crate::Limits::default());
+            let class = if file {
+                let Value::String(path) = Value::str("native path") else { panic!("expected a string") };
+                let mut slots = PropMap::default();
+                slots.insert(key("__vcError"), Value::str(""));
+                Class::FsEntry(path, Box::new(slots))
+            } else {
+                Class::Ordinary
+            };
+            let mut object = Object::new(class, Some(interp.intrinsics.object_proto));
+            object.props.insert(key("label"), Prop::Data { value: Value::str("public"), flags: OPEN });
+            let id = interp.heap.alloc_object(object);
+            let Value::String(source) = write_source(&mut interp, Value::Object(id)).unwrap() else { panic!("expected source text") };
+            assert_eq!(source.to_rust_string(), r#"({"label":"public"})"#);
+            interp.object_mut(id).unwrap().props.insert(key("__vcPath"), Prop::Data { value: Value::str("own path"), flags: OPEN });
+            let Value::String(source) = write_source(&mut interp, Value::Object(id)).unwrap() else { panic!("expected source text") };
+            assert_eq!(source.to_rust_string(), r#"({"label":"public", "__vcPath":"own path"})"#);
+            interp.object_mut(id).unwrap().proto = None;
+            assert_eq!(source_error(&mut interp, id), NOT_PLAIN_OBJECT);
+            interp.object_mut(id).unwrap().proto = Some(interp.intrinsics.object_proto);
+            interp.object_mut(id).unwrap().props.insert(key("hidden"), Prop::Data { value: Value::Bool(true), flags: 0 });
+            assert_eq!(source_error(&mut interp, id), NOT_PLAIN_OBJECT);
+            interp.object_mut(id).unwrap().props.insert(key("hidden"), Prop::Data { value: Value::Bool(true), flags: crate::heap::ENUMERABLE });
+            assert_eq!(source_error(&mut interp, id), FIXED_PROPERTY);
+            interp.object_mut(id).unwrap().props.insert(key("hidden"), Prop::Data { value: Value::Bool(true), flags: OPEN });
+            interp.object_mut(id).unwrap().extensible = false;
+            assert_eq!(source_error(&mut interp, id), NOT_EXTENSIBLE);
+            interp.object_mut(id).unwrap().extensible = true;
+            let symbol = interp.well_known(|w| &w.iterator).unwrap();
+            interp.define_sym(id, symbol, Prop::Data { value: Value::Bool(true), flags: OPEN }).unwrap();
+            assert_eq!(source_error(&mut interp, id), "toSource: an object with a Symbol property cannot be written as source");
+        }
     }
 }

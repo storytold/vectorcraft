@@ -134,7 +134,7 @@ mod tests {
                 let undo = panel.app().session.active().unwrap().history.undo.len();
                 panel.click_role(label, Role::SPIN_BUTTON);
                 panel.key(Key::A, Modifiers::COMMAND);
-                panel.type_text(typed);
+                panel.type_text(&crate::tests::regional_text(typed));
                 panel.frame();
                 let proposed = panel.app().session.tool_options_of(tool);
                 assert_ne!(proposed[key], before[key], "{label} changes while typing");
