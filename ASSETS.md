@@ -1,5 +1,11 @@
 # Asset attribution
 
+## Generated PDF test fixtures
+
+| Asset | Author | Source | Licence | Notes |
+|---|---|---|---|---|
+| Spot image overprint PDF | VectorCraft contributor | `crates/testkit/src/pdf.rs` (`spot_overprint_images`), based on the synthetic case in https://github.com/storytold/vectorcraft/issues/10902 | MIT OR Apache-2.0 | Generated at test time from two rectangular spot tint grids and explicit overprint controls |
+
 ## Indic hyphenation patterns
 
 | Asset | Author | Source | Licence | Notes |
