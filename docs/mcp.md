@@ -11827,6 +11827,8 @@ with `link: false` or from `dataBase64` it is one group. `at` centres it, `rect`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
 When placed editable art names a font family it does not define as a composite font, and the document defines a
 composite font of that name, the placed type gets a free name such as "Name 2" so it keeps the font it was laid out in.
+A placed live dimension's label options take the same new name, so a redrawn label keeps that font; a document
+composite font with the same name and the same definition is reused, and the dimension keeps its own spelling of it.
 A DCS file (Desktop Color Separation, version 1.0 or 2.0: an EPS file whose header names one EPS program per printing
 plate, <http://www.telegraphics.net/doc/DCS.txt>) is placed only from its `path` with link, as one linked image
 ([Import DCS files](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-other-file-types/import-dcs-files.html)).
