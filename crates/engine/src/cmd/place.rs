@@ -219,6 +219,18 @@ fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(
     Ok(None)
 }
 
+/// Whether File › Open reads the file `name` holding `bytes` as a text, RTF or Word document: its
+/// extension is one of [`fileio::TEXT_DOCUMENT_EXTS`], and it does not start with a PDF header
+/// (`%PDF-`, a digit, `.`, and a digit) or an Affinity signature (such a file opens as that format,
+/// whatever its name says).
+pub fn opens_as_text(name: &str, bytes: &[u8]) -> bool {
+    let pdf = bytes.starts_with(b"%PDF-")
+        && bytes.get(5).is_some_and(u8::is_ascii_digit)
+        && bytes.get(6) == Some(&b'.')
+        && bytes.get(7).is_some_and(u8::is_ascii_digit);
+    fileio::TEXT_DOCUMENT_EXTS.contains(&fileio::extension(name).as_str()) && !pdf && !vectorcraft_affinity::is_affinity(bytes)
+}
+
 /// The size of the document File › Open makes of a text, RTF or Word file: a letter page.
 const TEXT_DOCUMENT: (f64, f64) = (612.0, 792.0);
 
@@ -226,11 +238,11 @@ const TEXT_DOCUMENT: (f64, f64) = (612.0, 792.0);
 /// `p` give a text file's `text` options): a new letter-size document whose first layer holds the
 /// file's text as area type, in a frame 36 pt inside the artboard, as File › Place sets it, with
 /// the file's format and warnings. `None` when the file's extension is not one of
-/// [`fileio::TEXT_DOCUMENT_EXTS`], or when its content is none of these files (an Affinity file
-/// named `.txt`).
+/// [`fileio::TEXT_DOCUMENT_EXTS`], when it starts with a PDF or Affinity signature
+/// ([`opens_as_text`]), or when its content is none of these files.
 pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Option<(Document, &'static Format, Vec<String>)>> {
     const C: &str = "document.open";
-    if !fileio::TEXT_DOCUMENT_EXTS.contains(&fileio::extension(name).as_str()) {
+    if !opens_as_text(name, bytes) {
         return Ok(None);
     }
     let Some((story, format, warnings)) = text_story(name, bytes, p, C)? else { return Ok(None) };

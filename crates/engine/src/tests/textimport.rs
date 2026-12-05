@@ -1242,3 +1242,27 @@ fn text_files_that_cant_be_read_open_no_document() {
     assert!(open_text(&mut s, "plain.rtf", b"Plain words, not RTF", json!({})).is_err(), "an .rtf file that isn't RTF");
     assert_eq!(s.documents().len(), 0);
 }
+
+/// A file whose content is a format File › Open reads (a PDF file) opens as that format even when
+/// it is named `.txt`, as it did before text files opened.
+#[test]
+fn a_pdf_named_txt_opens_as_a_pdf() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+    let pdf = s.execute("document.exportPdf", &json!({})).unwrap();
+    let pdf = vectorcraft_format::base64_decode(pdf["dataBase64"].as_str().expect("dataBase64")).unwrap();
+    assert!(pdf.starts_with(b"%PDF"));
+    let r = open_text(&mut s, "drawing.txt", &pdf, json!({})).unwrap();
+    assert_eq!(r["format"], "pdf", "{r}");
+    let st = s.doc().unwrap();
+    assert!(!st.doc.layers.iter().flat_map(|l| l.children().into_iter().flatten()).any(|n| matches!(n.kind, NodeKind::Text(_))), "no text");
+    assert!(!cmd::place::opens_as_text("drawing.txt", &pdf), "File › Open asks no Text Import Options for it");
+    // Text that only looks like the start of a drawing is still text.
+    open_text(&mut s, "notes.txt", b"<svg is the opening tag", json!({})).unwrap();
+    assert_eq!(opened_text(&s).0, "<svg is the opening tag");
+    open_text(&mut s, "notes.txt", b"%PDF is the marker to look for", json!({})).unwrap();
+    assert_eq!(opened_text(&s).0, "%PDF is the marker to look for");
+    open_text(&mut s, "notes.txt", b"%PDF-1 is the prefix to look for", json!({})).unwrap();
+    assert_eq!(opened_text(&s).0, "%PDF-1 is the prefix to look for");
+}

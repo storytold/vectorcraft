@@ -127,12 +127,17 @@ fn is_asking(app: &VectorcraftApp) -> bool {
 }
 
 /// File › Open of the file `name` holding `bytes` (read from `path`) with `document.open`'s params
-/// `p` asks how to read it first (true) when it is a text file and `p` gives no `text` options and
-/// names no importer: OK opens it as a new document with the options and remembers them for the
+/// `p` asks how to read it first (true) when it is a text file that opens as text (not a PDF or
+/// Affinity file named `.txt`) and `p` gives no `text` options and names no importer: OK opens it as a new document with the options and remembers them for the
 /// next text file, and an error keeps the dialog open. The dialog starts from the options
 /// confirmed last. While Text Import Options is open, the file waits its turn ([`open_next`]).
 pub fn offer_open(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> bool {
-    if !is_text_name(name) || p.get("text").is_some() || p.get("importer").is_some_and(|v| !v.is_null()) || app.ui_ctx.is_none() {
+    if !is_text_name(name)
+        || !vectorcraft_engine::cmd::place::opens_as_text(name, bytes)
+        || p.get("text").is_some()
+        || p.get("importer").is_some_and(|v| !v.is_null())
+        || app.ui_ctx.is_none()
+    {
         return false;
     }
     let file = TextOpen { name: name.to_string(), bytes: bytes.to_vec(), path, params: p.clone() };
