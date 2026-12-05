@@ -649,3 +649,19 @@ fn new_art_in_another_document_is_not_linked_to_a_style_of_the_same_name() {
     run(&mut s, "text.create", json!({"x": 200, "y": 200, "text": "k"}));
     assert_eq!(s.selection_graphic_style().map(|(g, linked)| (g.name.clone(), linked)), Some(("Shared".to_string(), true)));
 }
+
+#[test]
+fn new_type_in_another_document_takes_a_basic_styles_look_and_transparency() {
+    let mut s = session();
+    let src = painted(&mut s, 20.0, "#ff0000", "#0000ff", 2.0);
+    let red = node(&s, src).appearance.fill_paint();
+    run(&mut s, "transparency.set", json!({"opacity": 50, "blend": "multiply"}));
+    run(&mut s, "graphicStyle.new", json!({"name": "Red"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "graphicStyle.apply", json!({"name": "Red"}));
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    let n = new_type(&mut s, json!({"x": 200, "y": 200, "text": "k"}));
+    assert_eq!(n.appearance.fill_paint(), red, "the style's fill");
+    assert_eq!((n.opacity, n.blend), (0.5, BlendMode::Multiply), "the style's transparency");
+    assert_eq!(n.extras().graphic_style, None, "no link to a style of another document");
+}

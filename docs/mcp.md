@@ -11574,9 +11574,10 @@ color. With Override Character Color on, its characters lose the fill and stroke
 graphic style is applied to type; a `color` given to `text.create` keeps the characters' fill. Type made with a graphic
 style's look takes the style's opacity and blend mode and is linked to it; otherwise the type keeps its own opacity and
 blend mode. New art and type are linked to the style only in the document the style was picked in, or the selection
-it was taken from was in; in another document they take the look without the link. When text wrap moves new area
-type as it is made (an Auto Size frame below a wrap object grows), the template's placed gradients fit the frame the
-type ends with. Type on a Path and Area Type (`text.createInPath`) keep the default appearance.
+it was taken from was in; in another document they take the look, with the style's opacity and blend mode, without
+the link. When text wrap moves new area type as it is made (an Auto Size frame below a wrap object grows), the
+template's placed gradients fit the frame the type ends with. Area type made with `text.create` and `area` takes the
+template too; Type on a Path and area type made with `text.createInPath` keep the default appearance.
 `appearance.setNewArtBasic` rejects an `on` value that is not a boolean. Omitting `on` toggles the current preference.
 `appearance.setNewArt {fill?, stroke?, weight?, cap?, join?, miterLimit?, dash?, dashOffset?, fillOverprint?,
 strokeOverprint?}` sets new art's fill, stroke and stroke options whatever is selected, and leaves the selection, its

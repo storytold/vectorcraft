@@ -280,6 +280,8 @@ pub(crate) struct NewArt {
     opacity: f32,
     blend: BlendMode,
     style: Option<String>,
+    /// Taken from a graphic style, linked to it or not (a style from another document is not).
+    styled: bool,
     /// From the template: placed gradients are relative to the unit box.
     unit_box: bool,
 }
@@ -287,7 +289,7 @@ pub(crate) struct NewArt {
 impl NewArt {
     /// A plain look: `appearance`, full opacity, no link.
     pub(crate) fn plain(appearance: Appearance) -> Self {
-        Self { appearance, opacity: 1.0, blend: BlendMode::Normal, style: None, unit_box: false }
+        Self { appearance, opacity: 1.0, blend: BlendMode::Normal, style: None, styled: false, unit_box: false }
     }
 
     /// Give new object `n` (in `d`) this look: its placed gradients land relative to its bounds, and
@@ -295,7 +297,7 @@ impl NewArt {
     /// unless the look is a graphic style's).
     pub(crate) fn apply(&self, d: &mut vectorcraft_doc::Document, n: &mut Node) {
         self.place(n);
-        if matches!(n.kind, NodeKind::Text(_)) && self.style.is_none() {
+        if matches!(n.kind, NodeKind::Text(_)) && !self.styled {
             return;
         }
         (n.opacity, n.blend) = (self.opacity, self.blend);
@@ -346,21 +348,28 @@ impl Session {
             st.width = width;
         }
         let (opacity, blend, style) = self.new_art_transparency();
-        NewArt { appearance, opacity, blend, style: style.map(str::to_string), unit_box: true }
+        NewArt { appearance, opacity, blend, style: style.map(str::to_string), styled: self.new_art_styled(), unit_box: true }
     }
 
     /// The look of new type (`text.create`): the template's fills, strokes and effects when it is
-    /// more than one plain fill and stroke or comes from a graphic style, else none of its own, so
-    /// the characters' fill and stroke show. The template is not repainted with the fill and
-    /// stroke proxies.
+    /// more than one plain fill and stroke or comes from a graphic style (of this document or
+    /// another), else none of its own, so the characters' fill and stroke show. The template is
+    /// not repainted with the fill and stroke proxies.
     pub(crate) fn new_type_look(&self) -> NewArt {
         let plain = || NewArt::plain(Appearance::default());
         let Some(t) = self.template() else { return plain() };
-        let (opacity, blend, style) = self.new_art_transparency();
-        if t.is_basic() && style.is_none() {
+        let styled = self.new_art_styled();
+        if t.is_basic() && !styled {
             return plain();
         }
-        NewArt { appearance: t.into_owned(), opacity, blend, style: style.map(str::to_string), unit_box: true }
+        let (opacity, blend, style) = self.new_art_transparency();
+        NewArt { appearance: t.into_owned(), opacity, blend, style: style.map(str::to_string), styled, unit_box: true }
+    }
+
+    /// Does the next object drawn take its look from a graphic style, in this document or the one
+    /// the style was taken from?
+    fn new_art_styled(&self) -> bool {
+        !self.basic_only() && self.paint.style.is_some()
     }
 
     /// The appearance of the next object drawn (the Appearance panel shows it with nothing
