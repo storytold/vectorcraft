@@ -165,6 +165,7 @@ impl VectorcraftApp {
                 view_moved: None,
                 hover_cursor: None,
                 hover_object: None,
+                sample_color: None,
                 grab: None,
                 carry_target: None,
                 removed_press: false,

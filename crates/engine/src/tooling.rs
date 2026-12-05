@@ -1623,6 +1623,13 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.hover_object(cx, p, mods))
     }
 
+    /// The colour a Shift-click of the Eyedropper would sample at `p`, on the same tool context a
+    /// click builds ([`vectorcraft_tools::xform::sample_color_at`]). None where that click reads no
+    /// art. Reading it does not change the document.
+    pub fn eyedropper_sample_color(&mut self, p: Point, view: ViewInfo) -> Option<vectorcraft_color::Color> {
+        self.with_tool_cx(view, |_, cx| vectorcraft_tools::xform::sample_color_at(cx, p))
+    }
+
     pub fn tool_options(&self) -> Value {
         self.tool.options()
     }

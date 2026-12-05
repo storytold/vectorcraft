@@ -55,6 +55,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("keyHoldDelay", "How long, in seconds, a key must be held before its hold shortcut runs instead of its usual shortcut."),
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
     ("japaneseCropMarks", "Create Trim Marks draws Japanese-style marks instead of Roman ones."),
+    ("showSamplingRing", "While Shift is held, the Eyedropper shows a ring of the colour a click would sample and the colour it replaces."),
     ("newArtBasic", "New art takes only the fill and stroke of the selection; off, it takes the selected object's whole appearance."),
     (
         "constrainProportions",
