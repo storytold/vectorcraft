@@ -117,13 +117,17 @@ fn traces(path: &PathData, corners: &[Point; 4]) -> bool {
     if (0..n).any(|i| !straight(&sp.anchors[i], &sp.anchors[(i + 1) % n])) {
         return false;
     }
+    // A last anchor on the first one only closes the path: the check above has kept its handles on that
+    // point, so the corners are read without it.
+    let m = if sp.anchors[n - 1].p == sp.anchors[0].p { n - 1 } else { n };
     let points: Vec<Point> = sp
         .anchors
         .iter()
+        .take(m)
         .enumerate()
         .filter_map(|(i, a)| {
-            let prev = sp.anchors[(i + sp.anchors.len() - 1) % sp.anchors.len()].p;
-            let next = sp.anchors[(i + 1) % sp.anchors.len()].p;
+            let prev = sp.anchors[(i + m - 1) % m].p;
+            let next = sp.anchors[(i + 1) % m].p;
             let interior = (prev.x == a.p.x && a.p.x == next.x && a.p.y > prev.y.min(next.y) && a.p.y < prev.y.max(next.y))
                 || (prev.y == a.p.y && a.p.y == next.y && a.p.x > prev.x.min(next.x) && a.p.x < prev.x.max(next.x));
             (!interior).then_some(a.p)
