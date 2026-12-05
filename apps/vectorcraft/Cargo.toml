@@ -23,10 +23,7 @@ vectorcraft-text = { workspace = true }
 # the update client.
 craft = { workspace = true, features = ["ui", "ui-app", "settings", "automation", "platform", "window", "dialogs", "print", "update"] }
 craft-nightly = { workspace = true }
-# `links` makes egui's OpenUrl output (every link the app opens) start the system browser; without it egui-winit only
-# logs the request. Remove it when the craft-libs pin includes storytold/craft-libs#5083, which opens links in the
-# shared app setup.
-eframe = { workspace = true, features = ["clipboard", "default_fonts", "links", "wayland", "x11"] }
+eframe = { workspace = true, features = ["clipboard", "default_fonts", "wayland", "x11"] }
 egui = { workspace = true }
 egui_extras = { workspace = true }
 serde_json = { workspace = true }
@@ -39,6 +36,9 @@ arboard = { workspace = true, features = ["image-data", "wayland-data-control"] 
 image = { workspace = true }
 # The window's monitors, size and position (the same winit eframe runs on).
 winit = { version = "0.30", default-features = false }
+# Opens the files View PDF after Saving and Show in Browser wrote in the default web browser
+# (src/host_services.rs). MIT OR Apache-2.0.
+webbrowser = "1.2"
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = { workspace = true }
