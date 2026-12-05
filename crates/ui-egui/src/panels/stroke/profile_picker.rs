@@ -396,11 +396,14 @@ impl Component for ProfileSelect {
         if !cx.is_focused() {
             return;
         }
-        if let Some((mv, _)) = cx.intents().take_move()
-            && let Some(target) = self.nav_target(cx.value().cloned().as_ref(), mv)
-        {
-            cx.propose(target);
-            cx.commit();
+        while let Some((mv, _)) = cx.intents().take_move() {
+            if cx.in_wheel_run() {
+                cx.commit();
+            }
+            if let Some(target) = self.nav_target(cx.value().cloned().as_ref(), mv) {
+                cx.propose(target);
+                cx.commit();
+            }
         }
         if let Some(typed) = cx.intents().take_text() {
             let folder = cx.env.folder();
