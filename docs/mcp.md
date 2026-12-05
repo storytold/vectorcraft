@@ -11952,6 +11952,9 @@ When placed editable art names a font family it does not define as a composite f
 composite font of that name, the placed type gets a free name such as "Name 2" so it keeps the font it was laid out in.
 A placed live dimension's label options take the same new name, so a redrawn label keeps that font; a document
 composite font with the same name and the same definition is reused, and the dimension keeps its own spelling of it.
+A composite font of the placed file that is named like an installed font, or whose own name or part values are out of
+range, does not come in: the file's type was laid out without it, and keeps that font. Two definitions of one name
+that both come in still refuse the placement.
 A DCS file (Desktop Color Separation, version 1.0 or 2.0: an EPS file whose header names one EPS program per printing
 plate, <http://www.telegraphics.net/doc/DCS.txt>) is placed only from its `path` with link, as one linked image
 ([Import DCS files](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-other-file-types/import-dcs-files.html)).
@@ -12846,7 +12849,11 @@ from the bottom-left corner of the first artboard (or `artboard`), in drawing un
 width profiles, arrowheads, dashes offset into their pattern) as filled outlines; `"editability"` keeps type as text
 and every stroke a line. `alterPaths` writes as filled outlines those strokes (with `"editability"` too), strokes
 wider than the widest lineweight (2.11 mm), and every stroke in R13 and R14, which have no lineweights; it keeps other
-strokes as lines. `outlineText` outlines type, `selectedOnly` writes only the
+strokes as lines. `outlineText` outlines type. `groupBlocks: true` (Always Export Group as Block Reference; default
+`false`, and `dxfPreset` does not set it) writes each group as a block definition holding its contents, placed by one
+INSERT on its layer at the origin, unscaled; a group inside it becomes a block placed inside that block, and a group
+that writes nothing writes no block. Block names come from the group names (`Group` for an unnamed one), made unique
+with `_2`, `_3`…. `selectedOnly` writes only the
 selected objects in their layers (every export takes it), and `useArtboards: true` writes one drawing per chosen
 artboard holding the art over it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
 software that the call does not give: version `2000` (the oldest version that has both lightweight polylines and lineweights), `unit:
