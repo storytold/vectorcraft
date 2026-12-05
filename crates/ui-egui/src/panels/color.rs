@@ -180,6 +180,20 @@ pub(crate) fn gamut(_app: &VectorcraftApp) -> Gamut<'static> {
     })
 }
 
+/// The printable test of [`gamut`] in the CMYK space of `inks` instead of the active one, for a
+/// picker that edits a document other than the front one.
+pub(crate) fn gamut_of(inks: std::sync::Arc<cms::Cms>) -> Gamut<'static> {
+    Gamut::new(move |c: Srgba| {
+        // The picker samples display sRGB: the same color in the document's RGB space.
+        let color = crate::screen_color::sampled(&inks, [c.r, c.g, c.b]);
+        if !inks.out_of_gamut(&color) {
+            return c;
+        }
+        let [r, g, b] = inks.display_rgb(&inks.convert(&color, cms::Model::Cmyk, inks.settings().intent));
+        Srgba::new(r, g, b, c.a)
+    })
+}
+
 /// Serde reader for [`crate::UiState::color_panel`]: junk gives the default, so an unknown value
 /// doesn't lose the rest of the preferences.
 pub fn deserialize_panel_state<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ColorPanelState, D::Error> {
