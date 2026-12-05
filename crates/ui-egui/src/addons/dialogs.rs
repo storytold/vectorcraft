@@ -163,8 +163,9 @@ pub(crate) fn open_with(
 
 /// The dialog the menu item of command `id` opens, with no params; `None` for another command.
 pub(crate) fn open_from_menu(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, String>> {
-    use super::{color, document, pathtools, select, typetools};
+    use super::{cleanup, color, document, pathtools, select, typetools};
     let open: fn(&mut VectorcraftApp) -> Result<Value, String> = match id {
+        cleanup::release::COMMAND => cleanup::release::open,
         document::FLOOD_FILL => document::open_flood_fill,
         pathtools::set_corners::COMMAND => pathtools::set_corners::open,
         pathtools::dashes::COMMAND => pathtools::dashes::open,

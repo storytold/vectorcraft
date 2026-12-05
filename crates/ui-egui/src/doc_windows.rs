@@ -131,10 +131,6 @@ pub struct Windows {
     known: Vec<u64>,
     /// The documents' views beyond the one each shows ([`views`]).
     pub(crate) views: Views,
-    /// The panes drawn outside Tile in this frame so far (the floating windows', the main window's while the current
-    /// window floats), back to front, with the art area each takes drops in; and those of the last frame.
-    pub(crate) noted: Vec<(Win, egui::Rect)>,
-    pub(crate) last_noted: Vec<(Win, egui::Rect)>,
     /// The main window's density and the floating windows' ([`floating_ppi`]) when the views were
     /// last settled each frame ([`VectorcraftApp::settle_screen_ppi_if_changed`]).
     pub(crate) settled: Option<(crate::ScreenPpi, Vec<FloatingPpi>)>,
@@ -373,12 +369,10 @@ pub(crate) fn focus_main_window(app: &VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Draw the floating document windows, after the main window's canvas, then the drop catcher of the main window's
-/// pane, which waited for the current window's body. Call once per frame from the main window. Art released over a
-/// pane in the frame the pointer reached it drops there then.
+/// pane, which waited for the current window's body. Call once per frame from the main window.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     show_windows(app, ui);
     crate::canvas::panes::catch_waiting(app, ui);
-    crate::canvas::panes::drop_released(app);
 }
 
 /// [`show`]'s windows.
