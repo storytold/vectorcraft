@@ -68,8 +68,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Profile",
             [],
             None,
-            "{name?} remove a built-in or saved profile from the Profile list (default: the selected stroke's); \"uniform\" can't be deleted, and strokes keep their widths → {deleted}",
-            has_deletable_profiles,
+            "{name?} remove a saved profile from the Profile list (default: the selected stroke's); built-in profiles can't be deleted, and strokes keep their widths → {deleted}",
+            has_saved_profiles,
             profile_delete
         ),
         cmd!(
@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Profiles",
             [],
             None,
-            "{} remove every saved profile and restore the default built-in profiles and order → {removed: count}",
+            "{} remove every saved profile and restore the default order → {removed: count}",
             can_reset_profiles,
             profile_reset
         ),
@@ -734,7 +734,6 @@ impl Session {
         let uniform = ProfileEntry { id: uniform.id, label: uniform.label, points: uniform.points, built_in: true };
         let candidates: Vec<ProfileEntry<'_>> = WidthProfile::PRESETS[1..]
             .iter()
-            .filter(|p| !self.prefs.hidden_width_profiles.iter().any(|h| h == p.id))
             .map(|p| ProfileEntry { id: p.id, label: p.label, points: p.points, built_in: true })
             .chain(self.prefs.width_profiles.iter().map(|p| ProfileEntry { id: &p.name, label: &p.name, points: &p.profile.points, built_in: false }))
             .collect();
@@ -779,10 +778,9 @@ impl Session {
         (1..).map(|n| format!("Width Profile {n}")).find(|n| !self.profile_name_taken(n)).unwrap_or_default()
     }
 
-    /// Does a listed or built-in profile have `name` as its id or label (ignoring case)?
+    /// Does a listed profile have `name` as its id or label (ignoring case)?
     fn profile_name_taken(&self, name: &str) -> bool {
         self.profile_entries().any(|e| e.id.eq_ignore_ascii_case(name) || e.label.eq_ignore_ascii_case(name))
-            || WidthProfile::PRESETS.iter().any(|b| b.id.eq_ignore_ascii_case(name) || b.label.eq_ignore_ascii_case(name))
     }
 
     /// The variable width Add to Profiles saves: the shown stroke's profile, when it isn't listed.
@@ -804,27 +802,18 @@ fn has_saved_profiles(s: &Session) -> std::result::Result<(), String> {
     if s.prefs.width_profiles.is_empty() { Err("no saved profiles".into()) } else { Ok(()) }
 }
 
-fn has_deletable_profiles(s: &Session) -> std::result::Result<(), String> {
-    if s.prefs.width_profiles.is_empty() && !s.profile_entries().any(|e| e.id != WidthProfile::PRESETS[0].id) {
-        Err("no deletable profiles".into())
-    } else {
-        Ok(())
-    }
-}
-
 fn can_reset_profiles(s: &Session) -> std::result::Result<(), String> {
-    if s.prefs.width_profiles.is_empty() && s.prefs.width_profile_order.is_empty() && s.prefs.hidden_width_profiles.is_empty() {
+    if s.prefs.width_profiles.is_empty() && s.prefs.width_profile_order.is_empty() {
         Err("no saved profiles".into())
     } else {
         Ok(())
     }
 }
 
-/// The default order of reorderable profiles (visible built-ins after Uniform, then saved profiles).
+/// The default order of reorderable profiles (the built-ins after Uniform, then saved profiles).
 fn default_profile_order(s: &Session) -> Vec<String> {
     WidthProfile::PRESETS[1..]
         .iter()
-        .filter(|p| !s.prefs.hidden_width_profiles.iter().any(|h| h == p.id))
         .map(|p| p.id.to_string())
         .chain(s.prefs.width_profiles.iter().map(|sp| sp.name.clone()))
         .collect()
@@ -853,36 +842,24 @@ fn profile_delete(s: &mut Session, p: &Value) -> Result<Value> {
         None => {
             let shown = s.shown_stroke().and_then(|st| st.profile);
             let entry = shown.as_ref().and_then(|p| s.profile_entry(Some(p)));
-            entry.map(|e| e.id.to_string()).ok_or_else(|| bad(C, "give a name, or select a stroke with a deletable profile"))?
+            entry.map(|e| e.id.to_string()).ok_or_else(|| bad(C, "give a name, or select a stroke with a saved profile"))?
         }
     };
-    let uniform = WidthProfile::PRESETS[0];
-    if name == uniform.id || name.eq_ignore_ascii_case(uniform.label) {
-        return Err(bad(C, "Uniform can't be deleted"));
+    if WidthProfile::PRESETS.iter().any(|b| b.id == name || b.label == name) {
+        return Err(bad(C, format!("{name} is built in and can't be deleted")));
     }
-    let deleted = if let Some(preset) = WidthProfile::PRESETS[1..]
-        .iter()
-        .find(|b| (b.id == name || b.label.eq_ignore_ascii_case(&name)) && !s.prefs.hidden_width_profiles.iter().any(|h| h == b.id))
-    {
-        s.prefs.hidden_width_profiles.push(preset.id.to_string());
-        preset.id.to_string()
-    } else if let Some(i) = s.prefs.width_profiles.iter().position(|sp| sp.name == name) {
-        s.prefs.width_profiles.remove(i);
-        name
-    } else {
-        return Err(bad(C, format!("no profile called {name}")));
-    };
-    s.prefs.width_profile_order.retain(|id| id != &deleted);
+    let i = s.prefs.width_profiles.iter().position(|sp| sp.name == name).ok_or_else(|| bad(C, format!("no saved profile called {name}")))?;
+    s.prefs.width_profiles.remove(i);
+    s.prefs.width_profile_order.retain(|id| id != &name);
     if s.prefs.width_profile_order == default_profile_order(s) {
         s.prefs.width_profile_order.clear();
     }
-    Ok(json!({ "deleted": deleted }))
+    Ok(json!({ "deleted": name }))
 }
 
 fn profile_reset(s: &mut Session, _: &Value) -> Result<Value> {
     let removed = std::mem::take(&mut s.prefs.width_profiles).len();
     s.prefs.width_profile_order.clear();
-    s.prefs.hidden_width_profiles.clear();
     Ok(json!({ "removed": removed }))
 }
 

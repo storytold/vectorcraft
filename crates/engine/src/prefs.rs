@@ -378,10 +378,6 @@ pub struct Prefs {
     /// Preferences dialog field, so resetting preferences keeps it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub width_profile_order: Vec<String>,
-    /// Built-in non-uniform width profile ids deleted/hidden by the user; Reset Profiles clears
-    /// this list to restore all built-in presets.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hidden_width_profiles: Vec<String>,
     /// General → Use Japanese Crop Marks: the style of Create Trim Marks and Effect → Crop Marks.
     pub japanese_crop_marks: bool,
     /// Appearance panel → New Art Has Basic Appearance (on): new art takes one fill and stroke;
@@ -742,7 +738,6 @@ impl Default for Prefs {
             gradient_presets: vec![],
             width_profiles: vec![],
             width_profile_order: vec![],
-            hidden_width_profiles: vec![],
             japanese_crop_marks: false,
             new_art_basic: true,
             color_themes: vec![],

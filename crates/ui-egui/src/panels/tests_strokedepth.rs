@@ -342,7 +342,7 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
     assert!(panel.shows("Add to Profiles"), "dropdown shows Add to Profiles footer button");
     assert!(panel.shows("Delete Profile"), "dropdown shows Delete Profile footer button");
     assert!(panel.shows("Reset Profiles"), "dropdown shows Reset Profiles footer button");
-    assert!(panel.enabled("Delete Profile"), "non-Uniform built-in profile can be deleted");
+    assert!(!panel.enabled("Delete Profile"), "a built-in profile can't be deleted");
     assert!(
         panel.rect("Reset Profiles").left() >= panel.rect("Delete Profile").right() - 0.5
             && panel.rect("Delete Profile").left() >= panel.rect("Add to Profiles").right() - 0.5,
@@ -354,13 +354,6 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
     panel.click("Uniform");
     panel.click_role("Profile", Role::COMBO_BOX);
     assert!(!panel.enabled("Delete Profile"), "Uniform profile cannot be deleted");
-
-    // Non-Uniform built-in ("Taper Start") can be deleted directly from the dropdown footer.
-    panel.click("Taper Start");
-    panel.click_role("Profile", Role::COMBO_BOX);
-    assert!(panel.enabled("Delete Profile"));
-    panel.click("Delete Profile");
-    assert!(!panel.app().session.profile_entries().any(|e| e.id == "taperStart"), "built-in preset was deleted");
 
     // Custom profile: clicking Add to Profiles saves immediately without opening a name dialog,
     // and user-added rows hide their text captions in the dropdown.
@@ -412,7 +405,7 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
         assert!(app.session.profile_entries().any(|e| !e.built_in), "cancelling reset preserves profiles");
     }
 
-    // Confirming OK executes the reset and restores deleted built-ins.
+    // Confirming OK executes the reset.
     panel.click_role("Profile", Role::COMBO_BOX);
     panel.click("Reset Profiles");
     let mut app = panel.app();
@@ -423,7 +416,6 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
     });
     crate::dialogs::confirm::pump(&mut app, &ctx);
     assert!(app.session.profile_entries().all(|e| e.built_in), "Reset Profiles clears saved presets");
-    assert!(app.session.profile_entries().any(|e| e.id == "taperStart"), "Reset Profiles restores deleted built-ins");
 }
 
 #[test]

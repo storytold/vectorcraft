@@ -917,7 +917,7 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let actions = ProfileActions {
         can_add: cur.is_some() && brushed != Some(true) && crate::menus::enabled(app, "stroke.widthProfile.add"),
-        can_delete: cur.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| e.id != "uniform")
+        can_delete: cur.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| !e.built_in)
             && brushed != Some(true)
             && crate::menus::enabled(app, "stroke.widthProfile.delete"),
         can_reset: crate::menus::enabled(app, "stroke.widthProfile.reset"),
@@ -990,10 +990,10 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new("ui.stroke.options"), CommandState::new().title(options));
     let enabled = |id: &str| crate::menus::enabled(app, id);
     states.set(add_profile(app), CommandState::new().title(tl!("Add to Profiles…")).enabled(enabled("stroke.widthProfile.add")));
-    // Deletes the selected stroke's non-Uniform profile.
+    // Deletes the selected stroke's saved profile.
     let shown = current_stroke(app).and_then(|s| s.profile);
-    let deletable = shown.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| e.id != "uniform");
-    states.set(CommandRef::new("stroke.widthProfile.delete"), CommandState::new().title(tl!("Delete Profile")).enabled(deletable));
+    let saved = shown.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| !e.built_in);
+    states.set(CommandRef::new("stroke.widthProfile.delete"), CommandState::new().title(tl!("Delete Profile")).enabled(saved));
     states.set(
         CommandRef::new("stroke.widthProfile.reset"),
         CommandState::new().title(tl!("Reset Profiles")).enabled(enabled("stroke.widthProfile.reset")),

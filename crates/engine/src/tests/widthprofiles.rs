@@ -84,7 +84,7 @@ fn add_list_apply_delete_reset() {
 }
 
 #[test]
-fn uniform_cant_be_deleted_and_built_ins_delete_and_reset() {
+fn built_ins_cant_be_deleted_and_names_stay_unique() {
     let (mut s, id) = session_with_line();
     set_profile(&mut s, id, custom());
     for taken in ["lens", "Taper Start", "UNIFORM"] {
@@ -92,30 +92,16 @@ fn uniform_cant_be_deleted_and_built_ins_delete_and_reset() {
     }
     assert!(s.execute("stroke.widthProfile.add", &json!({"name": "  "})).is_err());
     s.execute("stroke.widthProfile.add", &json!({"name": "Mine"})).unwrap();
-
-    // Uniform cannot be deleted by id or label, nor when selected on the stroke.
-    s.execute("stroke.set", &json!({"profile": "uniform"})).unwrap();
-    assert!(s.execute("stroke.widthProfile.delete", &json!({})).is_err());
-    for u in ["uniform", "Uniform", "UNIFORM"] {
-        let e = s.execute("stroke.widthProfile.delete", &json!({"name": u})).unwrap_err().to_string();
-        assert!(e.contains("Uniform"), "{u}: {e}");
+    for b in ["lens", "Lens", "uniform", "wave"] {
+        let e = s.execute("stroke.widthProfile.delete", &json!({"name": b})).unwrap_err().to_string();
+        assert!(e.contains("built in"), "{b}: {e}");
     }
-
-    // Non-uniform built-in profiles CAN be deleted (by name/id or active selection) and restored on Reset.
-    assert_eq!(s.execute("stroke.widthProfile.delete", &json!({"name": "Lens"})).unwrap()["deleted"], "lens");
-    assert!(!s.profile_entries().any(|e| e.id == "lens"));
+    // With a built-in profile selected, Delete has nothing to delete.
     s.execute("stroke.set", &json!({"profile": "pinch"})).unwrap();
-    assert_eq!(s.execute("stroke.widthProfile.delete", &json!({})).unwrap()["deleted"], "pinch");
-    assert!(!s.profile_entries().any(|e| e.id == "pinch"));
-    assert!(s.execute("stroke.widthProfile.delete", &json!({"name": "Lens"})).is_err(), "already deleted");
-
+    assert!(s.execute("stroke.widthProfile.delete", &json!({})).is_err());
     assert!(s.execute("stroke.widthProfile.delete", &json!({"name": "Other"})).is_err());
     assert_eq!(s.next_profile_name(), "Width Profile 1");
     assert_eq!(s.execute("stroke.widthProfile.delete", &json!({"name": "Mine"})).unwrap()["deleted"], "Mine");
-
-    // Reset restores all deleted built-ins as well.
-    assert!(s.execute("stroke.widthProfile.reset", &json!({})).is_ok());
-    assert_eq!(ids(&s.execute("stroke.widthProfile.list", &json!({})).unwrap()), WidthProfile::PRESETS.iter().map(|p| p.id).collect::<Vec<_>>());
 }
 
 #[test]

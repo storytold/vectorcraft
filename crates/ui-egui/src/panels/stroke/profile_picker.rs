@@ -563,7 +563,7 @@ fn show_popup_body(
     Stack::new()
         .fill_width()
         .footer(|ui, _| {
-            footer_action = show_footer(ui, view.list_id, actions);
+            footer_action = show_footer(ui, view.list_id, actions, view.saved);
         })
         .show(ui, |ui, _| {
             let saved_for_rename = view.saved.clone();
@@ -625,7 +625,10 @@ fn show_popup_body(
     (events, footer_action, menu_action)
 }
 
-fn show_footer(ui: &mut egui::Ui, list_id: egui::Id, actions: ProfileActions) -> Option<ProfileAction> {
+fn show_footer(ui: &mut egui::Ui, list_id: egui::Id, actions: ProfileActions, saved: &HashSet<String>) -> Option<ProfileAction> {
+    // Only saved profiles can be deleted; the built-in ones stay in the list.
+    let droppable = saved.clone();
+    let is_saved = move |key: &ProfileRowKey| key.profile().is_some_and(|id| droppable.contains(id));
     // End-edge placement lays out actions from the right edge inward, so index 0 (`Reset Profiles`)
     // sits rightmost, with `Delete Profile` and `Add to Profiles` to its left.
     let bar = FooterBar::actions([
@@ -634,7 +637,7 @@ fn show_footer(ui: &mut egui::Ui, list_id: egui::Id, actions: ProfileActions) ->
             .enabled(actions.can_delete)
             .takes_drops_disabled(true)
             .drop_hint(tl!("Delete Profile"))
-            .accepts_drops::<ListDrag<ProfileRowKey>>(move |drag| drag.list == list_id && drag.keys.iter().any(ProfileRowKey::is_reorderable)),
+            .accepts_drops::<ListDrag<ProfileRowKey>>(move |drag| drag.list == list_id && drag.keys.iter().any(&is_saved)),
         FooterAction::new(IconId::new("dc-new-item"), tl!("Add to Profiles")).enabled(actions.can_add),
     ])
     .show_footer(ui);
@@ -642,7 +645,7 @@ fn show_footer(ui: &mut egui::Ui, list_id: egui::Id, actions: ProfileActions) ->
     if let Some(drop) = &bar.dropped
         && drop.index == 1
         && let Some(id) = drop.payload::<ListDrag<ProfileRowKey>>().and_then(|d| d.keys.iter().find_map(ProfileRowKey::profile))
-        && id != UNIFORM_ID
+        && saved.contains(id)
     {
         return Some(ProfileAction::Delete(Some(id.to_owned())));
     }
@@ -696,7 +699,7 @@ fn show_row_menu(
         if is_saved && MenuItem::new(tl!("Rename…")).show(ui).ran {
             start_rename = true;
         }
-        if MenuItem::new(tl!("Delete Profile")).show(ui).ran {
+        if is_saved && MenuItem::new(tl!("Delete Profile")).show(ui).ran {
             action = Some(ProfileAction::Delete(Some(target.clone())));
         }
     });
