@@ -42,7 +42,7 @@ pub(super) use texts::wraps_held;
 
 pub(super) use images::PAYLOAD;
 #[cfg(test)]
-pub(super) use images::{IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT};
+pub(super) use images::{COLORIZED, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT};
 #[cfg(test)]
 pub(super) use paints::{
     GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, SCANNED_DEFINITIONS, STOP_LINKS,
@@ -330,6 +330,9 @@ pub(super) struct Writer<'a> {
     /// The images read so far and their pixels: an image placed again, and each piece of a warped
     /// image, is read once.
     read_samples: images::SampleCache,
+    /// The pixels read last that were written as an ink's tints, the ink's `XC` operands and tint,
+    /// and the tints ([`Self::inked`]).
+    last_inked: Option<(images::Read, (String, u32), images::Read)>,
     /// The images written whole so far, by the address of their data (which each entry keeps), each
     /// with the index of its samples in [`Self::payloads`].
     whole_images: HashMap<usize, (Arc<Vec<u8>>, usize)>,
@@ -432,6 +435,7 @@ impl<'a> Writer<'a> {
             definition_symbol_nodes: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
+            last_inked: None,
             whole_images: HashMap::new(),
             shown: vec![],
             windowed: None,
@@ -821,7 +825,7 @@ impl<'a> Writer<'a> {
                     self.shown.push(b.to_path(0.1));
                 }
                 self.windowed = None;
-                self.image(&self.doc.shown_image(n, im), xy);
+                self.image(n, &self.doc.shown_image(n, im), xy);
                 if masked.is_some() {
                     self.shown.pop();
                     mask_window = self.windowed.take();
@@ -962,7 +966,7 @@ impl<'a> Writer<'a> {
         let Some(near) = vectorcraft_doc::image_quad::nearest_affine(n) else { return };
         self.warn(DEEP_DISTORTED);
         self.windowed = None;
-        self.image(&vectorcraft_doc::ImageObject { xf: near, ..self.doc.shown_image(n, im).into_owned() }, xy);
+        self.image(n, &vectorcraft_doc::ImageObject { xf: near, ..self.doc.shown_image(n, im).into_owned() }, xy);
     }
 
     /// Live object `n`, of transparency `xy`, as a group of its art, with `warning` when it is given.
