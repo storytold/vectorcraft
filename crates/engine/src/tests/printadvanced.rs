@@ -152,6 +152,31 @@ fn print_as_bitmap_prints_all_of_a_long_artboard() {
     assert!(b.x0 <= 0.0 && b.x1 >= 9000.0, "the image covers the artboard: {b:?}");
 }
 
+/// A raster effects resolution that isn't a number prints at the resolution the document reads it
+/// as (72 ppi), not as an empty page.
+#[test]
+fn print_as_bitmap_of_a_resolution_that_is_not_a_number_prints_at_72_ppi() {
+    let (s, _) = session();
+    let saved = s.prefs.flattener_presets.clone();
+    let set = settings(json!({"advanced": {"printAsBitmap": true}}));
+    let widths = |ppi: f64| {
+        let mut d = doc(&s).clone();
+        d.raster_effects_ppi = ppi;
+        let bitmap = crate::cmd::printadvanced::prepare("file.print", &d, &set, &saved, false).unwrap().unwrap();
+        let mut widths = vec![];
+        bitmap.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                widths.push(im.width);
+            }
+        });
+        widths
+    };
+    let at_72 = widths(72.0);
+    assert_eq!(at_72.len(), 1, "{at_72:?}");
+    assert_eq!(widths(f64::NAN), at_72);
+    assert!(widths(144.0)[0] > at_72[0], "the resolution decides the image's size");
+}
+
 /// Appearance of Black › Printing / Exporting (#394): Print as Bitmap draws pure CMYK black as RGB
 /// black when `rich_black` is on.
 #[test]

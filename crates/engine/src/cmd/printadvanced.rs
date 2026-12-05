@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use craft_print::raster::{RasterLimits, raster_grid};
 use vectorcraft_doc::marks::outset;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, LayerColor, Node, NodeKind};
 use vectorcraft_geom::{Affine, Rect};
@@ -77,21 +78,13 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
     let mut images = vec![];
     for (_, r) in regions {
         let area = outset(r, bleed);
-        // At most MAX_PIXELS, and no side longer than the renderer draws (rounded up to whole
-        // pixels below).
-        let side = area.width().max(area.height()).max(1.0);
-        let longest = f64::from(vectorcraft_render::MAX_RASTER_SIDE) - 2.0;
-        let scale = (doc.raster_effects_ppi / 72.0).min((MAX_PIXELS / (area.width() * area.height()).max(1.0)).sqrt()).min(longest / side);
-        if !(scale.is_finite() && scale > 0.0) {
-            continue;
-        }
-        // Whole pixels.
-        let region = Rect::new(
-            area.x0,
-            area.y0,
-            area.x0 + (area.width() * scale).ceil().max(1.0) / scale,
-            area.y0 + (area.height() * scale).ceil().max(1.0) / scale,
-        );
+        // At most MAX_PIXELS, and one pixel inside the side the renderer draws, which may round
+        // the grid's side up once more.
+        let limits = RasterLimits { max_pixels: MAX_PIXELS, max_side: vectorcraft_render::MAX_RASTER_SIDE - 1 };
+        let grid = raster_grid(area.width(), area.height(), doc.raster_ppi(), limits).map_err(|e| bad(cmd, e))?;
+        let scale = grid.scale;
+        let (width, height) = grid.size();
+        let region = Rect::new(area.x0, area.y0, area.x0 + width, area.y0 + height);
         let img = renderer.render_region_with(&art, region, scale, &opts);
         if img.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
             continue;
