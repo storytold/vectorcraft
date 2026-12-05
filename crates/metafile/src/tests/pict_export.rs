@@ -334,6 +334,25 @@ fn pict_polygon_sizes_fit_a_signed_word() {
 }
 
 #[test]
+fn pict_warns_when_curved_fills_fit_only_after_coarsening() {
+    // At the finest flatness the circles hold more points than one polygon; coarser, they fit.
+    let circles: Vec<BezPath> = (0..900)
+        .map(|i| {
+            let center = (f64::from(i % 30) * 4.5 + 5.0, f64::from(i / 30) * 4.5 + 5.0);
+            vectorcraft_geom::kurbo::Circle::new(center, 2.0).to_path(0.01)
+        })
+        .collect();
+    let small = pict(&doc_with(140.0, 140.0, vec![compound(&circles[..1], FillRule::EvenOdd)]));
+    assert!(small.warnings.is_empty(), "{:?}", small.warnings);
+    let out = pict(&doc_with(140.0, 140.0, vec![compound(&circles, FillRule::EvenOdd)]));
+    assert!(out.warnings.iter().any(|w| w.contains("curves flattened more coarsely")), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w.contains("several polygons")), "{:?}", out.warnings);
+    assert_eq!(paint_polys(&out.bytes).len(), 1);
+    let pic = read(&out);
+    assert!(painted(&pic, (5.0, 5.0)) && painted(&pic, (135.5, 135.5)));
+}
+
+#[test]
 fn pict_coarse_flattening_keeps_small_curved_figures() {
     // Even four points per lens, plus closing points and bridges, exceed one polygon.
     // At the coarsest flatness both curves become lines between the same two endpoints.

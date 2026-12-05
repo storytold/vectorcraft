@@ -46,6 +46,8 @@ pub(crate) struct Pict {
     pub translucent_images: bool,
     /// Turned or skewed images were written upright, filling their bounds.
     pub turned_images: bool,
+    /// A fill with more points than one polygon holds was written with its curves flattened more coarsely.
+    pub coarsened_fills: bool,
     /// A fill with more points than one polygon holds was written as several polygons, so its
     /// holes may be filled.
     pub split_fills: bool,
@@ -215,11 +217,13 @@ impl Writer {
         let count = |figs: &[Vec<[i16; 2]>]| figs.iter().map(|f| f.len() + 2).sum::<usize>();
         let mut flatness = FLATNESS;
         let mut figs = self.figures(path, flatness);
+        let mut coarsened = false;
         for _ in 0..COARSER {
             if count(&figs) <= MAX_POLY_POINTS {
                 break;
             }
             flatness *= 4.0;
+            coarsened = false;
             figs = vectorcraft_geom::bez::subpaths(path)
                 .into_iter()
                 .flat_map(|(range, _)| {
@@ -227,13 +231,19 @@ impl Writer {
                     let coarse = self.figures(&subpath, flatness);
                     // A small curved figure can collapse to two points. Keep its finer outline
                     // rather than leave it out; splitting and thinning still bound polygon size.
-                    if coarse.is_empty() { self.figures(&subpath, FLATNESS) } else { coarse }
+                    if coarse.is_empty() {
+                        self.figures(&subpath, FLATNESS)
+                    } else {
+                        coarsened |= subpath.elements().iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..)));
+                        coarse
+                    }
                 })
                 .collect();
         }
         if figs.is_empty() {
             return;
         }
+        self.lost.coarsened_fills |= coarsened;
         let mut group: Vec<&[[i16; 2]]> = vec![];
         let mut points = 0;
         let thinned: Vec<Vec<[i16; 2]>> = figs
