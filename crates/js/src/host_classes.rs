@@ -125,6 +125,8 @@ pub struct HostClass {
 pub(crate) struct HostObj {
     pub(crate) class: u32,
     pub(crate) handle: Rc<[f64]>,
+    /// The assigned File objects and the paths last sent to their setters.
+    pub(crate) files: Vec<(Rc<str>, Value, String)>,
 }
 
 /// The estimated bytes an object of a host class holds beyond [`crate::heap::OBJECT_BYTES`] for a
@@ -153,6 +155,8 @@ pub(crate) struct Entry {
     own: Rc<HashMap<Key, bool>>,
     /// The class's own members as `reflect` lists them.
     members: Rc<[Reflected]>,
+    /// The getter and setter of each File property the class declares, by `Class.member`.
+    pub(crate) file_setters: Vec<(Rc<str>, HostFunction, HostFunction)>,
 }
 
 /// How a script may use a member of a host class.
@@ -249,6 +253,20 @@ pub fn host_ref_parts(d: &Data) -> Option<(&str, Vec<f64>)> {
 }
 
 impl Interp {
+    /// The getter and setter of File property `name` (`Class.member`) of `class` or of a class it
+    /// descends from.
+    pub(crate) fn file_accessors(&self, class: u32, name: &str) -> Option<(HostFunction, HostFunction)> {
+        let mut at = Some(class);
+        for _ in 0..=self.host_classes.len() {
+            let entry = self.host_classes.get(at? as usize)?;
+            if let Some((_, get, set)) = entry.file_setters.iter().find(|(n, _, _)| &**n == name) {
+                return Some((get.clone(), set.clone()));
+            }
+            at = entry.parent;
+        }
+        None
+    }
+
     /// Whether `k` is a member that `hasOwnProperty` reports on `id`: `id` is an object of a host
     /// class, and the closest of that class and the classes it descends from that declares `k`
     /// declares it as available.
@@ -340,7 +358,7 @@ impl Interp {
         }
         let extra = handle_bytes(handle.len());
         self.reserve_heap(crate::heap::OBJECT_BYTES.saturating_add(extra))?;
-        let mut o = Object::new(Class::Host(HostObj { class, handle: handle.into() }), Some(proto));
+        let mut o = Object::new(Class::Host(HostObj { class, handle: handle.into(), files: Vec::new() }), Some(proto));
         o.extensible = false;
         let id = self.heap.alloc_object(o);
         self.heap.bytes = self.heap.bytes.saturating_add(extra);
@@ -414,6 +432,13 @@ impl Interp {
         if self.host_ref_size(id)?.is_none() {
             return Ok(Value::Undefined);
         }
+        // The host reads File properties as the script left them, as it does for a method call. The
+        // receiver may be held only here, so it stays rooted while the files sync.
+        let mark = self.temp_roots.len();
+        self.temp_roots.push(Value::Object(id));
+        let synced = self.sync_host_files();
+        self.temp_roots.truncate(mark);
+        synced?;
         let args = self.read_index_args(id, k, probe)?;
         match f(args) {
             Ok(d) => self.write_hosted(d),
@@ -632,6 +657,17 @@ fn install_class(i: &mut Interp, class: HostClass, members: Rc<[Reflected]>, und
         parent: parent_class,
         own: Rc::new(own),
         members,
+        file_setters: class
+            .members
+            .iter()
+            .filter_map(|(name, member)| {
+                let HostMember::Property { get, set } = member else { return None };
+                if !class.info.iter().any(|(n, info)| n == name && info.data_type == "File") {
+                    return None;
+                }
+                Some((format!("{}.{name}", class.name).into(), get.clone(), set.clone()))
+            })
+            .collect(),
     });
     // The host class named `Symbol` keeps the built-in `Symbol` global. Its objects use the host prototype.
     let global = i.global;
@@ -684,9 +720,11 @@ fn fill_class(i: &mut Interp, proto: ObjId, class: &HostClass) -> JsResult<ObjId
         let prop = match member {
             HostMember::Get(f) => Prop::Accessor { get: Some(hosted_function(i, f.clone(), &full)), set: None, flags: ENUMERABLE },
             HostMember::Property { get, set } => {
-                let get = hosted_function(i, get.clone(), &full);
+                let file = class.info.iter().any(|(n, info)| n == name && info.data_type == "File");
+                let get = hosted_function_read(i, get.clone(), &full, if file { ArgRead::HostedFileGet } else { ArgRead::Hosted });
                 i.temp_roots.push(Value::Object(get));
-                Prop::Accessor { get: Some(get), set: Some(hosted_function(i, set.clone(), &full)), flags: ENUMERABLE }
+                let set = hosted_function_read(i, set.clone(), &full, if file { ArgRead::HostedFileSet } else { ArgRead::Hosted });
+                Prop::Accessor { get: Some(get), set: Some(set), flags: ENUMERABLE }
             }
             HostMember::Method(f) => Prop::Data { value: Value::Object(hosted_function(i, f.clone(), &full)), flags: 0 },
             HostMember::Unavailable(f) => {
@@ -709,6 +747,10 @@ fn fill_class(i: &mut Interp, proto: ObjId, class: &HostClass) -> JsResult<ObjId
 }
 
 fn hosted_function(i: &mut Interp, f: HostFunction, name: &str) -> ObjId {
+    hosted_function_read(i, f, name, ArgRead::Hosted)
+}
+
+fn hosted_function_read(i: &mut Interp, f: HostFunction, name: &str, read: ArgRead) -> ObjId {
     let proto = i.intrinsics.function_proto;
-    i.heap.alloc_object(Object::new(Class::Function(Func::Data { f, name: name.into(), read: ArgRead::Hosted }), Some(proto)))
+    i.heap.alloc_object(Object::new(Class::Function(Func::Data { f, name: name.into(), read }), Some(proto)))
 }

@@ -2050,6 +2050,36 @@ fn set_found_paths(d: &mut Document, base: LinkBase) {
     });
 }
 
+/// Sets each relative link path of `d`, a document read from `base`, whose file is not found to
+/// that path under `base`'s folder, so the link still looks for its file there once the art is
+/// placed into a document in another folder.
+pub(crate) fn anchor_missing_relative(d: &mut Document, base: LinkBase) {
+    if base.doc.is_none() {
+        return;
+    }
+    editing_brush_art(d, |d| {
+        let mut anchored: BTreeMap<String, String> = BTreeMap::new();
+        let mut look = |l: &LinkInfo| {
+            if Path::new(&l.path).is_relative()
+                && !anchored.contains_key(&l.path)
+                && locate(l, base).is_none()
+                && let Ok(path) = fileio::document_path(&l.path, base.doc)
+            {
+                anchored.insert(l.path.clone(), path);
+            }
+        };
+        d.visit_images(|_, im| im.link.iter().for_each(&mut look));
+        d.visit_placed(|_, p| look(&p.link));
+        if !anchored.is_empty() {
+            d.update_links(|l| {
+                if let Some(path) = anchored.get(&l.path) {
+                    l.path = path.clone();
+                }
+            });
+        }
+    });
+}
+
 /// `d`, a document saved at `doc_path`, as a reply to the caller asking now may show it: without
 /// read roots in force, `d` itself; with them, a copy in which each link [`path_shown`] does not
 /// allow names its file alone, without its relative path or the size and date kept of its file,

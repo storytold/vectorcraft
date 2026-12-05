@@ -10,7 +10,7 @@ use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
 
 use super::form;
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
 
@@ -119,11 +119,12 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     let setting = Setting::of(app);
     let fields = form::fields_of(&command_params(command, &params, setting), &params);
     let token = Arc::new(());
+    let canvas = preview_canvas(app);
     let dialog = {
         let (key, heading, opening) = (command.to_string(), heading_label(label), params.clone());
         HostedParamDialog::command(&ctx, command, fields, move |fields| {
             ParamDialog::command(key.clone(), heading.clone(), command_params(&key, &opening, setting))
-                .previews(previews)
+                .previews_on(previews, canvas)
                 .values(craft::ui::contract::Bind::bound(fields))
         })
         // The Preview box starts off, as production's dialogs did (#5360).

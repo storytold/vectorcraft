@@ -11,6 +11,7 @@ use craft::ui::docking::IconGroupSeparator;
 use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
+use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::toast::{self, Toast};
@@ -149,7 +150,6 @@ impl VectorcraftApp {
                 spelling: Default::default(),
                 text_nodes: Default::default(),
                 momentary: None,
-                momentary_keys: vec![],
                 hand: None,
                 zoom_tool: None,
                 selection_box: None,
@@ -251,6 +251,7 @@ impl VectorcraftApp {
             plugin_runs: Default::default(),
             placing: Default::default(),
             trace_runs: Default::default(),
+            concept_runs: Default::default(),
             retype_runs: Default::default(),
             recovery: Default::default(),
             closing: None,
@@ -367,18 +368,26 @@ impl VectorcraftApp {
     }
 
     /// The folders this pass may read and write: the automation roots while the pass carries
-    /// input the control channel injected, or delivers files the OS dropped in such a pass;
-    /// anywhere otherwise.
+    /// input the control channel injected, or while the drag session still holds files the OS
+    /// dropped in such a pass; anywhere otherwise.
     fn automation_scope(&self, ctx: &egui::Context) -> Option<Arc<AutomationRoots>> {
-        let delivers = self.confined_drop.is_some_and(|last| ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT) <= last);
-        (WindowHost::of(ctx).injected_pass() || delivers).then(|| self.automation_roots.clone()).flatten()
+        (WindowHost::of(ctx).injected_pass() || self.confined_drop.is_some()).then(|| self.automation_roots.clone()).flatten()
     }
 
-    /// Notes files the OS dropped in a pass that carries injected input: the drag session delivers
-    /// them in the next root frame, which [`Self::automation_scope`] confines too.
+    /// Keeps the files the OS dropped in a pass that carries injected input until the drag session
+    /// lets them go: it delivers them in a later pass, after their target is resolved, and
+    /// [`Self::automation_scope`] confines every pass until then.
     fn note_confined_drop(&mut self, ctx: &egui::Context) {
+        if self.automation_roots.is_none() {
+            return;
+        }
+        let held = || drag::active::<OsFiles>(ctx);
         if WindowHost::of(ctx).injected_pass() && ctx.input(|i| !i.raw.dropped_files.is_empty()) {
-            self.confined_drop = Some(ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT) + 1);
+            self.confined_drop = held();
+        } else if let Some(dropped) = &self.confined_drop
+            && !held().is_some_and(|now| Arc::ptr_eq(&now, dropped))
+        {
+            self.confined_drop = None;
         }
     }
 }
@@ -419,6 +428,7 @@ impl VectorcraftApp {
         opening::poll(self);
         plugin_runs::poll(self);
         trace_runs::poll(self);
+        crate::panels::concept_vector::poll(self);
         placing::poll(self);
         retype_runs::poll(self);
         // The handlers' time counts toward the frame-time sample, as the delivery after the UI
@@ -662,6 +672,7 @@ impl VectorcraftApp {
             || !self.placing.pending.is_empty()
             || !self.trace_runs.running.is_empty()
             || self.retype_runs.running.is_some()
+            || self.concept_runs.busy()
         {
             // Keep the status bar's progress moving and pick the result up when it arrives.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
