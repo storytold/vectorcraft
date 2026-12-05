@@ -534,6 +534,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.colorGuideOptions", "Window › Color Guide"),
     ("ui.colorPicker", "Color"),
     ("ui.colorRgbPercent", "Window › Color"),
+    ("ui.conceptVector.", "Window › Concept to Vector"),
     ("ui.corners", "Window › Transform"),
     ("ui.dialogReset", "Dialogs"),
     ("ui.dxfOptionsDialog", "File"),
@@ -3061,6 +3062,7 @@ mod tests {
         assert_eq!(group("ui.recolorDialog").as_deref(), Some("Edit › Edit Colors"));
         assert_eq!(group("ui.rename").as_deref(), Some("Window › Layers"));
         assert_eq!(group("ui.justification").as_deref(), Some("Window › Paragraph"));
+        assert_eq!(group("ui.conceptVector.cancel").as_deref(), Some("Window › Concept to Vector"));
         assert_eq!(group("addon.pathtools.cornerRemove").as_deref(), Some("Object › Plug-ins › Path Precision Tools"));
     }
 }

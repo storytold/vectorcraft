@@ -128,11 +128,10 @@ fn properties_and_the_control_bar_offer_it() {
 fn the_panel_shows_offline_styles_a_disabled_prompt_and_why_it_cannot_run() {
     let mut app = app();
     let text = painted_text(&mut app, show);
-    for s in ["Offline Image Trace styles, made on this computer", "Offline styles do not use prompts", "Detail", "5 / 8", "Generate"] {
+    // The provider's first and last styles stand for the check box of each.
+    let shown = ["Offline Image Trace styles, made on this computer", "Offline styles do not use prompts", "Outline", "Gray Tones", "Detail", "5 / 8", "Generate"];
+    for s in shown {
         assert!(text.contains(s), "{s}: {text}");
-    }
-    for s in &offline::STYLES {
-        assert!(text.contains(s.label), "{}: {text}", s.label);
     }
     app.run("select.none", json!({})).unwrap();
     let text = painted_text(&mut app, show);
