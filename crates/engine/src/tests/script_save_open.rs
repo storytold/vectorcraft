@@ -1883,7 +1883,7 @@ fn path_of_a_file_saved_under_a_relative_name_is_the_working_folder() {
 /// to the Script Console.
 #[test]
 fn a_saves_warnings_go_to_the_console() {
-    let base = folder("warnings");
+    let base = folder("pdf-warnings");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
     s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();

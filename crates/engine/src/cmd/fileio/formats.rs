@@ -577,6 +577,10 @@ pub const FORMATS: &[Format] = &[
     Format { id: "cmx", label: "CMX", extensions: &["cmx"], mime: "image/x-cmx", read: true, write: true, raster: false, options: cmx::OPTIONS },
     // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images.
     reader("pict", "PICT", &["pct", "pic", "pict"], "image/x-pict", false),
+    // Binary Computer Graphics Metafiles, read by `vectorcraft_metafile::import_cgm` into paths,
+    // type and images. Behind the `cgm` feature until craft-libs#5410 merges.
+    #[cfg(feature = "cgm")]
+    reader("cgm", "CGM", &["cgm"], "image/cgm", false),
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
@@ -650,6 +654,8 @@ pub const OPEN_EXTS: &[&str] = &[
     "pct",
     "pic",
     "pict",
+    #[cfg(feature = "cgm")]
+    "cgm",
     "plt",
     "hpgl",
     "hgl",
@@ -676,7 +682,8 @@ pub const OPEN_EXTS: &[&str] = &[
 /// entry's EPS and JPEG types (shared-mime-info's) also cover `.epsf` and `.jpe`, so file managers
 /// offer VectorCraft for them.
 /// The packaging declares no type for HP-GL plot files, PICT pictures, layered raster `.pcraft`
-/// documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either.
+/// documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either. CGM files are added here
+/// when the `cgm` feature is turned on (craft-libs#5410).
 pub const UNASSOCIATED_EXTS: &[&str] = &[
     "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "jpe", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx", "jp2", "j2k", "j2c",
     "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "pcraft", "dwg", "dws", "dwt",
@@ -757,6 +764,8 @@ pub const PLACE_EXTS: &[&str] = &[
     "pct",
     "pic",
     "pict",
+    #[cfg(feature = "cgm")]
+    "cgm",
     "plt",
     "hpgl",
     "hgl",

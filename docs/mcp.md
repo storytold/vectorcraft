@@ -3798,7 +3798,8 @@ through `$`:
   `PrintPosition`, `PrintTiling`, `PrintArtworkDesignation`, `PrintingBounds`, `PrintFontDownloadMode`,
   `FontSubstitutionPolicy`, `PageMarksTypes`, `PostScriptImageCompressionType` and `PrinterPostScriptLevelEnum` hold
   strings such as `"PrintTiling.TILEFULLPAGES"`. VectorCraft's own rules: `print` writes the file `jobOptions.file`
-  names. `jobOptions.file` keeps the assigned File object and uses its current path when printing.
+  names. `jobOptions.file` keeps the assigned File object and uses its current path when printing. When a script
+  changes that object's prototype, `jobOptions.file` keeps the path it held at the last call to a host object.
   The file is checked as `saveAs` checks its file: PostScript when the name ends with `.ps` (any case, including `.ps` alone) or `postScriptLevel` is
   assigned, a print-ready PDF otherwise, also when that name is a link to a file with another extension, and
   `printerName` does not apply. The PostScript is level 2 when `postScriptLevel` is not assigned, the default it
@@ -12261,6 +12262,8 @@ pastes objects back into the layers and sublayers they came from: in the same do
 else by the names of the layer and the layers around it (the topmost chain that matches the most names, a shown and
 unlocked one first). A missing sublayer is made inside its layer, and a missing top-level layer on top, in the paste's
 undo step. When a matched layer, or a layer around it, is hidden or locked, the paste fails and nothing is pasted.
+Screen print marks copied with their artboard (`addon.color.screenMarks`) go back into the Screen Print Marks layer
+even while it is hidden or locked.
 Drawing modes (`view.drawMode`) apply
 too: in Draw Inside, `edit.paste`, `edit.pasteInPlace` and `edit.pasteOnAllArtboards` put the objects inside the
 object drawn into (its clip group, made on the first paste), whatever Paste Remembers Layers says; in Draw Behind,
@@ -12340,7 +12343,9 @@ artboard size fields while the tool is in use.
 `artboard.setProps {artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…], scaleArt?, moveArt?, …}` sets several
 artboards in one undo step, each with its own fields; the other params apply to all of them. The art that moves or
 scales with each artboard is the art inside it before any of them changes, and an object inside several of them goes
-with the first one listed that moves or scales its art. An empty list and a list that names an artboard twice are
+with the first one listed that moves or scales its art. An artboard whose new `x` or `y` at the same size moves its art (`moveArt`) takes its own
+screen print marks group wherever it lies, and leaves another artboard's group lying on it to that artboard
+([Create Screen Print Marks](#create-screen-print-marks)). An empty list and a list that names an artboard twice are
 refused.
 
 With several artboards selected with the Artboard tool, the desktop app gives a new size to each of them in one such
@@ -13037,14 +13042,21 @@ artboard under `at`). `center: false` puts the drawing's origin (fitted art: its
 artboard's bottom-left corner; `mergeLayers` puts all art on one layer. Each DXF layer holding art becomes a layer
 (off and frozen layers hidden, locked ones locked, non-plotting ones non-printing). Lines, polylines (arc segments from
 bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their size), solids and hatches become paths (solid
-hatches filled, pattern hatches as their boundaries), text and multiline text point type, named blocks symbols
+hatches filled; hatches follow their island style (normal, outer, ignore), except that a hatch with too many boundary
+points to sort into islands is filled as if every loop were a boundary, with a warning, so an ignore-style hatch can
+keep its holes; gradient hatches filled with a linear or
+radial gradient at their angle, in their two colors or one color shaded or tinted; pattern hatches as their pattern's lines clipped to the boundary, each cut into its dashes
+and dots and stroked at the lineweight without the linetype; a pattern hatch with no usable pattern lines, with more
+than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping and dash steps, or past the drawing's budget of
+2,000,000 dashes or 200,000,000 clipping steps, as its boundary),
+text and multiline text point type, named blocks symbols
 (one per look when their art takes colour "by block"), anonymous blocks such as dimensions groups. 3D faces, polyface
 meshes and polygon meshes are seen from above, their height dropped: a 3D face or a polyface mesh's face becomes the
 lines of its visible edges (closed when every edge is visible), and a polygon mesh one path of its M and N lines
 (smoothed meshes draw their surface's vertices). Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
-vertices are missing, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
+vertices are missing, pattern hatches drawn as their boundaries, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
 
 DWG drawings (by content or the `.dwg` extension) open, place and answer `document.dxfInfo` the same way, with the
 same `dxf` options, in builds with a DWG decoder (not web builds or FreeBSD on 64-bit ARM): craft-dwg converts the drawing to DXF (acadrust 0.6.6, MPL-2.0) and the DXF reader reads that.
@@ -17693,8 +17705,9 @@ nothing, and a call that changes no blend records no undo step. With no blend se
 spacing and orientation new blends start with. The Blend panel's Ramp and Shift sliders run it on the selected blends:
 a drag previews and its release records one undo step. Blend Options sends only the spacing or orientation set in the dialog.
 While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
-wheel over it still scrolls the view. Other dialogs with a Preview box on the canvas (envelope, path, Flare Tool,
-Justification, Proof Setup, Swatch Options, add-on and command dialogs) work the same way.
+wheel over it still scrolls the view. Other dialogs that preview on the canvas (envelope, path, Flare Tool,
+Justification, Proof Setup, Swatch Options, Effect Gallery, Bullets and Numbering, add-on and
+command dialogs) work the same way.
 
 `object.blend.setEasing {id?, easingType?, ramp?, colorShift?}` sets one blend's easing and color shift (the
 first selected blend without `id`) and returns `{id, easingType, ramp, colorShift, changed}`; omitted values are kept.
@@ -19183,6 +19196,57 @@ images and patterns keep their colours. → `{changed, swatches: [the document s
 ```json
 {"name":"run_command","arguments":{"command":"addon.color.nearestSwatch","params":{"library":"web-safe-216","color":{"c":10,"m":80,"y":90,"k":0},"count":3}}}
 {"name":"run_command","arguments":{"command":"addon.color.applyNearestSwatch","params":{"library":"document","stroke":false}}}
+```
+
+### Create Screen Print Marks
+
+`addon.color.screenMarks {positions?, size?, weight?, inset?, ink?, inks?, info?, time?, textSize?, textPlace?,
+textAlign?, artboard?, allArtboards?}` (Object › Plug-ins › Color Effects › Create Screen Print Marks…) draws marks for
+screen printing inside an artboard as document art, so they print, separate and export with the rest of the art:
+
+- Registration targets, each a circle half the target's width with a cross the target's width through it, stroked and
+  unfilled. `positions` lists where they go: any of `topLeft`, `top`, `topRight`, `left`, `right`, `bottomLeft`,
+  `bottom`, `bottomRight`, each at most once (default: `top`, `bottom`, `left` and `right`; `[]` draws none). `size`
+  is the target's width in pt, 4…1000 (36); `weight` is the stroke weight, 0.1…20 (1); `inset` is the distance from
+  the artboard's edge to the target's outer edge, −1000…1000 (18), and a negative inset puts the targets outside the
+  artboard.
+- `ink` is the targets' stroke: `"[Registration]"` (the default), which prints on every plate, or the name of a spot
+  swatch, linked to it.
+- `inks: true` adds a line that names the document's spot inks in panel order, each name filled with its own ink. Tint
+  swatches, process colors and [Registration] are left out, and with no spot ink the line is left out. A line names
+  at most 256 inks.
+- `info: true` adds a line with the file name (the title of a document never saved) and the date and time in UTC
+  (`2026-03-04 05:06 UTC`), filled with `ink`. `time` is Unix seconds (default: now); `null`, or no clock (the web),
+  leaves the date out.
+- `textSize` is the lines' type size, 4…72 pt (9). `textPlace` is `"top"` or `"bottom"` (the default) and
+  `textAlign` is `"left"` (the default) or `"right"`: the lines sit `inset` in from that edge and side, the spot ink
+  line above the file line, and start past a target ticked in that corner. When a line would cross the `top` or
+  `bottom` target on its side, the lines move in past that target. They stay where they are when moving would cross
+  another target or leave the artboard.
+
+The marks of each artboard are one group, on the top-level marks layer the command made, which it finds by a tag in
+the layer's data and not by its name. The command makes that layer, named "Screen Print Marks", at the bottom of the
+stack, locked, when the document has none. Another layer with that name is not used, and the marks layer keeps its
+role when renamed. A marks layer moved, unlocked or hidden stays as it is.
+`artboard` is an artboard's index (default: the active artboard; the journal records it as `activeArtboard` for a replay, and recorded actions leave it
+out) and `allArtboards: true` marks every artboard;
+giving both is an error. Running the command again replaces that artboard's group and leaves the other artboards'
+groups alone. A group copied with an artboard duplicated, Alt-dragged or pasted in the same document belongs to the copy.
+Another artboard's group lying on an artboard that is duplicated, Alt-dragged, copied or cut goes with its own artboard:
+it is copied with that artboard when that one is copied too, and otherwise stays where it is. Deleting an artboard makes its group ordinary art on the marks layer, so a new artboard never takes it over;
+it is copied like other art. With art enabled, moves (`artboard.move`, and `artboard.setProps` with `moveArt` and a
+new `x` or `y` at the same size) and cuts also take marks by their recorded owner (marks lying on another locked artboard stay, as other art does), even when
+the marks lie outside every artboard, subject to `lockedAndHidden`. When the marks layer was
+deleted, or the document pasted into has none, pasting an artboard with its marks makes a new marks layer named "Screen Print Marks" at the top level, and the command uses that layer. Marks
+outside the artboard (a negative `inset`) appear in an export or a print clipped to the artboard only as far as its
+bleed reaches. It is one undo step, and none when the marks come out the same (`changed: false`). The selection is
+kept. An unknown position or one named twice, a number out of range, an `ink` that is not [Registration] or a spot
+swatch, a value of the wrong type (`null` included, except for `time`), nothing to draw (no position, no file line, and no spot ink line or no spot ink to
+name), and marks that would reach more than 4,000,000 pt from the origin are errors that leave the document unchanged. The dialog previews on the canvas, and its OK is off while nothing is ticked.
+→ `{changed, layer, ids: [group id…], inks: [spot ink name…]}`
+
+```json
+{"name":"run_command","arguments":{"command":"addon.color.screenMarks","params":{"positions":["topLeft","topRight","bottomLeft","bottomRight"],"inks":true,"info":true}}}
 ```
 
 ## Arrange Tools add-on

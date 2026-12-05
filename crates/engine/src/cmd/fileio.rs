@@ -16,7 +16,7 @@
 //! - `dxf`: DXF and DWG export options, `document.exportDxf`, and the formats that can't be written (PageMaker).
 //! - `eps`: EPS export options (flattened transparency, previews, the embedded document), `document.exportEps`.
 //! - `dxfimport`: the DXF options `document.open` and Place read, `document.dxfInfo`.
-//! - `metafile`: EMF and WMF export, open and place; PICT open and place.
+//! - `metafile`: EMF and WMF export, open and place; PICT and CGM open and place.
 //! - `cdr`: `.cdr` drawings of versions 1 to 27 and `.cdt` templates, and `.cmx` files with
 //!   32-bit coordinates, open and place.
 //! - `cmx`: `.cmx` export (a page for each chosen artboard, a layer for each layer with art on it).
@@ -246,6 +246,9 @@ mod tests_svgimport;
 #[cfg(test)]
 mod tests_eps;
 
+// The CGM reader waits on craft-libs#5410 (the `cgm` feature).
+#[cfg(all(test, feature = "cgm"))]
+mod tests_cgm;
 #[cfg(test)]
 mod tests_dwgimport;
 #[cfg(test)]
