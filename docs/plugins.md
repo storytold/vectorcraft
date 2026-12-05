@@ -5,7 +5,7 @@ arbitrary machine code and cannot work in the browser build. Instead, plug-ins a
 sandbox. One `.wasm` file works on macOS, Windows, Linux and the web. The design follows PhotoCraft's plug-in API (same
 sandbox, same manifest and parameter schema), extended for vector documents.
 
-There are four kinds of plug-in:
+There are five kinds of plug-in:
 
 - **Object filters** read the selected paths and compound paths (geometry, fills, strokes, gradients, opacity)
   and return the objects to keep, change or add. A run is one undo step, and a run that changes nothing records
@@ -21,6 +21,9 @@ There are four kinds of plug-in:
   paths and compound paths, and at API level 4 also of point type, embedded images, layers and artboards ([importer
   output kinds](#importer-output-kinds)). File › Open lists their files, File › Open With lists the importers by name,
   and the host hands them the file's bytes.
+- **Panels** have a panel of their own in Window › Plug-ins. They declare what it shows and answer its events (it
+  opened, a button was clicked, a field was set) with what it shows now and the commands their manifest lists, run as
+  one undo step ([panels](#panels)).
 
 An object filter may also be written in JavaScript, as a manifest and a `.js` file ([JavaScript
 filters](#javascript-filters)).
@@ -35,6 +38,7 @@ in `crates/engine/src/cmd/plugin.rs`).
 | `plugin.list` | `{}` | `{"plugins": [{id, name, version, kind, author, description, params, paramsSchema, effect?, format?, extensions?, budget?, commands?, commandAllowlist?, context?, size, source, api, paintOutput?, appearanceOutput?, outputKinds?, permissions, hash, cacheBytes}], "folder": report}` (`api` is the manifest's [plug-in API level](#permissions); `context` lists the [document information](#document-information) it reads; `budget: "heavy"` for a [heavy filter](#heavy-filters); `commands` lists its [commands](#commands); `commandAllowlist` lists the commands it may [call](#command-calls); `paintOutput: true` marks a [painted live effect](#painted-live-effects), and `appearanceOutput: true` one whose pieces carry [opacity, blending and effects](#opacity-blending-and-effects-on-pieces); `outputKinds` lists what an importer returns besides paths ([importer output kinds](#importer-output-kinds)); `permissions` lists what it [may do](#permissions), `hash` is the module's SHA-256; `runtime: "js"` and `script` mark a [JavaScript filter](#javascript-filters); `cacheBytes` is the size of its [cache](#settings-and-cache)), `"failed": [{file, error, from}]` (the plug-in files that [didn't load](#plug-ins-that-didnt-load)) |
 | `plugin.info` | `{"id"}` | One plug-in: the `plugin.list` entry plus `manifest`, `defaults` and `lastError` (a live effect's last failure). |
 | `plugin.run` | `{"id", "params"?: {…}, "ids"?: [...]}` (plug-in params may also be top-level keys) | Runs an object filter on the selection (or `ids`; an `ids` that is not a list of object ids is an error). One undo step; the result is selected, except the objects it locked or made guides. An output that changes no object and none of the data it keeps with the document ([`documentData`](#output)) records no undo step and leaves the document unmodified. |
+| `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` goes only to a panel that asks for it) and runs the commands it returns. → `{plugin, panel, results}` |
 | `plugin.install` | `{"path": "/x/y.wasm"}` or a [JavaScript filter's](#javascript-filters) `.vcplugin` (desktop) or `{"dataBase64": "…", "name"?}`, `"replace"?: bool`, `"allowHeavy": bool = false`, `"grant"?: [permission]`, `"hash"?: "sha256 hex"` | Validates and installs a module; returns its `plugin.list` entry. The desktop app and `vectorcraft-cli` keep it in the `Plug-ins` folder next to the preferences, so it is installed again after a restart (#2541). A module with other bytes than the plug-in installed with its id, or, with none installed, one whose id has [settings and a cache](#settings-and-cache) in the `Plug-ins` folder, installs only with `replace: true`, once the user agreed; it takes that plug-in's place and gets its settings and cache. The same module installs again without `replace`, and `replace: false` refuses a module whose id is installed. A [heavy filter](#heavy-filters) installs only with `allowHeavy: true`. A plug-in whose manifest lists [permissions](#permissions) installs only when `grant` lists every one of them, unless a grant is already recorded for a module with the same SHA-256. A request's `grant` and `allowHeavy` are refused except in a session started with `vectorcraft-cli --allow-plugin-grants`. With `hash`, a module whose SHA-256 differs is refused. A module whose `commandAllowlist` lists a command no plug-in may call is refused; ids no command has are listed as `unknownCommands` ([command calls](#command-calls)). |
 | `plugin.inspect` | as `plugin.install`: `{"path"}` or `{"dataBase64", "name"?}` | Validates a module without installing it; returns the `plugin.list` entry it would have, plus `needsApproval` (true when installing it needs a person's approval), `needsReplace` (true when `plugin.install` needs `replace: true`), and the `commandAllowlist` ids no command has (`unknownCommands`) and those no plug-in may call (`refusedCommands`). |
 | `plugin.remove` | `{"id"}` | Uninstalls, and deletes it from the `Plug-ins` folder with its [settings and cache](#settings-and-cache). |
@@ -315,6 +319,69 @@ Plug-ins are installed **per process**, not per document. Documents store a live
 (`{"id": "plugin.<id>", "params": {…}}`): while the plug-in is installed it is drawn, exported and expanded; without it
 the object is drawn as if the effect weren't there, and the record is kept for when the plug-in comes back.
 
+### Panels
+
+A panel plug-in (`"kind": "panel"`) answers each event of its panel through `plugin.panelEvent`. With `doc.read` it is
+given the selected paths and compound paths as a filter is, and with `state` the data it keeps with the document;
+every event also hands it the event, what it kept at its last event and the panel's field values. It returns what the
+panel shows, what it keeps and commands to run ([output](#output)). Each event runs a fresh instance with a light
+filter's budget: the host keeps the panel's `state` (at most 4 MiB of JSON, not saved), hands it back with the next
+event and forgets it when the plug-in is removed. Undo and Redo leave the `state` as it is and send no event of their
+own.
+
+- **Permissions.** A panel's manifest always lists its [permissions](#permissions), and `ui.panel` among them, so
+  installing it always asks the user: the prompt shows the permissions and, for `commands`, every command it may run.
+  A panel may also list `doc.read`, `state`, `commands` (at `api` 2), `progress`, `settings`, `cache` and `events`.
+- **Commands.** A panel runs only the commands its `commandAllowlist` names, each by its exact id, and only those a
+  plug-in may call at all ([command calls](#command-calls)): none that reads or writes a file or folder, changes the
+  preferences (such as `object.blend.options` with nothing selected), uses the clipboard, opens or switches documents,
+  runs a plug-in, a script or an action, or undoes. A manifest that names one is refused when it is installed. An
+  answer whose commands include one its list doesn't name, or whose arguments name a file, a folder or a plug-in, runs
+  none of them. The commands run as one `command.batch` with no file access: one undo step, and when one fails all of
+  them are rolled back and the panel keeps what it kept. The batch is journaled, not the event, so replaying the
+  journal needs no plug-in. A command can't refer to the results of the ones before it; those that make art select
+  it, so the next one acts on it.
+- **Window › Plug-ins** lists the installed panels as panel `plugin:<id>`. Its items work as the Window menu's other
+  panel items do (`window.panel {"panel": "plugin:<id>", "toggle": true}`): checked while the panel shows, an item
+  hides it, else shows it, floating the first time, then where it was, with its group when they were hidden together.
+  It docks, tabs and closes as any panel. `window.pluginPanel {id}` shows a panel and leaves it be when it shows.
+- **Events.** Closed or hidden, a panel forgets what it showed. Drawn for the first time since it opened, it sends its
+  plug-in an `open` event; a button clicked, a checkbox or dropdown changed, a text or number field committed and a
+  file picked with a file field are events too, sent with the values of all its fields.
+- **Files.** A file field hands the plug-in the file picked, never where it is: `{"type": "file", "target": "pick",
+  "name": "data.csv", "dataBase64": "…"}`, the file's name without its folder and its bytes, at most 4 MiB. Cancelling
+  sends nothing, and a file that can't be read or is larger sends nothing and says why under the panel.
+- **Selection.** A panel whose manifest asks for them (`"panelEvents": ["selection"]`) is also sent `{"type":
+  "selection"}` when the selection changed since its last event: another document came to the front, or other objects
+  were selected (not edits to them). It is sent while the panel shows, once a drag or typing ends, and at most every
+  quarter of a second. Its answer runs no commands: one with commands is refused, as they could change the selection
+  again.
+
+The panel draws the plug-in's last answer, the `items` of `panel`, top to bottom, with the app's own controls:
+
+| `type` | Draws | Keys |
+|---|---|---|
+| `heading`, `text` | a heading, a line of text | `text` |
+| `separator` | a divider | |
+| `button` | a button: a `click` event | `id`, `label`, `enabled`? (default true) |
+| `file` | a button that opens a file dialog: a `file` event | `id`, `label`, `extensions`? (lower-case, without the dot; default: any file), `enabled`? |
+| `string` | a text field | `id`, `label`?, `value`?, `multiline`? |
+| `number`, `int` | a number field (`int`: whole numbers) | `id`, `label`?, `value`?, `min`?, `max`?, `step`?, `unit`? |
+| `bool` | a checkbox | `id`, `label`, `value`? |
+| `choice` | a dropdown | `id`, `label`?, `options` (strings), `value`? |
+| `row` | its `items` side by side | `items` |
+| `group` | its `items` under a heading that folds | `label`, `items`, `open`? (default true) |
+
+A control without a `label` is named by its `id`. A field takes the `value` the answer gives it, else keeps the one it
+had. An item of another type is left out. At most 500 items are drawn, rows and groups nested at most 6 deep. A failed
+event leaves the panel as it was and says why under it. A panel's text is the plug-in's, never translated. A panel
+whose plug-in is removed closes.
+
+The plug-in capability model proposed for PhotoCraft
+([storytold/photocraft#662](https://github.com/storytold/photocraft/issues/662)) also has a declarative panel kind
+drawn by the host. VectorCraft's differs in one way: the panel's events go to the plug-in, which answers with the
+host's own commands from its `commandAllowlist`, rather than to commands the plug-in registers.
+
 ## The sandbox
 
 The host is [`wasmi`](https://github.com/wasmi-labs/wasmi), a pure-Rust WebAssembly interpreter (MIT OR Apache-2.0). It
@@ -429,17 +496,18 @@ capability model proposed for PhotoCraft plug-ins
 
 | Permission | Kinds | What it allows |
 |---|---|---|
-| `doc.read` | filter, effect, exporter | Read the objects it is given, and the [document information](#document-information) its `context` lists. |
+| `doc.read` | filter, effect, exporter, panel | Read the objects it is given, and the [document information](#document-information) its `context` lists. |
 | `doc.write` | filter, effect with `commands`, generator | Change, add and delete objects in the document. |
-| `state` | filter, effect with `commands` | Keep data of its own with the document (`documentData`). |
+| `state` | filter, effect with `commands`, panel | Keep data of its own with the document (`documentData`). |
 | `effect.render` | effect | Change how the objects its effect is applied to are drawn. |
 | `export.write` | exporter | Write the document as a file in its own format. |
 | `import.read` | importer | Read files you open in its format and make documents from them. |
 | `progress` | all | Show its progress, see Cancel and write log lines through the [host imports](#host-imports-api-level-2). Needs `api` 2. |
 | `settings` | all | Keep settings of its own between runs and sessions ([settings and cache](#settings-and-cache)). Needs `api` 2. |
 | `cache` | all | Keep a cache of its own, which the user can clear ([settings and cache](#settings-and-cache)). Needs `api` 2. |
-| `commands` | filter | Run the commands its `commandAllowlist` lists on the document ([command calls](#command-calls)). Needs `api` 2. |
+| `commands` | filter, panel | Run the commands its `commandAllowlist` lists on the document ([command calls](#command-calls), [panels](#panels)). Needs `api` 2. |
 | `events` | all | Run on its own when the selection, a document or a layer changes, for the `events` it names ([events](#events-api-level-2)). Needs `api` 2. |
+| `ui.panel` | panel | Show a panel of its own in Window › Plug-ins ([panels](#panels)). |
 
 - A manifest without `permissions` gets the ones its kind implies, as plug-ins did before the key existed: a filter
   `doc.read`, `doc.write` and `state`; an effect `doc.read` and `effect.render`, and also `doc.write` and `state`
@@ -449,9 +517,11 @@ capability model proposed for PhotoCraft plug-ins
 - An effect, an exporter, an importer or a generator that lists permissions lists all of its implied ones (`doc.read`
   and `effect.render`; `doc.read` and `export.write`; `import.read`; `doc.write`). An effect with commands may add `doc.write` and
   `state`, which only its commands use. A filter may list any of its three, and `commands` with a `commandAllowlist`.
+  A panel always lists `permissions`, with `ui.panel`, and may add `doc.read`, `state` and `commands` with a
+  `commandAllowlist`, so installing a panel always asks.
   Any kind may add `progress`, `settings`, `cache` and `events`, which no kind implies. An unknown name, a name listed
   twice, a name that doesn't apply to the kind, more than 16 names, `progress`, `settings`, `cache`, `commands` or
-  `events` with an `api` below 2, or one of the names kept for a later plug-in API (`ui.panel`, `ui.tool`) is refused when the module is
+  `events` with an `api` below 2, or the name kept for a later plug-in API (`ui.tool`) is refused when the module is
   installed, and the error names it.
 - **Installing asks first.** Install Plug-in… and File › Open show the plug-in's name, id, version, the SHA-256 of
   the file and each permission in plain words, and install it once the user clicks OK, if the file still has the
@@ -926,9 +996,10 @@ or the document's contents.
 - `id`: 1–64 characters from `A-Z a-z 0-9 . _ -` (reverse-DNS recommended). Installing a module with the same id
   replaces the old one. A live effect's effect id is `plugin.<id>`.
 - `name`: the menu label, or an exporter's or importer's format name in Export As, Open and Open With (1–64 printable
-  characters). `kind`: `"filter"` (object filter), `"effect"` (live effect), `"exporter"`, `"importer"` or
-  `"generator"` ([generators](#generators)). Exporters, importers and generators came after the first ABI v1 hosts,
-  which refuse the kind when the plug-in is installed.
+  characters). `kind`: `"filter"` (object filter), `"effect"` (live effect), `"exporter"`, `"importer"`,
+  `"generator"` ([generators](#generators)) or `"panel"` ([panels](#panels)). Exporters, importers, generators and
+  panels came after the first ABI v1 hosts, which refuse the kind when the plug-in is installed. A panel can't be
+  `heavy`, and lists `permissions`.
 - `budget` (filters only): `"light"` (the default) or `"heavy"`, for work that takes minutes ([heavy
   filters](#heavy-filters)). Hosts from before it ignore the key, so there the filter gets a light run's budget.
 - `api`: the plug-in API level, `1` when left out. `permissions`: what the plug-in may do, a list of names
@@ -984,8 +1055,9 @@ or the document's contents.
   and lists it in [context menus](#context-menus).
   A malformed entry is refused when the module is installed, and the error names the command by its id (or its place,
   `[0]`).
-- `commandAllowlist` (filters at `api` 2 with the usual budget, and only with the `commands` permission, which needs
-  it): the ids of the commands the filter may [call](#command-calls), at most 256, each once (`"commandAllowlist":
+- `commandAllowlist` (filters with the usual budget and panels, at `api` 2, and only with the `commands` permission,
+  which needs it): the ids of the commands the filter may [call](#command-calls), or a panel's answers may
+  [run](#panels), at most 256, each once (`"commandAllowlist":
   ["select.all", "object.move"]`). An id is 1–128 characters from `A-Z a-z 0-9 . _ -` that starts with a letter, with
   no empty part between dots. A malformed list is refused when the module is installed, and the error names the id.
 - `events` (any kind at `api` 2, and only with the `events` permission, which needs it): the
@@ -993,6 +1065,8 @@ or the document's contents.
   `"document.saved"` and `"layer.changed"`, each at most once. The module then exports `vc_event`. An unknown or
   repeated name, an entry that isn't a string, `api` 1, a list without the permission, the permission without a list,
   and a missing or wrongly typed `vc_event` are refused when the module is installed, and the error names the fault.
+- `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection"]`
+  ([panels](#panels)). An event this host doesn't know, or the key on another kind, refuses the plug-in.
 - `translations`: the plug-in's text in other languages ([Translations](#translations)).
 - `params`: in dialog order. Names are `[A-Za-z0-9_]`, not starting with `_`, and not `id`, `ids`, `params` or
   `preview`. The host validates the user's values before calling: missing values take the default, numbers are
@@ -1308,7 +1382,7 @@ counts toward the half of the memory cap that the input and the parameters share
  "_context": {"mode": "filter", "bounds": [10, 0, 75, 60], "artboard": [0, 0, 612, 792], "documentData": {"pens": 4}}}
 ```
 
-`mode` is `"filter"`, `"effect"`, `"export"`, `"import"`, `"place"` or `"command"` (a [command](#commands) run, whose
+`mode` is `"filter"`, `"effect"`, `"export"`, `"import"`, `"place"`, `"panel"` (a [panel's](#panels) event) or `"command"` (a [command](#commands) run, whose
 `command` is the command's id); `bounds` the selection's geometric bounds (a live effect: the reference box of the
 effect, the object's bounds or those of the previous effect's result); `artboard` (filters) the artboard under the
 selection's centre, else the first; `documentData` (filters) what the plug-in last kept with the document (`null` until
@@ -1461,6 +1535,15 @@ that fails the checks opens nothing, and neither does a decline (`{"error": …}
 returns the same output when `_context.mode` is `"place"`; an output that fails, or whose objects other than guides draw
 nothing of any width or height, places nothing.
 
+A **panel** is given something else as its input: `{"event": {"type": "click", "target": "add"}, "state": …,
+"values": {"width": 40}, "objects": [...]}` (the event is `open`, `click`, `change`, `file` or `selection`,
+[panels](#panels); the objects as a filter gets them, with `doc.read`, else none). Its `_context` is `{"mode": "panel",
+"documentData": …}`: what it keeps with the active document, with `state`, as a filter's. It returns `{"panel": {…},
+"state"?: …, "commands"?: [{"command": "shape.rectangle", "params"?: {…}}]}`: `panel` is what the panel shows
+(`{"items": [...]}`), `state` what it keeps until its next event (left out: what it kept; `null`: nothing), and at most
+256 commands, in order, each one its `commandAllowlist` names. A decline or an invalid output runs nothing and keeps the
+state as it was.
+
 #### Importer output kinds
 
 An importer at `api` 4 whose manifest lists [`outputKinds`](#manifest) may return more than paths. The host checks the
@@ -1584,6 +1667,16 @@ and `wat::when_given` a plug-in whose output depends on whether its input or par
 in a live effect's geometry. `wat::reporting` and `wat::cooperating` build level 2 plug-ins that import the host
 functions.
 
+[`crates/plugins/example-panel`](../crates/plugins/example-panel) is a complete [panel](#panels), **CSV Rows**: its file
+field hands it a CSV file, and its Place Text button makes a text variable and a text frame bound to it for each of
+the file's columns and a data set for each of its rows (`variable.define`, `text.create`, `variable.bind`,
+`dataset.new`, `dataset.select`); Previous Row and Next Row step the document through the rows (`dataset.prev`,
+`dataset.next`), one undo step per click. Its manifest names those commands in `commandAllowlist`, so installing it
+asks for `ui.panel` and `commands` and lists them. It reads nothing of the document, so Place Text always makes new
+variables and data sets: in a document that already has one with the same name, the click runs nothing and the panel
+says why. A file with more than 32 text columns or 128 rows is refused when it loads. `crates/plugins/example-panel/build.sh` builds it, File › Open of the
+`.wasm` installs it, and **Window › Plug-ins › CSV Rows** shows its panel. It is not a workspace member either.
+
 ## JavaScript filters
 
 An object filter may also be written in JavaScript (ECMAScript 5.1, the language VectorCraft's scripts use). The
@@ -1647,7 +1740,8 @@ per change of their input, parameters or paints (results are cached), not per fr
 
 ## Not in v1
 
-- Tool plug-ins (pointer events on the canvas, a guide line or rectangle, geometry back), panel plug-ins, importers
+- Tool plug-ins (pointer events on the canvas, a guide line or rectangle, geometry back), a drawing surface a panel
+  paints itself, importers
   that make area type, type on a path, nested layers or linked images (an importer at `api` 4 makes point type,
   embedded images, top-level layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
   importer files that stay linked to their file.

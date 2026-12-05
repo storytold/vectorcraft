@@ -249,7 +249,7 @@ Plug-ins › Install Plug-in… to install the plug-in; see [plugins.md](plugins
 Panel plug-ins: each has a panel `plugin:<id>` that `window.panel` and `window.panel.*` show, hide, move, dock and
 close as any panel; the Window › Plug-ins items are `window.panel {panel: "plugin:<id>", toggle: true}`, and
 `window.pluginPanel {id}` shows one and leaves it be when it shows. `ui.docking` tells where it is. The panel sends its
-plug-in `plugin.panel.event` when it is first drawn after opening and when its fields are used, and draws the answers
+plug-in `plugin.panelEvent` when it is first drawn after opening and when its fields are used, and draws the answers
 to those: one sent with `engine.execute` changes what the plug-in keeps, not what its panel shows, until the panel's
 next event.
 

@@ -971,9 +971,16 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 ## G17 Ecosystem: third-party plug-ins
 
 - **Missing:** Illustrator's ecosystem is a C++ plug-in SDK and a large commercial plug-in market. VectorCraft
-  has sandboxed WebAssembly plug-ins for object filters, live effects and file formats it writes or reads
-  ([plugins.md](plugins.md)) and MCP; missing are tool plug-ins, panel plug-ins, a plug-in directory and
-  any third-party plug-ins (#710).
+  has sandboxed WebAssembly plug-ins for object filters, live effects, file formats it writes or reads and panels
+  ([plugins.md](plugins.md)) and MCP; missing are tool plug-ins, a drawing surface a panel paints itself, a plug-in
+  directory and any third-party plug-ins (#710).
+- **Done:** panel plug-ins (`"kind": "panel"`). A plug-in has a panel of its own, `plugin:<id>`, that Window ›
+  Plug-ins shows and hides as the Window menu does the other panels; it floats, docks and tabs. The plug-in declares
+  what the panel shows (headings, text, buttons, text, number and file fields, checkboxes, dropdowns, rows and groups
+  that fold) and answers each event with what it shows now, what the host keeps for it and commands to run
+  (`plugin.panelEvent`): one `command.batch`, one undo step, with no file access, of the commands its
+  `commandAllowlist` names. Installing one asks for the permissions it lists, `ui.panel` among them. Engine, unit, fuzz
+  and headless UI regressions.
 - **Done:** importer plug-ins (`"kind": "importer"`). A plug-in adds a read-only file format that File › Open lists
   and File › Open With names; `document.open` uses it for a file no built-in format reads, or when `importer` names it.
   It is given at most 128 MiB of the file and returns paths and compound paths, checked as a filter's output is, which
