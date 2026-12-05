@@ -33,37 +33,37 @@
             "applicability": "required"
           },
           {
-            "name": "gate / cache warm (ubuntu-24.04)",
+            "name": "gate / build (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / test 1/6 (ubuntu-24.04)",
+            "name": "gate / lint (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / test 2/6 (ubuntu-24.04)",
+            "name": "gate / test 1/5 (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / test 3/6 (ubuntu-24.04)",
+            "name": "gate / test 2/5 (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / test 4/6 (ubuntu-24.04)",
+            "name": "gate / test 3/5 (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / test 5/6 (ubuntu-24.04)",
+            "name": "gate / test 4/5 (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / test 6/6 (ubuntu-24.04)",
+            "name": "gate / test 5/5 (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
           },
