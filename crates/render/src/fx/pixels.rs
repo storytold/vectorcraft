@@ -611,7 +611,8 @@ impl Renderer {
     /// hyphenation exceptions, whether overprinting shows ([`crate::proof::overprints`]) and
     /// Document Setup's substitution highlights; and the plug-ins installed, with the names of the
     /// document's swatches and patterns and its pattern definitions (a plug-in's painted pieces
-    /// can name them), when an object in it has a plug-in effect, and when it shows symbol or
+    /// can name them), when an object in the content has a plug-in effect, when it uses brushed
+    /// strokes and an object in the document's brush art has one, and when it shows symbol or
     /// pattern art and an object in the document's symbol or pattern art has one.
     pub(crate) fn raster_inputs(&mut self, f: &Frame, n: &Node, reads: Reads) -> Inputs {
         let doc = self.doc_inputs(f.doc);
@@ -667,7 +668,7 @@ impl Renderer {
             // Color bitmap glyphs are sampled as images are (`draw_glyph_image`).
             (vectorcraft_text::layout_inputs(), crate::proof::overprints(f.opts), highlights, o.smooth_images).hash(&mut h);
         }
-        if reads.plugins || (doc.plugins && (reads.symbols || reads.patterns)) {
+        if reads.plugins || (reads.brushes && self.brushes.has_plugins()) || (doc.plugins && (reads.symbols || reads.patterns)) {
             (effects::plugin_revision(), doc.names, doc.patterns).hash(&mut h);
         }
         Inputs { reads, key: h.finish(), _doc: doc }

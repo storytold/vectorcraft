@@ -238,7 +238,8 @@ pub(crate) struct Reads {
     /// substitution highlights.
     pub(super) text: bool,
     /// Plug-in effects on its objects: the plug-ins installed. Those in the symbol and pattern art
-    /// it shows are found with the document's inputs ([`DocInputs`]).
+    /// it shows are found with the document's inputs ([`DocInputs`]). Those in brush art are found
+    /// with the brush library ([`crate::brush_fx::BrushCache`]).
     pub(super) plugins: bool,
 }
 

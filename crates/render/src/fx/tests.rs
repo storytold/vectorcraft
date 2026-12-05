@@ -2181,6 +2181,49 @@ fn editing_a_symbol_in_brush_art_filters_a_brushed_strokes_raster_again_after_a_
     assert!(pixels != unchanged, "the edited symbol changes the brush art through the effect");
 }
 
+/// Removing a plug-in used only in brush art filters a stroke again after a whole-pixel pan.
+#[test]
+fn removing_a_plugin_in_brush_art_filters_a_brushed_strokes_raster_again_after_a_pan() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_geom::{PathData, SubPath};
+    use vectorcraft_plugins::wat as tpl;
+
+    let _fonts = fonts_steady();
+    const ID: &str = "test.render.fx.brush-art";
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(-4.0, -4.0), Point::new(4.0, -4.0), Point::new(0.0, 4.0)], true));
+    let output = json!({"objects": [{"path": triangle}]}).to_string();
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(ID, "effect", "{}"), &output)).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+
+    let mut d = Document::new(160.0, 100.0);
+    let mut r = Renderer::new();
+    let mut art =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects = vec![Effect { id: format!("plugin.{ID}"), params: json!({}), visible: true }];
+    vectorcraft_brush::store(
+        &mut d,
+        &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) }],
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+    let mut n = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (100.0, 50.0).into()), appearance);
+    n.appearance.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let opts = RenderOptions { precise: true, background: Some([255, 255, 255, 255]), ..Default::default() };
+    let _ = r.render(&d, 160, 100, Affine::IDENTITY, &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.view.is_none(), "a raster of the whole object");
+    let image = kept.image.clone();
+    let view = Affine::translate((4.0, 0.0));
+    let unchanged = Renderer::new().render(&d, 160, 100, view, &opts).pixels;
+    assert!(vectorcraft_plugins::registry::remove(ID), "the plug-in was installed");
+    let pixels = r.render(&d, 160, 100, view, &opts).pixels;
+    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "removing the brush art's plug-in filters the content again");
+    assert!(pixels != unchanged, "the plug-in changes the brush art through the effect");
+    assert!(pixels == Renderer::new().render(&d, 160, 100, view, &opts).pixels, "removing the plug-in draws as a new renderer does");
+}
+
 /// Symbol editing leaves out the original instance inside a group's whole-object raster.
 #[test]
 fn symbol_editing_filters_the_whole_object_raster_again_after_a_pan() {
