@@ -1360,3 +1360,40 @@ fn a_drag_of_the_selection_moves_the_anchor_marks_mesh_without_tessellating_it()
     assert_eq!(frames(&mut app, 2), 1, "a step past the canvas's edge");
     app.session.commit_interaction().unwrap();
 }
+
+// A move of whole pixels keeps the mesh only when every point's `f32` screen position moves by those whole pixels:
+// at x = 255.999991 the screen position before a one-pixel move is 255.99998 and after it 257.0, so the marks'
+// squares would round to other pixels than the moved mesh's.
+#[test]
+fn a_whole_pixel_move_keeps_the_mesh_only_when_the_screen_positions_move_by_whole_pixels() {
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0));
+    let look = MarkLook {
+        line: Color32::BLACK,
+        fill: Color32::WHITE,
+        edge: Color32::BLACK,
+        anchor: 5.0,
+        large: 7.0,
+        thin: 1.0,
+        medium: 2.0,
+        thick: 3.0,
+        reach: 20.0,
+    };
+    let kept = || KeptMesh {
+        key: MeshKey {
+            marks: 0,
+            view: CanvasView::new(screen, Point::new(500.0, 500.0), 1.0),
+            rect: screen,
+            clip: screen,
+            pixels_per_point: 1.0,
+            options: egui::epaint::TessellationOptions::default(),
+            look,
+        },
+        mesh: Arc::new(egui::Mesh::default()),
+        moved: [0.0; 2],
+    };
+    let by = Vec2::new(1.0, 0.0);
+    assert!(kept().translate(by, [Point::new(255.5, 10.0)]), "a point whose screen position moves one whole pixel");
+    let mut off = kept();
+    assert!(!off.translate(by, [Point::new(255.5, 10.0), Point::new(255.999_991, 10.0)]), "a point that moves 1.0000153 pixels");
+    assert_eq!(off.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+}
