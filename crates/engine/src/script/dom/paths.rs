@@ -707,6 +707,12 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`items_remove_all`] walked on this thread, for the tests.
+    pub(crate) static REMOVE_ALL_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// `pathItems.removeAll()`: deletes every path the collection lists in one command. A hidden or
 /// locked path, one in a hidden or locked layer or group, or one on a locked artboard stops it
 /// before anything is deleted, as `PageItems.removeAll()` does. A compound path's
@@ -727,9 +733,42 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         let refused: Vec<u64> = ids.iter().filter(|i| !editable(d, **i)).map(|i| i.0).take(20).collect();
         let locks = d.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        let mut next: Vec<_> = d.layers.iter().collect();
+        // The document's list is checked against every object. A layer's or group's list is checked
+        // against the container's subtree, or, when the container lies in the clipping path of a
+        // clipping group above it, against the subtree of the highest such clipping path and the
+        // group it clips; no other outline holds its paths. An empty list is not walked.
+        let mut next: Vec<&Arc<crate::doc::Node>> = Vec::new();
         let mut nodes = Vec::new();
+        if !ids.is_empty() {
+            match c.and_then(|c| d.index_path(c)) {
+                None => next.extend(d.layers.iter()),
+                Some(at) => {
+                    // A damaged file can give two objects one id; a path that the id finds outside
+                    // the container would be deleted in place of the container's own.
+                    if let Some(id) = ids.iter().find(|i| d.index_path(**i).is_none_or(|p| p.len() != at.len() + 1 || !p.starts_with(&at))) {
+                        return Err(HostError::Error(format!("cannot delete PathItem {}: its id also names another object", id.0)));
+                    }
+                    let mut line: Vec<&Arc<crate::doc::Node>> = Vec::with_capacity(at.len());
+                    let mut kids = d.layers.as_slice();
+                    for &i in &at {
+                        let Some(n) = kids.get(i) else { break };
+                        line.push(n);
+                        kids = n.children().map_or(&[][..], Vec::as_slice);
+                    }
+                    // A clipping path is its group's first child, found by place, not by id.
+                    let clip = (1..line.len()).find(|&k| line[k - 1].clips() && at[k] == 0);
+                    if let Some(k) = clip {
+                        #[cfg(test)]
+                        REMOVE_ALL_VISITS.with(|v| v.set(v.get() + 1));
+                        nodes.push(line[k - 1]);
+                    }
+                    next.extend(line.get(clip.unwrap_or(line.len().saturating_sub(1))).copied());
+                }
+            }
+        }
         while let Some(n) = next.pop() {
+            #[cfg(test)]
+            REMOVE_ALL_VISITS.with(|v| v.set(v.get() + 1));
             nodes.push(n);
             next.extend(n.children().into_iter().flatten());
         }

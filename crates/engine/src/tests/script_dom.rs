@@ -4095,6 +4095,55 @@ const CAUGHT_PATHS_REMOVE_ALL: &str = "var p = app.activeDocument.pathItems, m =
                                        try { p.removeAll(); } catch (e) { m = e.message; }\
                                        vc.log(m); vc.log(p.length);";
 
+/// A group's `pathItems.removeAll()` walks the group, not the document: emptying a group of two
+/// paths beside 500 other paths looks at a handful of objects, and an empty group's looks at none.
+#[test]
+fn group_path_items_remove_all_walks_only_the_group() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    for i in 0..500 {
+        rect(&mut s, f64::from(i % 25) * 10.0, f64::from(i / 25) * 10.0, 5.0, 5.0);
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let start = crate::script::dom::REMOVE_ALL_VISITS.with(|n| n.get());
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.groupItems[0]; g.pathItems.removeAll(); g.pathItems.removeAll();\
+         vc.log(g.pathItems.length); vc.log(app.activeDocument.pathItems.length);",
+    );
+    let visits = crate::script::dom::REMOVE_ALL_VISITS.with(|n| n.get()) - start;
+    assert_eq!(out, vec![json!(0), json!(500)]);
+    assert!(visits <= 3, "{visits} objects walked to empty a group of two paths");
+}
+
+/// In a damaged document where a path outside a group has the same id as a path in it, the
+/// group's `pathItems.removeAll()` throws and deletes nothing, instead of deleting the outside path.
+#[test]
+fn group_path_items_remove_all_refuses_an_id_found_outside_the_group() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let c = rect(&mut s, 200.0, 200.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+    d.node_mut(c).unwrap().id = a;
+    d.drop_lookup_cache();
+    // The first object in tree order with the id is the one outside the group.
+    assert_eq!(d.index_path(a).map(|p| p.len()), Some(2));
+    let n = d.layers[0].children().map_or(0, Vec::len);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, m = ''; try { d.groupItems[0].pathItems.removeAll(); } catch (e) { m = e.message; }\
+         vc.log(m); vc.log(d.groupItems[0].pathItems.length);",
+    );
+    assert_eq!(out, vec![json!(format!("cannot delete PathItem {}: its id also names another object", a.0)), json!(2)]);
+    let d = &s.active().unwrap().doc;
+    assert_eq!(d.layers[0].children().map_or(0, Vec::len), n, "the path outside the group is kept");
+}
+
 /// The document's `pathItems.removeAll()` refuses to delete the path that clips a group while the
 /// group keeps other art, and deletes nothing, as the scoped collections do.
 #[test]
