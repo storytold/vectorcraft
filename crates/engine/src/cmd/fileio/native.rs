@@ -78,7 +78,7 @@ const EMBED_PROFILES: FormatOption = FormatOption {
     description: "carry the ICC profiles the document is tagged with that were loaded from files (Edit → Assign Profile), so the document keeps them where they aren't installed",
 };
 
-/// The save and export options of a `.ai` file (a PDF carrying the native document; its PDF
+/// The save and export options of a `.ai` file (a PDF with optional native document; its PDF
 /// options come on top, see document.exportPdf). Saves always retain every artboard.
 pub const AI_OPTIONS: &[FormatOption] = &[
     super::ARTBOARD,
@@ -97,13 +97,19 @@ pub const AI_OPTIONS: &[FormatOption] = &[
         name: "pdfCompatible",
         ty: "boolean",
         default: "true",
-        description: "write the artwork as PDF pages that other apps show; false keeps only the native document (smaller, faster; other apps show empty pages)",
+        description: "write the artwork as PDF pages that other apps show; false writes blank PDF pages while retaining the chosen editing representations",
     },
     FormatOption {
         name: "compress",
         ty: "boolean",
         default: "true",
         description: "compress the PDF's content and the native document it carries (the PDF option compression.compressText)",
+    },
+    FormatOption {
+        name: "nativeCopy",
+        ty: "boolean",
+        default: "true",
+        description: "embed the native VectorCraft document for exact reopening; false leaves it out without changing the PDF pages or editing data for other apps (reopening then uses those representations and their format limits)",
     },
     FormatOption {
         name: "editingData",
@@ -115,7 +121,7 @@ pub const AI_OPTIONS: &[FormatOption] = &[
         name: "aiVersion",
         ty: "string",
         default: "\"pdf\"",
-        description: "pdf (a PDF-compatible .ai carrying the VectorCraft document) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
+        description: "pdf (a PDF-compatible .ai, carrying the VectorCraft document unless nativeCopy is false) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
     },
     FormatOption {
         name: "transparentImages",

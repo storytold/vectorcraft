@@ -116,7 +116,12 @@ private editing data. VectorCraft:
   When the PDF part of either can't be read (a stream the import refuses), the file opens from its editing
   data alone, with the PDF part's error as its first warning, and without the bleed and File Info the PDF
   part would give (part of #4366).
-- **Writes** a PDF-compatible `.ai` (Save As › `ai`). With the option `editingData` (on by default, Include
+- **Writes** a PDF-compatible `.ai` (Save As › `ai`). `nativeCopy` defaults to true and embeds
+  `vectorcraft-editing.vectorcraft` for exact reopening. Turning off Include Native VectorCraft Document
+  (`nativeCopy: false`, CLI convert `--no-native-copy`) omits that attachment independently of the printable PDF
+  and editing data for other apps. Reopening then uses those representations and their documented limits,
+  rather than restoring the original native document. Save, Save As, Save a Copy and `.ait` templates take
+  the option; legacy version 7 does not. With the option `editingData` (on by default, Include
   Editing Data for Other Apps) every page's `PieceInfo` also carries an editing copy of the art in
   `AIPrivateData` streams, in the form VectorCraft's `.ai` reader reads: layers and sublayers, groups, paths with
   their fills and strokes (a compound path as one path of all its subpaths), process, spot and global colors, swatches and color groups, guides,

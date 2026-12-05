@@ -139,6 +139,7 @@ fn written_label(o: &FormatOption) -> Option<String> {
         "pdfCompatible" => tl!("Create PDF-Compatible File").into(),
         "compress" => tl!("Use Compression").into(),
         "editingData" => tl!("Include Editing Data for Other Apps").into(),
+        "nativeCopy" => tl!("Include Native VectorCraft Document").into(),
         "version" | "aiVersion" => tl!("Version:").into(),
         "transparentImages" => tl!("Transparent Images:").into(),
         "hiddenObjects" => tl!("Hidden Objects:").into(),
