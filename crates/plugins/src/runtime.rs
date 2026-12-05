@@ -172,6 +172,14 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// The instructions `vc_run` gets for `input_bytes` of input: [`Limits::fuel_base`] plus
+    /// [`Limits::fuel_per_byte`] for each byte.
+    pub fn run_fuel(&self, input_bytes: usize) -> u64 {
+        self.fuel_base.saturating_add((input_bytes as u64).saturating_mul(self.fuel_per_byte))
+    }
+}
+
 /// Do the plug-ins loaded from now on keep their module's bytes ([`Plugin::module_bytes`])?
 static KEEP_MODULES: AtomicBool = AtomicBool::new(false);
 
@@ -942,7 +950,7 @@ impl Plugin {
         };
         let iptr = place(live, input)?;
         let pptr = place(live, params)?;
-        *left = limits.fuel_base.saturating_add((input.len() as u64).saturating_mul(limits.fuel_per_byte));
+        *left = limits.run_fuel(input.len());
         let args = (iptr as i32, input.len() as i32, pptr as i32, params.len() as i32);
         Self::first_slice(live, left, |store| run.call_resumable(store, args))
     }
