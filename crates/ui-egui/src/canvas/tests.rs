@@ -400,6 +400,64 @@ fn a_pen_drag_draws_its_handle_in_the_frame_the_pointer_moves() {
     }
 }
 
+#[test]
+fn drawing_tools_pull_direction_handles_from_a_selected_type_path() {
+    use egui::{Event, Modifiers, PointerButton};
+    use vectorcraft_doc::{NodeId, TextKind};
+
+    let start = Point::new(110.0, 155.0);
+    let end = Point::new(150.0, 198.0);
+    for (tool, alt) in [("anchorPoint", false), ("smartPen", true)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.ui.task_bar = false;
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let path = app.run("path.create", json!({"d": "M110 155 L280 155"})).unwrap()["id"].as_u64().unwrap();
+        let id = NodeId(
+            app.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Path text", "at": [144, 155]})).unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        app.select_tool(tool);
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        let inspect = |app: &VectorcraftApp| {
+            let node = app.session.active().unwrap().doc.node(id).unwrap();
+            let NodeKind::Text(text) = &node.kind else { panic!("the baseline remains text") };
+            let TextKind::OnPath { start, end, .. } = &text.kind else { panic!("the text remains on its path") };
+            (text.type_path().unwrap(), text.plain_text(), *start, *end)
+        };
+        let initial = inspect(&app);
+        let ctx = crate::testing::ui_context();
+        let modifiers = Modifiers { alt, ..Default::default() };
+        let draw = |app: &mut VectorcraftApp, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                events,
+                modifiers,
+                ..Default::default()
+            };
+            crate::testing::app_frame(app, &ctx, raw);
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let view = app.canvas_view().unwrap();
+        let (from, to) = (view.to_screen(start), view.to_screen(end));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        draw(&mut app, vec![Event::PointerMoved(from), button(from, true)]);
+        draw(&mut app, vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+        draw(&mut app, vec![Event::PointerMoved(to)]);
+        draw(&mut app, vec![button(to, false)]);
+
+        let (edited, wording, first, last) = inspect(&app);
+        let anchors = &edited.subpaths[0].anchors;
+        assert_eq!(anchors.len(), 2, "{tool} preserves the baseline anchors");
+        assert_eq!(anchors[0].p, start);
+        assert!(anchors[0].h_out.distance(end) < 0.1, "{tool}: {:?}", anchors[0]);
+        assert_eq!((wording, first, last), (initial.1.clone(), initial.2, initial.3));
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(inspect(&app), initial, "{tool}: one Undo restores the baseline");
+    }
+}
+
 /// A click with the Selection tool inside an artboard makes it the active one, and Paste in
 /// Place then pastes onto it, where the objects were on their own artboard (#693).
 #[test]

@@ -768,6 +768,20 @@ fn nearest_anchor(pd: &PathData, p: Point, tol: f64, picked: Option<&BTreeSet<An
         .min_by(|x, y| x.2.distance(p).total_cmp(&y.2.distance(p)).then_with(|| unpicked(x.0, x.1).cmp(&unpicked(y.0, y.1))))
 }
 
+/// Only a selected type path offers its baseline anchors to the drawing tools.
+pub(crate) fn selected_type_path_anchor(cx: &ToolContext, p: Point) -> Option<(NodeId, usize, usize, Point)> {
+    cx.selection
+        .objects
+        .iter()
+        .filter(|&&id| cx.doc.is_editable(id))
+        .filter_map(|&id| {
+            let node = cx.doc.node(id).filter(|n| is_path_type(n))?;
+            let (si, ai, at) = nearest_anchor(&editable_path(node)?, p, cx.point_tol(), cx.selection.partial(id))?;
+            Some((id, si, ai, at))
+        })
+        .max_by_key(|(id, ..)| cx.doc.index_path(*id))
+}
+
 /// An edge of an area type frame under `p`, topmost first: (text, the edge's two anchors).
 fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<AnchorRef>)> {
     anchor_owners(cx, is_area_type).into_iter().find_map(|id| {
@@ -825,13 +839,26 @@ fn type_path_handles(cx: &ToolContext) -> Vec<Overlay> {
         if !cx.doc.node(id).is_some_and(is_path_type) {
             continue;
         }
-        let color = cx.doc.layer_color(id);
-        for h in [a.h_in, a.h_out].into_iter().filter(|h| h.distance(a.p) > 1e-6) {
-            out.push(Overlay::Line { a: a.p, b: h, color, dashed: false });
-            out.push(Overlay::Handle { p: h, color });
-        }
+        draw_type_path_handles(&mut out, cx, id, a.p, [a.h_in, a.h_out]);
     }
     out
+}
+
+/// Show the handle at the anchor actually being edited, even with multiple anchors selected.
+pub(crate) fn active_type_path_handles(out: &mut Vec<Overlay>, cx: &ToolContext, id: NodeId, si: usize, ai: usize) {
+    let Some(path) = cx.doc.node(id).filter(|n| is_path_type(n)).and_then(handle_path) else { return };
+    let Some(subpath) = path.subpaths.get(si) else { return };
+    let Some(anchor) = subpath.anchors.get(ai) else { return };
+    let handles = [(false, anchor.h_in), (true, anchor.h_out)].into_iter().filter_map(|(out, at)| subpath.has_segment(ai, out).then_some(at));
+    draw_type_path_handles(out, cx, id, anchor.p, handles);
+}
+
+fn draw_type_path_handles(out: &mut Vec<Overlay>, cx: &ToolContext, id: NodeId, at: Point, handles: impl IntoIterator<Item = Point>) {
+    let color = cx.doc.layer_color(id);
+    for handle in handles.into_iter().filter(|p| p.distance(at) > 1e-6) {
+        out.push(Overlay::Line { a: at, b: handle, color, dashed: false });
+        out.push(Overlay::Handle { p: handle, color });
+    }
 }
 
 /// The end of a shown direction handle ([`handle_anchors`]) nearest to `p` within `tol`, and

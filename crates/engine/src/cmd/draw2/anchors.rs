@@ -253,24 +253,24 @@ pub(super) fn convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     if target.is_some_and(|q| !within_input_bound(q)) {
         return Err(bad(C, "x and y must be finite"));
     }
-    s.edit("Convert Anchor Point", |d, _| {
-        let path = path_mut(d, id)?;
-        let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-        if smooth && target.is_none() {
-            if ai >= sp.anchors.len() {
-                return Err(EngineError::Other("no such anchor".into()));
+    let convert = |sp: &mut vectorcraft_geom::SubPath| {
+        let Some(a) = sp.anchors.get_mut(ai) else { return Err(EngineError::Other("no such anchor".into())) };
+        match (smooth, target) {
+            (true, None) => {
+                vectorcraft_tools::draw2::curvature_smooth(sp, ai);
             }
-            // Without a handle position the anchor curves as the Curvature tool curves a point; one
-            // with no direction to take stays as it is.
-            vectorcraft_tools::draw2::curvature_smooth(sp, ai);
-            return Ok(());
-        }
-        let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-        match target {
-            Some(t) if smooth && t.distance(a.p) > 1e-9 => *a = Anchor::smooth(a.p, t),
+            (true, Some(t)) if t.distance(a.p) > 1e-9 => *a = Anchor::smooth(a.p, t),
             _ => a.retract(),
         }
         Ok(())
+    };
+    if matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. })) {
+        return crate::cmd::typecmd::convert_path_anchor(s, id, si, ai, convert);
+    }
+    s.edit("Convert Anchor Point", |d, _| {
+        let path = path_mut(d, id)?;
+        let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+        convert(sp)
     })?;
     ok()
 }
