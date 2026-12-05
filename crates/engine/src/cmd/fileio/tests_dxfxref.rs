@@ -128,7 +128,7 @@ fn a_missing_reference_warns_and_a_given_path_reads_it() {
     let moved = dir.write("plans/moved.dxf", &plan());
     let path = dir.write("host.dxf", &host("plan.dxf"));
     let info = Session::new().execute("document.dxfInfo", &json!({"path": path})).unwrap();
-    assert_eq!(info["xrefs"][0]["found"], Value::Null, "{info}");
+    assert_eq!(info["xrefs"], json!([{"name": "Plan", "path": "plan.dxf", "found": null}]), "{info}");
     let mut s = Session::new();
     let r = s.execute("document.open", &json!({"path": path})).unwrap();
     assert!(warnings(&r).iter().any(|w| w.contains("`Plan` (plan.dxf) wasn't found")), "{r}");

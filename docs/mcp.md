@@ -13057,8 +13057,9 @@ unit to the host's, as a symbol named after the reference; its layers, linetypes
 `<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. Its layer `0` is not
 renamed: art on it takes the layer of the insert that places the reference. References nest up to
 8 deep, and the blocks of each referenced drawing nest up to 8 deep within it, as the imported drawing's do; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
-drawing, are not followed. One import reads at most 64 referenced drawings and 256 MB. A reference that isn't found is left out with a warning naming
-it. A drawing placed by the user shows its warnings in the status bar ("Placed with 2 notes: …", each warning in the
+drawing, are not followed. One import reads at most 64 referenced drawings and 256 MB, and looks for at most 256 references at their stored paths, found or not
+(VectorCraft's own limits; a path `xrefPaths` gives is read past the 256 lookups, within the others). A reference that isn't found, is too large or can't be read is left out with a warning naming
+it, and the DXF Import Options dialog lists it with Locate…. A drawing placed by the user shows its warnings in the status bar ("Placed with 2 notes: …", each warning in the
 message's hover), and a drawing with no art left to place names the warnings in its error. `dxf.xrefPaths: {name: path}` reads a reference (by its name, `Plan|Doors` for one nested in `Plan`) from another
 file, a relative path from the working folder. `document.dxfInfo` lists `xrefs: [{name, path, found}]`, `found`
 being the file found at the stored path, or `null`: it does not read the file or apply `xrefPaths`, so the import can

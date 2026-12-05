@@ -66,6 +66,9 @@ pub(crate) struct BlockDef<'a> {
     /// Drawing units of this drawing per unit of the block's art (a referenced drawing in another
     /// unit); 1 otherwise.
     pub scale: f64,
+    /// For art read from a referenced drawing: that drawing's `$LWDEFAULT`, the lineweight its
+    /// default-lineweight art draws at.
+    pub lwdefault: Option<i32>,
 }
 
 impl BlockDef<'_> {
@@ -173,6 +176,7 @@ impl<'a> Drawing<'a> {
                 xref_path: b.xref_path().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
                 prefix: None,
                 scale: 1.0,
+                lwdefault: None,
                 records: b.entities,
                 regions: d.regions.clone(),
             };
@@ -215,14 +219,25 @@ impl<'a> Drawing<'a> {
         let Some(name) = self.blocks.get(key).map(|b| b.name.clone()) else { return };
         let upper = name.to_uppercase();
         let lt = |t: &str| if is_keyword_linetype(t) { t.to_string() } else { format!("{upper}|{t}") };
+        // `child`'s default lineweight stays its own art's.
+        let lwdefault = child.header.lwdefault;
         for l in &child.layers {
             if l.name == "0" {
                 continue;
             }
             let renamed = format!("{name}|{}", l.name);
-            if self.layer(&renamed).is_none() {
-                self.layer_index.insert(renamed.to_uppercase(), self.layers.len());
-                self.layers.push(LayerDef { name: renamed, linetype: lt(&l.linetype), ..l.clone() });
+            let lineweight = if l.lineweight < 0 { lwdefault } else { l.lineweight };
+            match self.layer_index.get(&renamed.to_uppercase()).copied() {
+                // A copy this drawing saved keeps its settings, but its art's default is `child`'s.
+                Some(i) => {
+                    if let Some(saved) = self.layers.get_mut(i).filter(|s| s.lineweight < 0) {
+                        saved.lineweight = lwdefault;
+                    }
+                }
+                None => {
+                    self.layer_index.insert(renamed.to_uppercase(), self.layers.len());
+                    self.layers.push(LayerDef { name: renamed, linetype: lt(&l.linetype), lineweight, ..l.clone() });
+                }
             }
         }
         // Dashes are drawn at this drawing's `$LTSCALE`: `child`'s keep the length its own gives them.
@@ -243,6 +258,7 @@ impl<'a> Drawing<'a> {
             }
             b.prefix = Some(b.prefix.map_or_else(|| name.clone(), |p| format!("{name}|{p}")));
             b.name = format!("{name}|{}", b.name);
+            b.lwdefault = b.lwdefault.or(Some(lwdefault));
             // The drawing read wins over a copy of its block the host saved, which can be older.
             self.blocks.insert(format!("{upper}|{k}"), b);
         }
@@ -253,6 +269,7 @@ impl<'a> Drawing<'a> {
             b.attached = true;
             b.prefix = Some(name);
             b.scale = scale;
+            b.lwdefault = Some(lwdefault);
             // The base point is in `child`'s units: this drawing's base point, measured in them.
             b.base = base.unwrap_or(Point::new(b.base.x / scale, b.base.y / scale));
         }

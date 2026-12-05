@@ -423,7 +423,7 @@ fn cyclic_reads_use_the_drawing_and_byte_allowances() {
     };
     let none = Xrefs::none();
     let r = import_with(&host, &points(), &Xrefs { path: Some("/x/host.dxf"), read: &read, ..none }).unwrap();
-    assert!(disk.asked.borrow().len() <= 64, "{:?}", disk.asked.borrow());
+    assert_eq!(disk.asked.borrow().len(), MAX_XREF_FILES, "{:?}", disk.asked.borrow());
     assert!(allowances.borrow().len() > 1);
     assert!(allowances.borrow().windows(2).all(|pair| pair[1] < pair[0]), "cyclic reads consume bytes");
     assert!(r.warnings.iter().any(|w| w.contains("past 64 drawings")), "{:?}", r.warnings);
@@ -472,6 +472,32 @@ fn a_named_block_in_the_eighth_referenced_drawing_is_drawn() {
     assert!(r.warnings.iter().all(|w| !w.contains("nested")), "{:?}", r.warnings);
     let door = format!("{}Door", "Next|".repeat(8));
     assert!(matches!(symbol(&r.document, &door).kind, NodeKind::Path { .. }), "{:?}", names(&r.document));
+    assert!(placed(&r.document).contains(&door), "{:?}", placed(&r.document));
+}
+
+/// The symbols the art on `doc`'s layers places, directly or through other symbols.
+fn placed(doc: &Document) -> Vec<String> {
+    let mut todo = vec![];
+    doc.walk(|n| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            todo.push(symbol.clone());
+        }
+    });
+    let mut seen: Vec<String> = vec![];
+    while let Some(name) = todo.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        if let Some(s) = doc.symbols.iter().find(|s| s.name == name) {
+            s.art.walk(&mut |n: &Node| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                    todo.push(symbol.clone());
+                }
+            });
+        }
+        seen.push(name);
+    }
+    seen
 }
 
 #[test]
@@ -486,8 +512,50 @@ fn the_eighth_reference_placed_through_a_block_is_drawn() {
     let r = disk.import(&host, &points());
     assert_eq!(disk.asked.borrow().len(), 8);
     assert!(r.warnings.iter().all(|w| !w.contains("nested")), "{:?}", r.warnings);
-    let eighth = vec!["Next"; 8].join("|");
+    let eighth = ["Next"; 8].join("|");
     assert!(matches!(symbol(&r.document, &eighth).kind, NodeKind::Path { .. }), "{:?}", names(&r.document));
+    assert!(placed(&r.document).contains(&eighth), "{:?}", placed(&r.document));
+}
+
+#[test]
+fn a_given_path_matches_a_reference_name_in_any_case_beyond_ascii() {
+    let host = drawing(&[], &[], &xref_block("Étage", "gone.dxf", "4"), &insert("Étage", "0", "0"));
+    let disk = Disk::new(&[("moved/etage.dxf", plan())]);
+    let o = ImportOptions { xref_paths: vec![("étage".into(), "moved/etage.dxf".into())], ..points() };
+    let r = disk.import(&host, &o);
+    assert!(r.missing_xrefs.is_empty(), "{:?}", r.missing_xrefs);
+    let asked: Vec<String> = disk.asked.borrow().iter().map(|(s, _)| s.clone()).collect();
+    assert_eq!(asked, ["moved/etage.dxf"]);
+}
+
+#[test]
+fn references_past_the_lookup_limit_are_not_looked_for() {
+    let gone: Vec<String> = (0..300).map(|i| format!("Gone{i:03}")).collect();
+    let paths: Vec<String> = (0..300).map(|i| format!("gone{i:03}.dxf")).collect();
+    let mut blocks: Vec<_> = gone.iter().zip(&paths).flat_map(|(name, path)| xref_block(name, path, "4")).collect();
+    // `Zed`, after them all, is read from the path given for it.
+    blocks.extend(xref_block("Zed", "gone.dxf", "4"));
+    let disk = Disk::new(&[("plan.dxf", plan())]);
+    let o = ImportOptions { xref_paths: vec![("Zed".into(), "plan.dxf".into())], ..points() };
+    let r = disk.import(&drawing(&[], &[], &blocks, &insert("Zed", "0", "0")), &o);
+    assert_eq!(disk.asked.borrow().len(), MAX_XREF_LOOKUPS + 1);
+    // Those past the limit are listed too, so that a path can be given for them.
+    assert_eq!(r.missing_xrefs.len(), gone.len());
+    assert!(names(&r.document).contains(&"Zed"), "{:?}", names(&r.document));
+    assert!(r.warnings.iter().any(|w| w.contains("past the first 256 looked for")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_reference_too_large_or_unreadable_is_listed_to_be_located() {
+    let blocks: Vec<_> = [xref_block("Big", "big.dxf", "4"), xref_block("Junk", "junk.dxf", "4")].concat();
+    let read = |stored: &str, _: Option<&str>, _: u64| match stored {
+        "big.dxf" => XrefFile::TooLarge { path: "/x/big.dxf".into() },
+        _ => XrefFile::Read { path: format!("/x/{stored}"), bytes: b"not a drawing".to_vec() },
+    };
+    let none = Xrefs::none();
+    let r = import_with(&drawing(&[], &[], &blocks, &[]), &points(), &Xrefs { path: Some("/x/host.dxf"), read: &read, ..none }).unwrap();
+    let listed: Vec<(&str, &str)> = r.missing_xrefs.iter().map(|x| (x.name.as_str(), x.path.as_str())).collect();
+    assert_eq!(listed, [("Big", "big.dxf"), ("Junk", "junk.dxf")]);
 }
 
 #[test]
@@ -502,6 +570,65 @@ fn a_drawing_in_another_unit_comes_in_at_the_imported_drawings_scale() {
     let (a, b) = ends(symbol(&r.document, "Plan"));
     let len = (xf * b).distance(xf * a);
     assert!((len - Unit::Millimeters.points() * 100.0).abs() < 1e-6, "{len}");
+}
+
+#[test]
+fn a_referenced_drawings_default_lineweight_draws_its_own_art() {
+    // The host draws the default at 0.25 mm, plan.dxf at 0.50 mm: a line at the default and one on
+    // a layer at the default both come in 0.50 mm wide, and a line at 0.13 mm keeps its width.
+    let layer = |name: &'static str, lw: &'static str| [(0, "LAYER"), (2, name), (70, "0"), (62, "7"), (6, "CONTINUOUS"), (370, lw)];
+    let mut thin = vec![(0, "TABLE"), (2, "LAYER")];
+    thin.extend(layer("Thin", "-3"));
+    thin.extend(layer("Fine", "13"));
+    thin.push((0, "ENDTAB"));
+    let plan_ents = [
+        (0, "LINE"),
+        (8, "0"),
+        (370, "-3"),
+        (10, "0"),
+        (20, "0"),
+        (11, "10"),
+        (21, "0"),
+        (0, "LINE"),
+        (8, "Thin"),
+        (10, "0"),
+        (20, "5"),
+        (11, "10"),
+        (21, "5"),
+        (0, "LINE"),
+        (8, "0"),
+        (370, "13"),
+        (10, "0"),
+        (20, "9"),
+        (11, "10"),
+        (21, "9"),
+        (0, "LINE"),
+        (8, "Fine"),
+        (10, "0"),
+        (20, "12"),
+        (11, "10"),
+        (21, "12"),
+    ];
+    let plan = drawing(&[(9, "$LWDEFAULT"), (370, "50")], &thin, &[], &plan_ents);
+    // The second host saved its own copies of the layers, `Plan|Thin` and `Plan|Fine`, at the
+    // default: the line on `Fine` then draws at plan.dxf's default.
+    let mut saved = vec![(0, "TABLE"), (2, "LAYER")];
+    saved.extend(layer("Plan|Thin", "-3"));
+    saved.extend(layer("Plan|Fine", "-3"));
+    saved.push((0, "ENDTAB"));
+    let mm = 72.0 / 25.4;
+    for (tables, fine) in [(&[][..], 0.13), (&saved[..], 0.5)] {
+        let host = drawing(&[(9, "$LWDEFAULT"), (370, "25")], tables, &xref_block("Plan", "plan.dxf", "4"), &insert("Plan", "0", "0"));
+        let r = Disk::new(&[("plan.dxf", plan.clone())]).import(&host, &points());
+        let mut widths = vec![];
+        symbol(&r.document, "Plan").walk(&mut |c: &Node| {
+            if let (NodeKind::Path { .. }, Some(s)) = (&c.kind, c.appearance.stroke()) {
+                widths.push(s.width);
+            }
+        });
+        let want = [0.5 * mm, 0.5 * mm, 0.13 * mm, fine * mm];
+        assert!(widths.len() == 4 && widths.iter().zip(want).all(|(w, x)| (w - x).abs() < 1e-9), "{widths:?}");
+    }
 }
 
 #[test]

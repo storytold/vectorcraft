@@ -5,6 +5,8 @@
 //! isn't found is left out, listed in [`super::Imported::missing_xrefs`] with a warning; [`ImportOptions::xref_paths`] gives
 //! the drawing to read for a reference by its name.
 
+use std::collections::{HashMap, HashSet};
+
 use craft_dxf::Tag;
 
 use super::ImportOptions;
@@ -15,9 +17,12 @@ use crate::MAX_NEST;
 pub const MAX_XREF_FILES: usize = 64;
 /// The most bytes the referenced drawings of one import may hold together.
 pub const MAX_XREF_BYTES: u64 = 256 << 20;
+/// The most external references one import looks for, found or not.
+pub const MAX_XREF_LOOKUPS: usize = 256;
 
 const NESTED: &str = "external references nested more than 8 deep, or naming a drawing that holds them, are left out";
 const TOO_MANY: &str = "external references past 64 drawings or 256 MB in all are left out";
+const TOO_MANY_LOOKUPS: &str = "external references past the first 256 looked for are left out";
 
 /// What [`Xrefs::read`] found at a path.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +76,8 @@ pub(super) struct File {
     pub block: String,
     /// The reference's name (a nested one's with its parents': `Plan|Doors`).
     pub name: String,
+    /// The path of the file read.
+    pub path: String,
     /// What the read of it left out.
     pub notes: Vec<String>,
 }
@@ -94,13 +101,19 @@ pub(super) fn named(d: &Drawing<'_>) -> Vec<Named> {
 
 /// Reads the drawings of an import's external references.
 pub(super) struct Loader<'o, 'r> {
-    o: &'o ImportOptions,
+    /// The paths [`ImportOptions::xref_paths`] gives, by name in upper case (the first one given for
+    /// a name).
+    given: HashMap<String, String>,
     x: &'o Xrefs<'r>,
     pub files: Vec<File>,
     pub missing: Vec<Xref>,
     pub warnings: Vec<String>,
     bytes: u64,
     reads: usize,
+    /// How many references were looked for ([`MAX_XREF_LOOKUPS`]).
+    lookups: usize,
+    /// The warnings given so far, each once.
+    warned: HashSet<String>,
     /// The identities ([`Xrefs::identity`]) of the drawings holding the one being read, outermost first.
     chain: Vec<String>,
 }
@@ -108,11 +121,16 @@ pub(super) struct Loader<'o, 'r> {
 impl<'o, 'r> Loader<'o, 'r> {
     pub fn new(o: &'o ImportOptions, x: &'o Xrefs<'r>) -> Self {
         let chain = x.path.iter().map(|p| (x.identity)(p)).collect();
-        Loader { o, x, files: vec![], missing: vec![], warnings: vec![], bytes: 0, reads: 0, chain }
+        // Names match in any case, by the rule the drawing's block names follow.
+        let mut given = HashMap::new();
+        for (name, path) in &o.xref_paths {
+            given.entry(name.to_uppercase()).or_insert_with(|| path.clone());
+        }
+        Loader { given, x, files: vec![], missing: vec![], warnings: vec![], bytes: 0, reads: 0, lookups: 0, warned: HashSet::new(), chain }
     }
 
     fn warn(&mut self, w: String) {
-        if !self.warnings.contains(&w) {
+        if self.warned.insert(w.clone()) {
             self.warnings.push(w);
         }
     }
@@ -127,7 +145,7 @@ impl<'o, 'r> Loader<'o, 'r> {
             }
             let full = format!("{prefix}{name}");
             // A path given for this reference (one found where it was asked for) wins.
-            let given = self.o.xref_paths.iter().find(|(n, _)| n.eq_ignore_ascii_case(&full)).map(|(_, p)| p.clone());
+            let given = self.given.get(&full.to_uppercase()).cloned();
             let Some(stored) = given.clone().or(path) else {
                 self.warn(format!("the external reference `{full}` names no drawing: it is left out"));
                 self.missing.push(Xref { name: full, path: String::new() });
@@ -141,13 +159,25 @@ impl<'o, 'r> Loader<'o, 'r> {
                 self.warn(TOO_MANY.into());
                 continue;
             }
+            // A path the user gave is always read: only paths the drawings store use the lookups.
+            if given.is_none() {
+                if self.lookups >= MAX_XREF_LOOKUPS {
+                    // Listed without a lookup, so that a path can still be given for it.
+                    self.warn(TOO_MANY_LOOKUPS.into());
+                    self.missing.push(Xref { name: full, path: stored });
+                    continue;
+                }
+                self.lookups += 1;
+            }
             // A given path is the user's own: it is read as given, not as a path a drawing stores.
             let max = MAX_XREF_BYTES.saturating_sub(self.bytes);
             let file = if given.is_some() { (self.x.given)(&stored, max) } else { (self.x.read)(&stored, from, max) };
             let (found, bytes) = match file {
                 XrefFile::Read { path, bytes } => (path, bytes),
+                // Listed with the missing ones, so that a smaller drawing can be given for it.
                 XrefFile::TooLarge { .. } => {
-                    self.warn(TOO_MANY.into());
+                    self.warn(format!("the external reference `{full}` ({stored}) is past the 256 MB allowance: it is left out"));
+                    self.missing.push(Xref { name: full, path: stored });
                     continue;
                 }
                 XrefFile::NotFound => {
@@ -173,10 +203,11 @@ impl<'o, 'r> Loader<'o, 'r> {
             });
             let Some((tags, notes, inner)) = read else {
                 self.warn(format!("the external reference `{full}` ({stored}) isn't a drawing that can be read: it is left out"));
+                self.missing.push(Xref { name: full, path: stored });
                 continue;
             };
             let index = self.files.len();
-            self.files.push(File { tags, parent, block: key, name: full.clone(), notes });
+            self.files.push(File { tags, parent, block: key, name: full.clone(), path: found.clone(), notes });
             self.chain.push(identity);
             self.load(inner, Some(index), Some(&found), &format!("{full}|"), depth + 1);
             self.chain.pop();

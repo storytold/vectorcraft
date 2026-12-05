@@ -411,6 +411,9 @@ impl<'d, 'a> Build<'d, 'a> {
         if let Some(prefix) = &def.prefix {
             rename(&mut items, prefix);
         }
+        if let Some(lw) = def.lwdefault {
+            resolve_default_lineweight(&mut items, lw);
+        }
         let items = Rc::new(items);
         self.blocks.insert(name.to_string(), items.clone());
         Some(items)
@@ -1237,6 +1240,19 @@ fn rename(items: &mut [Item], prefix: &str) {
                 rename(&mut ins.attribs, prefix);
             }
             Geom::Path { .. } | Geom::Shaded { .. } | Geom::Image(_) => {}
+        }
+    }
+}
+
+/// Give `items` (art of a referenced drawing) that drawing's default lineweight `lw` where they
+/// draw at the default; explicit and "by block" lineweights stay.
+fn resolve_default_lineweight(items: &mut [Item], lw: i32) {
+    for it in items {
+        if it.props.lineweight == Lw::Default {
+            it.props.lineweight = Lw::Hundredths(lw);
+        }
+        if let Geom::Insert(ins) = &mut it.geom {
+            resolve_default_lineweight(&mut ins.attribs, lw);
         }
     }
 }

@@ -36,7 +36,7 @@ mod xref;
 use vectorcraft_doc::{Document, Unit};
 
 pub use reader::BINARY_SENTINEL;
-pub use xref::{MAX_XREF_BYTES, MAX_XREF_FILES, Xref, XrefFile, Xrefs};
+pub use xref::{MAX_XREF_BYTES, MAX_XREF_FILES, MAX_XREF_LOOKUPS, Xref, XrefFile, Xrefs};
 
 use crate::{DxfVersion, INSUNITS, SCALE_RANGE};
 
@@ -90,11 +90,12 @@ pub struct Imported {
     pub document: Document,
     /// What was approximated or left out.
     pub warnings: Vec<String>,
-    /// The external references whose drawings weren't found, left out.
+    /// The external references left out because their drawings weren't found, were too large or
+    /// couldn't be read.
     pub missing_xrefs: Vec<Xref>,
     /// The names of the external references whose drawings were read (a nested one's with its
-    /// parents': `Plan|Doors`).
-    pub read_xrefs: Vec<String>,
+    /// parents': `Plan|Doors`), each with the path of the file read.
+    pub read_xrefs: Vec<(String, String)>,
 }
 
 /// What a drawing holds, for the import options.
@@ -256,7 +257,7 @@ pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imp
     let mut loader = xref::Loader::new(o, x);
     loader.load(xref::named(&d), None, x.path, "", 0);
     let xref::Loader { files, missing, warnings: xref_notes, .. } = loader;
-    let read_xrefs = files.iter().map(|f| f.name.clone()).collect();
+    let read_xrefs = files.iter().map(|f| (f.name.clone(), f.path.clone())).collect();
     let drawings = files.iter().map(|f| reader::Drawing::read(craft_dxf::model::Document::read(&f.tags))).collect();
     xref::attach(&mut d, &files, drawings);
     notes.extend(xref_notes);

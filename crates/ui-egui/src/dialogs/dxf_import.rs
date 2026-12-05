@@ -158,11 +158,12 @@ pub struct DxfImportDialog {
     can_pick: bool,
     /// The file access scope the dialog was opened in: its previews read references in it.
     scope: vectorcraft_engine::file_access::ScopeHandle,
-    /// The references whose drawings the shown preview read, with that preview's revision.
-    read: Option<(Revision, Vec<String>)>,
-    /// The layout and located references of the OK that waits: they stay as filed until the app
-    /// answers it, so the preview the import keeps conversions from is the one of the filed choices.
-    filed: Option<(String, Vec<(String, String)>)>,
+    /// The references whose drawings the shown preview read, each with the file read, and that
+    /// preview's revision.
+    read: Option<(Revision, Vec<(String, String)>)>,
+    /// The choices of the OK that waits: they stay as filed until the app answers it, so the import
+    /// uses the choices the dialog shows and the preview it keeps conversions from is theirs.
+    filed: Option<DxfChoices>,
 }
 
 impl DxfImportDialog {
@@ -173,13 +174,17 @@ impl DxfImportDialog {
             Value::String(s) => s,
             other => other.to_string(),
         };
+        // As many files are looked for as an import looks for; the preview finds the rest.
         let xrefs = info
             .xrefs
             .iter()
-            .map(|x| XrefRow {
+            .enumerate()
+            .map(|(i, x)| XrefRow {
                 name: x.name.clone(),
                 path: x.path.clone(),
-                found: (!x.path.is_empty()).then(|| fileio::dxfimport::find_xref(&x.path, path.as_deref())).flatten(),
+                found: (i < vectorcraft_cad::MAX_XREF_LOOKUPS && !x.path.is_empty())
+                    .then(|| fileio::dxfimport::find_xref(&x.path, path.as_deref()))
+                    .flatten(),
             })
             .collect();
         DxfImportDialog {
@@ -221,14 +226,14 @@ impl DxfImportDialog {
 
     /// The references whose drawings the preview of the current choices read; `None` while that
     /// preview is not done.
-    fn read_now(&self) -> Option<&[String]> {
+    fn read_now(&self) -> Option<&[(String, String)]> {
         self.read.as_ref().filter(|(key, _)| *key == self.revision()).map(|(_, names)| names.as_slice())
     }
 
     /// File the choices for the app to judge, keeping the layout and located references they
     /// preview until it answers.
     fn file_ok(&mut self) {
-        self.filed = Some((self.choices.layout.clone(), self.choices.xref_paths.clone()));
+        self.filed = Some(self.choices.clone());
         self.held.file(self.choices.clone());
     }
 
@@ -256,11 +261,12 @@ impl DxfImportDialog {
     }
 
     /// Keep missing nested references available to Locate, and note which references the preview
-    /// whose revision is `key` read.
+    /// whose revision is `key` read, with the files it read.
     fn add_missing_xrefs(&mut self, key: Revision, imported: &vectorcraft_cad::Imported) {
         self.read = Some((key, imported.read_xrefs.clone()));
+        let mut rows: std::collections::HashSet<String> = self.xrefs.iter().map(|row| row.name.clone()).collect();
         for x in &imported.missing_xrefs {
-            if !self.xrefs.iter().any(|row| row.name == x.name) {
+            if rows.insert(x.name.clone()) {
                 self.xrefs.push(XrefRow { name: x.name.clone(), path: x.path.clone(), found: None });
             }
         }
@@ -291,7 +297,7 @@ impl StackDialog for DxfImportDialog {
         if locating {
             ctx.request_repaint_after(POLL);
         }
-        let read = self.read_now().map(<[String]>::to_vec);
+        let read = self.read_now().map(<[(String, String)]>::to_vec);
         let (xrefs, can_pick, mut locate) = (&self.xrefs, self.can_pick && !locating && !waiting, None);
         let title = if self.placing { tl!("Place DXF") } else { tl!("DXF Import Options") };
         let layouts: Vec<Entry<String>> = self.layouts.iter().map(|l| Entry::new(l.clone(), l.clone())).collect();
@@ -327,23 +333,31 @@ impl StackDialog for DxfImportDialog {
                             }
                         });
                         FieldGroup::new(tl!("Scaling")).show(ui, |ui, _| {
-                            if let Some(fit) =
-                                craft::ui::choice::Checkbox::new(Bind::given(c.fit)).label(tl!("Scale to Fit Artboard")).show(ui).value().copied()
+                            if let Some(fit) = craft::ui::choice::Checkbox::new(Bind::given(c.fit))
+                                .label(tl!("Scale to Fit Artboard"))
+                                .enabled(!waiting)
+                                .show(ui)
+                                .value()
+                                .copied()
                             {
                                 c.fit = fit;
                             }
                             Field::new(tl!("Scale")).show(ui, |ui, _| {
                                 Row::new().show(ui, |ui, _| {
                                     Text::new("1").show(ui);
-                                    if let Some(unit) =
-                                        Select::new(tl!("Unit"), Bind::given(c.unit), &units).enabled(!c.fit).show(ui).events.landed().copied()
+                                    if let Some(unit) = Select::new(tl!("Unit"), Bind::given(c.unit), &units)
+                                        .enabled(!c.fit && !waiting)
+                                        .show(ui)
+                                        .events
+                                        .landed()
+                                        .copied()
                                     {
                                         c.unit = unit;
                                     }
                                     Text::new("=").show(ui);
                                     let scale = NumberField::new(tl!("Scale"), Bind::given(Some(c.scale)))
                                         .range(scale_range.clone())
-                                        .enabled(!c.fit)
+                                        .enabled(!c.fit && !waiting)
                                         .show(ui)
                                         .edit
                                         .events
@@ -358,6 +372,7 @@ impl StackDialog for DxfImportDialog {
                             });
                             if let Some(on) = craft::ui::choice::Checkbox::new(Bind::given(c.scale_lineweights))
                                 .label(tl!("Scale Lineweights"))
+                                .enabled(!waiting)
                                 .show(ui)
                                 .value()
                                 .copied()
@@ -366,13 +381,21 @@ impl StackDialog for DxfImportDialog {
                             }
                         });
                         FieldGroup::new(tl!("Options")).show(ui, |ui, _| {
-                            if let Some(on) =
-                                craft::ui::choice::Checkbox::new(Bind::given(c.center)).label(tl!("Center Artwork")).show(ui).value().copied()
+                            if let Some(on) = craft::ui::choice::Checkbox::new(Bind::given(c.center))
+                                .label(tl!("Center Artwork"))
+                                .enabled(!waiting)
+                                .show(ui)
+                                .value()
+                                .copied()
                             {
                                 c.center = on;
                             }
-                            if let Some(on) =
-                                craft::ui::choice::Checkbox::new(Bind::given(c.merge_layers)).label(tl!("Merge Layers")).show(ui).value().copied()
+                            if let Some(on) = craft::ui::choice::Checkbox::new(Bind::given(c.merge_layers))
+                                .label(tl!("Merge Layers"))
+                                .enabled(!waiting)
+                                .show(ui)
+                                .value()
+                                .copied()
                             {
                                 c.merge_layers = on;
                             }
@@ -412,10 +435,9 @@ impl StackDialog for DxfImportDialog {
                 }
                 true
             });
-        // While OK waits, the choices the preview depends on stay as filed.
-        if waiting && let Some((layout, located)) = &self.filed {
-            self.choices.layout.clone_from(layout);
-            self.choices.xref_paths.clone_from(located);
+        // While OK waits, every choice stays as filed.
+        if waiting && let Some(filed) = &self.filed {
+            self.choices.clone_from(filed);
         }
         if self.held.refusal().is_some_and(|(_, refused)| *refused != self.choices) {
             self.held.clear_refusal();
@@ -469,7 +491,10 @@ impl StackDialog for DxfImportDialog {
 
     fn json_fields(&self) -> Option<Value> {
         let c = &self.choices;
-        let xrefs: Vec<Value> = self.xrefs.iter().map(|x| json!({"name": x.name, "path": x.path, "found": x.found})).collect();
+        // Each reference shows the file the dialog shows for it.
+        let read = self.read_now();
+        let xrefs: Vec<Value> =
+            self.xrefs.iter().map(|x| json!({"name": x.name, "path": x.path, "found": shown_file(x, c.located(&x.name), read)})).collect();
         let located: serde_json::Map<String, Value> = c.xref_paths.iter().map(|(n, p)| (n.clone(), json!(p))).collect();
         Some(json!({
             "xrefs": xrefs,
@@ -493,8 +518,8 @@ impl StackDialog for DxfImportDialog {
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let rejected = || FieldRefusal::Rejects(&value).message(field);
         let flag = || value.as_bool().ok_or_else(rejected);
-        // The preview the waiting OK imports with is the one of the choices it filed.
-        if self.held.is_waiting() && matches!(field, "layout" | "xrefPaths") {
+        // The waiting OK imports with the choices it filed.
+        if self.held.is_waiting() {
             return Err(format!("field `{field}`: OK is waiting for its import"));
         }
         let c = &mut self.choices;
@@ -554,12 +579,14 @@ impl HoldsOk for DxfImportDialog {
 /// The file the dialog shows as found for reference `x`, located at `located` if a file was
 /// located for it, when the preview of the current choices read the drawings of the references
 /// `read` (`None` while that preview is not done). A reference shows as found once that preview has
-/// read its drawing; a file that is missing, isn't a drawing or is too large shows as not found. Until
-/// the preview is done, a located file shows as not found.
-fn shown_file<'a>(x: &'a XrefRow, located: Option<&'a str>, read: Option<&[String]>) -> Option<&'a str> {
-    match read.map(|r| r.iter().any(|n| n.eq_ignore_ascii_case(&x.name))) {
-        Some(true) => located.or(x.found.as_deref()),
-        Some(false) => None,
+/// read its drawing, as the file it read; a file that is missing, isn't a drawing or is too large
+/// shows as not found. Until the preview is done, a located file shows as not found.
+fn shown_file<'a>(x: &'a XrefRow, located: Option<&'a str>, read: Option<&'a [(String, String)]>) -> Option<&'a str> {
+    // Names match in any case, as the import matches them.
+    let upper = x.name.to_uppercase();
+    match read.map(|r| r.iter().find(|(n, _)| n.to_uppercase() == upper)) {
+        Some(Some((_, file))) => Some(file.as_str()),
+        Some(None) => None,
         None if located.is_some() => None,
         None => x.found.as_deref(),
     }
@@ -864,13 +891,16 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     // Without threads the import runs here, on the UI thread: Cancel and Escape wait for it.
     // External references show as the import reads them.
-    let imported = scope.run(|| fileio::dxfimport::import_drawing(&file.bytes, &o, path.as_deref())).ok();
+    // The referenced DWG conversions are kept for OK, as a preview on a job keeps them.
+    let result = scope.run(|| fileio::dxfimport::import_drawing_held(&file.bytes, &o, path.as_deref())).ok();
+    let (imported, held) = result.map_or((None, Vec::new()), |(imported, held)| (Some(imported), held));
     let image = imported.as_ref().and_then(|r| render_preview(app, ctx, &r.document)).unwrap_or_else(empty_preview);
     windows.with(|h| {
         if let Some(dialog) = h.get_mut::<DxfImportDialog>() {
             if let Some(imported) = &imported {
                 dialog.add_missing_xrefs(key, imported);
             }
+            dialog.xref_held = held;
             dialog.set_preview(key, image);
         }
     });
@@ -1542,6 +1572,34 @@ mod tests {
         })
     }
 
+    /// Without threads the preview imports on the UI thread, keeps the referenced DWG conversion for
+    /// OK, and shows the file it read for a reference that was not found.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_preview_on_the_ui_thread_keeps_conversions_and_shows_the_files_it_read() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let (host_path, moved, _gone) = missing_reference("preview-ui-thread");
+        std::fs::write(&moved, craft_dwg::dxf_to_dwg_as(&drawing(), "AC1018").unwrap()).unwrap();
+        let mut app = host::app();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let bytes = std::fs::read(&host_path).unwrap();
+        io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+        assert_eq!(host::fields(&app, KIND)["xrefs"][0]["found"], Value::Null);
+        set(&app, "xrefPaths", json!({"Plan": moved}));
+        pump(&mut app, &ctx);
+        app.dialogs().unwrap().with(|h| {
+            let dialog = h.get::<DxfImportDialog>().unwrap();
+            assert!(dialog.pending_preview.is_none(), "the import ran on the UI thread");
+            assert_eq!(dialog.xref_held.len(), 1, "the dialog keeps the preview's DWG conversion");
+        });
+        let read = std::path::absolute(&moved).unwrap();
+        assert_eq!(host::fields(&app, KIND)["xrefs"][0]["found"], json!(read.to_string_lossy()));
+        // Once the file is no longer given, the next preview reads none.
+        set(&app, "xrefPaths", json!({}));
+        pump(&mut app, &ctx);
+        assert_eq!(host::fields(&app, KIND)["xrefs"][0]["found"], Value::Null);
+    }
+
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
     #[test]
     fn referenced_drawings_are_imported_on_the_preview_job() {
@@ -1796,10 +1854,11 @@ mod tests {
             windows.with(|h| h.confirm_by_id(&ctx, id));
             super::super::host::pump(&mut app, &ctx);
             assert_eq!(windows.with(|h| h.held_state(id)), Some(HeldOk::Waiting));
-            for (field, value) in [("xrefPaths", json!({})), ("layout", json!("Layout1"))] {
+            let before = host::fields(&app, KIND);
+            for (field, value) in [("xrefPaths", json!({})), ("layout", json!("Layout1")), ("center", json!(false)), ("scale", json!(2.0))] {
                 assert!(host::try_set(&app, KIND, field, value).is_err(), "{field} changes while OK waits");
             }
-            assert!(host::try_set(&app, KIND, "center", json!(false)).is_ok(), "other choices still change");
+            assert_eq!(host::fields(&app, KIND), before, "the dialog shows the choices OK imports with");
             assert_eq!(host::fields(&app, KIND)["xrefPaths"], json!({"Plan": moved}));
             assert_eq!(jobs.run_all(), 1);
             finish_preview(&app);
@@ -1986,6 +2045,12 @@ mod tests {
             assert_eq!(host::fields(&app, KIND)["xrefs"], xrefs);
             host::try_set(&app, KIND, "xrefPaths", json!({"Plan|Doors": doors.to_string_lossy()})).unwrap();
             preview(&mut app);
+            // The located row shows the file the preview read for it.
+            let read = std::path::absolute(&doors).unwrap();
+            let xrefs = json!([
+                {"name": "Plan", "path": "plan.dxf", "found": plan_path.to_string_lossy()},
+                {"name": "Plan|Doors", "path": stored, "found": read.to_string_lossy()},
+            ]);
             assert_eq!(host::fields(&app, KIND)["xrefs"], xrefs, "existing rows stay available after locating a reference");
             host::confirm(&mut app, KIND).unwrap();
             assert!(!host::is_open(&app, KIND));
