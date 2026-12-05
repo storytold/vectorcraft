@@ -2,7 +2,10 @@
 //! Document Health Check on the selection, or the document while nothing is selected, lists what it
 //! found, and shows or fixes the issues picked in the list (Fix All: every issue listed), each fix
 //! one undo step. Below, the add-on's one-click tools open their options as their menu items do,
-//! and its text tools, which the panel can hide, act on the selected type.
+//! and its text tools, which the panel can hide, act on the selected type. Release All
+//! Containers… opens its own dialog ([`release`]).
+
+pub mod release;
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection};
 use craft::keymap::Mods;
@@ -98,7 +101,7 @@ fn modified(id: &str, mut p: Value, held: Mods) -> Value {
 pub fn menu() -> Vec<Node> {
     let mut items = vec![cp("Document Health Check", "window.panel", json!({ "panel": ID })), Sep];
     items.extend(tools().into_iter().map(|(label, id, p)| cp(label, id, p)));
-    items.extend([Sep, c("Fix All Issues", "addon.cleanup.fix"), Sep]);
+    items.extend([c("Release All Containers…", release::COMMAND), Sep, c("Fix All Issues", "addon.cleanup.fix"), Sep]);
     let by = |b: &str| json!({ "by": b });
     let align = |a: &str| json!({ "align": a });
     items.extend([
