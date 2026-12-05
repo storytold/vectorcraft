@@ -689,7 +689,12 @@ fn masked(id: NodeId, surfaces: Vec<(&[Scope], Arc<Node>)>) -> Vec<Arc<Node>> {
 
 /// Does any of `shapes` sit in a scope with an opacity mask or a blending mode other than Normal?
 pub(crate) fn has_masks(shapes: &[Profile]) -> bool {
-    shapes.iter().any(|s| s.scopes.iter().any(composites))
+    profiles_have_masks(shapes.iter())
+}
+
+/// Does any profile sit in a scope with an opacity mask or a blending mode other than Normal?
+pub(crate) fn profiles_have_masks<'a>(mut shapes: impl Iterator<Item = &'a Profile>) -> bool {
+    shapes.any(|s| s.scopes.iter().any(composites))
 }
 
 /// One shape a solid is built from: its outline and fill rule, the fills and strokes that paint
@@ -721,7 +726,7 @@ const MAX_MEMBERS: usize = 4096;
 
 /// The most triangles the meshes of one 3D effect hold together (about 290 MB of corners and
 /// normals): past it the object is too complex to export.
-const MAX_MESH_TRIANGLES: usize = 2_000_000;
+pub(crate) const MAX_MESH_TRIANGLES: usize = 2_000_000;
 
 /// The most facets of solid colors under colored lights that one 3D effect draws as faces of their
 /// own, to go in one order with other solids' faces. Each such face is about 16 nodes, a composite
