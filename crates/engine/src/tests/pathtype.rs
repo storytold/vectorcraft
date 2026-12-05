@@ -634,3 +634,23 @@ fn add_delete_and_pen_alt_edit_type_on_a_path() {
     assert!(matches!(text(&s, id).kind, TextKind::OnPath { .. }));
     assert_eq!(undo_len(&s), n, "Scissors leaves the type whole");
 }
+
+/// #10862: `path.insertAnchor` on type on a path, unselected or with `selectAnchor`, leaves the type
+/// selected whole with no direct-selected anchors, so `path.moveAnchors` (the arrow keys) moves
+/// the type instead of failing on an anchor that is not a path's.
+#[test]
+fn an_anchor_added_to_type_on_a_path_leaves_it_selected_whole() {
+    let mut s = session();
+    let id = turned_path_type(&mut s);
+    for select_anchor in [false, true] {
+        if !select_anchor {
+            s.execute("select.set", &json!({"ids": []})).unwrap();
+        }
+        s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0, "t": 0.5, "selectAnchor": select_anchor})).unwrap();
+        let sel = &s.doc().unwrap().selection;
+        assert!(sel.contains(id) && sel.partial(id).is_none() && !sel.anchors.contains_key(&id), "selectAnchor {select_anchor}");
+        let before = type_path(&s, id).subpaths[0].anchors[0].p;
+        s.execute("path.moveAnchors", &json!({"dx": 10, "dy": 0})).unwrap();
+        assert!(close(type_path(&s, id).subpaths[0].anchors[0].p, before + vectorcraft_geom::Vec2::new(10.0, 0.0)));
+    }
+}

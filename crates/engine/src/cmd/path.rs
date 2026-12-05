@@ -149,7 +149,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected",
+            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection)",
             has_doc,
             insert_anchor
         ),
@@ -2632,6 +2632,20 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Ok(sp.insert_anchor(seg, t))
         })?;
+        // Type on a path is selected whole and keeps no direct-selected anchors, as `path.removeAnchor`
+        // leaves it: the arrow keys and `path.moveAnchors` move anchors of paths only.
+        if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+            if select_anchor || !sel.contains(id) {
+                sel.clear();
+            }
+            sel.anchors.remove(&id);
+            sel.segments.remove(&id);
+            if sel.key_anchor.is_some_and(|(k, _)| k == id) {
+                sel.key_anchor = None;
+            }
+            sel.add(id);
+            return Ok(idx);
+        }
         renumber_after_insert(sel, id, si, idx);
         // A path that wasn't selected becomes the selection, its new anchor direct-selected, so
         // the point added shows and can be edited at once (#4237). `selectAnchor` does the same
