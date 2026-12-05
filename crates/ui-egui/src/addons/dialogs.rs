@@ -29,6 +29,16 @@ pub(crate) struct Spec {
     pub found: Option<Found>,
 }
 
+impl Spec {
+    fn params(&self, app: &VectorcraftApp, fields: &DialogFields) -> Result<Value, String> {
+        let mut params = (self.params)(fields);
+        if self.command == "addon.arrange.artboardGuides" {
+            super::arrange::resolve_guides_artboard(app, &mut params)?;
+        }
+        Ok(params)
+    }
+}
+
 /// The add-on dialog open now and the live preview it drives; one at a time, since a preview owns the document.
 #[derive(Default)]
 pub(crate) struct AddonDialogs {
@@ -141,11 +151,19 @@ fn pump_commit(app: &mut VectorcraftApp) {
         app.addon_dialogs.preview = LivePreview::default();
         app.addon_dialogs.preview_error = None;
     }
-    let live = host.with(|h| h.get_mut_by_id::<HostedParamDialog>(id).map(|d| (d.is_previewing(), (spec.params)(d.fields()))));
+    let live = host.with(|h| h.get_mut_by_id::<HostedParamDialog>(id).map(|d| (d.is_previewing(), spec.params(app, d.fields()))));
     if on_document && let Some((previewing, params)) = &live {
         let mut preview = mem::take(&mut app.addon_dialogs.preview);
         let label = vectorcraft_engine::find_command(spec.command).map_or(spec.command, |command| command.label);
-        let answer = preview.run(app, *previewing, label, spec.command, params);
+        let answer = match params {
+            Ok(params) => preview.run(app, *previewing, label, spec.command, params),
+            Err(error) => {
+                preview.cancel(app);
+                preview = LivePreview::default();
+                app.status(error.clone());
+                Some(Err(error.clone()))
+            }
+        };
         app.addon_dialogs.preview = preview;
         if spec.command == super::select::points_only::COMMAND {
             match &answer {
@@ -172,11 +190,13 @@ fn pump_commit(app: &mut VectorcraftApp) {
             } else if !on_document {
                 app.status("The add-on settings apply only to the drawing where the dialog opened.");
             } else {
-                let params = (spec.params)(&result.fields);
-                let answer = if spec.command == super::select::points_only::COMMAND {
-                    preview.commit_selection(app, spec.command, params)
-                } else {
-                    preview.commit(app, spec.command, params)
+                let answer = match spec.params(app, &result.fields) {
+                    Ok(params) if spec.command == super::select::points_only::COMMAND => preview.commit_selection(app, spec.command, params),
+                    Ok(params) => preview.commit(app, spec.command, params),
+                    Err(error) => {
+                        preview.cancel(app);
+                        Err(error)
+                    }
                 };
                 if let Err(error) = answer {
                     app.status(error);
