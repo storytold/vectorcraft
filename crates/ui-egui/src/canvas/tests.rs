@@ -6388,6 +6388,25 @@ fn a_drag_leaves_nothing_owed_to_later_pans() {
     assert_eq!(after.center, view.center, "a step of 0.2 device pixels alone does not move the view");
 }
 
+/// A drag pass that leaves the view where it was clears what earlier pans left owed, so a later step of 0.2 device
+/// pixels after 0.4 owed does not move the view by a whole pixel.
+#[test]
+fn a_drag_that_leaves_the_view_in_place_clears_what_is_owed() {
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    let start = CanvasView::new(rect, Point::new(100.0, 80.0), 1.0);
+    let owing = super::PanRest { owed: (0.4, 0.0), ..super::PanRest::none(start, 1.0) };
+    let (view, rest) = super::settled_on_device_pixels(Some(owing), start, false);
+    assert_eq!(view, start, "the drag keeps the view");
+    assert_eq!(rest.map(|rest| rest.owed), Some((0.0, 0.0)), "the drag leaves nothing owed");
+    let mut stepped = view;
+    stepped.center = view.center - view.unmap_vec(vec2(0.2, 0.0));
+    let (after, _) = super::settled_on_device_pixels(rest, stepped, true);
+    assert_eq!(after.center, view.center, "a step of 0.2 device pixels alone does not move the view");
+    // A pass that carries the rest keeps what is owed when the view stays where it was.
+    let (_, kept) = super::settled_on_device_pixels(Some(owing), start, true);
+    assert_eq!(kept.map(|rest| rest.owed), Some((0.4, 0.0)), "a carrying pass keeps what is owed");
+}
+
 /// Steps a tool takes from where the view was (a drag's autoscroll, the Hand's glide) keep the parts of a pixel they
 /// leave: after each pass the view is within half a device pixel of all the steps together.
 #[test]

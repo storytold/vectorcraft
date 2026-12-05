@@ -417,7 +417,10 @@ fn pan_on_device_pixels(rest: Option<PanRest>, max_side: usize, space: &mut Canv
 /// from it in its center alone (a tool, a scroll bar or the compass panned it after [`pan_on_device_pixels`]), and the
 /// rest to keep. Without `carry` (an absolute drag) the rest neither adds nor keeps a part of a pixel.
 fn settled_on_device_pixels(rest: Option<PanRest>, view: CanvasView, carry: bool) -> (CanvasView, Option<PanRest>) {
-    let Some(rest) = rest.filter(|rest| rest.view != view) else { return (view, rest) };
+    let Some(rest) = rest else { return (view, None) };
+    if rest.view == view {
+        return (view, Some(PanRest { owed: if carry { rest.owed } else { (0.0, 0.0) }, ..rest }));
+    }
     let ppp = rest.pixels_per_point;
     match pan_step(rest.view, view, if carry { rest.owed } else { (0.0, 0.0) }, ppp) {
         Some((view, owed)) => (view, Some(PanRest { view, owed: if carry { owed } else { (0.0, 0.0) }, ..rest })),
