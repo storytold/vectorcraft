@@ -14,7 +14,8 @@
 //! plug-in adds), opens, closes or switches documents, or undoes or redoes, whatever its manifest
 //! lists. A command whose params name a file or folder is refused unless [`NOT_FILES`] says that
 //! key names part of the document in it, and so is a call whose arguments carry such a key at any
-//! depth ([`names_file`]); a call runs with no file or folder readable or writable
+//! depth ([`names_file`]), except inside a [`NAMED_MEMBERS`] object whose members are names;
+//! a call runs with no file or folder readable or writable
 //! ([`execute_confined`]). Every other command is refused too unless
 //! [`reviewed::ALLOWED`] lists it, so a command added to the registry later is refused until
 //! someone decides.
@@ -158,7 +159,8 @@ pub fn location_in(spec: &CommandSpec, key: &str) -> Option<Location> {
 
 /// A place in the params of a command. What a key names on disk depends on the command and on the
 /// keys above it: [`key_location`], less a key [`NOT_FILES`] names for the command at the top of its
-/// params and one at the end of a [`NESTED_NOT_FILES`] key list. A walk of params starts at
+/// params and one at the end of a [`NESTED_NOT_FILES`] key list. Inside a [`NAMED_MEMBERS`] object,
+/// members are names and nothing below them is a param. A walk of params starts at
 /// [`ParamsPlace::top`] and goes down with [`ParamsPlace::member`] and [`ParamsPlace::item`].
 #[derive(Clone, Copy, Debug)]
 pub struct ParamsPlace {
@@ -168,13 +170,15 @@ pub struct ParamsPlace {
     top: bool,
     /// The keys of a [`NESTED_NOT_FILES`] list still to follow below this place.
     trail: Option<&'static [&'static str]>,
+    /// Whether this is inside a [`NAMED_MEMBERS`] object, where no key is a param.
+    data: bool,
 }
 
 impl ParamsPlace {
     /// The top of the params of `spec`, or of a command that isn't known (`None`), where every key in
     /// [`FILE_KEYS`] names a file or a folder.
     pub fn top(spec: Option<&CommandSpec>) -> ParamsPlace {
-        ParamsPlace { command: spec.map(|s| s.id), top: true, trail: None }
+        ParamsPlace { command: spec.map(|s| s.id), top: true, trail: None, data: false }
     }
 
     /// The top of the params of the command with id `id` ([`ParamsPlace::top`]).
@@ -204,8 +208,12 @@ impl ParamsPlace {
 
     /// The place of member `key` of an object here, with what `key` names on disk there. `carried` is
     /// [`ParamsPlace::carried`] of that object: its `params` member is then the top of that command's
-    /// params, and names no file.
+    /// params, and names no file. Inside a [`NAMED_MEMBERS`] object, every member and everything
+    /// below it names no file, even when it looks like a call.
     pub fn member(self, key: &str, carried: Option<ParamsPlace>) -> (ParamsPlace, Option<Location>) {
+        if self.data {
+            return (self, None);
+        }
         if key == "params"
             && let Some(inner) = carried
         {
@@ -218,16 +226,24 @@ impl ParamsPlace {
             self.trail.filter(|keys| keys.first() == Some(&key)).map(|keys| keys.get(1..).unwrap_or_default())
         };
         let document = (self.top && self.command.is_some_and(|id| NOT_FILES.contains(&(id, key)))) || rest.is_some_and(<[&str]>::is_empty);
-        let place = ParamsPlace { command: self.command, top: false, trail: rest.filter(|keys| !keys.is_empty()) };
+        let place = ParamsPlace {
+            command: self.command,
+            top: false,
+            trail: rest.filter(|keys| !keys.is_empty()),
+            data: self.top && self.command.is_some_and(|id| NAMED_MEMBERS.contains(&(id, key))),
+        };
         (place, if document { None } else { key_location(key) })
     }
 
     /// The place of item `index` of an array here. `step` is [`ParamsPlace::step`] of that array: its
-    /// item 1 is then the top of that command's params.
+    /// item 1 is then the top of that command's params, except inside a [`NAMED_MEMBERS`] object.
     pub fn item(self, index: usize, step: Option<ParamsPlace>) -> ParamsPlace {
+        if self.data {
+            return self;
+        }
         match step {
             Some(inner) if index == 1 => inner,
-            _ => ParamsPlace { command: self.command, top: false, trail: None },
+            _ => ParamsPlace { command: self.command, top: false, trail: None, data: false },
         }
     }
 }
@@ -269,6 +285,12 @@ const NESTED_NOT_FILES: &[(&str, &[&str])] = &[
     ("imageTrace.makeAndExpand", &["params", "paths"]),
     ("imageTrace.makeAndExpand", &["savedPreset", "paths"]),
 ];
+
+/// Commands and the object param of theirs whose members are names, not param keys: variable
+/// names in a data set's values. Nothing below those members is a param, including an image
+/// variable's path string; the call still runs with no file access ([`execute_confined`]). Each
+/// key is a param the command takes ([`takes_param`]).
+const NAMED_MEMBERS: &[(&str, &str)] = &[("dataset.new", "values"), ("dataset.set", "values")];
 
 /// Does `spec` take `key` as a param: its params description names it as one of its keys, or one
 /// of the commands its `…` entries name does ([`super::params::accepted_keys`]), or its schema has
@@ -336,6 +358,21 @@ pub(crate) fn check_allowlist(m: &vectorcraft_plugins::Manifest) -> (Vec<&str>, 
     (unknown, refused)
 }
 
+/// Why panel `m` may not have command `id` run with `args` in answer to one of its events
+/// (`plugin.panelEvent`), or `None` when it may: its `commandAllowlist` names the command, a
+/// plug-in may call it ([`denied`]), and `args` names no plug-in ([`names_plugin`]) and no file or
+/// folder ([`names_file`]), as for a filter's call ([`call`]).
+pub(crate) fn panel_refuses(m: &vectorcraft_plugins::Manifest, id: &str, args: &Value) -> Option<&'static str> {
+    if !m.allows_call(id) {
+        return Some("its manifest's `commandAllowlist` doesn't list it");
+    }
+    match super::find_command(id) {
+        None => Some("no command has that id"),
+        Some(spec) if denied(spec).is_some() || names_plugin(args) || names_file(id, args) => Some("a plug-in may not call it"),
+        Some(_) => None,
+    }
+}
+
 /// Does params text `text` name the key `key`: `key:` or `key?:`, not as the end of a longer word?
 pub(crate) fn names_key(text: &str, key: &str) -> bool {
     text.match_indices(key).any(|(at, _)| {
@@ -348,7 +385,8 @@ pub(crate) fn names_key(text: &str, key: &str) -> bool {
 /// Does `args`, the arguments of a call of command `id`, carry a key that names a file or a folder at
 /// any depth (in objects and in arrays, [`ParamsPlace`]), such as an effect's `textureImage.path`?
 /// Only a key [`NOT_FILES`] names for `id`, at the top level, and one at the end of a
-/// [`NESTED_NOT_FILES`] key list for `id`, aren't counted. A call or a recorded step inside `args`
+/// [`NESTED_NOT_FILES`] key list for `id`, aren't counted, nor is any key inside a [`NAMED_MEMBERS`]
+/// object. A call or a recorded step inside `args`
 /// is read as part of `id`'s arguments, not as the command it names. The walk keeps its own stack,
 /// so deep arguments can't overflow the thread's.
 fn names_file(id: &str, args: &Value) -> bool {
@@ -719,8 +757,9 @@ mod tests {
 
     /// Every command in the registry is sorted: the ones a plug-in may call take no file, folder,
     /// clipboard, preference or script param, and the known file, document, script and history
-    /// commands are refused. Each [`NOT_FILES`] key, and the first key of each [`NESTED_NOT_FILES`]
-    /// list, is a param its command takes, not a word in its description's prose or result.
+    /// commands are refused. Each [`NOT_FILES`] or [`NAMED_MEMBERS`] key, and the first key of each
+    /// [`NESTED_NOT_FILES`] list, is a param its command takes, not a word in its description's prose
+    /// or result.
     #[test]
     fn every_command_is_sorted() {
         let specs = crate::cmd::command_specs();
@@ -772,6 +811,9 @@ mod tests {
         };
         for (id, key) in NOT_FILES {
             assert!(FILE_KEYS.contains(key), "{id} `{key}` isn't a file key");
+            assert!(real(id, key), "{id} has no `{key}` param");
+        }
+        for (id, key) in NAMED_MEMBERS {
             assert!(real(id, key), "{id} has no `{key}` param");
         }
         for (id, keys) in NESTED_NOT_FILES {
@@ -855,6 +897,21 @@ mod tests {
         assert!(names_file("object.move", &json!({"path": [[0, 0]]})));
         // object.setLiveShape takes no `path`; its description says "on any path:" in its prose.
         assert!(names_file("object.setLiveShape", &json!({"path": "/tmp/x"})));
+    }
+
+    /// Data set values use variable names, and nothing inside them is a file param.
+    #[test]
+    fn data_set_values_name_no_file() {
+        use serde_json::json;
+        for id in ["dataset.new", "dataset.set"] {
+            for key in FILE_KEYS {
+                assert!(!names_file(id, &json!({"values": {(*key): "hello"}})));
+            }
+            assert!(!names_file(id, &json!({"values": {"path": [{"file": "/tmp/x"}]}})));
+            assert!(names_file(id, &json!({"path": "/tmp/x", "values": {"path": "hello"}})));
+            assert!(names_file(id, &json!({"options": {"values": {"path": "/tmp/x"}}})));
+        }
+        assert!(names_file("object.move", &json!({"values": {"path": "/tmp/x"}})));
     }
 
     /// Image Trace's path fidelity setting `paths` names no file, but only inside its tracing

@@ -245,7 +245,7 @@ pub enum Kind {
     /// see [`crate::generate`]).
     Generator,
     /// A panel: a panel of its own whose contents it declares, answering the events of its fields
-    /// with new contents and commands to run (`plugin.panel.event`; see [`crate::panel`]).
+    /// with new contents and commands to run (`plugin.panelEvent`; see [`crate::panel`]).
     Panel,
 }
 
@@ -737,8 +737,8 @@ pub struct Manifest {
     #[serde(default, deserialize_with = "ordered_commands", skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<Command>,
     /// The VectorCraft commands a run may call with `vc_call` (exact command ids, such as
-    /// `object.transform`): only a filter with the usual budget whose `permissions` list `commands`
-    /// lists any ([`Manifest::validate`]).
+    /// `object.transform`), or a panel's answer may run: only a filter with the usual budget or a
+    /// panel whose `permissions` list `commands` lists any ([`Manifest::validate`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_allowlist: Vec<String>,
     /// The events it reacts to, by [`Event::name`]: only a module at `api` 2 or later whose
@@ -902,6 +902,10 @@ impl Manifest {
         }
         self.validate_extensions()?;
         self.validate_panel_events()?;
+        // Installing a panel always asks the user: its manifest lists what it may do.
+        if self.kind == Kind::Panel && self.permissions.is_none() {
+            return Err(Error::Manifest("a panel lists its `permissions`, `ui.panel` among them".into()));
+        }
         if self.place && self.kind != Kind::Importer {
             return Err(Error::Manifest("`place` is only for an importer (`kind` \"importer\")".into()));
         }
@@ -988,9 +992,9 @@ impl Manifest {
     }
 
     /// `commandAllowlist` lists at most [`MAX_ALLOWED_COMMANDS`] distinct command ids
-    /// ([`valid_allowed_id`]), and only a filter with the usual budget lists any: a heavy one runs in
-    /// the background, away from the document its commands would change. A list needs the
-    /// permission `commands`, and `commands` needs a list.
+    /// ([`valid_allowed_id`]), and only a filter with the usual budget or a panel lists any: a heavy
+    /// filter runs in the background, away from the document its commands would change. A list needs
+    /// the permission `commands`, and `commands` needs a list.
     fn validate_allowlist(&self) -> Result<()> {
         let listed = self.permissions.as_ref().is_some_and(|p| p.iter().any(|n| n == Permission::Commands.name()));
         if self.command_allowlist.is_empty() == listed {
@@ -999,8 +1003,8 @@ impl Manifest {
         if self.command_allowlist.is_empty() {
             return Ok(());
         }
-        if self.kind != Kind::Filter || self.budget == Budget::Heavy {
-            return Err(Error::Manifest("only a filter with the usual budget declares `commandAllowlist`".into()));
+        if !matches!(self.kind, Kind::Filter | Kind::Panel) || self.budget == Budget::Heavy {
+            return Err(Error::Manifest("only a filter with the usual budget or a panel declares `commandAllowlist`".into()));
         }
         if self.command_allowlist.len() > MAX_ALLOWED_COMMANDS {
             return Err(Error::Manifest(format!("at most {MAX_ALLOWED_COMMANDS} commands in `commandAllowlist`")));
@@ -1729,25 +1733,51 @@ mod tests {
 
     #[test]
     fn a_panel_is_a_kind_of_its_own() {
-        let m = Manifest::parse(br#"{"id":"org.example.shapes","name":"Shapes","kind":"panel"}"#).unwrap();
+        let m = Manifest::parse(br#"{"id":"org.example.shapes","name":"Shapes","kind":"panel","permissions":["ui.panel"]}"#).unwrap();
         assert_eq!(m.kind, Kind::Panel);
         assert_eq!(serde_json::to_value(&m).unwrap()["kind"], json!("panel"));
+        assert!(m.asks_permissions(), "installing a panel asks the user");
+    }
+
+    /// A panel lists its permissions, `ui.panel` among them, so installing it always asks; it may
+    /// name the commands its answers run, which needs `commands` at API level 2.
+    #[test]
+    fn a_panel_lists_its_permissions_and_the_commands_it_runs() {
+        let m = Manifest::parse(
+            br#"{"id":"a","name":"x","kind":"panel","api":2,"permissions":["ui.panel","doc.read","commands"],"commandAllowlist":["shape.rectangle"]}"#,
+        )
+        .unwrap();
+        assert!(m.allows_call("shape.rectangle") && !m.allows_call("shape.ellipse"));
+        for (bad, says) in [
+            (r#"{"id":"a","name":"x","kind":"panel"}"#, "lists its `permissions`"),
+            (r#"{"id":"a","name":"x","kind":"panel","permissions":[]}"#, "needs the permission `ui.panel`"),
+            (r#"{"id":"a","name":"x","kind":"panel","permissions":["doc.read"]}"#, "needs the permission `ui.panel`"),
+            (
+                r#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"],"commandAllowlist":["shape.rectangle"]}"#,
+                "needs the permission `commands`",
+            ),
+            (r#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel","commands"],"commandAllowlist":["shape.rectangle"]}"#, "API level 2"),
+            (r#"{"id":"a","name":"x","kind":"panel","api":2,"permissions":["ui.panel","commands"]}"#, "needs a `commandAllowlist`"),
+        ] {
+            let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
     }
 
     /// A panel may ask for selection events; other kinds ask for none, and no event is listed
     /// twice or unknown. None asked for isn't written back.
     #[test]
     fn a_panel_asks_for_the_events_it_wants() {
-        let m = Manifest::parse(br#"{"id":"a","name":"x","kind":"panel","panelEvents":["selection"]}"#).unwrap();
+        let m = Manifest::parse(br#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"],"panelEvents":["selection"]}"#).unwrap();
         assert_eq!(m.panel_events, [PanelEvent::Selection]);
         assert_eq!(serde_json::to_value(&m).unwrap()["panelEvents"], json!(["selection"]));
-        let quiet = Manifest::parse(br#"{"id":"a","name":"x","kind":"panel"}"#).unwrap();
+        let quiet = Manifest::parse(br#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"]}"#).unwrap();
         assert!(quiet.panel_events.is_empty() && serde_json::to_value(&quiet).unwrap().get("panelEvents").is_none());
         for bad in [
             r#"{"id":"a","name":"x","kind":"filter","panelEvents":["selection"]}"#,
-            r#"{"id":"a","name":"x","kind":"panel","panelEvents":["selection","selection"]}"#,
-            r#"{"id":"a","name":"x","kind":"panel","panelEvents":["tick"]}"#,
-            r#"{"id":"a","name":"x","kind":"panel","panelEvents":"selection"}"#,
+            r#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"],"panelEvents":["selection","selection"]}"#,
+            r#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"],"panelEvents":["tick"]}"#,
+            r#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"],"panelEvents":"selection"}"#,
         ] {
             assert!(Manifest::parse(bad.as_bytes()).is_err(), "{bad}");
         }
@@ -1891,7 +1921,8 @@ mod tests {
         assert!(!plain2.permissions().iter().any(|p| permissions::HOST.contains(p)), "never implied");
         for (bad, says) in [
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["doc.read","net.fetch"]}"#, "unknown permission `net.fetch`"),
-            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.panel"]}"#, "reserved"),
+            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.tool"]}"#, "reserved"),
+            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.panel"]}"#, "doesn't apply to a plug-in of kind `filter`"),
             (r#"{"id":"a","name":"x","kind":"effect","permissions":["doc.read"]}"#, "effect.render"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":"doc.read"}"#, "manifest"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),

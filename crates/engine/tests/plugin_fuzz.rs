@@ -538,7 +538,13 @@ fn output(objects: &[(Option<usize>, Value)], inputs: &[u64], junk: Option<Value
     json!({ "objects": list }).to_string()
 }
 
-/// Command ids a panel may return: ones it may run, ones it may not, and ones that don't exist.
+/// The commands the fuzzed panel's `commandAllowlist` names: the first of [`PANEL_COMMANDS`].
+const PANEL_ALLOWLIST: &str = r#"["shape.rectangle","shape.ellipse","object.group","object.ungroup","object.move",
+"object.arrange.bringToFront","select.all","select.none","path.join","paint.setFill","stroke.set","text.create","text.setText",
+"variable.define","variable.bind"]"#;
+
+/// Command ids a panel may return: ones its allowlist names, ones it doesn't, and ones that don't
+/// exist.
 const PANEL_COMMANDS: &[&str] = &[
     "shape.rectangle",
     "shape.ellipse",
@@ -589,12 +595,15 @@ proptest! {
     #[test]
     fn hostile_panel_output_never_crashes(out in arb_panel_output(), values in arb_junk()) {
         let mut s = rich_session();
+        s.allow_plugin_grants_from_requests();
         s.execute("select.all", &json!({})).unwrap();
-        let src = tpl::returning(&tpl::manifest("fuzz.panel", "panel", "{}"), &out);
-        install(&mut s, &wat::parse_str(src).unwrap()).unwrap();
+        let src = tpl::returning(&tpl::panel("fuzz.panel", PANEL_ALLOWLIST, "[]"), &out);
+        let grant: Value = serde_json::from_str(tpl::PANEL_PERMISSIONS).unwrap();
+        let data = vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap());
+        s.execute("plugin.install", &json!({"dataBase64": data, "grant": grant, "replace": true})).unwrap();
         let before = s.doc().unwrap().doc.clone();
         let r = catch_quiet(|| {
-            s.execute("plugin.panel.event", &json!({"id": "fuzz.panel", "event": {"type": "click", "target": "go"}, "values": values}))
+            s.execute("plugin.panelEvent", &json!({"id": "fuzz.panel", "event": {"type": "click", "target": "go"}, "values": values}))
                 .map(|_| ())
         });
         match r {

@@ -1,6 +1,7 @@
-//! Panel plug-ins (`"kind": "panel"`) through the engine: `plugin.panel.event` hands a panel its
+//! Panel plug-ins (`"kind": "panel"`) through the engine: `plugin.panelEvent` hands a panel its
 //! event, what it kept, its values and the selection, keeps what it returns, and runs its commands
-//! as one undo step, or none of them when one is refused or fails.
+//! as one undo step, or none of them when one is refused or fails. A panel runs only the commands
+//! its `commandAllowlist` names, and installing one asks for the permissions it lists.
 //!
 //! A test binary of its own: installed plug-ins are process-wide.
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
@@ -11,9 +12,14 @@ use vectorcraft_engine::{EngineError, Session};
 use vectorcraft_plugins::panel::MAX_FILE;
 use vectorcraft_plugins::wat::{self as tpl, Given};
 
-/// A document with one rectangle, selected.
+/// The commands the test panels' `commandAllowlist` names.
+const ALLOWLIST: &str =
+    r#"["shape.rectangle","text.create","variable.define","variable.bind","dataset.new","dataset.next","dataset.select","select.all"]"#;
+
+/// A document with one rectangle, selected, in a session that takes `grant` from requests.
 fn session() -> Session {
     let mut s = Session::new();
+    s.allow_plugin_grants_from_requests();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
     s
@@ -24,24 +30,31 @@ fn paths(s: &Session) -> usize {
     String::from_utf8(vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap().matches("\"anchors\"").count()
 }
 
-/// Installs the plug-in written in WAT `src`.
-fn install(s: &mut Session, src: &str) {
+/// Installs the plug-in written in WAT `src`, granting it `grant` (a JSON list) → what
+/// `plugin.install` returned, or why it refused.
+fn try_install(s: &mut Session, src: &str, grant: &str) -> Result<Value, EngineError> {
     let wasm = wat::parse_str(src).unwrap_or_else(|e| panic!("bad test WAT: {e}"));
-    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    let grant: Value = serde_json::from_str(grant).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}))
+}
+
+/// Installs the panel written in WAT `src`, granting it what test panels ask for.
+fn install(s: &mut Session, src: &str) {
+    try_install(s, src, tpl::PANEL_PERMISSIONS).unwrap();
 }
 
 /// A panel `id` that answers every event with `output`.
 fn answering(s: &mut Session, id: &str, output: &Value) {
-    install(s, &tpl::returning(&tpl::manifest(id, "panel", "{}"), &output.to_string()));
+    install(s, &tpl::returning(&tpl::panel(id, ALLOWLIST, "[]"), &output.to_string()));
 }
 
 /// A panel `id` that answers `{"panel": {}}` only when what it is given (`given`) holds `needle`.
 fn expecting(s: &mut Session, id: &str, given: Given, needle: &str) {
-    install(s, &tpl::when_given(&tpl::manifest(id, "panel", "{}"), given, needle, r#"{"panel":{}}"#));
+    install(s, &tpl::when_given(&tpl::panel(id, ALLOWLIST, "[]"), given, needle, r#"{"panel":{}}"#));
 }
 
 fn event(s: &mut Session, id: &str, event: Value, values: Value) -> Result<Value, EngineError> {
-    s.execute("plugin.panel.event", &json!({"id": id, "event": event, "values": values}))
+    s.execute("plugin.panelEvent", &json!({"id": id, "event": event, "values": values}))
 }
 
 fn click(s: &mut Session, id: &str) -> Result<Value, EngineError> {
@@ -67,7 +80,7 @@ fn a_panel_answers_with_its_panel_and_commands_that_run_as_one_step() {
     assert_eq!(paths(&s), before, "one undo step takes both back");
     // The batch is journaled, not the event: replaying the journal needs no plug-in.
     assert!(s.journal.iter().any(|(id, _)| id == "command.batch"));
-    assert!(!s.journal.iter().any(|(id, _)| id == "plugin.panel.event"));
+    assert!(!s.journal.iter().any(|(id, _)| id == "plugin.panelEvent"));
 }
 
 /// The panel is given its event, the values of its fields, the selected paths and its `_context`;
@@ -90,6 +103,18 @@ fn a_panel_is_given_its_event_values_and_selection() {
     expecting(&mut s, "test.given", Given::Input, "not there");
     let e = click(&mut s, "test.given").unwrap_err();
     assert!(e.to_string().contains("panel"), "{e}");
+}
+
+/// A panel without `doc.read` is given no objects.
+#[test]
+fn a_panel_without_doc_read_is_given_no_objects() {
+    let mut s = session();
+    let blind = r#"{"id":"test.blind","name":"Blind","kind":"panel","permissions":["ui.panel"]}"#;
+    try_install(&mut s, &tpl::when_given(blind, Given::Input, r#""objects":[]"#, r#"{"panel":{}}"#), r#"["ui.panel"]"#).unwrap();
+    click(&mut s, "test.blind").unwrap();
+    let sees = r#"{"id":"test.sees","name":"Sees","kind":"panel","permissions":["ui.panel","doc.read"]}"#;
+    try_install(&mut s, &tpl::when_given(sees, Given::Input, r#""objects":[]"#, r#"{"panel":{}}"#), r#"["ui.panel","doc.read"]"#).unwrap();
+    assert!(click(&mut s, "test.sees").is_err(), "with doc.read it is given the selected rectangle");
 }
 
 /// A file picked in the panel comes with its name and its bytes, as plain base64, never its folder;
@@ -126,7 +151,7 @@ fn a_selection_event_goes_only_to_a_panel_that_asks_and_runs_no_commands() {
     let e = event(&mut s, "test.quiet", selection.clone(), Value::Null).unwrap_err();
     assert!(e.to_string().contains("doesn't ask for selection events"), "{e}");
 
-    let asks = tpl::panel_asking("test.selection", r#"["selection"]"#);
+    let asks = tpl::panel("test.selection", ALLOWLIST, r#"["selection"]"#);
     install(&mut s, &tpl::when_given(&asks, Given::Input, r#""type":"selection""#, r#"{"panel":{},"state":{"seen":1}}"#));
     event(&mut s, "test.selection", selection.clone(), Value::Null).unwrap();
     install(&mut s, &tpl::returning(&asks, &json!({"panel": {}, "state": {"seen": 2}, "commands": [rectangle(150)]}).to_string()));
@@ -161,46 +186,86 @@ fn a_panel_keeps_its_state_between_events() {
     click(&mut s, "test.state").unwrap();
 }
 
-/// One command a panel may not run refuses them all before any runs, and the panel keeps what it
-/// kept.
+/// A command the panel's `commandAllowlist` doesn't name refuses them all before any runs, and the
+/// panel keeps what it kept. Commands a plug-in may never call, such as one that changes the
+/// preferences, can't be named in it: installing a panel that names one is refused.
 #[test]
-fn a_refused_command_runs_none() {
+fn a_command_the_allowlist_does_not_name_runs_none() {
     let mut s = session();
-    for refused in [
-        "file.save",
-        "edit.undo",
-        "plugin.remove",
-        "prefs.set",
-        "stroke.widthProfile.reset",
-        "object.pathfinder.options",
-        "text.findFontFiles",
-        "text.addFontFiles",
-        "text.rescanFonts",
-        "text.missingFonts",
-        "command.batch",
-    ] {
+    for refused in ["shape.ellipse", "file.save", "edit.undo", "plugin.remove", "prefs.set", "object.blend.options", "command.batch"] {
         let commands = json!([rectangle(150), {"command": refused}]);
         answering(&mut s, "test.refused", &json!({"panel": {}, "state": {"ran": true}, "commands": commands}));
         let before = paths(&s);
         let e = click(&mut s, "test.refused").unwrap_err();
-        assert!(e.to_string().contains(&format!("may not run `{refused}`")), "{refused}: {e}");
+        let says = format!("may not run `{refused}`: its manifest's `commandAllowlist` doesn't list it");
+        assert!(e.to_string().contains(&says), "{refused}: {e}");
         assert_eq!(paths(&s), before, "{refused}");
     }
     expecting(&mut s, "test.refused", Given::Input, r#""state":null"#);
     click(&mut s, "test.refused").unwrap();
+
+    for never in ["object.blend.options", "object.pathfinder.options", "prefs.set", "file.save", "dataset.import", "variable.loadLibrary"] {
+        let src = tpl::returning(&tpl::panel("test.never", &json!([never]).to_string(), "[]"), r#"{"panel":{}}"#);
+        let e = try_install(&mut s, &src, tpl::PANEL_PERMISSIONS).unwrap_err();
+        assert!(e.to_string().contains(&format!("lists `{never}` in `commandAllowlist`, which a plug-in may not call")), "{never}: {e}");
+    }
 }
 
-/// A panel sets type through a variable and steps through data sets it hands in as CSV, all as one
-/// undo step.
+/// A listed command whose arguments name a file or a plug-in is refused like any a plug-in may not
+/// call, and none of the commands runs.
 #[test]
-fn a_panel_steps_through_data_sets_it_hands_in() {
+fn a_listed_command_that_names_a_file_or_a_plug_in_runs_none() {
+    let mut s = session();
+    let file = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 9, "height": 9, "file": "/tmp/x.png"}});
+    let path = json!({"command": "dataset.new", "params": {"name": "Row", "path": "/tmp/x"}});
+    let plugin = json!({"command": "select.all", "params": {"effect": "plugin.test.other"}});
+    for bad in [file, path, plugin] {
+        answering(&mut s, "test.names", &json!({"panel": {}, "commands": [rectangle(150), bad.clone()]}));
+        let before = paths(&s);
+        let e = click(&mut s, "test.names").unwrap_err();
+        assert!(e.to_string().contains("a plug-in may not call it"), "{bad}: {e}");
+        assert_eq!(paths(&s), before, "{bad}");
+    }
+}
+
+/// Installing a panel asks the user for what it lists: without a grant it isn't installed.
+#[test]
+fn installing_a_panel_asks_for_its_permissions() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let wasm = wat::parse_str(tpl::returning(&tpl::panel("test.asks", ALLOWLIST, "[]"), r#"{"panel":{}}"#)).unwrap();
+    let e = s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap_err();
+    assert!(e.to_string().contains("asks for the permissions"), "{e}");
+    assert!(e.to_string().contains("ui.panel"), "{e}");
+    assert!(event(&mut s, "test.asks", json!({"type": "open"}), Value::Null).is_err(), "not installed");
+}
+
+/// A panel adds a data set whose variable name is also a file param key.
+#[test]
+fn a_panel_adds_a_data_set_with_a_variable_named_path() {
+    let mut s = session();
+    let commands = json!([
+        {"command": "variable.define", "params": {"name": "path", "kind": "text"}},
+        {"command": "dataset.new", "params": {"name": "Row", "values": {"path": "hello"}}},
+    ]);
+    answering(&mut s, "test.data.path", &json!({"panel": {}, "commands": commands}));
+    click(&mut s, "test.data.path").unwrap();
+    let datasets = s.execute("dataset.list", &json!({})).unwrap();
+    assert_eq!(datasets["datasets"][0]["name"], "Row", "{datasets}");
+    assert_eq!(datasets["datasets"][0]["values"]["path"], json!({"text": "hello"}), "{datasets}");
+}
+
+/// A panel sets type through a variable and steps through data sets it adds, all as one undo step.
+#[test]
+fn a_panel_steps_through_data_sets_it_adds() {
     let mut s = session();
     let commands = json!([
         {"command": "text.create", "params": {"x": 20, "y": 150, "text": "Title"}},
         {"command": "variable.define", "params": {"name": "Title", "kind": "text"}},
         {"command": "variable.bind", "params": {"variable": "Title"}},
-        {"command": "dataset.import", "params": {"csv": "name,Title\nOne,Alpha\nTwo,Beta\n"}},
-        {"command": "dataset.next"},
+        {"command": "dataset.new", "params": {"name": "One", "values": {"Title": "Alpha"}}},
+        {"command": "dataset.new", "params": {"name": "Two", "values": {"Title": "Beta"}}},
+        {"command": "dataset.select", "params": {"name": "One"}},
         {"command": "dataset.next"},
     ]);
     answering(&mut s, "test.data", &json!({"panel": {}, "commands": commands}));
@@ -217,41 +282,21 @@ fn a_panel_steps_through_data_sets_it_hands_in() {
 /// A 1×1 PNG.
 const DOT_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
-/// A panel's commands touch no file: one that reads or writes a path fails, and with it the batch,
-/// writing nothing; a data set it applies leaves an image variable's image as it was, not reading
-/// the file it names. Outside a panel the same commands read and write those files.
+/// A panel's commands touch no file: a data set it applies leaves an image variable's image as it
+/// was, not reading the file it names. Outside a panel the same command reads it.
 #[test]
-fn a_panel_reads_and_writes_no_file() {
+fn a_panel_reads_no_file() {
     let dir = std::env::temp_dir().join(format!("vc-panel-files-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
-    std::fs::write(path("data.csv"), "name,Title\nOne,Alpha\n").unwrap();
-    std::fs::write(path("library.xml"), "<variableSets/>").unwrap();
-    std::fs::write(path("other.png"), vectorcraft_format::base64_decode(DOT_PNG).unwrap()).unwrap();
+    let other = dir.join("other.png").to_string_lossy().into_owned();
+    std::fs::write(&other, vectorcraft_format::base64_decode(DOT_PNG).unwrap()).unwrap();
     let mut s = session();
-    s.execute("variable.define", &json!({"name": "Title", "kind": "text"})).unwrap();
-    s.execute("dataset.new", &json!({"name": "Row"})).unwrap();
-    for (command, params, refused) in [
-        ("dataset.import", json!({"path": path("data.csv")}), "read authority is absent"),
-        ("variable.loadLibrary", json!({"path": path("library.xml")}), "read authority is absent"),
-        ("dataset.export", json!({"path": path("out.csv")}), "write authority is absent"),
-    ] {
-        answering(&mut s, "test.files", &json!({"panel": {}, "commands": [rectangle(150), {"command": command, "params": params}]}));
-        let before = paths(&s);
-        let e = click(&mut s, "test.files").unwrap_err();
-        assert!(e.to_string().contains(refused), "{command}: {e}");
-        assert_eq!(paths(&s), before, "{command}");
-    }
-    assert!(!dir.join("out.csv").exists());
-    s.execute("dataset.export", &json!({"path": path("out.csv")})).unwrap();
-    assert!(dir.join("out.csv").exists());
-
     s.execute("file.place", &json!({"name": "dot.png", "dataBase64": DOT_PNG})).unwrap();
     s.execute("variable.define", &json!({"name": "Picture", "kind": "image"})).unwrap();
     assert_eq!(s.execute("variable.bind", &json!({"variable": "Picture"})).unwrap()["bound"], 1);
     let commands = json!([
-        {"command": "dataset.new", "params": {"name": "Other", "values": {"Picture": path("other.png")}}},
+        {"command": "dataset.new", "params": {"name": "Other", "values": {"Picture": other}}},
         {"command": "dataset.select", "params": {"name": "Other"}},
     ]);
     answering(&mut s, "test.files", &json!({"panel": {}, "commands": commands}));
@@ -282,6 +327,7 @@ fn a_failing_command_rolls_the_event_back() {
 #[test]
 fn without_a_document_a_panel_answers_but_runs_nothing() {
     let mut s = Session::new();
+    s.allow_plugin_grants_from_requests();
     answering(&mut s, "test.nodoc", &json!({"panel": {"items": []}}));
     let r = event(&mut s, "test.nodoc", json!({"type": "open"}), Value::Null).unwrap();
     assert_eq!(r["panel"], json!({"items": []}));
@@ -295,8 +341,9 @@ fn panels_and_events_are_checked() {
     let mut s = session();
     answering(&mut s, "test.kind", &json!({"panel": {}}));
     let e = s.execute("plugin.run", &json!({"id": "test.kind"})).unwrap_err();
-    assert!(e.to_string().contains("plugin.panel.event"), "{e}");
-    install(&mut s, &tpl::returning(&tpl::manifest("test.filter", "filter", "{}"), r#"{"objects":[]}"#));
+    assert!(e.to_string().contains("plugin.panelEvent"), "{e}");
+    let filter = wat::parse_str(tpl::returning(&tpl::manifest("test.filter", "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&filter)})).unwrap();
     let e = click(&mut s, "test.filter").unwrap_err();
     assert!(e.to_string().contains("not a panel"), "{e}");
     for bad in [json!(null), json!({"type": "drag"}), json!({"type": "click"})] {

@@ -668,7 +668,7 @@ fn hostile_manifest_sections_are_refused() {
         ("not JSON", with(br#"{"id":"test.plugin","#), "manifest"),
         ("empty", with(b""), "manifest"),
         ("a bad id", with(br#"{"id":"a b","name":"x","kind":"filter","abi":1}"#), "invalid id"),
-        ("an unknown kind", with(br#"{"id":"a","name":"x","kind":"panel","abi":1}"#), "manifest"),
+        ("an unknown kind", with(br#"{"id":"a","name":"x","kind":"brush","abi":1}"#), "manifest"),
     ] {
         match Plugin::load(&build(&src), Limits::default()) {
             Err(Error::Manifest(e)) => assert!(e.contains(says), "{name}: {e}"),
