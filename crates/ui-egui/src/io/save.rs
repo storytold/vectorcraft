@@ -158,7 +158,15 @@ impl Saves {
 /// Whether file comparisons need another frame to collect their answers.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
-    !app.saves.checks.is_empty()
+    // A save waiting for a dialog goes on in the frame that closes the dialog.
+    app.saves.checks.keys().any(|uid| !under_dialog(app, *uid))
+}
+
+/// Whether a dialog or file picker of a document other than `uid` is open: writing document
+/// `uid`'s save would activate it under the dialog.
+#[cfg(not(target_arch = "wasm32"))]
+fn under_dialog(app: &VectorcraftApp, uid: u64) -> bool {
+    app.session.active().map(|d| d.uid) != Some(uid) && (app.any_dialog_open() || app.file_dialog_open())
 }
 
 /// The web has no file comparisons to collect.
@@ -246,12 +254,24 @@ fn resume_checked(app: &mut VectorcraftApp, wait: bool) {
     let checking: Vec<u64> = app.saves.checks.keys().copied().collect();
     for uid in checking {
         // A closed document's save is cancelled with its flow, in [`pump`].
-        if !app.session.documents().iter().any(|d| d.uid == uid) {
+        let Some(file) = app.session.documents().iter().find(|d| d.uid == uid).map(|d| d.path.clone()) else {
+            continue;
+        };
+        // Writing activates the save's document: while a dialog or file picker of another document
+        // is open, the answer stays in its channel for a later pass.
+        if !wait && under_dialog(app, uid) {
             continue;
         }
         let (scope, automated) = app.saves.done.get(&uid).map_or_else(|| (ScopeHandle::capture(), app.automation_asked()), |d| d.asked.clone());
         let r = scope.run(|| {
             file_asks::as_automated(app, automated, |app| {
+                // The document now uses another file (a Save As finished meanwhile): the comparison
+                // is dropped and its save cancelled, without asking about the old file.
+                if app.saves.checks.get(&uid).is_some_and(|c| file.as_deref().map(Path::new) != Some(c.path.as_path())) {
+                    app.saves.checks.remove(&uid);
+                    let step = app.saves.flows.get_mut(&uid).and_then(|f| f.cancel(app.host.files()));
+                    return step.map(|step| run_step(app, uid, step));
+                }
                 let (same, path) = app.saves.answer(uid, wait)?;
                 // Still that version: a change made since the comparison is asked about.
                 let Some(stamp) = same.filter(|stamp| FileStamp::at(&path) == Some(*stamp)) else {
@@ -276,6 +296,18 @@ fn resume_checked(app: &mut VectorcraftApp, wait: bool) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn wait_for_checks(app: &mut VectorcraftApp) {
     resume_checked(app, true);
+}
+
+/// Waits for every save's file comparison to answer, leaving each answer for the next [`pump`].
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn wait_for_answers(app: &mut VectorcraftApp) {
+    for check in app.saves.checks.values_mut() {
+        let (send, answer) = std::sync::mpsc::channel();
+        if let Ok(same) = check.answer.recv() {
+            let _ = send.send(same);
+        }
+        check.answer = answer;
+    }
 }
 
 /// Waits for the active document's baseline digest and compares it with the file.

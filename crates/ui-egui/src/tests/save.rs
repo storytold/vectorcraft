@@ -649,3 +649,79 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
     assert_eq!(std::fs::read(&path).unwrap(), other, "nothing is written before the answer");
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// Opens a file saved by another app, with the file then put back (with other bytes of the same
+/// length unless `same`), and one more object: File › Save compares the file before it writes.
+fn opened_then_put_back(tag: &str, same: bool) -> (std::path::PathBuf, String, VectorcraftApp) {
+    let d = dir(tag);
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut writer = app();
+    writer.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut writer);
+    writer.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut writer);
+    let mut app = app();
+    io::open_path(&mut app, &path).unwrap();
+    assert!(io::save::wait_for_contents(&app).is_some(), "the opened file's baseline is recorded");
+    let mut other = std::fs::read(&path).unwrap();
+    if !same {
+        let last = other.last_mut().unwrap();
+        *last ^= 0xff;
+    }
+    put_back(&path, &other);
+    rect(&mut app);
+    (d, path, app)
+}
+
+/// A comparison that answers after the document took another file does not ask about the old one.
+#[test]
+fn a_comparison_for_a_file_the_document_no_longer_uses_asks_nothing() {
+    let (d, path, mut app) = opened_then_put_back("compare-retargeted", false);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    let other = d.join("b.vectorcraft").to_string_lossy().to_string();
+    app.session.doc_mut().unwrap().path = Some(other.clone());
+    let before = std::fs::read(&path).unwrap();
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let pending = io::save::checks_pending(&app);
+    let after = std::fs::read(&path).unwrap();
+    // The dropped save freed the flow: the next File › Save writes the new file.
+    let next = app.run("file.save", json!({}));
+    crate::background::wait_all(&mut app);
+    let wrote_new = std::path::Path::new(&other).exists();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(next.is_ok(), "the next save starts: {next:?}");
+    assert!(wrote_new, "the next save writes the document's new file");
+    assert!(!asked, "no changed-on-disk question about a file the document no longer uses");
+    assert!(!pending, "the comparison is dropped");
+    assert_eq!(after, before, "the old file is not written");
+}
+
+/// A comparison that answers while a dialog is open over another document waits for it to close,
+/// so the save does not activate its own document under the dialog.
+#[test]
+fn a_comparison_waits_while_a_dialog_is_open_over_another_document() {
+    let (d, path, mut app) = opened_then_put_back("compare-under-dialog", true);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let prompt = craft::ui::dialog::StandardPrompt::changed_on_disk("other");
+    app.dialogs().unwrap().with(|h| h.open(prompt));
+    io::save::wait_for_answers(&mut app);
+    let ctx = egui::Context::default();
+    io::save::pump(&mut app, &ctx);
+    let active = app.session.active_index();
+    let pending = io::save::checks_pending(&app);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    // Once the dialog closes, the save goes on and writes the file.
+    answer_top(&mut app, false);
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(active, Some(1), "the document under the dialog stays active");
+    assert!(!pending, "no frames are asked for while the save waits for the dialog");
+    assert!(unwritten, "nothing is written while the dialog is open");
+    assert!(written, "the save finishes once the dialog closes");
+}
