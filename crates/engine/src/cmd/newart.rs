@@ -291,7 +291,7 @@ impl NewArt {
     }
 
     /// Give new object `n` (in `d`) this look: its placed gradients land relative to its bounds, and
-    /// it links to the style (type keeps its own transparency).
+    /// it links to the style (type keeps its own transparency unless the look is a graphic style's).
     pub(crate) fn apply(&self, d: &mut vectorcraft_doc::Document, n: &mut Node) {
         n.appearance = self.appearance.clone().into();
         if self.unit_box
@@ -300,7 +300,7 @@ impl NewArt {
         {
             n.appearance.rebase_gradients(GraphicStyle::UNIT_BOX, b);
         }
-        if matches!(n.kind, NodeKind::Text(_)) {
+        if matches!(n.kind, NodeKind::Text(_)) && self.style.is_none() {
             return;
         }
         (n.opacity, n.blend) = (self.opacity, self.blend);

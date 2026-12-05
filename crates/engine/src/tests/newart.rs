@@ -558,3 +558,21 @@ fn a_graphic_style_clicked_with_nothing_selected_styles_the_next_type() {
     assert_eq!(kept.appearance.effects.len(), 1);
     assert_ne!(char_fill(&kept), Paint::None);
 }
+
+#[test]
+fn a_basic_graphic_style_picked_with_basic_appearance_off_styles_each_new_type() {
+    let mut s = session();
+    let src = painted(&mut s, 20.0, "#ff0000", "#0000ff", 2.0);
+    let red = node(&s, src).appearance.fill_paint();
+    let name = run(&mut s, "graphicStyle.new", json!({"name": "Plain"}))["name"].as_str().unwrap().to_string();
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "graphicStyle.apply", json!({"name": name}));
+    // The first type is linked to the style, so the next one, taking its look, gets it too.
+    for (y, text) in [(200, "one"), (250, "two")] {
+        let n = new_type(&mut s, json!({"x": 200, "y": y, "text": text}));
+        assert_eq!(n.appearance.fill_paint(), red, "{text}");
+        assert_eq!(s.selection_graphic_style().map(|(g, linked)| (g.name.clone(), linked)), Some((name.clone(), true)), "{text}");
+        run(&mut s, "select.none", json!({}));
+    }
+}
