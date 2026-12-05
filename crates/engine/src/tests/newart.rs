@@ -700,3 +700,23 @@ fn new_art_and_type_from_a_style_redefined_after_it_was_picked_keep_the_picked_l
         assert_eq!((n.appearance.effects.len(), n.appearance.fill_paint()), (1, picked.fill_paint()), "{cmd}: the picked look");
     }
 }
+
+#[test]
+fn new_type_takes_a_selected_look_that_matches_the_redefined_default_style() {
+    let mut s = session();
+    let src = fancy(&mut s);
+    run(&mut s, "graphicStyle.redefine", json!({"name": "Default Graphic Style", "id": src.0}));
+    run(&mut s, "graphicStyle.breakLink", json!({"ids": [src.0]}));
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    run(&mut s, "select.set", json!({"ids": [src.0]}));
+    run(&mut s, "select.none", json!({}));
+    let n = new_type(&mut s, json!({"x": 200, "y": 200, "text": "in"}));
+    assert_eq!(n.appearance.items.iter().filter(|i| i.is_fill()).count(), 2, "both fills from the selection");
+    assert_eq!(n.appearance.effects.len(), 1, "the drop shadow from the selection");
+    // The same look from paint.default is the document's default, so new type stays plain.
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "paint.default", json!({}));
+    let d = new_type(&mut s, json!({"x": 200, "y": 260, "text": "df"}));
+    assert!(d.appearance.items.is_empty() && d.appearance.effects.is_empty(), "plain type");
+    assert_ne!(char_fill(&d), Paint::None);
+}

@@ -370,13 +370,14 @@ impl Session {
     /// more than one plain fill and stroke or comes from a graphic style (of this document or
     /// another), else none of its own, so the characters' fill and stroke show. The document's own
     /// default look (its redefined Default Graphic Style, which [`reset`] gives new art) leaves type
-    /// plain as the shipped default does. The template is not repainted with the fill and stroke
-    /// proxies.
+    /// plain as the shipped default does; the same look taken from the selection does not. The
+    /// template is not repainted with the fill and stroke proxies.
     pub(crate) fn new_type_look(&self) -> NewArt {
         let plain = || NewArt::plain(Appearance::default());
         let Some(t) = self.template() else { return plain() };
         let styled = self.new_art_styled();
-        let default_look = || self.active().and_then(|st| redefined_default_style(&st.doc)).is_some_and(|g| style_look(g).approx_eq(&t));
+        let default_look =
+            || !self.paint.inherited && self.active().and_then(|st| redefined_default_style(&st.doc)).is_some_and(|g| style_look(g).approx_eq(&t));
         if !styled && (t.is_basic() || default_look()) {
             return plain();
         }

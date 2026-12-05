@@ -11571,7 +11571,8 @@ resets it.
 New type (`text.create`) takes the template's fills, strokes and effects when the template is more than one plain fill
 and stroke or comes from a graphic style; otherwise it has no fills or strokes of its own and its characters keep their
 color. The look `paint.default` gives in a document whose Default Graphic Style was redefined is the document's default,
-and new type made with it keeps its characters' color too. With Override Character Color on, its characters lose the fill and stroke the template paints, as when a
+and new type made with it keeps its characters' color too. The same look taken from a selection (New Art Has Basic
+Appearance off) gives new type its fills, strokes and effects. With Override Character Color on, its characters lose the fill and stroke the template paints, as when a
 graphic style is applied to type; a `color` given to `text.create` keeps the characters' fill. Type made with a graphic
 style's look takes the style's opacity and blend mode and is linked to it; otherwise the type keeps its own opacity and
 blend mode. New art and type are linked to the style only in the document the style was picked in, or the selection
