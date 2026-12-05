@@ -522,6 +522,8 @@ impl Session {
             return;
         }
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
+        st.revision += 1;
+        it.revision = st.revision;
         // The drag acts on the objects it began with: a selection the command made (a paste, a
         // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
         // the selection the command left, and its dialog previews again on its next pass, from the

@@ -127,6 +127,134 @@ fn saved_profiles_round_trip_with_the_preferences() {
     assert!(fresh.resolve_profile("Mine").is_some_and(|p| p == Some(custom())));
 }
 
+fn listed(s: &mut Session) -> Vec<String> {
+    ids(&s.execute("stroke.widthProfile.list", &json!({})).unwrap()).into_iter().map(str::to_owned).collect()
+}
+
+/// A line with two saved profiles, "Alpha" and "Beta", after the built-ins.
+fn session_with_saved() -> Session {
+    let (mut s, id) = session_with_line();
+    set_profile(&mut s, id, custom());
+    s.execute("stroke.widthProfile.add", &json!({"name": "Alpha"})).unwrap();
+    set_profile(&mut s, id, WidthProfile { points: vec![(0.0, 1.0, 0.0), (1.0, 0.0, 1.0)] });
+    s.execute("stroke.widthProfile.add", &json!({"name": "Beta"})).unwrap();
+    s
+}
+
+#[test]
+fn move_reorders_built_in_and_saved_profiles_below_uniform() {
+    let mut s = session_with_saved();
+    let undo_depth = s.doc().unwrap().history.undo.len();
+    // A built-in named by its label, and a saved profile by its name.
+    assert_eq!(s.execute("stroke.widthProfile.move", &json!({"name": "Wave", "to": 0})).unwrap()["order"][0], "wave");
+    s.execute("stroke.widthProfile.move", &json!({"name": "Beta", "to": 1})).unwrap();
+    s.execute("stroke.widthProfile.move", &json!({"name": "taperEnd", "to": 7})).unwrap();
+    assert_eq!(listed(&mut s), ["uniform", "wave", "Beta", "lens", "taperStart", "pinch", "teardrop", "Alpha", "taperEnd"]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_depth, "the order is kept with the preferences, not the document");
+    // The Stroke panel's rows follow it, and a moved profile still applies by its id.
+    assert_eq!(s.profile_entries().nth(2).map(|e| e.id), Some("Beta"));
+    s.execute("stroke.set", &json!({"profile": "wave"})).unwrap();
+    assert_eq!(s.execute("stroke.widthProfile.list", &json!({})).unwrap()["current"], "wave");
+
+    // Moving a profile to the place it has leaves the list as it is.
+    let before = s.prefs.width_profile_order.clone();
+    assert_eq!(s.execute("stroke.widthProfile.move", &json!({"name": "Beta", "to": 1})).unwrap()["order"][1], "Beta");
+    assert_eq!(s.prefs.width_profile_order, before);
+
+    // Moved back into the first order, the list stores no order.
+    s.execute("stroke.widthProfile.move", &json!({"name": "wave", "to": 5})).unwrap();
+    s.execute("stroke.widthProfile.move", &json!({"name": "taperEnd", "to": 3})).unwrap();
+    s.execute("stroke.widthProfile.move", &json!({"name": "Beta", "to": 7})).unwrap();
+    assert_eq!(listed(&mut s), ["uniform", "lens", "taperStart", "taperEnd", "pinch", "teardrop", "wave", "Alpha", "Beta"]);
+    assert!(s.prefs.width_profile_order.is_empty());
+}
+
+#[test]
+fn move_keeps_uniform_first_and_refuses_bad_params() {
+    let mut s = session_with_saved();
+    for p in [
+        json!({"name": "uniform", "to": 1}),
+        json!({"name": "Uniform", "to": 0}),
+        json!({"name": "Nope", "to": 0}),
+        json!({"name": "Alpha", "to": 8}),
+        json!({"name": "Alpha", "to": -1}),
+        json!({"name": "Alpha", "to": 1.5}),
+        json!({"name": "Alpha", "to": "1"}),
+        json!({"name": "Alpha"}),
+        json!({"name": 3, "to": 0}),
+        json!({"to": 0}),
+    ] {
+        assert!(s.execute("stroke.widthProfile.move", &p).is_err(), "{p}");
+    }
+    let past_the_end = s.execute("stroke.widthProfile.move", &json!({"name": "Alpha", "to": 8})).unwrap_err().to_string();
+    assert!(past_the_end.contains("must be less than 8"), "{past_the_end}");
+    assert!(s.prefs.width_profile_order.is_empty(), "a refused move changes nothing");
+    assert_eq!(listed(&mut s)[0], "uniform");
+    // The last place is the last row.
+    s.execute("stroke.widthProfile.move", &json!({"name": "lens", "to": 7})).unwrap();
+    assert_eq!(listed(&mut s).last().map(String::as_str), Some("lens"));
+}
+
+#[test]
+fn the_order_survives_the_preferences_and_resets_with_the_profiles() {
+    let mut s = session_with_saved();
+    assert_eq!(s.execute("stroke.widthProfile.reset", &json!({})).unwrap()["removed"], 2);
+    // With only built-ins, a changed order is still something Reset Profiles puts back.
+    assert!(s.execute("stroke.widthProfile.reset", &json!({})).is_err());
+    s.execute("stroke.widthProfile.move", &json!({"name": "pinch", "to": 0})).unwrap();
+    let order = listed(&mut s);
+    assert_eq!(order[1], "pinch");
+
+    // It is written with the preferences, read back by a new session, and kept by Reset Preferences.
+    let json = s.prefs.to_json();
+    assert_eq!(json["widthProfileOrder"][0], "pinch");
+    let mut fresh = Session::new();
+    fresh.apply_prefs(serde_json::from_value(json).unwrap());
+    assert_eq!(listed(&mut fresh), order);
+    s.execute("prefs.reset", &json!({})).unwrap();
+    assert_eq!(listed(&mut s), order);
+    assert!(Prefs::default().to_json().get("widthProfileOrder").is_none());
+
+    assert_eq!(s.execute("stroke.widthProfile.reset", &json!({})).unwrap()["removed"], 0);
+    assert_eq!(listed(&mut s), WidthProfile::PRESETS.iter().map(|p| p.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_deleted_profile_leaves_the_order_and_a_new_one_goes_last() {
+    let (mut s, id) = session_with_line();
+    set_profile(&mut s, id, custom());
+    s.execute("stroke.widthProfile.add", &json!({"name": "Mine"})).unwrap();
+    s.execute("stroke.widthProfile.move", &json!({"name": "Mine", "to": 0})).unwrap();
+    s.execute("stroke.widthProfile.move", &json!({"name": "wave", "to": 1})).unwrap();
+    s.execute("stroke.widthProfile.delete", &json!({"name": "Mine"})).unwrap();
+    assert!(!s.prefs.width_profile_order.iter().any(|id| id == "Mine"));
+    // Saved again under the same name, it goes to the end instead of back to the top.
+    s.execute("stroke.widthProfile.add", &json!({"name": "Mine"})).unwrap();
+    assert_eq!(listed(&mut s), ["uniform", "wave", "lens", "taperStart", "taperEnd", "pinch", "teardrop", "Mine"]);
+}
+
+#[test]
+fn deleting_the_only_moved_profile_clears_the_stored_order() {
+    let (mut s, id) = session_with_line();
+    set_profile(&mut s, id, custom());
+    s.execute("stroke.widthProfile.add", &json!({"name": "Alpha"})).unwrap();
+    s.execute("stroke.widthProfile.move", &json!({"name": "Alpha", "to": 0})).unwrap();
+    // Beta is saved after the move, so the stored order does not name it.
+    set_profile(&mut s, id, WidthProfile { points: vec![(0.0, 1.0, 0.0), (1.0, 0.0, 1.0)] });
+    s.execute("stroke.widthProfile.add", &json!({"name": "Beta"})).unwrap();
+    s.execute("stroke.widthProfile.delete", &json!({"name": "Alpha"})).unwrap();
+    assert!(s.prefs.width_profile_order.is_empty(), "{:?}", s.prefs.width_profile_order);
+    assert_eq!(listed(&mut s).last().map(String::as_str), Some("Beta"));
+
+    // A real custom order is kept after a delete.
+    s.execute("stroke.widthProfile.move", &json!({"name": "Beta", "to": 0})).unwrap();
+    set_profile(&mut s, id, WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 1.0, 1.0)] });
+    s.execute("stroke.widthProfile.add", &json!({"name": "Gamma"})).unwrap();
+    s.execute("stroke.widthProfile.delete", &json!({"name": "Gamma"})).unwrap();
+    assert_eq!(listed(&mut s)[1], "Beta");
+    assert!(!s.prefs.width_profile_order.is_empty());
+}
+
 #[test]
 fn every_built_in_applies_and_the_params_doc_names_them() {
     let (mut s, id) = session_with_line();
