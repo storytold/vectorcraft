@@ -1668,14 +1668,15 @@ fn a_previewed_position_ends_its_gesture_when_another_object_is_selected() {
     // `3` previews a move of `a`; `b` is selected before the value is finished.
     let (app, a, b) = two_squares(100.0, 0.0);
     let mut p = panel(app);
+    let bounds = |p: &Panel, id: u64| p.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap();
+    let b_before = bounds(&p, b);
     finish_typing_after(&mut p, "Y position", ["3", "1"], |app| {
         assert!(app.session.in_interaction(), "the typed value previews");
         app.run("select.set", json!({"ids": [b]})).unwrap();
     });
     assert!(!p.app().session.in_interaction(), "the preview's gesture ends with the new selection");
-    let rect = |p: &Panel, id: u64| p.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap();
-    assert_eq!(rect(&p, a).center().y, 3.0, "a keeps the value it previewed");
-    assert_eq!(rect(&p, b), Rect::new(100.0, 0.0, 130.0, 30.0), "b does not move");
+    assert_eq!(bounds(&p, a).center().y, 3.0, "a keeps the value it previewed");
+    assert_eq!(bounds(&p, b), b_before, "b does not move");
 }
 
 #[test]
