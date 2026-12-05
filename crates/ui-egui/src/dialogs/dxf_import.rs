@@ -498,12 +498,6 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
             if let Some(placement) = placement {
                 placement.check(app)?;
             }
-            // Place reads the file again: it must still be the drawing the dialog previewed.
-            if let (Some(path), Some(read)) = (source.path.as_deref(), app.services.read.as_ref())
-                && read(path)? != source.file.bytes
-            {
-                return Err(tl!("The drawing changed on disk. Place it again to use the new version.").to_owned());
-            }
             app.ui.dxf_import = remembered;
             let mut p = with_file(place, source.path.as_deref(), &source.name, &source.file);
             p["dxf"] = dxf;
@@ -530,8 +524,14 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
             if let Some(converted) = &source.converted {
                 app.placing.keep_next = Some(Box::new(converted.held.clone()));
             }
+            // The drawing placed is the one the dialog showed, not the file as it is on disk now;
+            // its link and the journal keep the path.
+            if let Some(path) = &source.path {
+                app.placing.bytes_next = Some((path.clone(), source.file.clone()));
+            }
             let r = crate::place::run_for_user(app, &p).map(|_| ());
             app.placing.keep_next = None;
+            app.placing.bytes_next = None;
             if let (Some(current), Some(insertion)) = (current, restore) {
                 current.restore_changed(&insertion, app);
             }
@@ -924,7 +924,7 @@ mod tests {
     }
 
     /// A DWG drawing placed through its dialog is the drawing the dialog previewed: a file written
-    /// over it on disk while the dialog is open is not placed, and OK keeps the dialog open.
+    /// over it on disk while the dialog is open is not placed.
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
     #[test]
     fn ok_places_the_drawing_the_dialog_previewed() {
@@ -958,16 +958,18 @@ mod tests {
             finish_conversions(&mut app);
             assert_eq!(host::fields(&app, KIND)["mode"], "place");
             std::fs::write(&plan, craft_dwg::dxf_to_dwg_as(flatter.as_bytes(), "AC1018").unwrap()).unwrap();
-            let steps = app.session.doc().unwrap().history.undo.len();
-            let refused = host::confirm(&mut app, KIND);
-            assert_eq!(refused, Err("The drawing changed on disk. Place it again to use the new version.".to_owned()));
-            assert!(host::is_open(&app, KIND), "the dialog stays open");
-            assert!(app.placing.pending.is_empty());
-            assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "nothing is placed");
-            // Written back as it was, the drawing the dialog previewed is placed.
-            std::fs::write(&plan, craft_dwg::dxf_to_dwg_as(&drawing(), "AC1018").unwrap()).unwrap();
+            let before = app.session.doc().unwrap().selection.objects.clone();
             host::confirm(&mut app, KIND).unwrap();
-            assert_eq!(placed_size(&mut app), previewed, "OK places the drawing the dialog opened on");
+            let size = placed_size(&mut app);
+            assert_ne!(app.session.doc().unwrap().selection.objects, before, "OK places a new object");
+            assert_eq!(size, previewed, "OK places the drawing the dialog opened on");
+            assert!(app.placing.bytes_next.is_none());
+            // Placed again, the file as it is on disk now is read.
+            let before = app.session.doc().unwrap().selection.objects.clone();
+            crate::place::run_for_user(&mut app, &json!({ "path": plan, "showImportOptions": false })).unwrap();
+            let size = placed_size(&mut app);
+            assert_ne!(app.session.doc().unwrap().selection.objects, before, "the place adds a new object");
+            assert_ne!(size, previewed, "a later place reads the new file");
         });
     }
 

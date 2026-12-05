@@ -202,10 +202,28 @@ fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
 /// The file `file.place`'s params `p` name, as [`super::source`] reads it for command `cmd`, except
 /// that a file an importer would place (one `importer` names, or an extension no built-in format
 /// reads that an importer which places its files lists) is read, or decoded, only when it is at
-/// most [`import::MAX_INPUT_BYTES`] long.
-pub(crate) fn place_source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
+/// most [`import::MAX_INPUT_BYTES`] long. `given`: the bytes of the file `path` names, read already,
+/// which are used instead of reading the path again (by the same size rule).
+pub(crate) fn place_source<'a>(p: &'a Value, cmd: &str, given: Option<&[u8]>) -> Result<Source<'a>> {
     match str_param(p, "path") {
-        Some(path) => Ok(Source { name: path, bytes: read_path_for(path, p, Mode::Place, cmd)?, path: Some(path) }),
+        Some(path) => {
+            let bytes = match given {
+                Some(bytes) => {
+                    // The roots in force now still apply to the path, though it is not read again.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    super::may_read(path)?;
+                    let explicit = named(p, cmd)?.is_some();
+                    let importer = explicit || importer_reads(&extension(path), Mode::Place);
+                    let built_in = !explicit && detect(path, bytes.get(..SNIFF_BYTES).unwrap_or(bytes)).is_some();
+                    if importer && !built_in && bytes.len() > import::MAX_INPUT_BYTES {
+                        return Err(too_large(path, Mode::Place));
+                    }
+                    bytes.to_vec()
+                }
+                None => read_path_for(path, p, Mode::Place, cmd)?,
+            };
+            Ok(Source { name: path, bytes, path: Some(path) })
+        }
         None => {
             check_data_for(p, Mode::Place, cmd)?;
             super::source(p, cmd)
