@@ -6,14 +6,14 @@
 //! blank, and OK leaves it as each object has it. OK runs one `effect.setParams` over the objects
 //! selected when the dialog opened, one undo step, which records none when every object already
 //! holds what it sets. While another document is the active one, or after the document was
-//! reverted or had an Undo or Redo, OK keeps the dialog open with the reason.
+//! reverted or had an Undo, Redo or canceled edit, OK keeps the dialog open with the reason.
 
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Node;
 
-use super::{find, selected_renders, send_to, shared_render, show_rendered_warning_of, takes_render};
+use super::{find, rendered_warning_of, rendered_warnings, selected_renders, send_to, shared_render, takes_render};
 use crate::VectorcraftApp;
 use crate::dialogs::host::open_held;
 
@@ -101,7 +101,7 @@ struct Opened {
     document: Option<bool>,
     resolution: Option<f64>,
     background: Option<String>,
-    /// The document the dialog opened on: its uid, and its revert and Undo or Redo counts then.
+    /// The document the dialog opened on: its uid, and its revert count and history restore count (Undo, Redo or a canceled edit) then.
     doc: Option<(u64, u64, u64)>,
     /// The selected objects whose render settings the dialog opened on, as they were then: OK sets
     /// these.
@@ -140,7 +140,7 @@ fn edited(f: &DialogFields, opened: &Opened) -> Result<Map<String, Value>, Strin
 
 /// OK: sets the edited render settings on the 3D effect of every object the dialog opened on, one
 /// undo step. While another document is the active one, after that document was reverted or had an
-/// Undo or Redo, once one of those objects was changed, deleted, locked or hidden, or while another
+/// Undo, Redo or canceled edit, once one of those objects was changed, deleted, locked or hidden, or while another
 /// edit is in progress, OK keeps the dialog open with the reason.
 fn ok(app: &mut VectorcraftApp, answer: &ParamResult, opened: &Opened) -> Result<(), String> {
     let render = edited(&answer.fields, opened)?;
@@ -157,7 +157,7 @@ fn ok(app: &mut VectorcraftApp, answer: &ParamResult, opened: &Opened) -> Result
         return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
     }
     if st.history_restores != restores {
-        return Err(tl!("Reopen Raster Settings after Undo or Redo.").to_owned());
+        return Err(tl!("Reopen Raster Settings after Undo, Redo or a canceled edit.").to_owned());
     }
     let stale = {
         let editable = st.doc.editable();
@@ -166,11 +166,35 @@ fn ok(app: &mut VectorcraftApp, answer: &ParamResult, opened: &Opened) -> Result
     if stale {
         return Err(tl!("The objects were changed, deleted or locked. Reopen Raster Settings to continue.").to_owned());
     }
+    // A pending tool edit would be applied before the change, after these checks.
+    if app.session.tool_editing() {
+        return Err(tl!("Finish the active edit first.").to_owned());
+    }
     let ids: Vec<u64> = opened.targets.iter().map(|t| t.id.0).collect();
+    let status = app.ui.status.clone();
+    let shown = (!status.is_empty() && rendered_warnings(app, &ids).any(|w| w == status)).then_some(status);
     let mut changed = Map::new();
     changed.insert(vectorcraft_effects::RENDER.into(), Value::Object(render));
     send_to(app, changed, &ids)?;
-    show_rendered_warning_of(app, &ids);
+    match rendered_warning_of(app, &ids) {
+        Some(message) => app.ui.status = message,
+        // The objects' earlier warning goes once they render, while the status line still shows it:
+        // a selected object that still gives it keeps it, and otherwise the selection's first
+        // warning, if any, takes its place.
+        None if shown.is_some_and(|w| w == app.ui.status) => {
+            let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+            let mut first = None;
+            let kept = rendered_warnings(app, &selection).any(|w| {
+                let same = w == app.ui.status;
+                first.get_or_insert(w);
+                same
+            });
+            if !kept {
+                app.ui.status = first.unwrap_or_default();
+            }
+        }
+        None => {}
+    }
     Ok(())
 }
 

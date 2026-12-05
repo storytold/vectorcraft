@@ -7389,8 +7389,8 @@ limits, so art too complex for the shaded surface does not refuse the wireframe.
 
 The 3D and Materials panel's Render Settings › Raster Settings dialog sets resolution and background on the objects
 selected when the dialog opened. OK applies the changes in one undo step and records nothing when nothing changes.
-OK keeps the dialog open with the reason while its document is not active, after it was reverted or had an Undo
-or Redo, if one of those objects was changed, deleted, locked or hidden, or while another edit is in progress.
+OK keeps the dialog open with the reason while its document is not active, after it was reverted or had an Undo,
+a Redo or a canceled edit that put back an earlier state, if one of those objects was changed, deleted, locked or hidden, or while another edit is in progress.
 
 ## 3D material
 
@@ -12775,7 +12775,7 @@ downloads each image instead and links none).
 clip?}` decides how a relinked or updated file takes an image's place (default `bounds`: stretched into the old
 bounds; `clip` puts it in a clip group of the old bounds when it is larger).
 MCP clients must reopen the Placement Options dialog (`ui.placementOptionsDialog`) before confirming again after
-Undo, Redo, or a revert in the document where it opened.
+Undo, Redo, a canceled edit that put back an earlier state, or a revert in the document where it opened.
 The UI commands `links.editOriginal` and
 `links.reveal` open the linked file in its app or show it in its folder (desktop). Edit Original runs only from the app's window,
 except for a placed document, which opens in a tab. With the preference `editOriginalSystemDefaults` (Preferences ›

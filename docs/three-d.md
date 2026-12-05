@@ -69,8 +69,8 @@ pages describe it.
   values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution.
   **Render Settings › Raster Settings…** sets Use Document Raster Effects Resolution, Resolution (1 to 2400 ppi) and
   Background (Transparent or White). OK sets the objects selected when the dialog opened in one undo step.
-  OK keeps the dialog open with the reason while its document is not active, after it was reverted or had an Undo
-  or Redo, if one of those objects was changed, deleted, locked or hidden, or while another edit is in progress.
+  OK keeps the dialog open with the reason while its document is not active, after it was reverted or had an Undo,
+  a Redo or a canceled edit that put back an earlier state, if one of those objects was changed, deleted, locked or hidden, or while another edit is in progress.
   The Render 3D vector artwork page describes Raster Settings changing the resolution and background. A setting
   the selected objects hold differently opens blank and is left as each object has it; Rendered and the qualities
   show unchecked for such a selection.

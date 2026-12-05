@@ -636,17 +636,26 @@ pub(crate) fn show_rendered_warning(app: &mut VectorcraftApp) {
 
 /// Shows the first rendered fallback warning for the objects `ids` whose effects take render settings.
 pub(crate) fn show_rendered_warning_of(app: &mut VectorcraftApp, ids: &[u64]) {
-    if let Some(st) = app.session.active()
-        && let Some(message) = ids
-            .iter()
-            .filter_map(|id| st.doc.node(NodeId(*id)))
-            .filter(|n| {
-                find(n).is_some_and(|t| vectorcraft_effects::default_params(&t.effect).is_some_and(|p| p.get(vectorcraft_effects::RENDER).is_some()))
-            })
-            .find_map(|n| vectorcraft_effects::rendered_warning(&st.doc, n))
-    {
+    if let Some(message) = rendered_warning_of(app, ids) {
         app.ui.status = message;
     }
+}
+
+/// The first rendered fallback warning for the objects `ids` whose effects take render settings.
+pub(crate) fn rendered_warning_of(app: &VectorcraftApp, ids: &[u64]) -> Option<String> {
+    rendered_warnings(app, ids).next()
+}
+
+/// The rendered fallback warnings for the objects `ids` whose effects take render settings, in
+/// their order, each checked only when it is asked for.
+pub(crate) fn rendered_warnings<'a>(app: &'a VectorcraftApp, ids: &'a [u64]) -> impl Iterator<Item = String> + 'a {
+    let st = app.session.active();
+    ids.iter()
+        .filter_map(move |id| Some((st?, st?.doc.node(NodeId(*id))?)))
+        .filter(|(_, n)| {
+            find(n).is_some_and(|t| vectorcraft_effects::default_params(&t.effect).is_some_and(|p| p.get(vectorcraft_effects::RENDER).is_some()))
+        })
+        .filter_map(|(st, n)| vectorcraft_effects::rendered_warning(&st.doc, n))
 }
 
 /// Runs what a click in the Materials page's Graphics asked for: maps the graphic onto the selected
