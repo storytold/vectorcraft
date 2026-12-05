@@ -372,7 +372,9 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     let rect = view.rect;
     let env = Env::of(ui);
     let Some(st) = app.session.active() else { return };
-    let (doc, effects, mask_view) = (st.doc.clone(), st.plugin_effects.clone(), st.shown_mask());
+    let (doc, generation) =
+        crate::panels::image_trace::preview::picture(app).map_or_else(|| (st.doc.clone(), None), |(doc, generation)| (doc, Some(generation)));
+    let (effects, mask_view) = (st.plugin_effects.clone(), st.shown_mask());
     let device_ppp = ui.ctx().pixels_per_point();
     let max_side = ui.ctx().input(|i| i.max_texture_side);
     let ppp = frame_ppp(rect.size(), device_ppp, max_side);
@@ -387,12 +389,13 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     let smooth_images = smooth_images(&app.session.prefs, pixel.is_some());
     let plugins = plugin_key(&mut app.canvas.plugin_keys, &app.session, st);
     let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
-    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, plugins, placed));
+    let mut key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, plugins, placed));
+    key.trace_preview = generation;
     // Placed documents' bitmaps are being made: draw again when they are ready.
     if vectorcraft_render::placed_document::busy() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
     }
-    poll_worker(app, ui, key.doc);
+    poll_worker(app, ui, &key);
     // With `waits_for_still` set (the web build, which has no render worker), a heavy document is
     // not rendered while only the view changes: the frame shown is drawn reprojected, and the
     // first frame after the view has been still for STILL_SECS renders. An edit meanwhile is drawn
@@ -443,7 +446,7 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     let ctx = ui.ctx().clone();
     let paint = AppPaint::new(|cx: &ContentPainterCx<'_>, at: CanvasView| {
         fill_uncovered(app, &ctx, &cx.painter, &key, &doc, at.rect, &at);
-        reproject_frame(app, &cx.painter, &at, at.rect, (key.doc, at.rotation));
+        reproject_frame(app, &cx.painter, &at, at.rect, &key);
     });
     RasterDisplay::painted(tl!("Artwork"), size, paint).picture().show_at(ui, rect);
 }
@@ -464,6 +467,7 @@ pub(super) fn cache_key(
         guide: ([r, g, b], app.session.prefs.guide_style == "dots"),
         doc: st.uid as usize,
         revision: st.revision,
+        trace_preview: None,
         interacting: st.interaction.is_some(),
         zoom: v.zoom,
         cx: v.center.x,
@@ -617,7 +621,7 @@ fn report_deferred(app: &mut VectorcraftApp, effects: &vectorcraft_plugins::defe
 /// starts and every frame renders on this thread, as with `VECTORCRAFT_SYNC_RENDER` set: a test
 /// that needs a worker gives the canvas one whose frames it finishes itself
 /// ([`crate::render_worker::Worker::test_channel`]).
-pub(super) fn poll_worker(app: &mut VectorcraftApp, ui: &Ui, key_doc: usize) {
+pub(super) fn poll_worker(app: &mut VectorcraftApp, ui: &Ui, wanted: &CacheKey) {
     if !app.canvas.worker_started {
         app.canvas.worker_started = true;
         if !cfg!(test) && std::env::var_os("VECTORCRAFT_SYNC_RENDER").is_none() {
@@ -626,19 +630,19 @@ pub(super) fn poll_worker(app: &mut VectorcraftApp, ui: &Ui, key_doc: usize) {
         }
     }
     if let Some(done) = app.canvas.worker.as_mut().and_then(|w| w.poll()) {
-        show_worker_frame(app, ui.ctx(), done, key_doc);
+        show_worker_frame(app, ui.ctx(), done, wanted);
     }
 }
 
-/// Upload frame `done` from the render worker when it is of document `key_doc` and not older than
-/// the frame shown. This prevents canvas freezes during continuous edits (drags, arrow nudges, MCP
+/// Upload frame `done` from the render worker when it matches the requested document and preview
+/// and is at least as recent as the frame shown. This prevents canvas freezes during continuous edits (drags, arrow nudges, MCP
 /// command bursts) while ensuring obsolete out-of-order frames are dropped. A frame whose color key
 /// ([`CacheKey::color`]) is not the current one is dropped too: the worker converted its colors
 /// with the settings in force while it rendered, which may not be the ones in its key, and the next
 /// frame renders again with the current ones.
-fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate::render_worker::Done, key_doc: usize) {
+fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate::render_worker::Done, wanted: &CacheKey) {
     let not_older = app.canvas.key.as_ref().filter(|k| k.doc == done.key.doc).is_none_or(|k| done.key.revision >= k.revision);
-    if done.key.doc != key_doc || !not_older || done.key.color != color_key() {
+    if done.key.doc != wanted.doc || done.key.trace_preview != wanted.trace_preview || !not_older || done.key.color != color_key() {
         return;
     }
     upload(app, ctx, done.img, done.key.pixel.is_some());
@@ -950,7 +954,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         }
     }
     if let Some(done) = landed {
-        show_worker_frame(app, ui.ctx(), done, key.doc);
+        show_worker_frame(app, ui.ctx(), done, key);
     }
 }
 
@@ -982,9 +986,11 @@ pub(super) fn backdrop(
 }
 
 /// The last rendered frame, placed through the current view `view` while a new one is on its way.
-fn reproject_frame(app: &VectorcraftApp, painter: &egui::Painter, view: &CanvasView, rect: egui::Rect, (key_doc, rotation): (usize, f64)) {
+pub(super) fn reproject_frame(app: &VectorcraftApp, painter: &egui::Painter, view: &CanvasView, rect: egui::Rect, wanted: &CacheKey) {
+    let rotation = view.rotation;
     if let (Some(tex), Some(k)) = (&app.canvas.texture, &app.canvas.key)
-        && k.doc == key_doc
+        && k.doc == wanted.doc
+        && (k.trace_preview.is_none() || k.trace_preview == wanted.trace_preview)
     {
         // The frame being shown covers the canvas rect it was rendered for. While a panel is
         // dragged that rect is a different size, so reprojecting the frame through the *current*

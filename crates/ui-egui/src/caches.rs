@@ -356,6 +356,8 @@ pub type TabsGuideAxisCache = ((u64, NodeId, usize, u64), Option<(Point, Point, 
 pub struct CacheKey {
     pub doc: usize,
     pub revision: u64,
+    /// The temporary Image Trace artwork currently sent to the live canvas.
+    pub(crate) trace_preview: Option<u64>,
     /// An interaction is in progress ([`vectorcraft_render::RenderOptions::interacting`]).
     pub interacting: bool,
     /// A tool's drag on the canvas is in progress ([`vectorcraft_render::RenderOptions::dragging`]).

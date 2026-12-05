@@ -266,6 +266,7 @@ pub struct VectorcraftApp {
     pub placing: placing::Placing,
     /// Image Traces running off the UI thread ([`trace_runs`]).
     pub trace_runs: trace_runs::TraceRuns,
+    pub(crate) trace_preview: panels::image_trace::preview::Preview,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
     pub retype_runs: retype_runs::RetypeRuns,
     /// Data Recovery's timer and startup question ([`recovery`]).

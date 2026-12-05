@@ -251,6 +251,7 @@ impl VectorcraftApp {
             plugin_runs: Default::default(),
             placing: Default::default(),
             trace_runs: Default::default(),
+            trace_preview: Default::default(),
             retype_runs: Default::default(),
             recovery: Default::default(),
             closing: None,
@@ -843,6 +844,7 @@ impl VectorcraftApp {
             .allow_reveal(!self.ui.presenting())
             .body(|ui, cx, app: &mut VectorcraftApp| {
                 panel_docking::show(app, ui, cx.shell().is_some_and(|shell| shell.panels_hidden()));
+                panels::image_trace::preview::after_dock(app, ui.ctx());
                 crate::place::window_files(app, ui);
             });
         // The shell shows the window's dialogs under these words. Temporary: removed once the craft-libs pin includes

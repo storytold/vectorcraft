@@ -89,6 +89,11 @@ pub fn available(app: &VectorcraftApp) -> bool {
     app.trace_runs.off_the_ui_thread || crate::opening::available()
 }
 
+/// Is an explicit trace already computing for this object?
+pub(crate) fn running_for(app: &VectorcraftApp, doc: u64, target: NodeId) -> bool {
+    app.trace_runs.running.iter().any(|r| r.doc == doc && r.target == target && !r.token.is_cancelled())
+}
+
 /// Traces with `command` (`imageTrace.make` or `imageTrace.makeAndExpand`) and its params `p` on a
 /// thread of its own → `{background: true, status}`; `from_panel` when the Image Trace panel asks.
 /// Where no thread can run it, at once (the command's result).
@@ -100,6 +105,7 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
     let run = TraceRun::prepare(&app.session, command, &p).map_err(|e| e.to_string())?;
     let doc = app.session.doc().map_err(|e| e.to_string())?.uid;
     let target = run.target();
+    crate::panels::image_trace::preview::cancel_for(app, doc, target);
     for r in app.trace_runs.running.iter_mut().filter(|r| r.doc == doc && r.target == target) {
         r.token.cancel();
         r.superseded = true;

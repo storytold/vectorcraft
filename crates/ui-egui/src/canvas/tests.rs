@@ -6019,7 +6019,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
 
     let doc = app.session.active().unwrap().doc.clone();
     let initial_key = app.canvas.key.clone().expect("first frame initializes key");
-    let key_doc = initial_key.doc;
+    let wanted = initial_key.clone();
 
     // Displayed canvas texture is initially at revision 2.
     let mut displayed_key = initial_key.clone();
@@ -6047,7 +6047,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
         })
         .unwrap();
 
-    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, key_doc));
+    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, &wanted));
     let set_count = out.textures_delta.set.len();
     out.textures_delta.clear();
     assert_eq!(set_count, 1, "intermediate frame 5 is uploaded to texture");
@@ -6071,7 +6071,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
         })
         .unwrap();
 
-    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, key_doc));
+    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, &wanted));
     let set_count = out.textures_delta.set.len();
     out.textures_delta.clear();
     assert_eq!(set_count, 0, "older out-of-order frame 3 emits NO texture upload delta, leaving displayed texture intact");
@@ -6094,7 +6094,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
         })
         .unwrap();
 
-    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, key_doc));
+    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, &wanted));
     let set_count = out.textures_delta.set.len();
     out.textures_delta.clear();
     assert_eq!(set_count, 1, "newer frame 8 is uploaded to texture");
@@ -6117,11 +6117,45 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
         })
         .unwrap();
 
-    let mut out = ctx.run_ui(raw, |ui| poll_worker(&mut app, ui, key_doc));
+    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, &wanted));
     let set_count = out.textures_delta.set.len();
     out.textures_delta.clear();
     assert_eq!(set_count, 1, "settled frame 10 is uploaded to texture");
     assert_eq!(app.canvas.key.as_ref().unwrap().revision, 10, "settled frame 10 is uploaded");
+
+    // A result for a dismissed Image Trace preview has the same real document revision.
+    let mut ended_preview = app.canvas.key.clone().unwrap();
+    ended_preview.trace_preview = Some(1);
+    done_tx
+        .send(crate::render_worker::Done {
+            key: ended_preview,
+            doc,
+            opts: vectorcraft_render::RenderOptions::default(),
+            img: vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![64; 400] },
+            ms: 2.5,
+            moved: 0,
+            reused: false,
+            view_sized: false,
+        })
+        .unwrap();
+    let out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, &wanted));
+    assert!(out.textures_delta.set.is_empty(), "the dismissed preview must not upload");
+    assert_eq!(app.canvas.key.as_ref().unwrap().trace_preview, None);
+
+    // If preview pixels were already uploaded, they disappear as soon as Preview is dismissed.
+    let painted_preview = CacheKey { trace_preview: Some(1), ..app.canvas.key.clone().unwrap() };
+    app.canvas.key = Some(painted_preview.clone());
+    let art = app.canvas.texture.as_ref().unwrap().id();
+    let paints_art = |key| {
+        let out = ctx.run_ui(raw.clone(), |ui| {
+            let rect = ui.max_rect();
+            let view = CanvasView::new(rect, Point::new(0.0, 0.0), 1.0);
+            super::raster::reproject_frame(&app, ui.painter(), &view, rect, key);
+        });
+        out.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m) if m.texture_id == art))
+    };
+    assert!(paints_art(&painted_preview));
+    assert!(!paints_art(&wanted));
 }
 
 /// The Contour bar's corner styles and Bake, by name.

@@ -70,7 +70,7 @@ fn selected_preset_buttons(panel: &Panel) -> Vec<&'static str> {
     preset_buttons().into_iter().filter(|(label, _)| panel.toggled(label) == Some(Mixed::Same(true))).map(|(_, name)| name).collect()
 }
 
-fn traced_app() -> VectorcraftApp {
+pub(super) fn traced_app() -> VectorcraftApp {
     traced_app_with_ink(0)
 }
 
@@ -81,7 +81,7 @@ fn trace_and_open(app: &mut VectorcraftApp, preset: &str) {
 }
 
 /// Places `img` as an unlinked PNG named `name` in the active document.
-fn place_png(app: &mut VectorcraftApp, name: &str, img: image::RgbaImage) {
+pub(super) fn place_png(app: &mut VectorcraftApp, name: &str, img: image::RgbaImage) {
     let (w, h) = img.dimensions();
     let raw = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.into_raw())
         .unwrap();
@@ -208,6 +208,56 @@ fn scroll_settings(panel: &mut Panel, dy: f32) {
     panel.scroll_at(egui::pos2(30.0, 30.0), dy);
     panel.advance(1.0);
     panel.frame();
+}
+
+#[test]
+fn plain_image_preview_is_disposable_and_trace_reuses_it_for_one_undo() {
+    let mut app = traced_app();
+    app.run("imageTrace.release", json!({})).unwrap();
+    open_settings(&mut app);
+    app.ui.image_trace_preview = false;
+    let image = first_selected(&app).unwrap().id;
+    let steps = undo(&app);
+    let revision = app.session.active().unwrap().revision;
+    let mut panel = panel_over(app);
+    let settle = |panel: &mut Panel| {
+        panel.frame();
+        panel.advance(0.25);
+        panel.frame();
+        preview::picture(&panel.app()).expect("a stable plain image gets a preview")
+    };
+    assert!(preview::picture(&panel.app()).is_none());
+    panel.click("Preview");
+    let (_, first_generation) = settle(&mut panel);
+    assert_eq!(undo(&panel.app()), steps);
+    assert_eq!(panel.app().session.active().unwrap().revision, revision);
+    let original = first_selected(&panel.app()).unwrap();
+    assert_eq!(original.id, image);
+    assert!(matches!(original.kind, NodeKind::Image(_)));
+
+    // A stale snapshot disappears even before the panel has had a chance to draw again.
+    panel.app().run("select.set", json!({"ids": []})).unwrap();
+    assert!(preview::picture(&panel.app()).is_none());
+    panel.frame();
+    select(&mut panel, image);
+    assert_ne!(settle(&mut panel).1, first_generation);
+    panel.click("Preview");
+    assert!(preview::picture(&panel.app()).is_none());
+    panel.click("Preview");
+    let (preview, _) = settle(&mut panel);
+
+    // With the normal native path available, a second computation would leave a trace job
+    // running. The ready preview can be applied in this frame instead.
+    panel.app().trace_runs.off_the_ui_thread = true;
+    panel.click("Trace");
+    assert!(panel.app().trace_runs.running.is_empty());
+    assert_eq!(undo(&panel.app()), steps + 1);
+    let group = first_selected(&panel.app()).unwrap();
+    assert!(is_trace(&group));
+    assert_eq!(preview.node(group.id), Some(group.as_ref()));
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(first_selected(&panel.app()).unwrap().id, image);
+    assert!(matches!(first_selected(&panel.app()).unwrap().kind, NodeKind::Image(_)));
 }
 
 #[test]
@@ -960,6 +1010,52 @@ fn a_color_group_the_active_document_lacks_is_all() {
     let stored = find_target(&app).stored.unwrap_or_else(|| panic!("not traced: {}", app.ui.status));
     assert!(stored["params"]["colorGroup"].as_str().is_none_or(str::is_empty), "{stored}");
     assert_eq!(stored["params"]["palette"], "documentLibrary");
+}
+
+#[test]
+fn plain_image_preview_keeps_the_palette_group_when_switching_drawings() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    let image = image::RgbaImage::from_fn(20, 20, |x, _| image::Rgba(if x < 10 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    place_png(&mut app, "first.png", image.clone());
+    app.run("swatch.newGroup", json!({"name": "Brand", "colors": ["#000000", "#ffffff"]})).unwrap();
+    let first = app.session.active_index().unwrap();
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    place_png(&mut app, "second.png", image);
+    let second = app.session.active_index().unwrap();
+    assert_ne!(first, second);
+    assert!(app.session.set_active(first));
+    open_settings(&mut app);
+    app.ui.image_trace_preview = true;
+    app.trace_runs.off_the_ui_thread = false;
+    let mut panel = panel_over(app);
+    choose(&mut panel, "6 Colors");
+    panel.click("Palette:");
+    panel.click("Document Library");
+    panel.click("Colors:");
+    panel.click("Brand");
+
+    let check = |panel: &mut Panel, label| {
+        panel.frame();
+        panel.advance(0.25);
+        panel.frame();
+        assert_eq!(panel.value("Colors:").as_deref(), Some(label));
+        let app = panel.app();
+        assert!(preview::picture(&app).is_some(), "the selected image has a render-only preview");
+        assert!(matches!(first_selected(&app).unwrap().kind, NodeKind::Image(_)));
+    };
+    check(&mut panel, "Brand");
+    assert!(panel.app().session.set_active(second));
+    check(&mut panel, "All");
+    assert!(panel.app().session.set_active(first));
+    check(&mut panel, "Brand");
+
+    assert!(panel.app().session.set_active(second));
+    check(&mut panel, "All");
+    panel.click("Trace");
+    let app = panel.app();
+    assert_eq!(param(&app, "colorGroup"), Some(Value::Null));
+    assert_eq!(param(&app, "palette"), Some(json!("documentLibrary")));
 }
 
 #[test]
