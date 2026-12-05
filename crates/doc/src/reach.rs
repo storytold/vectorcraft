@@ -249,7 +249,7 @@ impl StrokeLayer {
     /// caps, and every subpath when the joins are bevels or miters, by [`Self::body_along`] with its
     /// caps, every other subpath by the box of its segments grown by its reach, with `tips` and,
     /// when `measure_tips`, the miter spikes the limit keeps, the corners of projecting caps and the
-    /// reach of the arrowheads round their end points.
+    /// outlines of the arrowheads.
     fn reach_along(&self, bp: &BezPath, bounds: Rect, tips: Option<Rect>, measure_tips: bool) -> Rect {
         let els = bp.elements();
         let subs = subpaths(bp);
@@ -316,16 +316,17 @@ impl StrokeLayer {
                 }
             }
         }
-        for (at, _, end) in head_ends(self, bp) {
-            let r = self.head_reach(end);
-            out = out.union(Rect::from_center_size(at, (2.0 * r, 2.0 * r)));
+        for head in crate::arrow::stroke_pieces(bp, self).heads {
+            if !head.outline.elements().is_empty() {
+                out = out.union(head.outline.bounding_box());
+            }
         }
         even.map_or(out, |e| out.union(e.inflate(side_max, side_max)))
     }
 
     /// The box this stroke paints along `bp`, whose geometric bounds are `bounds`: the bounds grown
     /// by the body's reach, with the tips of the miter spikes the limit keeps, the corners of
-    /// projecting caps and the reach of the arrowheads round their end points. An open subpath
+    /// projecting caps and the outlines of the arrowheads. An open subpath
     /// with butt caps does not reach past its ends, and a bevel does not reach round its corner
     /// ([`Self::body_along`]).
     pub fn bounds_on(&self, bp: &BezPath, bounds: Rect) -> Rect {
@@ -681,11 +682,32 @@ mod tests {
             })
         };
         let (small, big) = (at(100.0).bounds_on(&l, b), at(300.0).bounds_on(&l, b));
-        assert!(big.x1 > small.x1 + 15.0 && big.y1 > small.y1 + 7.0, "{small:?} → {big:?}");
-        // A 300% head on a 2 pt stroke is 24 pt long and wide: its tip, past the end, is inside.
-        assert!(big.x1 >= 100.0 + 24.0 && big.y1 >= 12.0 && big.x0 == 0.0, "{big:?}");
+        // The triangle straddles its path end in Extend mode and ends exactly on it in Tip mode.
+        assert_eq!(small, Rect::new(0.0, -4.0, 104.0, 4.0));
+        assert_eq!(big, Rect::new(0.0, -12.0, 112.0, 12.0));
+        let mut tip = at(300.0);
+        tip.arrow_align = ArrowAlign::Tip;
+        assert_eq!(tip.bounds_on(&l, b), Rect::new(0.0, -12.0, 100.0, 12.0));
         // The start has no head.
         assert_eq!(at(300.0).head_reach(false), 0.0);
+    }
+
+    /// An open arrow at the start of a line, its tip on the start point: the box ends where the
+    /// head's barbs end, with no room left in front of the tip (#10225).
+    #[test]
+    fn an_open_tip_aligned_arrowhead_adds_no_room_in_front_of_its_tip() {
+        let l = line();
+        let b = l.bounding_box();
+        let st = stroke(1.0, |s| {
+            s.start_arrow = Some(Arrowhead::ArrowOpen);
+            s.arrow_align = ArrowAlign::Tip;
+            s.arrow_scale = (300.0, 100.0);
+        });
+        let bounds = st.bounds_on(&l, b);
+        // The barbs reach back along the line from the tip, and at most the line's weight past it.
+        assert!(bounds.x0 <= 0.0 && bounds.x0 >= -st.width, "{bounds:?}");
+        assert!(bounds.y0 < -st.width && bounds.y1 > st.width, "the barbs spread wider than the line: {bounds:?}");
+        assert_eq!(bounds.x1, b.x1, "the end has no head and a butt cap");
     }
 
     #[test]
