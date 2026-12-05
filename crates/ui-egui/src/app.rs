@@ -180,6 +180,8 @@ impl VectorcraftApp {
                 multi_color: None,
                 global_edit_count: None,
                 shape_angle: None,
+                radius_corners: None,
+                selected_rectangles: None,
                 trace_presets: None,
                 trace_target: None,
                 attributes_info: None,

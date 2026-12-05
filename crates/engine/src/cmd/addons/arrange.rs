@@ -8,10 +8,12 @@
 //! objects whose visual bounds overlap, Group by Row groups them by the rows (or columns) their
 //! visual bounds share, Randomize Opacity gives each selected object a random
 //! opacity, and Sort Objects sorts the selected objects by one attribute and gives them another in
-//! that order. Mark Bounds of Each ([`marks`]) draws marks on the bounds of each selected object.
+//! that order. Mark Bounds of Each ([`marks`]) draws marks on the bounds of each selected object,
+//! and Add Artboard Guides puts a rectangular guide around artboards ([`artboard_guides`]).
 //! Its submenu (Object › Plug-ins › Arrange Tools), its dialogs and Zoom to Selection (a view
 //! command) are the UI's.
 
+mod artboard_guides;
 pub mod marks;
 #[cfg(test)]
 mod tests;
@@ -144,6 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
     ]
     .into_iter()
+    .chain(artboard_guides::specs())
     .chain(marks::specs())
     .collect()
 }
