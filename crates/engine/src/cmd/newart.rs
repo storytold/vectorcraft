@@ -335,6 +335,20 @@ impl Session {
         NewArt { appearance, opacity, blend, style: style.map(str::to_string), unit_box: true }
     }
 
+    /// The look of new type (`text.create`): the template's fills, strokes and effects when it is
+    /// more than one plain fill and stroke or comes from a graphic style, else none of its own, so
+    /// the characters' fill and stroke show. The template is not repainted with the fill and
+    /// stroke proxies.
+    pub(crate) fn new_type_look(&self) -> NewArt {
+        let plain = || NewArt::plain(Appearance::default());
+        let Some(t) = self.template() else { return plain() };
+        let (opacity, blend, style) = self.new_art_transparency();
+        if t.is_basic() && style.is_none() {
+            return plain();
+        }
+        NewArt { appearance: t.into_owned(), opacity, blend, style: style.map(str::to_string), unit_box: true }
+    }
+
     /// The appearance of the next object drawn (the Appearance panel shows it with nothing
     /// selected). Placed gradients are relative to the unit box.
     pub fn new_art(&self) -> Appearance {

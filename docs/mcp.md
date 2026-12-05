@@ -11442,6 +11442,11 @@ the weight from it: only a paint or weight the selected objects share, and art w
 colorized) changes nothing. With the option off (`appearance.setNewArtBasic {on: false}`, the preference `newArtBasic`) new art takes the
 whole appearance of the last selected object. `appearance.newArt` reports what the next object gets; `paint.default`
 resets it.
+New type (`text.create`) takes the template's fills, strokes and effects when the template is more than one plain fill
+and stroke or comes from a graphic style; otherwise it has no fills or strokes of its own and its characters keep their
+color. With Override Character Color on, its characters lose the fill and stroke the template paints, as when a
+graphic style is applied to type; a `color` given to `text.create` keeps the characters' fill. The type keeps its own
+opacity and blend mode.
 `appearance.setNewArtBasic` rejects an `on` value that is not a boolean. Omitting `on` toggles the current preference.
 `appearance.setNewArt {fill?, stroke?, weight?, cap?, join?, miterLimit?, dash?, dashOffset?, fillOverprint?,
 strokeOverprint?}` sets new art's fill, stroke and stroke options whatever is selected, and leaves the selection, its
