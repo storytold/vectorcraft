@@ -1222,6 +1222,7 @@ mod tests {
             preset: String::new(),
             color: None,
             cmyk_document: false,
+            profiles: (None, None),
         };
         let ctx = egui::Context::default();
         // A script's own confirm with the same text takes Yes.
