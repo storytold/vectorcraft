@@ -852,6 +852,25 @@ fn pattern_hatches_draw_their_lines_inside_the_boundary() {
     let r = open(&entities(&pattern_hatch("CONTINUOUS", &[(79, "2"), (49, "0"), (49, "-5")])), &points());
     let [dots] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
     assert!(dots.appearance.stroke().is_some_and(|s| s.cap == LineCap::Round), "{:?}", r.warnings);
+    // Dashes and dots together: the dots take round caps on a path of their own, and the dashes
+    // keep butt caps, so they do not grow into their gaps.
+    let mixed = [(79, "4"), (49, "3"), (49, "-2"), (49, "0"), (49, "-5")];
+    let r = open(&entities(&pattern_hatch("CONTINUOUS", &mixed)), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [hatch_art] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let [dashes, dots] = &hatch_art.children().unwrap()[..] else { panic!("dashes and dots: {:?}", hatch_art.kind) };
+    assert!(dashes.appearance.stroke().is_some_and(|s| s.cap != LineCap::Round));
+    assert!(dots.appearance.stroke().is_some_and(|s| s.cap == LineCap::Round));
+    let length = |n: &Node| {
+        let pts = path_points(n);
+        pts[0].distance(*pts.last().unwrap())
+    };
+    let pieces = |n: &Node| match &n.kind {
+        NodeKind::Compound { children, .. } => children.iter().map(|c| (**c).clone()).collect(),
+        _ => vec![n.clone()],
+    };
+    assert!(pieces(dashes).iter().all(|c| length(c) > 1e-9), "no dots among the dashes");
+    assert!(pieces(dots).iter().all(|c| length(c) < 1e-9), "only dots");
     // Without its pattern lines a pattern hatch still comes in as its boundary, with a note.
     let r = open(&entities(&hatch("0")), &points());
     assert!(r.warnings.iter().any(|w| w.contains("without usable pattern lines")), "{:?}", r.warnings);
@@ -979,6 +998,22 @@ fn block_gradient_stops_keep_the_inserts_color() {
             assert_eq!(stop.color.to_rgba8(1.0), expected, "color {color}, second {second}, tint {tint:?}");
         }
     }
+}
+
+#[test]
+fn block_pattern_hatches_ignore_the_inserts_linetype() {
+    let inserts = [(0, "INSERT"), (2, "Door"), (62, "1"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Door"), (62, "3"), (10, "200"), (20, "0")];
+    // Pattern lines draw without a linetype: inserts of other colors share one symbol.
+    let mut lines = pattern_hatch("BYBLOCK", &[]);
+    lines.splice(1..1, [(8, "Doors"), (370, "25")]);
+    let r = open(&with_door(&lines, &inserts), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.document.symbols.len(), 1);
+    // A pattern hatch drawn as its boundary strokes it in the insert's linetype.
+    let mut boundary = hatch("0");
+    boundary.splice(1..1, [(8, "Doors"), (370, "25"), (6, "BYBLOCK")]);
+    let r = open(&with_door(&boundary, &inserts), &points());
+    assert_eq!(r.document.symbols.len(), 2, "{:?}", r.warnings);
 }
 
 #[test]

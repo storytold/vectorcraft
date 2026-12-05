@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use kurbo::BezPath;
+use kurbo::{BezPath, PathEl};
 use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Dash, Document, LAYER_COLORS, LayerColor, LineCap, Node, NodeKind, Symbol, TextObject};
 use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect};
@@ -345,8 +345,13 @@ impl<'d, 'a> Build<'d, 'a> {
         for it in items.iter() {
             let p = &it.props;
             let on_zero = p.layer == "0";
-            s |= p.color == Col::ByBlock || p.lineweight == Lw::ByBlock || p.linetype == "BYBLOCK" || p.alpha == Alpha::ByBlock;
-            s |= on_zero && (p.color == Col::ByLayer || p.lineweight == Lw::ByLayer || p.linetype == "BYLAYER");
+            // Fills draw no stroke, and pattern lines carry their own dashes.
+            let filled = matches!(&it.geom, Geom::Path { fill: true, .. } | Geom::Shaded { shade: Shade::Gradient(_), .. });
+            let stroked = !filled;
+            let in_linetype = !filled && !matches!(&it.geom, Geom::Shaded { shade: Shade::Pattern { .. }, .. });
+            s |= p.color == Col::ByBlock || p.alpha == Alpha::ByBlock;
+            s |= (stroked && p.lineweight == Lw::ByBlock) || (in_linetype && p.linetype == "BYBLOCK");
+            s |= on_zero && (p.color == Col::ByLayer || (stroked && p.lineweight == Lw::ByLayer) || (in_linetype && p.linetype == "BYLAYER"));
             if let Geom::Shaded { shade: Shade::Gradient(g), .. } = &it.geom {
                 let inherited = |c| c == Col::ByBlock || (on_zero && c == Col::ByLayer);
                 s |= inherited(g.first) || matches!(g.second, Second::Col(c) if inherited(c));
@@ -516,13 +521,52 @@ impl<'d, 'a> Build<'d, 'a> {
         let mut node = match &it.geom {
             Geom::Path { bp, fill, width } => self.path(bp, if *fill { Look::Fill } else { Look::Line }, *width, &it.props, map, inh)?,
             Geom::Shaded { bp, shade: Shade::Gradient(g) } => self.path(bp, Look::Gradient(g), 0.0, &it.props, map, inh)?,
-            Geom::Shaded { bp, shade: Shade::Pattern { dots } } => self.path(bp, Look::Pattern { dots: *dots }, 0.0, &it.props, map, inh)?,
+            Geom::Shaded { bp, shade: Shade::Pattern { dots } } => self.pattern(bp, *dots, &it.props, map, inh)?,
             Geom::Text(t) => self.text(t, &it.props, map, inh)?,
             Geom::Insert(ins) => return self.insert(ins, &it.props, map, inh, depth),
         };
         node.opacity = self.opacity(&it.props, inh);
         self.nodes += 1;
         Some(node)
+    }
+
+    /// Pattern hatch lines (`bp`, a move and a line per piece). With `dots`, the pieces of no
+    /// length go on a path of their own with round caps, grouped with the dashes, which keep
+    /// butt caps and their lengths.
+    fn pattern(&mut self, bp: &BezPath, dots: bool, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
+        if !dots {
+            return self.path(bp, Look::Pattern { dots: false }, 0.0, p, map, inh);
+        }
+        let (mut dashes, mut points) = (BezPath::new(), BezPath::new());
+        let mut from = None;
+        for el in bp.elements() {
+            match *el {
+                PathEl::MoveTo(a) => from = Some(a),
+                PathEl::LineTo(b) => {
+                    if let Some(a) = from {
+                        let out = if a == b { &mut points } else { &mut dashes };
+                        out.move_to(a);
+                        out.line_to(b);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if dashes.elements().is_empty() {
+            return self.path(&points, Look::Pattern { dots: true }, 0.0, p, map, inh);
+        }
+        if points.elements().is_empty() {
+            return self.path(&dashes, Look::Pattern { dots: false }, 0.0, p, map, inh);
+        }
+        // The two paths are objects of their own inside the group that `item` counts.
+        if self.nodes.saturating_add(2) >= MAX_NODES {
+            self.warn(TOO_MANY);
+            return None;
+        }
+        let lines = self.path(&dashes, Look::Pattern { dots: false }, 0.0, p, map, inh)?;
+        let dots = self.path(&points, Look::Pattern { dots: true }, 0.0, p, map, inh)?;
+        self.nodes += 2;
+        Some(Node::group(self.doc.alloc_id(), vec![Arc::new(lines), Arc::new(dots)]))
     }
 
     /// A path painted as `look` says; `width`: a line's width in drawing units (0: the

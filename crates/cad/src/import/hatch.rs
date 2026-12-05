@@ -22,10 +22,13 @@ const MAX_WORK: usize = 20_000_000;
 pub(crate) const MAX_TOTAL_PIECES: usize = if cfg!(test) { 1_000 } else { 2_000_000 };
 /// The most clipping and dash steps all pattern hatches take together.
 pub(crate) const MAX_TOTAL_WORK: usize = if cfg!(test) { 200_000 } else { 200_000_000 };
-/// How far flattened boundary curves may stray, as a fraction of the boundary's larger side.
+/// How far flattened boundary curves may stray, as a fraction of their loop's larger side.
 const FLATNESS: f64 = 1e-4;
-/// Lengths below this fraction of the boundary's larger side count as none.
+/// Line spacings and dash periods below this fraction of the boundary's larger side count as
+/// none.
 const TINY: f64 = 1e-9;
+/// Spans shorter than this many units of the last place of their coordinates count as none.
+const LOCAL_TINY: f64 = 64.0 * f64::EPSILON;
 
 /// Why a pattern hatch is not drawn as its pattern.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,7 +117,7 @@ pub(crate) fn pattern(lines: &[PatternLine], boundary: &BezPath, budget: &mut Bu
     if !(size > 0.0 && size.is_finite()) {
         return Ok((out, false));
     }
-    let edges = edges(boundary, size * FLATNESS)?;
+    let edges = edges(boundary)?;
     if edges.is_empty() {
         return Ok((out, false));
     }
@@ -158,7 +161,8 @@ pub(crate) fn pattern(lines: &[PatternLine], boundary: &BezPath, budget: &mut Bu
             let q = base + offset * k as f64;
             crossings(&edges, q, d, n, &mut t);
             for &[ta, tb] in t.as_chunks::<2>().0 {
-                if tb - ta <= tiny {
+                // Spans of no length at the precision of their own coordinates are dropped.
+                if tb - ta <= LOCAL_TINY * (q.to_vec2().hypot() + ta.abs().max(tb.abs())) {
                     continue;
                 }
                 let mut emit = |s0: f64, s1: f64, budget: &mut Budget| -> Result<(), NoPattern> {
@@ -202,10 +206,19 @@ pub(crate) fn pattern(lines: &[PatternLine], boundary: &BezPath, budget: &mut Bu
     Ok((out, dots))
 }
 
-/// The boundary's edges as straight segments, each loop closed.
-fn edges(boundary: &BezPath, tolerance: f64) -> Result<Vec<(Point, Point)>, NoPattern> {
+/// The boundary's edges as straight segments, each loop closed and its curves flattened to
+/// within [`FLATNESS`] of the loop's own size. Loops of no size are left out.
+fn edges(boundary: &BezPath) -> Result<Vec<(Point, Point)>, NoPattern> {
+    let mut loops: Vec<BezPath> = Vec::new();
+    for el in boundary.elements() {
+        if matches!(el, PathEl::MoveTo(_)) {
+            loops.push(BezPath::new());
+        }
+        if let Some(l) = loops.last_mut() {
+            l.push(*el);
+        }
+    }
     let mut out = Vec::new();
-    let (mut start, mut last) = (None::<Point>, None::<Point>);
     let mut over = false;
     let mut push = |a: Point, b: Point, out: &mut Vec<(Point, Point)>| {
         if out.len() >= MAX_EDGES {
@@ -214,30 +227,35 @@ fn edges(boundary: &BezPath, tolerance: f64) -> Result<Vec<(Point, Point)>, NoPa
             out.push((a, b));
         }
     };
-    kurbo::flatten(boundary.iter(), tolerance, |el| match el {
-        PathEl::MoveTo(p) => {
-            if let (Some(s), Some(l)) = (start, last) {
-                push(l, s, &mut out);
-            }
-            start = Some(p);
-            last = Some(p);
+    for lp in &loops {
+        let Some(b) = super::curve::bounds(lp) else { continue };
+        let tolerance = b.width().max(b.height()) * FLATNESS;
+        if !(tolerance > 0.0 && tolerance.is_finite()) {
+            continue;
         }
-        PathEl::LineTo(p) => {
-            if let Some(l) = last {
-                push(l, p, &mut out);
+        let (mut start, mut last) = (None::<Point>, None::<Point>);
+        kurbo::flatten(lp.iter(), tolerance, |el| match el {
+            PathEl::MoveTo(p) => {
+                start = Some(p);
+                last = Some(p);
             }
-            last = Some(p);
-        }
-        PathEl::ClosePath => {
-            if let (Some(s), Some(l)) = (start, last) {
-                push(l, s, &mut out);
+            PathEl::LineTo(p) => {
+                if let Some(l) = last {
+                    push(l, p, &mut out);
+                }
+                last = Some(p);
             }
-            last = start;
+            PathEl::ClosePath => {
+                if let (Some(s), Some(l)) = (start, last) {
+                    push(l, s, &mut out);
+                }
+                last = start;
+            }
+            _ => {}
+        });
+        if let (Some(s), Some(l)) = (start, last) {
+            push(l, s, &mut out);
         }
-        _ => {}
-    });
-    if let (Some(s), Some(l)) = (start, last) {
-        push(l, s, &mut out);
     }
     if over { Err(NoPattern::TooDense) } else { Ok(out) }
 }
@@ -317,8 +335,8 @@ pub(crate) fn gradient(g: &model::Gradient, boundary: &BezPath, ocs: Affine, own
     let (w, h) = (r.width(), r.height());
     let shift = if g.shift.is_finite() { g.shift.clamp(0.0, 1.0) } else { 0.0 };
     let c = r.center() + Vec2::new(-w, h) * (shift / 4.0);
-    // How far the shift moves the center along the gradient (left).
-    let dx = c.x - r.center().x;
+    // How far the shift moves the center left and up.
+    let (dx, dy) = (c.x - r.center().x, c.y - r.center().y);
     let name = g.name.trim().to_uppercase();
     let (inverse, name) = match name.strip_prefix("INV") {
         Some(rest) => (true, rest),
@@ -331,10 +349,10 @@ pub(crate) fn gradient(g: &model::Gradient, boundary: &BezPath, ocs: Affine, own
         }
         "SPHERICAL" => (GradientKind::Radial, c, c + Vec2::new(w.max(h) / 2.0, 0.0), swap(&[(0.0, true), (1.0, false)])),
         "HEMISPHERICAL" => {
-            let center = Point::new(c.x, r.y0 + (c.y - r.center().y));
+            let center = Point::new(c.x, r.y0 + dy);
             (GradientKind::Radial, center, center + Vec2::new((w / 2.0).max(h), 0.0), swap(&[(0.0, true), (1.0, false)]))
         }
-        "CURVED" => (GradientKind::Linear, Point::new(c.x, r.y0), Point::new(c.x, r.y1), swap(&[(0.0, true), (1.0, false)])),
+        "CURVED" => (GradientKind::Linear, Point::new(c.x, r.y0 + dy), Point::new(c.x, r.y1 + dy), swap(&[(0.0, true), (1.0, false)])),
         _ => (GradientKind::Linear, Point::new(r.x0 + dx, c.y), Point::new(r.x1 + dx, c.y), swap(&[(0.0, false), (1.0, true)])),
     };
     let mut geom = GradientGeom { start, end, aspect: 1.0, focal: None };
@@ -461,11 +479,41 @@ mod tests {
 
     #[test]
     fn a_dash_across_the_boundary_is_cut_there() {
-        let (bp, _) = pattern(&[line(0.0, [0.0, 7.0], &[30.0, -10.0])], &square(35.0)).unwrap();
+        let (bp, _) = pattern(&[line(0.0, [0.0, 7.0], &[30.0, -10.0])], &square(50.0)).unwrap();
         let p = pieces(&bp);
         assert!(p.iter().any(|(a, b)| (a.x - 0.0).abs() < 1e-9 && (b.x - 30.0).abs() < 1e-9));
-        // The second dash, 40 to 70, starts past the boundary at 35.
-        assert!(p.iter().all(|(_, b)| b.x <= 35.0 + 1e-9), "{p:?}");
+        // The second dash, 40 to 70, crosses the boundary at 50 and stops there.
+        assert!(p.iter().any(|(a, b)| (a.x - 40.0).abs() < 1e-9 && (b.x - 50.0).abs() < 1e-9), "{p:?}");
+        assert!(p.iter().all(|(_, b)| b.x <= 50.0 + 1e-9), "{p:?}");
+    }
+
+    #[test]
+    fn short_spans_far_apart_keep_their_pieces_and_curves() {
+        // Two strips 1 wide and 100 tall, 10 billion units apart: each level line keeps its
+        // one-unit spans.
+        let strip = |x: f64| {
+            let mut s = square(1.0);
+            s.apply_affine(Affine::translate((x, 0.0)) * Affine::scale_non_uniform(1.0, 100.0));
+            s
+        };
+        let mut boundary = strip(0.0);
+        boundary.extend(strip(1e10));
+        let l = PatternLine { angle: 0.0, base: [0.0, 25.0], offset: [0.0, 50.0], dashes: vec![] };
+        let (bp, _) = pattern(&[l.clone()], &boundary).unwrap();
+        let p = pieces(&bp);
+        assert_eq!(p.len(), 4, "{p:?}");
+        assert!(p.iter().all(|(a, b)| ((b.x - a.x) - 1.0).abs() < 1e-3), "{p:?}");
+        // Unit circles as far apart keep their round outlines: the line through y 0.5 spans
+        // 2 * sqrt(0.75) of each.
+        let circle = |x: f64| kurbo::Shape::to_path(&kurbo::Circle::new((x, 0.0), 1.0), 0.1);
+        let mut boundary = circle(0.0);
+        boundary.extend(circle(1e10));
+        let l = PatternLine { angle: 0.0, base: [0.0, 0.5], offset: [0.0, 100.0], dashes: vec![] };
+        let (bp, _) = pattern(&[l], &boundary).unwrap();
+        let p = pieces(&bp);
+        assert_eq!(p.len(), 2, "{p:?}");
+        let chord = 2.0 * 0.75f64.sqrt();
+        assert!(p.iter().all(|(a, b)| ((b.x - a.x).abs() - chord).abs() < chord * 1e-2), "{p:?}");
     }
 
     #[test]
@@ -532,6 +580,11 @@ mod tests {
         assert_eq!(g.stops, [(0.0, true), (1.0, false)], "the second color in the center");
         let g = gradient(&grad("CYLINDER", 0.0, 1.0), &box_, Affine::IDENTITY, Col::ByLayer).unwrap();
         assert_eq!(g.geom.start.midpoint(g.geom.end), Point::new(50.0, 75.0));
+        // A curved gradient runs bottom to top, so the shift moves it up.
+        for name in ["CURVED", "INVCURVED"] {
+            let g = gradient(&grad(name, 0.0, 1.0), &box_, Affine::IDENTITY, Col::ByLayer).unwrap();
+            assert_eq!((g.geom.start, g.geom.end), (Point::new(50.0, 25.0), Point::new(50.0, 125.0)), "{name}");
+        }
         // A plane stretched twice as wide stretches the circle into an ellipse with it.
         let g = gradient(&grad("SPHERICAL", 0.0, 0.0), &square(10.0), Affine::scale_non_uniform(2.0, 1.0), Col::ByLayer).unwrap();
         assert!((g.geom.aspect - 0.5).abs() < 1e-9 && g.geom.end.distance(Point::new(20.0, 5.0)) < 1e-9, "{:?}", g.geom);
@@ -545,6 +598,8 @@ mod tests {
             let a = gradient(&grad(name, 0.0, 0.0), &square(10.0), Affine::IDENTITY, Col::ByLayer).unwrap();
             let b = gradient(&grad(inv, 0.0, 0.0), &square(10.0), Affine::IDENTITY, Col::ByLayer).unwrap();
             assert_eq!((a.kind, a.geom), (b.kind, b.geom), "{name}");
+            let count = if name == "CYLINDER" { 3 } else { 2 };
+            assert_eq!((a.stops.len(), b.stops.len()), (count, count), "{name}");
             assert!(a.stops.iter().zip(&b.stops).all(|(x, y)| x.0 == y.0 && x.1 != y.1), "{name}: {:?} {:?}", a.stops, b.stops);
         }
     }
