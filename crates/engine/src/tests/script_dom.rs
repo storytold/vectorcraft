@@ -3683,6 +3683,33 @@ fn compound_path_items_add_makes_an_empty_compound_path_that_takes_paths() {
     assert!(s.execute("object.newGroup", &json!({"compound": 1})).unwrap_err().to_string().contains("true or false"));
 }
 
+/// A Shaper group rebuilds its contents from the source art it holds first, so `object.newGroup`
+/// refuses it as a parent: at index 0 the empty group would take the sources' place and the
+/// Shaper group would be deleted.
+#[test]
+fn new_group_refuses_a_shaper_group_as_its_parent() {
+    let (mut s, a, _) = doc();
+    let b = rect(&mut s, 30.0, 20.0, 30.0, 40.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let shaper = NodeId(s.execute("shaper.scribble", &json!({"points": [[25, 40], [50, 40]]})).unwrap()["id"].as_u64().unwrap());
+    let before = s.active().unwrap().doc.node(shaper).cloned().unwrap();
+    for index in [json!(0), json!(1), Value::Null] {
+        let mut p = json!({"parent": shaper.0});
+        if !index.is_null() {
+            p["index"] = index;
+        }
+        let err = s.execute("object.newGroup", &p).unwrap_err().to_string();
+        assert!(err.contains("Shaper group"), "{p}: {err}");
+        assert_eq!(s.active().unwrap().doc.node(shaper), Some(&before), "{p}");
+    }
+    // Making a clipping mask moves the topmost object to index 0 the same way.
+    let err = s.execute("layer.clippingMask.toggle", &json!({"id": shaper.0})).unwrap_err().to_string();
+    assert!(err.contains("Shaper group"), "{err}");
+    let src = "var g = app.activeDocument.groupItems[0]; try { g.clipped = true; vc.log('clipped'); } catch (e) { vc.log(String(e).indexOf('Shaper group') >= 0); }";
+    assert_eq!(log(&mut s, src), [json!(true)]);
+    assert_eq!(s.active().unwrap().doc.node(shaper), Some(&before));
+}
+
 /// The paint of a compound path's only path is the compound path's: moved into an empty compound
 /// path, the path gives it that paint, not its own default one.
 #[test]
