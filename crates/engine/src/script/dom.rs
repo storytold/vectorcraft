@@ -123,7 +123,7 @@ pub(super) use colors::of_color as color_data;
 #[cfg(test)]
 pub(crate) use paths::index_builds;
 #[cfg(test)]
-pub(crate) use paths::{PATH_LIST_BUILDS, POINT_LOOKS};
+pub(crate) use paths::{PATH_LIST_BUILDS, POINT_LOOKS, REMOVE_ALL_VISITS};
 #[cfg(test)]
 pub(crate) use print::postscript_name;
 #[cfg(test)]
