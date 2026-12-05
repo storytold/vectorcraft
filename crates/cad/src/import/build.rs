@@ -66,8 +66,12 @@ pub(crate) struct Build<'d, 'a> {
     blocks: HashMap<String, Rc<Vec<Item>>>,
     bounds: HashMap<String, Option<Rect>>,
     sensitive: HashMap<String, bool>,
-    /// Symbol names by block and what it inherits (`None`: the block has no art).
-    symbols: HashMap<(String, Inherit), Option<String>>,
+    /// Symbol names by block, what it inherits and the unit scale it is drawn at (the bits of
+    /// [`Self::unit`]; `None`: the block has no art).
+    symbols: HashMap<(String, Inherit, u64), Option<String>>,
+    /// Drawing units of the imported drawing per unit of the block being drawn: the product of the
+    /// unit scales of the external references it is inside.
+    unit: f64,
     /// Names of the symbols made so far, and the next suffix to try for each label.
     symbol_names: HashSet<String>,
     next_suffix: HashMap<String, usize>,
@@ -133,6 +137,7 @@ impl<'d, 'a> Build<'d, 'a> {
             bounds: HashMap::new(),
             sensitive: HashMap::new(),
             symbols: HashMap::new(),
+            unit: 1.0,
             symbol_names: HashSet::new(),
             next_suffix: HashMap::new(),
             stack: vec![],
@@ -605,6 +610,8 @@ impl<'d, 'a> Build<'d, 'a> {
         let unbase = self.frame(&ins.block);
         let anonymous = block_name(&ins.block).starts_with('*');
         let symbol = if anonymous { None } else { self.symbol(&ins.block, &child, depth) };
+        // The symbol is drawn at the unit scale of the references it is inside ([`Self::symbol`]).
+        let unit = Affine::scale(1.0 / self.unit);
         let mut parts = vec![];
         for cell in &ins.cells {
             let node = match &symbol {
@@ -616,7 +623,7 @@ impl<'d, 'a> Build<'d, 'a> {
                     if !self.charge_text(name.len()) {
                         break;
                     }
-                    let xf = map * *cell * self.symbol_map.inverse();
+                    let xf = map * *cell * unit * self.symbol_map.inverse();
                     self.nodes += 1;
                     Some(Node::new(self.doc.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf }))
                 }
@@ -655,6 +662,9 @@ impl<'d, 'a> Build<'d, 'a> {
         if !self.enter(name, depth) {
             return None;
         }
+        // Symbols of blocks inside an external reference are drawn at its unit scale.
+        let outer = self.unit;
+        self.unit *= self.d.blocks.get(name).map_or(1.0, |b| b.scale);
         let mut nodes = vec![];
         for it in items.iter() {
             // Art on a hidden layer stays hidden inside blocks.
@@ -663,6 +673,7 @@ impl<'d, 'a> Build<'d, 'a> {
             }
             nodes.extend(self.item(it, map, inh, depth + 1));
         }
+        self.unit = outer;
         self.stack.pop();
         match nodes.len() {
             0 => None,
@@ -671,14 +682,17 @@ impl<'d, 'a> Build<'d, 'a> {
         }
     }
 
-    /// The symbol for block `name` placed with `inh` (made once per look).
+    /// The symbol for block `name` placed with `inh` (made once per look and unit scale). Its art is
+    /// drawn [`Self::unit`] times larger, so that dashes and explicit widths inside an external
+    /// reference in another unit get its unit scale, as its art drawn directly does; its instances
+    /// scale it back ([`Self::insert`]).
     fn symbol(&mut self, name: &str, inh: &Inherit, depth: u32) -> Option<String> {
         let inh = if self.is_sensitive(name, depth) { inh.clone() } else { Inherit::default() };
-        let key = (name.to_string(), inh);
+        let key = (name.to_string(), inh, self.unit.to_bits());
         if let Some(s) = self.symbols.get(&key) {
             return s.clone();
         }
-        let map = self.symbol_map * self.frame(name);
+        let map = self.symbol_map * Affine::scale(self.unit) * self.frame(name);
         let art = self.art(name, map, &key.1, depth);
         let made = art.and_then(|art| {
             let label = self.d.blocks.get(name).map_or(name, |b| b.name.as_str());

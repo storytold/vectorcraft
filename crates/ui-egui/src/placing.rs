@@ -575,15 +575,20 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             let current = Insertion::of(app);
             let insertion = insertion.or_now(current.as_ref(), app, false);
             insertion.clone().set(app);
-            let r = app.session.place_read(*read).map(|_| ()).map_err(|e| e.to_string());
+            let r = app.session.place_read(*read).map(|r| warnings(&r)).map_err(|e| e.to_string());
             if let Some(current) = current {
                 current.restore_changed(&insertion, app);
             }
             r
         }
-        Ok(Read::Queue(read, asks)) => {
-            app.session.place_queue_read(read).map(|r| crate::place::show_thumbnails(app, &r, asks)).map_err(|e| e.to_string())
-        }
+        Ok(Read::Queue(read, asks)) => app
+            .session
+            .place_queue_read(read)
+            .map(|r| {
+                crate::place::show_thumbnails(app, &r, asks);
+                vec![]
+            })
+            .map_err(|e| e.to_string()),
         Ok(Read::Paste(paste)) => return finish_paste(app, *paste),
         Err(e) => Err(e),
     };
@@ -592,8 +597,19 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
     match r {
         Err(e) if p.dropped => app.status(format!("Couldn't place {name}: {e}")),
         Err(e) => app.status(e),
-        Ok(()) => {}
+        // What didn't come in (a referenced drawing that went missing after its preview) shows
+        // in the status bar, each warning in turn; the last stays.
+        Ok(warnings) => {
+            for w in warnings {
+                app.status(w);
+            }
+        }
     }
+}
+
+/// The `warnings` of a `file.place` result.
+pub(crate) fn warnings(r: &Value) -> Vec<String> {
+    r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
 /// Run a paste whose bitmap was decoded off the UI thread, in its document, which is the active one:

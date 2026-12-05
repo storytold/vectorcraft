@@ -360,8 +360,14 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(bytes).read());
                 let r = job.and_then(|read| app.session.place_read(read)).map_err(|e| e.to_string());
                 app.sync_views();
-                if let Err(e) = &r {
-                    app.status(e.clone());
+                match &r {
+                    Err(e) => app.status(e.clone()),
+                    // As a place read off the UI thread shows them ([`crate::placing`]).
+                    Ok(v) => {
+                        for w in crate::placing::warnings(v) {
+                            app.status(w);
+                        }
+                    }
                 }
                 r
             }

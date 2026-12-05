@@ -12906,13 +12906,19 @@ External references draw the DXF or DWG drawings they name, where they are inser
 for at its stored path (a relative one from the folder of the drawing that names it), with `\` read as a folder
 separator, then by its file name in that folder. Its model space comes in at its `$INSBASE`, scaled from its drawing
 unit to the host's, as a symbol named after the reference; its layers, linetypes, text styles and blocks are named
-`<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. References nest up to
+`<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. Its layer `0` is not
+renamed: art on it takes the layer of the insert that places the reference. References nest up to
 8 deep; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
 drawing, are not followed. One import reads at most 64 referenced drawings and 256 MB. A reference that isn't found is left out with a warning naming
 it. `dxf.xrefPaths: {name: path}` reads a reference (by its name, `Plan|Doors` for one nested in `Plan`) from another
 file, a relative path from the working folder. `document.dxfInfo` lists `xrefs: [{name, path, found}]`, `found`
-being the file the import reads or `null`. The DXF Import Options dialog lists the references, nested ones that
-weren't found included, and Locate… picks the drawing for one; its preview reads them on a background job.
+being the file found at the stored path, or `null`: it does not read the file or apply `xrefPaths`, so the import can
+still leave out a file it lists (one past the 256 MB allowance, or one that can't be read). The DXF Import Options
+dialog lists the drawing's own references and the nested ones its preview did not find; a nested reference that was
+found has no row. Locate… picks the drawing for a listed reference, which shows as found once the preview has read it.
+Where files are read off the UI thread, the preview reads the references on a background job and Cancel closes the
+dialog at once; elsewhere (the web, `VECTORCRAFT_SYNC_OPEN`) it reads them on the UI thread, and Cancel and Escape wait
+for that read.
 
 DWG drawings (by content or the `.dwg` extension) open, place and answer `document.dxfInfo` the same way, with the
 same `dxf` options, in builds with a DWG decoder (not web builds or FreeBSD on 64-bit ARM): craft-dwg converts the drawing to DXF (acadrust 0.6.6, MPL-2.0) and the DXF reader reads that.

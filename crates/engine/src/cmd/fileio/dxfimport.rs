@@ -11,7 +11,7 @@ use vectorcraft_cad::{ImportOptions, XrefFile, Xrefs};
 use vectorcraft_doc::{Document, Unit};
 
 use super::super::{CommandSpec, Result, Session, always, bad, cmd};
-use super::{document_path, err, file_stamp, read_file, source};
+use super::{document_path, err, file_stamp, read_file_head, source};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "DXF Info",
         [],
         None,
-        "{path} or {name?, dataBase64} what a DXF or DWG drawing holds → {version (2018, R12…; a DWG's is that of the DXF it converts to), units (its drawing unit: Millimeters, Inches, Unitless…), layouts: [\"Model\", paper layouts…], layers: [name…], xrefs: [{name, path (as stored), found (the file the import reads for it, found as document.open finds it, or null)}] (its external references and overlays), unit, scale (the default ratio: 1 unit = scale drawing units, the drawing at 1:1)}",
+        "{path} or {name?, dataBase64} what a DXF or DWG drawing holds → {version (2018, R12…; a DWG's is that of the DXF it converts to), units (its drawing unit: Millimeters, Inches, Unitless…), layouts: [\"Model\", paper layouts…], layers: [name…], xrefs: [{name, path (as stored), found (the file found at its stored path as document.open looks for it, or null; the file is not read and xrefPaths is not applied, so an import can still leave it out)}] (its external references and overlays), unit, scale (the default ratio: 1 unit = scale drawing units, the drawing at 1:1)}",
         always,
         dxf_info
     )]
@@ -183,7 +183,9 @@ fn read_found(path: String, size: u64, max: u64) -> XrefFile {
     if size > max {
         return XrefFile::TooLarge { path };
     }
-    match read_file(&path) {
+    // The file can grow after it is measured: at most one byte past `max` is read.
+    let limit = usize::try_from(max).unwrap_or(usize::MAX).saturating_add(1);
+    match read_file_head(&path, limit) {
         Ok(bytes) if bytes.len() as u64 > max => XrefFile::TooLarge { path },
         Ok(bytes) => XrefFile::Read { path, bytes },
         Err(_) => XrefFile::NotFound,

@@ -465,6 +465,63 @@ fn a_drawing_in_another_unit_comes_in_at_the_imported_drawings_scale() {
 }
 
 #[test]
+fn blocks_inside_a_reference_in_another_unit_keep_its_unit_scale_in_dashes_and_widths() {
+    // The host is in millimetres, plan.dxf in centimetres. plan.dxf draws a DASHED line (10 on, 5
+    // off) and a polyline 2 units wide directly, and the same two inside its block Door.
+    let dashed = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    let line = [(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")];
+    let wide = [(0, "LWPOLYLINE"), (8, "0"), (90, "2"), (43, "2"), (10, "0"), (20, "5"), (10, "10"), (20, "5")];
+    let mut door = vec![(0, "BLOCK"), (8, "0"), (2, "Door"), (70, "0"), (10, "0"), (20, "0")];
+    door.extend(line);
+    door.extend(wide);
+    door.push((0, "ENDBLK"));
+    let mut plan_ents = line.to_vec();
+    plan_ents.extend(wide);
+    plan_ents.extend(insert("Door", "0", "0"));
+    let plan = drawing(&[(9, "$INSUNITS"), (70, "5")], &dashed, &door, &plan_ents);
+    let host = drawing(&[(9, "$INSUNITS"), (70, "4")], &[], &xref_block("Plan", "plan.dxf", "4"), &insert("Plan", "0", "0"));
+    let r = Disk::new(&[("plan.dxf", plan)])
+        .import(&host, &ImportOptions { unit: Some(Unit::Millimeters), scale: Some(1.0), center: false, ..ImportOptions::default() });
+    // The dashes and stroke widths of a symbol's paths, in the order drawn.
+    let strokes = |n: &Node| {
+        let mut out = vec![];
+        n.walk(&mut |c: &Node| {
+            if let (NodeKind::Path { .. }, Some(s)) = (&c.kind, c.appearance.stroke()) {
+                out.push((s.dash.as_ref().map(|d| d.pattern.clone()), s.width));
+            }
+        });
+        out
+    };
+    let direct = strokes(symbol(&r.document, "Plan"));
+    let nested = strokes(symbol(&r.document, "Plan|Door"));
+    let mm = Unit::Millimeters.points();
+    assert_eq!(direct.len(), 2, "{direct:?}");
+    let (dash, width) = (direct[0].0.clone().unwrap(), direct[1].1);
+    assert!((dash[0] - 100.0 * mm).abs() < 1e-6 && (width - 20.0 * mm).abs() < 1e-6, "{direct:?}");
+    assert_eq!(nested.len(), 2, "{nested:?}");
+    let close = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+    assert!(close(nested[0].0.as_deref().unwrap_or_default(), &dash), "{nested:?} {direct:?}");
+    assert!((nested[1].1 - width).abs() < 1e-6, "{nested:?} {direct:?}");
+    // Door's instance scales its art back: its line is 1,000 mm long, as Plan's own is.
+    let mut door_xf = None;
+    symbol(&r.document, "Plan").walk(&mut |n: &Node| {
+        if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+            door_xf = Some(*xf);
+        }
+    });
+    let (_, plan_xf) = instance(&r.document);
+    let xf = plan_xf * door_xf.unwrap();
+    let mut first = None;
+    symbol(&r.document, "Plan|Door").walk(&mut |n: &Node| {
+        if first.is_none() && matches!(n.kind, NodeKind::Path { .. }) {
+            first = Some(ends(n));
+        }
+    });
+    let (a, b) = first.unwrap();
+    assert!(((xf * b).distance(xf * a) - 1000.0 * mm).abs() < 1e-6, "{a:?} {b:?} {xf:?}");
+}
+
+#[test]
 fn a_referenced_drawings_dashes_keep_its_own_linetype_scale() {
     // plan.dxf draws its line DASHED (10 on, 5 off) at $LTSCALE 3; the host's $LTSCALE is 1.
     let dashed = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
