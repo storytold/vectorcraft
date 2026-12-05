@@ -4275,19 +4275,44 @@ fn convert_point_area_roundtrip() {
     assert_eq!(tt.plain_text(), "Some words");
 }
 
-/// Convert To Area Type with no point type selected, and Convert To Point Type with no area type
-/// selected, record no undo step and reply with the objects. With point type and area type
-/// selected, Convert To Area Type converts the point type in one undo step, and Convert To Point
-/// Type then converts both in another.
 #[test]
-fn converting_type_to_the_kind_it_is_records_no_undo_step() {
+fn type_conversion_availability_requires_its_source_kind() {
+    let mut s = session();
+    let point = text(&mut s, "Point");
+    let area = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap());
+    let rectangle = rect(&mut s, 200.0, 50.0, 20.0, 20.0);
+    let to_area = find_command("type.convertToAreaType").unwrap();
+    let to_point = find_command("type.convertToPointType").unwrap();
+    for (selection, can_convert_to_area, can_convert_to_point) in
+        [(&[point][..], true, false), (&[area][..], false, true), (&[rectangle][..], false, false), (&[area, point][..], true, true)]
+    {
+        sel(&mut s, selection);
+        for (spec, can_convert) in [(to_area, can_convert_to_area), (to_point, can_convert_to_point)] {
+            let info = spec.info(&s);
+            assert_eq!(info.enabled, can_convert, "{} on {selection:?}", info.id);
+            assert_eq!(info.disabled_reason.is_some(), !can_convert, "{} on {selection:?}", info.id);
+        }
+    }
+
+    sel(&mut s, &[rectangle, point]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    sel(&mut s, &[group]);
+    assert!(to_area.info(&s).enabled);
+    assert!(!to_point.info(&s).enabled);
+}
+
+/// An inapplicable conversion is disabled and leaves undo history intact. With point type and
+/// area type selected, Convert To Area Type converts the point type in one undo step, and
+/// Convert To Point Type then converts both in another.
+#[test]
+fn inapplicable_type_conversions_record_no_undo_step() {
     let mut s = session();
     let p = text(&mut s, "Point");
     let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap());
     for (c, id) in [("type.convertToAreaType", a), ("type.convertToPointType", p)] {
         select_with_a_step_to_redo(&mut s, &[id]);
         let before = history(&s);
-        assert_eq!(s.execute(c, &json!({})).unwrap(), json!({"ids": [id.0]}), "{c}");
+        assert!(matches!(s.execute(c, &json!({})), Err(EngineError::Disabled(..))), "{c}");
         assert_eq!(history(&s), before, "{c}");
     }
     for c in ["type.convertToAreaType", "type.convertToPointType"] {

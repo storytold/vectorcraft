@@ -81,9 +81,10 @@ Read on 2026-11-24; re-read anything that may have moved before `nightly-signer`
 | `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135806`), 9 jobs | Workflow list API; jobs that succeeded on recent main push runs |
 | `candidate_policy.sonar` | `storytold` / `storytold_vectorcraft`, app `12526` | `sonar-project.properties`; the SonarCloud check on main commits |
 
-The signer reads the policy from `nightly-signer`, so a candidate whose CI ran six test shards
-(`test 1/6` to `test 6/6`) is admitted only after `nightly-signer` advances to a main commit with
-this policy. Candidates whose CI ran five shards should be signed before that advance.
+The signer reads the policy from `nightly-signer`, so a candidate whose CI built the tests once
+(`build`, `lint` and `test 1/5` to `test 5/5`) is admitted only after `nightly-signer` advances to
+a main commit with this policy. Candidates whose CI ran six shards (`cache warm` and `test 1/6` to
+`test 6/6`) should be signed before that advance.
 
 ## Ownership and interface
 

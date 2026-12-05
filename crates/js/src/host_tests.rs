@@ -1682,3 +1682,12 @@ fn a_refused_path_change_is_thrown_once() {
     assert!(first.contains("refused"), "{first}");
     assert_eq!(*seen.borrow(), ["/a", "/good"]);
 }
+
+#[test]
+fn a_file_whose_prototype_changes_is_no_longer_tracked() {
+    let (mut r, seen) = file_property_realm();
+    r.set_es2015(true);
+    let source = "var f = new File('/a'); it.file = f; Reflect.setPrototypeOf(f, Object.prototype); it.touch(); it.touch(); it.file !== f && it.file instanceof File";
+    assert_eq!(r.run(source).unwrap(), JsValue::Bool(true));
+    assert_eq!(*seen.borrow(), ["/a"]);
+}

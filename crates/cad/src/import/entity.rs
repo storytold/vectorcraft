@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use kurbo::{BezPath, PathEl};
+use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Shape};
 use vectorcraft_doc::Justify;
 use vectorcraft_geom::{Affine, Point, Vec2};
 
@@ -12,6 +12,7 @@ use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
 
 use super::acis;
 use super::curve::{self, Vertex};
+use super::hatch::{self, Grad, NoPattern};
 use super::reader::{aci_paper, point};
 
 /// How far below the baseline the lowest descender reaches, as a fraction of the cap height.
@@ -22,6 +23,10 @@ const LINE_SPACING: f64 = 5.0 / 3.0;
 const MAX_CELLS: i64 = 10_000;
 /// The most copies all the array inserts of a file make together.
 const MAX_TOTAL_CELLS: i64 = 2_000_000;
+/// The most winding steps for island nesting: loops times boundary elements times samples.
+const MAX_ISLAND_WORK: usize = if cfg!(test) { 1_000 } else { 10_000_000 };
+/// The most segment midpoints sampled just inside each loop for island nesting.
+const MAX_ISLAND_SAMPLES: usize = 16;
 /// Art farther than this from the origin (drawing units) is damaged data, left out.
 const MAX_COORD: f64 = 1e12;
 /// How far fit and aligned text may be squeezed or stretched to span their two points: at width
@@ -182,9 +187,24 @@ pub(crate) enum Geom {
         fill: bool,
         width: f64,
     },
+    /// A hatch filled with a gradient, or a pattern hatch's lines (`bp`, world coordinates).
+    Shaded {
+        bp: BezPath,
+        shade: Shade,
+    },
     Text(TextItem),
     Insert(InsertItem),
     Image(ImageItem),
+}
+
+/// How a [`Geom::Shaded`] path paints.
+#[derive(Clone, Debug)]
+pub(crate) enum Shade {
+    /// The area filled with a gradient.
+    Gradient(Box<Grad>),
+    /// Pattern lines, stroked at the lineweight without a linetype; `dots`: some pieces have no
+    /// length and need round caps to show.
+    Pattern { dots: bool },
 }
 
 /// An entity as art: its geometry and its properties.
@@ -202,12 +222,18 @@ pub(crate) struct Converter {
     pub warnings: Vec<String>,
     /// Array insert copies made so far, against [`MAX_TOTAL_CELLS`].
     cells: i64,
+    /// The pattern budget shared by entity sections and blocks.
+    patterns: hatch::Budget,
     /// The binary solid-modeler data of regions, by handle (DXF 2013 and later).
     regions: Rc<HashMap<u64, Vec<u8>>>,
 }
 
-const PATTERN_HATCH: &str = "pattern hatches come in as their boundaries";
-const GRADIENT_HATCH: &str = "gradient hatches are filled with their first colour";
+const PATTERN_HATCH: &str = "pattern hatches without usable pattern lines come in as their boundaries";
+const DENSE_PATTERN: &str =
+    "pattern hatches of more than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping steps come in as their boundaries";
+const MANY_PATTERNS: &str = "the drawing's pattern hatches have more than 2,000,000 dashes in all: the rest come in as their boundaries";
+const MUCH_PATTERN_WORK: &str = "the drawing's pattern hatches take too much work to clip: the rest come in as their boundaries";
+const MUCH_ISLAND_WORK: &str = "hatches with too many boundary points to sort into islands are filled as if every loop were a boundary";
 const MESH_VERTICES: &str = "polygon meshes and polyface mesh faces whose vertices are missing are left out";
 const BIG_ARRAY: &str = "array inserts are limited to 10,000 copies each";
 const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all";
@@ -245,7 +271,7 @@ impl Converter {
             if !m.common.visible {
                 continue;
             }
-            match self.geom(e, &m) {
+            match self.geom(e, &m).map(usable_paint) {
                 Some(geom) if !in_range(&geom) => self.warn(FAR_AWAY),
                 Some(geom) => out.push(Item { props: Props::read(&m.common), geom }),
                 None if is_known(e.kind) => {}
@@ -289,7 +315,7 @@ impl Converter {
                 face(&mut bp, &corners);
                 (!bp.elements().is_empty()).then_some(bp).and_then(path)
             }
-            model::EntityKind::Hatch(h) => self.hatch(h, ocs),
+            model::EntityKind::Hatch(h) => self.hatch(h, ocs, Props::read(&m.common).color),
             model::EntityKind::Text(t) => text(t, &g, false, ocs).map(Geom::Text),
             model::EntityKind::MText(t) => mtext(t, e.tags).map(Geom::Text),
             model::EntityKind::Insert(ins) => self.insert(ins, &e.followers, ocs),
@@ -484,27 +510,153 @@ impl Converter {
         Some(Geom::Path { bp: outline.path, fill: true, width: 0.0 })
     }
 
-    fn hatch(&mut self, h: &model::Hatch, ocs: Affine) -> Option<Geom> {
-        let mut bp = BezPath::new();
+    /// A hatch's art; `own`: its color, which a gradient without color records takes.
+    fn hatch(&mut self, h: &model::Hatch, ocs: Affine, own: Col) -> Option<Geom> {
+        let mut loops = Vec::new();
         for l in &h.loops {
             let Some(path) = boundary(&l.path) else { break };
-            bp.extend(path);
+            loops.push(path);
+        }
+        let mut max_depth = match h.style {
+            1 => Some(1),
+            2 => Some(0),
+            _ => None,
+        };
+        if max_depth.is_some() {
+            let elements = loops.iter().fold(0usize, |total, path| total.saturating_add(path.elements().len()));
+            // Count each loop's samples against every loop, including its own containment checks.
+            if loops.len().saturating_mul(elements).saturating_mul(MAX_ISLAND_SAMPLES) > MAX_ISLAND_WORK {
+                self.warn(MUCH_ISLAND_WORK);
+                max_depth = None;
+            }
+        }
+        let nesting: Vec<_> = if max_depth.is_some() {
+            loops
+                .iter()
+                .map(|path| {
+                    let bounds = path.bounding_box();
+                    // Center each loop independently so distant loops do not erase small geometry.
+                    let center = bounds.center();
+                    let local = transformed(path.clone(), Affine::translate(-center.to_vec2()));
+                    let area = local.area();
+                    // Area divided by perimeter measures thickness independently of the loop's rotation.
+                    let perimeter = local.perimeter(bounds.width().max(bounds.height()) * 1e-3);
+                    let inset = if perimeter > 0.0 { area.abs() / perimeter * 1e-3 * area.signum() } else { 0.0 };
+                    let step = local.segments().count().div_ceil(MAX_ISLAND_SAMPLES).max(1);
+                    let mut samples: Vec<_> = local
+                        .segments()
+                        .step_by(step)
+                        .filter_map(|segment| {
+                            let tangent = match segment {
+                                PathSeg::Line(line) => line.deriv().eval(0.5),
+                                PathSeg::Quad(quad) => quad.deriv().eval(0.5),
+                                PathSeg::Cubic(cubic) => cubic.deriv().eval(0.5),
+                            }
+                            .to_vec2();
+                            let tangent = if tangent.hypot() > 0.0 { tangent } else { segment.end() - segment.start() };
+                            let length = tangent.hypot();
+                            if length == 0.0 {
+                                return None;
+                            }
+                            // Positive area puts the interior to the left of the tangent in y-up coordinates.
+                            Some(segment.eval(0.5) + Vec2::new(-tangent.y, tangent.x) * (inset / length))
+                        })
+                        .take(MAX_ISLAND_SAMPLES)
+                        .filter(|sample| local.winding(*sample) != 0)
+                        .collect();
+                    if samples.is_empty()
+                        && let Some(PathEl::MoveTo(first)) = local.elements().first()
+                    {
+                        samples.push(*first);
+                    }
+                    (bounds, center, local, area.abs(), samples)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut bp = BezPath::new();
+        for (i, path) in loops.iter().enumerate() {
+            if let Some(limit) = max_depth {
+                let (bounds, center, _, area, samples) = &nesting[i];
+                // Require geometric containment and a majority of samples so a shared
+                // edge or a single vertex on the boundary does not decide nesting.
+                let depth = nesting
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| {
+                        let (other_bounds, other_center, other, other_area, _) = &nesting[*j];
+                        let offset = *center - *other_center;
+                        *j != i
+                            && area < other_area
+                            && bounds.x0 >= other_bounds.x0
+                            && bounds.y0 >= other_bounds.y0
+                            && bounds.x1 <= other_bounds.x1
+                            && bounds.y1 <= other_bounds.y1
+                            && samples.iter().filter(|p| other.winding(**p + offset) != 0).count() > samples.len() / 2
+                    })
+                    .count();
+                if depth > limit {
+                    continue;
+                }
+            }
+            bp.extend(path.iter());
         }
         if bp.elements().is_empty() {
             return None;
         }
-        let bp = transformed(bp, ocs);
-        if h.gradient.is_some() {
-            self.warn(GRADIENT_HATCH);
-        } else if !h.solid {
-            self.warn(PATTERN_HATCH);
-            return Some(Geom::Path { bp, fill: false, width: 0.0 });
+        if let Some(g) = &h.gradient {
+            let shade = hatch::gradient(g, &bp, ocs, own).map(|g| Shade::Gradient(Box::new(g)));
+            let bp = transformed(bp, ocs);
+            return Some(match shade {
+                Some(shade) => Geom::Shaded { bp, shade },
+                None => Geom::Path { bp, fill: true, width: 0.0 },
+            });
         }
-        Some(Geom::Path { bp, fill: true, width: 0.0 })
+        if h.solid {
+            return Some(Geom::Path { bp: transformed(bp, ocs), fill: true, width: 0.0 });
+        }
+        // The pattern lines are in the hatch's plane, as its boundary is.
+        let doubled;
+        let lines = if h.pattern_type == 0 && h.double && h.pattern_lines.len() == 1 {
+            doubled = hatch::doubled(&h.pattern_lines);
+            &doubled
+        } else {
+            &h.pattern_lines
+        };
+        match hatch::pattern(lines, &bp, &mut self.patterns) {
+            Ok((lines, _)) if lines.elements().is_empty() => None,
+            Ok((lines, dots)) => Some(Geom::Shaded { bp: transformed(lines, ocs), shade: Shade::Pattern { dots } }),
+            Err(why) => {
+                self.warn(match why {
+                    NoPattern::Undefined => PATTERN_HATCH,
+                    NoPattern::TooDense => DENSE_PATTERN,
+                    NoPattern::DrawingPieces => MANY_PATTERNS,
+                    NoPattern::DrawingWork => MUCH_PATTERN_WORK,
+                });
+                Some(Geom::Path { bp: transformed(bp, ocs), fill: false, width: 0.0 })
+            }
+        }
     }
 }
 
-/// Is the geometry within [`MAX_COORD`] of the origin?
+/// A gradient hatch whose gradient cannot be placed (numbers out of range) as a solid fill.
+fn usable_paint(g: Geom) -> Geom {
+    match g {
+        Geom::Shaded { bp, shade: Shade::Gradient(grad) } => {
+            let geom = &grad.geom;
+            let finite = |p: Point| p.x.is_finite() && p.y.is_finite();
+            if finite(geom.start) && finite(geom.end) && geom.aspect.is_finite() && geom.focal.is_none_or(finite) {
+                Geom::Shaded { bp, shade: Shade::Gradient(grad) }
+            } else {
+                Geom::Path { bp, fill: true, width: 0.0 }
+            }
+        }
+        g => g,
+    }
+}
+
+/// Is the geometry within [`MAX_COORD`] of the origin? A gradient's handles may lie beyond it.
 fn in_range(g: &Geom) -> bool {
     let near = |p: Point| p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD;
     let origin = |m: &Affine| near(m.translation().to_point());
@@ -512,6 +664,7 @@ fn in_range(g: &Geom) -> bool {
         Geom::Path { bp, width, .. } => {
             curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1))) && *width <= MAX_COORD
         }
+        Geom::Shaded { bp, .. } => curve::bounds(bp).is_some_and(|b| near(Point::new(b.x0, b.y0)) && near(Point::new(b.x1, b.y1))),
         Geom::Text(t) => origin(&t.xf) && t.height <= MAX_COORD,
         Geom::Insert(i) => i.cells.iter().all(|m| origin(m) && m.as_coeffs().iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)),
         Geom::Image(i) => {

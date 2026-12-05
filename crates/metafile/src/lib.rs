@@ -20,7 +20,7 @@
 //! A picture cut short by a reader limit, images and pattern brushes that can't be read, clips
 //! that can't be applied and raster operations other than a plain copy each add a warning.
 //! [`import_pict`] reads QuickDraw pictures (PICT, versions 1 and 2) into the same kind of
-//! document.
+//! document, and [`import_cgm`] the first picture of a binary Computer Graphics Metafile (CGM).
 //!
 //! [`painted_layers`] gives the same walk's fills and strokes, layer by layer, to writers of other
 //! formats.
@@ -234,6 +234,35 @@ pub fn import_pict(bytes: &[u8]) -> Result<Picture, String> {
     let mut p = import::import_pict(bytes)?;
     p.document.limit_depth_noting(&mut p.warnings);
     Ok(p)
+}
+
+/// Do `bytes` start like a binary CGM: BEGIN METAFILE, then METAFILE VERSION? Always false
+/// without the `cgm` feature (craft-libs#5410).
+pub fn is_cgm(bytes: &[u8]) -> bool {
+    #[cfg(feature = "cgm")]
+    return craft_metafile::is_cgm(bytes);
+    #[cfg(not(feature = "cgm"))]
+    {
+        let _ = bytes;
+        false
+    }
+}
+
+/// Read the first picture of a binary Computer Graphics Metafile (CGM, ISO/IEC 8632-3) into a
+/// document whose one artboard is the picture's VDC extent. Without the `cgm` feature
+/// (craft-libs#5410), every file is refused.
+pub fn import_cgm(bytes: &[u8]) -> Result<Picture, String> {
+    #[cfg(feature = "cgm")]
+    {
+        let mut p = import::import_cgm(bytes)?;
+        p.document.limit_depth_noting(&mut p.warnings);
+        Ok(p)
+    }
+    #[cfg(not(feature = "cgm"))]
+    {
+        let _ = bytes;
+        Err("CGM files can't be read in this build".to_string())
+    }
 }
 
 #[cfg(test)]

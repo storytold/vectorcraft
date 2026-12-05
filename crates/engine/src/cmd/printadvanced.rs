@@ -80,10 +80,11 @@ fn drop_guides(nodes: &mut Vec<Arc<Node>>) {
 }
 
 /// The resolution Print as Bitmap renders `doc` at with `set` (ppi): `advanced.bitmapResolution`,
-/// or the document's raster effects resolution when that is 0.
+/// or the document's raster effects resolution when that is 0 (72 ppi when the stored value isn't a
+/// number).
 fn bitmap_ppi(doc: &Document, set: &PrintSettings) -> f64 {
     let asked = set.advanced.bitmap_resolution;
-    if asked > 0.0 { asked } else { doc.raster_effects_ppi }
+    if asked > 0.0 { asked } else { doc.raster_ppi() }
 }
 
 /// The pixels per document point Print as Bitmap renders `area` at so that it prints at `ppi` on
