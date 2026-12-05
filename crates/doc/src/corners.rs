@@ -224,6 +224,21 @@ impl<'a> LiveCorners<'a> {
         self.sources.get(si)?.iter().position(|s| *s == k).map(|drawn| (si, drawn))
     }
 
+    /// [`LiveCorners::drawn_anchor`] of each of `anchors`, counting the subpaths' anchors once.
+    pub fn drawn_anchors(&self, anchors: &BTreeSet<AnchorRef>) -> BTreeSet<AnchorRef> {
+        let mut out = BTreeSet::new();
+        let mut first = 0;
+        for (si, sp) in self.base.subpaths.iter().enumerate() {
+            let Some(sources) = self.sources.get(si) else { break };
+            for &(_, ai) in anchors.range((si, 0)..(si + 1, 0)) {
+                let k = first + ai;
+                out.extend(sources.iter().position(|s| *s == k).map(|drawn| (si, drawn)));
+            }
+            first += sp.anchors.len();
+        }
+        out
+    }
+
     /// The radius and kind `corners` share (each `None` when they differ, or for no corners).
     /// Radius is what was set ([`LiveCorners::radius`]: document lengths, or a fraction in 0..1
     /// when [`LiveCorners::radii_relative`]), not the fitted draw size ([`LiveCorners::drawn_radius`]).
@@ -600,6 +615,21 @@ mod tests {
         assert!(matches!(live.as_deref(), Some(LiveShape::Path { radii, .. }) if radii.is_empty()));
         set_corners(&mut path, &mut live, &set(&[0, 2]), None, Some(CornerKind::Round));
         assert_eq!((path, live), (star, None));
+    }
+
+    /// Mapping a set of outline anchors gives the same anchors as drawn as mapping each one.
+    #[test]
+    fn drawn_anchors_match_drawn_anchor_across_subpaths() {
+        let mut star = shapes::star(Point::new(100.0, 100.0), 50.0, 25.0, 5, 0.0);
+        star.subpaths.extend(shapes::star(Point::new(300.0, 100.0), 50.0, 25.0, 4, 0.0).subpaths);
+        let (mut path, mut live) = (star, None);
+        set_corners(&mut path, &mut live, &set(&[0, 2, 10, 13]), Some(5.0), None);
+        let c = LiveCorners::new(&path, live.as_deref()).unwrap();
+        let refs: BTreeSet<AnchorRef> = (0..3).flat_map(|si| (0..12).map(move |ai| (si, ai))).collect();
+        let one_by_one: BTreeSet<AnchorRef> = refs.iter().filter_map(|r| c.drawn_anchor(*r)).collect();
+        assert_eq!(one_by_one.len(), 18, "ten and eight outline anchors");
+        assert_eq!(c.drawn_anchors(&refs), one_by_one);
+        assert_eq!(c.drawn_anchors(&BTreeSet::from([(1, 3)])), BTreeSet::from([(1, c.drawn_anchor((1, 3)).unwrap().1)]));
     }
 
     /// A polygon's corners are cut in the document and survive a change of sides when shared.

@@ -9515,7 +9515,7 @@ and kinds; a relative radius keeps the length it is drawn at, up to the corner's
 the selected anchors follow their corners, the selected segments stay on their sides with only their own ends selected,
 and a selected segment that the new anchor splits stays selected as its two halves with the new anchor. Removing anchors
 clears the path's selected anchors and segments, and `path.removeAnchors` then selects the first anchor of the next
-corner along, or the anchor before the removed one at an open path's end. An anchor added on a corner's
+anchor of the uncut outline along (a corner, or an anchor added on a side), or the anchor before the removed one at an open path's end. An anchor added on a corner's
 arc, or on a path the fallbacks above apply to, makes the shape a plain path, and when the path had rounded corners
 `path.insertAnchor` answers with a `warning`, which the status bar shows.
 `path.setHandle` with `symmetric: true` also places the anchor's other handle opposite the moved one at the same

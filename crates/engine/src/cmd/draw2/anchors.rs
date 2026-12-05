@@ -311,7 +311,7 @@ fn remove_live_corner_anchors(d: &mut Document, id: NodeId, anchors: &[(usize, u
     })?;
     let next = following_anchors(&shape, &outline);
     Some(match vectorcraft_doc::LiveCorners::new(path, live.as_deref()) {
-        Some(lc) => next.into_iter().filter_map(|r| lc.drawn_anchor(r)).collect(),
+        Some(lc) => lc.drawn_anchors(&next),
         None => next,
     })
 }
