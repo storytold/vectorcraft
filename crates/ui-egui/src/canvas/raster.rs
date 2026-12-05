@@ -18,25 +18,13 @@ use super::{BodyKind, in_gesture};
 use crate::doc_windows::Win;
 use crate::{CacheKey, VectorcraftApp};
 
-/// The rendered raster `img` as an egui image. Both are premultiplied RGBA8, so its bytes are copied
-/// over whole instead of pixel by pixel, which costs milliseconds for a canvas on a large screen.
-/// A raster whose bytes don't match its size gives an empty image of that size.
-pub(crate) fn color_image(img: &vectorcraft_render::Rendered) -> egui::ColorImage {
-    let size = [img.width as usize, img.height as usize];
-    let expected = size[0].saturating_mul(size[1]).saturating_mul(4);
-    if expected == img.pixels.len() {
-        let pixels: Vec<egui::Color32> = bytemuck::cast_slice(&img.pixels).to_vec();
-        egui::ColorImage::new(size, pixels)
-    } else {
-        egui::ColorImage::new(size, vec![egui::Color32::TRANSPARENT; size[0].saturating_mul(size[1])])
-    }
-}
-
 /// The raster `img` rendered in words ([`vectorcraft_render::Renderer::render_words`]) as an egui
 /// image, in the buffer `img` holds: a word and a [`egui::Color32`] are both four bytes aligned to
 /// four, so the pixels are not copied. A raster whose pixels don't match its size gives an empty
 /// image of that size.
 pub(crate) fn color_image_owned(img: vectorcraft_render::Rendered<Vec<u32>>) -> egui::ColorImage {
+    #[cfg(test)]
+    HANDED_OVER.with(|p| p.set(img.pixels.as_ptr() as usize));
     let size = [img.width as usize, img.height as usize];
     if size[0].saturating_mul(size[1]) == img.pixels.len() {
         let pixels: Vec<egui::Color32> = bytemuck::allocation::try_cast_vec(img.pixels).unwrap_or_else(|(_, v)| bytemuck::cast_slice(&v).to_vec());
@@ -764,6 +752,24 @@ thread_local! {
     /// frame the test finished before it lands in the wait. A test that answers the job from
     /// another thread sets [`std::time::Duration::MAX`] to wait for that answer.
     pub(crate) static TEST_FIRST_FRAME_GRACE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// The address of the words the last [`color_image_owned`] on this thread was given.
+    static HANDED_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Clears what [`assert_handed_over`] checks, before the image it checks is made.
+#[cfg(test)]
+pub(crate) fn clear_handed_over() {
+    HANDED_OVER.with(|p| p.set(0));
+}
+
+/// Asserts that `image` was made by [`color_image_owned`] on this thread since
+/// [`clear_handed_over`], in the words it was given: the pixels were handed over, not copied.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_handed_over(image: &egui::ColorImage, what: &str) {
+    let given = HANDED_OVER.with(std::cell::Cell::get);
+    assert!(given != 0, "{what}: the image is made from words handed over");
+    assert_eq!(image.pixels.as_ptr() as usize, given, "{what}: the image holds the words it was given, not a copy");
 }
 
 /// [`render_ms`] in unit tests: the time [`TEST_RENDER_MS`] holds.
