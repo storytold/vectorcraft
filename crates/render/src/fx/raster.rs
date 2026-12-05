@@ -90,10 +90,12 @@ pub(crate) struct PixelEntry {
     pub(super) rel: (f64, f64),
     pub(super) k: f64,
     pub(crate) image: std::sync::Arc<vello_cpu::Pixmap>,
-    /// For a raster of the content's whole reach, `None`: it draws after a pan too. For one
-    /// cropped to the view, the view and the rect it was made for: it draws only there, so
-    /// dragging other art over the object keeps it (a wide blur, or any blur zoomed in, reaches
-    /// past the pixel budget).
+    /// For a raster of the content's whole reach at full size, or at a lower resolution with its
+    /// pans kept in [`Self::pan`], `None`: it draws after a pan too. For one cropped to the view,
+    /// or another raster made at a lower resolution (of an image kept for one placement, or kept
+    /// by a drag), the view and the rect it was made for: it draws only there, so dragging other
+    /// art over the object keeps it (a wide blur, or any blur zoomed in, reaches past the pixel
+    /// budget).
     pub(super) view: Option<ViewCrop>,
     /// For a raster a drag's frame kept of content cropped to the view, the device pixels (against
     /// the anchor's view position) whose pixels the effects decided with all they look at: the

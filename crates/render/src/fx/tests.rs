@@ -2003,6 +2003,28 @@ fn pans_draw_the_lower_resolution_raster_of_the_whole_object_again() {
     assert!(pixels == Renderer::new().render(&d, 1280, 800, view(48.0, 40.5), &opts).pixels, "after a pan by part of a pixel");
 }
 
+/// At 6400% a 2000 × 1 pt bar with Torn Edges is 128000 px wide, so its whole-object raster is
+/// capped at the widest raster side and its scale stays the same across vertical pans. A vertical
+/// pan by part of a pixel that leaves the raster's rounded origin and size unchanged moves the
+/// sampling grid, so it filters the content again.
+#[test]
+fn a_pan_by_part_of_a_pixel_filters_a_width_capped_whole_object_raster_again() {
+    let d = doc_with(Rect::new(100.0, 100.0, 2100.0, 101.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |y: f64| Affine::translate((640.0, y)) * Affine::scale(64.0) * Affine::translate((-1100.0, -100.5));
+    for (start, pan) in [(400.1, 40.2), (400.3, 40.7)] {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view(start), &opts);
+        let kept = r.pixel_fx.values().next().unwrap();
+        assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+        assert_eq!(u32::from(kept.image.width()), crate::MAX_RASTER_SIDE, "the raster is as wide as a raster can be");
+        let image = kept.image.clone();
+        let pixels = r.render(&d, 1280, 800, view(start + pan), &opts).pixels;
+        assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "a pan of {pan} px from {start} filters the content again");
+        assert!(pixels == Renderer::new().render(&d, 1280, 800, view(start + pan), &opts).pixels, "after a pan of {pan} px from {start}");
+    }
+}
+
 /// Hiding a member of a group filters its whole-object raster again after a pan by whole pixels.
 #[test]
 fn hiding_a_member_filters_the_whole_object_raster_again_after_a_pan() {
