@@ -112,7 +112,9 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
     let (doc, mut warnings) = build(&d, note, PAGES_CUT);
-    if d.version >= FRAMES_FROM && d.warnings.iter().any(|w| matches!(w, Warning::UnsupportedObjects | Warning::TooDeep)) {
+    // Objects the reader or the mapping left out (bitmaps are read but not placed), or content past the reader's limits.
+    let left_out = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) || d.warnings.contains(&Warning::TooDeep);
+    if d.version >= FRAMES_FROM && left_out {
         warnings.push(EMPTY_FRAMES.to_string());
     }
     Ok((doc, warnings))
@@ -423,6 +425,8 @@ fn copy_cost(objects: &[cd::Object]) -> usize {
         match o {
             cd::Object::Group { objects: kids, .. } => stack.extend(kids),
             cd::Object::Shape(s) => n = n.saturating_add(shape_cost(s)),
+            // A bitmap is not placed, so it takes nothing past the object itself.
+            cd::Object::Image(_) => {}
             cd::Object::Clip { container, objects } => {
                 // A container whose outline is behind its fill is built twice, as that outline
                 // and as the clipping path, inside a group of their own.

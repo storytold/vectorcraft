@@ -384,8 +384,8 @@ fn render_object(app: &VectorcraftApp, doc: &Document, n: &Node, g: &GraphicStyl
     } else {
         styled_node(n, g, app.session.prefs.override_char_color)
     };
-    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail(doc, &styled, px, Some([255; 4])))?;
-    let mut img = crate::canvas::color_image(&img);
+    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail_words(doc, &styled, px, Some([255; 4])))?;
+    let mut img = crate::canvas::color_image_owned(img);
     if empty {
         slash(&mut img);
     }
@@ -1321,13 +1321,17 @@ mod tests {
         // The large preview on the selected rectangle.
         let st = app.session.active().unwrap();
         let n = st.doc.node(st.selection.objects[0]).unwrap();
+        crate::canvas::clear_handed_over();
         let img = render_object(&app, &st.doc, n, &empty, 60).unwrap();
+        crate::canvas::assert_handed_over(&img, "the large preview with the slash");
         assert!(red(px(&img, 30, 30)));
         assert!(dark(px(&img, 1, 30)), "{:?}", px(&img, 1, 30));
         assert_eq!(px(&img, 10, 10), Color32::WHITE);
         // A style that paints keeps its own look there, without the slash.
         let blue = GraphicStyle::new("Blue", Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 1.0));
+        crate::canvas::clear_handed_over();
         let img = render_object(&app, &st.doc, n, &blue, 60).unwrap();
+        crate::canvas::assert_handed_over(&img, "the large preview");
         assert_eq!(px(&img, 30, 30), Color32::from_rgb(0, 0, 255));
     }
 
