@@ -140,7 +140,7 @@ fn text_files_report_and_queue_with_their_options() {
 #[test]
 fn text_files_place_in_the_other_character_sets() {
     let mut s = session();
-    let cases: [(&str, &str, &[u8], &str); 11] = [
+    let cases: [(&str, &str, &[u8], &str); 12] = [
         ("shiftJis", "windows", &[0x93, 0xFA, 0x96, 0x7B], "日本"),
         ("gb2312", "windows", &[0xD6, 0xD0, 0xCE, 0xC4], "中文"),
         ("chineseBig5", "mac", &[0xA4, 0xA4, 0xA4, 0xE5], "中文"),
@@ -151,6 +151,7 @@ fn text_files_place_in_the_other_character_sets() {
         ("turkish", "mac", &[0xDD, 0x73, 0x74], "İst"),
         ("baltic", "windows", &[0x52, 0xEE, 0x67, 0x61], "Rīga"),
         ("centralEuropean", "windows", &[0xA3, 0xF3, 0x64, 0x9F, b'\r', b'\n', 0xA3], "Łódź\nŁ"),
+        ("thai", "windows", &[0xA1, 0xD2, 0xC3, 0xBB, 0xD5, 0xE8, b'\r', b'\n', 0xA1], "การปี่\nก"),
         ("shiftJis", "windows", &[0x82, 0x22], "\u{FFFD}\""),
     ];
     for (set, platform, bytes, text) in cases {
@@ -160,7 +161,8 @@ fn text_files_place_in_the_other_character_sets() {
     let undo = s.doc().unwrap().history.undo.len();
     let bad = json!({"name": "a.txt", "dataBase64": "YQ==", "text": {"characterSet": "latin9"}});
     let err = s.execute("file.place", &bad).unwrap_err().to_string();
-    let list = r#""unicode", "ansi", "shiftJis", "gb2312", "chineseBig5", "cyrillic", "gb18030", "greek", "turkish", "baltic" or "centralEuropean""#;
+    let list =
+        r#""unicode", "ansi", "shiftJis", "gb2312", "chineseBig5", "cyrillic", "gb18030", "greek", "turkish", "baltic", "centralEuropean" or "thai""#;
     assert!(err.contains(&format!("text.characterSet `latin9`: use {list}")), "{err}");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "nothing placed");
 }
