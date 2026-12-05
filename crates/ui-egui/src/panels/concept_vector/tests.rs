@@ -129,7 +129,15 @@ fn the_panel_shows_offline_styles_a_disabled_prompt_and_why_it_cannot_run() {
     let mut app = app();
     let text = painted_text(&mut app, show);
     // The provider's first and last styles stand for the check box of each.
-    let shown = ["Offline Image Trace styles, made on this computer", "Offline styles do not use prompts", "Outline", "Gray Tones", "Detail", "5 / 8", "Generate"];
+    let shown = [
+        "Offline Image Trace styles, made on this computer",
+        "Offline styles do not use prompts",
+        "Outline",
+        "Gray Tones",
+        "Detail",
+        "5 / 8",
+        "Generate",
+    ];
     for s in shown {
         assert!(text.contains(s), "{s}: {text}");
     }
