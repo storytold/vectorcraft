@@ -69,7 +69,8 @@ fn from_edges(left: i32, top: i32, right: i32, bottom: i32) -> Option<([i32; 2],
 
 /// The platform's window services, with the monitors listed through winit. On macOS no monitors are listed: winit
 /// gives each display's position in that display's own scale, so the pixel areas of displays with different scales
-/// overlap and placement could pick the wrong one.
+/// overlap and placement could pick the wrong one. Elsewhere monitors with different scales are not listed either
+/// ([`one_scale`]).
 pub(super) struct DesktopWindows {
     list: Box<dyn Fn() -> Option<Vec<Monitor>> + Send + Sync>,
     now: Box<dyn Fn() -> Instant + Send + Sync>,
@@ -121,7 +122,7 @@ impl WindowSystem for DesktopWindows {
         {
             return monitors.clone();
         }
-        match (self.list)() {
+        match (self.list)().map(one_scale) {
             Some(monitors) => {
                 *listed = Some((now, monitors.clone()));
                 monitors
@@ -129,6 +130,15 @@ impl WindowSystem for DesktopWindows {
             None => listed.as_ref().map(|(_, monitors)| monitors.clone()).unwrap_or_default(),
         }
     }
+}
+
+/// `monitors` when they all have one scale, else none. The framework finds the monitor a palette window is on by
+/// testing the window's corner, in the window's own points, at each monitor's scale, so with mixed scales a palette
+/// on one monitor can be matched to another and its popups kept in that monitor's work area. Without a listing,
+/// popups stay within the span of the app's windows and dialogs reopen where they were saved.
+fn one_scale(monitors: Vec<Monitor>) -> Vec<Monitor> {
+    let mixed = monitors.windows(2).any(|pair| pair[0].scale != pair[1].scale);
+    if mixed { Vec::new() } else { monitors }
 }
 
 #[cfg(test)]
@@ -212,6 +222,18 @@ mod tests {
         let frame = egui::Rect::from_min_size(egui::pos2(x as f32, y as f32), egui::vec2(width, height));
         let work = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1040.0));
         assert!(work.contains_rect(frame), "{frame:?} is inside {work:?}");
+    }
+
+    /// Monitors with different scales are not listed, so a palette's popups on a scale-2 monitor beside a scale-1 one
+    /// are not kept in the other monitor's work area; monitors that share a scale are listed.
+    #[test]
+    fn monitors_with_mixed_scales_are_not_listed() {
+        let (_, now) = clock();
+        let mixed = DesktopWindows::with(|| Some(vec![monitor("A", [0, 0], [1920, 1080], 1.0), monitor("B", [1920, 0], [3840, 2160], 2.0)]), now);
+        assert!(mixed.monitors().is_empty(), "mixed scales list no monitors");
+        let (_, now) = clock();
+        let shared = DesktopWindows::with(|| Some(vec![monitor("A", [0, 0], [3840, 2160], 1.5), monitor("B", [3840, 0], [3840, 2160], 1.5)]), now);
+        assert_eq!(shared.monitors().len(), 2, "one scale lists every monitor");
     }
 
     #[test]
