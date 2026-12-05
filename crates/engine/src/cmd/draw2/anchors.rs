@@ -1,4 +1,4 @@
-use super::common::{MAX_INPUT, path_kind, path_mut, point_entry, usize_opt, usize_req, within_input_bound};
+use super::common::{MAX_INPUT, path_kind, path_mut, point_entry, usize_opt, usize_req, with_anchor_path, within_input_bound};
 use super::{
     Anchor, BTreeSet, Beside, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Point, Result, Selection, Session, Value, Vec2,
     add_look, bad, check_numbers, f64_or, json, number_or, object_param, ok, po, str_param, switch_or,
@@ -111,6 +111,24 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let ai = usize_req(p, "anchor", C)?;
     let curvature = switch_or(p, "curvature", false, C)?;
     let removed = s.edit("Delete Anchor Point", |d, sel| {
+        if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+            // Type on a path keeps its path: the anchor goes only while two or more stay.
+            with_anchor_path(d, id, |path| {
+                let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+                if ai >= sp.anchors.len() {
+                    return Err(EngineError::Other("no such anchor".into()));
+                }
+                if curvature {
+                    vectorcraft_tools::draw2::curvature_remove(sp, ai);
+                } else {
+                    po::remove_anchors(sp, &[ai]);
+                }
+                Ok(())
+            })?;
+            sel.anchors.remove(&id);
+            sel.segments.remove(&id);
+            return Ok(false);
+        }
         let path = match d.node(id).map(|n| &n.kind) {
             Some(NodeKind::Path { path, .. }) => path,
             Some(_) => return Err(EngineError::Other(format!("object {id} is not a path"))),
@@ -312,23 +330,24 @@ pub(super) fn convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "x and y must be finite"));
     }
     s.edit("Convert Anchor Point", |d, _| {
-        let path = path_mut(d, id)?;
-        let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-        if smooth && target.is_none() {
-            if ai >= sp.anchors.len() {
-                return Err(EngineError::Other("no such anchor".into()));
+        with_anchor_path(d, id, |path| {
+            let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+            if smooth && target.is_none() {
+                if ai >= sp.anchors.len() {
+                    return Err(EngineError::Other("no such anchor".into()));
+                }
+                // Without a handle position the anchor curves as the Curvature tool curves a point; one
+                // with no direction to take stays as it is.
+                vectorcraft_tools::draw2::curvature_smooth(sp, ai);
+                return Ok(());
             }
-            // Without a handle position the anchor curves as the Curvature tool curves a point; one
-            // with no direction to take stays as it is.
-            vectorcraft_tools::draw2::curvature_smooth(sp, ai);
-            return Ok(());
-        }
-        let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-        match target {
-            Some(t) if smooth && t.distance(a.p) > 1e-9 => *a = Anchor::smooth(a.p, t),
-            _ => a.retract(),
-        }
-        Ok(())
+            let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+            match target {
+                Some(t) if smooth && t.distance(a.p) > 1e-9 => *a = Anchor::smooth(a.p, t),
+                _ => a.retract(),
+            }
+            Ok(())
+        })
     })?;
     ok()
 }
@@ -345,13 +364,14 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let perpendicular = switch_or(p, "perpendicular", false, C)?;
     s.edit("Reshape", |d, _| {
-        let path = path_mut(d, id)?;
-        let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-        let bent = if perpendicular { sp.bend_segment_perpendicular(seg, t, dv) } else { sp.bend_segment(seg, t, dv) };
-        if !bent {
-            return Err(EngineError::Other("no such segment".into()));
-        }
-        Ok(())
+        with_anchor_path(d, id, |path| {
+            let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+            let bent = if perpendicular { sp.bend_segment_perpendicular(seg, t, dv) } else { sp.bend_segment(seg, t, dv) };
+            if !bent {
+                return Err(EngineError::Other("no such segment".into()));
+            }
+            Ok(())
+        })
     })?;
     ok()
 }
