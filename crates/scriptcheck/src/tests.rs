@@ -1515,6 +1515,27 @@ fn a_bracketed_global_member_used_as_a_value_ends_the_own_save_as() {
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 10][..]));
 }
 
+/// A hoisted function body whose last value, read without a `;` before its closing `}`, is the
+/// variable shares it with its caller, as one that ends with `;` does.
+#[test]
+fn a_variable_read_just_before_a_function_body_closes_ends_the_own_save_as() {
+    for read in ["$.global['local']", "$.global.local", "this.local", "local"] {
+        let r = report(&format!(
+            concat!(
+                "var f = new File(p);\n",
+                "function get() {{ return {} }}\n",
+                "var local = {{saveAs: function () {{}}}};\n",
+                "get().saveAs = function (f) {{\n",
+                "    app.activeDocument.saveAs(f);\n",
+                "}};\n",
+                "local.saveAs(f);\n",
+            ),
+            read
+        ));
+        assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 7][..]), "{read}");
+    }
+}
+
 /// `$.global.local.saveAs = …` in a function whose parameter is named `local` replaces the global
 /// variable's method; the parameter alone leaves the outer literal's `saveAs` the script's own.
 #[test]

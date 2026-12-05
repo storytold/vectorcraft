@@ -536,12 +536,18 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// [`Analyzer::share_early`], and with `global` set, for the global variable `name` read through
     /// the global object (`$.global.local`) even when the body declares a variable of that name.
     fn share_early_as(&mut self, name: &str, global: bool) {
-        let Some(body) = self.scopes.last() else { return };
-        if (body.saved.contains_key(name) && !global) || self.writers.contains_key(name) {
+        // A value read just before the `}` that closes a function body is read in that body.
+        let (open, declared) = match &self.closed_body {
+            Some((open, names)) => (*open, names.iter().any(|n| n == name)),
+            None => match self.scopes.last() {
+                Some(body) => (self.scopes.len(), body.saved.contains_key(name)),
+                None => return,
+            },
+        };
+        if (declared && !global) || self.writers.contains_key(name) {
             return;
         }
         if self.shared_early.contains_key(name) || self.acc.room(self.shared_early.len()) {
-            let open = self.scopes.len();
             let seen = self.shared_early.entry(name.to_string()).or_insert(open);
             *seen = (*seen).max(open);
         } else {

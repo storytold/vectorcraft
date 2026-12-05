@@ -3562,7 +3562,7 @@ through `$`:
   `SVGFontType.SVGFONT`, the default, writes text as SVG text elements. A listed option that is not mapped
   (`matteColor`) is accepted at its default and throws at any other value, a property the pages do not list throws an
   error that names it, an omitted options object takes the defaults a new one holds, and an options object of
-  another class throws. A bad option value throws an error before anything is written. Each export checks the scale of
+  another class throws. `null` in place of the options, `itemToExport` or `fileNamePrefix` throws a TypeError. A bad option value throws an error before anything is written. Each export checks the scale of
   each of its items before it writes, and an item too large to draw throws after the files before it are written. A
   size gives each region its own scale, so a size that only a later export's items make out of range throws after the
   earlier exports' files are written. The warnings of each export go to the console after `exportForScreens: `.

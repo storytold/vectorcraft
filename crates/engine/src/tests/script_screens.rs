@@ -466,6 +466,9 @@ fn bad_arguments_are_refused_with_an_error() {
             "has no option artboard",
         ),
         (format!("{e}({f}, ExportForScreensType.SE_PNG24, undefined, undefined, 5);"), "fileNamePrefix must be a string"),
+        (format!("{e}({f}, ExportForScreensType.SE_PNG24, null);"), "the options must be an object"),
+        (format!("{e}({f}, ExportForScreensType.SE_PNG24, undefined, null);"), "ExportForScreensItemToExport"),
+        (format!("{e}({f}, ExportForScreensType.SE_PNG24, undefined, undefined, null);"), "fileNamePrefix must be a string"),
         (format!("var i = new ExportForScreensItemToExport(); i.artboards = '3'; {e}({f}, ExportForScreensType.SE_PNG24, undefined, i);"), "range"),
     ];
     for (case, wanted) in &cases {

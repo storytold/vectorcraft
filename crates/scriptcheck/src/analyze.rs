@@ -703,6 +703,9 @@ struct Analyzer<'s, 'a, 'l> {
     /// [`Analyzer::shared_early`] had no room for a name: no literal gives methods that are the
     /// script's own from then on.
     shared_full: bool,
+    /// The function body that the token being read closed (its `}`): how many bodies were open
+    /// in it and the names it declared. A value read just before the `}` is read in that body.
+    closed_body: Option<(usize, Vec<String>)>,
     /// The object literals being assigned to a variable, the innermost last, up to
     /// [`crate::Limits::nesting`] of them.
     objects: Vec<ObjectValue>,
@@ -823,6 +826,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             writers: HashMap::new(),
             shared_early: HashMap::new(),
             shared_full: false,
+            closed_body: None,
             objects: vec![],
             closed: None,
             index_receiver: 0,
@@ -917,6 +921,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
     fn token(&mut self, mut t: Sig<'s>) {
         self.acc.steps = self.acc.steps.saturating_add(1);
+        self.closed_body = None;
         // The name of a grouped value whose last `)` was read, or of a value without parentheses that
         // `t` ends, holds the value, or nothing the check follows, before `t` starts a member chain or
         // closes a function body.
@@ -1240,7 +1245,11 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// in them gets back what it held outside them, and the `var` statement a body was in goes on.
     fn close_scopes(&mut self) {
         while self.scopes.last().is_some_and(|s| self.depth() < s.depth) {
+            let open = self.scopes.len();
             let Some(scope) = self.scopes.pop() else { return };
+            if self.closed_body.is_none() {
+                self.closed_body = Some((open, scope.saved.keys().cloned().collect()));
+            }
             self.var_depth = scope.var_depth;
             for (name, saved) in scope.saved {
                 self.restore(name, saved);
