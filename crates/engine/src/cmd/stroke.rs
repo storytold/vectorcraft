@@ -824,7 +824,8 @@ fn profile_delete(s: &mut Session, p: &Value) -> Result<Value> {
     s.prefs.width_profiles.remove(i);
     // A profile saved later under the same name goes to the end of the list, not to this one's place.
     if !s.prefs.width_profile_order.is_empty() {
-        let order = s.prefs.width_profile_order.iter().filter(|id| **id != name).cloned().collect();
+        // The whole list as it now shows, so an order that matches the default is no longer stored.
+        let order = s.profile_entries().skip(1).map(|e| e.id.to_string()).collect();
         set_profile_order(s, order);
     }
     Ok(json!({ "deleted": name }))

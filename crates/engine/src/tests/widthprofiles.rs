@@ -234,6 +234,28 @@ fn a_deleted_profile_leaves_the_order_and_a_new_one_goes_last() {
 }
 
 #[test]
+fn deleting_the_only_moved_profile_clears_the_stored_order() {
+    let (mut s, id) = session_with_line();
+    set_profile(&mut s, id, custom());
+    s.execute("stroke.widthProfile.add", &json!({"name": "Alpha"})).unwrap();
+    s.execute("stroke.widthProfile.move", &json!({"name": "Alpha", "to": 0})).unwrap();
+    // Beta is saved after the move, so the stored order does not name it.
+    set_profile(&mut s, id, WidthProfile { points: vec![(0.0, 1.0, 0.0), (1.0, 0.0, 1.0)] });
+    s.execute("stroke.widthProfile.add", &json!({"name": "Beta"})).unwrap();
+    s.execute("stroke.widthProfile.delete", &json!({"name": "Alpha"})).unwrap();
+    assert!(s.prefs.width_profile_order.is_empty(), "{:?}", s.prefs.width_profile_order);
+    assert_eq!(listed(&mut s).last().map(String::as_str), Some("Beta"));
+
+    // A real custom order is kept after a delete.
+    s.execute("stroke.widthProfile.move", &json!({"name": "Beta", "to": 0})).unwrap();
+    set_profile(&mut s, id, WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 1.0, 1.0)] });
+    s.execute("stroke.widthProfile.add", &json!({"name": "Gamma"})).unwrap();
+    s.execute("stroke.widthProfile.delete", &json!({"name": "Gamma"})).unwrap();
+    assert_eq!(listed(&mut s)[1], "Beta");
+    assert!(!s.prefs.width_profile_order.is_empty());
+}
+
+#[test]
 fn every_built_in_applies_and_the_params_doc_names_them() {
     let (mut s, id) = session_with_line();
     let spec = command_specs().iter().find(|c| c.id == "stroke.set").unwrap();
