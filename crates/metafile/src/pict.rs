@@ -309,7 +309,16 @@ impl Writer {
                 break;
             }
             flatness *= 4.0;
-            figs = self.figures(path, flatness);
+            figs = vectorcraft_geom::bez::subpaths(path)
+                .into_iter()
+                .flat_map(|(range, _)| {
+                    let subpath = BezPath::from_vec(path.elements()[range].to_vec());
+                    let coarse = self.figures(&subpath, flatness);
+                    // A small curved figure can collapse to two points. Keep its finer outline
+                    // rather than leave it out; splitting and thinning still bound polygon size.
+                    if coarse.is_empty() { self.figures(&subpath, FLATNESS) } else { coarse }
+                })
+                .collect();
         }
         if figs.is_empty() {
             return;

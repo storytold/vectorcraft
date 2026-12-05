@@ -13619,8 +13619,8 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
 - Fills are polygons (`PaintPoly`) in their color, with curves flattened. QuickDraw fills a polygon even-odd, so a path of
   several figures is one polygon that runs back along the line between its figures, and a non-zero fill is first
   resolved into figures that don't overlap. Art is cut to the frame. A fill too complex to resolve or cut is written
-  as it is, filled even-odd. A fill of more than 16,381 points is written as several polygons, and a single outline of
-  more than 16,379 points keeps that many points, evenly spaced. Each of these adds a warning.
+  as it is, filled even-odd. A fill of more than 8,189 points is written as several polygons, and a single outline of
+  more than 8,187 points keeps that many points, evenly spaced. Each of these adds a warning.
 - Strokes are their filled outlines, with their caps, joins, miter limit and dashes; a stroke thinner than a device unit
   is written one unit wide.
 - Images are `DirectBitsRect` pixel maps of 24-bit color in tiles of at most 1,024 pixels on a side, each row packed

@@ -22,8 +22,8 @@ pub(crate) fn write(ops: Vec<scene::Op>, region: Rect, kind: Kind, title: &str, 
             let out = crate::pict::write(&ops, region);
             note(out.translucent_images, "PICT has no transparency: images are written over white");
             note(out.turned_images, "PICT turns images only by quarter turns: other turns and skews are written upright, filling their bounds");
-            note(out.split_fills, "fills with more than 16,381 points are written as several polygons, which may fill their holes");
-            note(out.thinned_fills, "outlines with more than 16,379 points are written with fewer points");
+            note(out.split_fills, "fills with more than 8,189 points are written as several polygons, which may fill their holes");
+            note(out.thinned_fills, "outlines with more than 8,187 points are written with fewer points");
             note(out.unresolved_fills, "non-zero fills too complex to resolve are written even-odd, which may leave overlaps unfilled");
             note(out.uncut_fills, "fills too complex to cut to the artboard that reach far outside it may be written distorted");
             Ok(out.bytes)

@@ -322,6 +322,31 @@ fn pict_polygon_sizes_fit_a_signed_word() {
 }
 
 #[test]
+fn pict_coarse_flattening_keeps_small_curved_figures() {
+    // Even four points per lens, plus closing points and bridges, exceed one polygon.
+    // At the coarsest flatness both curves become lines between the same two endpoints.
+    let lenses: Vec<BezPath> = (0..2200)
+        .map(|i| {
+            let (x, y) = (f64::from(i % 50) * 1.5 + 1.0, f64::from(i / 50) * 1.5 + 1.0);
+            let mut bp = BezPath::new();
+            bp.move_to((x, y));
+            bp.quad_to((x + 0.5, y - 0.5), (x + 1.0, y));
+            bp.quad_to((x + 0.5, y + 0.5), (x, y));
+            bp.close_path();
+            bp
+        })
+        .collect();
+    let out = pict(&doc_with(100.0, 100.0, vec![compound(&lenses, FillRule::EvenOdd)]));
+    let pic = read(&out);
+    for i in [0, lenses.len() / 2, lenses.len() - 1] {
+        let p = lenses[i].bounding_box().center();
+        assert!(painted(&pic, (p.x, p.y)), "lens {i} was lost");
+    }
+    assert!(fills(&pic).len() > 1);
+    assert!(out.warnings.iter().any(|w| w.contains("several polygons")), "{:?}", out.warnings);
+}
+
+#[test]
 fn a_fill_past_one_polygon_is_split_or_thinned() {
     // 3,000 separate squares: more points than one polygon holds.
     let squares: Vec<BezPath> = (0..3000)
