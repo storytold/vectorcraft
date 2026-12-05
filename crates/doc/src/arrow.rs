@@ -6,16 +6,53 @@
 //! the inset; with [`ArrowAlign::Extend`] the path keeps its length and the tip sits the inset
 //! past the end point. Heads added after the first ten are drawn in local units ([`local`]), as are
 //! custom heads, whose stroke ends at their own stop or else halfway along their length
-//! ([`vectorcraft_doc::CustomArrowhead::stop`]).
+//! ([`crate::CustomArrowhead::stop`]).
 
 use std::borrow::Cow;
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen, PathSeg, Point, Shape, Vec2};
-use vectorcraft_doc::{ArrowAlign, Arrowhead, StrokeLayer};
+use vectorcraft_geom::bez::{segments, subpaths, tangent, unit};
 
-use super::{ARCLEN_ACCURACY, StrokePieces, cap_extent, push_seg, segments, subpaths, tangent, unit};
+use crate::{ArrowAlign, Arrowhead, LineCap, StrokeLayer};
+
+const ARCLEN_ACCURACY: f64 = 1e-6;
+
+/// The geometry one stroke paints, in the coordinate space of its path.
+#[derive(Clone, Debug)]
+pub struct StrokePieces<'a> {
+    /// The centre line to stroke: the path with its ends trimmed under the arrowheads (borrowed
+    /// when nothing is trimmed). Empty when the heads cover the whole path.
+    pub line: Cow<'a, BezPath>,
+    /// The arrowheads, start first. Closed ends get none.
+    pub heads: Vec<Arrow>,
+}
+
+/// The centre line and arrowheads of stroke `st` along `bp`.
+pub fn stroke_pieces<'a>(bp: &'a BezPath, st: &StrokeLayer) -> StrokePieces<'a> {
+    if st.start_arrow.is_none() && st.end_arrow.is_none() {
+        return StrokePieces { line: Cow::Borrowed(bp), heads: vec![] };
+    }
+    pieces(bp, st)
+}
+
+/// How far a cap reaches past the end of a stroke of `width`.
+pub fn cap_extent(cap: LineCap, width: f64) -> f64 {
+    match cap {
+        LineCap::Butt => 0.0,
+        LineCap::Round | LineCap::Square => width / 2.0,
+    }
+}
+
+/// Append `seg` to `out` (which must already have a current point at its start).
+pub fn push_seg(out: &mut BezPath, seg: &PathSeg) {
+    match seg {
+        PathSeg::Line(l) => out.line_to(l.p1),
+        PathSeg::Quad(q) => out.quad_to(q.p1, q.p2),
+        PathSeg::Cubic(c) => out.curve_to(c.p1, c.p2, c.p3),
+    }
+}
 
 /// One arrowhead.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,8 +67,8 @@ pub struct Arrow {
     pub inset: f64,
 }
 
-/// [`super::stroke_pieces`] for a stroke with at least one arrowhead.
-pub(super) fn pieces<'a>(bp: &'a BezPath, st: &StrokeLayer) -> StrokePieces<'a> {
+/// [`stroke_pieces`] for a stroke with at least one arrowhead.
+fn pieces<'a>(bp: &'a BezPath, st: &StrokeLayer) -> StrokePieces<'a> {
     let subs = subpaths(bp);
     let els = bp.elements();
     // Heads go on the start of the first subpath and the end of the last one, when open.
@@ -182,10 +219,10 @@ fn bar(hw: f64) -> f64 {
 /// Where the notch of the (open) arrow sits, as a fraction of the length.
 const NOTCH: f64 = 0.7;
 
-/// How far [`super::stroke_pieces`] trims the line under each end's head: the head's inset from
+/// How far [`stroke_pieces`] trims the line under each end's head: the head's inset from
 /// the tip, along the path. Both are 0 without a head at that end, and in [`ArrowAlign::Extend`],
 /// where the stroke keeps its full length.
-pub(super) fn trims(st: &StrokeLayer) -> (f64, f64) {
+pub fn trims(st: &StrokeLayer) -> (f64, f64) {
     if st.arrow_align != ArrowAlign::Tip {
         return (0.0, 0.0);
     }

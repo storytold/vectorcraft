@@ -9159,14 +9159,20 @@ The Profile list holds the built-in variable-width profiles (`uniform`, `lens`, 
 right]`) and `current`, the selected stroke's profile (`"custom"` when it isn't listed).
 `stroke.widthProfile.add {name?}` saves the selected stroke's variable width (default name "Width Profile N"),
 `stroke.widthProfile.delete {name?}` removes a saved one (default: the selected stroke's; built-ins can't be deleted)
-and `stroke.widthProfile.reset` removes every saved one. `stroke.set {profile}` takes a built-in id or a saved name.
+and `stroke.widthProfile.reset` removes every saved one and puts the built-ins back in their first order.
+`stroke.widthProfile.move {name, to}` moves a built-in or saved profile, named by its id or label, to place `to` among
+the rows after Uniform (0 is right after Uniform); Uniform stays first, and a `to` past the last row is refused. The
+order is kept with the preferences, and a profile saved later goes to the end of the list. `stroke.set {profile}`
+takes a built-in id or a saved name.
 In the app, the footer of the Profile drop-down (in the Stroke panel, the Control bar and the Properties panel) runs
 the same three commands: Add to Profiles asks for a name first, Delete Profile removes the selected stroke's saved
-profile, and Reset Profiles asks for confirmation. Right-clicking a saved profile's row offers Delete Profile for it.
+profile, and Reset Profiles asks for confirmation. Right-clicking a saved profile's row offers Delete Profile for it,
+and dragging any row but Uniform's moves it.
 
 ```json
 {"name":"run_command","arguments":{"command":"stroke.widthProfile.add","params":{"name":"Ribbon"}}}
 {"name":"run_command","arguments":{"command":"stroke.set","params":{"ids":[9],"profile":"Ribbon"}}}
+{"name":"run_command","arguments":{"command":"stroke.widthProfile.move","params":{"name":"Ribbon","to":0}}}
 ```
 
 ## Arrowheads

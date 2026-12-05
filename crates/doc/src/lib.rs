@@ -7,6 +7,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod appearance;
+pub mod arrow;
 pub mod assets;
 pub mod blend;
 pub mod cancel;

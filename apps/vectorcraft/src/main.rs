@@ -439,6 +439,17 @@ fn desktop_shell_info(detected: Backend, forced_to_x11: bool) -> ShellInfo {
     ShellInfo::current().backend(backend)
 }
 
+/// The UI runtime's install spec for the main window: the app's id, and every `http`, `https` or `mailto` link the
+/// app asks to open (Help menu, About, credits, the updater, an object's URL) handed to `open_link`, which is
+/// [`host_services::open_link`] in the app.
+fn main_window_spec(
+    shell_info: ShellInfo,
+    windows: Arc<dyn craft::window::system::WindowSystem>,
+    open_link: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+) -> InstallSpec {
+    InstallSpec::new(shell_info, windows).app_id(vectorcraft_ui_egui::os_window::app_id()).open_links(open_link)
+}
+
 /// The nightly channel this build is, as a string for the log.
 fn channel_name() -> &'static str {
     match build_flavor::COMPILED {
@@ -885,8 +896,7 @@ fn main() -> std::process::ExitCode {
                 if let Some(window) = &winit_window {
                     restore_main_window(window, &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
-                let spec = InstallSpec::new(shell_info, Arc::new(SystemWindows))
-                    .app_id(vectorcraft_ui_egui::os_window::app_id())
+                let spec = main_window_spec(shell_info, Arc::new(SystemWindows), host_services::open_link)
                     .placement(Arc::new(Mutex::new(placement)))
                     .frame(decision);
                 let spec = match start_pen(&winit_window) {
