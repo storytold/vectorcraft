@@ -596,7 +596,9 @@ pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static 
         open ^= out.link;
     }
     Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| show(app, ui));
-    ui.data_mut(|d| d.insert_temp(open_id, open));
+    if !ui.ctx().will_discard() {
+        ui.data_mut(|d| d.insert_temp(open_id, open));
+    }
 }
 
 /// The Stroke panel: the weight, the stroke editor (cap, corner, align, dashes), arrowheads, scale, align and the
