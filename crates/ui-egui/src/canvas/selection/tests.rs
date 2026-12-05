@@ -1366,6 +1366,16 @@ fn a_drag_of_the_selection_moves_the_anchor_marks_mesh_without_tessellating_it()
 // squares would round to other pixels than the moved mesh's.
 #[test]
 fn a_whole_pixel_move_keeps_the_mesh_only_when_the_screen_positions_move_by_whole_pixels() {
+    let by = Vec2::new(1.0, 0.0);
+    let options = PathOptionsSettings::default();
+    assert!(kept_at_one_pixel_per_point().translate(by, [Point::new(255.5, 10.0)], &options), "a point whose screen position moves one whole pixel");
+    let mut off = kept_at_one_pixel_per_point();
+    assert!(!off.translate(by, [Point::new(255.5, 10.0), Point::new(255.999_991, 10.0)], &options), "a point that moves 1.0000153 pixels");
+    assert_eq!(off.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+}
+
+/// A kept mesh of no marks at one physical pixel per point, with the document's coordinates on screen unchanged.
+fn kept_at_one_pixel_per_point() -> KeptMesh {
     let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0));
     let look = MarkLook {
         line: Color32::BLACK,
@@ -1378,7 +1388,7 @@ fn a_whole_pixel_move_keeps_the_mesh_only_when_the_screen_positions_move_by_whol
         thick: 3.0,
         reach: 20.0,
     };
-    let kept = || KeptMesh {
+    KeptMesh {
         key: MeshKey {
             marks: 0,
             view: CanvasView::new(screen, Point::new(500.0, 500.0), 1.0),
@@ -1390,10 +1400,44 @@ fn a_whole_pixel_move_keeps_the_mesh_only_when_the_screen_positions_move_by_whol
         },
         mesh: Arc::new(egui::Mesh::default()),
         moved: [0.0; 2],
-    };
+    }
+}
+
+// A point whose `f32` screen position moves by exactly one pixel can still put a square's edge on other pixels: an
+// anchor at x = 252.99998 moves to 253.99998, but its 5 pt square's right edge goes from 255.49998 to 256.5, which
+// round to 255 and 257, so the moved mesh's edge at 256 is not the one a new tessellation draws. A 6 pt square there
+// has edges that round one pixel on, but its `f32` width grows from 6 to 6.0000153, and the tessellator compares the
+// width with its thresholds for drawing a square as a line or a stroke as a fill.
+#[test]
+fn a_whole_pixel_move_keeps_the_mesh_only_when_every_square_edge_rounds_by_those_pixels() {
     let by = Vec2::new(1.0, 0.0);
-    assert!(kept().translate(by, [Point::new(255.5, 10.0)]), "a point whose screen position moves one whole pixel");
-    let mut off = kept();
-    assert!(!off.translate(by, [Point::new(255.5, 10.0), Point::new(255.999_991, 10.0)]), "a point that moves 1.0000153 pixels");
-    assert_eq!(off.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+    let options = PathOptionsSettings::default();
+    // The `f32` just under 253: 252.99998474121094.
+    let center = f64::from(253.0_f32 - 2.0_f32.powi(-16));
+    let mut kept = kept_at_one_pixel_per_point();
+    assert!(!kept.translate(by, [Point::new(center, 10.0)], &options), "a right edge that rounds two pixels on");
+    assert_eq!(kept.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+    assert!(kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "edges on whole pixels");
+    // Near the origin a move is whole within the rounding noise: an anchor at x = 2.9999998 (the `f32` just under 3)
+    // moved to 4 keeps its square's width, but the left edge goes from 0.4999998 to 1.5, which round to 0 and 2.
+    let near = f64::from(3.0_f32 - 2.0_f32.powi(-22));
+    let step = Vec2::new(4.0 - near, 0.0);
+    assert!(!kept_at_one_pixel_per_point().translate(step, [Point::new(near, 10.0)], &options), "a left edge that rounds two pixels on");
+    // Anchors and handle ends 6 pt across.
+    let mut six = kept_at_one_pixel_per_point();
+    six.key.look.anchor = 6.0;
+    assert!(!six.translate(by, [Point::new(center, 10.0)], &options), "a square whose width changes");
+}
+
+// The tessellator draws a filled square no wider than twice its feathering as a line and rounds it another way, so a
+// square that small is tessellated again after any move.
+#[test]
+#[allow(clippy::field_reassign_with_default)] // `PathOptionsSettings` is non-exhaustive: no struct literal outside its crate
+fn a_move_tessellates_the_marks_again_when_a_square_is_drawn_as_a_line() {
+    let by = Vec2::new(1.0, 0.0);
+    let mut options = PathOptionsSettings::default();
+    options.anchor_size = Some(2.0);
+    assert!(!kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "a 2 pt anchor at 1 pixel per point");
+    options.anchor_size = Some(3.0);
+    assert!(kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "a 3 pt anchor");
 }

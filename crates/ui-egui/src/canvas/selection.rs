@@ -699,12 +699,15 @@ const PIXEL_SLACK: f64 = 1e-6;
 
 impl KeptMesh {
     /// Moves the mesh by `by` in the document when tessellating the moved marks would give the same mesh moved, and
-    /// returns whether it did. `points` are the marks' anchors and direction handles before the move ([`knot_points`]).
-    /// The mesh moves when the marks' whole move since they were tessellated is a whole number of physical pixels on
-    /// screen, and when every point's `f32` screen position moves by this move's whole pixels too, so the tessellator's
-    /// rounding to pixels lands the same. It also needs every point inside the canvas before and after the move, so the
-    /// marks are drawn near and inside the clip on both sides and no anchor, handle or outline is left out or culled.
-    fn translate(&mut self, by: Vec2, points: impl IntoIterator<Item = Point>) -> bool {
+    /// returns whether it did. `points` are the marks' anchors and direction handles before the move ([`knot_points`]),
+    /// and `options` the Path Options they are drawn with. The mesh moves when the marks' whole move since they were
+    /// tessellated is a whole number of physical pixels on screen, and when every point's `f32` screen position moves
+    /// by this move's whole pixels too. Every square [`mark_shapes`] could draw at a point, at the anchor side and at
+    /// the handle side, must keep its `f32` size and have each edge round to pixels as the tessellator rounds it, moved
+    /// by the same whole pixels; a square thin enough for the tessellator to draw as a line is tessellated again. It
+    /// also needs every point inside the canvas before and after the move, so the marks are drawn near and inside the
+    /// clip on both sides and no anchor, handle or outline is left out or culled.
+    fn translate(&mut self, by: Vec2, points: impl IntoIterator<Item = Point>, options: &PathOptionsSettings) -> bool {
         let key = &self.key;
         let ppp = f64::from(key.pixels_per_point);
         let view = key.view.affine();
@@ -722,10 +725,31 @@ impl KeptMesh {
             egui::pos2(s.x as f32, s.y as f32)
         };
         let whole = |from: f32, to: f32, px: f64| ((f64::from(to) - f64::from(from)) * ppp - px).abs() <= PIXEL_SLACK;
+        // The tessellator's `f32` rounding of an edge to pixels (`GuiRounding::round_to_pixels`), in whole pixels.
+        let ppp_f32 = key.pixels_per_point;
+        let snapped = |edge: f32| f64::from((edge * ppp_f32).round());
+        let lands = |from: f32, to: f32, px: f64| snapped(to) - snapped(from) == px;
+        let sides = mark_sides(options, &key.look);
+        // Below this side the tessellator draws a filled square as a line, which it rounds other ways.
+        let feathering = if key.options.feathering { key.options.feathering_size_in_pixels / ppp_f32 } else { 0.0 };
+        if sides.iter().any(|side| *side <= 2.0 * feathering) {
+            return false;
+        }
         for p in points {
             let (from, to) = (screen(p), screen(p + by));
             if !(area.contains(from) && area.contains(to) && whole(from.x, to.x, pixels[0]) && whole(from.y, to.y, pixels[1])) {
                 return false;
+            }
+            for side in sides {
+                let (a, b) = (Rect::from_center_size(from, egui::Vec2::splat(side)), Rect::from_center_size(to, egui::Vec2::splat(side)));
+                if a.size() != b.size()
+                    || !(lands(a.min.x, b.min.x, pixels[0])
+                        && lands(a.max.x, b.max.x, pixels[0])
+                        && lands(a.min.y, b.min.y, pixels[1])
+                        && lands(a.max.y, b.max.y, pixels[1]))
+                {
+                    return false;
+                }
             }
         }
         let offset = vec2((pixels[0] / ppp) as f32, (pixels[1] / ppp) as f32);
@@ -921,14 +945,20 @@ enum MarkFill {
     Path,
 }
 
+/// The side of an anchor's mark, then of a direction handle's end, under `options`.
+fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
+    let anchor = options.anchor_size.unwrap_or(look.anchor);
+    let handle = if options.handles == HandleStyle::Large { look.large } else { look.anchor };
+    [anchor, handle]
+}
+
 /// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order: every outline, the
 /// selected segment, then the anchors and handles near `rect`, then the handles of the other paths' selected anchors.
 fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect: Rect, look: &MarkLook) {
     let options = set.options;
     let option_color = options.color.map(|[r, g, b]| Color32::from(Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0)));
     let path_color = |path: &EditPath| path.color.map(Color32::from);
-    let anchor_side = options.anchor_size.unwrap_or(look.anchor);
-    let handle_side = if options.handles == HandleStyle::Large { look.large } else { look.anchor };
+    let [anchor_side, handle_side] = mark_sides(options, look);
     let circles = set.shown == AnchorsShown::Curvature;
     let line = |out: &mut Vec<Shape>, points: Vec<egui::Pos2>, closed: bool, segment: bool, color: Option<Color32>| {
         let named = if segment { look.thick } else { look.medium };
@@ -1268,7 +1298,7 @@ impl SelectionMarks {
     /// ([`KeptMesh::translate`]); otherwise the next paint tessellates the marks again.
     fn translate(&mut self, by: Vec2) {
         let mesh = self.mesh.get_mut();
-        if mesh.as_mut().is_some_and(|kept| !kept.translate(by, knot_points(&self.anchors))) {
+        if mesh.as_mut().is_some_and(|kept| !kept.translate(by, knot_points(&self.anchors), &self.anchors.options)) {
             *mesh = None;
         }
         let shift = vectorcraft_geom::Affine::translate(by);
