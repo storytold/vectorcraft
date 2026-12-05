@@ -7435,6 +7435,14 @@ fn artboard_shadow_preference_changes_only_normal_preview() {
     assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::Line);
     assert_eq!(export(&mut app), before_export, "the same artwork exports with shadows off");
 
+    app.run("view.proofColors", json!({"on": true})).unwrap();
+    assert!(vectorcraft_render::proof::active_proof().is_some());
+    assert!(!vectorcraft_render::proof::overprint_preview_on());
+    assert_eq!(paint(&mut app).0, 2, "Proof Colors keeps both shadows with the preference off");
+    assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::DropShadow);
+    app.run("view.proofColors", json!({"on": false})).unwrap();
+    assert_eq!(paint(&mut app), (0, 2, true), "turning Proof Colors off restores normal Preview");
+
     app.run("view.outline", json!({})).unwrap();
     assert_eq!(paint(&mut app).0, 0);
     assert_eq!(super::artboards::border(&app, true), craft::ui::canvas::PageBorder::Line);

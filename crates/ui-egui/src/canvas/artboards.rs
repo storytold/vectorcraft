@@ -67,7 +67,11 @@ pub(super) fn border(app: &VectorcraftApp, outline: bool) -> PageBorder {
         PageBorder::Line
     } else if vectorcraft_render::proof::overprint_preview_on() {
         PageBorder::None
-    } else if !app.session.prefs.show_artboard_shadows && !app.ui.view.pixel_preview && !app.ui.view.trim_view {
+    } else if !app.session.prefs.show_artboard_shadows
+        && !app.ui.view.pixel_preview
+        && !app.ui.view.trim_view
+        && vectorcraft_render::proof::active_proof().is_none()
+    {
         PageBorder::Line
     } else {
         PageBorder::DropShadow
