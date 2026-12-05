@@ -4,18 +4,14 @@
 //! Such a tool posts each byte of the font's 8-bit encoding as a `WM_CHAR` holding U+F000 plus the
 //! byte, Windows' convention for symbol fonts. Those are Private Use Area characters, which
 //! egui-winit drops as unprintable (`is_printable_char`), so the Type tool gets nothing (the tool's
-//! Backspace presses, which it sends to rewrite a syllable, still arrive). [`message`] notes the
-//! characters in order with the other characters and key presses the window gets (it is fed by
-//! `windows_alt_codes::msg_hook`, which already reads each `MSG`), and [`raw_input_hook`] hands
-//! them to the frame unchanged, each in its place among the frame's text and key events. A symbol
+//! Backspace presses, which it sends to rewrite a syllable, still arrive). [`SymbolChars`] keeps
+//! each window's characters and key presses in order and adds the symbol characters to its frame,
+//! each in its place among the frame's text and key events. A symbol
 //! font maps exactly these code points (its Windows cmap is (3,0) at U+F020..=U+F0FF), so they draw
 //! as typed; turning them into the bytes' Latin-1 characters instead would make byte 0xAD
 //! (SR-Tamil's ஷ) a soft hyphen, which the text engine never draws, and bytes 0x80..=0x9F control
 //! characters.
 
-#![cfg_attr(not(windows), allow(dead_code))]
-
-use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use egui::Event;
@@ -30,11 +26,6 @@ const VK_PACKET: usize = 0xE7;
 const SYMBOL_FIRST: u32 = 0xF020;
 const SYMBOL_LAST: u32 = 0xF0FF;
 
-thread_local! {
-    /// The UI thread's sequence: [`message`] and [`raw_input_hook`] both run on it.
-    static TYPED: RefCell<SymbolChars> = RefCell::new(SymbolChars::default());
-}
-
 /// A keyboard message that becomes an egui event, in the order the window got it.
 #[derive(Debug, PartialEq)]
 enum Typed {
@@ -47,7 +38,7 @@ enum Typed {
 }
 
 #[derive(Default)]
-struct SymbolChars {
+pub(super) struct SymbolChars {
     typed: VecDeque<Typed>,
     /// A high surrogate waiting for its low half.
     high: Option<u16>,
@@ -85,7 +76,7 @@ fn symbols_before(typed: &mut VecDeque<Typed>, is_match: impl Fn(&Typed) -> bool
 
 impl SymbolChars {
     /// Note a keyboard message `message` with `wparam` (the virtual-key code, or a UTF-16 unit).
-    fn message(&mut self, message: u32, wparam: usize) {
+    pub(super) fn message(&mut self, message: u32, wparam: usize) {
         match message {
             WM_KEYDOWN | WM_SYSKEYDOWN if wparam != VK_PACKET => self.typed.push_back(Typed::Key),
             WM_CHAR => {
@@ -109,7 +100,7 @@ impl SymbolChars {
 
     /// Hand the frame `events` the symbol-font characters typed since the last frame, as typed
     /// text, each before the text or key press that followed it.
-    fn drain(&mut self, events: &mut Vec<Event>) {
+    pub(super) fn drain(&mut self, events: &mut Vec<Event>) {
         let mut typed = std::mem::take(&mut self.typed);
         if !typed.iter().any(|t| matches!(t, Typed::Symbol(_))) {
             return;
@@ -161,25 +152,6 @@ impl SymbolChars {
         }
         *events = out;
     }
-}
-
-/// Note a keyboard message of the UI thread's queue. `windows_alt_codes::msg_hook` calls this for
-/// each message winit's message hook gets.
-pub fn message(message: u32, wparam: usize) {
-    TYPED.with(|t| {
-        if let Ok(mut t) = t.try_borrow_mut() {
-            t.message(message, wparam);
-        }
-    });
-}
-
-/// Before egui reads the main window's frame: the symbol-font characters typed, as text.
-pub fn raw_input_hook(raw: &mut egui::RawInput) {
-    TYPED.with(|t| {
-        if let Ok(mut t) = t.try_borrow_mut() {
-            t.drain(&mut raw.events);
-        }
-    });
 }
 
 #[cfg(test)]
