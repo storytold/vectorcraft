@@ -3503,7 +3503,11 @@ through `$`:
   When the format is selected by a `.vctemplate` path, `saveAs` writes a template copy and leaves the document's
   file and saved state unchanged.
   `Document.exportFile(file, exportType, options?)` runs `document.export` and leaves the document's file as it is.
-  `app.open(file, documentColorSpace?, options?)` runs `document.open` and gives the new `Document`
+  Each method sends command warnings to the Script Console with its name as the prefix: `Document.saveAs: `,
+  `Document.exportFile: ` or `app.open: `. Without options, `saveAs` selects the format from the supplied name before following a link.
+  `app.open(file, documentColorSpace?, options?)` runs `document.open` and gives the new `Document`; a file
+  larger than 128 MiB, the most a script command reads, throws before it is read: above 256 MiB the error is
+  `Script document exceeds 256 MiB`, and otherwise it ends `file exceeds 128 MiB`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Document/, https://ai-scripting.docsforadobe.dev/jsobjref/Application/).
   `file` is a `File`. `new IllustratorSaveOptions()`, `new EPSSaveOptions()` and `new PDFSaveOptions()` pick the
   format (https://ai-scripting.docsforadobe.dev/jsobjref/IllustratorSaveOptions/,
@@ -3555,7 +3559,9 @@ through `$`:
   path whose real file name is not valid UTF-8 throws `Script file path is not valid UTF-8` before anything is written
   or opened.
   VectorCraft's own rules: each path is checked as a `File` opened for reading or writing is checked, before the
-  command runs. A path outside the script's folders throws `Script file access denied`, also when it is an open
+  command runs. A resolved path that is not valid UTF-8 throws before the command runs. `app.open` keeps the
+  supplied name for format detection, so a `.vctemplate` link to a native document opens an untitled copy.
+  A path outside the script's folders throws `Script file access denied`, also when it is an open
   document's file, a link that leads outside them, or the settings folder; a read-only file throws `Script file is
   read-only`; a file a `File` object holds open for writing throws `Script file is open for writing` on `saveAs`
   and `exportFile`, and `Script file access denied` when a command would write it besides the file named; and the
@@ -3567,8 +3573,9 @@ through `$`:
   visible art. An SVG with `embedRasterImages` false also writes the document's embedded images beside it, and a
   DXF of a drawing with placed raster images writes each image it exports beside it as a PNG file, or a JPEG
   file with `rasterFormat` `AutoCADRasterFormat.JPEG`; those files must travel with the DXF. When the script's
-  folders refuse one of those files, or one is a folder or an existing read-only file, none of them is written; a
-  write that fails once the
+  folders refuse one of those files, or one is a folder or an existing read-only file, or a destination-collision
+  check fails, none of them is written. Destinations that resolve to the same file are refused, including two names
+  in one folder that differ only in letter case. A write that fails once the
   first file is in place leaves the files written before it. A listed option that is not mapped is accepted at its help page's default, and any other value throws
   an error that says it is not available yet, as does `ExportType.FLASH`. A property the help
   pages do not list throws an error that names it (`PDFFileOptions` also accepts its read-only `typename` and
@@ -3603,7 +3610,7 @@ through `$`:
   `SaveOptions.PROMPTTOSAVECHANGES`, the default, throws an error and leaves the document open, since a script cannot
   show the prompt. A bad value throws an error before anything is written. The warnings of the save or export that
   `saveAs`, `exportFile`, `app.open` and `close` run go to the console, each after the method's name
-  (`saveAs: …`).
+  (`Document.saveAs: …`, `Document.exportFile: …`, `app.open: …`, `Document.close: …`).
 - `Document.exportForScreens(exportFolder, exportFormat, options?, itemToExport?, fileNamePrefix?)` runs
   `document.exportForScreens` with one format row into `exportFolder`, a `Folder` (or a `File`, read as the folder at
   its path) (https://www.indesignjs.de/indesignapi/illustrator/Document.html). `exportFormat` is an
@@ -3647,7 +3654,7 @@ through `$`:
   another class throws. `null` in place of the options, `itemToExport` or `fileNamePrefix` throws a TypeError. A bad option value throws an error before anything is written. Each export checks the scale of
   each of its items before it writes, and an item too large to draw throws after the files before it are written. A
   size gives each region its own scale, so a size that only a later export's items make out of range throws after the
-  earlier exports' files are written. The warnings of each export go to the console after `exportForScreens: `.
+  earlier exports' files are written. The warnings of each export go to the console after `Document.exportForScreens: `.
 - `Document.placedItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItems/) lists the document's linked
   images and `Document.rasterItems` (https://ai-scripting.docsforadobe.dev/jsobjref/RasterItems/) its embedded ones,
   topmost first as `pageItems` lists them, each with `length`, `[i]`, `index(key)`, `getByName(name)` and `removeAll()`. `placedItems.add()`
@@ -3738,9 +3745,10 @@ through `$`:
   its help page's default until it is assigned, and a `PrintOptions` holds its option objects by reference, so a change
   made after the assignment is printed. `print` maps `printPreset` (a print preset's name) and `flattenerPreset`;
   `copies` (1 to 999), `collate`, `reversePages`, `designation`, `printAllArtboards`, `artboardRange`,
-  `printAsBitmap` and `file` of the job; `colorProfileMode` (`SOURCEPROFILE` and `CUSTOMPROFILE`), `intent` and
-  `name` (an RGB or CMYK profile) of color management; `colorSeparationMode` (`COMPOSITE` and
-  `HOSTBASEDSEPARATION`), `convertSpotColors` and `overPrintBlack`; `emulsion`, `fitToPage`, `horizontalScale` and
+  `printAsBitmap`, `bitmapResolution` (`advanced.bitmapResolution`: 0 for the document's raster effects resolution,
+  or 1 to 9600 ppi; `print` throws for a value between 0 and 1) and `file` of the job; `colorProfileMode`
+  (`SOURCEPROFILE` and `CUSTOMPROFILE`), `intent` and `name` (an RGB or CMYK profile) of color management;
+  `colorSeparationMode` (`COMPOSITE` and `HOSTBASEDSEPARATION`), `convertSpotColors` and `overPrintBlack`; `emulsion`, `fitToPage`, `horizontalScale` and
   `verticalScale` (1 to 1000), `orientation`, `position` and `tiling`; `overprint` of the flattener; `colorBars`,
   `pageInfoMarks`, `registrationMarks`, `trimMarks`, `pageMarksType` and `trimMarksWeight`; `name`, `width`,
   `height` and `transverse` of the paper; and `negativePrinting` and `postScriptLevel` (`PSLEVEL2` and `PSLEVEL3`).
@@ -3749,9 +3757,11 @@ through `$`:
   `PrintPosition`, `PrintTiling`, `PrintArtworkDesignation`, `PrintingBounds`, `PrintFontDownloadMode`,
   `FontSubstitutionPolicy`, `PageMarksTypes`, `PostScriptImageCompressionType` and `PrinterPostScriptLevelEnum` hold
   strings such as `"PrintTiling.TILEFULLPAGES"`. VectorCraft's own rules: `print` writes the file `jobOptions.file`
-  names, checked as `saveAs` checks its file: PostScript when the name ends with `.ps` or `postScriptLevel` is
+  names. `jobOptions.file` keeps the assigned File object and uses its current path when printing.
+  The file is checked as `saveAs` checks its file: PostScript when the name ends with `.ps` (any case, including `.ps` alone) or `postScriptLevel` is
   assigned, a print-ready PDF otherwise, also when that name is a link to a file with another extension, and
-  `printerName` does not apply. Without a file, `print` prints to the
+  `printerName` does not apply. The PostScript is level 2 when `postScriptLevel` is not assigned, the default it
+  reads as. Without a file, `print` prints to the
   printer `printerName` names, or to the system's default printer when it is `""` or not assigned
   (https://ai-scripting.docsforadobe.dev/jsobjref/PrintOptions/). The name must be exactly the name of a printer the
   app listed for the run, or `print` throws `PrintOptions.printerName names no installed printer`; with no default
@@ -3780,19 +3790,24 @@ through `$`:
   is never read as a path, a URL or a command. `fitToPage` set to true wins over the scale factors and the tiling
   mode. With `printAllArtboards` false, `artboardRange` picks the artboards, and without a range every artboard
   prints. With `printAllArtboards` not assigned, an assigned `artboardRange` replaces the range of the settings
-  `print` starts from, which prints when those settings print a range. `print` starts from the preset's settings
+  `print` starts from, which prints when those settings print a range. An assigned empty or whitespace-only range
+  prints every artboard. `print` starts from the preset's settings
   when `printPreset` is assigned, otherwise from the document's saved settings. When those settings ignore the
   artboards, an assigned `printArea` prints the artboards an assigned `artboardRange` names, or each artboard without
   a range. With one of `horizontalScale` and `verticalScale` assigned, the other keeps its value in the settings
-  `print` starts from. `print` throws before anything is written when an assigned `artboardRange` names an
+  `print` starts from. With no scale or tiling assigned, `fitToPage = false` clears a base fit mode and preserves
+  other base scaling modes. An assigned `position` places an untiled job even when the base settings hold a placed
+  Print Tiling origin; the saved settings keep that origin. `print` throws before anything is written when an assigned `artboardRange` names an
   artboard the document does not have, also with `printAllArtboards` true, when `printPreset` or `flattenerPreset`
   is not a preset's name (any case), when `colorManagementOptions.name` is not an RGB or CMYK profile's name (any
-  case) or `colorProfileMode` is assigned `CUSTOMPROFILE` without a `name`, when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
-  and `width` or `height` is assigned above 0. An assigned name that is empty or only spaces, or holds `/`, `\` or
+  case), when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
+  and `width` or `height` is assigned above 0. `CUSTOMPROFILE` requires an assigned profile name or a profile in
+  the base settings; otherwise `print` throws before writing. An assigned name that is empty or only spaces, or holds `/`, `\` or
   a control character (also at either end), throws too, and each checked name is sent without the spaces around it.
   `PPDName` takes only `""`. A listed option that is not mapped, or a value that is not mapped such as
   `PrintingBounds.ARTWORKBOUNDS`, `INRIPSEPARATION`, `PSLEVEL1` or a scale above 1000 with `fitToPage` not true,
-  throws an error that says it is not available yet. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
+  throws an error that says it is not available yet. Paper `width` and `height` take 0 (not assigned) or 72 to
+  14,400 pt. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
   out of range, a string longer than 4,096 bytes, an option object of the wrong class or from an earlier run, and a
   path given as a string all throw. A run makes at most 256 option objects. Each warning `file.print` gives goes to
   the Script Console as a line that starts with `Document.print: `. `vc.run` still cannot run `file.print` or
@@ -14433,16 +14448,23 @@ the placement then shows as placed by the tool, with a Reset button; dragging th
 ## Print advanced options
 
 The Print dialog's Advanced section and the printer profile are print settings too (`print.setup`, `print.preview`,
-`file.print`): `advanced: {printAsBitmap, overprints: preserve|discard|simulate, flattenerPreset}` and `color:
-{profile}`. In composite output, `preserve` writes overprinting fills and strokes with an overprinting graphics state
-(`/OP`, as PDF export does), `discard` makes overprinting fills and strokes knock out and `simulate` prints them
+`file.print`): `advanced: {printAsBitmap, bitmapResolution, overprints: preserve|discard|simulate, flattenerPreset}`
+and `color: {profile}`. In composite output, `preserve` writes overprinting fills and strokes with an overprinting
+graphics state (`/OP`, as PDF export does), `discard` makes overprinting fills and strokes knock out and `simulate` prints them
 as Overprint Preview shows them (darkened); either way the file has no overprint left. Separations always keep
 overprints. `flattenerPreset` (High Resolution, Medium Resolution, Low Resolution or a saved preset,
 `flattener.presets.list`) flattens transparency before printing, as Object → Flatten Transparency does; empty, a
 PDF keeps it live (PostScript, which has none, uses `file.print`'s `flattenerPreset`, else this one, else medium).
-`printAsBitmap` prints each composite page as one image of the art at the document's raster effects resolution,
-or at the highest resolution that fits when the image would be larger than 64 million pixels or longer than 32,768
-pixels a side.
+`printAsBitmap` prints each composite page as one image of the art at `bitmapResolution`, or at the highest
+resolution that fits when the image would be larger than 64 million pixels or longer than 32,768 pixels a side.
+The resolution is measured on paper: a page printed at 200%, or enlarged by Fit to Page, renders that many more
+pixels. `bitmapResolution` is VectorCraft's own range, 1 to 9600 ppi, and 0 (the default) prints at the document's raster
+effects resolution; any other value is an error. When a page prints below a `bitmapResolution` that was given, the
+reply's `warnings` (and `print.preview`'s) say at what resolution; a page with no art that draws prints no image
+and gets no warning (`print.preview` goes by the bounds of the art, without drawing it). Separations and pages that
+do not print as a bitmap leave it unused. Given in `file.print`'s `settings`, it applies to that job only;
+`print.setup` saves it with the document. (https://ai-scripting.docsforadobe.dev/jsobjref/PrintJobOptions/ lists a
+job's bitmap resolution with a minimum of 0 and does not say what 0 does.)
 `color.profile` names an RGB or CMYK profile: composite PDF colours are converted to it with `color.intent` (CMYK
 colours keep their numbers with `preserveNumbers`), so a CMYK profile writes device CMYK; separations separate with a
 CMYK one. Settings saved before these options load with their defaults.
