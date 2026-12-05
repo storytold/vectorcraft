@@ -16,6 +16,8 @@ pub(crate) mod export;
 mod open;
 mod read_only_save;
 pub(crate) mod save;
+#[cfg(not(target_arch = "wasm32"))]
+mod saved_contents;
 
 #[cfg(test)]
 mod tests_read_only_save;

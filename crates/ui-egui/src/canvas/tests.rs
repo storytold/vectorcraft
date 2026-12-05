@@ -6023,6 +6023,32 @@ fn the_pasteboard_fade_leaves_exports_unchanged() {
     assert_eq!(exports(&mut app), plain);
 }
 
+/// The fade's pieces around the artboard are painted as one mesh with no feathered edges. Each
+/// piece used to be filled on its own and faded out along the edges it shares with the next, so a
+/// lighter line ran from each artboard corner to the edges of the canvas (#10221).
+#[test]
+fn the_pasteboard_fade_is_one_mesh_with_no_seam_between_its_pieces() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("prefs.set", json!({"key": "fadeRegionOutsideArtboard", "value": true})).unwrap();
+    app.select_tool("artboard");
+    let ctx = crate::testing::ui_context();
+    let fade = Color32::from_black_alpha(102);
+    let drawn = shapes(&mut app, &ctx);
+    assert!(super::artboards::fades_outside_artboards(&app));
+    let meshes: Vec<_> = drawn
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == fade) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(meshes.len(), 1, "the fade is one mesh");
+    assert!(meshes[0].vertices.iter().all(|v| v.color == fade), "no vertex of the fade fades out (a feathered edge)");
+    // The pieces surround the artboard: more than one quad's two triangles.
+    assert!(meshes[0].indices.len() > 6, "{} indices", meshes[0].indices.len());
+}
+
 /// Finished worker renders are uploaded whenever they are not older than what is currently
 /// displayed on screen. During continuous edit streams (drag previews, held arrow nudges, or
 /// command bursts) where the document revision advances every frame, intermediate worker frames

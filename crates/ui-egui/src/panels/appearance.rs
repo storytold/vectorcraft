@@ -452,9 +452,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let copy = craft::ui::runtime::pointer::frame(ui.ctx()).mods.alt;
     let pass = RefCell::new(Pass::default());
     let footer = RefCell::new(None);
+    let shown_target = stroke::target_key(&stroke::edit_target(app, ui.ctx()));
     let shared: &VectorcraftApp = app;
     let cx = RowCx {
         app: shared,
+        shown_target,
         node: node.as_deref(),
         new_art: &new_art,
         mix,
@@ -751,6 +753,7 @@ struct Pass {
 /// What a row reads to build itself.
 struct RowCx<'a> {
     app: &'a VectorcraftApp,
+    shown_target: u64,
     node: Option<&'a Node>,
     new_art: &'a Appearance,
     mix: Option<&'a Mixed>,
@@ -860,10 +863,12 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
     }
     if let Some(st) = stroke_layer {
         let target = if new_art { WeightTarget::Shown } else { WeightTarget::Item(i) };
+        let field =
+            if new_art { row_weight(cx.app, Some(st.width), &cx.shown_target) } else { row_weight(cx.app, Some(st.width), &(cx.shown_target, i)) };
         let pass = cx.pass;
-        row = row.trailing_field(row_weight(cx.app, Some(st.width)), move |out| pass.borrow_mut().acts.push(Act::Weight(target, Box::new(out))));
+        row = row.trailing_field(field, move |out| pass.borrow_mut().acts.push(Act::Weight(target, Box::new(out))));
     } else {
-        row = row.trailing_space(row_weight(cx.app, None));
+        row = row.trailing_space(row_weight(cx.app, None, &()));
     }
     let painted = if new_art { Painted::NewArt { fill } } else { Painted::Item(i) };
     let pass = cx.pass;
@@ -894,8 +899,8 @@ fn paint_swatch(fill: bool, paint: &Paint) -> Swatch {
 /// The weight field of a stroke row, or the room it takes in a fill row: the Stroke panel's field as a small control,
 /// as the row's swatch is, without the presets list (a step still stops at each preset), so the row's label shows
 /// whole in the narrowest group.
-fn row_weight(app: &VectorcraftApp, weight: Option<f64>) -> NumberField<'static> {
-    stroke::steps_weight(app, weight).size(ControlSize::Sm)
+fn row_weight(app: &VectorcraftApp, weight: Option<f64>, target: &impl egui::AsIdSalt) -> NumberField<'static> {
+    stroke::steps_weight(app, weight, target).size(ControlSize::Sm)
 }
 
 /// A stroke row's notes after the weight: its brush and "Dashed".

@@ -9,6 +9,77 @@ use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, f
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
 use crate::{RenderOptions, Rendered, Renderer};
 
+/// Placed documents, symbol art and brushed strokes follow progressive bitmap readiness.
+/// Plain images and paths painted only with patterns keep their rasters when a bitmap is ready.
+#[test]
+fn reads_follow_progressive_placed_documents_in_content_and_art() {
+    use super::Reads;
+    use vectorcraft_doc::{ImageObject, LinkInfo, NodeKind, PlacedDocument};
+
+    let mut d = Document::new(100.0, 100.0);
+    let placed = Node::new(
+        d.alloc_id(),
+        NodeKind::PlacedDocument(Box::new(PlacedDocument {
+            link: LinkInfo::new("/art/card.vectorcraft"),
+            key: "placed".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 20.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        })),
+    );
+    assert!(Reads::of(&placed).placed_documents, "a placed document reads progressive bitmap readiness");
+
+    let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    assert!(Reads::of(&symbol).placed_documents, "a symbol instance reads progressive bitmap readiness");
+
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Stamp".into());
+    let brushed = Node::path(d.alloc_id(), shapes::line((0.0, 0.0).into(), (20.0, 20.0).into()), appearance);
+    assert!(Reads::of(&brushed).placed_documents, "a brushed stroke reads progressive bitmap readiness");
+
+    let image = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "image".into(),
+            width: 20,
+            height: 20,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    assert!(!Reads::of(&image).placed_documents, "a plain image does not read progressive bitmap readiness");
+
+    let patterned = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+        Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+    );
+    assert!(!Reads::of(&patterned).placed_documents, "a pattern-only path does not read progressive bitmap readiness");
+}
+
+/// Brush and symbol art can hold images drawn with the frame's image options, and brush art can
+/// show symbols.
+#[test]
+fn reads_follow_images_in_brush_and_symbol_art() {
+    use super::Reads;
+    use vectorcraft_doc::NodeKind;
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Stamp".into());
+    let brushed = Node::path(d.alloc_id(), shapes::line((0.0, 0.0).into(), (20.0, 20.0).into()), appearance);
+    assert!(Reads::of(&brushed).images, "a brushed stroke reads images");
+    assert!(Reads::of(&brushed).symbols, "a brushed stroke reads symbol art");
+
+    let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    assert!(Reads::of(&symbol).images, "a symbol instance reads images");
+}
+
 /// Rasterize and culling include the complete rendered image under lights from opposite sides.
 #[test]
 fn rendered_three_d_painted_bounds_hold_both_shadows() {
@@ -1887,6 +1958,710 @@ fn a_zoomed_drag_keeps_the_sampling_footprint_inside_the_valid_crop() {
     moved.node_mut(id).unwrap().transform(Affine::translate((dx / 64.0, 0.0)), false);
     let _ = r.render(&moved, 1600, 1000, view, &drag);
     assert_eq!(r.stats.previewed, 1, "the sampling footprint outside the valid crop filters the content again");
+}
+
+/// At 6400% a 200 × 150 pt rectangle with Torn Edges, which looks anywhere in the object, covers
+/// 12800 × 9600 px, past the pixel budget, so its raster holds the whole object at a lower
+/// resolution. The view shows its torn right edge. Pans by whole pixels with the same sampling
+/// grid draw that raster again, and a frame through the same view copies its pixels resampled to
+/// the view; a new fill, color mode or zoom, or a pan by part of a pixel, filters the content
+/// again.
+#[test]
+fn pans_draw_the_lower_resolution_raster_of_the_whole_object_again() {
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |zoom: f64, dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(zoom) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let first = r.render(&d, 1280, 800, view(64.0, 0.0), &opts);
+    assert!(first.pixels.as_chunks::<4>().0.iter().any(|pixel| *pixel != first.pixel(0, 0)), "the view shows the torn edge");
+    assert_eq!(r.pixel_fx.len(), 1);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+    let image = kept.image.clone();
+    let drawn = |r: &Renderer, image: &Arc<vello_cpu::Pixmap>| r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image));
+    for dx in [40.0, 80.0, -40.0] {
+        let pixels = r.render(&d, 1280, 800, view(64.0, dx), &opts).pixels;
+        assert!(drawn(&r, &image), "a pan of {dx} px draws the kept raster");
+        assert!(pixels == Renderer::new().render(&d, 1280, 800, view(64.0, dx), &opts).pixels, "a pan of {dx} px as a new renderer draws it");
+    }
+    let copy = |r: &Renderer| r.pixel_fx.values().next().and_then(|e| e.shown.as_ref()).map(|(_, copy, _)| copy.clone()).unwrap();
+    let before = copy(&r);
+    let _ = r.render(&d, 1280, 800, view(64.0, -40.0), &opts);
+    assert!(Arc::ptr_eq(&before, &copy(&r)), "a frame through the same view copies the resampled pixels");
+    for pan in [(39.9999999, 0.0), (0.0, 39.9999999), (40.0000001, 0.0), (0.0, 40.0000001)] {
+        let _ = r.render(&d, 1280, 800, view(64.0, 0.0), &opts);
+        let image = r.pixel_fx.values().next().unwrap().image.clone();
+        let shifted = Affine::translate(pan) * view(64.0, 0.0);
+        let pixels = r.render(&d, 1280, 800, shifted, &opts).pixels;
+        assert!(!drawn(&r, &image), "a nearly whole-pixel pan with a different raster origin or sampling grid filters the content again");
+        assert!(pixels == Renderer::new().render(&d, 1280, 800, shifted, &opts).pixels, "after a nearly whole-pixel pan");
+    }
+    let _ = r.render(&d, 1280, 800, view(64.0, 40.0), &opts);
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    let n = d.node_mut(id).unwrap();
+    let effects = std::mem::take(&mut n.appearance.effects);
+    n.appearance = Appearance::basic(Paint::solid(Color::rgb(0.1, 0.4, 0.9)), Paint::None, 0.0).into();
+    n.appearance.effects = effects;
+    let pixels = r.render(&d, 1280, 800, view(64.0, 40.0), &opts).pixels;
+    assert!(!drawn(&r, &image), "a new fill filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(64.0, 40.0), &opts).pixels, "with the new fill");
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let pixels = r.render(&d, 1280, 800, view(64.0, 40.0), &opts).pixels;
+    assert!(!drawn(&r, &image), "a new color mode filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(64.0, 40.0), &opts).pixels, "in the new color mode");
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    let pixels = r.render(&d, 1280, 800, view(48.0, 40.0), &opts).pixels;
+    assert!(!drawn(&r, &image), "a new zoom filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(48.0, 40.0), &opts).pixels, "at the new zoom");
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    let pixels = r.render(&d, 1280, 800, view(48.0, 40.5), &opts).pixels;
+    assert!(!drawn(&r, &image), "a pan by part of a pixel filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(48.0, 40.5), &opts).pixels, "after a pan by part of a pixel");
+}
+
+/// At 6400% a 2000 × 1 pt bar with Torn Edges is 128000 px wide, so its whole-object raster is
+/// capped at the widest raster side and its scale stays the same across vertical pans. A vertical
+/// pan by part of a pixel that leaves the raster's rounded origin and size unchanged moves the
+/// sampling grid, so it filters the content again.
+#[test]
+fn a_pan_by_part_of_a_pixel_filters_a_width_capped_whole_object_raster_again() {
+    let d = doc_with(Rect::new(100.0, 100.0, 2100.0, 101.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |y: f64| Affine::translate((640.0, y)) * Affine::scale(64.0) * Affine::translate((-1100.0, -100.5));
+    for (start, pan) in [(400.1, 40.2), (400.3, 40.7)] {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view(start), &opts);
+        let kept = r.pixel_fx.values().next().unwrap();
+        assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+        assert_eq!(u32::from(kept.image.width()), crate::MAX_RASTER_SIDE, "the raster is as wide as a raster can be");
+        let image = kept.image.clone();
+        let pixels = r.render(&d, 1280, 800, view(start + pan), &opts).pixels;
+        assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "a pan of {pan} px from {start} filters the content again");
+        assert!(pixels == Renderer::new().render(&d, 1280, 800, view(start + pan), &opts).pixels, "after a pan of {pan} px from {start}");
+    }
+}
+
+/// The canvas centers its view on a document point and pans by moving that point by the pan's
+/// device pixels over the scale, here across and down in turn. At scales from 50 to 120, with
+/// centers on whole points and between them, each whole-pixel pan keeps the raster's origin, scale
+/// and size bit-identical to a fresh render's and draws the kept raster.
+#[test]
+fn pans_of_a_centered_view_draw_the_whole_object_raster_again() {
+    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |scale: f64, c: Point| Affine::translate((640.0, 400.0)) * Affine::scale(scale) * Affine::translate((-c.x, -c.y));
+    for (scale, c) in [
+        (96.0, Point::new(295.3, 175.7)),
+        (96.0, Point::new(291.137, 171.913)),
+        (96.0, Point::new(150.0, 120.0)),
+        (72.0, Point::new(200.0, 175.0)),
+        (120.0, Point::new(295.3, 175.7)),
+        (56.0, Point::new(150.0, 120.0)),
+        (50.0, Point::new(291.137, 171.913)),
+    ] {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view(scale, c), &opts);
+        let kept = r.pixel_fx.values().next().unwrap();
+        assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+        let image = kept.image.clone();
+        let mut at = c;
+        for i in 1..=4 {
+            if i % 2 == 1 {
+                at.x -= 40.0 / scale;
+            } else {
+                at.y -= 40.0 / scale;
+            }
+            let pixels = r.render(&d, 1280, 800, view(scale, at), &opts).pixels;
+            assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "pan {i} of 40 px at scale {scale} from {c:?} draws the kept raster");
+            let mut fresh = Renderer::new();
+            assert!(pixels == fresh.render(&d, 1280, 800, view(scale, at), &opts).pixels, "pan {i} at scale {scale} from {c:?}");
+            let made = fresh.pixel_fx.values().next().unwrap();
+            let kept = r.pixel_fx.values().next().unwrap();
+            assert_eq!(kept.k.to_bits(), made.k.to_bits(), "pan {i} at scale {scale} from {c:?}");
+            assert_eq!((kept.image.width(), kept.image.height()), (made.image.width(), made.image.height()));
+        }
+    }
+}
+
+/// A whole-object raster kept for pans draws again only while its scale, its size, and the zoom,
+/// rotation and whole-pixel pan of the output it was made for match the frame's.
+#[test]
+fn a_whole_object_raster_draws_after_a_pan_only_as_made_for_this_output_scale_and_size() {
+    use super::linear_key;
+    let d = doc_with(Rect::new(100.0, 100.0, 2100.0, 101.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |dy: f64| Affine::translate((640.0, 400.0 + dy)) * Affine::scale(64.0) * Affine::translate((-1100.0, -100.5));
+    type Change = fn(&mut super::PixelEntry);
+    let changes: [(&str, Change); 6] = [
+        ("the same output scale and size", |_| {}),
+        ("an output at another zoom", |e| {
+            if let Some(pan) = &mut e.pan {
+                pan.2 = linear_key(Affine::scale(2.0) * Affine::scale(64.0));
+            }
+        }),
+        ("an output panned by part of a pixel", |e| {
+            if let Some(pan) = &mut e.pan {
+                pan.1.y += 0.5;
+            }
+        }),
+        ("a scale off by a small relative amount", |e| e.k *= 1.0 + 1e-6),
+        ("another width", |e| {
+            e.image = Arc::new(vello_cpu::Pixmap::new(e.image.width() + 1, e.image.height()));
+        }),
+        ("another height", |e| {
+            e.image = Arc::new(vello_cpu::Pixmap::new(e.image.width(), e.image.height() + 1));
+        }),
+    ];
+    for (case, (what, change)) in changes.into_iter().enumerate() {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+        let e = r.pixel_fx.values_mut().next().unwrap();
+        assert!(e.k < 1.0 && e.pan.is_some(), "a raster of the whole object kept for pans");
+        assert_eq!(u32::from(e.image.width()), crate::MAX_RASTER_SIDE, "the raster is as wide as a raster can be");
+        change(e);
+        let image = e.image.clone();
+        let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+        let reused = r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image));
+        assert_eq!(reused, case == 0, "reuse after a pan, for {what}");
+        assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "after a pan, for {what}");
+    }
+}
+
+/// A width-capped whole-object raster draws after a whole-pixel pan, but filters again when the
+/// pan differs from whole pixels by more than floating-point rounding.
+#[test]
+fn a_pan_near_a_whole_pixel_filters_a_width_capped_whole_object_raster_again() {
+    let d = doc_with(Rect::new(100.0, 100.0, 2100.0, 101.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |y: f64| Affine::translate((640.0, y)) * Affine::scale(64.0) * Affine::translate((-1100.0, -100.5));
+    let drawn = |r: &Renderer, image: &Arc<vello_cpu::Pixmap>| r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image));
+    for start in [400.1, 400.3] {
+        for pan in [40.0000001, 39.9999999, 40.0] {
+            let mut r = Renderer::new();
+            let _ = r.render(&d, 1280, 800, view(start), &opts);
+            let kept = r.pixel_fx.values().next().unwrap();
+            assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+            assert_eq!(u32::from(kept.image.width()), crate::MAX_RASTER_SIDE, "the raster is as wide as a raster can be");
+            let image = kept.image.clone();
+            let pixels = r.render(&d, 1280, 800, view(start + pan), &opts).pixels;
+            if pan == 40.0 {
+                assert!(drawn(&r, &image), "a whole-pixel pan of the width-capped raster draws the kept raster");
+            } else {
+                assert!(!drawn(&r, &image), "a pan within 1e-6 px of whole but off the grid filters the content again");
+            }
+            assert!(pixels == Renderer::new().render(&d, 1280, 800, view(start + pan), &opts).pixels, "after a pan of {pan} px from {start}");
+        }
+    }
+}
+
+/// Hiding a member of a group filters its whole-object raster again after a pan by whole pixels.
+#[test]
+fn hiding_a_member_filters_the_whole_object_raster_again_after_a_pan() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut square =
+        |r: Rect, c: Color| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0)));
+    let members = vec![square(Rect::new(100.0, 100.0, 300.0, 250.0), Color::WHITE), square(Rect::new(200.0, 100.0, 300.0, 250.0), Color::BLACK)];
+    let id = members[1].id;
+    let mut g = Node::group(d.alloc_id(), members);
+    g.appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, g).unwrap();
+    let mut opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+    opts.hidden.insert(id);
+    let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "hiding a member filters the content again");
+}
+
+/// Image smoothing changes the pixels of an effected stroke whose scatter brush holds an image.
+#[test]
+fn image_smoothing_filters_a_brushed_strokes_raster_again_after_a_pan() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+
+    let mut d = Document::new(160.0, 100.0);
+    let rgba = [0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255];
+    let png = crate::encode::png::encode(&rgba, 2, 2, &Default::default()).unwrap();
+    d.images.insert("checks".into(), ImageBlob::new("image/png", png));
+    let art = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "checks".into(),
+            width: 2,
+            height: 2,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    vectorcraft_brush::store(
+        &mut d,
+        &[Brush { name: "Checks".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) }],
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+    appearance.stroke_mut().unwrap().brush = Some("Checks".into());
+    let mut n = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (100.0, 50.0).into()), appearance);
+    n.appearance.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let mut opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images: false, image_mips: false, ..Default::default() };
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 160, 100, Affine::IDENTITY, &opts);
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    let view = Affine::translate((4.0, 0.0));
+    let unchanged = Renderer::new().render(&d, 160, 100, view, &opts).pixels;
+    opts.smooth_images = true;
+    let pixels = r.render(&d, 160, 100, view, &opts).pixels;
+    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "image smoothing filters the content again");
+    assert!(pixels != unchanged, "image smoothing changes the brush art through the effect");
+    assert!(pixels == Renderer::new().render(&d, 160, 100, view, &opts).pixels, "image smoothing draws as a new renderer does");
+}
+
+/// A symbol's fill color changes the pixels of an effected stroke whose scatter brush shows it.
+#[test]
+fn editing_a_symbol_in_brush_art_filters_a_brushed_strokes_raster_again_after_a_pan() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let mut d = Document::new(160.0, 100.0);
+    let mut art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.9, 0.1, 0.1)), Paint::None, 0.0),
+    );
+    d.symbols.push(Symbol { dynamic: false, name: "Stamp".into(), art: Arc::new(art.clone()) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    vectorcraft_brush::store(
+        &mut d,
+        &[Brush {
+            name: "Stamps".into(),
+            kind: BrushKind::Scatter(Scatter { art: instance, colorization: Colorization::None, ..Default::default() }),
+        }],
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+    let mut n = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (100.0, 50.0).into()), appearance);
+    n.appearance.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 160, 100, Affine::IDENTITY, &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.view.is_none(), "a raster of the whole object");
+    let image = kept.image.clone();
+    let view = Affine::translate((4.0, 0.0));
+    let unchanged = Renderer::new().render(&d, 160, 100, view, &opts).pixels;
+    art.appearance = Appearance::basic(Paint::solid(Color::rgb(0.1, 0.4, 0.9)), Paint::None, 0.0).into();
+    d.symbols[0].art = Arc::new(art);
+    let pixels = r.render(&d, 160, 100, view, &opts).pixels;
+    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "editing a symbol in brush art filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 160, 100, view, &opts).pixels, "the edited symbol draws as a new renderer does");
+    assert!(pixels != unchanged, "the edited symbol changes the brush art through the effect");
+}
+
+/// Removing a plug-in used only in brush art filters a stroke again after a whole-pixel pan.
+#[test]
+fn removing_a_plugin_in_brush_art_filters_a_brushed_strokes_raster_again_after_a_pan() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_geom::{PathData, SubPath};
+    use vectorcraft_plugins::wat as tpl;
+
+    let _fonts = fonts_steady();
+    const ID: &str = "test.render.fx.brush-art";
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(-4.0, -4.0), Point::new(4.0, -4.0), Point::new(0.0, 4.0)], true));
+    let output = json!({"objects": [{"path": triangle}]}).to_string();
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(ID, "effect", "{}"), &output)).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+
+    let mut d = Document::new(160.0, 100.0);
+    let mut r = Renderer::new();
+    let mut art =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects = vec![Effect { id: format!("plugin.{ID}"), params: json!({}), visible: true }];
+    vectorcraft_brush::store(
+        &mut d,
+        &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) }],
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+    let mut n = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (100.0, 50.0).into()), appearance);
+    n.appearance.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let opts = RenderOptions { precise: true, background: Some([255, 255, 255, 255]), ..Default::default() };
+    let _ = r.render(&d, 160, 100, Affine::IDENTITY, &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.view.is_none(), "a raster of the whole object");
+    let image = kept.image.clone();
+    let view = Affine::translate((4.0, 0.0));
+    let unchanged = Renderer::new().render(&d, 160, 100, view, &opts).pixels;
+    assert!(vectorcraft_plugins::registry::remove(ID), "the plug-in was installed");
+    let pixels = r.render(&d, 160, 100, view, &opts).pixels;
+    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "removing the brush art's plug-in filters the content again");
+    assert!(pixels != unchanged, "the plug-in changes the brush art through the effect");
+    assert!(pixels == Renderer::new().render(&d, 160, 100, view, &opts).pixels, "removing the plug-in draws as a new renderer does");
+}
+
+/// Symbol editing leaves out the original instance inside a group's whole-object raster.
+#[test]
+fn symbol_editing_filters_the_whole_object_raster_again_after_a_pan() {
+    use vectorcraft_doc::{NodeKind, Symbol, SymbolEdit};
+
+    let mut d = Document::new(100.0, 100.0);
+    let white = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(200.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    d.symbols.push(Symbol { dynamic: false, name: "Stamp".into(), art: Arc::new(art.clone()) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    let id = instance.id;
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(instance)]);
+    g.appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, g).unwrap();
+    let mut opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+    let image = kept.image.clone();
+    let layer = d.add_layer(Some("Stamp"));
+    let copy = d.reid(&art);
+    d.insert(Some(layer), 0, copy).unwrap();
+    d.symbol_edit = Some(SymbolEdit {
+        symbol: "Stamp".into(),
+        layer,
+        instance: Some(id),
+        xf: Affine::IDENTITY,
+        group: false,
+        changed: false,
+        back_isolation: None,
+        back_layer: None,
+    });
+    opts.isolated = Some(layer);
+    let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "symbol editing filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "symbol editing draws as a new renderer does");
+}
+
+/// Hiding or skipping template layers filters the whole-object raster of a layer with effects
+/// that holds a template sublayer again after a pan by whole pixels.
+#[test]
+fn hiding_templates_filters_the_whole_object_raster_again_after_a_pan() {
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let mut square =
+        |r: Rect, c: Color| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0)));
+    let white = square(Rect::new(100.0, 100.0, 300.0, 250.0), Color::WHITE);
+    let black = square(Rect::new(200.0, 100.0, 300.0, 250.0), Color::BLACK);
+    let mut template = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(0));
+    if let vectorcraft_doc::NodeKind::Layer { template: flag, children, .. } = &mut template.kind {
+        *flag = true;
+        children.push(black);
+    }
+    d.insert(Some(l), 0, Arc::unwrap_or_clone(white)).unwrap();
+    d.insert(Some(l), 1, template).unwrap();
+    d.node_mut(l).unwrap().appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), dim_templates: false, ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    for (left_out, what) in
+        [(RenderOptions { hide_templates: true, ..opts.clone() }, "hiding"), (RenderOptions { skip_templates: true, ..opts.clone() }, "skipping")]
+    {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+        let kept = r.pixel_fx.values().next().unwrap();
+        assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+        let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &left_out).pixels;
+        assert!(fresh != Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "the template shows through the effect");
+        let pixels = r.render(&d, 1280, 800, view(40.0), &left_out).pixels;
+        assert!(pixels == fresh, "{what} templates filters the content again");
+    }
+}
+
+/// Show Images in Outline Mode filters the whole-object raster of a layer with Torn Edges and
+/// an embedded image in a sublayer with Preview off again after a pan by whole pixels.
+#[test]
+fn outline_images_filters_the_whole_object_raster_again_after_a_pan() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let white = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let rgba = [255, 0, 0, 255].repeat(200 * 150);
+    let png = crate::encode::png::encode(&rgba, 200, 150, &Default::default()).unwrap();
+    d.images.insert("red".into(), ImageBlob::new("image/png", png));
+    let im = ImageObject {
+        key: "red".into(),
+        width: 200,
+        height: 150,
+        xf: Affine::translate((100.0, 100.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(im))));
+    let mut outlined = Node::layer(d.alloc_id(), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    if let NodeKind::Layer { preview, children, .. } = &mut outlined.kind {
+        *preview = false;
+        children.push(image);
+    }
+    d.insert(Some(l), 0, white).unwrap();
+    d.insert(Some(l), 1, outlined).unwrap();
+    d.node_mut(l).unwrap().appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.pan.is_some(), "a raster of the whole object at a lower resolution");
+    let image = kept.image.clone();
+    let unchanged = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    d.setup.outline_images = true;
+    let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "Show Images in Outline Mode filters the content again");
+    assert!(pixels != unchanged, "Show Images in Outline Mode changes the image through the effect");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "Show Images in Outline Mode draws as a new renderer does");
+}
+
+/// A new guide color or style, or turning the Layer Options' screen look on or off, filters the
+/// whole-object raster of a layer with effects that holds a guide and a sublayer with Preview
+/// off again after a pan by whole pixels.
+#[test]
+fn guide_style_and_layer_options_filter_the_whole_object_raster_again_after_a_pan() {
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let mut square =
+        |r: Rect, c: Color| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0)));
+    let white = square(Rect::new(100.0, 100.0, 300.0, 250.0), Color::WHITE);
+    let black = square(Rect::new(200.0, 100.0, 300.0, 250.0), Color::BLACK);
+    let mut guide = Arc::unwrap_or_clone(square(Rect::new(150.0, 120.0, 290.0, 230.0), Color::BLACK));
+    if let vectorcraft_doc::NodeKind::Path { guide: flag, .. } = &mut guide.kind {
+        *flag = true;
+    }
+    let mut outlined = Node::layer(d.alloc_id(), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    if let vectorcraft_doc::NodeKind::Layer { preview, children, .. } = &mut outlined.kind {
+        *preview = false;
+        children.push(black);
+    }
+    d.insert(Some(l), 0, Arc::unwrap_or_clone(white)).unwrap();
+    d.insert(Some(l), 1, outlined).unwrap();
+    d.insert(Some(l), 2, guide).unwrap();
+    d.node_mut(l).unwrap().appearance.effects =
+        vec![Effect { id: "blur.radial".into(), params: json!({"amount": 1, "quality": "draft"}), visible: true }];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), guide: ([0, 200, 255], false), ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let changes = [
+        (RenderOptions { guide: ([255, 0, 0], false), ..opts.clone() }, "a new guide color"),
+        (RenderOptions { guide: ([0, 200, 255], true), ..opts.clone() }, "dotted guides"),
+        (RenderOptions { dim_templates: false, ..opts.clone() }, "Layer Options turned off"),
+    ];
+    let unchanged = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    for (changed, what) in changes {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+        let kept = r.pixel_fx.values().next().unwrap();
+        assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+        let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &changed).pixels;
+        assert!(fresh != unchanged, "{what} changes the effect's pixels");
+        let pixels = r.render(&d, 1280, 800, view(40.0), &changed).pixels;
+        assert!(pixels == fresh, "{what} filters the content again");
+    }
+}
+
+/// Switching the render mode ([`crate::RenderOptions::precise`]) filters the whole-object raster
+/// again after a pan by whole pixels.
+#[test]
+fn render_mode_filters_the_whole_object_raster_again_after_a_pan() {
+    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { precise: false, background: Some([255, 255, 255, 255]), ..Default::default() };
+    let precise = RenderOptions { precise: true, ..opts.clone() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.pan.is_some(), "a raster of the whole object at a lower resolution");
+    let image = kept.image.clone();
+    let pixels = r.render(&d, 1280, 800, view(40.0), &precise).pixels;
+    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "the precise render mode filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &precise).pixels, "in the precise render mode");
+}
+
+/// Art and Type edge smoothing share a coverage threshold, but Type snaps glyphs to the pixel
+/// grid: switching between them filters the whole-object raster of a group with type again after
+/// a pan by whole pixels.
+#[test]
+fn anti_aliasing_mode_filters_the_whole_object_text_raster_again_after_a_pan() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let mut d = Document::new(100.0, 100.0);
+    let white = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 20.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(270.013, 180.017), "Hm", style))));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(text)]);
+    group.appearance.effects = vec![Effect { id: "blur.radial".into(), params: json!({"amount": 1, "quality": "draft"}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let art = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias: crate::AntiAlias::Art, ..Default::default() };
+    let snapped = RenderOptions { anti_alias: crate::AntiAlias::Type, ..art.clone() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-280.0, -175.0));
+    with_fonts_unchanged(|| {
+        let unchanged = Renderer::new().render(&d, 1280, 800, view(40.0), &art).pixels;
+        let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &snapped).pixels;
+        assert!(fresh != unchanged, "Art and Type anti-aliasing draw different text pixels");
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view(0.0), &art);
+        let kept = r.pixel_fx.values().next().unwrap();
+        assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+        let pixels = r.render(&d, 1280, 800, view(40.0), &snapped).pixels;
+        assert!(pixels == fresh, "changing anti-aliasing mode filters the text again after a whole-pixel pan");
+    });
+}
+
+/// A whole-object raster gives way to its view copy when the cache budget cannot hold both.
+/// The same view draws the copy again without filtering the content.
+#[test]
+fn a_lower_resolution_whole_raster_keeps_its_view_copy_under_the_cache_budget() {
+    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view, &opts);
+    let _ = r.render(&d, 1280, 800, view, &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.pan.is_some() && kept.k < 1.0, "the whole-object raster is kept at a lower resolution");
+    let copy = kept.shown.as_ref().unwrap().1.clone();
+    let budget = kept.bytes() - super::entries::raster_bytes(&kept.image);
+    r.trim_fx_rasters(budget);
+    assert_eq!(r.pixel_fx.len(), 1);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.view.is_some() && kept.pan.is_none() && kept.shown.is_none(), "the entry holds only its view copy");
+    assert_eq!(kept.k, 1.0);
+    assert!(Arc::ptr_eq(&kept.image, &copy), "the copy replaces the whole-object raster");
+    let pixels = r.render(&d, 1280, 800, view, &opts).pixels;
+    assert!(Arc::ptr_eq(&r.pixel_fx.values().next().unwrap().image, &copy), "the same view draws the copy without filtering again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view, &opts).pixels, "the copy draws the same pixels as a new renderer");
+}
+
+/// An older shadow gives way before the newest whole-object raster loses its whole image.
+#[test]
+fn an_older_shadow_is_evicted_before_the_newest_whole_raster_loses_its_whole_image() {
+    let shadow_fx = ("stylize.dropShadow", json!({"x": 4, "y": 3, "blur": 2, "opacity": 80}));
+    let shadow = doc_with(Rect::new(20.0, 20.0, 40.0, 40.0), Color::BLACK, vec![shadow_fx]);
+    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&shadow, 200, 200, Affine::scale(2.0), &opts);
+    assert_eq!(r.shadows.len(), 1, "the first frame keeps a shadow");
+    let _ = r.render(&d, 1280, 800, view, &opts);
+    assert_eq!(r.pixel_fx.len(), 1);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.pan.is_some() && kept.k < 1.0 && kept.shown.is_some(), "the whole raster holds its view copy");
+    assert!(r.shadows.values().all(|e| e.stamp < kept.stamp), "the shadow is older than the whole raster");
+    let image = kept.image.clone();
+    let budget = kept.bytes();
+    assert!(r.shadows.values().all(|e| e.bytes() > 0), "the shadow and the whole raster together exceed the budget");
+    r.trim_fx_rasters(budget);
+    assert!(r.shadows.is_empty(), "the older shadow is evicted first");
+    assert_eq!(r.pixel_fx.len(), 1);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.pan.is_some() && kept.view.is_none(), "the newest raster stays whole");
+    assert!(Arc::ptr_eq(&kept.image, &image), "the newest raster keeps its whole image");
+    assert!(kept.shown.is_some(), "the newest raster keeps its view copy");
+    assert!(kept.bytes() <= budget, "the remaining entry fits the budget");
+}
+
+/// An older whole raster and its view copy give way before a newer whole raster is reduced. A
+/// frame's start holds the previous frame's rasters, so the test marks one of two rasters older.
+#[test]
+fn an_older_whole_raster_is_evicted_before_a_newer_whole_raster_is_reduced() {
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::BLACK, vec![("sketch.tornEdges", json!({}))]);
+    let next = doc_with(Rect::new(300.0, 100.0, 500.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let mut n = (**next.layers[0].children().unwrap().first().unwrap()).clone();
+    n.id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-300.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view, &opts);
+    assert_eq!(r.pixel_fx.len(), 2, "the view shows both objects");
+    assert!(r.pixel_fx.values().all(|e| e.pan.is_some() && e.shown.is_some()), "both whole rasters hold view copies");
+    let older_stamp = r.stamp - 1;
+    if let Some(e) = r.pixel_fx.values_mut().next() {
+        e.stamp = older_stamp;
+    }
+    let old = r.pixel_fx.values().find(|e| e.stamp == older_stamp).unwrap();
+    let kept = r.pixel_fx.values().find(|e| e.stamp > older_stamp).unwrap();
+    let newest_stamp = kept.stamp;
+    let image = kept.image.clone();
+    let copy = kept.shown.as_ref().unwrap().1.clone();
+    let budget = kept.bytes();
+    assert!(old.bytes() > super::entries::raster_bytes(&old.image), "reducing the older raster leaves the cache over budget");
+    r.trim_fx_rasters(budget);
+    assert_eq!(r.pixel_fx.len(), 1, "the older entry is evicted");
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert_eq!(kept.stamp, newest_stamp);
+    assert!(kept.pan.is_some() && kept.view.is_none(), "the newer raster stays whole");
+    assert!(Arc::ptr_eq(&kept.image, &image), "the newer raster keeps its whole image");
+    assert!(Arc::ptr_eq(&kept.shown.as_ref().unwrap().1, &copy), "the newer raster keeps its view copy");
+    assert!(kept.bytes() <= budget, "the remaining entry fits the budget");
+}
+
+/// A whole raster is reduced before a shadow drawn in the same frame is evicted.
+#[test]
+fn a_whole_raster_is_reduced_before_a_shadow_of_the_same_stamp_is_evicted() {
+    let shadow_fx = ("stylize.dropShadow", json!({"x": 0.25, "y": 0.25, "blur": 0.5, "opacity": 80}));
+    let shadow = doc_with(Rect::new(292.0, 174.0, 293.0, 175.0), Color::BLACK, vec![shadow_fx]);
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let mut n = (**shadow.layers[0].children().unwrap().first().unwrap()).clone();
+    n.id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view, &opts);
+    assert_eq!(r.shadows.len(), 1);
+    assert_eq!(r.pixel_fx.len(), 1);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.pan.is_some() && kept.shown.is_some(), "the whole raster holds its view copy");
+    let shadow = r.shadows.values().next().unwrap();
+    assert_eq!(shadow.stamp, kept.stamp, "both effects are drawn in the same frame");
+    let copy = kept.shown.as_ref().unwrap().1.clone();
+    let budget = shadow.bytes() + kept.bytes() - super::entries::raster_bytes(&kept.image);
+    assert!(shadow.bytes() > 0, "the shadow occupies cache space");
+    r.trim_fx_rasters(budget);
+    assert_eq!(r.shadows.len(), 1, "the shadow stays cached");
+    assert_eq!(r.pixel_fx.len(), 1, "the reduced raster stays cached");
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.view.is_some() && kept.pan.is_none() && kept.shown.is_none(), "the entry holds only its view copy");
+    assert_eq!(kept.k, 1.0);
+    assert!(Arc::ptr_eq(&kept.image, &copy), "the copy replaces the whole raster");
+    assert!(kept.bytes() + r.shadows.values().map(|e| e.bytes()).sum::<usize>() <= budget, "both entries fit the budget");
 }
 
 #[test]
