@@ -244,8 +244,20 @@ impl Renderer {
             all.apply_affine(t.xf);
             all
         });
+        let stroke_all = if n
+            .appearance
+            .items
+            .iter()
+            .any(|item| matches!(item, AppearanceItem::Stroke(st) if item.visible() && !item.paint().is_none() && st.width > 0.0))
+            && let std::borrow::Cow::Owned(mut stroke) = g.stroke(None)
+        {
+            stroke.apply_affine(t.xf);
+            Some(stroke)
+        } else {
+            None
+        };
         if let Some(all) = &all {
-            self.draw_text_items(ctx, f, n, below, all, tb);
+            self.draw_text_items(ctx, f, n, below, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }
         if f.opts.highlight_substitutions {
             for (on, path) in [
@@ -288,13 +300,14 @@ impl Renderer {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
                 overprint(ctx, run.style.overprint_stroke);
                 let chars = kept.then_some((g, i));
-                self.draw_stroke(ctx, f, t.xf, path, FillRule::NonZero, &run.style.stroke_layer(), chars, g.bounds);
+                let stroke = g.stroke(Some(i));
+                self.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &run.style.stroke_layer(), chars, g.bounds);
             }
         }
         overprint(ctx, false);
         self.draw_inlines(ctx, f, t, g);
         if let Some(all) = &all {
-            self.draw_text_items(ctx, f, n, above, all, tb);
+            self.draw_text_items(ctx, f, n, above, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }
     }
 
@@ -532,7 +545,15 @@ impl Renderer {
     /// Paint some of type `n`'s own fills and strokes (`items`) on its glyph outlines `all`
     /// (document space; `tb` their bounds). Fills composite with their own opacity and blend mode;
     /// strokes take every stroke option, as on paths.
-    fn draw_text_items(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, items: &[AppearanceItem], all: &BezPath, tb: Rect) {
+    fn draw_text_items(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        n: &Node,
+        items: &[AppearanceItem],
+        (all, stroke): (&BezPath, &BezPath),
+        tb: Rect,
+    ) {
         for item in items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
             match item {
                 AppearanceItem::Fill(fl) => {
@@ -551,8 +572,8 @@ impl Renderer {
                     }
                 }
                 AppearanceItem::Stroke(st) if st.width > 0.0 => {
-                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, all, st) {
-                        self.draw_stroke(ctx, f, Affine::IDENTITY, all, FillRule::NonZero, st, None, tb);
+                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, stroke, st) {
+                        self.draw_stroke(ctx, f, Affine::IDENTITY, stroke, FillRule::NonZero, st, None, tb);
                     }
                 }
                 AppearanceItem::Stroke(_) => {}
