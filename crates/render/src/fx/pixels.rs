@@ -449,8 +449,9 @@ impl Renderer {
     /// pixels of a frame through the same view ([`PixelEntry::shown`]) is drawn instead, made again
     /// for a frame it does not serve. A copy that alone exceeds [`FX_RASTER_BUDGET`] is not made;
     /// the raster draws scaled. When the cache exceeds its budget, [`Self::trim_fx_rasters`]
-    /// replaces whole rasters with their view copies before evicting entries. A raster that covers
-    /// none of `screen`'s pixels draws scaled.
+    /// replaces a frame's whole rasters with their view copies before it evicts that frame's
+    /// entries, least recently drawn frames first.
+    /// A raster that covers none of `screen`'s pixels draws scaled.
     fn draw_kept(
         &mut self,
         ctx: &mut RenderContext,
@@ -593,10 +594,11 @@ impl Renderer {
     }
 
     /// The inputs a raster of `n`'s content, which reads `reads`, is drawn with in frame `f`: the
-    /// color settings, the edge smoothing mode, the hidden objects, whether guides and template
-    /// layers are left out, the guide color and style, whether Layer Options show on screen,
-    /// whether dashed strokes draw as solid lines, the document's raster effects resolution (which
-    /// a Rasterize or De-Interlace anywhere in the content follows), the knockout `n` inherits and,
+    /// color settings, the render mode ([`crate::RenderOptions::precise`]), the edge smoothing mode,
+    /// the hidden objects, whether guides and template layers are left out, the guide color and
+    /// style, whether Layer Options show on screen, whether dashed strokes draw as solid lines,
+    /// the document's raster effects resolution (which a Rasterize or De-Interlace anywhere in the
+    /// content follows), the knockout `n` inherits and,
     /// while `n` holds the isolated group, isolation mode; the pattern definitions, symbols and
     /// brush library it reads; for images and placed documents their pixels and files, the
     /// layer's Dim Images and the options they are drawn with (with
@@ -613,7 +615,7 @@ impl Renderer {
     pub(crate) fn raster_inputs(&mut self, f: &Frame, n: &Node, reads: Reads) -> Inputs {
         let doc = self.doc_inputs(f.doc);
         let mut h = DefaultHasher::new();
-        (doc.cms, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits()).hash(&mut h);
+        (doc.cms, f.opts.precise, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits()).hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide
         // color and style, template layers, and sublayers drawn as their Layer Options show them.
         let o = f.opts;
@@ -717,46 +719,46 @@ impl Renderer {
         d
     }
 
-    /// Replace whole rasters that have view copies with those copies, least recently drawn first,
-    /// then evict the least recently drawn shadow and filtered-content entries until they fit
-    /// `budget` bytes ([`FX_RASTER_BUDGET`]).
+    /// Trim the shadow and filtered-content entries to `budget` bytes ([`FX_RASTER_BUDGET`]), one
+    /// frame stamp at a time from the least recently drawn: replace that stamp's whole rasters that
+    /// have view copies with those copies, then, while the entries still exceed the budget, evict
+    /// that stamp's entries, reduced ones included.
     pub(super) fn trim_fx_rasters(&mut self, budget: usize) {
         let mut total: usize = self.shadows.values().map(|e| e.bytes()).sum::<usize>() + self.pixel_fx.values().map(|e| e.bytes()).sum::<usize>();
         if total <= budget {
             return;
         }
-        let mut copies: Vec<_> = self.pixel_fx.values_mut().filter(|e| e.pan.is_some() && e.shown.is_some()).collect();
-        copies.sort_unstable_by_key(|e| e.stamp);
-        for e in copies {
-            if total <= budget {
-                break;
-            }
-            if let Some((view, copy, rel)) = e.shown.take() {
-                total -= raster_bytes(&e.image);
-                e.image = copy;
-                e.k = 1.0;
-                e.rel = rel;
-                e.view = Some(view);
-                e.pan = None;
-            }
-        }
-        if total <= budget {
-            return;
-        }
-        let shadows = self.shadows.iter().map(|(k, e)| (e.stamp, false, *k, e.bytes()));
-        let pixels = self.pixel_fx.iter().map(|(k, e)| (e.stamp, true, *k, e.bytes()));
+        let shadows = self.shadows.iter().map(|(k, e)| (e.stamp, false, *k));
+        let pixels = self.pixel_fx.iter().map(|(k, e)| (e.stamp, true, *k));
         let mut all: Vec<_> = shadows.chain(pixels).collect();
         all.sort_unstable_by_key(|e| e.0);
-        for (_, pixel, key, bytes) in all {
-            if total <= budget {
-                break;
+        for group in all.chunk_by(|a, b| a.0 == b.0) {
+            for &(_, pixel, key) in group {
+                if total <= budget {
+                    return;
+                }
+                if pixel
+                    && let Some(e) = self.pixel_fx.get_mut(&key).filter(|e| e.pan.is_some())
+                    && let Some((view, copy, rel)) = e.shown.take()
+                {
+                    total -= raster_bytes(&e.image);
+                    e.image = copy;
+                    e.k = 1.0;
+                    e.rel = rel;
+                    e.view = Some(view);
+                    e.pan = None;
+                }
             }
-            if pixel {
-                self.pixel_fx.remove(&key);
-            } else {
-                self.shadows.remove(&key);
+            for &(_, pixel, key) in group {
+                if total <= budget {
+                    return;
+                }
+                if pixel {
+                    total -= self.pixel_fx.remove(&key).map_or(0, |e| e.bytes());
+                } else {
+                    total -= self.shadows.remove(&key).map_or(0, |e| e.bytes());
+                }
             }
-            total -= bytes;
         }
     }
 

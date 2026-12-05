@@ -112,7 +112,8 @@ pub(crate) struct PixelEntry {
     /// the view and rect they were made for, and their top-left against the anchor's view position:
     /// a frame they serve copies them ([`Renderer::draw_kept`]). Copies that alone exceed the cache
     /// budget are not made. When the cache exceeds its budget, [`Renderer::trim_fx_rasters`]
-    /// replaces whole rasters with their view copies before evicting entries.
+    /// goes through the frames least recently drawn first, and replaces a frame's whole rasters
+    /// with their view copies before it evicts that frame's entries.
     pub(super) shown: Option<(ViewCrop, std::sync::Arc<vello_cpu::Pixmap>, (f64, f64))>,
     pub(super) made: Made,
     /// What the content read when the raster was made, with the channels the effects ran on and,

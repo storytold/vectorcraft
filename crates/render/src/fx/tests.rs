@@ -2127,6 +2127,24 @@ fn guide_style_and_layer_options_filter_the_whole_object_raster_again_after_a_pa
     }
 }
 
+/// Switching the render mode ([`crate::RenderOptions::precise`]) filters the whole-object raster
+/// again after a pan by whole pixels.
+#[test]
+fn render_mode_filters_the_whole_object_raster_again_after_a_pan() {
+    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { precise: false, background: Some([255, 255, 255, 255]), ..Default::default() };
+    let precise = RenderOptions { precise: true, ..opts.clone() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.pan.is_some(), "a raster of the whole object at a lower resolution");
+    let image = kept.image.clone();
+    let pixels = r.render(&d, 1280, 800, view(40.0), &precise).pixels;
+    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "the precise render mode filters the content again");
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &precise).pixels, "in the precise render mode");
+}
+
 /// Art and Type edge smoothing share a coverage threshold, but Type snaps glyphs to the pixel
 /// grid: switching between them filters the whole-object raster of a group with type again after
 /// a pan by whole pixels.
@@ -2187,6 +2205,103 @@ fn a_lower_resolution_whole_raster_keeps_its_view_copy_under_the_cache_budget() 
     let pixels = r.render(&d, 1280, 800, view, &opts).pixels;
     assert!(Arc::ptr_eq(&r.pixel_fx.values().next().unwrap().image, &copy), "the same view draws the copy without filtering again");
     assert!(pixels == Renderer::new().render(&d, 1280, 800, view, &opts).pixels, "the copy draws the same pixels as a new renderer");
+}
+
+/// An older shadow gives way before the newest whole-object raster loses its whole image.
+#[test]
+fn an_older_shadow_is_evicted_before_the_newest_whole_raster_loses_its_whole_image() {
+    let shadow_fx = ("stylize.dropShadow", json!({"x": 4, "y": 3, "blur": 2, "opacity": 80}));
+    let shadow = doc_with(Rect::new(20.0, 20.0, 40.0, 40.0), Color::BLACK, vec![shadow_fx]);
+    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&shadow, 200, 200, Affine::scale(2.0), &opts);
+    assert_eq!(r.shadows.len(), 1, "the first frame keeps a shadow");
+    let _ = r.render(&d, 1280, 800, view, &opts);
+    assert_eq!(r.pixel_fx.len(), 1);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.pan.is_some() && kept.k < 1.0 && kept.shown.is_some(), "the whole raster holds its view copy");
+    assert!(r.shadows.values().all(|e| e.stamp < kept.stamp), "the shadow is older than the whole raster");
+    let image = kept.image.clone();
+    let budget = kept.bytes();
+    assert!(r.shadows.values().all(|e| e.bytes() > 0), "the shadow and the whole raster together exceed the budget");
+    r.trim_fx_rasters(budget);
+    assert!(r.shadows.is_empty(), "the older shadow is evicted first");
+    assert_eq!(r.pixel_fx.len(), 1);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.pan.is_some() && kept.view.is_none(), "the newest raster stays whole");
+    assert!(Arc::ptr_eq(&kept.image, &image), "the newest raster keeps its whole image");
+    assert!(kept.shown.is_some(), "the newest raster keeps its view copy");
+    assert!(kept.bytes() <= budget, "the remaining entry fits the budget");
+}
+
+/// An older whole raster and its view copy give way before a newer whole raster is reduced. A
+/// frame's start holds the previous frame's rasters, so the test marks one of two rasters older.
+#[test]
+fn an_older_whole_raster_is_evicted_before_a_newer_whole_raster_is_reduced() {
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::BLACK, vec![("sketch.tornEdges", json!({}))]);
+    let next = doc_with(Rect::new(300.0, 100.0, 500.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let mut n = (**next.layers[0].children().unwrap().first().unwrap()).clone();
+    n.id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-300.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view, &opts);
+    assert_eq!(r.pixel_fx.len(), 2, "the view shows both objects");
+    assert!(r.pixel_fx.values().all(|e| e.pan.is_some() && e.shown.is_some()), "both whole rasters hold view copies");
+    let older_stamp = r.stamp - 1;
+    if let Some(e) = r.pixel_fx.values_mut().next() {
+        e.stamp = older_stamp;
+    }
+    let old = r.pixel_fx.values().find(|e| e.stamp == older_stamp).unwrap();
+    let kept = r.pixel_fx.values().find(|e| e.stamp > older_stamp).unwrap();
+    let newest_stamp = kept.stamp;
+    let image = kept.image.clone();
+    let copy = kept.shown.as_ref().unwrap().1.clone();
+    let budget = kept.bytes();
+    assert!(old.bytes() > super::entries::raster_bytes(&old.image), "reducing the older raster leaves the cache over budget");
+    r.trim_fx_rasters(budget);
+    assert_eq!(r.pixel_fx.len(), 1, "the older entry is evicted");
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert_eq!(kept.stamp, newest_stamp);
+    assert!(kept.pan.is_some() && kept.view.is_none(), "the newer raster stays whole");
+    assert!(Arc::ptr_eq(&kept.image, &image), "the newer raster keeps its whole image");
+    assert!(Arc::ptr_eq(&kept.shown.as_ref().unwrap().1, &copy), "the newer raster keeps its view copy");
+    assert!(kept.bytes() <= budget, "the remaining entry fits the budget");
+}
+
+/// A whole raster is reduced before a shadow drawn in the same frame is evicted.
+#[test]
+fn a_whole_raster_is_reduced_before_a_shadow_of_the_same_stamp_is_evicted() {
+    let shadow_fx = ("stylize.dropShadow", json!({"x": 0.25, "y": 0.25, "blur": 0.5, "opacity": 80}));
+    let shadow = doc_with(Rect::new(292.0, 174.0, 293.0, 175.0), Color::BLACK, vec![shadow_fx]);
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let mut n = (**shadow.layers[0].children().unwrap().first().unwrap()).clone();
+    n.id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view, &opts);
+    assert_eq!(r.shadows.len(), 1);
+    assert_eq!(r.pixel_fx.len(), 1);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.pan.is_some() && kept.shown.is_some(), "the whole raster holds its view copy");
+    let shadow = r.shadows.values().next().unwrap();
+    assert_eq!(shadow.stamp, kept.stamp, "both effects are drawn in the same frame");
+    let copy = kept.shown.as_ref().unwrap().1.clone();
+    let budget = shadow.bytes() + kept.bytes() - super::entries::raster_bytes(&kept.image);
+    assert!(shadow.bytes() > 0, "the shadow occupies cache space");
+    r.trim_fx_rasters(budget);
+    assert_eq!(r.shadows.len(), 1, "the shadow stays cached");
+    assert_eq!(r.pixel_fx.len(), 1, "the reduced raster stays cached");
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.view.is_some() && kept.pan.is_none() && kept.shown.is_none(), "the entry holds only its view copy");
+    assert_eq!(kept.k, 1.0);
+    assert!(Arc::ptr_eq(&kept.image, &copy), "the copy replaces the whole raster");
+    assert!(kept.bytes() + r.shadows.values().map(|e| e.bytes()).sum::<usize>() <= budget, "both entries fit the budget");
 }
 
 #[test]
