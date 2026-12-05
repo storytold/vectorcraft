@@ -4,7 +4,8 @@
 //! - A filled or stroked path becomes a path with a fill and a stroke (caps, joins, miter limit
 //!   and dashes from the pen). Opaque solid strokes with round caps and round joins drawn one after
 //!   another, each starting where the last one ended, with the same pen and clip, join into one
-//!   path. Other strokes stay apart, each with its own caps and its own dashes.
+//!   path. Other strokes stay apart, each with its own caps and its own dashes. A path that is
+//!   only filled comes in with every figure closed.
 //! - A path filled with a pattern or hatched brush is filled with the average color of the
 //!   brush's tile.
 //! - A bitmap becomes an image (its pixels as PNG) placed where the picture draws it, turned or
@@ -309,11 +310,14 @@ impl Mapper {
         st
     }
 
-    /// A path node painted with `fill` and `stroke`; None when neither shows.
+    /// A path node painted with `fill` and `stroke`; None when neither shows. A path that is only
+    /// filled has every figure closed, as a fill closes it: a figure a file fills without closing
+    /// it (FILLPATH without CLOSEFIGURE) comes in as a closed path.
     fn path_node(&self, bp: BezPath, fill: Option<[u8; 4]>, stroke: Option<([u8; 4], f32, &LineStyle)>, even_odd: bool) -> Option<Node> {
         if bp.elements().is_empty() {
             return None;
         }
+        let bp = if stroke.is_none() { closed_figures(&bp) } else { bp };
         let mut items = vec![];
         if let Some(c) = fill.filter(|c| c[3] > 0) {
             let mut f = FillLayer::new(color(c));
@@ -791,6 +795,29 @@ impl Mapper {
         self.doc.layers = vec![Arc::new(layer)];
         Imported { document: self.doc, kind, warnings: self.warnings }
     }
+}
+
+/// `bp` with every figure that has a segment and no close closed.
+fn closed_figures(bp: &BezPath) -> BezPath {
+    let mut out = BezPath::new();
+    let mut open = false;
+    for el in bp.elements() {
+        match el {
+            PathEl::MoveTo(_) => {
+                if open {
+                    out.close_path();
+                }
+                open = false;
+            }
+            PathEl::ClosePath => open = false,
+            PathEl::LineTo(_) | PathEl::QuadTo(..) | PathEl::CurveTo(..) => open = true,
+        }
+        out.push(*el);
+    }
+    if open {
+        out.close_path();
+    }
+    out
 }
 
 /// Where a line `lead + span` long (along the baseline) starts from the reference point, as

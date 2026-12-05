@@ -183,13 +183,13 @@ pub(crate) fn pt_per_px(ppi: Option<(f64, f64)>) -> (f64, f64) {
 
 /// [`load_sliced`] without the slices.
 fn load(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool) -> Result<Loaded> {
-    load_into(p, cmd, board, link_pdf, &mut vec![])
+    load_into(p, cmd, board, link_pdf, None, &mut vec![])
 }
 
 /// [`load_into`], with the slices of a PSD or PSB file that `importSlices` brings in.
-fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool) -> Result<(Loaded, Slices)> {
+fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: Option<&[u8]>) -> Result<(Loaded, Slices)> {
     let mut slices = vec![];
-    let l = load_into(p, cmd, board, link_pdf, &mut slices)?;
+    let l = load_into(p, cmd, board, link_pdf, given, &mut slices)?;
     Ok((l, slices))
 }
 
@@ -251,9 +251,10 @@ pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Optio
 /// (unless the params name their own box). A PDF/.ai page or an EPS file read from a path is placed
 /// linked with Link when `link_pdf` (false for the queries, which read it embedded). A PSD or PSB
 /// file's slices go to `slices`. A file an importer plug-in places (the one `importer` names, or one
-/// no built-in format reads) is read by it ([`plugin_art`]).
-fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_out: &mut Slices) -> Result<Loaded> {
-    let src = fileio::importer::place_source(p, cmd)?;
+/// no built-in format reads) is read by it ([`plugin_art`]). `given`: the bytes of the file `p`'s
+/// `path` names, read already ([`PlaceJob::with_bytes`]).
+fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: Option<&[u8]>, slices_out: &mut Slices) -> Result<Loaded> {
+    let src = fileio::importer::place_source(p, cmd, given)?;
     let name = fileio::file_name(src.name);
     if let Some(plugin) = fileio::importer::named_for_place(src.name, p, cmd)? {
         return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
@@ -264,11 +265,14 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
         }
         return Ok(Loaded { name, format, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
     }
-    let Some(format) = fileio::detect(src.name, &src.bytes) else {
-        return match fileio::importer::for_place(src.name) {
-            Some(plugin) => plugin_art(name, src.name, &src.bytes, &plugin, p, cmd),
-            None => Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)"))),
-        };
+    let format = fileio::detect(src.name, &src.bytes);
+    if format.is_none_or(|f| !fileio::reads(f))
+        && let Some(plugin) = fileio::importer::for_place(src.name)
+    {
+        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
+    }
+    let Some(format) = format else {
+        return Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")));
     };
     let page = match p.get("page") {
         None => 1,
@@ -786,7 +790,12 @@ pub struct PlaceJob {
     /// The object Replace swaps as it was when Place started.
     replaced: Option<Node>,
     target: Option<Rect>,
+    /// The bytes of the file `path` names, read already ([`PlaceJob::with_bytes`]).
+    bytes: Option<GivenBytes>,
 }
+
+/// The bytes of a file read already, shared with whoever read them ([`PlaceJob::with_bytes`]).
+pub type GivenBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// A file [`PlaceJob::read`] read, which [`Session::place_read`] places.
 pub struct PlaceRead {
@@ -801,6 +810,14 @@ impl PlaceJob {
         str_param(&self.params, "path").or_else(|| str_param(&self.params, "name")).map(fileio::file_name).unwrap_or_else(|| "Untitled".into())
     }
 
+    /// The job placing `bytes` as the file its `path` names, which [`PlaceJob::read`] then does not
+    /// read again: the placed object's link and the journaled params keep the path. Without a
+    /// `path` the bytes are not used.
+    pub fn with_bytes(mut self, bytes: GivenBytes) -> Self {
+        self.bytes = Some(bytes);
+        self
+    }
+
     /// Read and decode the file, as `file.place` does, without the session. The pixels of a PNG,
     /// JPEG, GIF or WebP file are decoded here to check that they can be read (an error when they
     /// can't), a linked image's preview is made from that decode, and the decoded pixels are kept in
@@ -808,7 +825,7 @@ impl PlaceJob {
     /// ([`super::links::readable_and_kept`]).
     pub fn read(self) -> Result<PlaceRead> {
         crate::cancel::check()?;
-        let (mut loaded, slices) = load_sliced(&self.params, PLACE, self.target, true)?;
+        let (mut loaded, slices) = load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_deref().map(AsRef::as_ref))?;
         let linked = loaded.link.is_some() && bool_or(&self.params, "link", true);
         match &mut loaded.art {
             Art::Image(img, _) => {
@@ -967,12 +984,12 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         (true, _) => return Err(bad(PLACE, "replace: select the one object to replace")),
     };
     let replaced = old.and_then(|id| st.doc.node(id)).cloned();
-    Ok(PlaceJob { doc: st.uid, params: s.prefs.with_pdf_font_choice(p), old, replaced, target: board_at(&st.doc, at) })
+    Ok(PlaceJob { doc: st.uid, params: s.prefs.with_pdf_font_choice(p), old, replaced, target: board_at(&st.doc, at), bytes: None })
 }
 
 /// Place the file `read` holds in the active document.
 fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
-    let PlaceRead { job: PlaceJob { params, old, target: read_for, .. }, mut loaded, slices: read_slices } = read;
+    let PlaceRead { job: PlaceJob { params, old, target: read_for, bytes, .. }, mut loaded, slices: read_slices } = read;
     let p = &params;
     let template = bool_or(p, "template", false);
     let at = at_param(p)?;
@@ -983,10 +1000,11 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         None => None,
     };
     // The artboard under `at` as it is now, as a replay of the journal finds it: a DXF drawing laid
-    // out on the artboard it was read for is read again when that artboard changed meanwhile.
+    // out on the artboard it was read for is read again when that artboard changed meanwhile, from
+    // the same bytes when the job was given them.
     let target = board_at(&st.doc, at);
     if loaded.board.is_some() && target != read_for {
-        loaded = load(p, PLACE, target, true)?;
+        loaded = load_into(p, PLACE, target, true, bytes.as_deref().map(AsRef::as_ref), &mut vec![])?;
     }
     // Type reflows rather than scales: its frame takes the size it is placed at.
     let is_text = matches!(loaded.art, Art::Text(_));
@@ -1373,7 +1391,7 @@ pub fn read_info(p: &Value) -> Result<Value> {
     check_switches(p, &["link"], "file.place.info")?;
     check_numbers(p, &["thumbnail"], "file.place.info")?;
     // A PDF/.ai page linked or not has the same size and art.
-    let (mut l, slices) = load_sliced(p, "file.place.info", None, false)?;
+    let (mut l, slices) = load_sliced(p, "file.place.info", None, false, None)?;
     let natural = l.natural;
     let mut out = json!({
         "name": l.name,

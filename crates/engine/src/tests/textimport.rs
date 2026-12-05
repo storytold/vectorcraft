@@ -1160,7 +1160,7 @@ fn place_reads_what_open_reads_and_text_files() {
     assert_eq!(PLACE_EXTS, [OPEN_EXTS, TEXT_EXTS, RTF_EXTS, DOCX_EXTS, DOC_EXTS].concat());
     let filters: Vec<_> = cmd::fileio::place_filters().collect();
     let word: (&str, &[&str]) = ("Word", &["docx", "doc"]);
-    assert_eq!((filters.first(), filters.last()), (Some(&("All placeable files", PLACE_EXTS)), Some(&word)));
+    assert_eq!((filters.first(), filters.last()), (Some(&("All placeable files", cmd::fileio::place_exts())), Some(&word)));
     assert_eq!(filters.get(filters.len() - 3..), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
     // File › Open lists them in "All readable files", after the formats it reads, and in filters
     // of their own after the format filters; the documents File › Open reads (Batch's source files,

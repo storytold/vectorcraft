@@ -1,6 +1,6 @@
 use super::dispatch::{BRIEF, MAX_SIDE_WINDOW, MENU_FILTER, TRACE_VIEWS};
 use super::handlers::MAX_DIALOG_FIELDS;
-use super::{FORMATS, OPEN_EXTS, SAVE_FORMATS, Value, format, json};
+use super::{FORMATS, SAVE_FORMATS, Value, format, json, open_exts};
 
 // ---------- schemas ----------
 
@@ -365,7 +365,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Open file",
             &format!(
                 "Open a file as a new, active document: .{} (see run_command document.formats). Templates (.ait, native templates) open as a new untitled document. A text, RTF or Word file (.txt, .rtf, .docx, .doc) opens as a new letter-size document of its text as area type. The reply's `warnings` say what didn't come in as it was (an EPS shown as its preview image says why its PostScript couldn't be read). A file of an extension no built-in format reads opens with the installed importer plug-in that lists it; `importer` names the importer to use (File › Open With), also for an extension a built-in format reads, and `params` gives that importer's parameters.",
-                OPEN_EXTS.join(", .")
+                open_exts().join(", .")
             ),
             obj(
                 json!({

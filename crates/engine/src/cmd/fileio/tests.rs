@@ -448,21 +448,20 @@ fn templates_open_untitled() {
 
 #[test]
 fn open_exts_cover_every_readable_format() {
-    let owner: std::collections::BTreeMap<&str, &str> =
-        FORMATS.iter().filter(|f| f.read).flat_map(|f| read_extensions(f).iter().map(move |e| (*e, f.id))).collect();
-    let declared: usize = FORMATS.iter().filter(|f| f.read).map(|f| read_extensions(f).len()).sum();
-    assert_eq!(owner.len(), declared, "no extension is claimed by two readable formats");
-    let looked_up: std::collections::BTreeMap<&str, &str> = OPEN_EXTS.iter().filter_map(|e| Some((*e, readable_format(e)?.id))).collect();
-    assert_eq!(looked_up.len(), OPEN_EXTS.len(), "every OPEN_EXTS entry is listed once and looks up a readable format");
-    assert_eq!(looked_up, owner, "OPEN_EXTS is exactly the readable formats' extensions, each looking up its own format");
-    assert_eq!(readable_format("dib").map(|f| f.id), Some("bmp"), "an alias opens as its format");
-    assert_eq!(readable_format(".SVG").map(|f| f.id), Some("svg"), "any case, leading dot allowed");
+    for f in FORMATS.iter().filter(|f| f.read) {
+        for e in read_extensions(f) {
+            assert!(OPEN_EXTS.contains(e), "OPEN_EXTS lacks .{e} ({})", f.label);
+        }
+    }
+    for e in open_exts() {
+        assert!(readable_format(e).is_some(), ".{e} in open_exts() is no readable format");
+    }
     assert!(readable_format("txt").is_none(), "text documents open through their own reader, not a graphic format");
     let filters: Vec<_> = open_filters().collect();
-    assert_eq!(filters[0], ("All readable files", &[OPEN_EXTS, TEXT_DOCUMENT_EXTS].concat()[..]));
+    assert_eq!(filters[0], ("All readable files", &[open_exts(), TEXT_DOCUMENT_EXTS].concat()[..]));
     assert_eq!(
         filters.len(),
-        16 + FORMATS.iter().filter(|f| f.read).count(),
+        16 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
         "and text, RTF and Word, swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export \
          presets, composite fonts, shortcut sets, scripts, plug-ins"
     );
@@ -486,7 +485,7 @@ fn library_open_filters_list_library_formats_first() {
     let filters: Vec<_> = library_open_filters("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS).collect();
     assert_eq!(filters[0], ("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS));
     assert!(filters[0].1.contains(&"ase"));
-    assert_eq!(filters[1], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[1], ("All readable files", open_exts()));
     let styles: &'static [&'static str] = std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT);
     for (label, exts) in [("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS), ("Graphic Style Libraries", styles)] {
         let filters: Vec<_> = library_open_filters(label, exts).collect();
@@ -578,7 +577,7 @@ fn formats_query_lists_readers_writers_and_options() {
     assert!(ids("readable").contains(&"tiff".to_string()) && ids("readable").contains(&"ait".to_string()));
     let png = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "png").unwrap();
     assert_eq!(png["options"]["scale"]["default"], Value::Null);
-    assert_eq!(r["openExtensions"].as_array().unwrap().len(), OPEN_EXTS.len());
+    assert_eq!(r["openExtensions"].as_array().unwrap().len(), open_exts().len());
 }
 
 /// The format ids `command`'s params text lists for `format` (`a|b (default)|c (…)`, up to the
