@@ -329,6 +329,7 @@ fn clearing_a_dialog_preview_uses_only_the_shown_base_objects() {
         let params = json!({});
         assert!(preview.run(&mut app, true, "Flood Fill Artboards", "addon.document.floodFillArtboards", &params).unwrap().is_ok());
         preview.keep_outside_edits(&mut app);
+        assert!(!app.session.active().unwrap().selection.objects.is_empty());
         assert!(app.session.active().unwrap().selection.objects.iter().all(|id| original.node(*id).is_none()));
         if include_base_object {
             app.session.active_mut().unwrap().selection.add(selected[0]);
