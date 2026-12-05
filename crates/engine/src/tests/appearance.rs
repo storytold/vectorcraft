@@ -885,21 +885,22 @@ fn an_aligned_remove_or_duplicate_leaves_another_effect_at_its_index_alone() {
         run(&mut s, "effect.apply", json!({"ids": [b.0, c.0], "effect": "stylize.feather", "item": null}));
         run(&mut s, "effect.apply", json!({"ids": [a.0, c.0], "effect": "blur.gaussian", "item": null}));
         // a has [blur], b [feather], c [feather, blur].
-        let ids = |s: &Session, id: NodeId| node(s, id).appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
-        let before = [a, b, c].map(|id| ids(&s, id));
+        let effects = |s: &Session, id: NodeId| node(s, id).appearance.effects.clone();
+        let (blur, feather) = (effects(&s, a), effects(&s, b));
+        assert_eq!(effects(&s, c), [feather.clone(), blur.clone()].concat());
         let reply = run(&mut s, command, json!({"ids": [a.0, b.0, c.0], "index": 0, "item": null, "aligned": true}));
-        let blurs = |s: &Session, id: NodeId| ids(s, id).iter().filter(|e| *e == "blur.gaussian").count();
-        assert_ne!((blurs(&s, a), blurs(&s, c)), (1, 1), "{command}: a's blur and c's equal one, after its feather");
-        assert_eq!(blurs(&s, a), blurs(&s, c), "{command}");
-        assert_eq!(ids(&s, c)[0], before[2][0], "{command}: c's feather is at the first object's index");
-        assert_eq!(ids(&s, b), before[1], "{command}: b has a feather and no blur");
+        // The blur is gone, or has one copy right after it; every feather is as it was.
+        let blurs = if command == "effect.remove" { vec![] } else { [blur.clone(), blur].concat() };
+        assert_eq!(effects(&s, a), blurs, "{command}: a's blur");
+        assert_eq!(effects(&s, c), [feather.clone(), blurs].concat(), "{command}: c's equal blur, after its feather");
+        assert_eq!(effects(&s, b), feather, "{command}: b has a feather and no blur");
         assert_eq!((&reply["ids"], &reply["skipped"]), (&json!([a.0, c.0]), &json!([b.0])), "{command}: {reply}");
         assert!(reply["warning"].as_str().is_some_and(|w| !w.is_empty()), "{command}: {reply}");
     }
 }
 
-/// Several indices at once: a target left out of each of them is listed once, and counted once
-/// in the warning.
+/// Several indices at once: every one of them is removed where the object has them, and a target
+/// left out of each of them is as it was, listed once, and counted once in the warning.
 #[test]
 fn an_aligned_remove_of_several_effects_lists_each_object_left_out_once() {
     let mut s = session();
@@ -909,7 +910,11 @@ fn an_aligned_remove_of_several_effects_lists_each_object_left_out_once() {
     }
     run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "stylize.feather", "item": null}));
     run(&mut s, "effect.apply", json!({"ids": [c.0], "effect": "distort.roughen", "item": null}));
+    let effects = |s: &Session, id: NodeId| node(s, id).appearance.effects.clone();
+    let before = [b, c].map(|id| effects(&s, id));
     let reply = run(&mut s, "effect.remove", json!({"ids": [a.0, b.0, c.0], "indices": [0, 1], "item": null, "aligned": true}));
+    assert!(effects(&s, a).is_empty(), "a loses its blur and its twist: {:?}", effects(&s, a));
+    assert_eq!([b, c].map(|id| effects(&s, id)), before, "a feather and a roughen are neither");
     assert_eq!((&reply["ids"], &reply["skipped"]), (&json!([a.0]), &json!([b.0, c.0])), "{reply}");
     let warning = reply["warning"].as_str().unwrap_or_default();
     assert!(warning.contains("of 3 ") && !warning.contains('5'), "three objects were given: {warning}");
