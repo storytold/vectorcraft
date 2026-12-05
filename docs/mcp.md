@@ -42,12 +42,18 @@ does: open VectorCraft and wait for it (the default), run the call in a session 
 the agent folders, or answer with an error that asks to open VectorCraft. `--when-closed
 launch|headless|error` overrides the choice for one server. A session that went headless stays headless, so
 documents don't move under the agent. While agents may not use VectorCraft, plain `mcp` runs headless with
-only the folders given on its command line, as before.
+only the folders given on its command line, as before. If no agent folder is set and the default folder cannot
+be created, a headless agent session has no file access. Its `agent_folders` response lists no folders.
+
+A UI-only tool returns the window-required message when the session is headless. This includes when the
+closed-app policy selects headless mode, such as `--when-closed headless` with a stale connection file
+whose port has no listener. For plain `mcp`, the tool returns any error reported by window lookup,
+launch, or authentication.
 
 Preferences › AI Integrations shows the switch's state, the port agents connect on, Control Port (0: any free
 port), the two folders and the closed-app choice. Without the `AI-MCP` flag it only says that agents use
 VectorCraft without a window. The same settings are the UI command `prefs.agents {controlPort?, readRoot?,
-writeRoot?, whenAppClosed?}`, which agents' own requests can read but not change. Once input injected through
+writeRoot?, whenAppClosed?}`, which agents' own requests and `--control` clients can read but not change. Once input injected through
 the control channel has reached the open Preferences window, OK and Apply in that window put the agent
 settings back as they were read and save none of them; the person changes them in a Preferences window
 they open again. An OK or Apply sent by a control request is refused when it would change an agent setting,
@@ -78,6 +84,10 @@ Use `run_command` with these engine commands (the `command_run` alias takes the 
 
 `links.marked` refreshes file status and returns `{on, images: [{id, bounds: [x0, y0,
 x1, y1]}]}` for visible missing linked images and placed documents in the active document.
+A caller whose read folders do not cover the same files as those the document was opened
+with, and a call made from a script command, gets an answer
+that lists a linked file it cannot read as missing, even when the file exists and the canvas
+shows no marker for it. The markers on the canvas stay as they are.
 When the toggle is off, `images` is empty; `links.list {show: "missing"}` still lists missing
 links independently. Neither command changes selection or undo history. `view.showMissingLinks`
 never reads linked files, so it returns at once even for a large or slow file; `links.marked` is
@@ -866,7 +876,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `set_paint` | `{fill?, stroke?, strokeWidth?, ids?}` | Applies to the selection (or `ids`) and becomes the default for new art. Returns `{applied, objects}`: `objects` is the number of objects painted, as the `objects` of the `paint.setFill`, `paint.setStroke` and `stroke.set` replies (the largest of them): a selected group counts the objects inside it. When it is 0, a `note` says that only the paint for new art changed. When some of those commands painted objects and others painted none (a fill while the Shape Builder is the active tool, say), `unpainted` lists the commands that painted none, with a `note`. |
 | `press_key` | `{key, mods?}` | Remote: a real key event. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). |
 | `type_text` | `{text}` | Remote only. |
-| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` cannot change a `__` field other than the dialog's controls held under a `__` name (such as Save PDF's `__section` or the Preferences `__search`): the `__command` and `__params` of a `confirm` or `command` dialog, and every other `__` field that holds what OK acts on, are refused with "the `<kind>` dialog cannot set protected field `<field>`", so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`) and the reply to `confirm` or `cancel` (or `null`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "discard", value: true}], action: "confirm"}` closes without saving and `{action: "cancel"}` cancels the close or quit. |
+| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` cannot change a `__` field other than the dialog's controls held under a `__` name (such as Save PDF's `__section` or the Preferences `__search`): the `__command` and `__params` of a `confirm` or `command` dialog, and every other `__` field that holds what OK acts on, are refused with "the `<kind>` dialog cannot set protected field `<field>`", so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`) and the reply to `confirm` or `cancel` (or `null`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
 | `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window; `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
@@ -3179,7 +3189,8 @@ through `$`:
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), set with `object.setProps`; `COLORBLEND` and `SATURATIONBLEND` are the Color and Saturation modes, and any other value
   throws `blendingMode needs a BlendModes value`), `position`, `left`, `top`, `width`, `height`, `geometricBounds`, `visibleBounds`, `controlBounds` (the
   visible bounds with the anchors and direction handles of the shown paths in the item; a clip group or clipping
-  layer takes in only its clipping path's; in a document in the back, type
+  layer takes in only its clipping path's, and the source art a Shaper Group or a tracing keeps is left out; in a
+  document in the back, type
   not measured yet is measured first, as the switch to that document would measure it; a valid
   `position`, `left`, `top`, `width` or `height` equal to the value an object that holds no type, symbol instance
   or placed document already has is not applied, and its document stays in the back), `editable` (false for an
@@ -3222,7 +3233,9 @@ through `$`:
   including guide paths while Lock Guides is on, throw `Cannot select`. `move` with the object itself
   as the relative object and `PLACEBEFORE` or `PLACEAFTER` leaves it where it is and adds no undo step. When `move`
   or `remove()` takes the last path out of a compound path, the compound path stays, empty, so a script that holds
-  it can still read it (`remove()` runs `edit.clear` with `keepEmpty: true`). An object with nothing in it, such
+  it can still read it (`remove()` runs `edit.clear` with `keepEmpty: true`). The compound path's
+  `pathItems.removeAll()` also leaves it, empty. `pathItems.removeAll()` throws and deletes nothing when it would
+  delete the clipping path of a group or layer that keeps other objects. An object with nothing in it, such
   as an empty group or that compound path, reads its bounds, `position`, `width` and `height` as zeros, and
   assigning them does nothing (VectorCraft's own rule). `duplicate` on a path inside a compound path throws
   `Duplicating a path inside a compound path is not available yet`, and `zOrder` on one throws
@@ -3272,7 +3285,8 @@ through `$`:
   shows. A read with a name that nothing has, a name the collection class lacks as a member included, throws
   `Not found`; `"name" in pageItems` is false then, and assigning to such a name throws `Not found` too
   (VectorCraft's own rule). A read with the text of a number that is not an array index, such as
-  `pageItems["-1"]`, `pageItems[1.5]` or `documents["NaN"]`, looks for an object of that name and gives `undefined`
+  `pageItems["-1"]`, `pageItems[1.5]` or `documents["NaN"]`, on the document's collections, a layer's, group's or
+  compound path's collections and `artboards`, looks for an object of that name and gives `undefined`
   when nothing has it; assigning to such a name is then ignored outside strict mode and throws a `TypeError` in
   strict mode code or with `#strict on`, instead of `Not found`. This applies only to the text JavaScript writes for that number: `pageItems["1.50"]` is a
   plain name and throws `Not found` when nothing has it. `"-1" in pageItems` is true when an object has that name; `index(key)` takes a number as
@@ -3294,10 +3308,11 @@ through `$`:
   tab as it was. A command that selects the objects it changes leaves the current layer and the highlighted Layers
   panel rows as they were before the change. A bad value throws an error and changes nothing. An object that was
   deleted, that a named engine kept from an earlier run, or whose document was reverted with `file.revert`, throws
-  `Stale page item`. Layer objects also become stale after their document is reverted, and so do the `pageItems`,
-  `groupItems` and `compoundPathItems` of a layer or group, the `pathItems` of a compound path (`Stale page item`)
-  and `Artboard` objects (`Stale artboard`); the document's own collections list the reverted document.
-  `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's `pathItems`,
+  `Stale page item`. Layer objects also become stale after their document is reverted, and so do the `layers`,
+  `pageItems`, `groupItems`, `compoundPathItems` and `pathItems` of a layer, group or compound path read before the
+  revert (`Stale page item`) and `Artboard` objects (`Stale artboard`); the document's own collections list the
+  reverted document.
+  `removeAll()` on any `pathItems`, on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's
   `groupItems` or `compoundPathItems`, throws and deletes nothing when it would delete the clipping path of a group
   or layer that keeps other objects that are not ruler guides. `removeAll()` on the `pathItems` of a compound path that is such a clipping
   path throws the same way, since it would leave the clipping path empty. The document's `pathItems.removeAll()` still deletes the paths of a group that
@@ -3308,7 +3323,8 @@ through `$`:
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
-  and delete nothing. `remove()`, the document's `pageItems.removeAll()` and any `textFrames.removeAll()` that
+  and delete nothing. If these checks pass, `remove()` on a tracing's shown, unlocked source image that is not on a
+  locked artboard throws `a tracing's source image cannot leave its tracing` and deletes nothing. `remove()`, the document's `pageItems.removeAll()` and any `textFrames.removeAll()` that
   delete the clipping path of a clip group or clipping layer also release that clipping mask in the same undo step,
   so the object above the clipping path does not become the new clipping path; a deletion that leaves the clipping
   path keeps the mask. When the released group is named `Image Trace` and an image would be left at its bottom, they
@@ -3350,13 +3366,13 @@ through `$`:
   layers it throws, since a document keeps at least one layer. Assigning a layer to `activeLayer` runs
   `layer.setCurrent`. A `Layer` (https://ai-scripting.docsforadobe.dev/jsobjref/Layer/) has `typename`, `name`,
   `visible`, `locked`, `printable`, `preview`, `dimPlacedImages`, `opacity` (0 to 100), `color`, `parent`,
-  `layers`, `pageItems`, `groupItems`, `compoundPathItems`, `zOrderPosition`, `hasSelectedArtwork`, `isIsolated`,
-  `move(relativeObject, insertionLocation?)`, `remove()` and `zOrder(method)`. Its properties run
+  `layers`, `pageItems`, `groupItems`, `compoundPathItems`, `pathItems`, `zOrderPosition`, `hasSelectedArtwork`,
+  `isIsolated`, `move(relativeObject, insertionLocation?)`, `remove()` and `zOrder(method)`. Its properties run
   `layer.setProps`, and `opacity` runs `object.setProps`. `opacity` reads rounded to 4 decimals; assigning the number it
   reads, or one that stores as the same opacity, runs no command. `move` and `zOrder` run `node.move`; a layer goes into
   another layer, to the top level of the document, or directly above or below another layer. Every page item has
   `layer`, the layer it is in. A `GroupItem` (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/) also has
-  `clipped`, `pageItems`, `groupItems` and `compoundPathItems`, and a `CompoundPathItem`
+  `clipped`, `pageItems`, `groupItems`, `compoundPathItems` and `pathItems`, and a `CompoundPathItem`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItem/) has `pathItems`. `groupItems`
   (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItems/) and `compoundPathItems` have `length`, `[i]`,
   `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`.
@@ -3373,9 +3389,9 @@ through `$`:
   VectorCraft's own rules: `layers` lists layers top first, as the Layers panel shows them. A layer's or group's
   `pageItems`, `groupItems` and `compoundPathItems`, and a compound path's `pathItems`, list the objects directly in
   it, topmost first. The document's `groupItems` and `compoundPathItems` hold every group or compound path at any
-  depth, in the order of the document's `pageItems`. A layer's `pageItems` leave out its sublayers, and a compound
-  path's `pathItems` are `PathItems` objects with `length`, `[i]`, `index`, `getByName`, `removeAll` and string conversion.
-  Their path creation methods throw an error; a script can move existing paths into the compound path.
+  depth, in the order of the document's `pageItems`. A layer's `pageItems` leave out its sublayers. A compound
+  path's `pathItems` are a `PathItems` collection: `add()` and its shape methods make the new path inside the
+  compound path.
   Scoped collections support `toString()` and `String()`. For `Layers`, `GroupItems`, `CompoundPathItems` and
   `Artboards`, the conversion throws the same error as `typename` once the container is deleted or the document is
   closed. A layer's or artboard's `name` takes a number or a boolean as
@@ -3416,11 +3432,12 @@ through `$`:
   run leaves it). The report also lists a document whose active artboard has another index when the run ends because
   artboards were inserted, removed or reordered before it, and a document the run opened in which an artboard was
   chosen. The chosen artboard stays active when another is inserted before it, even if it was already the active
-  one. An index outside the list throws a
-  `RangeError`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
-  `Stale artboard`. `Layer.pathItems`, `blendingMode`, `artworkKnockout` and `sliced`, `GroupItem.pathItems` and
-  `GroupItems.createFromFile` throw an error that says they are not available yet. `GroupItems.createFromFile` on a
-  collection whose document, layer or group was deleted throws `Stale page item` or `Stale document` first.
+  one. `insert`, `remove` and `setActiveArtboardIndex` throw a `RangeError` for an index outside the list. Reading
+  an index past the last artboard gives `undefined` from `artboards[i]` and throws `Not found` from
+  `artboards.index(i)`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
+  `Stale artboard`. `Layer.blendingMode`, `artworkKnockout` and `sliced` and `GroupItems.createFromFile` throw an
+  error that says they are not available yet. `GroupItems.createFromFile` on a collection whose document, layer or
+  group was deleted throws `Stale page item` or `Stale document` first.
 - `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;
   default: the current layer), on top of its contents or at `index` (0 is the bottom; in a clipping layer or group,
   index 0 puts it directly above the clipping path; in an Image Trace object, index 0 is refused and changes nothing,
@@ -3429,7 +3446,8 @@ through `$`:
   gives `{id}`. With `compound: true` it adds an empty compound path instead, as one undo step named Compound Path.
   An omitted key takes its default (`parent`: the current layer; `index`: on top; `compound`: false).
   Explicit `null` is refused for `parent`, `index` and `compound`.
-  The selection stays as it is. `node.move` also puts a path into a shown, unlocked compound path, where the path
+  The selection stays as it is. `node.move` also puts a path into a shown, unlocked compound path (its layer and
+  groups shown and unlocked too, and not on a locked artboard unless it is new art there that is still selected), where the path
   gives up its own paint (a clip group's or clipping layer's clipping path is refused until its mask is released), and an empty compound path takes the paint the first path that goes in was drawn with. A
   path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint and pixel
   alignment, and a pixel-aligned compound path snaps a path it takes to the pixel grid. `node.move` leaves the
@@ -3742,8 +3760,18 @@ through `$`:
   new path goes on that editing layer, and the call throws and makes no path when that layer is locked or hidden.
   The call also throws and makes no path when the document has layers and every one is locked or hidden.
   These creation commands take `onLayer: layerId` to draw normally on that layer and
-  record this placement for replay. A null `onLayer` draws normally on the active layer.
-  A `PathItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item
+  record this placement for replay. A null `onLayer` draws normally on the active layer. A layer's and a group's `pathItems`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Layer/, https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/)
+  have the same members, and their `parent` is that layer or group. Their `add()` and shape creators put the new path
+  on top of that layer's or group's contents, with the current layer left as it was: the path is made with the
+  container's layer as the current one (`layer.setCurrent`) and, for a group, moved into it with `node.move`, in the
+  run's one undo step. VectorCraft's own rules: a layer's or group's `pathItems` list the paths directly in it,
+  topmost first, leaving out paths in its groups, compound paths and sublayers; a layer or group that is hidden or
+  locked, or that is in a hidden or locked layer or group, throws `Cannot add a path to a hidden or locked layer or
+  group` and no path is made. A Live Paint group's `pathItems`, `groupItems` and `compoundPathItems` throw
+  `Cannot add an object to a Live Paint group` from their `add()` and the shape methods, and nothing is made; a Live
+  Paint group that is hidden or locked, or that is in a hidden or locked layer or group, throws the hidden-or-locked
+  error above instead. A `PathItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item
   members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
   `guides`, `clipping`, `selectedPathPoints`, `setEntirePath(points)`, `filled`, `fillColor`, `fillOverprint`,
   `stroked`, `strokeColor`, `strokeOverprint`, `strokeWidth`, `strokeCap`, `strokeJoin`, `strokeMiterLimit` (1 to
@@ -3759,6 +3787,13 @@ through `$`:
   the points of another path in the same Objects on Path group, and when the script ends;
   a path aligned to the pixel grid, or in an object that is, is written at each change, so its points
   read as the grid snaps them.
+  Setting `closed` to true on a path with no points gives it an empty closed subpath. When the points are written,
+  selected anchors and segments that the path no longer has are deselected, and the path is deselected when none of
+  its selected anchors is left or it has no points. `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
+  selected, except that a selected segment that starts or ends at the removed point is deselected, and so is its other
+  anchor unless another selected segment still uses it. When every anchor left is selected and no segment is, the
+  path is selected as a whole. On a path aligned to the pixel grid, or in an object that is, which is written at each
+  change, the removal can clear the direct selection.
   `pathPoints`
   (https://ai-scripting.docsforadobe.dev/jsobjref/PathPoints/) has `length`, `[i]`, `index(i)`, `add()` and
   `removeAll()`, and each `PathPoint` (https://ai-scripting.docsforadobe.dev/jsobjref/PathPoint/) has `anchor`,
@@ -4003,7 +4038,8 @@ through `$`:
   https://web.archive.org/web/20170621180804/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2015_3/Illustrator%20VBScript%20Reference.pdf
   describes it, and returns `undefined` once every step has run. The actions come from `script.run`'s `actions`; the
   app passes the Actions panel's actions with their included steps, and a recorded `command.batch` step gives its own
-  steps. A step that acts on the active artboard (Paste in Place, in Front and in Back, Align, Distribute Objects and
+  steps. A step that acts on the active artboard (Add Artboard Guides, Paste in Place, in Front and in Back, Align,
+  Distribute Objects and
   Distribute Spacing to the artboard, Select › All on Active Artboard, Edit Symbol, Fit to Artwork Bounds and Fit to
   Selected Art) and does not name one acts on the active document's active artboard. Once the script has called
   `setActiveArtboardIndex` on that document, it is the artboard the script chose while that artboard exists. If it
@@ -8649,7 +8685,8 @@ and `layerRows`, the rows highlighted in the panel.
   that is the target, which would put them inside it (#8237). Dragging the
   selected-art square is `layer.move` with the selected objects. `node.move {id, parent?, index}` is the low-level
   form with the same nesting rules; unlike `layer.move`, it also moves a row into a locked layer or group, and it puts
-  a path into a shown, unlocked compound path (see `object.newGroup` for the paint the path keeps or takes). A row that
+  a path into a shown, unlocked compound path whose layer and groups are also shown and unlocked and that is not on
+  a locked artboard unless it is new art there that is still selected (see `object.newGroup` for the paint the path keeps or takes). A row that
   either command puts into a Live Paint group from elsewhere (inside it, or above or below one of its rows) joins the
   group's paths as `livePaint.merge` adds them, in one "Merge Live Paint" undo step, and the group is selected and
   listed in `layer.move`'s `ids` in its place; paths, compound paths, groups of them and Live Paint groups can join,
@@ -11476,8 +11513,8 @@ settings whose label, section or category contains it, ignoring case, in the int
 "No settings found". Choosing a setting sets `__category` to its category, sets `__found` to its key (the row is
 highlighted until another category is shown) and clears `__search`. Cmd/Ctrl+F focuses the field again; Escape in the
 field with text clears it, and Escape in the empty field closes the dialog. Its Reset Preferences button opens a
-`resetPreferences` question (fields `message`, `detail`) over Preferences: `ui.dialog.cancel` shows Preferences again
-as it was, and `ui.dialog.confirm` shows it again with every preference at its default value, applied by OK in
+question over Preferences, which `ui.inspect` does not list in `dialogs`. While it shows, `ui.dialog.cancel` on
+Preferences answers it and shows Preferences again as it was, and `ui.dialog.confirm` shows it again with every preference at its default value, applied by OK in
 Preferences. `prefs.reset` resets the preferences at once, without the question. OK in Preferences writes only the
 fields changed in the dialog since it opened or since its last Apply, so a preference, Smart Guides, Snap to Grid,
 Enable Contextual Task Bar or the document's units changed some other way while it is open (a command, a panel menu,
@@ -11839,6 +11876,20 @@ clipping path when placed, linked, relinked, updated, or embedded. `file.place.i
 report CMYK for these images. VectorCraft's native CMYK limit is 67,108,864 pixels. Composites with transparency,
 images beyond that limit, and native samples beyond the allocation allowance use the RGB import path, subject to
 its allocation limit. Importing individual layers with `layers: true` retains its existing behavior.
+Editable art that `file.place` places (with `link: false` or from `dataBase64`) and that `links.embed` embeds brings
+the composite fonts its type and graph labels name, including those of the symbols, patterns and brushes it uses.
+Placement first reuses an equal composite font with the same name (in any case) in the document, keeping its name.
+Otherwise, a composite font whose name the document already uses (for a different composite font, a part of one, or a family its
+type or styles name) or that an installed font has, joins under a free name such as "Name 2", unless the document
+already has an equal definition under another name, which the placed art then uses; the placed art is renamed to
+match. When the placed art uses a composite font that its file defines, these checks run before either document
+changes, and the placement fails and changes nothing with one of these errors: "a document
+keeps at most 256 composite fonts" (when the placed art uses more than 256, the document has more than 256, or more
+than 256 remain after equal definitions are shared); "two incoming composite fonts are named `<name>`"; "`<name>` is
+the name of an installed font"; "the composite fonts in the placed art and document cannot stand together"; "no free
+name for a placed composite font"; or an error for an invalid definition as stored in the file, such as
+"`<name>` can't name a composite font", "a composite font keeps at most 64 character sets" or a part's size out of range.
+Placement does not trim composite font or character set names as `type.compositeFonts.set` does.
 
 `file.place.info` describes a file without placing it and `image.info` reports a placed image's link, colour mode and
 effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with several files: headless, drive it
@@ -13268,8 +13319,13 @@ Each of these adds one warning, with a count: images and pattern brushes whose b
 out; clips that can't be applied as the file sets them; and raster operations other than a plain copy, drawn as a
 plain copy or left out.
 `clipboard.importEmf {dataBase64, center?}` loads an EMF or WMF picture into the clipboard for `edit.paste`; the app
-pastes `image/emf` from the system clipboard ahead of text and bitmaps when the platform's clipboard service offers it
-(the Windows desktop service doesn't read metafiles yet).
+pastes `image/emf` from the system clipboard ahead of text and bitmaps when the platform's clipboard service offers it.
+On Windows the desktop app reads the enhanced metafile (`CF_ENHMETAFILE`) that CAD and office apps copy as vector art;
+Windows makes one from an older metafile (`CF_METAFILEPICT`) too.
+`clipboard.importCad {dataBase64, format: "dxf"|"dwg"|"hpgl", center?}` loads a DXF or DWG drawing or an HP-GL plot
+file into the clipboard for `edit.paste`, read as `document.open` reads the file (DXF and DWG: the Model layout at 1:1
+in the drawing's unit); data that is not the format named is refused. The app runs it for a `.dxf`, `.dwg` or HP-GL file
+copied in a file manager, when the paste asks for vector art.
 
 The type size comes from the font's height. A negative height is the em. A positive height is the character cell, and
 the em is the cell times the face's units per em divided by its OS/2 `usWinAscent` plus `usWinDescent`, with a
@@ -14798,21 +14854,21 @@ nothing changes, no undo step is recorded. An empty `find` is an error in all th
 {"name":"run_command","arguments":{"command":"edit.findNext","params":{"find":"colour","wholeWord":true,"from":{"id":12,"start":4,"end":9}}}}
 ```
 
-In the app, Edit › Find and Replace… opens a dialog that stays open (kind `findReplace`), with Find and Replace With
-fields, Match Case, Find Whole Word, Search Backwards, Check Hidden Layers and Check Locked Layers, and Find, Replace,
-Replace & Find, Replace All and Done. Its fields are `find`, `replace`, `matchCase`, `wholeWord`, `backwards`,
-`hiddenLayers`, `lockedLayers` and `action`; `ui.dialog.confirm` runs the `action`: `find` (the default), `replace`,
-`replaceFind`, `replaceAll` or `done`, which closes the dialog. It refuses an `action` whose button the open tab does
-not show: `find` runs on the Find and Replace tabs, `replace`, `replaceFind` and `replaceAll` on the Replace tab, and
-`done` on every tab. The dialog shows the match found in its line of text
+In the app, Edit › Find and Replace… opens a dialog that stays open, with Find and Replace With fields, Match Case,
+Find Whole Word, Search Backwards, Check Hidden Layers and Check Locked Layers, and Find, Replace, Replace & Find,
+Replace All and Done. `ui.inspect` lists it last in `dialogs`, with key null. Its fields are `find`, `replace`,
+`matchCase`, `wholeWord`, `backwards`, `hiddenLayers`, `lockedLayers` and `action`, and it also lists `tab`, `more`,
+`goToKind`, `goToTarget` and the read-only `message`. `ui.dialog.confirm` runs the `action`: `find` (the default),
+`replace`, `replaceFind`, `replaceAll` or `done`, which closes the dialog. It refuses an `action` whose button the open
+tab does not show: `find` runs on the Find and Replace tabs, `replace`, `replaceFind` and `replaceAll` on the Replace
+tab, and `done` on every tab. The dialog shows the match found in its line of text
 with its place among the matches. Replace and Replace & Find change a match that Find reached with the Find text and
 the options as they are now, and find one otherwise. Enter runs Find. Edit › Find Next goes on from the dialog's last
 search while the dialog is closed, and opens the dialog when there has been none. A place the search reached in one
 document is not used in another, nor once the Find text or an option that decides a match changes: the search then
 starts again as it does without `from`. `ui.paramDialog` opens
 the dialog on the last search, with the fields its `params` give in its place. A null field gives none, and a field of
-the wrong type is an error that leaves the dialog closed. Once it is open, `ui.dialog.confirm` with a field of the
-wrong type runs no action and returns the error.
+the wrong type is an error that leaves the dialog closed.
 
 For other command dialogs, `params.__doc` can supply a document uid. The dialog previews and confirms only while
 that document is active. Confirming after a document switch closes the dialog without running its command.
@@ -18826,11 +18882,21 @@ records the value used, and a replay of that entry scales corners the same way w
 | `addon.arrange.groupRows` | `direction`: `row` (vertical extents), `column` (horizontal extents) (`row` when omitted; `null` is invalid). Parameters must be an object. | Groups the selected objects (at most 20000) into one group for each row (column): an object joins a row when its visual bounds overlap the row's extent from top to bottom (left to right). Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is. Each new group goes where its frontmost member was in the stacking order, and the groups (top to bottom, or left to right) and the objects left alone stay selected; with no row of two objects or more it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.randomizeOpacity` | `min`, `max` % 0…100 (30, 100; `min` not more than `max`); `seed` whole number (0); `ids` (the selection) | Gives each selected object its own opacity (the object opacity the Transparency panel sets), picked at random and evenly from `min` to `max`; the same seed, objects and range give the same opacities. Groups take one opacity of their own; the objects inside keep theirs. A run that changes no opacity, such as `min` and `max` both at the opacity every object has, records no undo step. → `{count}` |
 | `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `corners` (the Scale Corners preference); `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
+| `addon.arrange.artboardGuides` | `offset` pt −1000000…1000000 (0: on the artboard's edges; more than 0 outside them, less than 0 inside); `artboards` [index…] (0-based; the active artboard); `artboard` index (the active artboard, which the app passes; the view's when left out, and the journal then records it for a replay); `all` (false; true: every artboard; not with `artboards`) | Adds a rectangular guide path around each of those artboards, `offset` from its edges, on the topmost top-level layer named Artboard Guides (made above the other layers when there is none; it keeps its lock and visibility). It acts on artboards, not on the selection. The guides have the current paint, which `view.guides.release` gives back with the path. A guide anywhere in that layer with the same rectangle is not added again, and a run that adds none makes no step. An inset that leaves an artboard no width or no height, and a guide edge more than 4,000,000 pt from the origin, are errors. Off without artboards. → `{ids, layer, skipped}` |
 | `addon.arrange.markBounds` | `style`: `corners`, `rectangle` (`corners`); `bounds`: `geometric` (strokes not counted), `visual` (strokes, brush art and effects as drawn) (`geometric`); `length` pt 0.001…1000000 (10, for `corners`); `weight` pt 0.01…1000 (1); `color` (`#ff0000`; an RGB color takes the document's color mode) | Draws marks on the bounds of each selected object (at most 20000), not around the whole selection: a group named Corner Marks of four L-shaped marks, one on each corner with its two legs running inward along the edges (each leg at most half the side it runs along), or a rectangle named Bounds. The marks have no fill and the stroke given, and go directly above their object, or above the outermost clip group, clipping sublayer or live object (a blend, compound path, compound shape, Shaper group, Objects on Path group, Live Paint group, dimension, graph, flare, envelope, mesh, repeat, intertwine, Image Trace group, generated art group, graph series, graph design copy or clipping pieces group) that holds it, so a blend key or compound shape operand gets its marks outside the live object. In isolation mode, an object whose marks would go outside the isolated art is an error that makes no step. Selected parts of compound paths, envelopes, meshes, repeats, Shaper groups and blends with a stored spine or Align to Path, and hidden Image Trace sources, are measured as the outermost such live object, with one set of marks per object. Other blend keys and compound shape operands keep their own bounds. A clip group is measured by its clipping path and other groups by their members together. Guides and objects without bounds, such as empty groups, get no marks, and with `corners` neither does an object whose sides are too short for any leg; a selection with nothing to mark is an error that makes no step. The marks are selected. → `{ids, count}` |
+
+`ui.menuDialog {command: "addon.arrange.artboardGuides"}` is available without a selection. The dialog keeps the
+opening artboard's id and resolves its current index for Preview and OK. With Active Artboard, if that artboard was
+deleted, Preview and OK report an error without adding a guide or an undo step; All Artboards acts on the artboards
+the document has then. A guide with extra anchors along its sides counts as the
+same rectangle.
 
 Zoom to Selection is the UI command `addon.arrange.zoomSelection {}` (remote mode only): it zooms and centres the
 active view so the selection's visual bounds fill the window with a margin, as `view.fitArtboard` fits the artboard,
-and fails with nothing selected. Arrange in Grid…, Replace with Top Object…, Set Size of Each…, Randomize Opacity… and Sort Objects… open dialogs
+and fails with nothing selected. Add Artboard Guides… opens a dialog with Offset and Artboards (Active Artboard, or All
+Artboards, which sends `all: true`) and a Preview; for Active Artboard it sends the artboard the view showed when the
+dialog opened as `artboard`. It does not open, and `ui.menuDialog` returns an error, when the document has no
+artboards. Arrange in Grid…, Replace with Top Object…, Set Size of Each…, Randomize Opacity… and Sort Objects… open dialogs
 (`ui.menuDialog {command}`; each dialog's `key` is its command id, such as `addon.arrange.grid`) whose
 fields are the command's parameters, with Preview (Randomize Opacity's seed, and Sort Objects' `seed`, which is not shown, start new whenever the document has changed); Set Size of Each's `__width` and `__height` say which sizes OK applies.
 Match Objects… opens a dialog of its own in the same way, keyed by its command, whose fields are the command's
@@ -18848,6 +18914,7 @@ Draw is Corner Marks.
 {"name":"run_command","arguments":{"command":"addon.arrange.replace","params":{"fit":"proportional"}}}
 {"name":"run_command","arguments":{"command":"addon.arrange.size","params":{"width":72,"proportional":true}}}
 {"name":"run_command","arguments":{"command":"addon.arrange.match","params":{"source":"key","size":"both","rotate":true}}}
+{"name":"run_command","arguments":{"command":"addon.arrange.artboardGuides","params":{"offset":-18,"all":true}}}
 ```
 
 ## Document Tools add-on

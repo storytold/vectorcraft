@@ -127,10 +127,11 @@ fn corner_radius(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(picked) = crate::panels::picked_corners(app) else { return };
     let label = tl!("Corner Radius:");
     let lengths = crate::canvas::general_lengths(app);
+    let target = crate::panels::corner_target(app, &picked.corners);
     let mut typed = None;
     group(ui, rank::GROUP, |ui| {
         crate::panels::corners_link(app, ui);
-        let number = NumberField::length(label, Bind::given(picked.radius), lengths).show(ui);
+        let number = NumberField::length(label, Bind::given(picked.radius), lengths).edit_target(target).show(ui);
         typed = number.edit.events.committed().copied().flatten().or(typed);
     });
     if let Some(radius) = typed {
