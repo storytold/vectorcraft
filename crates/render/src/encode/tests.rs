@@ -220,9 +220,10 @@ fn webp_chunks(file: &[u8]) -> Vec<[u8; 4]> {
 #[test]
 fn lossy_webp_keeps_transparent_pixels_transparent() {
     let d = circle_doc();
-    let lossless = Renderer::new().export_region(&d, d.artboards[0].rect, RasterFormat::WebP, &RasterExportOptions::default()).unwrap();
+    let no_icc = RasterExportOptions { webp_embed_icc: false, ..Default::default() };
+    let lossless = Renderer::new().export_region(&d, d.artboards[0].rect, RasterFormat::WebP, &no_icc).unwrap();
     assert_eq!(webp_chunks(&lossless), [*b"VP8L"], "lossless by default");
-    let o = RasterExportOptions { webp_lossless: false, quality: 75, ..Default::default() };
+    let o = RasterExportOptions { webp_lossless: false, quality: 75, ..no_icc };
     let file = Renderer::new().export_region(&d, d.artboards[0].rect, RasterFormat::WebP, &o).unwrap();
     assert_eq!(webp_chunks(&file), [*b"VP8X", *b"ALPH", *b"VP8 "]);
     let img = export(&d, RasterFormat::WebP, &o);
@@ -234,6 +235,35 @@ fn lossy_webp_keeps_transparent_pixels_transparent() {
     let opaque = RasterExportOptions { background: Some([255; 3]), ..o };
     let file = Renderer::new().export_region(&d, d.artboards[0].rect, RasterFormat::WebP, &opaque).unwrap();
     assert_eq!(webp_chunks(&file), [*b"VP8 "]);
+}
+
+/// The payload of the first chunk of type `ty` in RIFF WebP `file`.
+fn webp_chunk<'a>(file: &'a [u8], ty: &[u8; 4]) -> &'a [u8] {
+    let at = chunk_offset(file, ty);
+    let len = u32::from_le_bytes(file[at + 4..at + 8].try_into().unwrap()) as usize;
+    &file[at + 8..at + 8 + len]
+}
+
+/// By default a WebP file, lossless or lossy, holds the sRGB profile in an `ICCP` chunk that its
+/// `VP8X` header flags, and a decoder reads the profile back; with `webp_embed_icc` off it holds
+/// none.
+#[test]
+fn webp_embeds_the_srgb_profile_unless_told_not_to() {
+    let d = circle_doc();
+    let srgb = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).unwrap();
+    for lossless in [true, false] {
+        let o = RasterExportOptions { webp_lossless: lossless, ..Default::default() };
+        let file = Renderer::new().export_region(&d, d.artboards[0].rect, RasterFormat::WebP, &o).unwrap();
+        let chunks = webp_chunks(&file);
+        assert_eq!(chunks[..2], [*b"VP8X", *b"ICCP"], "lossless {lossless}: {chunks:?}");
+        assert_ne!(webp_chunk(&file, b"VP8X")[0] & 0x20, 0, "lossless {lossless}: the VP8X ICC flag");
+        assert_eq!(webp_chunk(&file, b"ICCP"), &*srgb, "lossless {lossless}");
+        let mut dec = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&file)).unwrap();
+        assert_eq!(image::ImageDecoder::icc_profile(&mut dec).unwrap().as_deref(), Some(&*srgb), "lossless {lossless}");
+        let off = RasterExportOptions { webp_embed_icc: false, ..o };
+        let file = Renderer::new().export_region(&d, d.artboards[0].rect, RasterFormat::WebP, &off).unwrap();
+        assert!(!webp_chunks(&file).contains(b"ICCP"), "lossless {lossless}");
+    }
 }
 
 /// A lossy frame's tag (RFC 6386 §9.1) holds its first partition's size in 19 bits. A frame whose

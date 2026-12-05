@@ -648,14 +648,146 @@ fn dialog_set_with_an_action_answers_the_same_dialog() {
     }
     let r = request(&mut app, json!({"fields": [{"field": "text", "value": "b"}], "action": "confirm"}));
     assert_eq!(r["ok"], true, "{r}");
+    // The reply is `{dialog, result}`: the dialog as the set left it, and the reply to confirm.
+    assert_eq!(r["result"]["dialog"]["id"], id.value().to_string(), "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["text"], "b", "{r}");
+    assert_eq!(r["result"].get("result"), Some(&Value::Null), "{r}");
     let Some(DialogResult::Ok(answer)) = taken(&app, id) else { panic!("confirmed in the same request") };
     assert_eq!(answer.fields.text("text"), Some("b"), "the answer holds the field set with it");
     let id = open(&mut app);
     let r = request(&mut app, json!({"fields": [{"field": "text", "value": "c"}], "action": "cancel"}));
     assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["text"], "c", "{r}");
+    assert_eq!(r["result"].get("result"), Some(&Value::Null), "{r}");
+    assert!(matches!(taken(&app, id), Some(DialogResult::Cancel)), "canceled in the same request");
+    // A dialog named by its id as a number replies with that dialog too, with an `action` and without one.
+    let id = open(&mut app);
+    let r = request(&mut app, json!({"dialog": id.value(), "field": "text", "value": "d"}));
+    assert_eq!(r["result"]["id"], id.value().to_string(), "{r}");
+    let r = request(&mut app, json!({"dialog": id.value(), "field": "text", "value": "e", "action": "cancel"}));
+    assert_eq!(r["result"]["dialog"]["id"], id.value().to_string(), "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["text"], "e", "{r}");
     assert!(matches!(taken(&app, id), Some(DialogResult::Cancel)), "canceled in the same request");
     let r = request(&mut app, json!({"fields": [], "action": "confirm"}));
     assert_eq!(r["ok"], false, "no dialog open: {r}");
+}
+
+/// A confirm of a dialog that holds its OK replies with the app's answer, through both ways of confirming:
+/// `ui.dialog.confirm` gets the refusal of a color adjustment confirmed in another document than the one it
+/// opened in, and `ui.dialog.set {action: "confirm"}` in its own document gets the acceptance. While the
+/// window is hidden, the request asks for the pass that pumps the dialogs, and the reply waits for it.
+#[test]
+fn a_held_confirm_replies_with_the_apps_answer() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        ids.push(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+        app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    }
+    let fill = |app: &VectorcraftApp, id: u64| {
+        let node = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        node.appearance.fill_paint().color().unwrap().to_hex()
+    };
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    app.dialogs()
+        .unwrap()
+        .with(|h| h.set_json_field(&ctx, craft::ui::dialog::dialog_id(crate::dialogs::color_balance::KIND), "r", json!(20)))
+        .unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    let refused = json!({"ok": false, "error": "This adjustment can only apply to the document where it was opened."});
+    assert_eq!(reply.try_recv().ok(), Some(refused), "the confirm replies with the app's refusal");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "the other document is not adjusted");
+    assert_eq!(fill(&app, ids[1]), "#808080");
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let hidden = || {
+        let mut raw = egui::RawInput::default();
+        raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { minimized: Some(true), ..Default::default() });
+        raw
+    };
+    let (req, reply) = ControlRequest::new("ui.dialog.set", json!({"fields": [], "action": "confirm"}));
+    tx.send(req).unwrap();
+    // A hidden window runs only the app's logic until it is asked to paint.
+    let out = crate::testing::part_frame(&mut app, &ctx, hidden(), |app, ui| app.tick(ui.ctx()));
+    assert!(reply.try_recv().is_err(), "the reply waits for the app's answer");
+    let commands = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(&[][..], |v| v.commands.as_slice());
+    assert!(commands.contains(&egui::ViewportCommand::RequestPaintWhileHidden), "the held OK asks for a pass: {commands:?}");
+    crate::testing::app_frame(&mut app, &ctx, hidden());
+    let r = reply.try_recv().expect("the confirm replies once the app accepts it");
+    assert_eq!(r["ok"], true, "{r}");
+    // A set with an `action` replies `{dialog, result}` once the app has answered too.
+    assert_eq!(r["result"]["dialog"]["key"], crate::dialogs::color_balance::KIND, "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["r"].as_f64(), Some(20.0), "{r}");
+    assert_eq!(r["result"].get("result"), Some(&Value::Null), "{r}");
+    assert_eq!(fill(&app, ids[0]), "#b38080", "the adjustment applies in its own document");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+}
+
+/// A held confirm whose dialog closes before the app answers its OK replies with an error, and a second confirm
+/// sent while the first waits is refused without answering the first.
+#[test]
+fn a_held_confirm_answers_when_its_dialog_closes_first() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    // A pass that runs only the app's logic answers the control requests, but not the held OK.
+    let logic = |app: &mut VectorcraftApp, method: &str| {
+        let (req, reply) = ControlRequest::new(method, json!({}));
+        tx.send(req).unwrap();
+        crate::testing::part_frame(app, &ctx, egui::RawInput::default(), |app, ui| app.tick(ui.ctx()));
+        reply
+    };
+    let first = logic(&mut app, "ui.dialog.confirm");
+    assert!(first.try_recv().is_err(), "the reply waits for the app's answer");
+    let second = logic(&mut app, "ui.dialog.confirm");
+    let r = second.try_recv().expect("a second confirm replies at once");
+    assert_eq!(r["ok"], false, "a second confirm while the first waits is refused: {r}");
+    assert!(first.try_recv().is_err(), "the first confirm still waits");
+    let cancel = logic(&mut app, "ui.dialog.cancel");
+    assert_eq!(cancel.try_recv().ok().map(|r| r["ok"].clone()), Some(json!(true)));
+    let closed = json!({"ok": false, "error": "the dialog closed while its OK waited for the app's answer"});
+    assert_eq!(first.try_recv().ok(), Some(closed), "the first confirm replies that the dialog closed");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+}
+
+/// Under a read root, a confirm's reply held on a dialog's OK shows a library the request could not read by the id
+/// `ui.inspect` shows for it, even when the library is no longer in use once the app answers.
+#[test]
+fn a_held_confirm_hides_a_library_hidden_when_it_was_sent() {
+    let root = crate::tests_folder::Folder::new("held-before-root");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+    let path = std::env::temp_dir().join("vc-held-before").join("b.svg").to_string_lossy().into_owned();
+    let id = format!("loaded/{path}");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx).with_automation_roots(roots));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.ui.color_guide_limit = id.clone();
+    crate::dialogs::action_set_options::open_new(&mut app);
+    let dialog = craft::ui::dialog::dialog_id("actionSetOptions");
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "name", json!(format!("from {id}")))).unwrap();
+    let (req, reply) = ControlRequest::new("ui.dialog.set", json!({"fields": [], "action": "confirm"}));
+    tx.send(req).unwrap();
+    // A pass that runs only the app's logic answers the request, but not the held OK.
+    crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |app, ui| app.tick(ui.ctx()));
+    assert!(reply.try_recv().is_err(), "the reply waits for the app's answer");
+    app.ui.color_guide_limit.clear();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    let r = reply.try_recv().expect("the confirm replies once the app accepts it");
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["name"], "from loaded/b.svg", "{r}");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
 }
 
 /// #1004: `ui.render` (the MCP `screenshot` of a connected app) renders the artboard asked

@@ -13,7 +13,8 @@
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/> describe.
 //!
 //! Each method runs a command (`file.saveAs`, `document.export`, `document.open`) inside the run's
-//! transaction. The file is a `File` object, and the method reads and writes only where that
+//! transaction and writes command warnings to the run's console.
+//! The file is a `File` object, and the method reads and writes only where that
 //! `File` may ([`super::super::files`]): the path is checked before the command runs, and the
 //! command's own reads and writes leave out the files of the open documents that `vc.run`'s
 //! commands may use.
@@ -26,6 +27,8 @@
 //!   `exportFile` adds the format's extension unless the name already ends
 //!   with it (`.png`, `.jpg` or `.jpeg`, `.gif`, `.tif` or `.tiff`, `.svg`, `.svgz`), and writes
 //!   one file: the active artboard with `artBoardClipping`, otherwise the bounds of the visible art.
+//!   An SVG export writes a compressed file when `compressed` is true, which adds `.svgz`, and
+//!   when the name ends with `.svgz`.
 //!   An SVG with `embedRasterImages` false also writes the document's embedded images beside it,
 //!   and when one of those files may not be written, none of them is.
 //! - `ExportType.AUTOCAD` is the same value as `ExportType.AutoCAD`. An AutoCAD export writes DXF
@@ -74,6 +77,8 @@ use std::rc::Rc;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
+
+pub(super) mod screens;
 
 use super::{
     Answer, Described, Host, Link, MAX_TEXT_BYTES, NO_ACTIVE_DOCUMENT, arg, boolean, class, command, current, doc_ref, get, given, method, named,
@@ -642,6 +647,16 @@ fn svg_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Res
         "compressed" => {
             p.insert("_svgz".into(), json!(boolean(d, &what)?));
         }
+        "cssProperties" => {
+            let locations = ["ENTITIES", "PRESENTATIONATTRIBUTES", "STYLEATTRIBUTES", "STYLEELEMENTS"];
+            let styling = match member(d, "SVGCSSPropertyLocation", &locations, &what)? {
+                "ENTITIES" => "entities",
+                "PRESENTATIONATTRIBUTES" => "presentation",
+                "STYLEELEMENTS" => "css",
+                _ => "style",
+            };
+            p.insert("styling".into(), json!(styling));
+        }
         "preserveEditability" => {
             p.insert("preserveEditing".into(), json!(boolean(d, &what)?));
         }
@@ -655,7 +670,6 @@ fn svg_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Res
 
 const SVG_KEPT: &[(&str, Default)] = &[
     ("artboardRange", Default::Text("")),
-    ("cssProperties", Default::Member("SVGCSSPropertyLocation", "STYLEATTRIBUTES")),
     ("documentEncoding", Default::Member("SVGDocumentEncoding", "ASCII")),
     ("DTD", Default::Member("SVGDTDVersion", "SVG1_1")),
     ("fontSubsetting", Default::Member("SVGFontSubsetting", "ALLGLYPHS")),
@@ -673,6 +687,7 @@ fn svg_starts() -> Vec<(&'static str, Data)> {
     vec![
         ("compressed", Data::Bool(false)),
         ("coordinatePrecision", num(3.0)),
+        ("cssProperties", text("SVGCSSPropertyLocation.STYLEATTRIBUTES")),
         ("embedRasterImages", Data::Bool(false)),
         ("includeVariablesAndDatasets", Data::Bool(false)),
         ("preserveEditability", Data::Bool(false)),
@@ -1020,7 +1035,9 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
             Some(_) => {}
         }
     }
-    let svgz = p.remove("_svgz").and_then(|v| v.as_bool()).unwrap_or(false);
+    // An SVG export to a name that ends with `.svgz` writes a compressed file, whatever `compressed` holds.
+    let svgz_name = path.rsplit(['/', '\\']).next().is_some_and(|n| n.to_lowercase().ends_with(".svgz"));
+    let svgz = p.remove("_svgz").and_then(|v| v.as_bool()).unwrap_or(false) || (kind.format == "svg" && svgz_name);
     let clip = p.remove("_clip").and_then(|v| v.as_bool()).unwrap_or(false);
     let (hs, vs) = (p.remove("_h").and_then(|v| v.as_f64()).unwrap_or(100.0), p.remove("_v").and_then(|v| v.as_f64()).unwrap_or(100.0));
     if (hs - vs).abs() > 1e-9 {
@@ -1303,6 +1320,9 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
         ("saved", property(l, doc_saved, doc_set_saved), typed("boolean")),
         ("close", method(l, doc_close), returns("undefined", &[("saveOptions", "SaveOptions")])),
     ])
+    .into_iter()
+    .chain(screens::document_members(l))
+    .collect()
 }
 
 /// The option classes: each `new Name()` gives a record with its `typename` and the defaults its
@@ -1317,5 +1337,6 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
         });
         HostClass { construct: Some(f), ..class(c.name, None, Vec::new(), None) }
     })
+    .chain(screens::classes(link))
     .collect()
 }
