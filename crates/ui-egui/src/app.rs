@@ -254,6 +254,8 @@ impl VectorcraftApp {
             trace_runs: Default::default(),
             concept_runs: Default::default(),
             retype_runs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            language_packs: Default::default(),
             recovery: Default::default(),
             closing: None,
             prefs: None,
@@ -697,6 +699,7 @@ impl VectorcraftApp {
         if self.session.poll_language_packs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -769,6 +772,7 @@ impl VectorcraftApp {
                     && let Some(view) = app.canvas_view()
                 {
                     chrome::isolation_bar(app, ui, view.rect);
+                    crate::language_packs::bar(app, ui, view.rect);
                 }
             });
     }
