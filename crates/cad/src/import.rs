@@ -74,7 +74,8 @@ pub struct Imported {
 /// What a drawing holds, for the import options.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DxfInfo {
-    /// The DXF version (`2018`, `R12`…; the `$ACADVER` code when it's none of the known ones).
+    /// The drawing's version (`2018`, `R12`…; the `$ACADVER` code when it's none of the known ones). A DWG
+    /// file's is the DWG's own, not that of the DXF it converts to.
     pub version: String,
     /// The drawing unit's name (`Millimeters`, `Unitless`…).
     pub units: String,
@@ -187,7 +188,9 @@ pub fn info(bytes: &[u8]) -> Result<DxfInfo, String> {
     }
     let h = &d.header;
     let (unit, scale) = default_ratio(h);
-    let version = DxfVersion::ALL.into_iter().find(|v| v.acadver() == h.acadver).map_or_else(|| h.acadver.clone(), |v| v.id().to_string());
+    // A DWG's own version: the DXF it converts to can be newer (an R12 DWG converts to an R13 DXF).
+    let acadver = craft_dwg::version(bytes).unwrap_or_else(|| h.acadver.clone());
+    let version = DxfVersion::ALL.into_iter().find(|v| v.acadver() == acadver).map_or(acadver, |v| v.id().to_string());
     Ok(DxfInfo {
         version,
         units: units_name(h.insunits).into(),
