@@ -41,3 +41,6 @@ flate2 = { workspace = true }
 zune-jpeg = { workspace = true }
 jpeg-encoder = { workspace = true }
 proptest = { workspace = true }
+# The counter vectorcraft-ui-egui's tests turn on, also when this crate is tested without
+# vectorcraft-ui-egui (`cargo xtask ci shard`).
+vectorcraft-doc = { path = ".", features = ["swatch-scans"] }

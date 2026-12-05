@@ -8789,6 +8789,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tiff",
  "vectorcraft-color",
+ "vectorcraft-doc",
  "vectorcraft-geom 0.25.1",
  "zune-jpeg",
 ]
