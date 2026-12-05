@@ -767,6 +767,7 @@ pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
     "addon.pathtools.movePointsTogether",
     "addon.pen.nextSegment",
+    "addon.type.fontSheet",
     "addon.type.numbers",
     "color.contrast",
     "effect.refreshDeferred",
