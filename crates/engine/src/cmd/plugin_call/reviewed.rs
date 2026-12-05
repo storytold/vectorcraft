@@ -24,6 +24,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.cleanup.fix",
     "addon.cleanup.joinText",
     "addon.cleanup.rejoin",
+    "addon.cleanup.releaseAll",
     "addon.cleanup.removeBreaks",
     "addon.cleanup.replaceFonts",
     "addon.cleanup.resetTextTransform",
