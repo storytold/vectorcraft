@@ -862,7 +862,11 @@ fn an_unfinished_weight_is_dropped_when_the_whole_story_is_selected() {
         vectorcraft_text::edit::runs_len(&t.runs)
     };
     assert!(text_len(a) > 0 && text_len(b) > 0, "both frames hold characters");
-    assert!(widths(a).iter().chain(&widths(b)).all(|w| *w == 5.0), "the story takes 5 pt, not 3+5: {:?} {:?}", widths(a), widths(b));
+    let (first, second) = (widths(a), widths(b));
+    assert!(!first.is_empty(), "the first frame has runs");
+    assert!(first.iter().all(|w| *w == 5.0), "the story takes 5 pt, not 3+5: {first:?}");
+    assert!(!second.is_empty(), "the second frame has runs");
+    assert!(second.iter().all(|w| *w == 5.0), "the story takes 5 pt, not 3+5: {second:?}");
 }
 
 #[test]
