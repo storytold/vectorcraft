@@ -84,7 +84,7 @@ impl Writer<'_> {
     pub(super) fn colorized_image(&mut self, n: &Node, im: &vectorcraft_doc::ImageObject, color: Color, blob: &ImageBlob) {
         let key = self.colorized_key(im, color);
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let href = if let Some(href) = self.colorized_hrefs.get(&key) {
+        let (href, bilevel) = if let Some(href) = self.colorized_hrefs.get(&key) {
             href.clone()
         } else {
             let Some((width, height, coverage)) = blob.coverage() else {
@@ -99,6 +99,7 @@ impl Writer<'_> {
                 self.warn(UNDECODED);
                 return;
             }
+            let bilevel = vectorcraft_doc::bilevel_coverage(coverage.iter().copied());
             let mut rgba = Vec::with_capacity(coverage.len().saturating_mul(4));
             for alpha in coverage {
                 rgba.extend_from_slice(&if self.tiny() { [rgb[0], rgb[1], rgb[2], alpha] } else { [255, 255, 255, alpha] });
@@ -114,8 +115,8 @@ impl Writer<'_> {
                 return;
             };
             let href = self.blob_href(&ImageBlob::png(png));
-            self.colorized_hrefs.insert(key.clone(), href.clone());
-            href
+            self.colorized_hrefs.insert(key.clone(), (href.clone(), bilevel));
+            (href, bilevel)
         };
         let shared = if self.opts.images == ImageMode::Embed && self.colorized_counts.get(&key).is_some_and(|count| *count > 1) {
             if let Some(id) = self.shared_colorized.get(&key) {
@@ -140,7 +141,9 @@ impl Writer<'_> {
         let id = self.id_attr(n);
         let transform = self.matrix(self.xf * im.xf);
         let outer = self.attrs(&css::transparency(n));
-        let sampling = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
+        // A black-and-white one (a 1-bit image mask) keeps hard pixels too, as the renderer and
+        // PDF export draw it.
+        let sampling = if n.extras().pixelated || bilevel { " image-rendering=\"pixelated\"" } else { "" };
         if self.tiny() {
             if let Some(shared) = shared {
                 self.line(&format!("<use{id} transform=\"{transform}\"{outer}{sampling} xlink:href=\"#{shared}\"/>"));

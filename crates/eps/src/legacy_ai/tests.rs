@@ -533,16 +533,24 @@ fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let board = doc.artboards[0].rect;
     let there = Rect::new(board.x0 + llx, board.y0 + top - ury, board.x0 + urx, board.y0 + top - lly);
     let scale = 300.0 / (urx - llx).max(ury - lly).max(1.0);
-    let want = vectorcraft_render::Renderer::new().render_region(&as_printed(doc, o), there, scale, true);
+    // Images unsmoothed on both sides, as a RIP prints them: the program's image masks come in as
+    // plain images, which the canvas smooths, while the canvas keeps a black-and-white colorized
+    // image's pixels hard.
+    let opts = vectorcraft_render::RenderOptions {
+        background: Some([255, 255, 255, 255]),
+        skip_templates: true,
+        smooth_images: false,
+        ..Default::default()
+    };
+    let render = |d: &Document, r: Rect| vectorcraft_render::Renderer::new().render_region_with(d, r, scale, &opts);
+    let want = render(&as_printed(doc, o), there);
     let drew = match crate::import_with(bytes, false) {
         Ok(page) => {
             assert!(!page.preview, "read as its program");
-            vectorcraft_render::Renderer::new().render_region(&page.document, Rect::new(0.0, 0.0, urx - llx, ury - lly), scale, true)
+            render(&page.document, Rect::new(0.0, 0.0, urx - llx, ury - lly))
         }
         // A page that marks nothing (type alone): blank.
-        Err(e) if e.contains("draws nothing") => {
-            vectorcraft_render::Renderer::new().render_region(&Document::new(1.0, 1.0), Rect::new(0.0, 0.0, urx - llx, ury - lly), scale, true)
-        }
+        Err(e) if e.contains("draws nothing") => render(&Document::new(1.0, 1.0), Rect::new(0.0, 0.0, urx - llx, ury - lly)),
         Err(e) => panic!("the file doesn't run as PostScript: {e}"),
     };
     assert_eq!((drew.width, drew.height), (want.width, want.height));
@@ -2916,4 +2924,31 @@ fn graphs_the_records_cant_keep_are_written_as_their_art() {
         };
         assert_eq!(paths(&read.document), paths(&doc), "{what}: the graph's art is kept");
     }
+}
+
+/// A legacy file with a colorized image mask that another app wrote (its program isn't
+/// VectorCraft's, so its layers are checked against the page it prints) comes in from its layers:
+/// the page's image mask is a plain image, which the check draws as smoothly as the layers'
+/// black-and-white colorized image, though the canvas keeps that one's pixels hard.
+#[test]
+fn a_colorized_image_mask_from_another_app_comes_in_from_its_layers() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.layers.clear();
+    let layer = doc.add_layer(Some("Art"));
+    let paint = Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0));
+    let mask: Vec<u8> = "1001011001101001".bytes().map(|b| if b == b'1' { 0 } else { 255 }).collect();
+    let bitmap = colorized_image(&mut doc, (8, 2), mask, &paint, (10.0, 10.0));
+    doc.insert(Some(layer), usize::MAX, bitmap).unwrap();
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    let own = format!("%%DocumentSuppliedResources: procset {PROCSET}\n");
+    assert!(text.contains(&own), "{text}");
+    let read = crate::import(text.replace(&own, "").as_bytes()).unwrap();
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    let mut found = vec![];
+    read.document.walk(|n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            found.push(n.extras().colorize.as_deref().cloned());
+        }
+    });
+    assert_eq!(found, [Some(paint)]);
 }

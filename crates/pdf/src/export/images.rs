@@ -64,7 +64,7 @@ impl Exporter<'_> {
     /// [`vectorcraft_doc::MAX_RASTER_ALLOC`]; cached by key and paint (and size when images are
     /// resampled), image rejections too.
     /// With `interpolate` (and the export's own setting), viewers may smooth it, unless every
-    /// pixel is covered or not ([`crate::images::bilevel_coverage`]). With `overprint`
+    /// pixel is covered or not ([`vectorcraft_doc::bilevel_coverage`]). With `overprint`
     /// a gray or CMYK color is written as a DeviceN space of the process inks it holds, so the plates it
     /// leaves at zero keep the inks below: the nonzero overprint mode does not apply to an image's
     /// samples (ISO 32000-1 §8.6.7).
@@ -99,7 +99,7 @@ impl Exporter<'_> {
         // never smoothed: a RIP that smooths it greys its edges, so where the same mask is drawn
         // over itself in another ink the ink below shows at the edges. krilla has no 1-bit soft
         // mask or /ImageMask, so it stays an 8-bit mask that isn't smoothed.
-        let interpolate = interpolate && !crate::images::bilevel_coverage(&alpha);
+        let interpolate = interpolate && !vectorcraft_doc::bilevel_coverage(alpha.iter().copied());
         let n = alpha.len();
         let registration = swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION);
         let inks: Vec<(String, [f32; 4])> = if registration {
