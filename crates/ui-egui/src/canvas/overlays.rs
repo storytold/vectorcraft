@@ -25,8 +25,8 @@ const TIP: PartKey = PartKey::new("tip");
 const CHIP: f32 = 5.0;
 const CHIP_RIM: f32 = 6.0;
 const CHIP_RING: f32 = 8.0;
-/// Where the Selection tool's rule badge sits from the pointer, in points.
-const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
+/// Where the Selection tool's rule badge and the loaded place cursor's file sit from the pointer, in points.
+pub(super) const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
 
 /// Shows `overlays` (the session's list, read after the tool host ran) over `extra` (the thread and gap overlays),
 /// on the canvas of `space`. The extras lie under the tool's own marks.

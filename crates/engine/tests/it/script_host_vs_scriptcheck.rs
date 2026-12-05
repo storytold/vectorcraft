@@ -401,7 +401,7 @@ const INSIDE: &[(&str, &str)] = &[
     // The print option classes and the enumerations of printing.
     (
         "",
-        "FontSubstitutionPolicy PageMarksTypes PostScriptImageCompressionType PrintArtworkDesignation PrintColorIntent \
+        "FontSubstitutionPolicy PostScriptImageCompressionType PrintArtworkDesignation PrintColorIntent \
          PrintColorManagementOptions PrintColorProfile PrintColorSeparationMode PrintColorSeparationOptions \
          PrintCoordinateOptions PrintFlattenerOptions PrintFontDownloadMode PrintFontOptions PrintJobOptions PrintOptions \
          PrintOrientation PrintPageMarksOptions PrintPaperOptions PrintPosition PrintPostScriptOptions PrintTiling \
@@ -464,7 +464,6 @@ const INSIDE: &[(&str, &str)] = &[
          postScriptLevel= shadingResolution shadingResolution= typename",
     ),
     ("FontSubstitutionPolicy.", "SUBSTITUTEDEVICE SUBSTITUTEOBLIQUE SUBSTITUTETINT"),
-    ("PageMarksTypes.", "Japanese Roman"),
     ("PostScriptImageCompressionType.", "IMAGECOMPRESSIONNONE JPEG RLE"),
     ("PrintArtworkDesignation.", "ALLLAYERS VISIBLELAYERS VISIBLEPRINTABLELAYERS"),
     ("PrintColorIntent.", "ABSOLUTECOLORIMETRIC PERCEPTUALINTENT RELATIVECOLORIMETRIC SATURATIONINTENT"),

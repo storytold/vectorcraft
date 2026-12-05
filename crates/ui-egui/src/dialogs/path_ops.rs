@@ -26,7 +26,7 @@ use vectorcraft_geom::PathData;
 
 use super::form;
 // PLAN: assumed `LivePreview` is exported by `dialogs::form` (wg.A20, widgets-w11).
-use super::host::{HeldOptions, open_held, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
 
@@ -445,13 +445,14 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
     let lengths = crate::canvas::general_lengths(app);
     let opening = op.opening();
     let key = op.key();
+    let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, key, fields, move |f| {
         let mut d = ParamDialog::new(key, op.title(), rows(op, &opening, lengths)).values(Bind::bound(f));
         if let Some(k) = remember.clone() {
             d = d.remember(k);
         }
         if op.previews() {
-            d = d.previews(true);
+            d = d.previews_on(true, canvas);
         }
         if op == PathOp::Simplify { d.below(counts_row) } else { d }
     });
@@ -531,8 +532,9 @@ pub(crate) fn open_split(app: &mut VectorcraftApp) {
     let reverts = state.reverts;
     let (width, height) = state.doc.bounds_of(&state.selection.objects, false).map_or((0.0, 0.0), |b| (b.width(), b.height()));
     let lengths = crate::canvas::general_lengths(app);
+    let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, SPLIT_COMMAND, split_fields(width, height), move |f| {
-        ParamDialog::new(SPLIT_COMMAND, tl!("Split Into Grid"), split_rows(lengths)).values(Bind::bound(f)).previews(true)
+        ParamDialog::new(SPLIT_COMMAND, tl!("Split Into Grid"), split_rows(lengths)).values(Bind::bound(f)).previews_on(true, canvas)
     });
     let ok = |app: &mut VectorcraftApp, result: &craft::ui::patterns::form_dialogs::ParamResult| {
         let Some(mut record) = app.object_dialogs.split.take() else { return Err(tl!("The Split Into Grid dialog is closed.").to_owned()) };
