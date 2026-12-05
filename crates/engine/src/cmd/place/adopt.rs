@@ -14,7 +14,7 @@ use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, Node, NodeKind, P
 
 use super::super::Result;
 use super::super::clipboard::SymbolOptions;
-use super::super::compositefonts::{CompositeImport, node_families, plan_import};
+use super::super::compositefonts::{CompositeImport, node_families, plan_placement_import};
 use super::unique_name;
 
 /// Visit `n` and every descendant (children and opacity-mask art) mutably.
@@ -617,7 +617,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     let undefined_clash =
         families.iter().any(|family| CompositeFont::named(&fonts, family).is_none() && CompositeFont::named(&dst.composite_fonts, family).is_some());
     // All representability/validation errors precede incoming or destination mutation.
-    let plan = if fonts.is_empty() && !undefined_clash { None } else { Some(plan_import(fonts, families, dimension_families, dst, cmd)?) };
+    let plan = if fonts.is_empty() && !undefined_clash { None } else { Some(plan_placement_import(fonts, families, dimension_families, dst, cmd)?) };
     let staged;
     let mut aliased = false;
     let src = if let Some(plan) = &plan {

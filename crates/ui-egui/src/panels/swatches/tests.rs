@@ -9,6 +9,7 @@ use vectorcraft_color::Color;
 use vectorcraft_engine::Session;
 
 mod context_menu;
+mod defaults;
 
 fn app() -> VectorcraftApp {
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
