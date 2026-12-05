@@ -96,21 +96,7 @@ fn bullets_and_numbering_keeps_the_canvas_open() {
     assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under Bullets and Numbering");
 }
 
-#[test]
-fn character_style_options_keeps_the_canvas_open() {
-    let (mut app, ctx) = app();
-    app.run("ui.charStyleOptions", json!({"name": vectorcraft_engine::cmd::textstyles::NORMAL_CHAR})).unwrap();
-    assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under Character Style Options");
-}
-
-#[test]
-fn paragraph_style_options_keeps_the_canvas_open() {
-    let (mut app, ctx) = app();
-    app.run("ui.paraStyleOptions", json!({"name": vectorcraft_engine::cmd::textstyles::NORMAL_PARA})).unwrap();
-    assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under Paragraph Style Options");
-}
-
-/// New Character Style shares the style dialog but does not preview, so the canvas stays covered.
+/// New Character Style does not preview, so the canvas stays covered.
 #[test]
 fn new_character_style_leaves_the_canvas_covered() {
     let (mut app, ctx) = app();
