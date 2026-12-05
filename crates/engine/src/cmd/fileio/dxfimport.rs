@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "DXF Info",
         [],
         None,
-        "{path} or {name?, dataBase64} what a DXF or DWG drawing holds → {version (2018, R12…; a DWG's is that of the DXF it converts to), units (its drawing unit: Millimeters, Inches, Unitless…), layouts: [\"Model\", paper layouts…], layers: [name…], xrefs: [{name, path (as stored), found (the file found at its stored path as document.open looks for it, or null; the file is not read and xrefPaths is not applied, so an import can still leave it out)}] (its external references and overlays), unit, scale (the default ratio: 1 unit = scale drawing units, the drawing at 1:1)}",
+        "{path} or {name?, dataBase64} what a DXF or DWG drawing holds → {version (2018, R12…; a DWG's is that of the DXF it converts to), units (its drawing unit: Millimeters, Inches, Unitless…), layouts: [\"Model\", paper layouts…], layers: [name…], xrefs: [{name, path (as stored), found (the file found at its stored path as document.open looks for it, or null; the file is not read and xrefPaths is not applied, so an import can still leave it out), checked (false past the first 256 references with a stored path: found is null because the file was not looked for, not because it is missing)}] (its external references and overlays), unit, scale (the default ratio: 1 unit = scale drawing units, the drawing at 1:1)}",
         always,
         dxf_info
     )]
@@ -207,12 +207,20 @@ const INFO: &str = "document.dxfInfo";
 fn dxf_info(_: &mut Session, p: &Value) -> Result<Value> {
     let src = source(p, INFO)?;
     let i = vectorcraft_cad::info(&src.bytes).map_err(err)?;
+    // As many references are looked for as an import looks for; the rest are listed unchecked.
+    let mut lookups = 0usize;
     let xrefs: Vec<Value> = i
         .xrefs
         .iter()
         .map(|x| {
-            let found = (!x.path.is_empty()).then(|| find_xref(&x.path, src.path)).flatten();
-            json!({"name": x.name, "path": x.path, "found": found})
+            if x.path.is_empty() {
+                return json!({"name": x.name, "path": x.path, "found": null, "checked": true});
+            }
+            if lookups >= vectorcraft_cad::MAX_XREF_LOOKUPS {
+                return json!({"name": x.name, "path": x.path, "found": null, "checked": false});
+            }
+            lookups += 1;
+            json!({"name": x.name, "path": x.path, "found": find_xref(&x.path, src.path), "checked": true})
         })
         .collect();
     Ok(json!({

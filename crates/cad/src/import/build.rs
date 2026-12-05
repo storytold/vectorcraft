@@ -414,6 +414,9 @@ impl<'d, 'a> Build<'d, 'a> {
         if let Some(lw) = def.lwdefault {
             resolve_default_lineweight(&mut items, lw);
         }
+        if let Some(images) = &def.images {
+            resolve_images(&mut items, images);
+        }
         let items = Rc::new(items);
         self.blocks.insert(name.to_string(), items.clone());
         Some(items)
@@ -877,12 +880,22 @@ impl<'d, 'a> Build<'d, 'a> {
 
     /// The non-empty, trimmed file path that image `im`'s IMAGEDEF names.
     fn image_file(&self, im: &ImageItem) -> Option<String> {
-        im.def.and_then(|h| self.d.images.get(&h)).map(|f| f.path.trim().to_string()).filter(|p| !p.is_empty())
+        // A referenced drawing's path was trimmed before it was resolved, and stays as resolved.
+        let path = match &im.file {
+            Some(f) => f.path.clone(),
+            None => self.image_def(im)?.path.trim().to_string(),
+        };
+        Some(path).filter(|p| !p.is_empty())
+    }
+
+    /// Image `im`'s IMAGEDEF: from the referenced drawing it belongs to, else this drawing's.
+    fn image_def<'s>(&'s self, im: &'s ImageItem) -> Option<&'s super::reader::ImageFile> {
+        im.file.as_deref().or_else(|| im.def.and_then(|h| self.d.images.get(&h)))
     }
 
     /// The size in pixels of image `im`: its own, else its file's as its IMAGEDEF gives it.
     fn image_size(&self, im: &ImageItem) -> Option<(f64, f64)> {
-        let def = im.def.and_then(|h| self.d.images.get(&h)).map_or([0.0; 2], |f| f.size);
+        let def = self.image_def(im).map_or([0.0; 2], |f| f.size);
         let size = if im.size.iter().all(|v| *v >= 1.0) { im.size } else { def };
         let [w, h] = size.map(f64::round);
         [w, h].iter().all(|v| (1.0..=MAX_IMAGE_SIDE).contains(v)).then_some((w, h))
@@ -1240,6 +1253,27 @@ fn rename(items: &mut [Item], prefix: &str) {
                 rename(&mut ins.attribs, prefix);
             }
             Geom::Path { .. } | Geom::Shaded { .. } | Geom::Image(_) => {}
+        }
+    }
+}
+
+/// Give the images of `items` (art of a referenced drawing) that drawing's IMAGEDEFs, `images`: one
+/// it has no IMAGEDEF for names no file, whatever the imported drawing's handles hold.
+/// Each IMAGEDEF used is resolved once, its path from the referenced drawing's file.
+fn resolve_images(items: &mut [Item], images: &super::reader::RefImages) {
+    let mut resolved: HashMap<u64, Rc<super::reader::ImageFile>> = HashMap::new();
+    for it in items {
+        if let Geom::Image(im) = &mut it.geom
+            && im.file.is_none()
+        {
+            im.file = im.def.and_then(|h| {
+                let f = images.files.get(&h)?;
+                let path = || super::reader::from_folder_of(images.drawing.as_deref(), f.path.trim());
+                Some(resolved.entry(h).or_insert_with(|| Rc::new(super::reader::ImageFile { path: path(), size: f.size })).clone())
+            });
+            if im.file.is_none() {
+                im.def = None;
+            }
         }
     }
 }

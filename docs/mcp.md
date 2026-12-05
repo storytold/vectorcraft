@@ -13084,13 +13084,19 @@ drawing, are not followed. One import reads at most 64 referenced drawings and 2
 (VectorCraft's own limits; a path `xrefPaths` gives is read past the 256 lookups, within the others). A reference that isn't found, is too large or can't be read is left out with a warning naming
 it, and the DXF Import Options dialog lists it with Locate…. A drawing placed by the user shows its warnings in the status bar ("Placed with 2 notes: …", each warning in the
 message's hover), and a drawing with no art left to place names the warnings in its error. `dxf.xrefPaths: {name: path}` reads a reference (by its name, `Plan|Doors` for one nested in `Plan`) from another
-file, a relative path from the working folder. `document.dxfInfo` lists `xrefs: [{name, path, found}]`, `found`
+file, a relative path from the working folder. `document.dxfInfo` lists `xrefs: [{name, path, found, checked}]`, `found`
 being the file found at the stored path, or `null`: it does not read the file or apply `xrefPaths`, so the import can
-still leave out a file it lists (one past the 256 MB allowance, or one that can't be read). The DXF Import Options
+still leave out a file it lists (one past the 256 MB allowance, or one that can't be read). It looks for at most 256
+references with a stored path, as the import does; the rest are listed with `checked: false` and `found: null`, which
+means the file was not looked for, not that it is missing. A referenced drawing's raster images link to the files its
+own image definitions name, a relative path found from that drawing's folder. A layer the host saved for a nested
+reference (`Plan|Rooms|Walls`) at the default lineweight draws at the `$LWDEFAULT` of the drawing that defines it
+(`rooms.dxf`). The DXF Import Options
 dialog lists the drawing's own references and the nested ones its preview did not find; a nested reference that was
 found has no row. Locate… picks the drawing for a listed reference. A reference shows as found once the preview has read
 its drawing; a file that isn't there, isn't a drawing or is past the allowance shows as not found. OK waits while a
-Locate… picker is open, and takes the drawing it gave.
+Locate… picker is open, and takes the drawing it gave. The dialog reads located files in the file access scope it was
+opened in, so a request confined to fewer files than that scope gets an error when it sets the dialog's `xrefPaths`.
 Where files are read off the UI thread, the preview reads the references on a background job and Cancel closes the
 dialog at once. A change to the layout or a located file starts its preview at once; a preview of earlier choices still
 running is left to end, and while one is, a further change waits for it. Elsewhere (the web, `VECTORCRAFT_SYNC_OPEN`)

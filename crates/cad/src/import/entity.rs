@@ -167,6 +167,10 @@ pub(crate) struct ImageItem {
     pub size: [f64; 2],
     /// The clip boundary in pixel space ([`ImageItem::placement`]); `None`: the whole image.
     pub clip: Option<Vec<Point>>,
+    /// For an image of a referenced drawing: its IMAGEDEF's file as that drawing names it, a
+    /// relative path made relative to that drawing's folder (`def` is cleared when that drawing has
+    /// no such IMAGEDEF, so the imported drawing's own IMAGEDEFs are not used for it).
+    pub file: Option<std::rc::Rc<super::reader::ImageFile>>,
 }
 
 impl ImageItem {
@@ -361,7 +365,7 @@ impl Converter {
         } else {
             image_clip(im)
         };
-        Some(Geom::Image(ImageItem { def: im.image_def, insert: point(im.insert), u, v, size: im.size, clip }))
+        Some(Geom::Image(ImageItem { def: im.image_def, insert: point(im.insert), u, v, size: im.size, clip, file: None }))
     }
 
     fn polyline(&mut self, p: &model::Polyline, g: &Groups<'_>, ocs: Affine) -> Option<Geom> {

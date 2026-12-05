@@ -734,3 +734,102 @@ fn info_lists_the_references() {
     let i = info(&host("4")).unwrap();
     assert_eq!(i.xrefs, vec![Xref { name: "Plan".into(), path: "plan.dxf".into() }]);
 }
+
+#[test]
+fn a_missing_reference_tried_at_a_given_path_is_listed_with_its_stored_path() {
+    let disk = Disk::new(&[]);
+    let o = ImportOptions { xref_paths: vec![("Plan".into(), "/moved/plan.dxf".into())], ..points() };
+    let r = disk.import(&host("4"), &o);
+    assert_eq!(r.missing_xrefs, vec![Xref { name: "Plan".into(), path: "plan.dxf".into() }]);
+    assert!(r.warnings.iter().any(|w| w.contains("`Plan` (/moved/plan.dxf) wasn't found")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_saved_layer_of_a_nested_reference_at_the_default_draws_at_its_own_drawings_default() {
+    // The host draws the default at 0.10 mm, plan.dxf at 0.25 mm and rooms.dxf, which plan.dxf
+    // references, at 0.50 mm. The host saved `Plan|Rooms|Walls` at the default.
+    let walls = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Walls"), (70, "0"), (62, "7"), (6, "CONTINUOUS"), (370, "-3"), (0, "ENDTAB")];
+    let rooms = drawing(&[(9, "$LWDEFAULT"), (370, "50")], &walls, &[], WALL);
+    let plan = drawing(&[(9, "$LWDEFAULT"), (370, "25")], &[], &xref_block("Rooms", "rooms.dxf", "4"), &insert("Rooms", "0", "0"));
+    let saved = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Plan|Rooms|Walls"), (70, "0"), (62, "7"), (6, "CONTINUOUS"), (370, "-3"), (0, "ENDTAB")];
+    let host = drawing(&[(9, "$LWDEFAULT"), (370, "10")], &saved, &xref_block("Plan", "plan.dxf", "4"), &insert("Plan", "0", "0"));
+    let r = Disk::new(&[("plan.dxf", plan), ("rooms.dxf", rooms)]).import(&host, &points());
+    let mut widths = vec![];
+    symbol(&r.document, "Plan|Rooms").walk(&mut |c: &Node| {
+        if let (NodeKind::Path { .. }, Some(s)) = (&c.kind, c.appearance.stroke()) {
+            widths.push(s.width);
+        }
+    });
+    let want = 0.5 * 72.0 / 25.4;
+    assert!(widths.len() == 1 && (widths[0] - want).abs() < 1e-9, "{widths:?}");
+}
+
+#[test]
+fn a_referenced_drawings_image_paths_keep_drives_urls_and_shares() {
+    let from = |drawing: Option<&str>, stored: &str| super::reader::from_folder_of(drawing, stored);
+    let plan = r"D:\plans\plan.dxf";
+    assert_eq!(from(Some(plan), r"\pics\door.png"), r"D:\pics\door.png", "a root path takes the drawing's drive");
+    assert_eq!(from(Some(plan), r"D:pics\door.png"), r"D:\plans\pics\door.png", "a drive-relative path on its drive");
+    assert_eq!(from(Some(plan), "file:pics/door.png"), r"D:\plans\pics\door.png", "a relative file: URL");
+    assert_eq!(from(Some(plan), r"C:\pics\door.png"), r"C:\pics\door.png");
+    // Another share is refused by the rule: the image names no file, rather than a file the
+    // imported drawing's folder would find.
+    assert_eq!(from(Some(plan), r"\\server\pics\door.png"), "");
+    assert_eq!(from(Some(plan), ""), "");
+    assert_eq!(from(None, "pics/door.png"), "pics/door.png");
+}
+
+/// A drawing of `blocks`, `entities` and `objects`, with no tables.
+fn with_objects(blocks: &[(i32, &str)], entities: &[(i32, &str)], objects: &[(i32, &str)]) -> Vec<u8> {
+    let mut p: Vec<(i32, &str)> = vec![(0, "SECTION"), (2, "HEADER"), (9, "$ACADVER"), (1, "AC1015"), (0, "ENDSEC")];
+    p.extend([(0, "SECTION"), (2, "BLOCKS")]);
+    p.extend_from_slice(blocks);
+    p.extend([(0, "ENDSEC"), (0, "SECTION"), (2, "ENTITIES")]);
+    p.extend_from_slice(entities);
+    p.extend([(0, "ENDSEC"), (0, "SECTION"), (2, "OBJECTS")]);
+    p.extend_from_slice(objects);
+    p.extend([(0, "ENDSEC"), (0, "EOF")]);
+    p.iter().map(|(c, v)| format!("{c:>3}\n{v}\n")).collect::<String>().into_bytes()
+}
+
+/// Groups of a DXF file: `(code, value)` pairs.
+type Pairs<'a> = Vec<(i32, &'a str)>;
+
+/// An IMAGE of IMAGEDEF `def`, 30 × 10 pixels, at `x`, and the IMAGEDEF naming `file`.
+fn image_and_def<'a>(def: &'a str, file: &'a str, x: &'a str) -> (Pairs<'a>, Pairs<'a>) {
+    let e = vec![(0, "IMAGE"), (8, "0"), (100, "AcDbRasterImage"), (10, x), (20, "0"), (11, "1"), (21, "0"), (12, "0"), (22, "1"), (13, "30"), (23, "10"), (340, def)];
+    let o = vec![(0, "IMAGEDEF"), (5, def), (100, "AcDbRasterImageDef"), (1, file), (10, "30"), (20, "10")];
+    (e, o)
+}
+
+#[test]
+fn a_referenced_drawings_images_name_its_own_files_from_its_folder() {
+    // plan.dxf and the host each have an IMAGEDEF with handle 2A, naming different files, and
+    // plan.dxf has an image whose IMAGEDEF (3B) the host doesn't have.
+    let (pe, po) = image_and_def("2A", "pics/door.png", "0");
+    let (pe2, po2) = image_and_def("3B", "/abs/window.png", "40");
+    let plan = with_objects(&[], &[pe, pe2].concat(), &[po, po2].concat());
+    let (he, ho) = image_and_def("2A", "host.png", "100");
+    let blocks = xref_block("Plan", "plans/plan.dxf", "4");
+    let host = with_objects(&blocks, &[he, insert("Plan", "0", "0")].concat(), &ho);
+    let r = Disk::new(&[("plans/plan.dxf", plan)]).import(&host, &points());
+    assert!(r.missing_xrefs.is_empty(), "{:?}", r.missing_xrefs);
+    let mut links = vec![];
+    let mut collect = |n: &Node| {
+        if let NodeKind::Image(im) = &n.kind {
+            links.push(im.link.as_ref().map(|l| l.path.clone()).unwrap_or_default());
+        }
+    };
+    symbol(&r.document, "Plan").walk(&mut collect);
+    // Compared with `/` as the separator on every platform.
+    let mut links: Vec<String> = links.iter().map(|l| l.replace('\\', "/")).collect();
+    links.sort();
+    assert_eq!(links, ["/abs/window.png", "/x/plans/pics/door.png"], "{:?}", r.warnings);
+    let mut host_links = vec![];
+    r.document.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            host_links.push(im.link.as_ref().map(|l| l.path.clone()).unwrap_or_default());
+        }
+    });
+    assert_eq!(host_links, ["host.png"]);
+}

@@ -146,6 +146,8 @@ impl<'o, 'r> Loader<'o, 'r> {
             let full = format!("{prefix}{name}");
             // A path given for this reference (one found where it was asked for) wins.
             let given = self.given.get(&full.to_uppercase()).cloned();
+            // A missing reference is listed with the path its drawing stores, not the one tried.
+            let listed = path.clone().unwrap_or_default();
             let Some(stored) = given.clone().or(path) else {
                 self.warn(format!("the external reference `{full}` names no drawing: it is left out"));
                 self.missing.push(Xref { name: full, path: String::new() });
@@ -177,12 +179,12 @@ impl<'o, 'r> Loader<'o, 'r> {
                 // Listed with the missing ones, so that a smaller drawing can be given for it.
                 XrefFile::TooLarge { .. } => {
                     self.warn(format!("the external reference `{full}` ({stored}) is past the 256 MB allowance: it is left out"));
-                    self.missing.push(Xref { name: full, path: stored });
+                    self.missing.push(Xref { name: full, path: listed });
                     continue;
                 }
                 XrefFile::NotFound => {
                     self.warn(format!("the external reference `{full}` ({stored}) wasn't found: it is left out"));
-                    self.missing.push(Xref { name: full, path: stored });
+                    self.missing.push(Xref { name: full, path: listed });
                     continue;
                 }
             };
@@ -203,7 +205,7 @@ impl<'o, 'r> Loader<'o, 'r> {
             });
             let Some((tags, notes, inner)) = read else {
                 self.warn(format!("the external reference `{full}` ({stored}) isn't a drawing that can be read: it is left out"));
-                self.missing.push(Xref { name: full, path: stored });
+                self.missing.push(Xref { name: full, path: listed });
                 continue;
             };
             let index = self.files.len();
@@ -227,7 +229,7 @@ pub(super) fn attach<'a>(root: &mut Drawing<'a>, files: &[File], drawings: Vec<D
         };
         if let Some(parent) = parent {
             let scale = unit_ratio(parent.header.insunits, child.header.insunits);
-            parent.attach(&f.block, child, scale);
+            parent.attach(&f.block, child, scale, Some(&f.path));
         }
     }
 }

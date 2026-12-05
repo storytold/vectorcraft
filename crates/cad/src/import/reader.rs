@@ -69,6 +69,18 @@ pub(crate) struct BlockDef<'a> {
     /// For art read from a referenced drawing: that drawing's `$LWDEFAULT`, the lineweight its
     /// default-lineweight art draws at.
     pub lwdefault: Option<i32>,
+    /// For art read from a referenced drawing: that drawing's image files. `None`: the imported
+    /// drawing's own.
+    pub images: Option<Rc<RefImages>>,
+}
+
+/// The image files of a referenced drawing, as it stores them, and the file it was read from,
+/// which the paths of the images its art uses are resolved with ([`from_folder_of`]).
+#[derive(Debug, Default)]
+pub(crate) struct RefImages {
+    pub drawing: Option<String>,
+    /// By the handle of their IMAGEDEF.
+    pub files: HashMap<u64, ImageFile>,
 }
 
 impl BlockDef<'_> {
@@ -107,6 +119,9 @@ pub(crate) struct Drawing<'a> {
     pub layers: Vec<LayerDef>,
     /// Index into `layers` by upper-case name.
     layer_index: HashMap<String, usize>,
+    /// For each layer of a referenced drawing (upper-case name): the `$LWDEFAULT` of the drawing
+    /// that owns it, nested references' layers included.
+    layer_lwdefault: HashMap<String, i32>,
     /// Linetype patterns by upper-case name: dash (positive), gap (negative), dot (0) lengths.
     pub linetypes: HashMap<String, Vec<f64>>,
     /// The font family of each text style (upper-case name; empty: a CAD font).
@@ -177,6 +192,7 @@ impl<'a> Drawing<'a> {
                 prefix: None,
                 scale: 1.0,
                 lwdefault: None,
+                images: None,
                 records: b.entities,
                 regions: d.regions.clone(),
             };
@@ -214,8 +230,9 @@ impl<'a> Drawing<'a> {
     /// names, `scale` units of this drawing per unit of `child`. The block's art becomes `child`'s
     /// model space, and `child`'s layers, linetypes, text styles and blocks come in named
     /// `<block>|<name>`, as CAD apps name them (its layer 0 is this drawing's). Its linetypes are
-    /// scaled by its `$LTSCALE` over this drawing's.
-    pub fn attach(&mut self, key: &str, child: Drawing<'a>, scale: f64) {
+    /// scaled by its `$LTSCALE` over this drawing's. `path` is the file `child` was read from: its
+    /// images' relative paths are found from that file's folder.
+    pub fn attach(&mut self, key: &str, mut child: Drawing<'a>, scale: f64, path: Option<&str>) {
         let Some(name) = self.blocks.get(key).map(|b| b.name.clone()) else { return };
         let upper = name.to_uppercase();
         let lt = |t: &str| if is_keyword_linetype(t) { t.to_string() } else { format!("{upper}|{t}") };
@@ -226,12 +243,16 @@ impl<'a> Drawing<'a> {
                 continue;
             }
             let renamed = format!("{name}|{}", l.name);
-            let lineweight = if l.lineweight < 0 { lwdefault } else { l.lineweight };
+            // A layer of a drawing `child` references keeps that drawing's default.
+            let owner = child.layer_lwdefault.get(&l.name.to_uppercase()).copied().unwrap_or(lwdefault);
+            let lineweight = if l.lineweight < 0 { owner } else { l.lineweight };
+            self.layer_lwdefault.insert(renamed.to_uppercase(), owner);
             match self.layer_index.get(&renamed.to_uppercase()).copied() {
-                // A copy this drawing saved keeps its settings, but its art's default is `child`'s.
+                // A copy this drawing saved keeps its settings, but its art's default is the
+                // default of the drawing that owns the layer.
                 Some(i) => {
                     if let Some(saved) = self.layers.get_mut(i).filter(|s| s.lineweight < 0) {
-                        saved.lineweight = lwdefault;
+                        saved.lineweight = owner;
                     }
                 }
                 None => {
@@ -251,6 +272,8 @@ impl<'a> Drawing<'a> {
         }
         let records = child.layout(MODEL).map(|m| child.layout_records(m)).unwrap_or_default();
         let base = child.header.insbase;
+        // Resolved only for the images its art uses, when its blocks are read.
+        let images = Rc::new(RefImages { drawing: path.map(str::to_string), files: std::mem::take(&mut child.images) });
         for (k, mut b) in child.blocks {
             let own = block_name(&k);
             if own.starts_with(MODEL_BLOCK) || own.starts_with(PAPER_BLOCK) {
@@ -259,6 +282,8 @@ impl<'a> Drawing<'a> {
             b.prefix = Some(b.prefix.map_or_else(|| name.clone(), |p| format!("{name}|{p}")));
             b.name = format!("{name}|{}", b.name);
             b.lwdefault = b.lwdefault.or(Some(lwdefault));
+            // A block of a drawing `child` references keeps that drawing's images.
+            b.images = b.images.or_else(|| Some(images.clone()));
             // The drawing read wins over a copy of its block the host saved, which can be older.
             self.blocks.insert(format!("{upper}|{k}"), b);
         }
@@ -270,10 +295,21 @@ impl<'a> Drawing<'a> {
             b.prefix = Some(name);
             b.scale = scale;
             b.lwdefault = Some(lwdefault);
+            b.images = Some(images);
             // The base point is in `child`'s units: this drawing's base point, measured in them.
             b.base = base.unwrap_or(Point::new(b.base.x / scale, b.base.y / scale));
         }
     }
+}
+
+/// `stored`, a path or `file:` URL a referenced drawing stores, resolved with the file that drawing
+/// was read from, `drawing`, as its document ([`craft_docpath::resolve`]): a relative path from its
+/// folder, a root- or drive-relative one on its drive. A path that rule refuses resolves to no
+/// path (the image names no file), not to one the imported drawing's folder would find. An empty
+/// path and any path of a drawing without a file keep `stored`.
+pub(super) fn from_folder_of(drawing: Option<&str>, stored: &str) -> String {
+    let Some(drawing) = drawing.filter(|_| !stored.is_empty()) else { return stored.to_string() };
+    craft_docpath::resolve(stored, Some(std::path::Path::new(drawing))).map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned())
 }
 
 /// The block's own name after any reference prefixes.

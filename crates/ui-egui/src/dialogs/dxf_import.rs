@@ -536,15 +536,28 @@ impl StackDialog for DxfImportDialog {
             // Each named reference of the drawing is read from the path given for it.
             "xrefPaths" => {
                 let given = value.as_object().ok_or_else(rejected)?;
-                let mut located = vec![];
+                let mut located: Vec<(String, String)> = vec![];
                 for (name, path) in given {
                     let path = path.as_str().filter(|p| !p.trim().is_empty()).ok_or_else(rejected)?;
-                    if !self.xrefs.iter().any(|x| x.name == *name) {
+                    // Names match in any case, as the import matches them; the row's name is kept.
+                    let upper = name.to_uppercase();
+                    let Some(row) = self.xrefs.iter().find(|x| x.name.to_uppercase() == upper) else {
                         return Err(format!("field `xrefPaths`: the drawing has no external reference `{name}`"));
-                    }
+                    };
                     // A relative path is taken from the working folder, as the import takes it.
                     let path = std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
-                    located.push((name.clone(), path));
+                    match located.iter().find(|(n, _)| *n == row.name) {
+                        Some((_, other)) if *other != path => {
+                            return Err(format!("field `xrefPaths`: two different paths are given for the external reference `{}`", row.name));
+                        }
+                        Some(_) => {}
+                        None => located.push((row.name.clone(), path)),
+                    }
+                }
+                // The previews and OK read the files, and the drawings they name, in the dialog's
+                // scope: a request that may read less than the dialog does can't give them.
+                if !located.is_empty() && !self.scope.clone().within_current().same_reads(&self.scope) {
+                    return Err("field `xrefPaths`: this request may read fewer files than the dialog, so it can't locate references".into());
                 }
                 c.xref_paths = located;
             }
@@ -1731,6 +1744,70 @@ mod tests {
             host::confirm(&mut app, KIND).unwrap();
             assert!(app.session.active().unwrap().doc.symbols.is_empty(), "OK leaves out what the preview could not read");
         }
+    }
+
+    #[test]
+    fn a_request_confined_to_fewer_files_than_the_dialog_cannot_locate_references() {
+        for threaded in [false, true] {
+            let (host_path, moved, _gone) = missing_reference(if threaded { "editor-scope-job" } else { "editor-scope-sync" });
+            let allowed = std::path::Path::new(&host_path).parent().unwrap().join("allowed");
+            std::fs::create_dir_all(&allowed).unwrap();
+            let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+            let mut app = host::app();
+            let jobs = preview_jobs(&mut app);
+            let ctx = app.ui_ctx.clone().unwrap();
+            let bytes = std::fs::read(&host_path).unwrap();
+            // A person opens the dialog; a request confined to `allowed` can't locate a reference.
+            io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+            for path in [moved.clone(), allowed.join("plan.dxf").to_string_lossy().into_owned()] {
+                let r = vectorcraft_engine::file_access::confine(Some(&roots), || host::try_set(&app, KIND, "xrefPaths", json!({"Plan": path})));
+                assert!(r.is_err(), "{r:?}");
+            }
+            assert_eq!(host::fields(&app, KIND)["xrefPaths"], json!({}));
+            let mut run = || {
+                pump(&mut app, &ctx);
+                if threaded {
+                    assert_eq!(jobs.run_all(), 1);
+                    pump(&mut app, &ctx);
+                }
+            };
+            if threaded {
+                crate::opening::tests::with_threads(run);
+            } else {
+                run();
+            }
+            assert_eq!(shown(&app), [("Plan".to_string(), None)], "the file outside the request's roots is not read");
+            host::confirm(&mut app, KIND).unwrap();
+            assert!(app.session.active().unwrap().doc.symbols.is_empty(), "OK does not read it either");
+        }
+    }
+
+    #[test]
+    fn a_request_that_reads_what_the_dialog_reads_locates_references_whatever_it_may_write() {
+        let (host_path, moved, _gone) = missing_reference("editor-writes");
+        let dir = std::path::Path::new(&host_path).parent().unwrap().to_path_buf();
+        let both = vectorcraft_engine::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap().unwrap();
+        let reads = vectorcraft_engine::file_access::AutomationRoots::new(&[&dir], &[]).unwrap().unwrap();
+        let mut app = host::app();
+        let bytes = std::fs::read(&host_path).unwrap();
+        vectorcraft_engine::file_access::confine(Some(&both), || io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone()))).unwrap();
+        let r = vectorcraft_engine::file_access::confine(Some(&reads), || host::try_set(&app, KIND, "xrefPaths", json!({"Plan": moved})));
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn xref_paths_match_reference_names_in_any_case() {
+        let (host_path, moved, _gone) = missing_reference("xref-case");
+        let mut app = host::app();
+        let bytes = std::fs::read(&host_path).unwrap();
+        io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+        set(&app, "xrefPaths", json!({"PLAN": moved}));
+        assert_eq!(host::fields(&app, KIND)["xrefPaths"], json!({"Plan": moved}), "the row's own name is kept");
+        assert!(host::try_set(&app, KIND, "xrefPaths", json!({"Door": moved})).is_err());
+        // Two paths for one reference are refused, and the paths given before stay.
+        let other = format!("{moved}.other");
+        assert!(host::try_set(&app, KIND, "xrefPaths", json!({"PLAN": moved, "plan": other})).is_err());
+        assert_eq!(host::fields(&app, KIND)["xrefPaths"], json!({"Plan": moved}));
     }
 
     #[test]

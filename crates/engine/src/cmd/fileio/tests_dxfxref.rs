@@ -128,7 +128,7 @@ fn a_missing_reference_warns_and_a_given_path_reads_it() {
     let moved = dir.write("plans/moved.dxf", &plan());
     let path = dir.write("host.dxf", &host("plan.dxf"));
     let info = Session::new().execute("document.dxfInfo", &json!({"path": path})).unwrap();
-    assert_eq!(info["xrefs"], json!([{"name": "Plan", "path": "plan.dxf", "found": null}]), "{info}");
+    assert_eq!(info["xrefs"], json!([{"name": "Plan", "path": "plan.dxf", "found": null, "checked": true}]), "{info}");
     let mut s = Session::new();
     let r = s.execute("document.open", &json!({"path": path})).unwrap();
     assert!(warnings(&r).iter().any(|w| w.contains("`Plan` (plan.dxf) wasn't found")), "{r}");
@@ -208,4 +208,26 @@ fn a_drawing_with_only_a_missing_reference_names_it_when_it_cannot_be_placed() {
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     let e = s.execute("file.place", &json!({"path": path, "dxf": {}})).unwrap_err().to_string();
     assert!(e.contains("has no art to place") && e.contains("`Plan`") && e.contains("wasn't found"), "{e}");
+}
+
+#[test]
+fn dxf_info_looks_for_as_many_references_as_an_import_and_lists_the_rest_unchecked() {
+    let dir = Folder::new("info-cap");
+    dir.write("plan.dxf", &plan());
+    let count = vectorcraft_cad::MAX_XREF_LOOKUPS + 2;
+    let names: Vec<String> = (0..count).map(|i| format!("Ref{i:04}")).collect();
+    let mut blocks: Vec<(i32, &str)> = vec![];
+    for n in &names {
+        blocks.extend([(0, "BLOCK"), (2, n.as_str()), (70, "4"), (10, "0"), (20, "0"), (3, n.as_str()), (1, "plan.dxf"), (0, "ENDBLK")]);
+    }
+    let path = dir.write("host.dxf", &dxf(&blocks, &[]));
+    let info = Session::new().execute("document.dxfInfo", &json!({"path": path})).unwrap();
+    let rows = info["xrefs"].as_array().unwrap();
+    assert_eq!(rows.len(), count, "every reference is listed");
+    let checked = rows.iter().filter(|r| r["checked"] == json!(true)).count();
+    assert_eq!(checked, vectorcraft_cad::MAX_XREF_LOOKUPS);
+    for r in rows {
+        assert_eq!(r["path"], json!("plan.dxf"));
+        assert_eq!(r["found"].is_string(), r["checked"] == json!(true), "{r}");
+    }
 }
