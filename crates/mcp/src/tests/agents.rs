@@ -132,6 +132,21 @@ fn a_window_that_cannot_prove_the_token_gets_nothing() {
     assert_eq!(served.load(Ordering::SeqCst), 0);
 }
 
+// A tool that needs the window reports why the window could not be reached, not that it is closed.
+#[test]
+fn a_ui_tool_reports_why_the_window_could_not_be_reached() {
+    let dir = TempFolder::new("agents-ui-bad-token");
+    let (port, served) = fake_window("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+    publish(&dir, port);
+    let mut b = live(&dir, || true, settings_headless, dir.file("Agents"));
+    let r = crate::tools::call_tool(&mut b, "inspect_ui", &json!({}));
+    assert!(r.is_error);
+    let text = r.content[0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("could not prove"), "{text}");
+    assert!(!text.contains(crate::agents::NEEDS_WINDOW), "{text}");
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn a_connection_file_with_nothing_listening_follows_the_closed_app_choice() {
     let dir = TempFolder::new("agents-stale");
@@ -149,6 +164,35 @@ fn a_connection_file_with_nothing_listening_follows_the_closed_app_choice() {
     std::fs::write(&outside, r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>"#).unwrap();
     let e = b.call("app.open", json!({"path": outside.to_string_lossy()})).unwrap_err();
     assert!(e.contains("outside the read root"), "{e}");
+}
+
+// The agent folder can't be made (its parent is a file): the headless session the person chose for
+// a closed app gets no file access, rather than access to everything.
+#[test]
+fn a_headless_agent_session_without_usable_folders_reads_and_writes_nothing() {
+    let dir = TempFolder::new("agents-no-folder");
+    std::fs::write(dir.file("blocker"), b"").unwrap();
+    let mut b = live(&dir, || true, settings_headless, dir.file("blocker").join("Agents"));
+    assert!(!b.has_ui());
+    let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
+    assert_ne!(folders["unrestricted"], true, "{folders}");
+    let outside = dir.file("outside.svg");
+    std::fs::write(&outside, r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>"#).unwrap();
+    let e = b.call("app.open", json!({"path": outside.to_string_lossy()})).unwrap_err();
+    assert!(e.contains("read authority is absent"), "{e}");
+    let saved = dir.file("saved.svg");
+    let e = b.call("app.save", json!({"path": saved.to_string_lossy()})).unwrap_err();
+    assert!(e.contains("write authority is absent"), "{e}");
+    assert!(!saved.exists(), "the refused save must not write the file");
+
+    // With Allow Agent Control off, the session is the ordinary headless fallback, as before.
+    fn control_off(dir: &Path) -> AgentSettings {
+        let mut s = settings_headless(dir);
+        s.allow_agent_control = false;
+        s
+    }
+    let mut b = live(&dir, || true, control_off, dir.file("blocker").join("Agents"));
+    assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap()["unrestricted"], true);
 }
 
 /// A canonical path as the automation roots show it: without Windows' `\\?\` prefix.
