@@ -333,7 +333,8 @@ fn self_shadow_darkening(n: &Node) -> f32 {
     assert_eq!(meshes.len(), 1, "the caster and receiver belong to the same solid");
     let projection = meshes[0].projection.unwrap();
     let (rect, z) = extent(&meshes, &[], projection).unwrap();
-    let mut shadowed = scene(&meshes, &lighting, projection, z, clip(projection, rect, z).unwrap(), (160, 160), 160.0 / rect.width()).unwrap();
+    let measured = Measured { projection, rect, z, clip: clip(projection, rect, z).unwrap(), cols: 160, rows: 160, samples: 1, low: false };
+    let mut shadowed = scene(&meshes, &lighting, Layer::All, &measured).unwrap();
     let mut unshadowed = shadowed.clone();
     for material in &mut unshadowed.materials {
         material.casts_shadows = false;
@@ -478,10 +479,10 @@ fn depths_close_to_a_near_eye_keep_a_clip_matrix() {
     assert!(clip(projection, rect, [0.0, 100.0]).is_none());
 }
 
-/// A solid painted with a gradient, in a blending mode other than Normal or with an opacity below
-/// 100% draws its shaded faces, which keep that paint: the image shows opaque solid colors only.
+/// A solid painted with a gradient draws its shaded faces, which keep that paint: the image shows
+/// solid colors only.
 #[test]
-fn gradients_and_blending_draw_the_shaded_faces() {
+fn gradients_draw_the_shaded_faces() {
     use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
     for id in FOUR {
         let mut n = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered"}}));
@@ -491,19 +492,278 @@ fn gradients_and_blending_draw_the_shaded_faces() {
         ))));
         let art = drawn(&n);
         assert!(images(&art).is_empty() && faces_bounds(&art).is_some(), "{id}: gradient");
-        let mut n = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered"}}));
-        if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut n.appearance.items[0] {
-            f.blend = vectorcraft_doc::color::BlendMode::Multiply;
-        }
-        let art = drawn(&n);
-        assert!(images(&art).is_empty() && faces_bounds(&art).is_some(), "{id}: blending");
-        let mut n = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered"}}));
-        if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut n.appearance.items[0] {
-            f.opacity = 0.5;
-        }
-        let art = drawn(&n);
-        assert!(images(&art).is_empty() && faces_bounds(&art).is_some(), "{id}: opacity");
     }
+}
+
+/// `n` with its fill at `opacity` in blending mode `blend`.
+fn inked(mut n: Node, opacity: f32, blend: vectorcraft_doc::color::BlendMode) -> Node {
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut n.appearance.items[0] {
+        f.opacity = opacity;
+        f.blend = blend;
+    }
+    n
+}
+
+/// The image nodes in `art`, in drawing order, with their opacity and blending mode.
+fn image_nodes(art: &Node) -> Vec<(vectorcraft_doc::ImageObject, f32, vectorcraft_doc::color::BlendMode)> {
+    let mut out = vec![];
+    art.walk(&mut |c| {
+        if let NodeKind::Image(i) = &c.kind {
+            out.push(((**i).clone(), c.opacity, c.blend));
+        }
+    });
+    out
+}
+
+/// The straight-alpha RGBA8 pixels of image object `i`.
+fn decoded(i: &vectorcraft_doc::ImageObject) -> Vec<u8> {
+    let bytes = &i.pixels.as_ref().expect("the image holds its pixels").bytes;
+    image::load_from_memory(bytes).expect("a PNG").to_rgba8().into_raw()
+}
+
+/// A solid painted below 100% opacity or in a blending mode other than Normal draws its rendered
+/// image in that opacity and blending mode, as the shaded faces draw the solid's surface, with the
+/// pixels the opaque solid's image has; nothing reports a fallback.
+#[test]
+fn see_through_and_blended_solids_draw_their_image_in_that_ink() {
+    use vectorcraft_doc::color::BlendMode;
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in FOUR {
+        let opaque = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered", "quality": "low"}}));
+        let plain = image_nodes(&drawn(&opaque));
+        assert_eq!(plain.len(), 1, "{id}: opaque");
+        for (opacity, blend) in [(0.5, BlendMode::Normal), (1.0, BlendMode::Multiply), (0.25, BlendMode::Screen)] {
+            let n = inked(opaque.clone(), opacity, blend);
+            assert_eq!(crate::rendered_warning(&doc, &n), None, "{id}: {opacity} {blend:?}");
+            let art = drawn(&n);
+            assert!(faces_bounds(&art).is_none(), "{id}: {opacity} {blend:?} draws no shaded faces");
+            let drawn = image_nodes(&art);
+            assert_eq!(drawn.len(), 1, "{id}: {opacity} {blend:?}");
+            assert_eq!((drawn[0].1, drawn[0].2), (opacity, blend), "{id}: the image takes the fill's ink");
+            assert_eq!(image_rect(&drawn[0].0), image_rect(&plain[0].0), "{id}: {opacity} {blend:?}");
+            assert_eq!(decoded(&drawn[0].0), decoded(&plain[0].0), "{id}: {opacity} {blend:?} keeps the opaque solid's pixels");
+        }
+    }
+}
+
+/// With Shadows on, an opaque Normal object shares one image with its shadow plane. A see-through
+/// solid draws a separate plane image behind its own, both in its ink. Their pixels match the
+/// combined opaque image where each shows. At one sample a pixel the solid's image is opaque or
+/// clear, and the plane's image holds only black.
+#[test]
+fn a_see_through_solid_draws_its_shadow_plane_behind_it() {
+    use vectorcraft_doc::color::BlendMode;
+    let opaque = two_lights(100.0, 0.0, true);
+    let plain = image_nodes(&drawn(&opaque));
+    assert_eq!(plain.len(), 1, "the opaque solid and plane share one image");
+    assert!(plain.iter().all(|(_, o, b)| *o == 1.0 && *b == BlendMode::Normal));
+    let layered = image_nodes(&drawn(&inked(opaque.clone(), 0.5, BlendMode::Normal)));
+    assert_eq!(layered.len(), 2, "the plane, then the solid");
+    assert!(layered.iter().all(|(_, o, b)| *o == 0.5 && *b == BlendMode::Normal));
+    assert!(layered.iter().chain(&plain).all(|(i, ..)| image_rect(i) == image_rect(&plain[0].0)), "every image covers the same rectangle");
+    let (plane, solid) = (decoded(&layered[0].0), decoded(&layered[1].0));
+    let whole = decoded(&plain[0].0);
+    let alpha = |p: &[u8], i: usize| p[4 * i + 3];
+    let (mut shadow, mut covered) = (0, 0);
+    for i in 0..solid.len() / 4 {
+        match alpha(&solid, i) {
+            255 => {
+                assert_eq!(solid[4 * i..4 * i + 4], whole[4 * i..4 * i + 4], "pixel {i}: the solid covers the plane");
+                covered += 1;
+            }
+            0 => {
+                assert_eq!(plane[4 * i..4 * i + 4], whole[4 * i..4 * i + 4], "pixel {i}: the plane shows outside the solid");
+                shadow += usize::from(alpha(&plane, i) > 0);
+            }
+            a => panic!("pixel {i}: alpha {a} at one sample a pixel"),
+        }
+        assert!(alpha(&plane, i) == 0 || plane[4 * i..4 * i + 3] == [0, 0, 0], "pixel {i}: the plane's image holds only black");
+    }
+    assert!(shadow > 0 && covered > 0, "{shadow} shadow pixels, {covered} solid pixels");
+}
+
+/// With a fill and a stroke, each drawn on its own once either is see-through, in the order of the
+/// appearance, each in its own ink; a fill at 0% opacity draws nothing and its stroke still draws.
+#[test]
+fn each_solid_draws_on_its_own_in_its_ink() {
+    use vectorcraft_doc::color::BlendMode;
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [super::super::EXTRUDE, super::super::ROTATE] {
+        let params = json!({"render": {"mode": "rendered", "quality": "low"}});
+        let mut n = Node::path(
+            NodeId(1),
+            square(100.0, 100.0, 100.0),
+            Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::solid(Color::BLACK), 8.0),
+        );
+        n.appearance.effects.push(crate::new_effect(id, &params).unwrap());
+        assert_eq!(image_nodes(&drawn(&n)).len(), 1, "{id}: opaque fill and stroke share one image");
+        // Appearance::basic holds the fill, then the stroke.
+        let mut faint = n.clone();
+        if let vectorcraft_doc::AppearanceItem::Stroke(s) = &mut faint.appearance.items[1] {
+            s.opacity = 0.5;
+        }
+        assert_eq!(crate::rendered_warning(&doc, &faint), None, "{id}");
+        let inks: Vec<(f32, BlendMode)> = image_nodes(&drawn(&faint)).into_iter().map(|(_, o, b)| (o, b)).collect();
+        assert_eq!(inks, [(1.0, BlendMode::Normal), (0.5, BlendMode::Normal)], "{id}: one image for each solid, in the appearance's order");
+        let mut gone = n.clone();
+        if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut gone.appearance.items[0] {
+            f.opacity = 0.0;
+        }
+        let inks: Vec<(f32, BlendMode)> = image_nodes(&drawn(&gone)).into_iter().map(|(_, o, b)| (o, b)).collect();
+        assert_eq!(inks, [(1.0, BlendMode::Normal)], "{id}: a fill at 0% draws nothing");
+    }
+}
+
+/// An overlapping fill at 0% opacity does not split or change the image of an opaque fill and stroke.
+#[test]
+fn a_zero_opacity_solid_does_not_split_opaque_solids() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let mut n = Node::path(
+        NodeId(1),
+        square(100.0, 100.0, 100.0),
+        Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::solid(Color::BLACK), 8.0),
+    );
+    n.appearance
+        .effects
+        .push(crate::new_effect(super::super::ROTATE, &json!({"shadow": true, "render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    let plain = images(&drawn(&n));
+    assert_eq!(plain.len(), 1);
+    let mut clear = n.appearance.items[0].clone();
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut clear {
+        f.opacity = 0.0;
+        f.paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    }
+    n.appearance.items.push(clear);
+    assert_eq!(crate::rendered_warning(&doc, &n), None);
+    let with_clear = images(&drawn(&n));
+    assert_eq!(with_clear.len(), 1, "the zero-opacity fill does not split the image");
+    assert_eq!(image_rect(&with_clear[0]), image_rect(&plain[0]));
+    assert_eq!(decoded(&with_clear[0]), decoded(&plain[0]), "the zero-opacity fill neither draws nor casts a shadow");
+}
+
+/// With `background: white`, a see-through object draws one white rectangle behind all its images,
+/// which keep their background clear, so a later solid's image does not hide an earlier one.
+#[test]
+fn a_white_background_goes_once_behind_every_image() {
+    let params = json!({"render": {"mode": "rendered", "quality": "low", "background": "white"}});
+    let mut n = Node::path(
+        NodeId(1),
+        square(100.0, 100.0, 100.0),
+        Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::solid(Color::BLACK), 8.0),
+    );
+    n.appearance.effects.push(crate::new_effect(super::super::EXTRUDE, &params).unwrap());
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut n.appearance.items[0] {
+        f.opacity = 0.5;
+    }
+    let art = drawn(&n);
+    let layers = image_nodes(&art);
+    assert_eq!(layers.len(), 2, "the fill's image, then the stroke's");
+    let mut paths = vec![];
+    art.walk(&mut |c| {
+        if let Some(b) = c.path_data().and_then(PathData::bounds) {
+            paths.push((b, c.appearance.fill().map(|f| f.paint.clone())));
+        }
+    });
+    assert_eq!(paths, [(image_rect(&layers[0].0), Some(Paint::solid(Color::WHITE)))], "one white rectangle under the images");
+    for (i, (image, ..)) in layers.iter().enumerate() {
+        assert!(decoded(image).chunks(4).any(|p| p[3] == 0), "image {i} keeps a clear background");
+    }
+}
+
+/// A rendered 3D effect on a stroke with Shadows on draws its shadow plane behind the fill under it,
+/// as the shaded faces draw that shadow behind every fill and stroke, whether the stroke is opaque
+/// or see-through.
+#[test]
+fn a_rendered_effect_on_a_stroke_draws_its_shadow_plane_behind_the_fill() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [crate::REVOLVE, super::super::EXTRUDE] {
+        for opacity in [1.0, 0.5] {
+            let mut n = Node::path(
+                NodeId(11),
+                square(100.0, 100.0, 100.0),
+                Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::solid(Color::BLACK), 4.0),
+            );
+            let fx = crate::new_effect(id, &json!({"shadow": true, "render": {"mode": "rendered", "quality": "low"}})).unwrap();
+            if let vectorcraft_doc::AppearanceItem::Stroke(s) = &mut n.appearance.items[1] {
+                s.opacity = opacity;
+            }
+            n.appearance.items[1].effects_mut().push(fx);
+            assert_eq!(crate::rendered_warning(&doc, &n), None, "{id}: {opacity}");
+            let art = drawn(&n);
+            let kinds: Vec<bool> = art.children().unwrap().iter().map(|c| matches!(c.kind, NodeKind::Image(_))).collect();
+            assert_eq!(kinds, [true, false, true], "{id}: {opacity}: the plane's image, the fill, then the stroke's image");
+        }
+    }
+}
+
+/// A member at 0% opacity, which draws nothing, does not widen the image of the members that draw.
+#[test]
+fn a_solid_at_zero_opacity_does_not_widen_the_image() {
+    let member = |id: u64, x: f64, opacity: f32| {
+        let mut m = Node::path(NodeId(id), square(x, 100.0, 100.0), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
+        if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut m.appearance.items[0] {
+            f.opacity = opacity;
+        }
+        Arc::new(m)
+    };
+    let params = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "render": {"mode": "rendered", "quality": "low"}});
+    let width = |far: f32| {
+        let mut g = Node::group(NodeId(10), vec![member(1, 100.0, 1.0), member(2, 1000.0, far)]);
+        g.appearance.effects.push(crate::new_effect(super::super::ROTATE, &params).unwrap());
+        let found = images(&drawn(&g));
+        assert!(!found.is_empty(), "{far}");
+        image_rect(&found[0]).width()
+    };
+    assert!(width(1.0) > 900.0, "both members draw: {}", width(1.0));
+    assert!(width(0.0) < 200.0, "the member at 0% is left out: {}", width(0.0));
+}
+
+/// With `background: white`, a large drawn solid still exceeds the image's pixel limit.
+#[test]
+fn a_white_background_is_checked_when_a_large_solid_draws() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let params = json!({"render": {"mode": "rendered", "quality": "low", "background": "white", "resolution": 2400}});
+    let mut n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), params);
+    n.kind = Node::path(NodeId(1), square(0.0, 0.0, 2000.0), Appearance::default()).kind;
+    assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(TOO_LARGE));
+    assert!(images(&drawn(&n)).is_empty());
+}
+
+/// Solids that all draw nothing measure nothing: painted bounds take no image rectangle.
+#[test]
+fn solids_at_zero_opacity_measure_nothing() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [super::super::EXTRUDE, crate::REVOLVE] {
+        for background in ["transparent", "white"] {
+            let n = inked(
+                solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered", "background": background}})),
+                0.0,
+                Default::default(),
+            );
+            assert_eq!(crate::rendered_warning(&doc, &n), None, "{id}: {background}");
+            let measured = crate::three_d_bounds_art_in(Some(&doc), &n).unwrap();
+            assert!(images(&measured).is_empty() && faces_bounds(&measured).is_none(), "{id}: {background}: {measured:?}");
+            let art = drawn(&n);
+            assert!(image_nodes(&art).is_empty() && faces_bounds(&art).is_none(), "{id}: {background}: {art:?}");
+        }
+    }
+}
+
+/// The images of a see-through object share the pixel limit: a quality that fits one image takes
+/// fewer samples once the solid and its shadow plane each draw one, and past the limit at one sample
+/// a pixel the shaded faces are drawn.
+#[test]
+fn layered_images_share_the_pixel_limit() {
+    let lighting = Lighting { lights: vec![], diffusion: vec![], ambient: 1.0, shade: true, shadows: false, receiver: None };
+    let n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({}));
+    let (meshes, _) = scene_of(&n);
+    let m = measure(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+    let pixels = u64::from(m.cols * m.rows);
+    let mut limits = Limits::default();
+    limits.max_pixels = pixels * 4;
+    assert_eq!(measure(&meshes, &lighting, MEDIUM, 72.0, false, &limits).unwrap().samples, 2);
+    assert_eq!(measure(&meshes, &lighting, MEDIUM, 72.0, false, &shared_limits(&limits, 2)).unwrap().samples, 1);
+    assert!(measure(&meshes, &lighting, MEDIUM, 72.0, false, &shared_limits(&limits, 5)).is_err());
 }
 
 /// A loaded file whose `render` breaks the rules draws the shaded faces.
@@ -564,7 +824,7 @@ fn check_only_reports_rasterizer_limits_after_measure_succeeds() {
         }
         assert!(measure(&meshes, &lighting, settings, 72.0, false, &limits).is_ok(), "{limit}: image fits");
         let before = RASTERIZATIONS.with(|count| count.get());
-        let checked = check(&meshes, &lighting, settings, 72.0, &limits);
+        let checked = check(&meshes, &lighting, Layer::All, settings, 72.0, &limits);
         assert_eq!(checked.as_ref().map_err(String::as_str), Err(TOO_LARGE), "{limit}");
         assert_eq!(RASTERIZATIONS.with(|count| count.get()), before, "{limit}: check rasterizes");
         assert_eq!(render(&meshes, &lighting, settings, 72.0, false, &limits).map(|_| ()), checked, "{limit}");
@@ -588,16 +848,16 @@ fn check_only_counts_shadow_work_and_lights() {
             limits.max_work = 30_000;
             let mut unlit = lighting.clone();
             unlit.shade = false;
-            assert!(check(&meshes, &unlit, settings, 72.0, &limits).is_ok());
+            assert!(check(&meshes, &unlit, Layer::All, settings, 72.0, &limits).is_ok());
             assert!(render(&meshes, &unlit, settings, 72.0, false, &limits).is_ok());
             // With Shadows off, no shadow map is made, so the same limit fits.
             let mut unshadowed = lighting.clone();
             unshadowed.shadows = false;
-            assert!(check(&meshes, &unshadowed, settings, 72.0, &limits).is_ok());
+            assert!(check(&meshes, &unshadowed, Layer::All, settings, 72.0, &limits).is_ok());
             assert!(render(&meshes, &unshadowed, settings, 72.0, false, &limits).is_ok());
         }
         assert!(measure(&meshes, &lighting, settings, 72.0, false, &limits).is_ok());
-        assert_eq!(check(&meshes, &lighting, settings, 72.0, &limits), Err(TOO_LARGE.into()), "{limit}");
+        assert_eq!(check(&meshes, &lighting, Layer::All, settings, 72.0, &limits), Err(TOO_LARGE.into()), "{limit}");
         assert_eq!(render(&meshes, &lighting, settings, 72.0, false, &limits), Err(TOO_LARGE.into()), "{limit}");
     }
 }
@@ -614,20 +874,21 @@ fn check_only_art_reports_overlapping_faces_past_the_work_limit() {
     let settings = RenderSettings { quality: 0, ..MEDIUM };
     assert!(measure(&meshes, &lighting, settings, 72.0, false, &Limits::default()).is_ok());
     let before = RASTERIZATIONS.with(|count| count.get());
-    assert_eq!(art(None, NodeId(1), &lighting, &meshes, settings, true).map(|_| ()), Err(TOO_LARGE.into()));
+    assert_eq!(art(None, NodeId(1), &lighting, &meshes, settings, false, true).map(|_| ()), Err(TOO_LARGE.into()));
     assert_eq!(RASTERIZATIONS.with(|count| count.get()), before);
     assert_eq!(render(&meshes, &lighting, settings, 72.0, false, &Limits::default()), Err(TOO_LARGE.into()));
 }
 
 /// The page cells (1 pt squares, by their top-left corner) where the rendered image of `n` shows
 /// a shadow: covered past alpha 16 outside the bounds of `n`'s shaded faces without a shadow.
+/// The opaque object keeps its solid and shadows in one image.
 fn shadow_cells(n: &Node) -> Vec<(i64, i64)> {
     let mut bare = n.clone();
     bare.appearance.effects[0].params["shadow"] = json!(false);
     bare.appearance.effects[0].params["render"] = json!({"mode": "shaded"});
     let solid = faces_bounds(&drawn(&bare)).unwrap();
     let list = images(&drawn(n));
-    assert_eq!(list.len(), 1, "one image");
+    assert_eq!(list.len(), 1, "the opaque solid and its shadows share one image");
     let i = &list[0];
     let decoded = image::load_from_memory(&i.pixels.as_ref().unwrap().bytes).unwrap().to_rgba8();
     let [sx, _, _, sy, x0, y0] = i.xf.as_coeffs();
@@ -676,7 +937,7 @@ fn every_light_casts_a_shadow_on_the_plane() {
 }
 
 /// Full Softness widens the shadow's transition on the plane by several image pixels at both
-/// resolutions, including when the image uses multiple samples per pixel.
+/// resolutions in the opaque object's combined image, including with multiple samples per pixel.
 #[test]
 fn softness_widens_the_shadow_edge_on_the_plane() {
     for (resolution, quality) in [(72.0, "low"), (144.0, "medium")] {
@@ -692,7 +953,7 @@ fn softness_widens_the_shadow_edge_on_the_plane() {
                 }),
             );
             let list = images(&drawn(&n));
-            assert_eq!(list.len(), 1);
+            assert_eq!(list.len(), 1, "the opaque solid and its shadows share one image");
             let image = &list[0];
             let decoded = image::load_from_memory(&image.pixels.as_ref().unwrap().bytes).unwrap().to_rgba8();
             let [sx, _, _, sy, x0, y0] = image.xf.as_coeffs();
@@ -731,7 +992,7 @@ fn preview_bounds_do_not_rasterize() {
 }
 
 /// Painted measurements include the image rectangle under opposite lights without rasterizing,
-/// while preview measurements keep the vector art.
+/// while drawing uses one image for the opaque Normal object and preview measurements keep the vector art.
 #[test]
 fn painted_bounds_include_every_lights_shadow_without_rasterizing() {
     let doc = vectorcraft_doc::Document::new(400.0, 400.0);
@@ -746,7 +1007,7 @@ fn painted_bounds_include_every_lights_shadow_without_rasterizing() {
         assert!(measured_images[0].pixels.is_none(), "{id}: no pixels for measurement");
         assert_eq!(RASTERIZATIONS.with(|count| count.get()), before, "{id}: measuring rasterizes");
         let drawn_images = images(&drawn(&n));
-        assert_eq!(drawn_images.len(), 1, "{id}: draws the rendered image");
+        assert_eq!(drawn_images.len(), 1, "{id}: draws the solid and its shadows in one image");
         let image = Node::new(n.id, NodeKind::Image(Box::new(drawn_images[0].clone()))).visual_bounds().unwrap();
         assert!(bounds.x0 <= image.x0 && bounds.y0 <= image.y0 && bounds.x1 >= image.x1 && bounds.y1 >= image.y1, "{id}: {bounds:?} holds {image:?}");
         let mut bare = n.clone();
@@ -858,9 +1119,17 @@ fn revolve_on_a_group_with_a_see_through_member_draws_the_shaded_faces() {
     member.opacity = 0.5;
     let mut group = Node::group(NodeId(10), vec![std::sync::Arc::new(member)]);
     group.appearance.effects.push(crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
-    assert_eq!(crate::rendered_warning(&doc, &group).as_deref(), Some(OPAQUE_ONLY), "member at 50%");
+    assert_eq!(crate::rendered_warning(&doc, &group).as_deref(), Some(GROUP_OPAQUE_ONLY), "member at 50%");
     let art = drawn(&group);
     assert!(images(&art).is_empty() && faces_bounds(&art).is_some(), "member at 50%");
+    let mut fill = Node::path(NodeId(11), square(100.0, 100.0, 100.0), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut fill.appearance.items[0] {
+        f.blend = vectorcraft_doc::color::BlendMode::Multiply;
+    }
+    let mut group = Node::group(NodeId(10), vec![std::sync::Arc::new(fill)]);
+    group.appearance.effects.push(crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    assert_eq!(crate::rendered_warning(&doc, &group).as_deref(), Some(GROUP_OPAQUE_ONLY), "a member's fill in Multiply");
+    assert!(images(&drawn(&group)).is_empty(), "a member's fill in Multiply");
 }
 
 /// A member with no surface paint does not prevent the group's Revolve from rendering.
@@ -967,8 +1236,10 @@ fn revolve_on_a_fill_or_a_stroke_draws_its_image() {
     if let AppearanceItem::Fill(f) = &mut faint.appearance.items[i] {
         f.opacity = 0.5;
     }
-    assert_eq!(crate::rendered_warning(&doc, &faint).as_deref(), Some(OPAQUE_ONLY), "fill at 50%");
-    assert!(images(&drawn(&faint)).is_empty(), "fill at 50%");
+    assert_eq!(crate::rendered_warning(&doc, &faint), None, "fill at 50%");
+    let faint_art = crate::revolve_art_drawn_in(Some(&doc), &faint).unwrap();
+    let inks: Vec<f32> = image_nodes(&faint_art).into_iter().map(|(_, o, _)| o).collect();
+    assert_eq!(inks, [0.5], "fill at 50% draws its image at 50%");
     assert_eq!(crate::rendered_warning(&doc, &solid_square(crate::REVOLVE, Color::BLACK, json!({"render": {"mode": "rendered"}}))), None);
 }
 
@@ -1104,7 +1375,7 @@ fn a_lit_face_matches_the_shading_formula() {
         let (meshes, lighting) = scene_of(&n);
         let settings = RenderSettings { quality: 0, ..MEDIUM };
         let m = measure(&meshes, &lighting, settings, 72.0, false, &Limits::default()).unwrap();
-        let scene = scene(&meshes, &lighting, m.projection, m.z, m.clip, (m.cols, m.rows), f64::from(m.cols) / m.rect.width()).unwrap();
+        let scene = scene(&meshes, &lighting, Layer::All, &m).unwrap();
         assert_eq!(scene.lights.len(), 1);
         let light = &scene.lights[0];
         let target = craft_raster3d::try_render(&scene, &Limits::default()).unwrap();
@@ -1258,4 +1529,104 @@ fn edge_values_render_or_are_refused() {
     let eye = meshes[0].projection.and_then(|p| p.eye).unwrap();
     meshes[0].mesh.positions[0][2] = eye * 2.0;
     assert_eq!(render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()), Err(TOO_LARGE.to_string()));
+}
+
+/// A rendered effect on a stroke with `background: white` keeps its white rectangle, and with
+/// Shadows on its shadow plane, at the stroke's place above the fill, whether its image is one or
+/// several.
+#[test]
+fn a_strokes_white_background_stays_above_the_fill() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [super::super::EXTRUDE, crate::REVOLVE] {
+        for (opacity, shadow) in [(1.0, true), (0.5, false)] {
+            let mut n = Node::path(
+                NodeId(11),
+                square(100.0, 100.0, 100.0),
+                Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::solid(Color::BLACK), 4.0),
+            );
+            if let vectorcraft_doc::AppearanceItem::Stroke(s) = &mut n.appearance.items[1] {
+                s.opacity = opacity;
+            }
+            let fx =
+                crate::new_effect(id, &json!({"shadow": shadow, "render": {"mode": "rendered", "quality": "low", "background": "white"}})).unwrap();
+            n.appearance.items[1].effects_mut().push(fx);
+            assert_eq!(crate::rendered_warning(&doc, &n), None, "{id}: {opacity}");
+            let art = drawn(&n);
+            let children = art.children().unwrap();
+            assert_eq!(children.len(), 2, "{id}: {opacity}: fill then stroke art");
+            assert!(children[0].path_data().is_some());
+            assert!(images(&children[0]).is_empty());
+            assert!(children[0].appearance.items.iter().any(|i| i.paint().color() == Some(Color::rgb(0.2, 0.5, 0.8))));
+            let stroke = children[1].children().unwrap();
+            assert!(stroke[0].path_data().is_some());
+            assert!(stroke[0].appearance.items.iter().any(|i| i.paint().color() == Some(Color::WHITE)));
+            assert!(stroke[1..].iter().all(|c| matches!(c.kind, NodeKind::Image(_))));
+            assert_eq!(stroke.len(), if shadow { 3 } else { 2 });
+        }
+    }
+}
+
+/// A solid's own image, and the shadow plane's, hold the other solids only while a light casts a
+/// shadow: with Shadows off, Shading off or every light at Intensity 0 they add no vertices.
+#[test]
+fn invisible_meshes_need_a_casting_light() {
+    let mut n = Node::path(NodeId(1), square(100.0, 100.0, 100.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::WHITE), 4.0));
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut n.appearance.items[0] {
+        f.opacity = 0.5;
+    }
+    n.appearance.effects.push(crate::new_effect(super::super::EXTRUDE, &json!({"shadow": true})).unwrap());
+    let (meshes, lit) = scene_of(&n);
+    assert_eq!(meshes.len(), 2);
+    for mode in 0..4 {
+        let mut lighting = lit.clone();
+        match mode {
+            0 => lighting.shadows = false,
+            1 => lighting.shade = false,
+            2 => lighting.lights.iter_mut().for_each(|l| l.intensity = 0.0),
+            _ => {}
+        }
+        let measured = measure(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+        let solid = scene(&meshes, &lighting, Layer::Solid(0), &measured).unwrap();
+        let plane = scene(&meshes, &lighting, Layer::Plane(0, meshes.len()), &measured).unwrap();
+        let count = if mode == 3 { meshes.iter().map(|m| m.mesh.positions.len()).sum() } else { meshes[0].mesh.positions.len() };
+        assert_eq!(solid.vertices.len(), count);
+        if mode < 3 {
+            assert!(plane.vertices.is_empty());
+            assert!(plane.indices.is_empty());
+        } else {
+            assert!(lighting.lights.iter().any(|l| lighting.casts(l)));
+            assert_eq!(plane.vertices.len(), count);
+        }
+    }
+}
+
+/// A member at 0% opacity counts against the mesh budget of a 3D export but not of the rendered
+/// image, which keeps the drawn member's projection.
+#[test]
+fn zero_opacity_solids_do_not_spend_the_rendered_mesh_budget() {
+    use super::super::{Profile, members, meshes_for};
+    for id in [super::super::EXTRUDE, super::super::INFLATE, super::super::ROTATE] {
+        let member = |key, x, opacity| {
+            let mut n = Node::path(NodeId(key), square(x, 100.0, 30.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            n.opacity = opacity;
+            Arc::new(n)
+        };
+        let mut group = Node::group(NodeId(10), vec![member(1, 100.0, 1.0), member(2, 160.0, 0.0)]);
+        let fx = crate::new_effect(id, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap();
+        let shapes: Vec<Profile> = members(&group, "3D").unwrap();
+        let exported = meshes_for(&fx, &shapes, &mut 0, usize::MAX, false).unwrap();
+        assert_eq!(exported.len(), 2);
+        let limit = exported[0].mesh.triangles.len();
+        assert!(meshes_for(&fx, &shapes, &mut 0, limit, false).is_err());
+        let mut total = 0;
+        let rendered = meshes_for(&fx, &shapes, &mut total, limit, true).unwrap();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(total, limit);
+        assert_eq!(rendered[0].projection, exported[0].projection);
+        let lighting = lighting(id, &crate::merged_params(id, &fx.params));
+        assert!(!images(&art(None, group.id, &lighting, &rendered, MEDIUM, false, false).unwrap().unwrap()).is_empty());
+        group.appearance.effects.push(fx);
+        assert_eq!(crate::rendered_warning(&vectorcraft_doc::Document::new(400.0, 400.0), &group), None);
+        assert!(!images(&drawn(&group)).is_empty());
+    }
 }
