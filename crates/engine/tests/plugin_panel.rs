@@ -83,6 +83,20 @@ fn a_panel_answers_with_its_panel_and_commands_that_run_as_one_step() {
     assert!(!s.journal.iter().any(|(id, _)| id == "plugin.panelEvent"));
 }
 
+/// A panel event as a step of a batch is refused, and none of the batch's steps stays done: its
+/// commands would run as a second batch inside the first.
+#[test]
+fn a_panel_event_is_not_a_batch_step() {
+    let mut s = session();
+    answering(&mut s, "test.nested", &json!({"panel": {}, "commands": [rectangle(150)]}));
+    let (before, journaled) = (paths(&s), s.journal.len());
+    let step = json!({"command": "plugin.panelEvent", "params": {"id": "test.nested", "event": {"type": "click", "target": "add"}}});
+    let e = s.execute("command.batch", &json!({"commands": [rectangle(200), step]})).unwrap_err();
+    assert!(e.to_string().contains("not as a step of a batch"), "{e}");
+    assert_eq!(paths(&s), before);
+    assert_eq!(s.journal.len(), journaled, "nothing journaled");
+}
+
 /// The panel is given its event, the values of its fields, the selected paths and its `_context`;
 /// a test panel that answers only when it finds a text in what it is given shows each.
 #[test]

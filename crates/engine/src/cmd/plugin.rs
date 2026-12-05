@@ -648,9 +648,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
 /// before any runs, and so does any command in answer to a `selection` event, which only a panel
 /// that asks for it is sent. The batch runs with no file access
 /// ([`crate::file_access::AutomationRoots::none`]). What it keeps changes only once its commands
-/// ran. → `{plugin, panel, results}`.
+/// ran. It runs on its own, never as a step of a `command.batch` or an action. → `{plugin, panel,
+/// results}`.
 fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.panelEvent";
+    if s.batch_stash.is_some() {
+        return Err(bad(C, "a panel event runs on its own, not as a step of a batch or an action"));
+    }
     let plugin = plugin_by_id(C, p)?;
     let m = plugin.manifest();
     if m.kind != Kind::Panel {
@@ -2551,7 +2555,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Plug-in Panel Event",
             [],
             None,
-            "{id: a panel plug-in (kind \"panel\"), event: {type: \"open\"|\"click\"|\"change\"|\"file\"|\"selection\" (only to a panel whose manifest asks for it in `panelEvents`, and its answer runs no commands), target?: the field's id (click, change, file), value?: its new value (change), name?: the picked file's name, without its folder, and dataBase64?: its bytes, at most 4 MiB (file)}, values?: {field id: value} (the panel's fields as they are)} run the panel's answer to the event: it is given the event, what it kept at its last event, the values and the selected paths and compound paths, and returns what its panel shows, what it keeps and commands to run, which run as one command.batch (one undo step; one that fails rolls them all back, and the panel then keeps what it kept) with no file access. A panel runs only commands whose ids start with shape., path., object., select., paint., stroke., text., variable. or dataset. (not stroke.widthProfile.*, object.pathfinder.options, text.findFontFiles, text.addFontFiles, text.rescanFonts or text.missingFonts): one other refuses them all → {plugin, panel: what it shows, results: the batch's results}",
+            "{id: a panel plug-in (kind \"panel\"), event: {type: \"open\"|\"click\"|\"change\"|\"file\"|\"selection\" (only to a panel whose manifest asks for it in `panelEvents`, and its answer runs no commands), target?: the field's id (click, change, file), value?: its new value (change), name?: the picked file's name, without its folder, and dataBase64?: its bytes, at most 4 MiB (file)}, values?: {field id: value} (the panel's fields as they are)} run the panel's answer to the event: it is given the event, what it kept at its last event and the values, with the permission doc.read the selected paths and compound paths, and with state the data it keeps with the document, and returns what its panel shows, what it keeps and commands to run, which run as one command.batch (one undo step; one that fails rolls them all back, and the panel then keeps what it kept) with no file access. A panel runs only the commands its manifest's commandAllowlist names, each a command a plug-in may call, with params that name no file and no plug-in: one other refuses them all. A panel event runs on its own, not as a step of a command.batch or an action → {plugin, panel: what it shows, results: the batch's results}",
             always,
             panel_event
         ),

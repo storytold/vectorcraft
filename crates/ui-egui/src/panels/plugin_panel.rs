@@ -25,10 +25,10 @@ use craft::host::{PickKind, PickRequest, Picked};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Scroll, Show as _, ShowContainer as _};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::Notice;
 use craft::ui::pickers::Select;
 use craft::ui::sections::Section;
@@ -245,14 +245,17 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     let mut pick = None;
     let mut budget = MAX_ITEMS;
     let can_pick = file_asks::can(app, PickKind::Open);
-    if let Some(items) = view.panel.get("items").and_then(Value::as_array) {
-        let mut f =
-            Fields { panel: &id, values: &mut values, groups: &mut groups, event: &mut event, pick: &mut pick, can_pick, budget: &mut budget };
-        f.items(ui, items, 0);
-    }
-    if let Some(e) = &view.error {
-        Notice::new(Tone::Bad, e.clone()).show(ui);
-    }
+    // Items taller than the panel scroll, the error under them included.
+    Stack::new().id_salt((panel, "scroll")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
+        if let Some(items) = view.panel.get("items").and_then(Value::as_array) {
+            let mut f =
+                Fields { panel: &id, values: &mut values, groups: &mut groups, event: &mut event, pick: &mut pick, can_pick, budget: &mut budget };
+            f.items(ui, items, 0);
+        }
+        if let Some(e) = &view.error {
+            Notice::new(Tone::Bad, e.clone()).show(ui);
+        }
+    });
     if let Some(v) = app.ui.plugin_panels.get_mut(&id) {
         (v.values, v.groups) = (values, groups);
     }

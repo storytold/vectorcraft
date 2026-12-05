@@ -340,24 +340,29 @@ own.
   none of them. The commands run as one `command.batch` with no file access: one undo step, and when one fails all of
   them are rolled back and the panel keeps what it kept. The batch is journaled, not the event, so replaying the
   journal needs no plug-in. A command can't refer to the results of the ones before it; those that make art select
-  it, so the next one acts on it.
+  it, so the next one acts on it. `plugin.panelEvent` runs on its own: as a step of a `command.batch` or an action it
+  is refused.
 - **Window › Plug-ins** lists the installed panels as panel `plugin:<id>`. Its items work as the Window menu's other
   panel items do (`window.panel {"panel": "plugin:<id>", "toggle": true}`): checked while the panel shows, an item
   hides it, else shows it, floating the first time, then where it was, with its group when they were hidden together.
   It docks, tabs and closes as any panel. `window.pluginPanel {id}` shows a panel and leaves it be when it shows.
 - **Events.** Closed or hidden, a panel forgets what it showed. Drawn for the first time since it opened, it sends its
   plug-in an `open` event; a button clicked, a checkbox or dropdown changed, a text or number field committed and a
-  file picked with a file field are events too, sent with the values of all its fields.
+  file picked with a file field are events too, sent with the values of all its fields. A number field sends its
+  value once a scrub or a run of wheel steps ends, not at each step.
 - **Files.** A file field hands the plug-in the file picked, never where it is: `{"type": "file", "target": "pick",
   "name": "data.csv", "dataBase64": "…"}`, the file's name without its folder and its bytes, at most 4 MiB. Cancelling
-  sends nothing, and a file that can't be read or is larger sends nothing and says why under the panel.
+  sends nothing, and a file that can't be read or is larger sends nothing and says why under the panel. The event goes
+  with the document the dialog was opened from in front again; when that document closed or was reverted meanwhile,
+  nothing is sent.
 - **Selection.** A panel whose manifest asks for them (`"panelEvents": ["selection"]`) is also sent `{"type":
   "selection"}` when the selection changed since its last event: another document came to the front, or other objects
   were selected (not edits to them). It is sent while the panel shows, once a drag or typing ends, and at most every
   quarter of a second. Its answer runs no commands: one with commands is refused, as they could change the selection
   again.
 
-The panel draws the plug-in's last answer, the `items` of `panel`, top to bottom, with the app's own controls:
+The panel draws the plug-in's last answer, the `items` of `panel`, top to bottom, scrolling when they are taller than
+the panel, with the app's own controls:
 
 | `type` | Draws | Keys |
 |---|---|---|

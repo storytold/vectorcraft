@@ -278,6 +278,31 @@ fn a_file_field_sends_the_file_picked_with_its_name_and_bytes() {
     assert!(panel.shows("Read data.csv"));
 }
 
+const TALL: &str = "test.ui.tall";
+
+fn draw_tall(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    plugin_panel::show(app, ui, &plugin_panel::panel_id(TALL));
+}
+
+#[test]
+fn items_taller_than_the_panel_scroll_into_view() {
+    let mut app = app_with_rect();
+    let mut items: Vec<Value> = (1..=40).map(|i| json!({"type": "text", "text": format!("Line {i}")})).collect();
+    items.push(json!({"type": "button", "id": "last", "label": "Last Button"}));
+    install(&mut app, TALL, &json!({"panel": {"items": items}}));
+    app.run("window.pluginPanel", json!({"id": TALL})).unwrap();
+    let mut panel = Panel::new(app, draw_tall);
+    panel.room(egui::vec2(240.0, 200.0));
+    panel.frame();
+    assert!(panel.in_view("Line 1") && !panel.in_view("Last Button"));
+    let at = panel.rect("Line 1").center();
+    for _ in 0..20 {
+        panel.scroll_at(at, -200.0);
+    }
+    assert!(panel.in_view("Last Button"), "the wheel scrolls to the last item");
+    assert!(!panel.in_view("Line 1"));
+}
+
 const NUMBER: &str = "test.ui.number";
 
 fn draw_number(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
