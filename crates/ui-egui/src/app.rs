@@ -671,6 +671,7 @@ impl VectorcraftApp {
         if !self.background.jobs.is_empty()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()
+            || io::save::checks_pending(self)
             || plugin_runs::any_pending(self)
             || !self.placing.pending.is_empty()
             || !self.trace_runs.running.is_empty()
@@ -792,6 +793,7 @@ impl VectorcraftApp {
                 self.handle_input(&ctx);
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
+                io::save::after_ui(self, &ctx);
                 // What the canvas, a panel, a dialog or a window key changed in this pass reaches
                 // the plug-ins that react to it now, since an idle app draws no further frame; a
                 // line a handler wrote shows in the next one. The handlers' time counts toward the

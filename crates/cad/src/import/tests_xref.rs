@@ -751,7 +751,8 @@ fn a_saved_layer_of_a_nested_reference_at_the_default_draws_at_its_own_drawings_
     let walls = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Walls"), (70, "0"), (62, "7"), (6, "CONTINUOUS"), (370, "-3"), (0, "ENDTAB")];
     let rooms = drawing(&[(9, "$LWDEFAULT"), (370, "50")], &walls, &[], WALL);
     let plan = drawing(&[(9, "$LWDEFAULT"), (370, "25")], &[], &xref_block("Rooms", "rooms.dxf", "4"), &insert("Rooms", "0", "0"));
-    let saved = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Plan|Rooms|Walls"), (70, "0"), (62, "7"), (6, "CONTINUOUS"), (370, "-3"), (0, "ENDTAB")];
+    let saved =
+        [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Plan|Rooms|Walls"), (70, "0"), (62, "7"), (6, "CONTINUOUS"), (370, "-3"), (0, "ENDTAB")];
     let host = drawing(&[(9, "$LWDEFAULT"), (370, "10")], &saved, &xref_block("Plan", "plan.dxf", "4"), &insert("Plan", "0", "0"));
     let r = Disk::new(&[("plan.dxf", plan), ("rooms.dxf", rooms)]).import(&host, &points());
     let mut widths = vec![];
@@ -797,7 +798,20 @@ type Pairs<'a> = Vec<(i32, &'a str)>;
 
 /// An IMAGE of IMAGEDEF `def`, 30 × 10 pixels, at `x`, and the IMAGEDEF naming `file`.
 fn image_and_def<'a>(def: &'a str, file: &'a str, x: &'a str) -> (Pairs<'a>, Pairs<'a>) {
-    let e = vec![(0, "IMAGE"), (8, "0"), (100, "AcDbRasterImage"), (10, x), (20, "0"), (11, "1"), (21, "0"), (12, "0"), (22, "1"), (13, "30"), (23, "10"), (340, def)];
+    let e = vec![
+        (0, "IMAGE"),
+        (8, "0"),
+        (100, "AcDbRasterImage"),
+        (10, x),
+        (20, "0"),
+        (11, "1"),
+        (21, "0"),
+        (12, "0"),
+        (22, "1"),
+        (13, "30"),
+        (23, "10"),
+        (340, def),
+    ];
     let o = vec![(0, "IMAGEDEF"), (5, def), (100, "AcDbRasterImageDef"), (1, file), (10, "30"), (20, "10")];
     (e, o)
 }

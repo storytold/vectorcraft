@@ -4705,7 +4705,9 @@ the color's `typename` can differ from the picker's model and from the color giv
 picker convert from the RGB profile of the document the window shows (the working RGB profile when it shows none) to the RGB profile of the run's active
 document, and in a CMYK document they then separate through that document's CMYK profile. Hex, screen-sample and HSB
 picks, and typed values that Only Web Colors snaps, start in display sRGB and convert only through the active
-document's profiles. An answer taken from `answers`
+document's profiles. The picker's CMYK fields, its gamut warning and the swatch of a CMYK color it opens on use the
+CMYK profile of the run's active document, in an RGB document too; an RGB color opens as the document the window
+shows draws it, the profile its RGB fields read. An answer taken from `answers`
 keeps the color model it was given. The picker opens on the color as
 given, whatever Only Web Colors was left at in another picker. OK with both the color and its model unchanged, and Cancel, return a new object of the color the
 script gave. The picker shows no preview on the selection and has no Stop button: the status bar's Stop and quitting
@@ -13065,7 +13067,9 @@ and dots and stroked at the lineweight without the linetype; a pattern hatch wit
 than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping and dash steps, or past the drawing's budget of
 2,000,000 dashes or 200,000,000 clipping steps, as its boundary),
 text and multiline text point type, named blocks symbols
-(one per look when their art takes colour "by block"), anonymous blocks such as dimensions groups. 3D faces, polyface
+(one per look when their art takes colour "by block"; one per insert scale when they draw dashes or wide polylines,
+which scale with the insert; and one per depth or set of ancestors when the nesting limit or a block placing one of its
+own ancestors changes the art they draw), anonymous blocks such as dimensions groups. 3D faces, polyface
 meshes and polygon meshes are seen from above, their height dropped: a 3D face or a polyface mesh's face becomes the
 lines of its visible edges (closed when every edge is visible), and a polygon mesh one path of its M and N lines
 (smoothed meshes draw their surface's vertices). Indexed colours
