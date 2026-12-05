@@ -373,6 +373,9 @@ impl Session {
         let previewed = !Arc::ptr_eq(&st.doc, &interaction.doc) || st.selection != *interaction.selection;
         let shown = previewed.then(|| (st.doc.clone(), st.selection.clone()));
         if previewed {
+            if st.doc.peek_next_id() > interaction.doc.peek_next_id() {
+                st.rollbacks += 1;
+            }
             st.doc = interaction.doc.clone();
             if let Some((shown_doc, _)) = shown.as_ref().filter(|_| interaction.dialog) {
                 shown_base_selection(&mut st.selection, shown_doc, &st.doc);
@@ -667,7 +670,7 @@ impl Session {
         // `defaultsOnly: true`, and one after it.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let new_art_basic = self.prefs.new_art_basic;
-        let (paint, restore_paint, inherited, last_preview_paint) = {
+        let (paint, restore_paint, inherited, last_preview_paint, discarded_uid, freed_ids, discarded) = {
             let menu = self.menu.clone();
             let st = self.doc_mut()?;
             let Some(it) = &mut st.interaction else { return Err(EngineError::Other("no interaction in progress".into())) };
@@ -678,6 +681,8 @@ impl Session {
                 st.revision += 1;
             }
             let undone = std::mem::replace(&mut st.doc, it.doc.clone());
+            let freed_ids = undone.peek_next_id() > it.doc.peek_next_id();
+            let discarded = !Arc::ptr_eq(&undone, &it.doc);
             let isolation = it.isolation;
             // A batch, or a preview that changed the new-art paints (a pattern rename), started from
             // the paints the interaction began with.
@@ -711,7 +716,7 @@ impl Session {
             // undone with it.
             st.restore_isolation(isolation, &undone);
             cmd::globaledit::follow_history(st);
-            (paint, restore_paint, inherited, last_preview_paint)
+            (paint, restore_paint, inherited, last_preview_paint, st.uid, freed_ids, discarded)
         };
         // The paints before the previews that build on each other: a preview that starts from the
         // interaction's paints (or from the inherited ones) starts a new run of them. A field that
@@ -757,6 +762,14 @@ impl Session {
         }
         let after_paint = r.is_ok().then(|| (base, self.paint.clone()));
         let after_item = self.active_appearance_item.clone();
+        // A preview advances rollbacks when it discards an earlier preview that allocated node IDs, or
+        // fails after discarding an earlier preview's document change, even when the command activates
+        // another document.
+        if let Some(st) = self.docs.iter_mut().find(|d| d.uid == discarded_uid)
+            && (freed_ids || (r.is_err() && discarded))
+        {
+            st.rollbacks += 1;
+        }
         let st = self.doc_mut()?;
         if let Some(it) = &mut st.interaction {
             it.active_appearance_item =
