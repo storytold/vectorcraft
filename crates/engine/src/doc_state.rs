@@ -121,7 +121,7 @@ pub struct DocState {
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
-    /// Advances when a canceled undo group, undo scope or interaction, Exit Symbol Editing Mode taking
+    /// Advances when a canceled interaction, Exit Symbol Editing Mode taking
     /// back the entering step, Discard Empty Type taking back the step that made the text, or a command
     /// that panicked puts back an older document snapshot. A canceled plug-in run advances it
     /// when its calls changed the document. A preview advances it when it discards an earlier preview

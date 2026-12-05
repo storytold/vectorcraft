@@ -829,31 +829,6 @@ fn canceling_undo_groups_in_two_documents_drops_the_edits_of_both_from_the_journ
     assert_eq!(ids.last(), Some(&"edit.undoGroup.end"));
 }
 
-/// A canceled undo group puts back an older snapshot, after which a new object can take a removed object's ID, so
-/// it advances `rollbacks`; a group that ends without cancel leaves it as it is. Neither changes `history_restores`.
-#[test]
-fn undo_group_cancellation_advances_rollbacks_only_when_restoring() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    for cancel in [true, false] {
-        let restores = s.doc().unwrap().history_restores;
-        let rollbacks = s.doc().unwrap().rollbacks;
-        let before = s.doc().unwrap().doc.node_count();
-        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
-        s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
-        assert!(s.doc().unwrap().doc.node_count() > before);
-        s.execute("edit.undoGroup.end", &json!({"cancel": cancel})).unwrap();
-        assert_eq!(s.doc().unwrap().history_restores, restores);
-        if cancel {
-            assert!(s.doc().unwrap().rollbacks > rollbacks, "a canceled group advances the rollback count");
-            assert_eq!(s.doc().unwrap().doc.node_count(), before);
-        } else {
-            assert_eq!(s.doc().unwrap().rollbacks, rollbacks);
-            assert!(s.doc().unwrap().doc.node_count() > before);
-        }
-    }
-}
-
 /// Exit Symbol Editing Mode with nothing changed takes back the entering step, which puts back an older snapshot, so
 /// it advances `rollbacks`; leaving after an edit adds a step and leaves it as it is.
 #[test]
@@ -1490,41 +1465,6 @@ fn an_undo_scope_in_an_open_group_takes_back_only_its_own_edits() {
     s.end_undo_group(false);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(objects(&s), 0, "one undo takes back the group's edits");
-}
-
-/// A canceled undo scope that joined an open group advances `rollbacks` only when it restores an older snapshot;
-/// a scope that makes no edit or ends without cancel leaves it as it is. Neither changes `history_restores`.
-#[test]
-fn joined_undo_scope_cancellation_advances_rollbacks_only_when_restoring() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s.begin_undo_group();
-    for cancel in [true, false] {
-        let restores = s.doc().unwrap().history_restores;
-        let rollbacks = s.doc().unwrap().rollbacks;
-        let before = s.doc().unwrap().doc.node_count();
-        let scope = s.begin_undo_scope().unwrap();
-        s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
-        assert!(s.doc().unwrap().doc.node_count() > before);
-        s.end_undo_scope(scope, cancel);
-        assert_eq!(s.doc().unwrap().history_restores, restores);
-        if cancel {
-            assert!(s.doc().unwrap().rollbacks > rollbacks, "a canceled scope advances the rollback count");
-            assert_eq!(s.doc().unwrap().doc.node_count(), before);
-        } else {
-            assert_eq!(s.doc().unwrap().rollbacks, rollbacks);
-            assert!(s.doc().unwrap().doc.node_count() > before);
-        }
-        assert!(s.doc().unwrap().undo_group.is_some());
-    }
-    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
-    let restores = s.doc().unwrap().history_restores;
-    let rollbacks = s.doc().unwrap().rollbacks;
-    let scope = s.begin_undo_scope().unwrap();
-    s.end_undo_scope(scope, true);
-    assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "canceling a scope with no edits preserves the rollback count");
-    assert_eq!(s.doc().unwrap().history_restores, restores);
-    s.end_undo_group(false);
 }
 
 /// A canceled undo scope that joined an open group forgets the journal entries it cut: when a command

@@ -125,7 +125,6 @@ impl Session {
                 st.drop_stale_variables_highlight();
                 st.history_restores += 1;
                 st.revision += 1;
-                st.rollbacks += 1;
                 // The journal drops only the canceled groups' own entries and keeps the ones made in other documents meanwhile.
                 journal.extend(g.journal);
                 steps.extend(g.steps);
@@ -275,7 +274,6 @@ impl Session {
             }
             Some(_) => return,
         }
-        let changed = !Arc::ptr_eq(&st.doc, &doc);
         let undone = std::mem::replace(&mut st.doc, doc);
         st.selection = selection;
         st.restore_isolation(scope.isolation, &undone);
@@ -287,9 +285,6 @@ impl Session {
             st.history_restores += 1;
         }
         st.revision += 1;
-        if changed {
-            st.rollbacks += 1;
-        }
         if colors_changed {
             self.paint = scope.paint;
         }

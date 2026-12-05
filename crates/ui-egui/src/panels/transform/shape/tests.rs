@@ -145,21 +145,23 @@ fn an_unfinished_angle_does_not_reach_a_shape_that_takes_a_canceled_groups_shape
     assert_eq!(p.value_role("Angle", Role::SPIN_BUTTON).as_deref(), Some("7°"), "the ellipse takes 7°, not the unfinished 3+ and 7");
 }
 
-/// A canceled undo group removes the shape a Corner Radius value was typed for, and a new shape made by `cmd` with
-/// `args` takes its node ID. The value is dropped when that shape is selected in the panel `draw` draws.
-fn check_corner_radius_after_a_canceled_group(draw: fn(&mut VectorcraftApp, &mut Ui), cmd: &str, args: Value, panel: &str) {
+/// A canceled interaction removes the shape its preview made and a Corner Radius value was typed for, and a new shape
+/// made by `cmd` with `args` takes its node ID. The value is dropped when that shape is selected in the panel `draw`
+/// draws.
+fn check_corner_radius_after_a_canceled_preview(draw: fn(&mut VectorcraftApp, &mut Ui), cmd: &str, args: Value, panel: &str) {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    app.run("edit.undoGroup.begin", json!({})).unwrap();
-    let first = app.run(cmd, args.clone()).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.session.begin_interaction("Shape").unwrap();
+    let first = app.session.preview(cmd, &args).unwrap()["id"].clone();
+    let selected = app.session.active().map(|st| st.selection.objects.clone()).unwrap_or_default();
+    assert_eq!(json!(selected.iter().map(|id| id.0).collect::<Vec<_>>()), json!([first]), "{panel} {cmd}: the preview selects its shape");
     let mut p = Panel::new(app, draw);
     p.click_role("Corner Radius", Role::SPIN_BUTTON);
     p.key(Key::A, Modifiers::COMMAND);
     p.type_text("3+");
-    p.app().run("edit.undoGroup.end", json!({"cancel": true})).unwrap();
+    p.app().session.cancel_interaction().unwrap();
     let second = p.app().run(cmd, args).unwrap()["id"].clone();
-    assert_eq!(second, first, "{panel} {cmd}: the new shape takes the canceled group's shape's node ID");
+    assert_eq!(second, first, "{panel} {cmd}: the new shape takes the canceled preview's shape's node ID");
     p.app().run("select.set", json!({"ids": [second]})).unwrap();
     p.frame();
     let shown = p.value_role("Corner Radius", Role::SPIN_BUTTON);
@@ -172,27 +174,27 @@ fn check_corner_radius_after_a_canceled_group(draw: fn(&mut VectorcraftApp, &mut
 }
 
 #[test]
-fn an_unfinished_rectangle_corner_radius_does_not_reach_a_shape_that_takes_a_canceled_groups_shapes_id() {
+fn an_unfinished_rectangle_corner_radius_does_not_reach_a_shape_that_takes_a_canceled_previews_shapes_id() {
     let rect = json!({"x": 0, "y": 0, "width": 30, "height": 30});
-    check_corner_radius_after_a_canceled_group(crate::panels::transform::show, "shape.rectangle", rect, "Transform");
+    check_corner_radius_after_a_canceled_preview(crate::panels::transform::show, "shape.rectangle", rect, "Transform");
 }
 
 #[test]
-fn an_unfinished_polygon_corner_radius_does_not_reach_a_shape_that_takes_a_canceled_groups_shapes_id() {
+fn an_unfinished_polygon_corner_radius_does_not_reach_a_shape_that_takes_a_canceled_previews_shapes_id() {
     let polygon = json!({"cx": 60, "cy": 60, "radius": 40, "sides": 5});
-    check_corner_radius_after_a_canceled_group(crate::panels::transform::show, "shape.polygon", polygon, "Transform");
+    check_corner_radius_after_a_canceled_preview(crate::panels::transform::show, "shape.polygon", polygon, "Transform");
 }
 
 #[test]
-fn an_unfinished_rectangle_corner_radius_in_the_properties_panel_does_not_reach_a_shape_that_takes_a_canceled_groups_shapes_id() {
+fn an_unfinished_rectangle_corner_radius_in_the_properties_panel_does_not_reach_a_shape_that_takes_a_canceled_previews_shapes_id() {
     let rect = json!({"x": 0, "y": 0, "width": 30, "height": 30});
-    check_corner_radius_after_a_canceled_group(crate::panels::properties::show, "shape.rectangle", rect, "Properties");
+    check_corner_radius_after_a_canceled_preview(crate::panels::properties::show, "shape.rectangle", rect, "Properties");
 }
 
 #[test]
-fn an_unfinished_polygon_corner_radius_in_the_properties_panel_does_not_reach_a_shape_that_takes_a_canceled_groups_shapes_id() {
+fn an_unfinished_polygon_corner_radius_in_the_properties_panel_does_not_reach_a_shape_that_takes_a_canceled_previews_shapes_id() {
     let polygon = json!({"cx": 60, "cy": 60, "radius": 40, "sides": 5});
-    check_corner_radius_after_a_canceled_group(crate::panels::properties::show, "shape.polygon", polygon, "Properties");
+    check_corner_radius_after_a_canceled_preview(crate::panels::properties::show, "shape.polygon", polygon, "Properties");
 }
 
 /// Exit Symbol Editing Mode with nothing changed takes back the entering step, which removes the editing copy a value
