@@ -3797,7 +3797,8 @@ through `$`:
   `PrintPosition`, `PrintTiling`, `PrintArtworkDesignation`, `PrintingBounds`, `PrintFontDownloadMode`,
   `FontSubstitutionPolicy`, `PageMarksTypes`, `PostScriptImageCompressionType` and `PrinterPostScriptLevelEnum` hold
   strings such as `"PrintTiling.TILEFULLPAGES"`. VectorCraft's own rules: `print` writes the file `jobOptions.file`
-  names. `jobOptions.file` keeps the assigned File object and uses its current path when printing.
+  names. `jobOptions.file` keeps the assigned File object and uses its current path when printing. When a script
+  changes that object's prototype, `jobOptions.file` keeps the path it held at the last call to a host object.
   The file is checked as `saveAs` checks its file: PostScript when the name ends with `.ps` (any case, including `.ps` alone) or `postScriptLevel` is
   assigned, a print-ready PDF otherwise, also when that name is a link to a file with another extension, and
   `printerName` does not apply. The PostScript is level 2 when `postScriptLevel` is not assigned, the default it
