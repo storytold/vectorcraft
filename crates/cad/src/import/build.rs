@@ -46,6 +46,7 @@ const TOO_MANY: &str = "the drawing has more than 2,000,000 objects: the rest ar
 const TOO_MANY_POINTS: &str = "the drawing has more than 4,000,000 path points: the rest are left out";
 const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to place: the rest are left out";
 const TOO_MANY_DASHES: &str = "the drawing has more dashed lines than can be kept: the rest are drawn solid";
+const TOO_SMALL: &str = "block copies drawn too small to place are left out";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names: the rest are left out";
 
 /// What a block's art takes from the insert that places it: its colour, lineweight, linetype
@@ -627,12 +628,18 @@ impl<'d, 'a> Build<'d, 'a> {
                             self.warn(TOO_MANY);
                             break;
                         }
+                        // The symbol's art is drawn `drawn_at` times larger than a drawing unit
+                        // at the import's scale; the instance takes the rest of the transform.
+                        // The two factors are inverted apart, so a tiny `drawn_at` at a tiny fitted
+                        // scale does not overflow the inverse of their product.
+                        let xf = map * *cell * Affine::scale(drawn_at.recip()) * self.symbol_map.inverse();
+                        if !xf.as_coeffs().iter().all(|c| c.is_finite()) {
+                            self.warn(TOO_SMALL);
+                            continue;
+                        }
                         if !self.charge_text(name.len()) {
                             break;
                         }
-                        // The symbol's art is drawn `drawn_at` times larger than a drawing unit
-                        // at the import's scale; the instance takes the rest of the transform.
-                        let xf = map * *cell * (self.symbol_map * Affine::scale(drawn_at)).inverse();
                         self.nodes += 1;
                         Some(Node::new(self.doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf }))
                     }

@@ -1107,6 +1107,62 @@ fn text_in_a_dashed_block_inserted_at_a_tiny_scale_is_kept() {
 }
 
 #[test]
+fn a_dashed_block_at_a_tiny_scale_in_a_huge_fitted_drawing_keeps_a_finite_instance() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "G0" draws a line 1e12 long and "G1" to "G6" each place the one before at 1e12, so the
+    // drawing spans about 1e96 and fits at about 6e-94 points per unit. "D0" draws a dashed line,
+    // "D1" places it at 1e-4 and "D2" to "D5" each place the one before at 1e-12, so "D0" is drawn
+    // at about 6e-158 points per unit: the square of that is below the smallest normal number.
+    let mut blocks: Vec<(i32, &'static str)> = vec![];
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "G0"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1e12"), (21, "1e12"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "D0"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0"), (0, "ENDBLK")]);
+    let names = |p: &str, i: usize| -> &'static str { Box::leak(format!("{p}{i}").into_boxed_str()) };
+    for (p, from, to) in [("G", 1, 6), ("D", 1, 5)] {
+        for i in from..=to {
+            let scale = match (p, i) {
+                ("G", _) => "1e12",
+                (_, 1) => "1e-4",
+                _ => "1e-12",
+            };
+            blocks.extend([(0, "BLOCK"), (8, "0"), (2, names(p, i)), (70, "0"), (10, "0"), (20, "0")]);
+            blocks.extend([(0, "INSERT"), (8, "0"), (2, names(p, i - 1)), (10, "0"), (20, "0"), (41, scale), (42, scale), (0, "ENDBLK")]);
+        }
+    }
+    let top = [
+        (0, "INSERT"),
+        (2, "G6"),
+        (10, "0"),
+        (20, "0"),
+        (41, "1e12"),
+        (42, "1e12"),
+        (0, "INSERT"),
+        (2, "D5"),
+        (10, "0"),
+        (20, "0"),
+        (41, "1e-12"),
+        (42, "1e-12"),
+    ];
+    let o = ImportOptions { fit: true, center: false, ..ImportOptions::default() };
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &o).document;
+    let mut instances = vec![];
+    let mut collect = |n: &Node| {
+        if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+            instances.push((symbol.clone(), *xf));
+        }
+    };
+    doc.walk(&mut collect);
+    for s in &doc.symbols {
+        s.art.walk(&mut collect);
+    }
+    assert!(instances.iter().any(|(symbol, _)| symbol == "D0"), "{instances:?}");
+    for (symbol, xf) in &instances {
+        assert!(xf.as_coeffs().iter().all(|c| c.is_finite()), "{symbol}: {xf:?}");
+    }
+}
+
+#[test]
 fn many_by_block_looks_import_in_linear_time() {
     let by_block: &[(i32, &str)] = &[(0, "LINE"), (8, "0"), (62, "0"), (10, "5"), (20, "5"), (11, "15"), (21, "5")];
     let n = 4000;
