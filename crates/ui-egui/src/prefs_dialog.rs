@@ -64,6 +64,9 @@ pub struct PrefsWindow {
     /// General › Script File Access: the file access kept with Always, read when the window opens; `None` where the
     /// session keeps none (no settings folder, and the web).
     script_access: Option<script_access::Access>,
+    /// Automation drove the window: a pass that carried injected input showed it. OK then saves no agent setting
+    /// changed in it until the window closes ([`model::Live`]'s `apply`).
+    automated: bool,
 }
 
 impl PrefsWindow {
@@ -173,6 +176,30 @@ impl PrefsWindow {
     }
 }
 
+/// The English names of the window's pages: the preference categories, then AI Integrations where agents may use the
+/// window (the desktop app with preferences).
+fn categories(app: &VectorcraftApp) -> impl Iterator<Item = &'static str> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let agents = app.agents.is_some().then_some(crate::agents::PAGE_TITLE);
+    #[cfg(target_arch = "wasm32")]
+    let agents = {
+        let _ = app;
+        None
+    };
+    PREF_CATEGORIES.iter().copied().chain(agents)
+}
+
+/// The agent settings as the AI Integrations page edits them; `None` where the window has no such page.
+fn agent_settings(app: &VectorcraftApp) -> Option<Value> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::agents::draft_value(app);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        None
+    }
+}
+
 /// Whether `key` is a row of the window: a UI-only field, a preference or a preference group.
 fn is_known(key: &str) -> bool {
     UI_FIELDS.iter().any(|f| f.0 == key) || spec(key).is_some() || PREF_GROUPS.contains(&key)
@@ -203,7 +230,10 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     draft.set("__smartGuides", &app.ui.view.smart_guides);
     draft.set("__snapToGrid", &app.ui.view.snap_to_grid);
     draft.set("__taskBar", &app.ui.task_bar);
-    let selected = category.and_then(|c| PREF_CATEGORIES.iter().find(|x| x.eq_ignore_ascii_case(c))).copied().unwrap_or(PREF_CATEGORIES[0]);
+    if let Some(agents) = agent_settings(app) {
+        draft.set(model::AGENTS_KEY, &agents);
+    }
+    let selected = category.and_then(|c| categories(app).find(|x| x.eq_ignore_ascii_case(c))).unwrap_or(PREF_CATEGORIES[0]);
     // The saved delay, so OK writes the delay in use in its place.
     let mut source = draft.clone();
     if let Some(saved) = &saved_delay {
@@ -221,6 +251,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         reset_asked: None,
         strings: Default::default(),
         script_access,
+        automated: false,
     };
     w.state.selected = selected.to_string();
     w.sync_strings();
@@ -230,6 +261,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
 /// One pass of the window, while it is open. The window leaves `app` for the pass so its model can use the app.
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some(mut w) = app.prefs.take() else { return };
+    w.automated |= app.automation_is_acting();
     // Rows drawn by `PathSetting` edit the draft directly.
     w.sync_strings();
     let mut state = std::mem::take(&mut w.state);
@@ -298,11 +330,12 @@ pub(crate) fn fields(app: &VectorcraftApp) -> Option<Map<String, Value>> {
 /// Sets one field as the user editing it would (`ui.dialog.set`). `Err` while the window is closed, for an unknown
 /// key or a value of the wrong kind.
 pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<(), String> {
+    let category = (key == "__category").then(|| value.as_str().map(|name| (name, categories(app).find(|c| c.eq_ignore_ascii_case(name)))));
     let w = app.prefs.as_mut().ok_or("no dialog open")?;
     match key {
         "__category" => {
-            let name = value.as_str().ok_or("`__category` takes text")?;
-            let category = PREF_CATEGORIES.iter().find(|c| c.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no category `{name}`"))?;
+            let (name, category) = category.flatten().ok_or("`__category` takes text")?;
+            let category = category.ok_or_else(|| format!("no category `{name}`"))?;
             w.state.selected = category.to_string();
             Ok(())
         }

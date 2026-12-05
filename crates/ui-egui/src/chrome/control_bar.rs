@@ -127,10 +127,11 @@ fn corner_radius(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(picked) = crate::panels::picked_corners(app) else { return };
     let label = tl!("Corner Radius:");
     let lengths = crate::canvas::general_lengths(app);
+    let target = crate::panels::corner_target(app, &picked.corners);
     let mut typed = None;
     group(ui, rank::GROUP, |ui| {
         crate::panels::corners_link(app, ui);
-        let number = NumberField::length(label, Bind::given(picked.radius), lengths).show(ui);
+        let number = NumberField::length(label, Bind::given(picked.radius), lengths).edit_target(target).show(ui);
         typed = number.edit.events.committed().copied().flatten().or(typed);
     });
     if let Some(radius) = typed {
@@ -288,7 +289,7 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
     let target = crate::panels::transparency_target(app);
     group(ui, rank::OPACITY, |ui| {
         Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
-            let number = NumberField::new(label, Bind::given(Some(f64::from(opacity) * 100.0)))
+            let number = NumberField::new(label, Bind::given(Some(crate::panels::shown_percent(opacity))))
                 .range(0.0..=100.0)
                 .unit("%")
                 .scrub_by_label()

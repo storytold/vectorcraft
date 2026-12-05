@@ -21,12 +21,84 @@ use crate::{GeomContext, is_geometry};
 pub(crate) const MAX_WIRE_EDGES: usize = 1_000_000;
 
 /// The parameter that holds a 3D effect's render settings: an object whose `mode` is one of
-/// [`RENDER_MODES`].
+/// [`RENDER_MODES`], with the rendered image's `quality` ([`RENDER_QUALITIES`]), `resolution` and
+/// `background` ([`RENDER_BACKGROUNDS`]).
 pub const RENDER: &str = "render";
 
 /// The render modes of a 3D effect: `shaded` draws the lit faces, `wireframe` the edges of every
-/// face ([`renders_wireframe`]).
-pub const RENDER_MODES: [&str; 2] = ["shaded", "wireframe"];
+/// face ([`renders_wireframe`]), and `rendered` an image of the lit solid with the shadows of its
+/// lights ([`render_settings`]).
+pub const RENDER_MODES: [&str; 3] = ["shaded", "wireframe", "rendered"];
+
+/// The qualities of the rendered image, from fastest to finest: 1, 2 × 2 and 3 × 3 samples a pixel
+/// ([`RenderSettings::samples`]). VectorCraft's own values.
+pub const RENDER_QUALITIES: [&str; 3] = ["low", "medium", "high"];
+
+/// What the rendered image shows where no surface is: nothing, or white.
+pub const RENDER_BACKGROUNDS: [&str; 2] = ["transparent", "white"];
+
+/// The index in [`RENDER_QUALITIES`] of the quality a `render` without one takes (VectorCraft's own
+/// default).
+const DEFAULT_QUALITY: usize = 1;
+
+/// The settings of a 3D effect's rendered image ([`render_settings`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderSettings {
+    /// The quality, as an index into [`RENDER_QUALITIES`] (0 low, 1 medium, 2 high).
+    pub quality: usize,
+    /// Pixels per inch, 1 to 2400; `None` takes Document Raster Effects Settings › Resolution.
+    pub resolution: Option<f64>,
+    /// A white background, which makes the image opaque; otherwise it is transparent where no
+    /// surface or shadow is.
+    pub white: bool,
+}
+
+impl RenderSettings {
+    /// The samples a pixel takes along each side at this quality: 1, 2 or 3.
+    pub fn samples(&self) -> u32 {
+        self.quality.min(2) as u32 + 1
+    }
+}
+
+/// The settings of the image 3D effect `id` with parameters `p` draws, when its `render` passes
+/// [`validate_render`] and sets `mode` to `rendered`; `None` otherwise, when the effect draws its
+/// shaded faces or its wireframe (a loaded file whose `render` breaks the rules draws shaded).
+pub fn render_settings(id: &str, p: &Value) -> Option<RenderSettings> {
+    let render = p.get(RENDER).filter(|_| TAKES_RENDER.contains(&id))?;
+    if check_render(render).is_err() || render.get("mode").and_then(Value::as_str) != Some("rendered") {
+        return None;
+    }
+    let quality = render.get("quality").and_then(Value::as_str).and_then(|q| RENDER_QUALITIES.iter().position(|k| *k == q));
+    Some(RenderSettings {
+        quality: quality.unwrap_or(DEFAULT_QUALITY),
+        resolution: render.get("resolution").and_then(Value::as_f64),
+        white: render.get("background").and_then(Value::as_str) == Some("white"),
+    })
+}
+
+/// Does effect `fx` draw as a rendered image ([`render_settings`])?
+pub fn renders_image(fx: &Effect) -> bool {
+    render_settings(&fx.id, &fx.params).is_some()
+}
+
+/// The message a `render` that breaks the rules of [`validate_render`] is refused with.
+const RENDER_RULES: &str = "`render` must be an object holding only mode (shaded, wireframe or rendered), quality (low, medium or high), \
+                            resolution (null or a number from 1 to 2400) and background (transparent or white)";
+
+/// Check one `render` value against [`RENDER_RULES`].
+fn check_render(render: &Value) -> Result<(), String> {
+    let one_of = |v: &Value, list: &[&str]| v.as_str().is_some_and(|s| list.contains(&s));
+    let valid = render.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| match key.as_str() {
+            "mode" => one_of(value, &RENDER_MODES),
+            "quality" => one_of(value, &RENDER_QUALITIES),
+            "background" => one_of(value, &RENDER_BACKGROUNDS),
+            "resolution" => value.is_null() || value.as_f64().is_some_and(|r| (1.0..=2400.0).contains(&r)),
+            _ => false,
+        })
+    });
+    if valid { Ok(()) } else { Err(RENDER_RULES.into()) }
+}
 
 /// The 3D effects that take [`RENDER`]: the 3D and Materials panel's Extrude & Bevel, Revolve,
 /// Inflate and Rotate. The 3D (Classic) effects have their own Wireframe surface.
@@ -50,17 +122,14 @@ pub(crate) fn wireframe_params(id: &str, p: &Value) -> bool {
 }
 
 /// Check the render settings in 3D effect `id`'s parameters `p`: `render`, when given to one of the
-/// effects in [`TAKES_RENDER`], is an object that holds only `mode`, one of [`RENDER_MODES`] (a
-/// missing `mode` is `shaded`). The 3D (Classic) effects refuse it as a parameter they do not take.
+/// effects in [`TAKES_RENDER`], is an object that holds only `mode` (one of [`RENDER_MODES`]),
+/// `quality` (one of [`RENDER_QUALITIES`]), `resolution` (`null`, or a number from 1 to 2400 pixels
+/// per inch) and `background` (one of [`RENDER_BACKGROUNDS`]). A key left out takes its default:
+/// `shaded`, `medium`, the document's raster effects resolution and `transparent`. The 3D (Classic)
+/// effects refuse it as a parameter they do not take.
 pub(crate) fn validate_render(id: &str, p: &Value) -> Result<(), String> {
     let Some(render) = p.get(RENDER).filter(|_| TAKES_RENDER.contains(&id)) else { return Ok(()) };
-    let valid = render
-        .as_object()
-        .is_some_and(|fields| fields.iter().all(|(key, value)| key == "mode" && value.as_str().is_some_and(|m| RENDER_MODES.contains(&m))));
-    if !valid {
-        return Err("`render` must be an object holding only `mode`, set to shaded or wireframe".into());
-    }
-    Ok(())
+    check_render(render)
 }
 
 /// The art a 3D effect in wireframe mode draws for object `id` in place of its shaded faces: a group

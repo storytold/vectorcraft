@@ -235,7 +235,41 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
     let path = with_picked_type(&answered, &suggested, picked_ext.as_deref(), first.format, mode);
     // The flow ends here: the questions and options dialogs that follow run on the path alone.
     app.saves.release(uid);
+    if portal_renamed(&answered, &path) {
+        let name = confirm_portal_name(app, &answered, &path);
+        let folder = Path::new(&answered).parent().map(Path::to_path_buf);
+        return ask_again(app, mode, &params, ask, target, retrying, (name, folder));
+    }
     replaces_unasked(app, &answered, &path, move |app, path| finish_picked(app, mode, &params, ask, &path, retrying))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The save panel again for the active document's save (`mode`, `params`), in the folder the last
+/// answer was in and suggesting `name` in the format its extension names, as a new flow with the
+/// same options question (`ask_options`) and `target`. A read-only retry (`retrying`) that changes
+/// format drops the options it carries and asks for the new format's, as [`finish_picked`] does.
+fn ask_again(
+    app: &mut VectorcraftApp,
+    mode: SaveMode,
+    params: &Value,
+    mut ask_options: bool,
+    target: SaveTarget,
+    retrying: bool,
+    (name, directory): (String, Option<PathBuf>),
+) -> Result<Value, String> {
+    let original = plan(app, mode, &acknowledged(params))?.format.id;
+    let mut q = if params.is_object() { params.clone() } else { json!({}) };
+    if let Some(f) = fileio::format_for_name(&name) {
+        if retrying && f.id != original {
+            if let Some(o) = q.as_object_mut() {
+                o.remove("options");
+            }
+            ask_options = true;
+        }
+        q["format"] = json!(f.id);
+    }
+    let first = plan(app, mode, &acknowledged(&q))?;
+    start_flow(app, &first, Start { mode, params: &q, ask_options, target, retry: None, name, directory, retrying })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -456,7 +490,7 @@ fn ask_path(
         return then(app, with_written_extension(&name, &ext, &keeps));
     }
     let mut request = PickRequest::save("export").file_name(name);
-    request.filters = filters;
+    request.filters = filters.clone();
     if let Some(folder) = folder {
         request = request.directory(folder);
     }
@@ -464,8 +498,52 @@ fn ask_path(
         let Picked::Saved { path: picked, .. } = picked else { return Err("cancelled".into()) };
         let picked = picked.to_string_lossy().into_owned();
         let path = with_written_extension(&picked, &ext, &keeps);
+        if let Some((name, folder)) = portal_ask_again(app, &picked, &path) {
+            let folder = folder.map(|p| p.to_string_lossy().into_owned());
+            return ask_path(app, None, name, folder, filters, ext, keeps, then);
+        }
         replaces_unasked(app, &picked, &path, then)
     }))
+}
+
+/// Whether `path` is a file in a folder of the document portal (`/run/user/<uid>/doc/<id>/` or
+/// `/run/flatpak/doc/<id>/`), where the save panel's answers point in a Flatpak sandbox. The portal
+/// puts only the name the panel answered into the folder picked in it: a file written there under
+/// another name is written without an error, and the folder gets no file.
+fn in_document_portal(path: &str) -> bool {
+    let rest = path.strip_prefix("/run/flatpak/doc/").or_else(|| {
+        let (uid, rest) = path.strip_prefix("/run/user/")?.split_once('/')?;
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.strip_prefix("doc/")
+    });
+    rest.and_then(|r| r.split_once('/')).is_some_and(|(id, name)| !id.is_empty() && !name.is_empty() && !name.contains('/'))
+}
+
+/// Whether the save panel's answer `picked` was made into another name, `path`, in a folder of the
+/// document portal ([`in_document_portal`]).
+fn portal_renamed(picked: &str, path: &str) -> bool {
+    path != picked && in_document_portal(picked)
+}
+
+/// The file name of `path`, for the save panel to ask with again in place of the answer `picked`;
+/// the status bar says why the panel opens again.
+fn confirm_portal_name(app: &mut VectorcraftApp, picked: &str, path: &str) -> String {
+    let name = fileio::file_name(path);
+    app.status(format!("The file chooser can only save “{}”: confirm “{name}” to save it", fileio::file_name(picked)));
+    name
+}
+
+/// When `path`, the file the save panel's answer `picked` was made into, is another name in a
+/// folder of the document portal ([`portal_renamed`]): the name for the save panel to ask with
+/// again and the folder of the answer, for it to open in. The status bar says why.
+pub(crate) fn portal_ask_again(app: &mut VectorcraftApp, picked: &str, path: &str) -> Option<(String, Option<PathBuf>)> {
+    if !portal_renamed(picked, path) {
+        return None;
+    }
+    let name = confirm_portal_name(app, picked, path);
+    Some((name, std::path::Path::new(picked).parent().map(std::path::Path::to_path_buf)))
 }
 
 /// `path` as typed in a save panel for a file with extension `ext`: kept when its extension is
@@ -960,6 +1038,7 @@ pub(crate) fn notes_of(r: &Value) -> Vec<String> {
 /// hover ([`crate::state::UiState::status_notes`]). Without notes nothing is kept.
 pub(crate) fn show_with_notes(app: &mut VectorcraftApp, status: String, notes: Vec<String>) {
     app.status(status);
+    app.ui.script_print_failure_notes.clear();
     app.ui.status_notes = (!notes.is_empty()).then(|| (app.ui.status.clone(), notes));
 }
 

@@ -582,6 +582,40 @@ fn copy_and_cut_in_a_native_window_act_on_the_art_while_another_windows_label_ha
     }
 }
 
+/// A panel or the Tools rail floated out of the dock opens an OS window that shows, in every built-in workspace,
+/// including those whose Contextual Task Bar shows over the canvas.
+#[test]
+fn a_panel_floated_in_any_built_in_workspace_opens_a_shown_window() {
+    for workspace in crate::workspaces::builtins() {
+        for panel in ["tools", "properties"] {
+            let mut h = Harness::new();
+            h.app.run("window.workspace", json!({"name": workspace.name})).unwrap();
+            h.frames(3);
+            h.app.run("window.panel.float", json!({"panel": panel, "x": 200, "y": 200})).unwrap();
+            h.frames(6);
+            let viewport = h.viewport(panel);
+            let host = h.host.borrow();
+            let window = host.windows.get(&viewport).expect("the panel opened an OS window");
+            assert!(window.visible, "{}: the {panel} window shows", workspace.name);
+        }
+    }
+}
+
+/// Palette windows hide while the main window shows a popup, which an open flyout is: a built-in workspace opens its
+/// panel's flyout, and a panel floated then closes it, so its window shows.
+#[test]
+fn floating_a_panel_closes_the_open_flyout_that_would_hide_its_window() {
+    let mut h = Harness::new();
+    h.app.run("window.workspace", json!({"name": "Essentials Classic"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("color"), "Essentials Classic opens its Color flyout");
+    h.app.run("window.panel.float", json!({"panel": "tools", "x": 200, "y": 200})).unwrap();
+    h.frames(6);
+    assert_eq!(h.app.ui.open_panel, None, "the flyout closed");
+    let viewport = h.viewport("tools");
+    assert!(h.host.borrow().windows[&viewport].visible, "the tools window shows");
+}
+
 /// A panel opened from the Window menu floats in an OS window that keeps showing while the art on
 /// the canvas is selected and moved, and the Selection tool's move ends where it is released.
 #[test]
@@ -677,7 +711,8 @@ fn a_hidden_palette_window_does_not_cover_the_canvas() {
     let id = h.app.dialogs().expect("a window").with(|host| host.open_dialogs().last().map(|d| d.id)).expect("a dialog is open");
     assert!(h.app.dialogs().expect("a window").with(|host| host.cancel_by_id(&ctx, id)), "the dialog took the answer");
     crate::dialogs::host::pump(&mut h.app, &ctx);
-    h.frames(2);
+    // The palettes show again in the pass after the one that saw the dialog gone, which that pass asks for.
+    h.frames(3);
     assert!(!h.app.any_dialog_open(), "the dialog closed");
     assert!(os_window_at(&h.app, &h.ctx, middle), "the palette covers the canvas again once the dialog closes");
 }

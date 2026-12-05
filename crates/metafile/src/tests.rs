@@ -11,6 +11,9 @@ use vectorcraft_geom::{Affine, PathData, Point, Rect, shapes};
 
 use crate::*;
 
+// The CGM reader waits on craft-libs#5410 (the `cgm` feature).
+#[cfg(feature = "cgm")]
+mod cgm;
 mod import;
 mod pict;
 

@@ -261,6 +261,81 @@ fn a_click_or_close_narrows_the_scope_of_the_draft_it_commits() {
 }
 
 #[test]
+fn a_click_reads_a_typed_text_that_matches_the_field_while_another_change_of_it_waits() {
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+         var go = p.add('button', undefined, 'Go'); go.onClick = function () { vc.log('clicked ' + t.text); }; p.show();",
+    );
+    app.session.script_palette_event(id, UiEvent::Change(1, UiValue::Text("b".into()))).unwrap();
+    // The person types the field's text back and clicks before the change to `b` is delivered.
+    with_palette(&app, id, |w| w.type_text(1, "a")).unwrap();
+    give(&app, id, UiEvent::Click(2));
+    follow(&mut app);
+    let mut logs = Vec::new();
+    for _ in 0..10 {
+        script_runs::poll(&mut app);
+        if !app.session.script_running() && app.session.script_palette_events_waiting() == 0 {
+            break;
+        }
+        run_to_end(&mut app);
+        logs.extend(app.session.script_report().unwrap()["log"].as_array().cloned().unwrap_or_default());
+    }
+    run_to_end(&mut app);
+    if let Some(report) = app.session.script_report() {
+        logs.extend(report["log"].as_array().cloned().unwrap_or_default());
+    }
+    assert!(logs.contains(&json!("clicked a")), "the click reads the text the person typed: {logs:?}");
+    assert!(!logs.contains(&json!("clicked b")), "{logs:?}");
+}
+
+#[test]
+fn focus_loss_commits_a_restored_text_while_another_change_of_the_field_waits() {
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+         var go = p.add('button', undefined, 'Go'); go.onClick = function () { vc.log('clicked ' + t.text); }; p.show();",
+    );
+    app.session.script_palette_event(id, UiEvent::Change(1, UiValue::Text("b".into()))).unwrap();
+    follow(&mut app);
+    with_palette(&app, id, |w| w.type_text(1, "a")).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let paint = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { events, ..Default::default() };
+        crate::testing::part_frame(app, &ctx, raw, |app, ui| {
+            with_palette(app, id, |w| w.paint(ui));
+        });
+    };
+    paint(&mut app, Vec::new());
+    // Tab gives the edit field, the palette's first control, the keyboard focus.
+    let tab = |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    paint(&mut app, vec![tab(true), tab(false)]);
+    paint(&mut app, Vec::new());
+    let focused = ctx.memory(|m| m.focused()).expect("the edit field has the keyboard focus");
+    assert!(ctx.text_edit_focused());
+    assert_eq!(with_palette(&app, id, |w| w.typed(1).map(str::to_string)).flatten().as_deref(), Some("a"));
+    // Tab moves the keyboard focus on to the Go button, and the pass after it gives the field's text to the script.
+    paint(&mut app, vec![tab(true), tab(false)]);
+    paint(&mut app, Vec::new());
+    paint(&mut app, Vec::new());
+    assert_ne!(ctx.memory(|m| m.focused()), Some(focused), "the edit field lost the keyboard focus");
+    assert_eq!(with_palette(&app, id, |w| w.typed(1).map(str::to_string)).flatten(), None, "focus loss gives the typed text");
+    follow(&mut app);
+    assert_eq!(app.session.script_palette_events_waiting(), 1, "focus loss merges the restored text into the waiting change");
+    give(&app, id, UiEvent::Click(2));
+    follow(&mut app);
+    assert_eq!(app.session.script_palette_events_waiting(), 2, "the click follows the restored text");
+    for _ in 0..2 {
+        assert!(script_palettes::start_next(&mut app));
+        run_to_end(&mut app);
+    }
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["clicked a"]));
+    assert_eq!(app.session.script_palette_events_waiting(), 0);
+}
+
+#[test]
 fn a_text_typed_in_two_scopes_goes_to_the_script_in_what_both_allow() {
     use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
 
@@ -789,6 +864,68 @@ fn a_click_whose_run_cannot_begin_after_a_stopped_run_shows_its_own_error() {
     follow(&mut app);
     assert!(!script_palettes::start_next(&mut app));
     assert!(app.ui.status.contains("recovery copy"), "{}", app.ui.status);
+}
+
+#[test]
+fn a_click_whose_run_cannot_begin_asks_for_no_frame_until_the_next_input() {
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine two\nvar p = new Window('palette'); p.add('button', undefined, 'A').onClick = function () { vc.log('a'); }; \
+         p.add('button', undefined, 'B').onClick = function () { vc.log('b'); }; p.show();",
+    );
+    // The document has changes, and the session has nowhere to keep a recovery copy of it.
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.session.script_copy_first = true;
+    give(&app, id, UiEvent::Click(1));
+    give(&app, id, UiEvent::Click(2));
+    follow(&mut app);
+    assert!(!script_palettes::start_next(&mut app));
+    assert_eq!(app.session.script_palette_events_waiting(), 1, "the second click still waits");
+    assert!(!script_palettes::can_start(&app), "the failed start does not retry, nor ask for a frame, on every pass");
+    // An event given without the window, as automation gives one, changes what the start depends on.
+    app.session.script_palette_event(id, UiEvent::Click(1)).unwrap();
+    assert!(script_palettes::can_start(&app), "a change of the edit state lets the start try again");
+    assert!(!script_palettes::start_next(&mut app));
+    assert!(!script_palettes::can_start(&app));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let input = egui::RawInput { events: vec![egui::Event::PointerGone], ..Default::default() };
+    crate::testing::part_frame(&mut app, &ctx, input, |app, ui| script_palettes::clear_failed_start(app, ui.ctx()));
+    assert!(script_palettes::can_start(&app), "the person's next input lets the click try again");
+    app.session.script_copy_first = false;
+    assert!(script_palettes::start_next(&mut app));
+}
+
+#[test]
+fn a_failed_palette_start_retries_after_recovery_settings_change_without_input() {
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine retries\nvar p = new Window('palette'); \
+         for (var i = 0; i < 3; i++) { p.add('button', undefined, 'Go ' + i).onClick = function () { vc.log('clicked'); }; } p.show();",
+    );
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.session.script_copy_first = true;
+    for i in 1..=3 {
+        give(&app, id, UiEvent::Click(i));
+    }
+    follow(&mut app);
+    assert!(!script_palettes::start_next(&mut app));
+    assert_eq!(app.session.script_palette_events_waiting(), 2);
+    assert!(!script_palettes::can_start(&app));
+    assert_eq!(settled_delay(&mut app), std::time::Duration::MAX, "the failed start asks for no frames");
+    app.session.execute("prefs.set", &json!({"key": "recoveryOffForComplex", "value": true})).unwrap();
+    assert!(script_palettes::can_start(&app), "automation can change the recovery condition without window input");
+    assert!(!script_palettes::start_next(&mut app), "the missing recovery store still prevents a start");
+    assert_eq!(app.session.script_palette_events_waiting(), 1);
+    assert!(!script_palettes::can_start(&app));
+    assert_eq!(settled_delay(&mut app), std::time::Duration::MAX, "a repeated failure still asks for no frames");
+    app.session.script_copy_first = false;
+    assert!(script_palettes::can_start(&app), "disabling the recovery prerequisite permits another attempt");
+    assert!(script_palettes::start_next(&mut app));
+    run_to_end(&mut app);
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["clicked"]));
+    assert_eq!(app.session.script_palette_events_waiting(), 0);
 }
 
 #[test]
