@@ -444,6 +444,52 @@ fn dropdown_row_menu_deletes_saved_profiles_only() {
 }
 
 #[test]
+fn dropdown_rows_drag_to_a_new_place_below_uniform() {
+    use craft::ui::contract::Role;
+    use egui::{Modifiers, pos2};
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0})).unwrap();
+    session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
+    session.execute("stroke.widthProfile.add", &serde_json::json!({"name": "Mine"})).unwrap();
+    let order = |panel: &mut crate::tests::panel_harness::Panel| panel.app().session.profile_entries().map(|e| e.id.to_owned()).collect::<Vec<_>>();
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+    let open = |panel: &mut crate::tests::panel_harness::Panel| {
+        if !panel.shows("Lens") {
+            panel.click_role("Profile", Role::COMBO_BOX);
+        }
+    };
+
+    // Uniform's row does not drag, and nothing lands above it.
+    open(&mut panel);
+    let first = order(&mut panel);
+    panel.drag("Uniform", "Wave", Modifiers::NONE);
+    open(&mut panel);
+    let uniform = panel.rect("Uniform");
+    panel.drag_to("Wave", pos2(uniform.center().x, uniform.top() + 1.0), Modifiers::NONE);
+    assert_eq!(order(&mut panel), first, "Uniform stays first");
+
+    // A saved row dropped on the top edge of Lens's row goes right after Uniform.
+    open(&mut panel);
+    let lens = panel.rect("Lens");
+    panel.drag_to("Mine", pos2(lens.center().x, lens.top() + 1.0), Modifiers::NONE);
+    let moved = order(&mut panel);
+    assert_eq!(&moved[..3], ["uniform", "Mine", "lens"], "{moved:?}");
+    assert_eq!(panel.app().session.prefs.width_profile_order.first().map(String::as_str), Some("Mine"));
+
+    // A built-in moves past the saved profile the same way.
+    open(&mut panel);
+    let mine = panel.rect("Mine");
+    panel.drag_to("Wave", pos2(mine.center().x, mine.top() + 1.0), Modifiers::NONE);
+    let moved = order(&mut panel);
+    assert_eq!(&moved[..3], ["uniform", "wave", "Mine"], "{moved:?}");
+}
+
+#[test]
 fn dropdown_expands_into_available_vertical_space() {
     use craft::ui::contract::Role;
 
