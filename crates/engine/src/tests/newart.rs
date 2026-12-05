@@ -665,3 +665,38 @@ fn new_type_in_another_document_takes_a_basic_styles_look_and_transparency() {
     assert_eq!((n.opacity, n.blend), (0.5, BlendMode::Multiply), "the style's transparency");
     assert_eq!(n.extras().graphic_style, None, "no link to a style of another document");
 }
+
+#[test]
+fn new_art_and_type_from_a_style_redefined_after_it_was_picked_keep_the_picked_look_unlinked() {
+    let mut s = session();
+    fancy(&mut s);
+    run(&mut s, "graphicStyle.new", json!({"name": "Picked"}));
+    let other = painted(&mut s, 120.0, "#00ff00", "#000000", 3.0);
+    run(&mut s, "transparency.set", json!({"knockout": "on", "isolate": true}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "graphicStyle.apply", json!({"name": "Picked"}));
+    let picked = s.new_art();
+    let redefine = |s: &mut Session| run(s, "graphicStyle.redefine", json!({"name": "Picked", "id": other.0}));
+    let linked = |s: &mut Session| run(s, "appearance.newArt", json!({}))["graphicStyle"].clone();
+    let make =
+        [("shape.rectangle", json!({"x": 200, "y": 200, "width": 40, "height": 30})), ("text.create", json!({"x": 200, "y": 200, "text": "k"}))];
+    redefine(&mut s);
+    assert_eq!(linked(&mut s), Value::Null);
+    // Undone, the style has the picked look again, and new art links to it.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(linked(&mut s), json!("Picked"));
+    for (cmd, p) in &make {
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, cmd, p.clone());
+        assert_eq!(s.selection_graphic_style().map(|(g, linked)| (g.name.clone(), linked)), Some(("Picked".to_string(), true)), "{cmd}");
+    }
+    redefine(&mut s);
+    assert_eq!(linked(&mut s), Value::Null);
+    for (cmd, p) in &make {
+        run(&mut s, "select.none", json!({}));
+        let id = NodeId(run(&mut s, cmd, p.clone())["id"].as_u64().unwrap());
+        let n = node(&s, id);
+        assert_eq!((n.extras().graphic_style, n.isolate, n.opacity), (None, false, 0.5), "{cmd}: the picked transparency, unlinked");
+        assert_eq!((n.appearance.effects.len(), n.appearance.fill_paint()), (1, picked.fill_paint()), "{cmd}: the picked look");
+    }
+}

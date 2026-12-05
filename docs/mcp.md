@@ -11570,12 +11570,14 @@ whole appearance of the last selected object. `appearance.newArt` reports what t
 resets it.
 New type (`text.create`) takes the template's fills, strokes and effects when the template is more than one plain fill
 and stroke or comes from a graphic style; otherwise it has no fills or strokes of its own and its characters keep their
-color. With Override Character Color on, its characters lose the fill and stroke the template paints, as when a
+color. The look `paint.default` gives in a document whose Default Graphic Style was redefined is the document's default,
+and new type made with it keeps its characters' color too. With Override Character Color on, its characters lose the fill and stroke the template paints, as when a
 graphic style is applied to type; a `color` given to `text.create` keeps the characters' fill. Type made with a graphic
 style's look takes the style's opacity and blend mode and is linked to it; otherwise the type keeps its own opacity and
 blend mode. New art and type are linked to the style only in the document the style was picked in, or the selection
 it was taken from was in; in another document they take the look, with the style's opacity and blend mode, without
-the link. When text wrap moves new area type as it is made (an Auto Size frame below a wrap object grows), the
+the link. A style redefined after it was picked gives new art and type the look picked, without the link, its isolate
+or its knockout. When text wrap moves new area type as it is made (an Auto Size frame below a wrap object grows), the
 template's placed gradients fit the frame the type ends with. Area type made with `text.create` and `area` takes the
 template too; Type on a Path and area type made with `text.createInPath` keep the default appearance.
 `appearance.setNewArtBasic` rejects an `on` value that is not a boolean. Omitting `on` toggles the current preference.
