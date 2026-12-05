@@ -1,5 +1,5 @@
-//! The Transform panel's live-shape rows: the Rectangle, Polygon, Ellipse and Line Properties, also shown by the
-//! Properties panel and the Contextual Task Bar.
+//! The Transform panel's live-shape rows: the Rectangle, Polygon, Star, Ellipse and Line Properties, also shown by
+//! the Properties panel and the Contextual Task Bar.
 
 use std::ops::RangeInclusive;
 
@@ -28,6 +28,8 @@ enum Quantity {
     Degrees,
     /// A length in the document's general unit.
     Length,
+    /// A fraction from 0.001 to 1, three decimals.
+    Ratio,
 }
 
 /// The side counts Polygon Properties' Sides slider spans; the field beside it takes 3 to 1000.
@@ -44,6 +46,7 @@ pub(crate) fn live_shape_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, l
             corner_radius_row(app, ui, n);
         }),
         LiveShape::Polygon { .. } => under_heading(ui, headed.then(|| tl!("Polygon Properties:")), |ui| polygon_rows(app, ui, n, live)),
+        LiveShape::Star { .. } => under_heading(ui, headed.then(|| tl!("Star Properties:")), |ui| star_rows(app, ui, live)),
         LiveShape::Ellipse { pie, .. } => under_heading(ui, Some(tl!("Ellipse Properties:")), |ui| {
             angle_row(app, ui, live, "ellipseAngle");
             pie_rows(app, ui, *pie);
@@ -79,6 +82,7 @@ fn number_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, value:
         let field = match quantity {
             Quantity::Length => NumberField::length(label, bind, general_lengths(app)),
             Quantity::Degrees => NumberField::new(label, bind).unit("°").commit_decimals(1),
+            Quantity::Ratio => NumberField::new(label, bind).range(0.001..=1.0).step(0.001).commit_decimals(3),
         };
         edit = Some(field.show(ui).edit);
     });
@@ -197,12 +201,17 @@ fn polygon_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, live: &LiveShap
 /// one undo step; Escape during the drag puts the count back. A click on the rail or an arrow key sets the count in
 /// one undo step. A count above 20 puts the thumb at the rail's right end, and screen readers read the real count.
 fn sides_row(app: &mut VectorcraftApp, ui: &mut Ui, sides: u32) {
-    let label = tl!("Sides");
+    count_row(app, ui, tl!("Sides"), "sides", sides, 3.0);
+}
+
+/// A count row (Polygon Properties' Sides, Star Properties' Points) whose edits set `key`: a field that takes `min`
+/// to 1000 and a slider over [`SIDES_SLIDER`], as [`sides_row`] describes.
+fn count_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, key: &'static str, sides: u32, min: f64) {
     let count = f64::from(sides);
     let (mut typed, mut slid) = (None, None);
     Field::new(label).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            typed = Some(NumberField::new(label, Bind::given(Some(count))).range(3.0..=1000.0).fixed_decimals(0).id_salt("field").show(ui).edit);
+            typed = Some(NumberField::new(label, Bind::given(Some(count))).range(min..=1000.0).fixed_decimals(0).id_salt("field").show(ui).edit);
             let (lo, hi) = (*SIDES_SLIDER.start(), *SIDES_SLIDER.end());
             slid = Some(
                 Slider::new(Bind::given(count.clamp(lo, hi)), SIDES_SLIDER)
@@ -218,15 +227,24 @@ fn sides_row(app: &mut VectorcraftApp, ui: &mut Ui, sides: u32) {
     if let Some(edit) = typed {
         apply_edits(app, &edit, EditPath::Scope, |app, v, _| {
             if let Some(v) = v {
-                set_live_shape(app, json!({ "sides": *v as u64 }));
+                set_live_shape(app, json!({ key: *v as u64 }));
             }
         });
     }
     if let Some(edit) = slid {
         apply_edits(app, &edit, EditPath::Preview, |app, v, phase| {
-            crate::panels::live_run(app, "Live Shape Properties", "object.setLiveShape", json!({ "sides": v.round() as u64 }), phase);
+            crate::panels::live_run(app, "Live Shape Properties", "object.setLiveShape", json!({ key: v.round() as u64 }), phase);
         });
     }
+}
+
+/// A live star's Star Properties: its point count (a field that takes 2 to 1000 and a slider over 3 to 20) and its
+/// ratio (inner radius over outer radius, 0.001 to 1). Its corners stay with Live Corners and Direct Selection, as any
+/// path's do.
+fn star_rows(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape) {
+    let Some(points) = live.star_points() else { return };
+    count_row(app, ui, tl!("Points"), "points", points, 2.0);
+    number_row(app, ui, tl!("Ratio"), live.star_ratio(), Quantity::Ratio, |r| json!({ "ratio": r }));
 }
 
 /// The polygon's Corner type select, blank while `kind` is `None` (the corners differ), one number cell wide as the

@@ -93,7 +93,7 @@ impl AutomationRoots {
 
     /// Roots that grant no access of either kind: inside [`confine`] with them, every path a
     /// command reads or writes is refused.
-    pub(crate) fn none() -> Arc<Self> {
+    pub fn none() -> Arc<Self> {
         Arc::new(Self { read: Vec::new(), write: Vec::new() })
     }
 
@@ -122,6 +122,11 @@ impl AutomationRoots {
     pub(crate) fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
         let roots = self.of(access);
         if roots.iter().any(|r| inside(real, &r.resolved)) { Ok(()) } else { Err(refused(roots, &real.display().to_string(), access)) }
+    }
+
+    /// The folders of the kind `access`, as people read them.
+    pub fn folders(&self, access: Access) -> impl Iterator<Item = &Path> {
+        self.of(access).iter().map(|r| r.shown.as_path())
     }
 
     /// The roots of the kind `access`.
@@ -156,6 +161,13 @@ impl AutomationRoots {
     pub(crate) fn contains(&self, other: &Self) -> bool {
         let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
         within(&self.read, &other.read) && within(&self.write, &other.write)
+    }
+
+    /// Whether these roots and `other` let the same files be read: each read root of either lies
+    /// inside a read root of the other.
+    pub(crate) fn same_reads(&self, other: &Self) -> bool {
+        let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
+        within(&self.read, &other.read) && within(&other.read, &self.read)
     }
 
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
