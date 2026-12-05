@@ -230,6 +230,28 @@ fn rows() -> Vec<Row> {
             },
         },
         Row {
+            group: "Type Tools",
+            label: "Create Font Sheet…",
+            setup: new_app,
+            refused: || vec![("text", json!("  "))],
+            values: || vec![("text", json!("Sample")), ("filter", json!("JetBrains Mono"))],
+            check: |app| {
+                let doc = &app.session.doc().unwrap().doc;
+                let sheet = doc.layers[0].children().unwrap().last().unwrap();
+                assert_eq!(sheet.name.as_deref(), Some("Font Sheet"));
+                let texts: Vec<String> = sheet
+                    .children()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|c| match &c.kind {
+                        NodeKind::Text(t) => Some(t.plain_text()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(texts.contains(&"JetBrains Mono\nSample".to_string()), "{texts:?}");
+            },
+        },
+        Row {
             group: "Color Effects",
             label: "Randomize Fill Colors…",
             setup: two_rects_filled,
