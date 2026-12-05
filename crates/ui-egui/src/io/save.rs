@@ -71,6 +71,10 @@ pub(crate) struct Saves {
     /// The saves waiting for a comparison of their document's file with those bytes.
     #[cfg(not(target_arch = "wasm32"))]
     checks: HashMap<u64, Checking>,
+    /// A comparison's save waited in the last pass for a dialog, a file picker or a gesture in
+    /// another document: [`after_ui`] asks for a frame once it no longer has to.
+    #[cfg(not(target_arch = "wasm32"))]
+    held: bool,
     /// The files written beside each document's file, which its next save replaces.
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
@@ -89,6 +93,8 @@ impl Saves {
             contents: super::saved_contents::SavedContents::new(),
             #[cfg(not(target_arch = "wasm32"))]
             checks: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            held: false,
             watch: FileWatch::new(wake),
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
@@ -158,16 +164,33 @@ impl Saves {
 /// Whether file comparisons need another frame to collect their answers.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
-    // A save waiting for a dialog goes on in the frame that closes the dialog.
-    app.saves.checks.keys().any(|uid| !under_dialog(app, *uid))
+    // A save waiting for a dialog or a gesture goes on in the frame after the one that ends it ([`after_ui`]).
+    app.saves.checks.keys().any(|uid| !held(app, *uid))
 }
 
-/// Whether a dialog or file picker of a document other than `uid` is open: writing document
-/// `uid`'s save would activate it under the dialog.
+/// Whether document `uid`'s save has to wait: writing it activates its document, which would
+/// put it under an open dialog or file picker of another document, or cancel a drag in progress
+/// in the active one.
 #[cfg(not(target_arch = "wasm32"))]
-fn under_dialog(app: &VectorcraftApp, uid: u64) -> bool {
-    app.session.active().map(|d| d.uid) != Some(uid) && (app.any_dialog_open() || app.file_dialog_open())
+fn held(app: &VectorcraftApp, uid: u64) -> bool {
+    let active = app.session.active();
+    active.map(|d| d.uid) != Some(uid)
+        && (app.any_dialog_open() || app.file_dialog_open() || active.is_some_and(|d| d.interaction.is_some()) || app.canvas.grab.is_some())
 }
+
+/// Asks for one frame when a save waited in the last pass and this pass's UI closed what it
+/// waited for: the dialog pumps and the canvas run after [`pump`], so nothing else would.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn after_ui(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if app.saves.held && app.saves.checks.keys().any(|uid| !held(app, *uid)) {
+        app.saves.held = false;
+        ctx.request_repaint();
+    }
+}
+
+/// The web has no saves that wait.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn after_ui(_: &mut VectorcraftApp, _: &egui::Context) {}
 
 /// The web has no file comparisons to collect.
 #[cfg(target_arch = "wasm32")]
@@ -258,8 +281,9 @@ fn resume_checked(app: &mut VectorcraftApp, wait: bool) {
             continue;
         };
         // Writing activates the save's document: while a dialog or file picker of another document
-        // is open, the answer stays in its channel for a later pass.
-        if !wait && under_dialog(app, uid) {
+        // is open, or a drag goes on in it, the answer stays in its channel for a later pass.
+        if !wait && held(app, uid) {
+            app.saves.held = true;
             continue;
         }
         let (scope, automated) = app.saves.done.get(&uid).map_or_else(|| (ScopeHandle::capture(), app.automation_asked()), |d| d.asked.clone());

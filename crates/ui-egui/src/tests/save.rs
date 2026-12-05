@@ -725,3 +725,74 @@ fn a_comparison_waits_while_a_dialog_is_open_over_another_document() {
     assert!(unwritten, "nothing is written while the dialog is open");
     assert!(written, "the save finishes once the dialog closes");
 }
+
+/// A context whose first frames have run, so it asks for no more frames of its own.
+fn settled() -> egui::Context {
+    let ctx = egui::Context::default();
+    for _ in 0..10 {
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    }
+    assert!(!ctx.has_requested_repaint(), "the context settled");
+    ctx
+}
+
+/// A save that waited for a dialog asks for a frame in the pass whose UI closes the dialog, since
+/// its pump ran earlier in that pass and an idle app draws no other frame.
+#[test]
+fn a_comparison_held_by_a_dialog_asks_for_a_frame_once_the_dialog_closes() {
+    let (d, _path, mut app) = opened_then_put_back("compare-wake", true);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let prompt = craft::ui::dialog::StandardPrompt::changed_on_disk("other");
+    app.dialogs().unwrap().with(|h| h.open(prompt));
+    io::save::wait_for_answers(&mut app);
+    io::save::pump(&mut app, &egui::Context::default());
+    let open = settled();
+    io::save::after_ui(&mut app, &open);
+    let while_open = open.has_requested_repaint();
+    // The dialog's own pump, which runs after the save's, takes its answer.
+    let id = open_dialogs(&app).pop().map(|d| d.id).expect("a dialog is open");
+    let window = app.ui_ctx.clone().expect("a window context");
+    app.dialogs().unwrap().with(|h| {
+        assert!(h.cancel_by_id(&window, id));
+        let _ = h.take_by_id::<craft::ui::dialog::StandardPrompt>(id);
+    });
+    let closed = settled();
+    io::save::after_ui(&mut app, &closed);
+    let after_close = closed.has_requested_repaint();
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(!while_open, "no frame is asked for while the dialog is open");
+    assert!(after_close, "a frame is asked for once the dialog has closed");
+}
+
+/// A comparison that answers while a drag goes on in another document waits for the drag to end,
+/// so making the save's document active does not cancel the drag.
+#[test]
+fn a_comparison_waits_while_a_drag_goes_on_in_another_document() {
+    let (d, path, mut app) = opened_then_put_back("compare-under-drag", true);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.begin_interaction("drag").unwrap();
+    io::save::wait_for_answers(&mut app);
+    let ctx = egui::Context::default();
+    io::save::pump(&mut app, &ctx);
+    let active = app.session.active_index();
+    let dragging = app.session.active().is_some_and(|d| d.interaction.is_some());
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    // Once the drag ends, the save goes on and writes the file.
+    app.session.commit_interaction().unwrap();
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(active, Some(1), "the document with the drag stays active");
+    assert!(dragging, "the drag is not canceled");
+    assert!(unwritten, "nothing is written while the drag goes on");
+    assert!(written, "the save finishes once the drag ends");
+}
