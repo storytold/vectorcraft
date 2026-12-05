@@ -13,6 +13,9 @@ use web_time::Instant;
 
 pub use craft_dwg::{WORKER_ARG, allow_in_process, use_own_worker};
 
+/// Whether this build decodes DWG drawings. Web builds and FreeBSD on 64-bit ARM have no DWG decoder.
+pub const DECODES: bool = !cfg!(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64")));
+
 /// The worker argument after [`WORKER_ARG`] that gives its deadline in milliseconds since the UNIX epoch
 /// ([`use_own_worker_for`]).
 const WORKER_UNTIL_ARG: &str = "--dwg-worker-until";

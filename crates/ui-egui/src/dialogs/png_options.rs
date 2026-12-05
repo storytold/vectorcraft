@@ -93,8 +93,10 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, f: &Format, mut params: Value,
     let initial = fields_of(&raster_rows(id, false, size, &DialogFields::new()), &map);
     let dialog = HostedParamDialog::new(&ctx, key.clone(), initial, move |fields| {
         normalize_colors(fields);
-        if id == "bmp" {
-            tiff_bmp_tga::normalize_bmp(fields);
+        match id {
+            "bmp" => tiff_bmp_tga::normalize_bmp(fields),
+            "tga" => tiff_bmp_tga::normalize_tga(fields),
+            _ => {}
         }
         ParamDialog::new(key.clone(), heading(label), raster_rows(id, false, size, fields)).values(Bind::bound(fields)).ok_label(tl!("Export").into())
     });
