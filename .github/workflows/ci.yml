@@ -68,9 +68,10 @@ jobs:
         vectorcraft-engine
         vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask
         (rest)
-      # The dependency cache also keeps the compiled workspace crates and test executables, so a
-      # pull request's build rebuilds only the crates its changes reach. Each main run's `build`
-      # job saves a rolling entry of its own, every build restores the newest one, and
+      # The dependency cache also keeps the compiled workspace crates and their library and binary
+      # test executables (not the integration tests' executables), so a pull request's build
+      # rebuilds only the crates its changes reach. Each main run's `build` job saves a rolling
+      # entry of its own, every build restores the newest one, and
       # cache-prune.yml deletes the one it replaced after each attempt. The nightly run restores
       # nothing and builds everything from source.
       cache-workspace-crates: true
