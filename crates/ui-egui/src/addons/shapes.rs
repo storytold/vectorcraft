@@ -663,7 +663,7 @@ mod cancel_tests {
         panel.frame();
         panel.click_role("TL", Role::SPIN_BUTTON);
         panel.key(Key::A, Modifiers::COMMAND);
-        panel.type_text("4.125");
+        panel.type_text(&crate::tests::regional_text("4.125"));
         panel.frame();
         let proposed = panel.app().session.tool_options();
         assert_ne!(proposed["cornerRadii"], before["cornerRadii"]);

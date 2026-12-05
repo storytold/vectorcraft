@@ -1395,8 +1395,7 @@ fn link_pages_refuses_an_ai_file_saved_without_its_pdf_part() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `document.open` with `linkPages` opens a PDF-compatible `.ai` asked for its crop box on its trim
-/// box, as it opens as art, showing its bleed box round the artboard, which is the document's bleed.
+/// Linked pages default to the trim box with the bleed and honor an explicit Crop Box.
 #[test]
 fn link_pages_open_an_ai_file_on_its_trim_box_with_its_bleed() {
     let d = std::env::temp_dir().join(format!("vc-ailinkpagestrim-{}", std::process::id()));
@@ -1416,6 +1415,13 @@ fn link_pages_open_an_ai_file_on_its_trim_box_with_its_bleed() {
     let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("{:?}", placed.kind) };
     assert_eq!((p.width, p.height, p.page_box), (192.0, 96.0, vectorcraft_doc::PageBox::Bleed));
     assert_eq!(p.xf.translation(), vectorcraft_geom::Vec2::new(-6.0, -8.0), "the trim box on the artboard");
+
+    s.execute("document.open", &json!({"path": path, "linkPages": true, "cropTo": "crop"})).unwrap();
+    let cropped = &s.doc().unwrap().doc;
+    assert!(cropped.artboards[0].rect.width() > board.width());
+    let placed = &cropped.layers[0].children().unwrap()[0];
+    let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("{:?}", placed.kind) };
+    assert_eq!(p.page_box, vectorcraft_doc::PageBox::Crop);
     let _ = std::fs::remove_dir_all(&d);
 }
 
