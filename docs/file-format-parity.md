@@ -141,8 +141,12 @@ private editing data. VectorCraft:
   shape of their own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a clipping object,
   instances scaled almost flat, instances that turn, mirror or scale symbols holding type, live objects,
   instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
-  instances that scale their symbol more than 100 times and instances on the layers of a large canvas are written as their art, pattern fills in a
-  symbol's art are written as their tiles cut to the shape, symbols past 4,096 are written only as their
+  instances that scale their symbol more than 100 times and instances on the layers of a large canvas are written as their art. Pattern fills in
+  large-canvas symbol art are written as their tiles cut to the shape. On normal canvases, supported pattern
+  fills in symbol definitions retain the shared pattern resource and their affine; VectorCraft declares that
+  coordinate convention in its own dictionary entry, while unmarked foreign symbol patterns keep the reader's
+  conservative fallback. Tile fallback transforms stroke outlines with the full pattern affine, including
+  strokes in opacity masks. Symbols past 4,096 are written only as their
   instances' art, and symbols' 9-slice guides and export types are left out, each with a
   warning. A dynamic symbol instance whose only changes of its own are its parts' changes is not written as its
   art when it otherwise qualifies: it stays a live instance. The symbol's dynamic type and the instance's changes

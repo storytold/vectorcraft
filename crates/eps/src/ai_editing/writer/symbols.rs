@@ -19,6 +19,9 @@ pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
 pub(crate) const DYNAMIC_KEY: &str = "VectorCraftDynamicSymbol";
 pub(crate) const OVERRIDES_KEY: &str = "VectorCraftSymbolOverrides";
+/// Version 1 declares that pattern matrices in this definition use its art coordinates.
+/// Foreign definitions without that declaration retain the reader's conservative fallback.
+pub(crate) const PATTERN_SPACE_KEY: &str = "VectorCraftSymbolPatternSpace";
 const MAX_OVERRIDES_BYTES: usize = 1 << 20;
 
 #[cfg(test)]
@@ -385,6 +388,9 @@ impl Writer<'_> {
         if wrap {
             self.line("u");
             self.node(root);
+            if self.symbols_live && self.wrote_pattern {
+                let _ = writeln!(entries, "%_1 /Int ({PATTERN_SPACE_KEY}) ,");
+            }
             let _ = write!(self.body, "U\n%_/ArtDictionary :\n{entries}%_;\n%_\n9 () XW\n");
         } else {
             // A group always writes its dictionary ([`Self::dictionary`]), which takes the entries.
