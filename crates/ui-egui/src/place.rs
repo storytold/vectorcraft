@@ -735,7 +735,7 @@ fn set_aside_import_options(p: &mut Value) {
     let ext = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension).unwrap_or_default();
     let keys: &[&str] = match ext.as_str() {
         "pdf" | "ai" | "ait" => &["page", "crop"],
-        "dxf" | "dwg" => &["dxf"],
+        e if crate::dialogs::dxf_import::is_drawing_ext(e) => &["dxf"],
         "psd" | "pdd" | "psb" => &["layers", "hiddenLayers", "importSlices"],
         _ if crate::dialogs::text_import::is_text(p) => &["text"],
         _ => &[],
@@ -778,7 +778,8 @@ fn clicked_at_full_size(app: &VectorcraftApp, p: &Value) -> Value {
         return p;
     }
     let Some(name) = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::file_name) else { return p };
-    if !matches!(fileio::extension(&name).as_str(), "pdf" | "ai" | "ait" | "dxf" | "dwg") {
+    let ext = fileio::extension(&name);
+    if !matches!(ext.as_str(), "pdf" | "ai" | "ait") && !crate::dialogs::dxf_import::is_drawing_ext(&ext) {
         return p;
     }
     let r: Vec<f64> = p.get("rect").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
