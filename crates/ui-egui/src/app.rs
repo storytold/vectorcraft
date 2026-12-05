@@ -5,12 +5,13 @@ use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{ActiveLook, PushButtonLook};
-use craft::ui::choice::ChoiceLook;
+use craft::ui::choice::{ChoiceLook, SwatchCorners};
 use craft::ui::contract::{Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
-use craft::ui::docking::IconGroupSeparator;
+use craft::ui::docking::{FloatingGroupLook, IconGroupSeparator};
 use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
+use craft::ui::primitives::DrawingCursorLook;
 use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
@@ -671,6 +672,7 @@ impl VectorcraftApp {
         if !self.background.jobs.is_empty()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()
+            || io::save::checks_pending(self)
             || plugin_runs::any_pending(self)
             || !self.placing.pending.is_empty()
             || !self.trace_runs.running.is_empty()
@@ -712,7 +714,7 @@ impl VectorcraftApp {
         if ctx.current_pass_index() == 0
             && let Some(u) = self.pending_url.take()
         {
-            ctx.open_url(egui::OpenUrl::new_tab(u));
+            self.open_pending_url(ctx, u);
         }
         self.flush_clipboard_out();
         self.drain_inbox();
@@ -792,6 +794,7 @@ impl VectorcraftApp {
                 self.handle_input(&ctx);
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
+                io::save::after_ui(self, &ctx);
                 // What the canvas, a panel, a dialog or a window key changed in this pass reaches
                 // the plug-ins that react to it now, since an idle app draws no further frame; a
                 // line a handler wrote shows in the next one. The handlers' time counts toward the
@@ -940,6 +943,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
     // Painted tool cursors grow with UI Scaling only when Scale Cursor Proportional to UI is on.
     root = root.cursor_follows_zoom(prefs.scale_cursor_with_ui);
+    // The Selection, Direct Selection and Hand pointers, the drawing crosshairs and the tool cursors draw in black and
+    // white over the artwork in either interface theme.
+    root.values.set(DrawingCursorLook::Monochrome);
     root.sizes = theme::app_sizes();
     root.values.set(view::zoom_scheme(print, native_ppp));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
@@ -968,6 +974,10 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // Check boxes, radio buttons and switches that are on take the strong accent with a white mark, sliders fill their
     // track to the value in the accent, and a dialog's Cancel is a filled button beside its accent answer.
     root.values.set(ChoiceLook::Strong);
+    // Color swatches and the Fill and Stroke wells keep square corners, so a small sample shows its whole color.
+    root.values.set(SwatchCorners::Square);
+    // Floating panel groups and tool palettes are square palettes with a small shadow.
+    root.values.set(FloatingGroupLook::Palette);
     root.values.set(TrackFill::Accent);
     root.values.set(DialogButtonLook::Filled);
     // Sections stand apart with production's room around their dividers.

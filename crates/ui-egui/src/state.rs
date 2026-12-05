@@ -308,6 +308,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("color", "Color", "palette"),
     ("colorGuide", "Color Guide", "dc-color-guide"),
     ("swatches", "Swatches", "swatch-book"),
+    (crate::panels::swatch_strip::ID, "Swatch Strip", "swatch-book"),
     ("brushes", "Brushes", "paintbrush"),
     ("symbols", "Symbols", "spray-can"),
     ("patternOptions", "Pattern Options", "grid-3x3"),

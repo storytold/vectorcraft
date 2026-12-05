@@ -278,7 +278,7 @@ pub(crate) fn selected(app: &VectorcraftApp) -> Vec<String> {
 }
 
 /// The names of the active document ([`Model::index`]); an empty index without a document.
-fn index_of(app: &VectorcraftApp) -> Arc<SwatchIndex> {
+pub(crate) fn index_of(app: &VectorcraftApp) -> Arc<SwatchIndex> {
     app.session.active().map_or_else(Default::default, |st| app.ui.swatches_panel.index(&st.doc))
 }
 
@@ -310,7 +310,7 @@ fn highlighted(d: &Document, index: &SwatchIndex, sel: &[String]) -> BTreeSet<St
 /// The `swatch`'s paint as the panel shows it, and whether it is global and spot. A tint swatch shows its base's kind;
 /// a spot colour shows the colour its art shows (a Lab one's CMYK equivalent when the Spot Colors options use those).
 /// `index` holds the names of `d`.
-fn shown(d: &Document, index: &SwatchIndex, s: &Swatch) -> (Paint, bool, bool) {
+pub(crate) fn shown(d: &Document, index: &SwatchIndex, s: &Swatch) -> (Paint, bool, bool) {
     let (global, spot) = s.tint_of().and_then(|(base, _)| index.swatch(d, base)).map_or((s.global, s.spot), |b| (b.global, b.spot));
     let paint = match s.paint {
         Paint::Solid { color, swatch: None, .. } if spot => Paint::solid(d.linked_color(color, true)),
