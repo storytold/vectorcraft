@@ -134,6 +134,9 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     if let Some(kind) = vectorcraft_metafile::sniff(bytes) {
         return format(kind.id());
     }
+    if vectorcraft_metafile::is_cgm(bytes) {
+        return format("cgm");
+    }
     if psdread::is_psd(bytes) {
         return format(if psdread::is_psb(bytes) { "psb" } else { "psd" });
     }
@@ -581,6 +584,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             let (doc, warnings) = super::metafile::import_pict(bytes)?;
             (doc, warnings, false)
         }
+        "cgm" => {
+            let (doc, warnings) = super::metafile::import_cgm(bytes)?;
+            (doc, warnings, false)
+        }
         "hpgl" => {
             let i = vectorcraft_cad::hpgl::import(bytes).map_err(err)?;
             (i.document, i.warnings, false)
@@ -808,6 +815,14 @@ pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, 
     read_for_open_asking(name, bytes, path, p, update_links, low_res_proxy_eps, false)
 }
 
+/// A text, RTF or Word file as a new document of its text, decoded with the `text` options of
+/// `document.open`'s params `p` ([`crate::cmd::place::text_document`]); any other file as
+/// [`load_with`] reads it with `opts`.
+fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Result<Loaded> {
+    let Some((doc, format, warnings)) = crate::cmd::place::text_document(name, bytes, p)? else { return load_with(name, bytes, opts) };
+    Ok(Loaded { doc, format, warnings, restored: false, converted: false, preview_only: false, editing_data: false, native_pdf_compatible: None })
+}
+
 /// [`read_for_open`]; with `ask` (the desktop app's File › Open), a document whose profile
 /// question ([`ReadFile::question`]) Edit › Color Settings asks, and that `p` gives no
 /// `profileChoice` for, stops after it is decoded: the app asks, and [`ReadFile::answer`] (or
@@ -830,7 +845,7 @@ pub fn read_for_open_asking(
             Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.
-            None => (load_with(name, bytes, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
+            None => (text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
         }
     };
     let mut file = ReadFile {
@@ -920,6 +935,9 @@ impl ReadFile {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
         self.links = crate::cmd::links::resolve(&mut self.loaded.doc, base, update_links, low_res_proxy_eps);
+        if matches!(self.loaded.format.id, "dxf" | "dwg") {
+            self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
+        }
         for note in Session::refresh_text_bounds(&mut self.loaded.doc) {
             if !self.loaded.warnings.contains(&note) {
                 self.loaded.warnings.push(note);

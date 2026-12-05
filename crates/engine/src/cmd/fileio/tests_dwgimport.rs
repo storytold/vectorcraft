@@ -1,7 +1,7 @@
 //! DWG through the commands: `document.open`, `document.dxfInfo` and File → Place read a DWG
-//! drawing as the DXF it converts to, with the DXF options; DWG is in the format table as read
-//! only, and exporting one says to write DXF. craft-dwg reads and writes DWG everywhere but wasm32
-//! and FreeBSD on aarch64.
+//! drawing as the DXF it converts to, with the DXF options; `document.export` writes the DXF
+//! writer's drawing as a DWG of version 2000 or later. craft-dwg reads and writes DWG everywhere but
+//! wasm32 and FreeBSD on aarch64.
 #![cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 
 use serde_json::{Value, json};
@@ -102,9 +102,70 @@ fn a_dwg_opened_is_never_written_back_as_dwg() {
     s.execute("document.open", &json!({"path": path.to_string_lossy()})).unwrap();
     let e = s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap_err().to_string();
     assert!(e.contains("not DWG"), "{e}");
-    let e = s.execute("document.export", &json!({"format": "dwg"})).unwrap_err().to_string();
-    assert!(e.contains("export DXF instead"), "{e}");
     assert_eq!(std::fs::read(&path).unwrap(), dwg, "the drawing is unchanged");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bytes of the one file `document.export` handed back.
+fn exported(r: &Value) -> Vec<u8> {
+    vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn document_export_writes_a_dwg_that_opens_as_the_drawing_its_dxf_holds() {
+    vectorcraft_cad::dwg::allow_in_process();
+    let mut s = Session::new();
+    open(&mut s, "plan.dxf", &plan(), json!({})).unwrap();
+    let dxf = exported(&s.execute("document.export", &json!({"format": "dxf", "version": "2000"})).unwrap());
+    let r = s.execute("document.export", &json!({"format": "dwg", "version": "2000"})).unwrap();
+    let dwg = exported(&r);
+    assert_eq!(craft_dwg::version(&dwg).as_deref(), Some("AC1015"));
+    assert!(r["warnings"].as_array().is_none_or(|w| w.iter().all(|w| !w.as_str().unwrap_or("").starts_with("DWG:"))), "{r}");
+    open(&mut s, "again.dxf", &dxf, json!({})).unwrap();
+    let (want_layers, want_leaves) = (layer_names(&s), leaves(&s).len());
+    open(&mut s, "again.dwg", &dwg, json!({})).unwrap();
+    assert_eq!(layer_names(&s), want_layers);
+    assert_eq!(leaves(&s).len(), want_leaves);
+    // The default version is 2018, and `.dwg` in the path picks the format.
+    let dir = std::env::temp_dir().join(format!("vc-dwg-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("out.dwg");
+    let r = s.execute("document.export", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(r["format"], "dwg");
+    assert_eq!(craft_dwg::version(&std::fs::read(&path).unwrap()).as_deref(), Some("AC1032"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A canceled export stops before converting any drawing to DWG.
+#[test]
+fn a_canceled_dwg_export_converts_no_drawing() {
+    vectorcraft_cad::dwg::allow_in_process();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let token = crate::cancel::CancelToken::new();
+    token.cancel();
+    let r = crate::cancel::scope(&token, None, || super::dxf::encode(doc, &json!({}), Some(true), true));
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{:?}", r.map(|e| e.files.len()));
+}
+
+#[test]
+fn a_dwg_version_before_2000_is_refused_and_nothing_is_written() {
+    vectorcraft_cad::dwg::allow_in_process();
+    let mut s = Session::new();
+    open(&mut s, "plan.dxf", &plan(), json!({})).unwrap();
+    let dir = std::env::temp_dir().join(format!("vc-dwg-r14-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("old.dwg");
+    for version in ["R12", "R13", "R14"] {
+        let e = s.execute("document.export", &json!({"path": path.to_string_lossy(), "version": version})).unwrap_err().to_string();
+        assert!(e.contains(&format!("DWG version `{version}`")) && e.contains("2000") && e.contains("2018"), "{e}");
+    }
+    assert!(!path.exists());
+    // The same versions are DXF versions.
+    let r = s.execute("document.export", &json!({"format": "dxf", "version": "R14"})).unwrap();
+    assert!(String::from_utf8_lossy(&exported(&r)).contains("AC1014"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -129,15 +190,17 @@ fn dxf_info_and_place_read_a_dwg() {
 }
 
 #[test]
-fn dwg_is_read_only_and_detected_by_content() {
+fn dwg_is_read_and_written_and_detected_by_content() {
     let f = format("dwg").unwrap();
-    assert!(f.read && !f.write);
+    assert!(f.read && f.write);
+    let version = f.options.iter().find(|o| o.name == "version").unwrap();
+    assert!(!version.description.contains("R14") && version.description.contains("2000"), "{}", version.description);
     assert!(OPEN_EXTS.contains(&"dwg") && PLACE_EXTS.contains(&"dwg") && UNASSOCIATED_EXTS.contains(&"dwg"));
     assert_eq!(detect("drawing.bin", &plan_dwg()).map(|f| f.id), Some("dwg"), "the content tells");
     let mut s = Session::new();
     let r = s.execute("document.formats", &json!({})).unwrap();
     assert!(r["readable"].as_array().unwrap().contains(&json!("dwg")));
-    assert!(!r["writable"].as_array().unwrap().contains(&json!("dwg")));
+    assert!(r["writable"].as_array().unwrap().contains(&json!("dwg")));
     assert!(r["unsupported"].as_array().unwrap().iter().all(|u| u["id"] != "dwg"));
 }
 
@@ -204,5 +267,9 @@ fn dwt_and_dws_are_read_only_and_exporting_them_says_to_write_dxf() {
         s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
         let e = s.execute("document.export", &json!({"format": ext})).unwrap_err().to_string();
         assert!(e.contains("export DXF instead"), "{ext}: {e}");
+        let path = std::env::temp_dir().join(format!("vc-dwg-alias-{}.{ext}", std::process::id()));
+        let e = s.execute("document.export", &json!({"format": "dwg", "path": path.to_string_lossy()})).unwrap_err().to_string();
+        assert!(e.contains("export DXF instead"), "format dwg to a .{ext} path: {e}");
+        assert!(!path.exists(), "nothing is written to {}", path.display());
     }
 }

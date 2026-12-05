@@ -608,12 +608,20 @@ impl Transaction {
                 for st in &mut s.docs {
                     // Past the newest revision the document reached, so the restored one redraws. A
                     // document the transaction left as it was keeps its revision, so a run made
-                    // away from the session on it still applies.
+                    // away from the session on it still applies. Putting back an older snapshot, or
+                    // reopening a document the calls closed, counts as a rollback: an object the calls
+                    // made can lose its node ID to a new one. The count never goes below the highest
+                    // one the document reached.
                     let reached: Vec<_> = open.iter().filter(|d| d.uid == st.uid).collect();
                     let unchanged = !reached.is_empty() && reached.iter().all(|d| d.revision == st.revision && d.selection == st.selection);
                     if !unchanged {
                         let newest = reached.iter().map(|d| d.revision).max().unwrap_or(st.revision);
                         st.revision = newest.max(st.revision).saturating_add(1);
+                    }
+                    let rollbacks = reached.iter().map(|d| d.rollbacks).max().unwrap_or(st.rollbacks);
+                    st.rollbacks = rollbacks.max(st.rollbacks);
+                    if reached.is_empty() || reached.iter().any(|d| !Arc::ptr_eq(&d.doc, &st.doc)) {
+                        st.rollbacks = st.rollbacks.saturating_add(1);
                     }
                     crate::deselect_hidden(&s.menu, &st.doc, &mut st.selection);
                 }

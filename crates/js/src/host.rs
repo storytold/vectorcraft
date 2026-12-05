@@ -563,6 +563,7 @@ impl Interp {
 
     pub(crate) fn sync_host_files(&mut self) -> JsResult<()> {
         let mut updates = Vec::new();
+        let mut untracked = Vec::new();
         for id in self.host_file_objects.clone() {
             self.use_fuel()?;
             let Some(object) = self.heap.object(id) else { continue };
@@ -570,12 +571,21 @@ impl Interp {
             let class = h.class;
             for (name, file, previous) in &h.files {
                 let Some(file_id) = file.as_object() else { continue };
-                if crate::file_classes::file_path(self, file_id)?.as_ref() != Some(previous)
-                    && let Some((get, set)) = self.file_accessors(class, name)
-                {
-                    updates.push((id, name.clone(), file.clone(), previous.clone(), get, set));
+                match crate::file_classes::file_path(self, file_id)? {
+                    // An object that is no longer a File (its prototype changed) is not tracked
+                    // any more, and the host keeps the path it has.
+                    None => untracked.push((id, name.clone())),
+                    Some(path) if path != *previous => {
+                        if let Some((get, set)) = self.file_accessors(class, name) {
+                            updates.push((id, name.clone(), file.clone(), previous.clone(), get, set));
+                        }
+                    }
+                    Some(_) => {}
                 }
             }
+        }
+        for (id, name) in untracked {
+            self.keep_host_file(id, name, Value::Undefined)?;
         }
         for (id, name, file, previous, get, set) in updates {
             self.use_fuel()?;

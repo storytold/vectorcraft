@@ -227,8 +227,10 @@ context. It replaces the context's font definitions, so an embedder's own faces 
 - `cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts` checks the
   configuration without them, and `cargo test -p vectorcraft-ui-egui --no-default-features --test
   install_fonts` that the fonts `embed::install` sets up bind the proportional, monospace and
-  semibold families, so an effect dialog draws; the same step lints `vectorcraft-ui-egui` without
-  its default features.
+  semibold families, so an effect dialog draws. `cargo xtask ci` runs these two tests in its
+  `no-bundled-fonts-tests` step, and its `no-bundled-fonts` step also lints `vectorcraft-ui-egui`
+  without its default features. In CI the gate's `build` job runs the tests (`cargo xtask ci
+  after-archive`) and the `lint` leg runs the rest (`cargo xtask ci checks`).
 
 ### Arabic fonts and the web build
 
@@ -296,8 +298,12 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   once the menus and `tl!` literals are translated; the untranslated report then lists what the catalog lacks
   (`VECTORCRAFT_I18N_DUMP=strings.txt cargo test -p vectorcraft-ui-egui dump_source_strings -- --ignored` lists every
   English string).
-- A missing translation never fails a test or a build: the interface shows the English text until a translator
-  adds the row. `cargo xtask i18n-report` prints, per language, the strings its catalog lacks (menu strings,
+- A missing translation shows the English text until a translator adds the row, and fails no build. A few tests
+  do fail on a missing row: every catalog with `complete_menus` needs the `UI_STRINGS` rows
+  (`strings_the_ui_shows_are_in_every_complete_catalog`) and the save panel's file types
+  (`save_panel_file_types_are_in_complete_catalogs`), and every language in `COMPLETE_MESSAGES` needs the
+  cutting-banner and recovery messages (`banner_and_recovery_messages_are_translated_in_every_complete_catalog`)
+  and the script warning question (`script_warning_off_question_is_translated`). `cargo xtask i18n-report` prints, per language, the strings its catalog lacks (menu strings,
   `tl!` literals, undo step names, menu labels, render-site labels, status and error messages, PostScript
   error meanings, default swatch names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
@@ -319,7 +325,7 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   ``[{j}] `{_1}`: {why}``, so its reason is translated while a JSON array stays as it is. A literal brace in a
   row is written `{{` or `}}`, in the English and in the translation: a message made with `format!` keeps the
   doubled braces of its format string, and a plain string literal has each of its braces doubled, so the row for
-  `"expected {\"objects\": [...]}"` is `expected {{"objects": [...]}}`. Czech, German, Greek, Spanish, French, Georgian, Hindi, Hungarian, Italian, Japanese, Korean, Polish, Brazilian Portuguese, Russian, Simplified Chinese, Traditional Chinese, Swedish, Ukrainian, Vietnamese, Finnish, Turkish, Catalan, Dutch, Danish, Indonesian and Bulgarian
+  `"expected {\"objects\": [...]}"` is `expected {{"objects": [...]}}`. Czech, German, Greek, Spanish, French, Georgian, Hindi, Hungarian, Italian, Japanese, Korean, Polish, Brazilian Portuguese, Russian, Simplified Chinese, Traditional Chinese, Swedish, Ukrainian, Vietnamese, Finnish, Turkish, Catalan, Dutch, Danish, Indonesian, Bulgarian and Gujarati
   translate status and error messages (`COMPLETE_MESSAGES` in `i18n::tests`); the untranslated report lists the
   message literals the scan finds, and the phrases a parameter schema's error builds at run time
   (`SCHEMA_PHRASES`), that one of them has no row for. The scan covers the crates in `MESSAGE_CRATES`, the

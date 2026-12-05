@@ -283,20 +283,6 @@ pub(crate) const SCRIPT_OPEN_MAX_BYTES: usize = vectorcraft_plugins::import::MAX
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SCRIPT_OPEN_TOO_LARGE: &str = "file exceeds 128 MiB";
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-thread_local! {
-    /// The paths [`read_file`] has read on this thread, in order.
-    pub(crate) static FILES_READ: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn regular_write_target(path: &str) -> Result<()> {
-    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
-        return Err(EngineError::Other(format!("{path}: not a file")));
-    }
-    Ok(())
-}
-
 thread_local! {
     static READ_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -312,6 +298,12 @@ pub(crate) fn with_read_limit<T>(max: usize, f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(READ_LIMIT.with(|limit| limit.replace(Some(limit.get().map_or(max, |outer| outer.min(max))))));
     f()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// The paths [`read_file`] has read on this thread, in order.
+    pub(crate) static FILES_READ: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
