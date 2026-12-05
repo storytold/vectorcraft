@@ -124,6 +124,10 @@ pub(super) use colors::of_color as color_data;
 pub(crate) use paths::index_builds;
 #[cfg(test)]
 pub(crate) use paths::{PATH_LIST_BUILDS, POINT_LOOKS, REMOVE_ALL_VISITS};
+#[cfg(test)]
+pub(crate) use print::postscript_name;
+#[cfg(test)]
+pub(crate) use save_open::with_extension;
 
 pub(super) use resources::{Kind as ResourceKind, gone as resources_gone, held as holds_resources};
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};

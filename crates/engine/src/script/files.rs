@@ -108,6 +108,9 @@ pub const MAX_MASK_STEPS: usize = 1 << 24;
 
 pub(crate) const ACCESS_DENIED: &str = "Script file access denied";
 pub(crate) const TOO_LARGE: &str = "Script file exceeds 8 MiB";
+/// The largest document `app.open` reads, checked before the file is read.
+pub(crate) const MAX_OPEN_BYTES: u64 = 256 << 20;
+pub(crate) const OPEN_TOO_LARGE: &str = "Script document exceeds 256 MiB";
 pub(crate) const NOT_OPEN: &str = "Script file is not open";
 pub(crate) const UNDECODABLE: &str = "Script file cannot be decoded";
 pub(crate) const NOT_REGULAR: &str = "Script file is not a regular file";
@@ -750,7 +753,7 @@ impl Disk {
             Err(ScriptRead::Refused | ScriptRead::TooLarge) => return Err(ACCESS_DENIED),
             Err(ScriptRead::Failed(_)) => return Err(READ_FAILED),
         };
-        if !real.is_file() {
+        if !std::fs::metadata(&real).map_err(|_| READ_FAILED)?.is_file() {
             return Err(NOT_REGULAR);
         }
         Ok(real)
