@@ -31,6 +31,10 @@ impl<'a> Device<'a> for Builder<'_> {
         }
     }
 
+    fn set_overprint(&mut self, fill: bool, _stroke: bool, mode: u8) {
+        self.fill_overprint = (fill, mode);
+    }
+
     fn draw_path(&mut self, path: &BezPath, transform: Affine, paint: &craft::pdf::interpret::Paint<'a>, draw_mode: &PathDrawMode) {
         self.flush_glyphs();
         self.flush_type3();
