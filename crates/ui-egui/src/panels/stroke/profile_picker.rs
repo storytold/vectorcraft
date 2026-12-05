@@ -1,0 +1,672 @@
+//! The Variable Width Profile dropdown (`ProfileSelect`): a combo box whose popup shows the width
+//! profile list with drag/keyboard reordering (keeping Uniform pinned first), built-in labels and
+//! captionless user-added thumbnails, right-click row actions, and a footer bar with Add to
+//! Profiles…, Delete Profile, and Reset Profiles.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use craft::behavior::overlay::MinWidth;
+use craft::behavior::{
+    CancelReason, ColumnKey, ColumnWidth, DisplayOrder, EditEvent, GesturePhase, HitLevel, HitPriority, IconId, ItemSource, Metrics, NavMove,
+    PartKey, Proposal, Selection, Sense, TypeAhead,
+};
+use craft::ui::contract::overlay::OverlayFit;
+use craft::ui::contract::{
+    Access, ActivateOn, Bind, BindMut, CollectionEvent, ColumnSpec, Common, Component, Cx, Edit as _, EditResponse, Focus as _, HoverLead, Input,
+    LeadOnOpen, LeadSource, ListDrag, MeasureCx, Outcome, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Popup, PopupHandle,
+    Props, ReorderRule, Role, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _, request_rename,
+};
+use craft::ui::layout_components::Stack;
+use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize};
+use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::pickers::{SelectFace, toggle_on_key};
+use craft::ui::primitives::ContentPainterCx;
+use craft::ui::runtime::env::Label;
+use craft::ui::runtime::focus::KeyUse;
+use craft::ui::runtime::memory::Remember as _;
+use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::sections::{FooterAction, FooterBar};
+use craft::ui::style::{ComponentStyle, StyleCx};
+use egui::{Rect, Response, Vec2};
+
+const UNIFORM_ID: &str = "uniform";
+const SEPARATOR_KEY: &str = "__profile_separator__";
+const PROFILE_COL: ColumnKey = ColumnKey::new("profile");
+const DROPDOWN_MIN_WIDTH: f32 = 132.0;
+const CLOSED_MAX_WIDTH: f32 = 145.0;
+const PAGE_ROWS: isize = 12;
+const FACE: PartKey = PartKey::new("face");
+const POPUP: &str = "list";
+const LIST_SALT: &str = "items";
+
+/// One silhouette sample `(t, left_offset, right_offset)` returned by `stroke::silhouette`.
+pub(super) type ProfileSample = (f64, f64, f64);
+
+fn profile_thumb_aspect() -> ThumbAspect {
+    ThumbAspect::new(14, 5)
+}
+
+#[derive(Clone, Debug, PartialEq, ComponentStyle)]
+struct ProfileGraphicStyle {
+    #[style(metrics)]
+    metrics: Metrics,
+}
+
+/// Passive width-profile graphic for captionless user-added rows (`Sense::empty()` lets clicks and
+/// reorder drags go straight through to the list row).
+#[derive(Component, Props)]
+#[component(content_painter, sample = ProfileGraphic::sample)]
+struct ProfileGraphic {
+    #[common]
+    common: Common,
+    points: Option<Vec<ProfileSample>>,
+    paint: ProfilePaint,
+    size: Vec2,
+}
+
+impl ProfileGraphic {
+    fn new(paint: ProfilePaint, points: Option<Vec<ProfileSample>>, size: Vec2) -> Self {
+        Self { common: Common::new(), points, paint, size }
+    }
+
+    fn sample() -> Self {
+        Self::new(|_, _, _| {}, None, Vec2::new(80.0, 20.0))
+    }
+}
+
+impl Component for ProfileGraphic {
+    const ROLE: Role = Role::None;
+    const PARTS: bool = false;
+    const STOPS: bool = false;
+    const OVERLAYS: bool = false;
+    type Style = ProfileGraphicStyle;
+    type Output = Response;
+
+    fn style(_: &StyleCx<'_>, _: ProfileGraphicStyleKey) -> ProfileGraphicStyle {
+        ProfileGraphicStyle { metrics: Metrics::new() }
+    }
+
+    fn sense(&self) -> Sense {
+        Sense::empty()
+    }
+
+    fn measure(&mut self, _: &MeasureCx<'_, Self>) -> Vec2 {
+        self.size
+    }
+
+    fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
+        let painter = ui.content_painter(cx);
+        (self.paint)(&painter, cx.rect.shrink2(Vec2::new(0.0, 2.0)), self.points.as_deref());
+    }
+
+    fn finish(self, cx: Cx<'_, Self>) -> Response {
+        cx.response.clone()
+    }
+}
+
+/// One entry in the Variable Width Profile dropdown.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ProfileOption {
+    /// Engine preset id (`"uniform"`, `"lens"`, …) or saved profile name.
+    pub id: String,
+    /// Display label shown in the closed face, and in the dropdown row for built-in profiles.
+    pub label: String,
+    /// Profile silhouette samples (`None` for Uniform).
+    pub points: Option<Vec<ProfileSample>>,
+    /// Built-in profiles keep their text captions in the dropdown and cannot be renamed.
+    pub built_in: bool,
+}
+
+/// Enable state for the management controls inside the dropdown footer and row menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ProfileActions {
+    pub can_add: bool,
+    pub can_delete: bool,
+    pub can_reset: bool,
+    pub can_reorder: bool,
+}
+
+/// A management action requested by the dropdown footer, row menu, drag-reorder, or inline rename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProfileAction {
+    Add,
+    Delete(Option<String>),
+    Reset,
+    Move { name: String, to: usize },
+    Rename { name: String, to: String },
+}
+
+/// Output of [`ProfileSelect`]: the underlying profile pick/preview edit and any management action.
+#[derive(Debug)]
+pub(super) struct ProfileSelectOutput {
+    pub edit: EditResponse<String>,
+    pub action: Option<ProfileAction>,
+}
+
+impl Outcome for ProfileSelectOutput {
+    type Value = String;
+
+    fn response(&self) -> &Response {
+        &self.edit.response
+    }
+}
+
+/// Paint callback shared between the closed face and list rows.
+pub(super) type ProfilePaint = fn(&ContentPainterCx, Rect, Option<&[ProfileSample]>);
+
+#[derive(Clone, Debug, PartialEq, ComponentStyle)]
+pub(super) struct ProfileSelectStyle {
+    #[style(metrics)]
+    metrics: Metrics,
+}
+
+#[derive(Clone, Default)]
+struct PickerMemory {
+    /// Target key of an open per-row context menu.
+    menu: Option<String>,
+    /// Pre-typed query buffered on focus while closed.
+    type_ahead: TypeAhead,
+    /// Pending lead override when opening from closed type-ahead.
+    reveal_on_open: Option<String>,
+    /// Whether a preview proposal was issued during this open popup session.
+    previewed: bool,
+}
+
+/// Custom dropdown for stroke width profiles with Illustrator-style management footer and reordering.
+#[derive(Component, Props)]
+#[component(overlay, sample = ProfileSelect::sample)]
+pub(super) struct ProfileSelect {
+    #[common]
+    common: Common,
+    value: Bind<'static, String>,
+    entries: Vec<ProfileOption>,
+    unlisted_label: Option<String>,
+    unlisted_points: Option<Vec<ProfileSample>>,
+    paint: ProfilePaint,
+    actions: ProfileActions,
+    action: Option<ProfileAction>,
+}
+
+impl ProfileSelect {
+    pub(super) fn new(
+        label: impl Into<craft::ui::runtime::env::Label>,
+        value: Bind<'static, String>,
+        entries: Vec<ProfileOption>,
+        paint: ProfilePaint,
+        actions: ProfileActions,
+    ) -> Self {
+        Self { common: Common::new(), value, entries, unlisted_label: None, unlisted_points: None, paint, actions, action: None }.label(label)
+    }
+
+    pub(super) fn unlisted(mut self, label: String, points: Option<Vec<ProfileSample>>) -> Self {
+        self.unlisted_label = Some(label);
+        self.unlisted_points = points;
+        self
+    }
+
+    fn sample() -> Self {
+        Self::new(
+            "Profile",
+            Bind::given("uniform".to_owned()),
+            vec![ProfileOption { id: "uniform".to_owned(), label: "Uniform".to_owned(), points: None, built_in: true }],
+            |_, _, _| {},
+            ProfileActions::default(),
+        )
+    }
+
+    fn option(&self, id: &str) -> Option<&ProfileOption> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    fn display_for(&self, current: Option<&String>) -> (String, Option<Vec<ProfileSample>>, bool) {
+        let Some(id) = current else {
+            return (tl!("Mixed").to_owned(), None, true);
+        };
+        if let Some(opt) = self.option(id) {
+            return (opt.label.clone(), opt.points.clone(), false);
+        }
+        if let Some(label) = &self.unlisted_label {
+            return (label.clone(), self.unlisted_points.clone(), false);
+        }
+        (tl!("Mixed").to_owned(), None, true)
+    }
+
+    fn face(&self, current: Option<&String>) -> SelectFace<'static> {
+        let (text, points, placeholder) = self.display_for(current);
+        let paint = self.paint;
+        let face = SelectFace::new(text).fit(true).thumb(profile_thumb_aspect(), move |cx, rect| paint(cx, rect, points.as_deref()));
+        if placeholder { face.placeholder() } else { face }
+    }
+
+    fn has_separator(&self) -> bool {
+        self.entries.len() > 1
+    }
+
+    fn step_entry(&self, current: Option<&String>, steps: isize) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let cur = current.and_then(|id| self.entries.iter().position(|e| &e.id == id));
+        let next = match cur {
+            Some(at) => (at as isize + steps).clamp(0, (self.entries.len() - 1) as isize) as usize,
+            None if steps >= 0 => 0,
+            None => self.entries.len() - 1,
+        };
+        self.entries.get(next).map(|e| e.id.clone())
+    }
+
+    fn nav_target(&self, current: Option<&String>, mv: NavMove) -> Option<String> {
+        match mv {
+            NavMove::Up | NavMove::Back => self.step_entry(current, -1),
+            NavMove::Down | NavMove::Forward => self.step_entry(current, 1),
+            NavMove::Start => self.entries.first().map(|e| e.id.clone()),
+            NavMove::End => self.entries.last().map(|e| e.id.clone()),
+            NavMove::PageUp => self.step_entry(current, -PAGE_ROWS),
+            NavMove::PageDown => self.step_entry(current, PAGE_ROWS),
+            _ => None,
+        }
+    }
+}
+
+struct ProfileRows<'a> {
+    entries: &'a [ProfileOption],
+    separator: bool,
+}
+
+impl<'a> ProfileRows<'a> {
+    fn entry_at(&self, at: usize) -> Option<&'a ProfileOption> {
+        if at == 0 {
+            return self.entries.first();
+        }
+        if self.separator { if at == 1 { None } else { self.entries.get(at - 1) } } else { self.entries.get(at) }
+    }
+}
+
+impl DisplayOrder<String> for ProfileRows<'_> {
+    fn len(&self) -> usize {
+        self.entries.len() + usize::from(self.separator)
+    }
+
+    fn key(&self, at: usize) -> String {
+        self.entry_at(at).map_or_else(|| SEPARATOR_KEY.to_owned(), |e| e.id.clone())
+    }
+
+    fn is_section(&self, at: usize) -> bool {
+        self.separator && at == 1
+    }
+
+    fn enabled(&self, at: usize) -> bool {
+        !(self.separator && at == 1)
+    }
+
+    fn text(&self, at: usize) -> Option<Cow<'_, str>> {
+        self.entry_at(at).map(|e| Cow::Borrowed(e.label.as_str()))
+    }
+}
+
+impl ItemSource<String> for ProfileRows<'_> {}
+
+impl Component for ProfileSelect {
+    const ROLE: Role = Role::COMBO_BOX;
+    const INPUT: Input = Input::Pointer;
+    const KEYS: KeyUse = KeyUse::of(Input::Pointer).with_moves().with_type_ahead();
+    type Style = ProfileSelectStyle;
+    type Output = ProfileSelectOutput;
+
+    fn style(_: &StyleCx<'_>, _: ProfileSelectStyleKey) -> ProfileSelectStyle {
+        ProfileSelectStyle { metrics: Metrics::new() }
+    }
+
+    fn sense(&self) -> Sense {
+        Sense::CLICK | Sense::FOCUS | Sense::TAKE_FOCUS | Sense::WHEEL
+    }
+
+    fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
+        let mut size = cx.face(self.face(cx.value()));
+        let paint = self.paint;
+        let aspect = profile_thumb_aspect();
+        for entry in self.entries.iter().filter(|e| e.built_in) {
+            let points = entry.points.clone();
+            let mut face = SelectFace::new(entry.label.clone()).fit(true).thumb(aspect, move |painter, rect| paint(painter, rect, points.as_deref()));
+            let measured = cx.child("option", &mut face, Proposal::Ideal);
+            size.x = size.x.max(measured.x);
+            size.y = size.y.max(measured.y);
+        }
+        Vec2::new(size.x.clamp(DROPDOWN_MIN_WIDTH, CLOSED_MAX_WIDTH), size.y)
+    }
+
+    fn parts(&mut self, rect: Rect, cx: &mut PartsCx<'_, Self>) {
+        cx.part(FACE, rect)
+            .sense(Sense::CLICK | Sense::HOVER | Sense::TAKE_FOCUS)
+            .priority(HitPriority::new(HitLevel::Body, 0))
+            .pointer_only("Enter, Space and Alt+Down open the list")
+            .toggles(POPUP);
+    }
+
+    fn bind(&mut self) -> Option<BindMut<'_, String>> {
+        Some(self.value.reborrow())
+    }
+
+    fn update(&mut self, cx: &mut Cx<'_, Self>) {
+        let popup = cx.popup(POPUP);
+        toggle_on_key(cx, popup);
+        if popup.is_open(cx) {
+            return;
+        }
+        if let Some(wheel) = cx.take_wheel() {
+            let notch = if wheel.lines.y != 0.0 {
+                wheel.lines.y.trunc() as isize
+            } else if wheel.scroll.y != 0.0 {
+                wheel.scroll.y.signum() as isize
+            } else {
+                0
+            };
+            if notch != 0
+                && let Some(target) = self.step_entry(cx.value().cloned().as_ref(), -notch)
+            {
+                cx.propose(target);
+                cx.commit();
+            }
+        }
+        if !cx.is_focused() {
+            return;
+        }
+        if let Some((mv, _)) = cx.intents().take_move()
+            && let Some(target) = self.nav_target(cx.value().cloned().as_ref(), mv)
+        {
+            cx.propose(target);
+            cx.commit();
+        }
+        if let Some(typed) = cx.intents().take_text() {
+            let folder = cx.env.folder();
+            let now = cx.ctx.input(|i| i.time);
+            let cur_idx = cx.value().and_then(|id| self.entries.iter().position(|e| &e.id == id));
+            let matched = {
+                let mem = cx.memory::<PickerMemory>();
+                let mut prefix = String::new();
+                for ch in typed.chars() {
+                    prefix = mem.type_ahead.push(ch, now).to_owned();
+                }
+                TypeAhead::pick(&prefix, cur_idx, self.entries.len(), |at| Cow::Borrowed(self.entries[at].label.as_str()), |text| folder.key(text))
+            };
+            if let Some(at) = matched {
+                let id = self.entries[at].id.clone();
+                let mem = cx.memory::<PickerMemory>();
+                mem.reveal_on_open = Some(id.clone());
+                mem.previewed = true;
+                cx.propose(id);
+                popup.open(cx);
+            }
+        }
+    }
+
+    fn overlay(&mut self, ui: &mut OverlayUi<'_>, cx: &mut Cx<'_, Self>) {
+        let popup = cx.popup(POPUP);
+        let list_id = cx.id.with(LIST_SALT);
+        let mut overlay = Overlay::dropdown()
+            .fit(OverlayFit::Content)
+            .min_width(MinWidth::None)
+            .min_size(Vec2::new(DROPDOWN_MIN_WIDTH, 0.0))
+            .body_scroll(false)
+            .list(list_id);
+        overlay.dismiss.on_activate = false;
+
+        let fresh = Popup::opening(popup, cx);
+        if fresh {
+            let mem = cx.memory::<PickerMemory>();
+            mem.menu = None;
+            if mem.reveal_on_open.is_none() {
+                mem.previewed = false;
+            }
+        }
+
+        let current = cx.value().cloned().filter(|id| !id.is_empty());
+        let reveal = cx.memory::<PickerMemory>().reveal_on_open.take().or_else(|| fresh.then(|| current.clone()).flatten());
+        let selection = current.as_ref().map_or_else(Selection::default, |id| Selection::single(id.clone()));
+        let saved: HashSet<String> = self.entries.iter().filter(|e| !e.built_in).map(|e| e.id.clone()).collect();
+        let can_reorder = self.actions.can_reorder && self.has_separator();
+        let view = PopupView { list_id, selection: &selection, reveal: reveal.as_deref(), saved: &saved, can_reorder };
+
+        let body_out = ui.show(popup, overlay, |ui, _| show_popup_body(ui, cx, self, view));
+
+        if let Some((events, footer_action, menu_action)) = body_out {
+            self.handle_list_events(cx, popup, &events);
+            if let Some(act) = footer_action.or(menu_action) {
+                if matches!(act, ProfileAction::Reset) {
+                    popup.close(cx);
+                }
+                self.action = Some(act);
+            }
+        }
+
+        if let Some(reason) = ui.closing(popup) {
+            let mem = cx.memory::<PickerMemory>();
+            mem.menu = None;
+            if std::mem::take(&mut mem.previewed) {
+                let cancel = if reason == CloseReason::Escape { CancelReason::Escape } else { CancelReason::Dismissed };
+                cx.cancel(cancel);
+            }
+        }
+    }
+
+    fn access(&self, access: &mut Access, cx: &Cx<'_, Self>) {
+        let (text, _, _) = self.display_for(cx.value());
+        access.value(text);
+    }
+
+    fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
+        ui.face(FACE, self.face(cx.value()));
+    }
+
+    fn finish(mut self, cx: Cx<'_, Self>) -> ProfileSelectOutput {
+        ProfileSelectOutput { edit: cx.edit_response(), action: self.action.take() }
+    }
+}
+
+impl ProfileSelect {
+    fn handle_list_events(&mut self, cx: &mut Cx<'_, Self>, popup: PopupHandle, events: &[CollectionEvent<String, RowEvent>]) {
+        for event in events {
+            match event {
+                CollectionEvent::LeadMoved { key, by: LeadSource::Keys } if key != SEPARATOR_KEY => {
+                    cx.memory::<PickerMemory>().previewed = true;
+                    cx.propose(key.clone());
+                }
+                CollectionEvent::Activate(key) | CollectionEvent::Item(key, RowEvent::ThumbClicked { .. }) if key != SEPARATOR_KEY => {
+                    cx.propose(key.clone());
+                    cx.commit();
+                    cx.memory::<PickerMemory>().previewed = false;
+                    popup.close(cx);
+                }
+                CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) => {
+                    if after.key != UNIFORM_ID && after.key != SEPARATOR_KEY {
+                        self.action = Some(ProfileAction::Move { name: after.key.clone(), to: after.to.saturating_sub(2) });
+                    }
+                }
+                CollectionEvent::Rename(edit) => {
+                    let ended = matches!(edit.phase(), Some(GesturePhase::Commit) | None);
+                    if let Some(rename) = edit.value().filter(|_| ended) {
+                        let trimmed = rename.name.trim();
+                        if !trimmed.is_empty() && trimmed != rename.key {
+                            self.action = Some(ProfileAction::Rename { name: rename.key.clone(), to: trimmed.to_owned() });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PopupView<'a> {
+    list_id: egui::Id,
+    selection: &'a Selection<String>,
+    reveal: Option<&'a str>,
+    saved: &'a HashSet<String>,
+    can_reorder: bool,
+}
+
+fn show_popup_body(
+    ui: &mut egui::Ui,
+    cx: &mut Cx<'_, ProfileSelect>,
+    picker: &ProfileSelect,
+    view: PopupView<'_>,
+) -> (Vec<CollectionEvent<String, RowEvent>>, Option<ProfileAction>, Option<ProfileAction>) {
+    let mut footer_action = None;
+    let mut events = Vec::new();
+    let mut list_resp = None;
+
+    let label = cx.label();
+    let rows = ProfileRows { entries: &picker.entries, separator: picker.has_separator() };
+    let paint = picker.paint;
+    let actions = picker.actions;
+    let builtin_aspect = profile_thumb_aspect();
+
+    Stack::new()
+        .fill_width()
+        .footer(|ui, _| {
+            footer_action = show_footer(ui, view.list_id, actions);
+        })
+        .show(ui, |ui, _| {
+            let saved_for_rename = view.saved.clone();
+            let mut list = List::<String>::options(label.clone())
+                .id(view.list_id)
+                .header(false)
+                .columns(vec![ColumnSpec::new(PROFILE_COL, Label::Empty, ColumnWidth::fill(1.0))])
+                .hover_lead(HoverLead::Lead)
+                .activate(ActivateOn::Click)
+                .lead_on_open(LeadOnOpen::First)
+                .selection(Bind::given(view.selection.clone()))
+                .can_rename(move |key: &String| saved_for_rename.contains(key));
+
+            if view.can_reorder {
+                list = list
+                    .can_drag(|key: &String| key != UNIFORM_ID && key != SEPARATOR_KEY)
+                    .reorder(ReorderRule::new())
+                    .accepts(|drag, _, insert| !drag.keys.iter().any(|k| k == UNIFORM_ID || k == SEPARATOR_KEY) && insert >= 2);
+            }
+            if let Some(key) = view.reveal {
+                list = list.reveal(key.to_owned());
+            }
+
+            let out = list.show_items(ui, &rows, &mut |key, icx| {
+                if key == SEPARATOR_KEY {
+                    return ListRow::separator();
+                }
+                let Some(entry) = picker.option(key) else {
+                    return ListRow::spacer();
+                };
+                let points = entry.points.clone();
+                if entry.built_in {
+                    ListRow::new(entry.label.clone()).option().cells(icx.cells()).thumb_aspect(
+                        ThumbSize::Small,
+                        builtin_aspect,
+                        move |painter, rect| paint(painter, rect, points.as_deref()),
+                    )
+                } else {
+                    ListRow::new("").accessible_name(entry.label.clone()).option().cells(icx.cells()).cell_field(
+                        PROFILE_COL,
+                        ProfileGraphic::new(paint, points, Vec2::new(80.0, 20.0)),
+                        |_| {},
+                    )
+                }
+            });
+            events = out.events;
+            list_resp = Some(out.response);
+        });
+
+    let list_response = list_resp.unwrap_or_else(|| ui.response().clone());
+    for event in &events {
+        if let CollectionEvent::ContextMenu(request) = event
+            && request.key != SEPARATOR_KEY
+        {
+            cx.memory::<PickerMemory>().menu = Some(request.key.clone());
+        }
+    }
+    let menu_action = show_row_menu(ui, cx, picker, view.list_id, &list_response, view.saved);
+    (events, footer_action, menu_action)
+}
+
+fn show_footer(ui: &mut egui::Ui, list_id: egui::Id, actions: ProfileActions) -> Option<ProfileAction> {
+    // End-edge placement lays out actions from the right edge inward, so index 0 (`Reset Profiles`)
+    // sits rightmost, with `Delete Profile` and `Add to Profiles` to its left.
+    let bar = FooterBar::actions([
+        FooterAction::new(IconId::new("rotate-ccw"), tl!("Reset Profiles")).enabled(actions.can_reset),
+        FooterAction::new(IconId::new("trash-2"), tl!("Delete Profile"))
+            .enabled(actions.can_delete)
+            .takes_drops_disabled(true)
+            .drop_hint(tl!("Delete Profile"))
+            .accepts_drops::<ListDrag<String>>(move |drag| drag.list == list_id && drag.keys.iter().any(|k| k != UNIFORM_ID && k != SEPARATOR_KEY)),
+        FooterAction::new(IconId::new("dc-new-item"), tl!("Add to Profiles")).enabled(actions.can_add),
+    ])
+    .show_footer(ui);
+
+    if let Some(drop) = &bar.dropped
+        && drop.index == 1
+        && let Some(key) = drop.payload::<ListDrag<String>>().and_then(|d| d.keys.iter().find(|k| *k != UNIFORM_ID && *k != SEPARATOR_KEY))
+    {
+        return Some(ProfileAction::Delete(Some(key.clone())));
+    }
+    match bar.picked {
+        Some(0) => Some(ProfileAction::Reset),
+        Some(1) => Some(ProfileAction::Delete(None)),
+        Some(2) => Some(ProfileAction::Add),
+        _ => None,
+    }
+}
+
+fn show_row_menu(
+    ui: &mut egui::Ui,
+    cx: &mut Cx<'_, ProfileSelect>,
+    picker: &ProfileSelect,
+    list_id: egui::Id,
+    anchor: &Response,
+    saved: &HashSet<String>,
+) -> Option<ProfileAction> {
+    let target = cx.memory::<PickerMemory>().menu.clone()?;
+    let Some(entry) = picker.option(&target) else {
+        cx.memory::<PickerMemory>().menu = None;
+        return None;
+    };
+    let title = entry.label.clone();
+    let is_uniform = target == UNIFORM_ID;
+    let is_saved = saved.contains(&target);
+    let pos = picker.entries.iter().position(|e| e.id == target).unwrap_or(0);
+    let last = picker.entries.len().saturating_sub(1);
+    let can_up = !is_uniform && picker.actions.can_reorder && pos > 1;
+    let can_down = !is_uniform && picker.actions.can_reorder && pos < last;
+
+    let mut action = None;
+    let mut start_rename = false;
+    let shown = Menu::context(title, anchor).show(ui, |ui, _| {
+        if is_uniform {
+            if MenuItem::new(tl!("Reset Profiles")).enabled(picker.actions.can_reset).show(ui).ran {
+                action = Some(ProfileAction::Reset);
+            }
+            return;
+        }
+        if MenuItem::new(tl!("Move Up")).enabled(can_up).show(ui).ran {
+            // `entries[1..]` holds reorderable items, so removing `target` at `pos - 1` and placing
+            // it one slot earlier targets `pos - 2`.
+            action = Some(ProfileAction::Move { name: target.clone(), to: pos.saturating_sub(2) });
+        }
+        if MenuItem::new(tl!("Move Down")).enabled(can_down).show(ui).ran {
+            // After removing `target` at `pos - 1`, placing it one slot later targets `pos`.
+            action = Some(ProfileAction::Move { name: target.clone(), to: pos });
+        }
+        if is_saved && MenuItem::new(tl!("Rename…")).show(ui).ran {
+            start_rename = true;
+        }
+        if MenuItem::new(tl!("Delete Profile")).show(ui).ran {
+            action = Some(ProfileAction::Delete(Some(target.clone())));
+        }
+    });
+    if start_rename {
+        request_rename(ui, list_id, &target);
+    }
+    if action.is_some() || start_rename || shown.closed.is_some() {
+        cx.memory::<PickerMemory>().menu = None;
+    }
+    action
+}

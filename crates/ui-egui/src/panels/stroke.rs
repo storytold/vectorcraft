@@ -5,6 +5,9 @@
 
 use std::sync::LazyLock;
 
+mod profile_picker;
+use profile_picker::{ProfileAction, ProfileActions, ProfileOption, ProfileSample, ProfileSelect};
+
 use craft::behavior::{ColumnWidth, EditEvent, GestureId, IconId, Mixed};
 use craft::draw::ui::stroke::{self as draw, StrokeEditor, StrokeField, StrokeSections};
 use craft::keymap::CommandRef;
@@ -887,50 +890,77 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         brush_keeps_size(app, shown.as_ref())
     };
     let mut entries = vec![];
-    // Each entry's id and silhouette, as `WidthProfile::points`.
-    let mut shapes: Vec<(String, Option<Vec<_>>)> = vec![];
     let mut picked = String::new();
-    let mut divide = true;
     for e in app.session.profile_entries().filter(|e| brushed != Some(true) || e.matches(None)) {
-        if !e.built_in && std::mem::take(&mut divide) {
-            entries.push(Entry::separator());
-        }
         if e.matches(cur) {
             picked = e.id.to_string();
         }
         // A saved profile's name is the user's.
-        entries.push(Entry::new(e.id.to_string(), super::label_or_name(e.label, e.built_in).to_string()));
-        shapes.push((e.id.to_string(), silhouette(e.points).map(<[_]>::to_vec)));
+        entries.push(ProfileOption {
+            id: e.id.to_string(),
+            label: super::label_or_name(e.label, e.built_in).to_string(),
+            points: silhouette(e.points).map(<[ProfileSample]>::to_vec),
+            built_in: e.built_in,
+        });
     }
     let brush_tip = tl!("The stroke's brush keeps its own size, so a width profile does not change it. Remove the brush to use a profile.");
     // While a brush keeps the size of a profiled stroke the select stays on, to its Uniform row, and still says why.
     let tip = TooltipSpec::new(if brushed == Some(true) { brush_tip } else { tl!("Variable Width Profile") }).disabled_text(brush_tip);
     // A profile no row shows (an unsaved one, or a listed one the brushed list leaves out) is drawn and named on the
-    // face under the empty id, without a row of its own.
+    // face without a row of its own.
     let unlisted = match cur {
         Some(profile) if picked.is_empty() => {
-            shapes.push((String::new(), silhouette(&profile.points).map(<[_]>::to_vec)));
-            Some(app.session.profile_entry(Some(profile)).map_or(tl!("Custom"), |e| super::label_or_name(e.label, e.built_in)).to_owned())
+            let label = app.session.profile_entry(Some(profile)).map_or(tl!("Custom"), |e| super::label_or_name(e.label, e.built_in)).to_owned();
+            Some((label, silhouette(&profile.points).map(<[ProfileSample]>::to_vec)))
         }
         _ => None,
     };
-    let select = Select::new(tl!("Profile"), Bind::given(picked), &entries);
+    let actions = ProfileActions {
+        can_add: cur.is_some() && brushed != Some(true) && crate::menus::enabled(app, "stroke.widthProfile.add"),
+        can_delete: cur.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| e.id != "uniform")
+            && brushed != Some(true)
+            && crate::menus::enabled(app, "stroke.widthProfile.delete"),
+        can_reset: crate::menus::enabled(app, "stroke.widthProfile.reset"),
+        can_reorder: brushed != Some(true),
+    };
+    let select = ProfileSelect::new(tl!("Profile"), Bind::given(picked), entries, paint_profile, actions);
     let select = match unlisted {
-        Some(label) => select.unlisted_label(label),
+        Some((label, points)) => select.unlisted(label, points),
         None => select,
     };
     let out = select
-        .picture(|id: &String, cx, rect| {
-            if let Some((_, points)) = shapes.iter().find(|(i, _)| i == id) {
-                paint_profile(cx, rect, points.as_deref());
-            }
-        })
         // Brushed strokes with a profile still open the list, to its Uniform row.
         .enabled(brushed != Some(false))
         .tooltip(tip)
         .show(ui);
     // A cancel puts back what the gesture changed instead of applying the empty id, which names no profile.
-    apply_select(app, "profile", &out, |app, id| set(app, json!({"profile": id})));
+    apply_select(app, "profile", &out.edit, |app, id| set(app, json!({"profile": id})));
+    if let Some(action) = out.action {
+        apply_profile_action(app, action);
+    }
+}
+
+fn apply_profile_action(app: &mut VectorcraftApp, action: ProfileAction) {
+    match action {
+        ProfileAction::Add => {
+            crate::menus::invoke(app, "stroke.widthProfile.add", json!({"name": app.session.next_profile_name()}));
+        }
+        ProfileAction::Delete(Some(name)) => {
+            crate::menus::invoke(app, "stroke.widthProfile.delete", json!({"name": name}));
+        }
+        ProfileAction::Delete(None) => {
+            crate::menus::invoke(app, "stroke.widthProfile.delete", json!({}));
+        }
+        ProfileAction::Reset => {
+            crate::dialogs::confirm::ask(app, tl!("Do you want to reset profiles?"), "", "stroke.widthProfile.reset", json!({}));
+        }
+        ProfileAction::Move { name, to } => {
+            crate::menus::invoke(app, "stroke.widthProfile.move", json!({"name": name, "to": to}));
+        }
+        ProfileAction::Rename { name, to } => {
+            crate::menus::invoke(app, "stroke.widthProfile.rename", json!({"name": name, "to": to}));
+        }
+    }
 }
 
 /// The command a ≡ menu row runs to ask for the name of a new saved profile.
@@ -960,10 +990,10 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new("ui.stroke.options"), CommandState::new().title(options));
     let enabled = |id: &str| crate::menus::enabled(app, id);
     states.set(add_profile(app), CommandState::new().title(tl!("Add to Profiles…")).enabled(enabled("stroke.widthProfile.add")));
-    // Deletes the selected stroke's saved profile.
+    // Deletes the selected stroke's non-Uniform profile.
     let shown = current_stroke(app).and_then(|s| s.profile);
-    let saved = shown.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| !e.built_in);
-    states.set(CommandRef::new("stroke.widthProfile.delete"), CommandState::new().title(tl!("Delete Profile")).enabled(saved));
+    let deletable = shown.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| e.id != "uniform");
+    states.set(CommandRef::new("stroke.widthProfile.delete"), CommandState::new().title(tl!("Delete Profile")).enabled(deletable));
     states.set(
         CommandRef::new("stroke.widthProfile.reset"),
         CommandState::new().title(tl!("Reset Profiles")).enabled(enabled("stroke.widthProfile.reset")),

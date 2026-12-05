@@ -320,3 +320,186 @@ fn arrowhead_select_lists_the_notched_arrow_after_arrow() {
     panel.click("Notched Arrow");
     assert_eq!(current_stroke(&panel.app()).and_then(|s| s.end_arrow), Some(vectorcraft_doc::Arrowhead::NotchedArrow));
 }
+
+#[test]
+fn dropdown_footer_manages_profiles_and_confirms_reset() {
+    use craft::ui::contract::Role;
+    use craft::ui::dialog::StackDialog as _;
+    use egui::Modifiers;
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0, "profile": "taperStart"})).unwrap();
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+
+    assert!(panel.rect("Profile").width() <= 165.0, "closed dropdown shrinks to compact width: {:?}", panel.rect("Profile"));
+    panel.click_role("Profile", Role::COMBO_BOX);
+    assert!(!panel.shows("Flip Along"), "Flip Along button is not shown inside the dropdown");
+    assert!(!panel.shows("Flip Across"), "Flip Across button is not shown inside the dropdown");
+    assert!(panel.shows("Add to Profiles"), "dropdown shows Add to Profiles footer button");
+    assert!(panel.shows("Delete Profile"), "dropdown shows Delete Profile footer button");
+    assert!(panel.shows("Reset Profiles"), "dropdown shows Reset Profiles footer button");
+    assert!(panel.enabled("Delete Profile"), "non-Uniform built-in profile can be deleted");
+    assert!(
+        panel.rect("Reset Profiles").left() >= panel.rect("Delete Profile").right() - 0.5
+            && panel.rect("Delete Profile").left() >= panel.rect("Add to Profiles").right() - 0.5,
+        "Reset Profiles sits rightmost in the footer"
+    );
+    assert!(panel.rect("Wave").width() <= 165.0, "dropdown shrinks to fit its items: {:?}", panel.rect("Wave"));
+
+    // Selecting Uniform disables Delete Profile; Uniform cannot be deleted.
+    panel.click("Uniform");
+    panel.click_role("Profile", Role::COMBO_BOX);
+    assert!(!panel.enabled("Delete Profile"), "Uniform profile cannot be deleted");
+
+    // Non-Uniform built-in ("Taper Start") can be deleted directly from the dropdown footer.
+    panel.click("Taper Start");
+    panel.click_role("Profile", Role::COMBO_BOX);
+    assert!(panel.enabled("Delete Profile"));
+    panel.click("Delete Profile");
+    assert!(!panel.app().session.profile_entries().any(|e| e.id == "taperStart"), "built-in preset was deleted");
+
+    // Custom profile: clicking Add to Profiles saves immediately without opening a name dialog,
+    // and user-added rows hide their text captions in the dropdown.
+    panel.app().session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Custom"));
+    panel.click("Add to Profiles");
+    assert!(crate::tests::picks::open_dialogs(&panel.app()).is_empty(), "Add to Profiles does not prompt for a name");
+    let saved_label = panel.app().session.profile_entries().find(|e| !e.built_in).map(|e| e.label.to_owned()).unwrap();
+    let face_rect = panel.rect("Profile");
+    let popup_captions: Vec<_> = panel.painted(&saved_label).into_iter().filter(|r| !face_rect.contains(r.center())).collect();
+    assert!(popup_captions.is_empty(), "user-added profile shows no caption text in the pulldown: {popup_captions:?}");
+    assert!(!panel.painted("Wave").is_empty(), "built-in profile still shows its caption text");
+
+    // Dragging a user-added profile row reorders it past built-in profiles while keeping Uniform first.
+    let wave_rect = panel.rect("Wave");
+    let saved_rect = panel.rect(&saved_label);
+    let top_target = wave_rect.left_top() + egui::vec2(wave_rect.width() * 0.75, 2.0);
+    panel.drag_between(saved_rect.center(), top_target, Modifiers::NONE);
+    let order_after_drag: Vec<String> = panel.app().session.profile_entries().map(|e| e.id.to_owned()).collect();
+    let saved_pos = order_after_drag.iter().position(|id| id == &saved_label).unwrap();
+    let wave_pos = order_after_drag.iter().position(|id| id == "wave").unwrap();
+    assert_eq!(order_after_drag[0], "uniform", "Uniform stays first after drag reorder");
+    assert!(
+        saved_pos < wave_pos,
+        "custom profile reordered ahead of Wave by dragging (saved_rect={saved_rect:?}, wave_rect={wave_rect:?}, open_after={}): {order_after_drag:?}",
+        panel.shows("Reset Profiles")
+    );
+
+    // No three-dot menu buttons appear next to any profile row.
+    assert!(!panel.shows("More (Uniform)"));
+    assert!(!panel.shows("More (Wave)"));
+    assert!(!panel.shows(&format!("More ({saved_label})")));
+
+    // Clicking Reset Profiles closes the dropdown and opens the confirmation prompt ("Do you want to reset profiles?").
+    panel.click("Reset Profiles");
+    assert!(!panel.shows("Add to Profiles"), "dropdown closes when confirmation prompt opens");
+    let ctx = panel.ctx().clone();
+    {
+        let mut app = panel.app();
+        let (message, _, command) = crate::dialogs::confirm::open_question(&app).expect("reset confirmation is open");
+        assert_eq!(message, "Do you want to reset profiles?");
+        assert_eq!(command, "stroke.widthProfile.reset");
+        app.dialogs().unwrap().with(|host| {
+            let qid = host.get::<crate::dialogs::confirm::Question>().expect("reset confirmation is open").id();
+            assert!(host.cancel_by_id(&ctx, qid));
+        });
+        crate::dialogs::confirm::pump(&mut app, &ctx);
+        assert!(app.session.profile_entries().any(|e| !e.built_in), "cancelling reset preserves profiles");
+    }
+
+    // Confirming OK executes the reset and restores deleted built-ins.
+    panel.click_role("Profile", Role::COMBO_BOX);
+    panel.click("Reset Profiles");
+    let mut app = panel.app();
+    app.dialogs().unwrap().with(|host| {
+        let qid = host.get::<crate::dialogs::confirm::Question>().expect("reset confirmation is open").id();
+        host.set_json_field(&ctx, qid, "choice", serde_json::json!("proceed")).unwrap();
+        assert!(host.confirm_by_id(&ctx, qid));
+    });
+    crate::dialogs::confirm::pump(&mut app, &ctx);
+    assert!(app.session.profile_entries().all(|e| e.built_in), "Reset Profiles clears saved presets");
+    assert!(app.session.profile_entries().any(|e| e.id == "taperStart"), "Reset Profiles restores deleted built-ins");
+}
+
+#[test]
+fn dropdown_reordering_moves_presets_via_row_menu_and_keeps_uniform_pinned() {
+    use craft::ui::contract::Role;
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0})).unwrap();
+    session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
+    session.execute("stroke.widthProfile.add", &serde_json::json!({"name": "Mine"})).unwrap();
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+
+    assert!(panel.rect("Profile").width() <= 165.0, "closed dropdown shrinks to compact width: {:?}", panel.rect("Profile"));
+    panel.click_role("Profile", Role::COMBO_BOX);
+
+    // Uniform's context menu only exposes Reset Profiles and never offers Move Up / Move Down.
+    panel.secondary_click("Uniform");
+    assert!(panel.shows_role("Reset Profiles", Role::MENU_ITEM), "Uniform menu shows Reset Profiles");
+    assert!(!panel.shows("Move Up"), "Uniform cannot move up");
+    assert!(!panel.shows("Move Down"), "Uniform cannot move down");
+    assert!(!panel.shows_role("Delete Profile", Role::MENU_ITEM), "Uniform cannot be deleted");
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+
+    // Moving saved profile "Mine" up moves it ahead of Wave while leaving Uniform at index 0.
+    panel.secondary_click("Mine");
+    assert!(panel.shows_role("Rename…", Role::MENU_ITEM), "saved profile exposes Rename…");
+    assert!(panel.shows_role("Delete Profile", Role::MENU_ITEM), "saved profile exposes Delete Profile");
+    panel.click("Move Up");
+
+    let ids: Vec<String> = panel.app().session.profile_entries().map(|e| e.id.to_owned()).collect();
+    assert_eq!(ids[0], "uniform", "Uniform remains pinned first after reordering");
+    assert_eq!(ids[ids.len() - 2], "Mine", "Mine moves up one slot before Wave");
+
+    // Move built-in "Wave" up past "Mine" too.
+    panel.secondary_click("Wave");
+    panel.click("Move Up");
+    let ids_after: Vec<String> = panel.app().session.profile_entries().map(|e| e.id.to_owned()).collect();
+    assert_eq!(ids_after[0], "uniform");
+    let wave_pos = ids_after.iter().position(|id| id == "wave").unwrap();
+    let mine_pos = ids_after.iter().position(|id| id == "Mine").unwrap();
+    assert!(wave_pos < mine_pos, "built-in preset reorders past saved profile: {ids_after:?}");
+}
+
+#[test]
+fn dropdown_expands_into_available_vertical_space() {
+    use craft::ui::contract::Role;
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0})).unwrap();
+    for i in 0..10 {
+        session
+            .execute(
+                "stroke.widthPoint.set",
+                &serde_json::json!({"id": id, "t": 0.25 + 0.05 * f64::from(i), "left": 8.0 + f64::from(i), "right": 4.0}),
+            )
+            .unwrap();
+        session.execute("stroke.widthProfile.add", &serde_json::json!({"name": format!("Saved {i}")})).unwrap();
+    }
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+
+    assert!(panel.rect("Profile").width() <= 165.0, "closed dropdown stays compact even with custom profiles: {:?}", panel.rect("Profile"));
+    panel.click_role("Profile", Role::COMBO_BOX);
+    assert!(panel.shows("Saved 9"), "dropdown expands past 12 rows when space is available");
+    assert!(
+        panel.rect("Saved 9").bottom() - panel.rect("Uniform").top() > 350.0,
+        "dropdown opens taller when vertical space allows: uniform={:?}, last={:?}",
+        panel.rect("Uniform"),
+        panel.rect("Saved 9")
+    );
+    assert!(panel.shows("Reset Profiles"), "footer remains visible with expanded list");
+}
