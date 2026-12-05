@@ -69,6 +69,13 @@ impl DialogFile {
     }
 }
 
+/// The file's bytes, as a place given them reads them ([`vectorcraft_engine::cmd::place::GivenBytes`]).
+impl AsRef<[u8]> for DialogFile {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Equal by token: a token names one file's bytes, so a dialog's values compare without reading them.
 impl PartialEq for DialogFile {
     fn eq(&self, other: &Self) -> bool {
