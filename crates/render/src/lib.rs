@@ -5,6 +5,7 @@
 //! (multiple fills/strokes, opacity, blend modes, stroke alignment, dashes), clip groups,
 //! gradients, images and text (via `vectorcraft-text` glyph outlines).
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod addons;
 mod brush_fx;
@@ -182,6 +183,9 @@ pub struct Renderer {
     /// ([`lru::MEASURED_BUDGET`]).
     measured_bytes: usize,
     measured_budget: usize,
+    /// [`Renderer::changed`] measured through this renderer since its last frame began or since
+    /// [`Renderer::finish_measurement_only`] last aged its caches.
+    measuring: bool,
     /// The export bounds of the objects measured without their hidden members
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
     /// let go when a frame ends.

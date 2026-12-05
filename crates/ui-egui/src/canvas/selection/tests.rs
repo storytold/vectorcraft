@@ -119,10 +119,11 @@ fn no_stale_marks_after_a_change(tool: &str) {
 
     // The display preferences.
     app.session.active_mut().unwrap().selection.segments.clear();
+    let at_default = marks(&app).options.anchor_size.unwrap();
     app.session.prefs.anchor_size = 6;
     app.session.prefs.handle_style = "hollow".into();
     let options = marks(&app).options;
-    assert_eq!((options.anchor_size, options.handles), (Some(8.0), HandleStyle::Hollow));
+    assert_eq!((options.anchor_size, options.handles), (Some(at_default + 3.0), HandleStyle::Hollow), "Size 6 is three points up");
     app.session.prefs.show_handles_multiple_anchors = false;
     assert_eq!(marks(&app).handles, HandlesShown::OneAnchor);
     app.session.prefs.show_handles_multiple_anchors = true;
@@ -875,12 +876,32 @@ fn curvature_marks_existing_paths_as_circles_and_leaves_a_drafts_points_to_the_t
 
 #[test]
 fn anchor_size_scales_anchors_and_handles() {
-    let options = |size: u32, style: &str| path_options(&Prefs { anchor_size: size, handle_style: style.into(), ..Default::default() });
+    let options =
+        |size: u32, style: &str| path_options(&Prefs { anchor_size: size, handle_style: style.into(), ..Default::default() }, "directSelection");
     assert_eq!(options(3, "solid").anchor_size, Some(ANCHOR_AT_DEFAULT_SIZE));
     let large = options(7, "large");
     assert_eq!((large.anchor_size, large.handles), (Some(ANCHOR_AT_DEFAULT_SIZE + 4.0), HandleStyle::Large));
     assert_eq!(options(99, "solid").anchor_size, Some(ANCHOR_AT_DEFAULT_SIZE + 4.0), "Size stays within 1–7");
     assert_eq!(options(3, "solid").handles, HandleStyle::Solid);
+}
+
+/// Anchors are a point smaller under the selection tools that move objects than under the tools that edit anchors,
+/// at every Size.
+#[test]
+fn anchors_are_smaller_under_the_selection_tool_than_under_the_tools_that_edit_them() {
+    let (mut app, _) = scene();
+    let mut size_under = |tool: &str| {
+        app.select_tool(tool);
+        assert!(!shown_paths(&marks(&app)).is_empty(), "{tool} shows the selection's anchors");
+        marks(&app).options.anchor_size.unwrap()
+    };
+    let (selection, group, direct, pen) = (size_under("selection"), size_under("groupSelection"), size_under("directSelection"), size_under("pen"));
+    assert_eq!(direct, ANCHOR_AT_DEFAULT_SIZE);
+    assert_eq!(pen, direct, "the Pen tool draws anchors as Direct Selection does");
+    assert_eq!(selection, direct - SELECTING_ANCHOR_SHRINK);
+    assert_eq!(group, selection, "Group Selection moves objects as the Selection tool does");
+    let largest = |tool: &str| path_options(&Prefs { anchor_size: 7, ..Default::default() }, tool).anchor_size.unwrap();
+    assert_eq!(largest("directSelection") - largest("selection"), SELECTING_ANCHOR_SHRINK, "Size grows both alike");
 }
 
 /// The revision is of the drawn outline: the same paths and colour give one value, other paths or another colour do not.
@@ -940,6 +961,217 @@ fn grouping_selected_anchors_by_path_compares_each_path_a_bounded_number_of_time
     assert_eq!(grouped.iter().map(|(key, _)| key.0).collect::<Vec<_>>(), (0..2000).collect::<Vec<_>>());
     assert_eq!(grouped[5].1, vec![5, 9]);
     assert!(compared.get() < 2 * 2001, "{} comparisons for 2,001 entries", compared.get());
+}
+
+thread_local! {
+    /// Whether `show` draws the anchor marks with `BezierOverlay`, as it did before [`AnchorMarks`].
+    pub(super) static OVERLAY_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`AnchorMarks`] paints its shapes one by one instead of as a mesh.
+    pub(in crate::canvas) static RAW_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many meshes [`AnchorMarks`] tessellated.
+    pub(super) static MESHES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The anchor marks as `show` drew them before [`AnchorMarks`]: two `BezierOverlay`s under `BezierTool::Anchors`.
+pub(super) fn paint_with_overlay(ui: &mut egui::Ui, rect: Rect, anchors: &Anchors) {
+    use craft::draw::ui::{BezierOverlay, BezierTool};
+    use craft::ui::contract::Bind;
+    if !anchors.paths.is_empty() {
+        let mut paths = anchors.paths.clone();
+        let _ = BezierOverlay::new("Anchors", Bind::bound(&mut paths), &anchors.selection)
+            .tool(BezierTool::Anchors)
+            .handles(anchors.handles)
+            .anchors(anchors.shown)
+            .segment_mark(anchors.segment_mark)
+            .path_options(&anchors.options)
+            .show_at(ui, rect);
+    }
+    if !anchors.plain.is_empty() {
+        let mut paths = anchors.plain.clone();
+        let _ = BezierOverlay::new("Selected anchors", Bind::bound(&mut paths), &anchors.plain_selection)
+            .tool(BezierTool::Anchors)
+            .handles(HandlesShown::OneAnchor)
+            .anchors(anchors.shown)
+            .path_options(&anchors.options)
+            .show_at(ui, rect);
+    }
+}
+
+/// One frame of the canvas alone with `events`.
+fn canvas_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| super::super::show(app, ui));
+    out.textures_delta.clear();
+    out
+}
+
+/// The shapes a canvas frame paints, with the anchor marks drawn by `BezierOverlay` (`overlay`) or by
+/// [`AnchorMarks`] one shape at a time.
+fn canvas_shapes(app: &mut VectorcraftApp, ctx: &egui::Context, overlay: bool) -> Vec<egui::Shape> {
+    OVERLAY_MARKS.with(|on| on.set(overlay));
+    RAW_MARKS.with(|on| on.set(!overlay));
+    canvas_frame(app, ctx, vec![]);
+    let out = canvas_frame(app, ctx, vec![]);
+    OVERLAY_MARKS.with(|on| on.set(false));
+    RAW_MARKS.with(|on| on.set(false));
+    crate::tests::labels::flat_painted_shapes(&out.shapes)
+}
+
+/// A canvas app with one curve, the task bar off and every frame drawn on this thread.
+fn canvas_app() -> (VectorcraftApp, NodeId) {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    let curve = id_of(&app.run("path.create", json!({"d": "M40 40 C60 10 90 10 110 40 S160 70 180 40 L180 90"})).unwrap());
+    (app, curve)
+}
+
+// The anchor marks paint the shapes `BezierOverlay` paints for the same marks: under the Selection tool, Direct
+// Selection with a partial selection, a selected segment and the Curvature tool, with handles shown for one anchor or
+// for every selected anchor, each handle style, and the Path Options color and thickness on paths without a color.
+#[test]
+fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
+    let (mut app, curve) = scene();
+    let ctx = crate::testing::ui_context();
+    let compare = |app: &mut VectorcraftApp, case: &str, change: &dyn Fn(&mut Anchors)| {
+        canvas_frame(app, &ctx, vec![]);
+        if let Some(marks) = app.canvas.selection_marks.as_mut() {
+            change(&mut marks.anchors);
+        }
+        let overlay = canvas_shapes(app, &ctx, true);
+        let marks = canvas_shapes(app, &ctx, false);
+        assert!(overlay.len() > 20, "{case}: the overlay painted the marks ({} shapes)", overlay.len());
+        let differs = overlay.iter().zip(&marks).position(|(a, b)| a != b);
+        assert!(
+            overlay == marks,
+            "{case}: {} shapes from the overlay, {} from the marks, first difference at {differs:?}",
+            overlay.len(),
+            marks.len()
+        );
+    };
+    let same = |_: &mut Anchors| {};
+    app.select_tool("selection");
+    compare(&mut app, "the Selection tool", &same);
+    for (multiple, style) in [(true, "solid"), (false, "hollow"), (true, "large")] {
+        app.session.prefs.show_handles_multiple_anchors = multiple;
+        app.session.prefs.handle_style = style.into();
+        app.session.prefs.anchor_size = 5;
+        app.select_tool("directSelection");
+        app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1], [0, 2]], "mode": "set"})).unwrap();
+        compare(&mut app, &format!("Direct Selection, multiple {multiple}, {style}"), &same);
+        app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+        compare(&mut app, &format!("one anchor, multiple {multiple}, {style}"), &same);
+    }
+    // A segment selected in place keeps the revision, so the kept marks are dropped to build them again.
+    let pick_segment = |app: &mut VectorcraftApp| {
+        app.session.active_mut().unwrap().selection.segments.insert(curve, [(0, 1)].into_iter().collect());
+        app.canvas.selection_marks = None;
+    };
+    pick_segment(&mut app);
+    compare(&mut app, "a selected segment", &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
+    app.session.active_mut().unwrap().selection.segments.clear();
+    app.run("select.all", json!({})).unwrap();
+    compare(&mut app, "every handle", &|anchors| anchors.handles = HandlesShown::All);
+    let options = |anchors: &mut Anchors| {
+        anchors.options.color = Some([10, 200, 30]);
+        anchors.options.thickness = Some(3.0);
+        for path in anchors.paths.iter_mut().chain(&mut anchors.plain) {
+            path.color = None;
+        }
+    };
+    compare(&mut app, "the Path Options color and thickness", &options);
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    app.select_tool("directSelection");
+    pick_segment(&mut app);
+    compare(&mut app, "a selected segment with a thickness", &options);
+    compare(&mut app, "paths without a color", &|anchors| {
+        for path in anchors.paths.iter_mut().chain(&mut anchors.plain) {
+            path.color = None;
+        }
+    });
+    app.session.active_mut().unwrap().selection.segments.clear();
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    app.select_tool("curvature");
+    compare(&mut app, "the Curvature tool", &same);
+}
+
+// The canvas tessellates the anchor marks once and paints the kept mesh while nothing they show changes: frames that
+// change nothing tessellate none, and a new selection, a scroll of the view and a new zoom each tessellate them once.
+#[test]
+fn an_idle_frame_tessellates_no_anchor_marks() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MESHES_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            canvas_frame(app, &ctx, vec![]);
+        }
+        MESHES_BUILT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(frames(&mut app, 3), 1, "the first frame tessellates the marks");
+    assert_eq!(frames(&mut app, 10), 0, "frames that change nothing");
+    app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    assert_eq!(frames(&mut app, 5), 1, "a new selection");
+    app.view_mut().unwrap().center.x += 40.0;
+    assert_eq!(frames(&mut app, 5), 1, "a scroll");
+    app.view_mut().unwrap().zoom *= 2.0;
+    assert_eq!(frames(&mut app, 5), 1, "a new zoom");
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(frames(&mut app, 5), 0, "nothing selected, nothing to tessellate");
+}
+
+/// What a press-drag and Tab presses did: the curve's bounds, its selected anchors, and the focused accessibility node
+/// after each Tab.
+type Reached = (vectorcraft_geom::Rect, Vec<(usize, usize)>, Vec<Option<String>>);
+
+/// What the canvas does with a press-drag from the curve's third anchor under `tool`, then Tab presses.
+fn press_and_tab(tool: &str, overlay: bool) -> Reached {
+    OVERLAY_MARKS.with(|on| on.set(overlay));
+    let (mut app, curve) = canvas_app();
+    app.select_tool(tool);
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let xf = app.canvas_view().unwrap();
+    // The curve's third anchor, and a drag away from it.
+    let (from, to) = (xf.to_screen(Point::new(110.0, 40.0)), xf.to_screen(Point::new(130.0, 60.0)));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    canvas_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+    canvas_frame(&mut app, &ctx, vec![button(from, true)]);
+    for i in 1..=5 {
+        canvas_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 5.0))]);
+    }
+    canvas_frame(&mut app, &ctx, vec![button(to, false)]);
+    let tab = egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let focused = (0..4)
+        .map(|_| {
+            let out = canvas_frame(&mut app, &ctx, vec![tab.clone()]);
+            let update = out.platform_output.accesskit_update.as_ref().expect("an accessibility tree");
+            update.nodes.iter().find(|(id, _)| *id == update.focus).and_then(|(_, node)| node.label().map(str::to_owned))
+        })
+        .collect();
+    OVERLAY_MARKS.with(|on| on.set(false));
+    let st = app.session.active().unwrap();
+    let bounds = st.doc.bounds_of(&[curve], false).unwrap();
+    let mut chosen: Vec<(usize, usize)> = st.selection.partial(curve).map(|set| set.iter().copied().collect()).unwrap_or_default();
+    chosen.sort_unstable();
+    (bounds, chosen, focused)
+}
+
+// A press on a shown anchor reaches the tool and Tab from the canvas goes where it went with `BezierOverlay`: the
+// Selection tool drags the whole path, Direct Selection drags the anchor, and Tab keeps the focus on the canvas.
+#[test]
+fn a_press_on_an_anchor_and_tab_reach_what_they_reached_with_the_overlay() {
+    for tool in ["selection", "directSelection"] {
+        let overlay = press_and_tab(tool, true);
+        let marks = press_and_tab(tool, false);
+        assert_eq!(marks, overlay, "{tool}");
+        let (bounds, ..) = &marks;
+        assert!((bounds.x0 - 40.0).abs() > 1.0 || (bounds.x1 - 180.0).abs() > 1.0, "{tool}: the drag edited the curve: {bounds:?}");
+    }
 }
 
 thread_local! {

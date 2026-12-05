@@ -1059,6 +1059,63 @@ fn a_selected_objects_art_hidden_by_a_mask_is_found_under_the_pointer() {
     assert_eq!(selected_hidden_at(&d, hidden, opt, &[art_id]), Some(art_id));
 }
 
+/// How a click reaches a selected object, which searches its parents' children, is looked up
+/// only when a mask around it hides its art under the pointer: a press beside thousands of
+/// selected objects under no clip looks up none of them. Art that one of several nested clip
+/// groups hides is still found, also below thousands of selected objects no mask hides.
+#[test]
+fn only_selected_objects_a_mask_hides_are_checked_for_a_click_reaching_them() {
+    let count = |d: &Document, p: Point, selected: &[NodeId]| {
+        PATHS_CHECKED.with(|c| c.set(0));
+        let found = selected_hidden_at(d, p, HitOptions::default(), selected);
+        (found, PATHS_CHECKED.with(std::cell::Cell::get))
+    };
+    // `art` (0..200 × 0..100) in five nested clip groups, each clipping to 0..200 but the one at
+    // `narrow` (counted from the inside), which clips to 0..100 and so hides the art at (150, 50).
+    let nested = |narrow: Option<usize>| {
+        let mut d = Document::new(300.0, 200.0);
+        let l = d.layers[0].id;
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::default_art());
+        let art_id = art.id;
+        let mut inner = art;
+        for depth in 0..5 {
+            let right = if narrow == Some(depth) { 100.0 } else { 200.0 };
+            let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, right, 100.0)), Appearance::default());
+            let mut g = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(inner)]);
+            g.set_clips(true);
+            inner = g;
+        }
+        d.insert(Some(l), 0, inner).unwrap();
+        (d, l, art_id)
+    };
+    // 3,000 selected squares (0..10 × 0..10) on the layer, after whatever it holds.
+    let squares = |d: &mut Document, l: NodeId| {
+        let at = d.node(l).and_then(|n| n.children()).map_or(0, Vec::len);
+        (0..3000)
+            .map(|i| {
+                let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+                d.insert(Some(l), at + i, square).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let p = Point::new(150.0, 50.0);
+    let mut d = Document::new(300.0, 200.0);
+    let l = d.layers[0].id;
+    let flat = squares(&mut d, l);
+    assert_eq!(count(&d, p, &flat), (None, 0), "a press beside them");
+    assert_eq!(count(&d, Point::new(5.0, 5.0), &flat), (None, 0), "a press on them");
+    let (d, _, art_id) = nested(None);
+    assert_eq!(count(&d, p, &[art_id]), (None, 0), "no clip hides it");
+    for depth in 0..5 {
+        let (d, _, art_id) = nested(Some(depth));
+        assert_eq!(count(&d, p, &[art_id]), (Some(art_id), 1), "hidden by the clip group {depth} levels out");
+    }
+    let (mut d, l, art_id) = nested(Some(2));
+    let mut selected = vec![art_id];
+    selected.extend(squares(&mut d, l));
+    assert_eq!(count(&d, p, &selected), (Some(art_id), 1), "below the squares");
+}
+
 /// A selected group's own art is what a click would hit in it: not a hidden or locked child, nor
 /// art its own clipping mask hides, all under the pointer where an outer mask hides them.
 #[test]

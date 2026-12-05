@@ -95,6 +95,11 @@ pub(crate) struct PixelEntry {
     /// made for: it draws only there, so dragging other art over the object keeps it (a wide blur,
     /// or any blur zoomed in, reaches past the pixel budget).
     pub(super) view: Option<ViewCrop>,
+    /// For a raster a drag's frame kept of content cropped to the view, the device pixels (against
+    /// the anchor's view position) whose pixels the effects decided with all they look at: the
+    /// drag's later frames move the raster with its object while what they show of it lies within
+    /// ([`Renderer::move_pixel_content`]). `None` for other rasters.
+    pub(super) valid: Option<Rect>,
     pub(super) made: Made,
     /// What the content read when the raster was made, with the channels the effects ran on and,
     /// under De-Interlace, the raster resolution.

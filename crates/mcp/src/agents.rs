@@ -1,0 +1,351 @@
+//! Agents in the open window: the CLI's side of the ArtCraft Launcher's switch.
+//!
+//! While the launcher's *Settings › AI agents* switch names VectorCraft (behind the suite's `AI-MCP`
+//! flag), the desktop app serves its control channel on loopback and publishes where in its
+//! settings folder (`craft::automation::agents::AgentLink`, `vectorcraft_ui_egui::agents`). Plain
+//! `vectorcraft-cli mcp` reads that file on every tool call ([`LiveBackend`], over the shared
+//! `craft::automation::agents::Live`), so an MCP client's configuration holds no port and no token,
+//! and the app may start, quit or move to another port while the client stays connected. Adding
+//! VectorCraft to MCP clients is the launcher's job (one entry for every Craft app); VectorCraft
+//! writes no client configuration.
+//!
+//! What is VectorCraft's here: its launcher id, its window client ([`Window`], which makes the app
+//! prove it holds the token before it proves it holds it too) and its headless session
+//! ([`Headless`] with the agent folders as automation roots).
+
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use craft::automation::agents::{self as shared, AgentSettings, Consent, HeadlessFolders, Route, WhenAppClosed};
+use craft::automation::client::{CALL_TIMEOUT, CONNECT_TIMEOUT, MAX_REPLY_BYTES};
+use craft::automation::security::{self, ProofRole};
+use craft::control::agents::{AgentFolders, folders_answer};
+use serde_json::{Value, json};
+use vectorcraft_engine::file_access::{Access, AutomationRoots};
+
+use crate::backend::Backend;
+use crate::headless::Headless;
+
+/// The id the ArtCraft Launcher's app list names VectorCraft by (its catalog id).
+pub const LAUNCHER_APP_ID: &str = "vectorcraft";
+/// The app's name in messages and its default agent folder (`Documents/ArtCraft/Agents/VectorCraft`).
+pub const APP_NAME: &str = "VectorCraft";
+/// The desktop app's file name beside the CLI (without `.exe`).
+pub const APP_EXE: &str = "vectorcraft";
+/// The method the `agent_folders` tool calls: the folders this session's file commands may use.
+pub const FOLDERS_METHOD: &str = "agent.folders";
+/// What a tool that needs the window says in a session without one.
+pub const NEEDS_WINDOW: &str = "needs the open VectorCraft window: open VectorCraft with AI agents on (ArtCraft Launcher › Settings › AI agents) and run `vectorcraft-cli mcp` without --headless";
+
+/// Whether the person lets agents use VectorCraft now: with the suite's `AI-MCP` flag, the
+/// launcher's switch. VectorCraft had no agent consent of its own before the switch, so without
+/// the flag agents get a session without a window.
+pub fn allowed_now() -> bool {
+    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), false)
+}
+
+/// The automation roots for `folders`: what a session with these folders may open and save. A kind
+/// without a folder is refused, and so is everything when there is no folder at all.
+pub fn roots_for(folders: &AgentFolders) -> Result<Arc<AutomationRoots>, String> {
+    let read: Vec<&Path> = folders.read.as_deref().into_iter().collect();
+    let write: Vec<&Path> = folders.write.as_deref().into_iter().collect();
+    Ok(AutomationRoots::new(&read, &write)?.unwrap_or_else(AutomationRoots::none))
+}
+
+/// The `agent_folders` answer of a headless session confined to `roots` (`None`: not confined).
+/// With more than one folder of a kind (`--automation-read-root` given twice), `read_folders` /
+/// `write_folders` list them all.
+pub(crate) fn headless_folders(roots: Option<&AutomationRoots>) -> Value {
+    let Some(roots) = roots else {
+        // A session started without automation roots (`--headless` without them, or with the
+        // agents switch off) isn't confined: say so rather than claim it has no folders.
+        return json!({
+            "read_folder": null,
+            "write_folder": null,
+            "unrestricted": true,
+            "note": "This session was started without automation roots: its file commands open and save wherever the user can.",
+        });
+    };
+    let (read, write): (Vec<&Path>, Vec<&Path>) = (roots.folders(Access::Read).collect(), roots.folders(Access::Write).collect());
+    let mut folders = AgentFolders::default();
+    folders.read = read.first().map(|p| p.to_path_buf());
+    folders.write = write.first().map(|p| p.to_path_buf());
+    let mut answer = folders_answer(&folders);
+    for (key, all) in [("read_folders", &read), ("write_folders", &write)] {
+        if all.len() > 1
+            && let Some(o) = answer.as_object_mut()
+        {
+            o.insert(key.into(), json!(all.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()));
+        }
+    }
+    answer
+}
+
+// ---- The open window ---------------------------------------------------------------------------
+
+/// How often a call waiting for its reply looks whether it was cancelled.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// One authenticated connection to the open window. The app proves it holds the token first
+/// (`auth.challenge`), then the client answers with its own proof: the token never crosses the
+/// wire, and a program that took a stale port learns nothing derived from it.
+pub struct Window {
+    addr: SocketAddr,
+    token: String,
+    conn: Option<(BufReader<TcpStream>, TcpStream)>,
+    next_id: u64,
+}
+
+impl Window {
+    /// A client for the window on `127.0.0.1:port` with `token`; connects on the first call.
+    pub fn new(port: u16, token: String) -> Self {
+        Self { addr: SocketAddr::from(([127, 0, 0, 1], port)), token, conn: None, next_id: 1 }
+    }
+
+    /// Connects and runs the challenge handshake.
+    pub fn connect(&mut self) -> Result<(), String> {
+        self.conn = None;
+        let stream = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
+        stream.set_nodelay(true).ok();
+        stream.set_write_timeout(Some(CALL_TIMEOUT)).map_err(|e| e.to_string())?;
+        let mut conn = (BufReader::new(stream.try_clone().map_err(|e| e.to_string())?), stream);
+        let client_nonce = security::generate_nonce().map_err(|e| e.to_string())?;
+        let challenge = round_trip(&mut conn, 0, security::CHALLENGE_METHOD, json!({"clientNonce": client_nonce}), false)?
+            .map_err(|e| format!("{} refused challenge authentication ({e}); the agent token was not used", self.addr))?;
+        let field = |key: &str| challenge.get(key).and_then(Value::as_str).filter(|v| security::is_hex256(v)).map(str::to_owned);
+        let (Some(server_nonce), Some(server_proof)) = (field("serverNonce"), field("serverProof")) else {
+            return Err(format!("{} answered the challenge without a proof; the agent token was not used", self.addr));
+        };
+        if !security::proof_matches(&self.token, ProofRole::Server, &client_nonce, &server_nonce, &server_proof) {
+            return Err(format!("{} could not prove it holds VectorCraft's agent token; nothing was sent to it", self.addr));
+        }
+        let proof = security::handshake_proof(&self.token, ProofRole::Client, &client_nonce, &server_nonce).map_err(|e| e.to_string())?;
+        round_trip(&mut conn, 0, security::AUTH_METHOD, json!({"proof": proof}), false)?
+            .map_err(|e| format!("VectorCraft refused the agent token: {e}"))?;
+        self.conn = Some(conn);
+        Ok(())
+    }
+}
+
+/// Sends one request and reads the reply with its `id` (lines for other ids are skipped): `Err`
+/// when the connection failed or the call was cancelled while it waited, `Ok(Err)` when the app
+/// answered with an error. With `cancellable`, a cancelled MCP call stops waiting.
+fn round_trip(
+    conn: &mut (BufReader<TcpStream>, TcpStream),
+    id: u64,
+    method: &str,
+    params: Value,
+    cancellable: bool,
+) -> Result<Result<Value, String>, String> {
+    let (reader, writer) = conn;
+    let line = json!({"id": id, "method": method, "params": params}).to_string();
+    writer.write_all(line.as_bytes()).and_then(|()| writer.write_all(b"\n")).and_then(|()| writer.flush()).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    loop {
+        let reply = read_line(reader, deadline, cancellable)?;
+        let v: Value = serde_json::from_slice(&reply).map_err(|e| format!("bad reply from the window: {e}"))?;
+        if v.get("id").and_then(Value::as_u64) != Some(id) {
+            continue;
+        }
+        return Ok(if v.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(v.get("result").cloned().unwrap_or(Value::Null))
+        } else {
+            Err(v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_owned())
+        });
+    }
+}
+
+/// One reply line, at most [`MAX_REPLY_BYTES`], read by `deadline`.
+fn read_line(reader: &mut BufReader<TcpStream>, deadline: Instant, cancellable: bool) -> Result<Vec<u8>, String> {
+    let mut line = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("the window did not answer in time".into());
+        }
+        reader.get_ref().set_read_timeout(Some(left.min(CANCEL_POLL))).map_err(|e| e.to_string())?;
+        let room = (MAX_REPLY_BYTES + 1).saturating_sub(line.len() as u64);
+        // `read_until` keeps what it read before a timeout, so the line goes on where it stopped.
+        match reader.by_ref().take(room).read_until(b'\n', &mut line) {
+            Ok(0) => return Err("the window closed the connection".into()),
+            Ok(_) if line.ends_with(b"\n") => return Ok(line),
+            Ok(_) if line.len() as u64 > MAX_REPLY_BYTES => return Err("the window's reply is too long".into()),
+            Ok(_) => return Err("the window closed the connection".into()),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if cancellable && vectorcraft_engine::cancel::is_cancelled() {
+                    return Err("cancelled".into());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+impl Backend for Window {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if self.conn.is_none() {
+            self.connect().map_err(|e| format!("the VectorCraft window is not reachable: {e}; `{method}`: nothing was sent"))?;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let Some(conn) = self.conn.as_mut() else { return Err("not connected".into()) };
+        let cancellable = vectorcraft_engine::cancel::is_cancellable();
+        match round_trip(conn, id, method, params, cancellable) {
+            Ok(answer) => answer,
+            // Never sent again: the request may have run. The next call reconnects.
+            Err(e) => {
+                self.conn = None;
+                if e == "cancelled" {
+                    return Err(format!(
+                        "the VectorCraft window: `{method}` cancelled; the app may still finish what it was asked, which can't be stopped from here"
+                    ));
+                }
+                Err(format!("lost the connection to the VectorCraft window ({e}); `{method}` may or may not have run: inspect state before retrying"))
+            }
+        }
+    }
+
+    fn has_ui(&self) -> bool {
+        true
+    }
+
+    fn describe(&self) -> String {
+        format!("the open VectorCraft window ({})", self.addr)
+    }
+}
+
+// ---- The live backend --------------------------------------------------------------------------
+
+type SharedWindow = Arc<Mutex<Window>>;
+/// The headless session stays on the server's thread, as the backend does.
+type SharedHeadless = Rc<RefCell<Headless>>;
+
+/// Makes each new headless session (the CLI attaches the user's stores) from its automation roots.
+pub type HeadlessMaker = Box<dyn Fn(Option<Arc<AutomationRoots>>) -> Headless + Send + Sync>;
+
+/// What plain `vectorcraft-cli mcp` needs to find the window.
+pub struct LiveConfig {
+    /// The app's settings folder: connection file, token file and agent settings.
+    pub config_dir: PathBuf,
+    /// Reads the agent settings saved in a settings folder (`agents.json`).
+    pub read_settings: fn(&Path) -> AgentSettings,
+    /// Overrides the app's closed-app choice (`--when-closed`).
+    pub when_closed: Option<WhenAppClosed>,
+    /// The command's folders (`--automation-read-root`, `--automation-write-root`).
+    pub read_roots: Vec<PathBuf>,
+    pub write_root: Option<PathBuf>,
+    /// Starts the app; `None` when this install can't.
+    pub launch: Option<shared::LaunchFn>,
+    pub launch_timeout: Duration,
+    /// Whether agents may use the app now ([`allowed_now`]); tests replace it.
+    pub allowed: fn() -> bool,
+    /// The default agent folder for an empty folder setting; tests replace it.
+    pub default_folder: Option<PathBuf>,
+    /// Makes each new headless session.
+    pub headless: HeadlessMaker,
+}
+
+impl LiveConfig {
+    /// The settings in `config_dir` as `read_settings` reads them, the launcher's switch, the
+    /// default agent folder, and a plain headless session with a document.
+    pub fn new(config_dir: PathBuf, read_settings: fn(&Path) -> AgentSettings) -> Self {
+        Self {
+            config_dir,
+            read_settings,
+            when_closed: None,
+            read_roots: Vec::new(),
+            write_root: None,
+            launch: None,
+            launch_timeout: shared::LAUNCH_TIMEOUT,
+            allowed: allowed_now,
+            default_folder: craft::control::agents::default_folder(APP_NAME),
+            headless: Box::new(|roots| Headless::with_document().with_automation_roots(roots)),
+        }
+    }
+}
+
+/// Plain `vectorcraft-cli mcp`: every call goes to the open window while the person lets agents
+/// use it, otherwise to a headless session; a closed app follows the closed-app choice. The lookup
+/// is the shared `craft::automation::agents::Live`; a session that went headless stays headless.
+pub struct LiveBackend {
+    live: shared::Live<SharedWindow, SharedHeadless>,
+    config_dir: PathBuf,
+    read_settings: fn(&Path) -> AgentSettings,
+    default_folder: Option<PathBuf>,
+}
+
+impl LiveBackend {
+    pub fn new(cfg: LiveConfig) -> Self {
+        let LiveConfig { config_dir, read_settings, when_closed, read_roots, write_root, launch, launch_timeout, allowed, default_folder, headless } =
+            cfg;
+        // The router's own decision on the last lookup (it asks for consent, then makes the
+        // headless session, under one lock), so the session's file access follows that decision.
+        let agents_in = Arc::new(AtomicBool::new(false));
+        let decided = Arc::clone(&agents_in);
+        let consent = move |dir: &Path| {
+            let consent = Consent::new(allowed(), read_settings(dir));
+            decided.store(consent.allowed && consent.settings.allow_agent_control, Ordering::SeqCst);
+            consent
+        };
+        let connect = |w: &shared::Window| -> Result<SharedWindow, String> {
+            let mut window = Window::new(w.port, w.token.clone());
+            window.connect()?;
+            Ok(Arc::new(Mutex::new(window)))
+        };
+        let make_headless = move |wanted: &HeadlessFolders| -> Result<SharedHeadless, String> {
+            let roots = if wanted.read.is_empty() && wanted.write.is_none() {
+                // Agents the person let in are confined to the agent folders: when none can be
+                // used (the default one can't be made), the session gets no file access.
+                if agents_in.load(Ordering::SeqCst) { Some(AutomationRoots::none()) } else { None }
+            } else {
+                let read: Vec<&Path> = wanted.read.iter().map(PathBuf::as_path).collect();
+                let write: Vec<&Path> = wanted.write.as_deref().into_iter().collect();
+                Some(AutomationRoots::new(&read, &write)?.unwrap_or_else(AutomationRoots::none))
+            };
+            Ok(Rc::new(RefCell::new(headless(roots))))
+        };
+        let mut shared_cfg = shared::LiveConfig::new(APP_NAME, config_dir.clone(), consent, connect, make_headless);
+        shared_cfg.when_closed = when_closed;
+        shared_cfg.read_roots = read_roots;
+        shared_cfg.write_root = write_root;
+        shared_cfg.launch = launch;
+        shared_cfg.launch_timeout = launch_timeout;
+        shared_cfg.default_folder = default_folder.clone();
+        Self { live: shared::Live::new(shared_cfg), config_dir, read_settings, default_folder }
+    }
+
+    /// The folders the open window lets agents use, as the window opens them.
+    fn window_folders(&self) -> Value {
+        folders_answer(&(self.read_settings)(&self.config_dir).folders_with(self.default_folder.as_deref()))
+    }
+}
+
+impl Backend for LiveBackend {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        match self.live.resolve()? {
+            Route::Window(_) if method == FOLDERS_METHOD => Ok(self.window_folders()),
+            Route::Window(w) => w.lock().unwrap_or_else(PoisonError::into_inner).call(method, params),
+            Route::Headless(h) => h.borrow_mut().call(method, params),
+        }
+    }
+
+    fn has_ui(&self) -> bool {
+        matches!(self.live.resolve(), Ok(Route::Window(_)))
+    }
+
+    fn ui(&self) -> Result<bool, String> {
+        Ok(matches!(self.live.resolve()?, Route::Window(_)))
+    }
+
+    fn describe(&self) -> String {
+        "the open VectorCraft window while AI agents may use it (ArtCraft Launcher › Settings › AI agents), otherwise a session without a window"
+            .into()
+    }
+}

@@ -123,6 +123,86 @@ fn intersect_disjoint_is_error_and_no_change() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
 }
 
+/// Pathfinder refuses a selection that holds no paths (an image alone) and paths with an anchor
+/// that is not a finite number, and leaves the document and the undo history as they were.
+#[test]
+fn pathfinder_refuses_a_selection_without_paths_and_invalid_coordinates() {
+    let mut s = session();
+    let image = s
+        .edit("Place", |d, sel| {
+            d.images.insert("pic".into(), vectorcraft_doc::ImageBlob::png(vec![0; 8]));
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "pic".into(),
+                width: 2,
+                height: 2,
+                xf: Default::default(),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(d.default_layer(), 0, vectorcraft_doc::Node::new(id, NodeKind::Image(Box::new(im))))?;
+            sel.set([id]);
+            Ok(id)
+        })
+        .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("select paths"), "{e}");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = rect(&mut s, 5.0, 0.0, 10.0, 10.0);
+    s.edit("Break", |d, _| {
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(a).unwrap().kind {
+            path.subpaths[0].anchors[1].p.x = f64::NAN;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("invalid coordinates"), "{e}");
+    assert!(s.doc().unwrap().doc.node(a).is_some() && s.doc().unwrap().doc.node(b).is_some());
+    assert!(s.doc().unwrap().doc.node(image).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+}
+
+/// Divide refuses a cutting line with more segments than its planar map takes, instead of
+/// dividing the square without the line, and leaves the document and the undo history as they were.
+#[test]
+fn divide_refuses_cutting_lines_past_the_segment_cap() {
+    let mut s = session();
+    let base = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let cutter = NodeId(s.execute("path.create", &json!({"anchors": [{"x": -10, "y": 50}, {"x": 110, "y": 50}]})).unwrap()["id"].as_u64().unwrap());
+    // A zigzag across the square with one segment more than the cap, the square's four sides aside.
+    let segments = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS - 3;
+    s.edit("zigzag", |d, sel| {
+        let mut bp = vectorcraft_geom::BezPath::new();
+        bp.move_to((-10.0, 40.0));
+        for i in 1..=segments {
+            let x = -10.0 + 120.0 * i as f64 / segments as f64;
+            bp.line_to((x, if i % 2 == 0 { 40.0 } else { 60.0 }));
+        }
+        // Unfilled, so the zigzag stays open and cuts.
+        let n = d.node_mut(cutter).unwrap();
+        n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        n.kind = NodeKind::Path { path: PathData::from_bezpath(&bp), rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+        sel.set([cutter, base]);
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.divide", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("select fewer paths"), "{e}");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+}
+
 #[test]
 fn exclude_makes_compound() {
     let mut s = session();
