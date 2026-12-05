@@ -4,6 +4,7 @@ use super::slots::{
     same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
+use std::borrow::Cow;
 
 /// A slot's type made from the file's text document, and roughly where it lies on the document.
 pub(super) type Made = (Box<Node>, Option<Rect>);
@@ -183,7 +184,7 @@ pub(super) fn made_only(
         rest = shown.iter().filter(|o| !o.iter().any(|n| taken.contains(&n.id))).cloned().collect();
         &rest
     };
-    match see_page_type(&mut content, untaken) {
+    match see_page_type(infos, &mut content, untaken) {
         Some(0) => {}
         Some(_) => warn.push(PAGE_TYPE_LEFT_OUT.into()),
         None => note_unchecked(warn),
@@ -397,14 +398,17 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// Mark the made type that has at least half of a piece of the page's type where it draws (or round
 /// it, as far as strokes round type reach) as type the page draws. How many of the page's text
 /// objects no made type takes, shown or not: none that holds a piece of the object has its words
-/// ([`spelling`]). Past `MAX_PAIRS` comparisons nothing is marked or counted (`None`).
+/// ([`spelling`]). Made type has its story's words (`infos` says each slot's story): a story threaded
+/// through several frames is made whole in its first frame's text object, and the later frames,
+/// empty here, are threaded to it after this and show the rest of it. Past `MAX_PAIRS` comparisons
+/// nothing is marked or counted (`None`).
 ///
 /// The page can draw two text objects as one word: a word and a letter set apart from it (a swash
 /// "h" after "Spirit") come out of the page as one piece, "Spirith", that neither spells. A word
 /// left that is the last word of one text object holding the piece joined to the first word of
 /// another that holds it and draws after it, along the first one's lines, is theirs
 /// ([`joined_by_two`]).
-fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
+fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet.
     let mut objects: Vec<(Vec<Rect>, Vec<String>, bool)> =
@@ -412,6 +416,25 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<us
     let pieces: usize = objects.iter().map(|o| o.0.len()).sum();
     let mut budget = MAX_PAIRS.checked_sub(content.len().checked_mul(pieces)?)?;
     let holds = |drawn: Rect, r: &Rect| drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).area() >= 0.5 * r.area().max(1e-9);
+    let story_of = |k: usize| infos.get(k).and_then(|i| i.story);
+    // Each story's words and its text, from the made type of its frames (a space between them, so
+    // no word runs from one into the next).
+    let mut stories: std::collections::HashMap<u32, (String, String)> = Default::default();
+    for (k, c) in content.iter().enumerate() {
+        if let (Some(story), Content::Made(node, ..)) = (story_of(k), c) {
+            let (words, text) = stories.entry(story).or_default();
+            let frame = plain_text(node);
+            words.push(' ');
+            words.push_str(&spelling(&frame));
+            text.push(' ');
+            text.push_str(&frame);
+        }
+    }
+    // Each story's words as one string and one by one, worked out once and shared by its frames.
+    let stories: std::collections::HashMap<u32, (String, Arc<[String]>)> = stories
+        .into_iter()
+        .map(|(story, (words, text))| (story, (words, word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect())))
+        .collect();
     // The made type holding each object, in order: where it draws and its words.
     let mut holders: Vec<Vec<Arc<Holder>>> = vec![vec![]; objects.len()];
     let mut seen_slots = Vec::new();
@@ -421,11 +444,17 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<us
         let Some(drawn) = region.or_else(|| node.visual_bounds()) else { continue };
         let (spelled, holder) = match &node.kind {
             NodeKind::Text(t) => {
-                let text = t.plain_text();
+                let (spelled, pieces) = match story_of(slot).and_then(|s| stories.get(&s)) {
+                    Some((words, pieces)) => (Cow::Borrowed(words.as_str()), pieces.clone()),
+                    None => {
+                        let text = t.plain_text();
+                        (Cow::Owned(spelling(&text)), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect())
+                    }
+                };
                 let [a, b, ..] = t.xf.as_coeffs();
-                (spelling(&text), Some(Arc::new((drawn.center(), (a, b), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect()))))
+                (spelled, Some(Arc::new((drawn.center(), (a, b), pieces))))
             }
-            _ => (String::new(), None),
+            _ => (Cow::Borrowed(""), None),
         };
         for ((rects, words, held), by) in objects.iter_mut().zip(&mut holders) {
             if rects.iter().any(|r| holds(drawn, r)) {
@@ -455,7 +484,7 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<us
 
 /// A made text object that holds a piece of the page's type: the centre of where it draws, the
 /// way its lines run (the first column of its transform) and its words ([`spelling`]).
-type Holder = (Point, (f64, f64), Vec<String>);
+type Holder = (Point, (f64, f64), Arc<[String]>);
 
 /// Is `word` (a [`spelling`]) the last word of one of `by` joined to the first word of another of
 /// them that draws after it, along the first one's lines? Each part is a whole word of its text
@@ -592,7 +621,7 @@ pub(super) fn plan(
         note_unchecked(warn);
     }
     // The page's type that no made type takes is the spare type below.
-    let _ = see_page_type(&mut content, shown);
+    let _ = see_page_type(infos, &mut content, shown);
     for (k, c) in content.iter_mut().enumerate() {
         if let (Content::Page(parts), Some(Some(l))) = (c, lines.get(k)) {
             join_pieces(parts, l);

@@ -5240,6 +5240,30 @@ fn area_type_keeps_its_area_type_options() {
     assert_eq!(texts[2].area, vectorcraft_doc::AreaOptions::default());
 }
 
+/// Area type threaded through two frames takes the page's type in both: the story is made whole in
+/// its first frame's text object, and the second frame, empty until the thread is added, shows the
+/// rest of it, so the page's type there has its story's words. Nothing is noted as left out.
+#[test]
+fn threaded_area_type_takes_the_pages_type_in_its_later_frames() {
+    // Two frames side by side, 20 points tall: one line of 14 point type each, so the story's second
+    // paragraph flows into the second frame. Source Sans 3 is bundled, so the lines don't hang on
+    // the fonts installed.
+    let frame = |rect: (f64, f64, f64, f64)| {
+        format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(rect.0, rect.1, rect.2, rect.3))
+    };
+    let frames = [frame((10.0, 60.0, 45.0, 80.0)), frame((55.0, 60.0, 90.0, 80.0))];
+    let doc =
+        document_of(&frames, &[story("ONE\\rTWO\\r", &[0, 1], "/0 0", "/0 0 /1 14.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(frame_object(0, 0) + &frame_object(0, 1))), &doc);
+    // The page draws each paragraph on the first line of its frame.
+    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 66 moveto (ONE) show 55 66 moveto (TWO) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(text_of(&r.document.layers[0]).len(), 2, "{:?}", r.warnings);
+    assert_eq!(r.document.text_threads.len(), 1, "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
 /// A blank story in an area frame, hidden or shown, comes in as a text object that keeps its frame
 /// and draws nothing (its spaces kept), as VectorCraft's Type tool keeps an empty frame (#85, #154).
 /// As point type, hidden or shown, it draws nothing and has nothing to keep: it is left out, without
