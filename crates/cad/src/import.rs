@@ -5,9 +5,11 @@
 //! drawing units; by default the drawing's own unit at 1:1) or fitted to an artboard, centred
 //! or with the drawing's origin on the artboard's bottom-left corner. Each DXF layer holding art
 //! becomes a layer (hidden, frozen, locked and non-plotting layers keep that), or all art goes on
-//! one. Lines, polylines with arc segments, circles, arcs, ellipses, splines (NURBS), solid
-//! hatches, solids and regions become paths; text and multiline text point type; named blocks symbols
-//! (anonymous ones, such as dimensions, groups of their art). Colours (indexed and true colour),
+//! one. Lines, polylines with arc segments, circles, arcs, ellipses, splines (NURBS), solid and
+//! gradient hatches, pattern hatches' lines, solids and regions become paths; text and multiline
+//! text point type; named blocks symbols
+//! (anonymous ones, such as dimensions, groups of their art); raster images linked images of the
+//! files they name, clipped by their clip boundaries. Colours (indexed and true colour),
 //! lineweights, linetypes and transparency come through layers and blocks as CAD apps resolve
 //! them. External references draw the drawings they name ([`import_with`]). What can't come in is
 //! listed in the warnings.
@@ -16,6 +18,7 @@
 //!   blocks and layouts.
 //! - `entity`: entities to items (geometry and properties).
 //! - `curve`: bulges, arcs, ellipses and NURBS as Bézier paths.
+//! - `hatch`: pattern hatches' lines and gradient hatches' fills.
 //! - `text`: text values to plain text.
 //! - `acis`: a region's solid-modeler data as its outline.
 //! - `build`: items to the document.
@@ -25,6 +28,7 @@ mod acis;
 mod build;
 mod curve;
 mod entity;
+mod hatch;
 mod reader;
 mod text;
 mod xref;
@@ -133,15 +137,18 @@ pub fn is_dxf(bytes: &[u8]) -> bool {
 /// The tags of a DXF file, or of a DWG file converted to DXF ([`crate::dwg`]), and what the read
 /// left out: where the file is damaged, and what the DWG conversion couldn't read.
 fn tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
+    if let Some(why) = crate::dwg::unreadable(bytes) {
+        return Err(why);
+    }
     if crate::dwg::is_dwg(bytes) {
         let converted = crate::dwg::to_dxf(bytes)?;
         let (tags, mut notes) = dxf_tags(&converted.dxf)?;
         notes.extend(converted.notes.iter().cloned());
         return Ok((tags, notes));
     }
-    // R1.x and R2.x drawings (MC0.0, AC1.2 to AC2.10), and an AC10 header with no version number.
-    if [&b"AC10"[..], b"AC1.", b"AC2.", b"MC0."].iter().any(|magic| bytes.starts_with(magic)) {
-        return Err("this DWG drawing's version can't be read: save it from the CAD app as a DXF and open that".into());
+    // A DWG version code with nothing after it.
+    if [&b"AC10"[..], b"AD10"].iter().any(|magic| bytes.starts_with(magic)) {
+        return Err("DWG: the file is cut short".into());
     }
     dxf_tags(bytes)
 }
@@ -279,6 +286,8 @@ pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imp
 mod tests;
 #[cfg(test)]
 mod tests_dwg;
+#[cfg(test)]
+mod tests_image;
 #[cfg(test)]
 mod tests_region;
 #[cfg(test)]

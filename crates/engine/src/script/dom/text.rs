@@ -1539,7 +1539,8 @@ fn frames_path_text(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `removeAll()`: deletes every type object the collection lists in one command; a hidden or
-/// locked one, or one on a locked artboard, stops it first, as `PageItems.removeAll()` does.
+/// locked one, or one on a locked artboard, stops it first, as `PageItems.removeAll()` does, and
+/// so does an image the deletion would leave first in an ordinary group named as a tracing.
 fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
     let (doc, c) = frames_scope(h, a)?;
     let (ids, refused, on_locked, released, tracing) = with_doc(h, doc, |_, st| {
@@ -1563,7 +1564,7 @@ fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
-    // A clip group named as a tracing, released with an image left first, would become one.
+    // A group named as a tracing, cleared or released with an image left first, would become one.
     if tracing {
         return Err(HostError::Error(super::NOT_A_TRACING.into()));
     }
