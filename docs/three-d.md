@@ -80,7 +80,8 @@ pages describe it.
   16,777,216 pixels takes fewer; past that limit at one sample a pixel, or when the solid can't be placed in one
   image, the effect draws its shaded faces. The image keeps transparency where no surface is, or is white with
   `background: white`. The image shows opaque solid colors only: a solid painted with a gradient or a pattern, one
-  with graphics, a paint with an opacity below 100% or in a blending mode other than Normal, and a group member whose opacity mask or blending mode
+  with graphics, a paint with an opacity below 100% or in a blending mode other than Normal, a painted group member
+  whose own opacity or the opacity of a nested group holding it is below 100%, and a group member whose opacity mask or blending mode
   applies to its solid draw the shaded faces, as does a later geometry effect that reshapes paths but leaves images
   unchanged. Revolve on a group draws every member's surface in one image, and Revolve on a fill or stroke draws an
   image of that fill's or stroke's surface under the effects after it. The mode
