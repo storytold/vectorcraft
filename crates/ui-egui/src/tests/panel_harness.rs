@@ -298,6 +298,15 @@ impl Panel {
         self.after();
     }
 
+    /// A screen reader's action `kind` on the control of `role` named `name`.
+    pub(crate) fn access_role(&mut self, name: &str, role: Role, kind: craft::ui::testing::focus::AccessActionKind) {
+        self.frame();
+        let target = self.look_role(name, role);
+        self.take_input();
+        self.fixture.access(kind, &target);
+        self.after();
+    }
+
     /// Turns the wheel by `dy` points over `at`.
     pub(crate) fn scroll_at(&mut self, at: Pos2, dy: f32) {
         self.frame_with(vec![Event::PointerMoved(at)]);
@@ -484,6 +493,11 @@ impl Panel {
     /// beside its number box).
     pub(crate) fn value_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<String> {
         self.fixture.tree().value_of(self.look_role(name, role).node).map(str::to_owned)
+    }
+
+    /// The numeric value, range and step that the control of `role` named `name` reports to screen readers.
+    pub(crate) fn numeric_role(&self, name: &str, role: Role) -> Option<craft::ui::contract::Numeric> {
+        self.fixture.tree().numeric_of(self.look_role(name, role).node)
     }
 
     /// Whether a label named `name` has exactly `value`, where a field's static label may share its name and role.

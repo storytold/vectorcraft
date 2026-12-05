@@ -11,7 +11,7 @@ use craft::ui::runtime::commands::CommandStates;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
-use super::asset_export::{menu_rows, menu_states};
+use super::asset_export::{menu_rows, menu_states, thumb_image};
 use crate::dialogs::ExportForScreensDialog;
 use crate::tests::panel_harness::Panel;
 use crate::{Services, VectorcraftApp};
@@ -1156,5 +1156,21 @@ fn tile_menu_collects_canvas_art_as_one_or_multiple_assets_and_disables_empty_se
         assert_eq!(list.len(), 2);
         assert_eq!(list[1]["nodes"], if single { json!([a, b]) } else { json!([b]) });
         assert_eq!(picked(&p).len(), if single { 1 } else { 2 });
+    }
+}
+
+/// A tile's image is made in the words its objects were rendered into, for one object and for several.
+#[test]
+fn an_assets_tile_image_holds_the_rendered_words_without_a_copy() {
+    let (app, _, [a, b]) = app(false);
+    let doc = &app.session.active().unwrap().doc;
+    let node = |id: u64| doc.node(vectorcraft_doc::NodeId(id)).expect("the square");
+    let mut r = vectorcraft_render::Renderer::new();
+    for (what, art) in [("one object", vec![node(a)]), ("two objects", vec![node(a), node(b)])] {
+        crate::canvas::clear_handed_over();
+        let image = thumb_image(&mut r, doc, &art, 40).expect("the squares draw");
+        assert_eq!(image.size, [40, 40], "{what}: the tile's size");
+        assert!(image.pixels.iter().any(|p| p.a() > 0), "{what}: the tile shows the art");
+        crate::canvas::assert_handed_over(&image, what);
     }
 }

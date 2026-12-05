@@ -1,10 +1,12 @@
 //! A frame rendered in words ([`Renderer::render_words`]): the bytes [`Renderer::render`] returns,
-//! rendered straight into the words.
+//! rendered straight into the words. Node renders, thumbnails, regions with options and pattern
+//! swatches render in words the same way.
 
 use std::cell::Cell;
 
 use vectorcraft_color::{BlendMode as Blend, Color, Paint};
-use vectorcraft_doc::{Appearance, ColorMode, Node};
+use vectorcraft_doc::pattern::pattern_paint;
+use vectorcraft_doc::{Appearance, ColorMode, Node, PatternDef};
 use vectorcraft_geom::shapes;
 
 use crate::group::FINISHED;
@@ -94,4 +96,92 @@ fn a_region_in_words_holds_the_bytes_of_the_region_in_bytes() {
     let plain = page(ColorMode::Rgb, |d| vec![square(d)]);
     let words = Renderer::new().render_region_words(&plain, region, 1.3, false);
     assert_eq!(words.pixels.as_ptr() as usize, finished(), "a region's words are returned without a copy");
+}
+
+/// The page of [`page`] with [`square`], [`blending_group`] and a square filled with the pattern
+/// "Checks" (a red square in a 20 pt tile) on it.
+fn patterned() -> Document {
+    page(ColorMode::Rgb, |d| {
+        let red = rect(d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(1.0, 0.0, 0.0));
+        let mut def = PatternDef::new("Checks", vec![Arc::new(red)]);
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        d.patterns.push(def);
+        let filled = Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0);
+        let filled = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 30.0, 90.0, 90.0)), filled);
+        vec![square(d), blending_group(d), filled]
+    })
+}
+
+fn same_bytes(words: &Rendered<Vec<u32>>, bytes: &Rendered, what: &str) {
+    assert_eq!((words.width, words.height), (bytes.width, bytes.height), "{what}: the size");
+    assert!(bytemuck::cast_slice::<u32, u8>(&words.pixels) == bytes.pixels.as_slice(), "{what}: the same bytes");
+}
+
+#[test]
+fn nodes_thumbnails_and_swatches_in_words_hold_the_bytes_of_the_same_renders_in_bytes() {
+    let d = patterned();
+    let nodes = d.layers[0].children().expect("a layer").to_vec();
+    let view = Affine::scale(0.7) * Affine::translate((-4.0, -9.0));
+    let supersampled = RenderOptions { supersample: true, precise: true, image_mips: true, ..Default::default() };
+    for (i, n) in nodes.iter().enumerate() {
+        let bytes = Renderer::new().render_node(&d, n, 53, 41, view).expect("a node render");
+        let words = Renderer::new().render_node_words(&d, n, 53, 41, view).expect("a node render");
+        same_bytes(&words, &bytes, &format!("node {i}"));
+        for (what, background, opts) in [
+            ("transparent", None, RenderOptions::default()),
+            ("on white", Some([255; 4]), RenderOptions::default()),
+            ("on a translucent color", Some([10, 200, 90, 128]), RenderOptions::default()),
+            ("supersampled", None, supersampled.clone()),
+            ("supersampled on white", Some([255; 4]), supersampled.clone()),
+        ] {
+            let bytes = Renderer::new().render_node_thumbnail_with(&d, n, 37, background, &opts).expect("a thumbnail");
+            let words = Renderer::new().render_node_thumbnail_words_with(&d, n, 37, background, &opts).expect("a thumbnail");
+            same_bytes(&words, &bytes, &format!("node {i}'s thumbnail, {what}"));
+        }
+        let bytes = Renderer::new().render_node_thumbnail(&d, n, 31, Some([255; 4])).expect("a thumbnail");
+        let words = Renderer::new().render_node_thumbnail_words(&d, n, 31, Some([255; 4])).expect("a thumbnail");
+        same_bytes(&words, &bytes, &format!("node {i}'s thumbnail on white, default options"));
+        let bytes = Renderer::new().render_thumbnail(&d, n.id, 29).expect("a thumbnail");
+        let words = Renderer::new().render_thumbnail_words(&d, n.id, 29).expect("a thumbnail");
+        same_bytes(&words, &bytes, &format!("node {i}'s thumbnail by id"));
+    }
+    let region = Rect::new(5.0, 15.0, 70.0, 90.0);
+    for (what, opts) in [("outline", RenderOptions { outline: true, ..Default::default() }), ("supersampled", supersampled)] {
+        let bytes = Renderer::new().render_region_with(&d, region, 1.3, &opts);
+        let words = Renderer::new().render_region_with_words(&d, region, 1.3, &opts);
+        same_bytes(&words, &bytes, &format!("the region, {what}"));
+    }
+    let bytes = render_pattern_swatch(&d, "Checks", 23).expect("a swatch");
+    let words = render_pattern_swatch_words(&d, "Checks", 23).expect("a swatch");
+    same_bytes(&words, &bytes, "the pattern swatch");
+    assert!(render_pattern_swatch_words(&d, "Missing", 23).is_none(), "a pattern the document lacks has no swatch");
+    assert!(Renderer::new().render_thumbnail_words(&d, NodeId(u64::MAX), 29).is_none(), "a node the document lacks has no thumbnail");
+}
+
+#[test]
+fn nodes_thumbnails_and_swatches_in_words_are_returned_in_the_buffer_they_rendered_into() {
+    let d = patterned();
+    let n = d.layers[0].children().expect("a layer")[1].clone();
+    let mut r = Renderer::new();
+    let out = r.render_node_words(&d, &n, 40, 40, Affine::IDENTITY).expect("a node render");
+    assert_eq!(out.pixels.as_ptr() as usize, finished(), "a node's words are returned without a copy");
+    let supersampled = RenderOptions { supersample: true, ..Default::default() };
+    for background in [None, Some([255; 4])] {
+        for (what, opts) in [("", RenderOptions::default()), (" supersampled", supersampled.clone())] {
+            let out = r.render_node_thumbnail_words_with(&d, &n, 48, background, &opts).expect("a thumbnail");
+            let at = out.pixels.as_ptr() as usize;
+            assert_eq!(at, finished(), "background {background:?}{what}: a thumbnail's words are returned without a copy");
+        }
+    }
+    let out = r.render_node_thumbnail_words(&d, &n, 48, Some([255; 4])).expect("a thumbnail");
+    assert_eq!(out.pixels.as_ptr() as usize, finished(), "a thumbnail on a color's words are returned without a copy");
+    let out = r.render_words(&d, 64, 48, Affine::IDENTITY, &supersampled);
+    assert_eq!(out.pixels.as_ptr() as usize, finished(), "a supersampled frame's words are returned without a copy");
+    let out = r.render_thumbnail_words(&d, n.id, 32).expect("a thumbnail");
+    assert_eq!(out.pixels.as_ptr() as usize, finished(), "a thumbnail's words by id are returned without a copy");
+    let plain = page(ColorMode::Rgb, |d| vec![square(d)]);
+    let out = r.render_region_with_words(&plain, Rect::new(5.0, 15.0, 70.0, 90.0), 1.3, &RenderOptions::default());
+    assert_eq!(out.pixels.as_ptr() as usize, finished(), "a region's words with options are returned without a copy");
+    let out = render_pattern_swatch_words(&d, "Checks", 20).expect("a swatch");
+    assert_eq!(out.pixels.as_ptr() as usize, finished(), "a swatch's words are returned without a copy");
 }
