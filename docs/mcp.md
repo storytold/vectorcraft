@@ -12881,8 +12881,8 @@ artboard under `at`). `center: false` puts the drawing's origin (fitted art: its
 artboard's bottom-left corner; `mergeLayers` puts all art on one layer. Each DXF layer holding art becomes a layer
 (off and frozen layers hidden, locked ones locked, non-plotting ones non-printing). Lines, polylines (arc segments from
 bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their size), solids and hatches become paths (solid
-hatches filled; gradient hatches filled with a linear or radial gradient at their angle, in their two colors or one
-color shaded or tinted; pattern hatches as their pattern's lines clipped to the boundary, each cut into its dashes
+hatches filled; hatches follow their island style (normal, outer, ignore); gradient hatches filled with a linear or
+radial gradient at their angle, in their two colors or one color shaded or tinted; pattern hatches as their pattern's lines clipped to the boundary, each cut into its dashes
 and dots and stroked at the lineweight without the linetype; a pattern hatch with no usable pattern lines, with more
 than 20,000 dashes, or past the drawing's budget of 2,000,000 dashes or 200,000,000 clipping steps, as its boundary),
 text and multiline text point type, named blocks symbols

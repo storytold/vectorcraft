@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use kurbo::ParamCurve;
+use kurbo::{ParamCurve, Shape};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Justify, LineCap, Node, NodeKind, TextObject, Unit};
 use vectorcraft_geom::{Affine, FillRule, Point, Rect, shapes};
@@ -515,6 +515,313 @@ fn pattern_hatch(linetype: &'static str, dashes: &[(i32, &'static str)]) -> Vec<
     lines.extend_from_slice(if dashes.is_empty() { &[(79, "0")] } else { dashes });
     e.splice(seeds..seeds, lines);
     e
+}
+
+#[test]
+fn ignore_islands_hatches_fill_and_pattern_through_the_hole() {
+    let mut e = hatch("1");
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "ignore islands leaves only the outer square");
+    assert!(path.subpaths[0].closed);
+    assert!(area.appearance.fill().is_some_and(|f| !f.paint.is_none()));
+    let box_area = bounds(area).area();
+    assert!((path.to_bezpath().area().abs() - box_area).abs() < box_area * 1e-9, "the whole square is filled");
+
+    let mut e = pattern_hatch("CONTINUOUS", &[]);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [lines] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &lines.kind else { panic!("{:?}", lines.kind) };
+    assert_eq!(children.len(), 10, "the ten level lines are not cut by the hole");
+    let width = bounds(lines).width();
+    assert!(children.iter().all(|c| (bounds(c).width() - width).abs() < width * 1e-9), "each line spans the square");
+}
+
+#[test]
+fn hatch_island_styles_select_nested_boundary_levels() {
+    let mut e = hatch("1");
+    let count = e.iter().position(|p| p.0 == 91).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    e[count] = (91, "3");
+    let mut loops = Vec::new();
+    // Innermost first so nesting depends on geometry, not boundary order or flags.
+    for (lo, hi) in [("40", "60"), ("0", "100"), ("20", "80")] {
+        loops.extend([
+            (92, "2"),
+            (72, "0"),
+            (73, "1"),
+            (93, "4"),
+            (10, lo),
+            (20, lo),
+            (10, hi),
+            (20, lo),
+            (10, hi),
+            (20, hi),
+            (10, lo),
+            (20, hi),
+            (97, "0"),
+        ]);
+    }
+    e.splice(count + 1..end, loops);
+    for (style, expected) in [("0", 3), ("1", 2), ("2", 1), ("3", 3)] {
+        *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, style);
+        let r = open(&entities(&e), &points());
+        assert!(r.warnings.is_empty(), "style {style}: {:?}", r.warnings);
+        let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+        let count = match &area.kind {
+            NodeKind::Compound { children, rule } => {
+                assert_eq!(*rule, FillRule::EvenOdd);
+                children.len()
+            }
+            _ => area.path_data().unwrap().subpaths.len(),
+        };
+        assert_eq!(count, expected, "boundary loops for island style {style}");
+        assert!(area.appearance.fill().is_some_and(|f| !f.paint.is_none()));
+    }
+}
+
+#[test]
+fn hatch_ignore_islands_drops_small_island_far_from_origin() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    for (lo, hi) in [("100000000", "100000001"), ("100000000.2", "100000000.8")] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in [(lo, lo), (hi, lo), (hi, hi), (lo, hi)] {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    // Centered, so the art far from the drawing's origin lands on the canvas.
+    let r = open(&entities(&e), &ImportOptions { center: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the small island far from the origin is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_small_island_with_distant_outer_loop() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    *e.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "3");
+    let mut loops = Vec::new();
+    for (lo, hi) in [("0", "1"), ("0.2", "0.8"), ("100000000", "100000001")] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in [(lo, lo), (hi, lo), (hi, hi), (lo, hi)] {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    // Fitted to the artboard: the drawing spans more than the canvas holds at 1:1.
+    let r = open(&entities(&e), &ImportOptions { fit: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &area.kind else { panic!("both outer boundary loops must remain") };
+    assert_eq!(children.len(), 2, "the island is removed and both outer squares remain");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_tiny_island_with_distant_outer_loop() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    *e.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "3");
+    let mut loops = Vec::new();
+    for (lo, hi) in [("0", "0.000001"), ("0.0000002", "0.0000008"), ("100000000000", "100000000001")] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in [(lo, lo), (hi, lo), (hi, hi), (lo, hi)] {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    // Fitted to the artboard: the drawing spans more than the canvas holds at 1:1.
+    let r = open(&entities(&e), &ImportOptions { fit: true, ..points() });
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &area.kind else { panic!("both outer boundary loops must remain") };
+    assert_eq!(children.len(), 2, "the tiny island is removed and both outer squares remain");
+}
+
+#[test]
+fn hatch_ignore_islands_keeps_squares_sharing_an_edge() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    // The first vertex lies on the second square's left edge.
+    for vertices in [[("10", "0"), ("10", "10"), ("0", "10"), ("0", "0")], [("10", "0"), ("20", "0"), ("20", "10"), ("10", "10")]] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let NodeKind::Compound { children, .. } = &area.kind else { panic!("both boundary loops must remain") };
+    assert_eq!(children.len(), 2, "adjacent squares are both boundaries");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_square_touching_outer_boundary_at_a_vertex() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    // The island's first vertex touches the outer square's right edge, where
+    // winding is zero. Its other vertices and all segment midpoints are inside.
+    for vertices in [[("100", "50"), ("75", "75"), ("50", "50"), ("75", "25")], [("0", "0"), ("100", "0"), ("100", "100"), ("0", "100")]] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the touching island is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_square_sharing_two_outer_edges() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    for vertices in [[("50", "50"), ("100", "50"), ("100", "100"), ("50", "100")], [("0", "0"), ("100", "0"), ("100", "100"), ("0", "100")]] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the island sharing two outer edges is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_thin_island() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    for vertices in [
+        [("0", "0"), ("100", "0"), ("100", "0.00001"), ("0", "0.00001")],
+        [("10", "0.000002"), ("90", "0.000002"), ("90", "0.000008"), ("10", "0.000008")],
+    ] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the thin island is removed");
+}
+
+#[test]
+fn hatch_ignore_islands_drops_rotated_thin_island() {
+    let mut e = hatch("1");
+    let start = e.iter().position(|p| p.0 == 92).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    let mut loops = Vec::new();
+    // These are the previous test's corners turned 45 degrees about the origin.
+    for vertices in [
+        [("0", "0"), ("70.7106781187", "70.7106781187"), ("70.7106710476", "70.7106851897"), ("-0.00000707106781187", "0.00000707106781187")],
+        [
+            ("7.07106639765", "7.07106922608"),
+            ("63.6396088926", "63.6396117210"),
+            ("63.6396046499", "63.6396159636"),
+            ("7.07106215421", "7.07107346952"),
+        ],
+    ] {
+        loops.extend([(92, "2"), (72, "0"), (73, "1"), (93, "4")]);
+        for (x, y) in vertices {
+            loops.extend([(10, x), (20, y)]);
+        }
+        loops.push((97, "0"));
+    }
+    e.splice(start..end, loops);
+    *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, "2");
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+    let path = area.path_data().unwrap();
+    assert_eq!(path.subpaths.len(), 1, "the rotated thin island is removed");
+}
+
+#[test]
+fn hatch_island_work_limit_keeps_all_loops_and_warns_only_for_island_styles() {
+    let mut e = hatch("1");
+    let count = e.iter().position(|p| p.0 == 91).unwrap();
+    let hole = e.iter().position(|p| *p == (92, "0")).unwrap();
+    let end = e.iter().position(|p| p.0 == 75).unwrap();
+    e[count] = (91, "16");
+    // Keep the outer square and add 15 inner squares. With at least five path elements
+    // per square, 16 loops require at least 1,280 steps, over the test-time limit.
+    // Without the fallback, ignore style removes the inner squares.
+    let inner = [
+        (92, "2"),
+        (72, "0"),
+        (73, "1"),
+        (93, "4"),
+        (10, "20"),
+        (20, "20"),
+        (10, "80"),
+        (20, "20"),
+        (10, "80"),
+        (20, "80"),
+        (10, "20"),
+        (20, "80"),
+        (97, "0"),
+    ];
+    e.splice(hole..end, inner.repeat(15));
+    for style in ["2", "0"] {
+        *e.iter_mut().find(|p| p.0 == 75).unwrap() = (75, style);
+        let r = open(&entities(&e), &points());
+        let [area] = &r.document.layers[0].children().unwrap()[..] else { panic!("one hatch") };
+        let count = match &area.kind {
+            NodeKind::Compound { children, .. } => children.len(),
+            _ => area.path_data().unwrap().subpaths.len(),
+        };
+        assert_eq!(count, 16, "every boundary loop is kept for style {style}");
+        if style == "2" {
+            assert_eq!(r.warnings, ["hatches with too many boundary points to sort into islands are filled as if every loop were a boundary"]);
+        } else {
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        }
+    }
 }
 
 #[test]

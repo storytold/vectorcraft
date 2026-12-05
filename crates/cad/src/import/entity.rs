@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use kurbo::{BezPath, PathEl};
+use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Shape};
 use vectorcraft_doc::Justify;
 use vectorcraft_geom::{Affine, Point, Vec2};
 
@@ -21,6 +21,10 @@ const LINE_SPACING: f64 = 5.0 / 3.0;
 const MAX_CELLS: i64 = 10_000;
 /// The most copies all the array inserts of a file make together.
 const MAX_TOTAL_CELLS: i64 = 2_000_000;
+/// The most winding steps for island nesting: loops times boundary elements times samples.
+const MAX_ISLAND_WORK: usize = if cfg!(test) { 1_000 } else { 10_000_000 };
+/// The most segment midpoints sampled just inside each loop for island nesting.
+const MAX_ISLAND_SAMPLES: usize = 16;
 /// Art farther than this from the origin (drawing units) is damaged data, left out.
 const MAX_COORD: f64 = 1e12;
 /// How far fit and aligned text may be squeezed or stretched to span their two points: at width
@@ -198,6 +202,7 @@ const PATTERN_HATCH: &str = "pattern hatches without usable pattern lines come i
 const DENSE_PATTERN: &str = "pattern hatches of more than 20,000 dashes come in as their boundaries";
 const MANY_PATTERNS: &str = "the drawing's pattern hatches have more than 2,000,000 dashes in all: the rest come in as their boundaries";
 const MUCH_PATTERN_WORK: &str = "the drawing's pattern hatches take too much work to clip: the rest come in as their boundaries";
+const MUCH_ISLAND_WORK: &str = "hatches with too many boundary points to sort into islands are filled as if every loop were a boundary";
 const MESH_VERTICES: &str = "polygon meshes and polyface mesh faces whose vertices are missing are left out";
 const BIG_ARRAY: &str = "array inserts are limited to 10,000 copies each";
 const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all";
@@ -400,10 +405,95 @@ impl Converter {
 
     /// A hatch's art; `own`: its color, which a gradient without color records takes.
     fn hatch(&mut self, h: &model::Hatch, ocs: Affine, own: Col) -> Option<Geom> {
-        let mut bp = BezPath::new();
+        let mut loops = Vec::new();
         for l in &h.loops {
             let Some(path) = boundary(&l.path) else { break };
-            bp.extend(path);
+            loops.push(path);
+        }
+        let mut max_depth = match h.style {
+            1 => Some(1),
+            2 => Some(0),
+            _ => None,
+        };
+        if max_depth.is_some() {
+            let elements = loops.iter().fold(0usize, |total, path| total.saturating_add(path.elements().len()));
+            // Count each loop's samples against every loop, including its own containment checks.
+            if loops.len().saturating_mul(elements).saturating_mul(MAX_ISLAND_SAMPLES) > MAX_ISLAND_WORK {
+                self.warn(MUCH_ISLAND_WORK);
+                max_depth = None;
+            }
+        }
+        let nesting: Vec<_> = if max_depth.is_some() {
+            loops
+                .iter()
+                .map(|path| {
+                    let bounds = path.bounding_box();
+                    // Center each loop independently so distant loops do not erase small geometry.
+                    let center = bounds.center();
+                    let local = transformed(path.clone(), Affine::translate(-center.to_vec2()));
+                    let area = local.area();
+                    // Area divided by perimeter measures thickness independently of the loop's rotation.
+                    let perimeter = local.perimeter(bounds.width().max(bounds.height()) * 1e-3);
+                    let inset = if perimeter > 0.0 { area.abs() / perimeter * 1e-3 * area.signum() } else { 0.0 };
+                    let step = local.segments().count().div_ceil(MAX_ISLAND_SAMPLES).max(1);
+                    let mut samples: Vec<_> = local
+                        .segments()
+                        .step_by(step)
+                        .filter_map(|segment| {
+                            let tangent = match segment {
+                                PathSeg::Line(line) => line.deriv().eval(0.5),
+                                PathSeg::Quad(quad) => quad.deriv().eval(0.5),
+                                PathSeg::Cubic(cubic) => cubic.deriv().eval(0.5),
+                            }
+                            .to_vec2();
+                            let tangent = if tangent.hypot() > 0.0 { tangent } else { segment.end() - segment.start() };
+                            let length = tangent.hypot();
+                            if length == 0.0 {
+                                return None;
+                            }
+                            // Positive area puts the interior to the left of the tangent in y-up coordinates.
+                            Some(segment.eval(0.5) + Vec2::new(-tangent.y, tangent.x) * (inset / length))
+                        })
+                        .take(MAX_ISLAND_SAMPLES)
+                        .filter(|sample| local.winding(*sample) != 0)
+                        .collect();
+                    if samples.is_empty()
+                        && let Some(PathEl::MoveTo(first)) = local.elements().first()
+                    {
+                        samples.push(*first);
+                    }
+                    (bounds, center, local, area.abs(), samples)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut bp = BezPath::new();
+        for (i, path) in loops.iter().enumerate() {
+            if let Some(limit) = max_depth {
+                let (bounds, center, _, area, samples) = &nesting[i];
+                // Require geometric containment and a majority of samples so a shared
+                // edge or a single vertex on the boundary does not decide nesting.
+                let depth = nesting
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| {
+                        let (other_bounds, other_center, other, other_area, _) = &nesting[*j];
+                        let offset = *center - *other_center;
+                        *j != i
+                            && area < other_area
+                            && bounds.x0 >= other_bounds.x0
+                            && bounds.y0 >= other_bounds.y0
+                            && bounds.x1 <= other_bounds.x1
+                            && bounds.y1 <= other_bounds.y1
+                            && samples.iter().filter(|p| other.winding(**p + offset) != 0).count() > samples.len() / 2
+                    })
+                    .count();
+                if depth > limit {
+                    continue;
+                }
+            }
+            bp.extend(path.iter());
         }
         if bp.elements().is_empty() {
             return None;
