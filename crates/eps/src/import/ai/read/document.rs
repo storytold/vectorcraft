@@ -1004,10 +1004,17 @@ impl<'a> Reader<'a> {
 
     /// The space an image's matrix is in → where the art being read goes: [`Self::space`], and in a
     /// symbol's art (outside a pattern's definition) the canvas's space turned y up about art space's
-    /// origin there, as an instance's matrix in it is; `None` there without a template box.
+    /// origin there, as an instance's matrix in it is; `None` there without a template box. In a
+    /// pattern's definition whose images are written that way ([`Self::tile_images_about_canvas`]),
+    /// the matrix is in that same space (as the pattern's gradients are written about that point),
+    /// taken on into the pattern's space; plain art space without a template box.
     pub(super) fn image_space(&mut self) -> Option<Affine> {
+        let about_origin = self.canvas_origin().map(|o| Affine::new([1.0, 0.0, 0.0, -1.0, o.x, o.y]));
+        if self.pattern.is_some() && self.tile_images_about_canvas {
+            return Some(about_origin.map_or(FLIP, |c| FLIP * c));
+        }
         if self.pattern.is_none() && self.symbol.is_some() {
-            return self.canvas_origin().map(|o| Affine::new([1.0, 0.0, 0.0, -1.0, o.x, o.y]));
+            return about_origin;
         }
         Some(self.space())
     }

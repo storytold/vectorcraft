@@ -983,6 +983,54 @@ fn a_gradient_in_a_patterns_definition_is_placed_from_the_canvas() {
     assert!(geom.start.distance(Point::new(10.0, 0.0)) < 1e-9 && geom.end.distance(Point::new(10.0, -20.0)) < 1e-9, "{geom:?}");
 }
 
+/// An image in a pattern's definition is placed by a matrix written about the canvas point of art
+/// space's origin (here 7941, 7941), as the pattern's gradients are, in Illustrator's data and in
+/// VectorCraft's that says so: `[10 0 0 -10 -7941 7921]` spreads its 2 × 2 pixels over the 20 pt
+/// tile, which it would miss by about 7,900 pt read in plain art space. Data VectorCraft wrote
+/// before that, and other apps', have the matrix in the tile's own space, `[10 0 0 10 0 20]`.
+#[test]
+fn an_image_in_a_patterns_definition_is_placed_from_the_canvas() {
+    let (about_canvas, in_tile) = ("[ 10 0 0 -10 -7941 7921 ]", "[ 10 0 0 10 0 20 ]");
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    let own = crate::ai_editing::CREATOR_TEXT;
+    for (creator, marker, m) in [
+        ("Adobe Illustrator(R) 24.0", "", about_canvas),
+        (own, marker.as_str(), about_canvas),
+        (own, "", in_tile),
+        ("test", marker.as_str(), in_tile),
+        ("Adobe IllustratorX 1.0", "", in_tile),
+    ] {
+        let tile = rect_path(0.0, 0.0, 20.0, 20.0).replace('\n', "\n%_");
+        let pattern = format!(
+            "%AI3_BeginPattern: (Grain)\n(Grain) 0 0 20 20\n%_0 A\n%_0 Xw\n%_0 Ae\n%_u\n%_{tile}n\n\
+             %_%AI5_File:\n%_%AI5_BeginRaster\n%_() 1 XG\n%_/DeviceRGB XN\n%_{m} 2 2 0 Xh\n%_{m} 0 0 2 2 2 2 8 3 0 0 1 0 4 4 0 0\n\
+             %_%%BeginData: 15\nXI\nABCDEFGHIJKL%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n"
+        );
+        let file = stream(&format!("{pattern}{}", layer(&(rect_path(0.0, 0.0, 1.0, 1.0) + "f\n"))))
+            .replacen("%%Creator: test\n", &format!("%%Creator: {creator}\n{marker}"), 1)
+            .replace("%%EndComments", "%AI3_TemplateBox: 250.5 -250.5 250.5 -250.5\n%%EndComments");
+        let doc = read(file.as_bytes()).unwrap().doc;
+        let def = doc.pattern("Grain").unwrap();
+        let mut images = vec![];
+        let mut stack: Vec<&Node> = def.art.iter().map(|a| a.as_ref()).collect();
+        while let Some(n) = stack.pop() {
+            match &n.kind {
+                NodeKind::Image(im) => images.push(im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, 2.0, 2.0))),
+                _ => stack.extend(n.children().into_iter().flatten().map(|c| c.as_ref())),
+            }
+        }
+        let [placed] = images[..] else { panic!("{creator} {marker}: {:#?}", def.art) };
+        // The pattern's space is y down: the tile is 0..20 × -20..0 there.
+        let room = def.tile.inflate(1e-6, 1e-6);
+        assert!(
+            def.tile.area() > 0.0 && room.contains(placed.origin()) && room.contains(Point::new(placed.x1, placed.y1)),
+            "{creator} {marker}: {placed:?} in {:?}",
+            def.tile
+        );
+        assert!(placed.area() > 0.9 * def.tile.area(), "{creator} {marker}: {placed:?} covers the tile {:?}", def.tile);
+    }
+}
+
 /// A pattern whose definition it can't read whole isn't kept: a fill with it is something the file
 /// has that isn't read, where it shows. Its definition costs nothing else.
 #[test]
