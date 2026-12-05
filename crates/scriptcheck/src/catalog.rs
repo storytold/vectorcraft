@@ -76,8 +76,10 @@ pub(crate) const REFLECT: &str = "reflect";
 // The roots of the document model: https://ai-scripting.docsforadobe.dev/jsobjref/Application/
 pub(crate) const DOM_ROOTS: [&str; 4] = ["app", "activeDocument", "documents", "selection"];
 
-// Document methods that write the file they are given: https://ai-scripting.docsforadobe.dev/jsobjref/Document/
-pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "exportVariables", "imageCapture", "saveAs"];
+// Document methods that write the file they are given, or files in the folder they are given:
+// https://ai-scripting.docsforadobe.dev/jsobjref/Document/ and
+// https://www.indesignjs.de/indesignapi/illustrator/Document.html (exportForScreens)
+pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "exportVariables", "imageCapture", "saveAs", "exportForScreens"];
 // Application methods that read the file they are given: https://ai-scripting.docsforadobe.dev/jsobjref/Application/
 pub(crate) const DOM_FILE_READS: &[&str] = &["open"];
 
@@ -235,7 +237,7 @@ features! {
     Reflection "reflection" Language,
     ScriptuiDialog "scriptui.dialog" Dialogs,
     ScriptuiDrawing "scriptui.drawing" Dialogs,
-    ScriptuiPalette "scriptui.palette" HostOnly,
+    ScriptuiPalette "scriptui.palette" Dialogs,
     ScriptuiWindow "scriptui.window" Dialogs,
     SelectTool "selectTool" Dom,
     Socket "socket" HostOnly,

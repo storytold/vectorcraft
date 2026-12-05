@@ -5,6 +5,7 @@
 //! server all go through [`Session::execute`]. Tools (pointer gestures) are hosted here too and
 //! reduce to commands, so every gesture is journaled and replayable.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod cmd;
 pub mod file_access;
@@ -45,6 +46,9 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use journal::Journal;
 pub use tooling::{UiRequest, ViewInfo};
+/// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
+/// `main` and `dwg::use_own_worker` at startup.
+pub use vectorcraft_cad::dwg;
 pub use vectorcraft_doc as doc;
 pub use vectorcraft_doc::cancel;
 pub use vectorcraft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
@@ -406,6 +410,9 @@ pub struct Session {
     pub(crate) script_style_trail: script::StyleTrail,
     /// While a slice of a script runs in this session.
     pub(crate) script_in_run: bool,
+    /// The ScriptUI palettes the named engines' runs showed, and the events that wait for a run
+    /// ([`script::palettes`]).
+    pub(crate) script_palettes: script::palettes::Palettes,
     /// A script's `file.new` asked for Overprint Preview, which is turned on when the run ends and
     /// is not turned on when the run fails.
     pub(crate) overprint_after_run: bool,
@@ -458,6 +465,13 @@ pub struct Session {
     /// The pointer button is held: the last pointer event was a press or a drag, not a release or
     /// a move ([`Session::pointer_held`]).
     pub(crate) pointer_held: bool,
+    /// While [`Session::pointer_samples`] feeds a pass's samples to the tool, the tool's previews are
+    /// held in [`Self::sampled_preview`] instead of being applied.
+    pub(crate) holds_previews: bool,
+    /// The last preview the tool asked for during [`Session::pointer_samples`], not yet applied. It is
+    /// applied before any other action of the tool, before a preview of another command, and when the
+    /// samples end.
+    pub(crate) sampled_preview: Option<(String, serde_json::Value)>,
     /// The id and persistent options of the tool when the press under way began, which a dropped
     /// press puts back ([`Session::drop_tool_press`]).
     pub(crate) press_options: Option<(String, serde_json::Map<String, serde_json::Value>)>,

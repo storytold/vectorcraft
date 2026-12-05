@@ -252,15 +252,51 @@ pub fn ipp_queue_uri(server: Option<&str>, port: Option<u16>, printer: &str) -> 
             name.push_str(&format!("%{b:02X}"));
         }
     }
-    let has_port = match host.strip_prefix('[') {
-        Some(rest) => rest.split_once(']').is_some_and(|(_, after)| after.starts_with(':')),
-        None => host.contains(':'),
+    let (host, suffix) = if host.starts_with('[') {
+        (host, "")
+    } else {
+        host.rsplit_once(':')
+            .filter(|(_, last)| last.starts_with(|c: char| c.is_ascii_digit()))
+            .map_or((host, ""), |(name, _)| host.split_at(name.len()))
     };
+    let has_port =
+        !suffix.is_empty() || host.strip_prefix('[').and_then(|rest| rest.split_once(']')).is_some_and(|(_, after)| after.starts_with(':'));
+    let host = if !host.starts_with('[') && host.contains(':') { format!("[{host}]") } else { host.to_string() };
+    let host = host.replace('%', "%25");
     let port = match port {
         Some(port) if !has_port => format!(":{port}"),
         _ => String::new(),
     };
-    Some(format!("ipp://{host}{port}/printers/{name}"))
+    Some(format!("ipp://{host}{suffix}{port}/printers/{name}"))
+}
+
+/// The server CUPS reaches for `server` (`CUPS_SERVER` or a `ServerName`) when `IPP_PORT` gives `port`: a server
+/// named without a port of its own gets `port`, before any `/version=` suffix, and a bare IPv6 address gets brackets
+/// around it. A domain socket (a path), a server with a port, and any server when `port` is `None` stay as named.
+pub fn server_with_ipp_port(server: &str, port: Option<u16>) -> String {
+    let Some(port) = port else { return server.to_string() };
+    if server.starts_with('/') {
+        return server.to_string();
+    }
+    let (host, suffix) = server.find('/').map_or((server, ""), |at| server.split_at(at));
+    let host = match host.strip_prefix('[') {
+        Some(rest) if rest.split_once(']').is_some_and(|(_, after)| after.starts_with(':')) => return server.to_string(),
+        Some(_) => host.to_string(),
+        None if is_bare_ipv6(host) => format!("[{host}]"),
+        None if host.contains(':') || host.is_empty() => return server.to_string(),
+        None => host.to_string(),
+    };
+    format!("{host}:{port}{suffix}")
+}
+
+/// Whether `host` is an IPv6 address without brackets and without a port. CUPS (`cupsSetServer`) reads the text
+/// after the last `:` of an unbracketed server as its port when it starts with a digit, so `::1` and `2001:db8::1`
+/// are a host and a port there; an address whose last group starts with a letter (`fd00::cafe`) is the whole host,
+/// and a URI needs it in brackets.
+fn is_bare_ipv6(host: &str) -> bool {
+    !host.starts_with('[')
+        && host.matches(':').count() > 1
+        && !host.rsplit_once(':').is_some_and(|(_, last)| last.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// The port CUPS clients use for a server named without one, from the value of `IPP_PORT`: `None` when it is unset,
@@ -353,7 +389,10 @@ const NO_SCRIPT_PRINTING: &str = "Printing from scripts is not available here: t
 const SCRIPT_PRINT_FAILED: &str = "Printing from a script failed";
 
 /// Sends the jobs a script prepared, which the person approved, each to its printer. Every printer
-/// must still be one the service lists, by its exact name, or no job is sent. → `{sent}`, or
+/// must still be one the service lists, by its exact name, or no job is sent. When the desktop's
+/// worker sends them all, the status bar drops the failures of batches that failed before these
+/// were submitted and keeps its other hover notes; it shows a failure reported since then, or else
+/// the last job's note. → `{sent}`, or
 /// `{background: true}` while the desktop's worker sends them.
 pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPrint>) -> Result<Value, String> {
     let service = app.services.print.as_mut().filter(|s| s.scripts_may_print()).ok_or(NO_SCRIPT_PRINTING)?;
@@ -363,6 +402,7 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
     }
     let count = jobs.len();
     if let Some(submit) = service.shared_print() {
+        let failed_before = app.ui.script_print_failures;
         return crate::background::run(
             app,
             true,
@@ -371,23 +411,102 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
             move |_| send_each(&mut |job| submit(job), &jobs).map(|notes| json!({ "notes": notes })),
             move |app, result| {
                 let notes = result.inspect_err(|e| {
+                    app.ui.script_print_failures = app.ui.script_print_failures.wrapping_add(1);
                     let failure = format!("{SCRIPT_PRINT_FAILED}: {e}");
+                    let mut failures = std::mem::take(&mut app.ui.script_print_failure_notes);
                     let mut kept = app
                         .ui
                         .status_notes
                         .take()
                         .filter(|(status, notes)| *status == app.ui.status || notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)))
                         .map(|(_, notes)| notes)
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| {
+                            failures.clear();
+                            Vec::new()
+                        });
+                    if failures.len() >= 64 {
+                        let (_, index) = failures.remove(0);
+                        if kept.get(index).is_some_and(|n| n.starts_with(SCRIPT_PRINT_FAILED)) {
+                            kept.remove(index);
+                        }
+                        for (_, i) in &mut failures {
+                            if *i > index {
+                                *i -= 1;
+                            }
+                        }
+                    }
+                    for (_, i) in &mut failures {
+                        *i += 1;
+                    }
                     kept.insert(0, failure.clone());
+                    failures.push((app.ui.script_print_failures, 0));
                     io::show_with_notes(app, failure, kept);
+                    app.ui.script_print_failure_notes = failures;
                 })?;
-                let failed = app.ui.status_notes.clone().filter(|(_, notes)| notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)));
-                if let Some((status, kept)) = failed {
-                    io::show_with_notes(app, status, kept);
-                } else if !app.ui.status.starts_with(SCRIPT_PRINT_FAILED) {
-                    app.status(notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default());
+                let noted = app.ui.status_notes.as_ref().is_some_and(|(_, notes)| notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)));
+                if !noted {
+                    app.ui.script_print_failure_notes.clear();
+                    if !app.ui.status.starts_with(SCRIPT_PRINT_FAILED) {
+                        let note = notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default().to_string();
+                        let shown = app
+                            .ui
+                            .status_notes
+                            .as_ref()
+                            .filter(|(status, notes)| *status == app.ui.status && !notes.is_empty())
+                            .map(|(_, notes)| notes.clone());
+                        match shown {
+                            Some(mut kept) => {
+                                if !note.is_empty() {
+                                    if kept.len() > 1 && kept.first() == app.ui.script_print_receipt.as_ref() {
+                                        kept.remove(0);
+                                    }
+                                    kept.insert(0, note.clone());
+                                    app.ui.script_print_receipt = Some(note);
+                                }
+                                if let Some(first) = kept.first().cloned() {
+                                    io::show_with_notes(app, first, kept);
+                                }
+                            }
+                            None => app.status(note),
+                        }
+                    }
+                    return Ok(json!({ "sent": count }));
                 }
+                let mut kept = app.ui.status_notes.take().map(|(_, notes)| notes).unwrap_or_default();
+                let mut failures = std::mem::take(&mut app.ui.script_print_failure_notes);
+                let mut stale: Vec<usize> = failures.iter().filter(|(id, _)| *id <= failed_before).map(|(_, i)| *i).collect();
+                failures.retain(|(id, _)| *id > failed_before);
+                stale.sort_unstable();
+                for index in stale.into_iter().rev() {
+                    if !kept.get(index).is_some_and(|n| n.starts_with(SCRIPT_PRINT_FAILED)) {
+                        continue;
+                    }
+                    kept.remove(index);
+                    for (_, i) in &mut failures {
+                        if *i > index {
+                            *i -= 1;
+                        }
+                    }
+                }
+                if let Some(failure) = kept.iter().find(|n| n.starts_with(SCRIPT_PRINT_FAILED)).cloned() {
+                    io::show_with_notes(app, failure, kept);
+                } else {
+                    let note = notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default().to_string();
+                    if !note.is_empty() && !kept.is_empty() {
+                        if kept.first() == app.ui.script_print_receipt.as_ref() {
+                            kept.remove(0);
+                        }
+                        if !kept.is_empty() {
+                            kept.insert(0, note.clone());
+                            app.ui.script_print_receipt = Some(note.clone());
+                        }
+                    }
+                    match kept.first().cloned() {
+                        Some(first) => io::show_with_notes(app, first, kept),
+                        None => app.status(note),
+                    }
+                }
+                app.ui.script_print_failure_notes = failures;
                 Ok(json!({ "sent": count }))
             },
         );

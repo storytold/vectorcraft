@@ -30,6 +30,16 @@ pub(crate) struct Spec {
     pub pin_opening_artboard: bool,
 }
 
+impl Spec {
+    fn params(&self, app: &VectorcraftApp, fields: &DialogFields) -> Result<Value, String> {
+        let mut params = (self.params)(fields);
+        if self.command == "addon.arrange.artboardGuides" {
+            super::arrange::resolve_guides_artboard(app, &mut params)?;
+        }
+        Ok(params)
+    }
+}
+
 /// The add-on dialog open now and the live preview it drives; one at a time, since a preview owns the document.
 #[derive(Default)]
 pub(crate) struct AddonDialogs {
@@ -98,7 +108,7 @@ pub(crate) fn artboard_deletion_guard(app: &VectorcraftApp) -> Option<vectorcraf
     Some(vectorcraft_engine::ArtboardDeletionGuard {
         document: open.document?,
         artboard: open.artboard?,
-        message: tl!("Close Create Font Sheet before deleting its opening artboard.").to_owned(),
+        message: "Close Create Font Sheet before deleting its opening artboard.".to_owned(),
     })
 }
 
@@ -198,7 +208,7 @@ fn pump_commit(app: &mut VectorcraftApp) {
         app.addon_dialogs.preview = LivePreview::default();
         app.addon_dialogs.preview_error = None;
     }
-    let live = host.with(|h| h.get_mut_by_id::<HostedParamDialog>(id).map(|d| (d.is_previewing(), (spec.params)(d.fields()))));
+    let live = host.with(|h| h.get_mut_by_id::<HostedParamDialog>(id).map(|d| (d.is_previewing(), spec.params(app, d.fields()))));
     if missing_artboard {
         mem::take(&mut app.addon_dialogs.preview).cancel(app);
         app.status(tl!("The opening artboard was deleted. Reopen this dialog to continue."));
@@ -209,7 +219,15 @@ fn pump_commit(app: &mut VectorcraftApp) {
     {
         let mut preview = mem::take(&mut app.addon_dialogs.preview);
         let label = vectorcraft_engine::find_command(spec.command).map_or(spec.command, |command| command.label);
-        let answer = preview.run(app, *previewing, label, spec.command, params);
+        let answer = match params {
+            Ok(params) => preview.run(app, *previewing, label, spec.command, params),
+            Err(error) => {
+                preview.cancel(app);
+                preview = LivePreview::default();
+                app.status(error.clone());
+                Some(Err(error.clone()))
+            }
+        };
         app.addon_dialogs.preview = preview;
         if spec.command == super::select::points_only::COMMAND {
             match &answer {
@@ -238,11 +256,13 @@ fn pump_commit(app: &mut VectorcraftApp) {
                 preview.cancel(app);
                 app.status(tl!("The opening artboard was deleted. Reopen this dialog to continue."));
             } else {
-                let params = (spec.params)(&result.fields);
-                let answer = if spec.command == super::select::points_only::COMMAND {
-                    preview.commit_selection(app, spec.command, params)
-                } else {
-                    preview.commit(app, spec.command, params)
+                let answer = match spec.params(app, &result.fields) {
+                    Ok(params) if spec.command == super::select::points_only::COMMAND => preview.commit_selection(app, spec.command, params),
+                    Ok(params) => preview.commit(app, spec.command, params),
+                    Err(error) => {
+                        preview.cancel(app);
+                        Err(error)
+                    }
                 };
                 if let Err(error) = answer {
                     app.status(error);

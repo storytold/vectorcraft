@@ -186,6 +186,12 @@ pub(crate) fn shown_state_with(
     why_off: &mut dyn FnMut(&str) -> Option<Option<String>>,
 ) -> Option<(bool, Option<bool>)> {
     let en = why_off(id).is_none()
+        && (id != "ui.menuDialog"
+            || if p.get("command").and_then(Value::as_str) == Some("addon.arrange.artboardGuides") {
+                why_off("addon.arrange.artboardGuides").is_none()
+            } else {
+                app.session.active().is_some_and(|d| !d.selection.is_empty())
+            })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
     if (!en && hidden_when_disabled(id)) || swapped_out(id, why_off) || east_asian_hidden(app, id) {
@@ -346,7 +352,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         "file.reveal" => app.services.reveal.is_some() && app.session.active().is_some_and(|d| d.path.is_some()),
         "file.cancelExport" | "file.exportInBackground" => app.background.running(crate::background::Kind::Export),
         "file.cancelSave" | "file.saveInBackground" => app.background.running(crate::background::Kind::Save),
-        "file.cancelOpen" => !app.opening.pending.is_empty(),
+        "file.cancelOpen" => crate::opening::can_cancel(app),
         "file.openInBackground" => crate::opening::any_shown(app),
         "file.cancelPlace" => crate::placing::can_cancel(app),
         crate::dialogs::failed_plugins::COMMAND => vectorcraft_engine::cmd::plugin::failed_load_count(&app.session) > 0,
@@ -416,7 +422,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         "ui.saveBrushLibrary" => crate::panels::brushes::has_brushes(app),
         id if id.starts_with(crate::panels::brushes::USER_SLOT) => crate::panels::brushes::user_library(app, id).is_some(),
         "ui.spotColors" => app.session.active().is_some(),
-        "ui.menuDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "ui.menuDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty() || !d.doc.artboards.is_empty()),
         "ui.simplifyAuto" | "ui.simplifyMoreOptions" => crate::dialogs::simplify_slider::showing(app),
         "ui.smoothAuto" => crate::dialogs::smooth_slider::showing(app),
         "ui.recolorUndo" => crate::dialogs::recolor::can_step(app, true),

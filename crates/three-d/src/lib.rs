@@ -7,6 +7,7 @@
 //!
 //! [`fold`] finds the panels and hinges of a flat packaging blank from its fold lines.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod fold;
 mod solid;
@@ -26,7 +27,8 @@ pub use material::{Highlight, Material};
 mod caps;
 mod mesh;
 pub use mesh::{
-    Mesh, MeshPart, MeshedSolid, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh, revolve_mesh, revolve_mesh_surface,
+    Mesh, MeshPart, MeshProjection, MeshedSolid, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh, plane_meshed,
+    revolve_mesh, revolve_mesh_projection, revolve_mesh_surface,
 };
 mod shadow;
 pub use shadow::{
@@ -311,6 +313,23 @@ impl Revolve {
         let (sr, cr) = o.light_rotation.to_radians().sin_cos();
         let (sh, ch) = o.light_height.to_radians().sin_cos();
         [ch * cr, -ch * sr, if o.light_behind { -sh } else { sh }]
+    }
+
+    /// The directional lights the surface is shaded with: its [`Revolve::lights`], or the one light
+    /// its single-light settings describe.
+    pub fn active_lights(self) -> Vec<Light> {
+        let o = self.sanitized();
+        match o.lights {
+            Some(lights) => lights.iter().copied().collect(),
+            None => vec![Light {
+                rotation: o.light_rotation,
+                height: o.light_height,
+                behind: o.light_behind,
+                color: o.light_color,
+                intensity: o.light_intensity,
+                softness: o.light_softness,
+            }],
+        }
     }
 
     /// Light-direction orbits as (centre, cosine basis, sine basis), in view space.

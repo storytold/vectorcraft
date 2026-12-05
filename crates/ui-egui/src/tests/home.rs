@@ -164,6 +164,27 @@ fn home_lists_recent_files_and_a_click_opens_one() {
     assert!(!app.ui.status.is_empty(), "a file that can't be opened says so");
 }
 
+/// The Home screen heads its recent files "Recent Files", in the interface language where the catalog translates it.
+#[test]
+fn home_heads_the_recent_files_recent_files() {
+    use crate::i18n::LangExt as _;
+    let shown = |lang: &str| {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.session.prefs.interface_language = lang.into();
+        app.ui.recent_files = vec![std::env::temp_dir().join("vectorcraft-home-heading").join("Drawing.svg").to_string_lossy().into_owned()];
+        home_screen(app)
+    };
+    let home = shown("en");
+    assert!(home.shows("Recent Files"), "the recent files are headed Recent Files");
+    assert!(!home.shows("Recent"), "not Recent alone");
+    let home = shown("de");
+    let de = crate::i18n::Lang::from_code("de").expect("German is registered");
+    let german = crate::i18n::tr(de, "Recent Files");
+    // Without a German row for Recent Files, the framework's heading stays.
+    let heading = if german == "Recent Files" { crate::i18n::tr_id(de, "startScreen.recent", "Recent") } else { german };
+    assert!(home.shows(heading), "German shows {heading}");
+}
+
 /// The Home screen has a Learn section: every tutorial of the Learn panel under its skill. A
 /// tutorial shows the Learn panel at its steps and no document is opened; the Quick skill guide
 /// shows its list of skills.

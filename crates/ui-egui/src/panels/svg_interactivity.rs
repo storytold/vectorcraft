@@ -4,6 +4,9 @@
 //! objects' events, and a click on one picks it to edit. Remove Selected Entry
 //! (`svgInteractivity.removeEvent`) and the panel menu's Clear Events (`svgInteractivity.clearEvents`)
 //! remove them; Link JavaScript Files… opens the JavaScript Files dialog (`ui.javascriptFilesDialog`).
+//! A right-click on an event row (or Shift+F10 on the focused row) picks that event and opens its
+//! menu: Remove Event, Clear Events and Link JavaScript Files…, the same commands as the footer and
+//! the panel menu.
 //! Everything reads `svgInteractivity.info`.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -17,7 +20,7 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow};
-use craft::ui::menu::PanelRow;
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::SubmitKey;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
@@ -35,6 +38,13 @@ pub const ID: &str = "svgInteractivity";
 /// The engine command of the panel menu's one row.
 const CLEAR_EVENTS: &str = "svgInteractivity.clearEvents";
 
+/// What the footer or a row's menu picked, run once the list is drawn.
+#[derive(Clone, Copy)]
+enum RowAction {
+    Clear,
+    LinkFiles,
+}
+
 /// The SVG Interactivity panel's own state, kept while the app runs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SvgInteractivityPanel {
@@ -51,8 +61,8 @@ pub(crate) struct Info {
     script_target: Option<egui::IdSalt>,
 }
 
-/// What [`info`] was read for: drawing (uid and File Revert count), revision, and selection size and ends.
-pub(crate) type SelKey = ((u64, u64), u64, usize, Option<NodeId>, Option<NodeId>);
+/// What [`info`] was read for: drawing (uid and File Revert count), revision, and selected objects.
+pub(crate) type SelKey = ((u64, u64), u64, Vec<NodeId>);
 
 /// A side label's text without its colon: the label draws the colon itself
 /// (`CommonWords::caption`), so the catalog's "Event:" keeps its translation here.
@@ -61,16 +71,11 @@ pub(crate) fn caption(label: &'static str) -> &'static str {
     crate::i18n::t(label).trim_end_matches(':')
 }
 
-fn sel_key(app: &VectorcraftApp) -> Option<SelKey> {
-    let st = app.session.active()?;
-    let sel = &st.selection.objects;
-    Some(((st.uid, st.reverts), st.revision, sel.len(), sel.first().copied(), sel.last().copied()))
-}
-
 /// The memoized [`Info`] when it was read for the current document and selection.
 fn cached(app: &VectorcraftApp) -> Option<&Info> {
-    let key = sel_key(app)?;
-    app.canvas.svg_info.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v)
+    let st = app.session.active()?;
+    let (((uid, reverts), revision, selection), info) = app.canvas.svg_info.as_ref()?;
+    (*uid == st.uid && *reverts == st.reverts && *revision == st.revision && selection == &st.selection.objects).then_some(info)
 }
 
 /// `svgInteractivity.info`, read again only when the document or the selection changes.
@@ -78,7 +83,8 @@ pub(crate) fn info(app: &mut VectorcraftApp) -> Info {
     if let Some(v) = cached(app) {
         return v.clone();
     }
-    let Some(key) = sel_key(app) else { return Info::default() };
+    let Some(st) = app.session.active() else { return Info::default() };
+    let key = ((st.uid, st.reverts), st.revision, st.selection.objects.clone());
     let r = app.session.execute("svgInteractivity.info", &json!({})).unwrap_or_default();
     let events = r["events"]
         .as_array()
@@ -134,7 +140,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let rows_stamp = stamp.finish();
     let mut remove = None;
     let mut footer_pick = None;
-    let has_doc = app.session.active().is_some();
+    let mut row_action = None;
+    let document = app.session.active().map(|st| st.uid);
+    let has_doc = document.is_some();
+    let can_clear = clearable(&info);
     let listed = events.iter().any(|(e, _)| e == event);
     Stack::new()
         .fill()
@@ -155,9 +164,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
             let selection = if listed { Selection::single(event.to_string()) } else { Default::default() };
             let mut list = List::<String>::new(tl!("Events"))
+                // Keep each row menu with the drawing and artwork it was opened for.
+                .id(ui.scope_id().with(("svg-events", document, info.script_target)))
                 .select(SelectMode::Single)
                 .arrows_select(true)
                 .deletable(true)
+                .row_menu()
                 .rows_stamp(rows_stamp)
                 .selection(Bind::given(selection))
                 .sizing(Sizing::Fill);
@@ -180,11 +192,28 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         }
                     }
                     CollectionEvent::Activate(key) => pick = Some(key),
+                    // The menu acts on the row it opened on, so that row becomes the picked event.
+                    CollectionEvent::ContextMenu(request) => pick = Some(request.key),
                     CollectionEvent::Delete(_) => {
                         remove = pick.as_deref().or(listed.then_some(event)).map(str::to_owned);
                     }
                     _ => {}
                 }
+            }
+            // `list.menu` is `None` once its row leaves the list.
+            if let Some(request) = list.menu {
+                let key = request.key.clone();
+                Menu::context(request.key, &list.response).show(ui, |ui, _| {
+                    if MenuItem::new(tl!("Remove Event")).show(ui).ran {
+                        remove = Some(key.clone());
+                    }
+                    if MenuItem::new(tl!("Clear Events")).enabled(can_clear).show(ui).ran {
+                        row_action = Some(RowAction::Clear);
+                    }
+                    if MenuItem::new(tl!("Link JavaScript Files…")).enabled(has_doc).show(ui).ran {
+                        row_action = Some(RowAction::LinkFiles);
+                    }
+                });
             }
         });
     if let Some(e) = pick {
@@ -200,10 +229,17 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     match footer_pick {
         Some(0) => remove = Some(event.to_string()),
-        Some(1) => {
+        Some(1) => row_action = Some(RowAction::LinkFiles),
+        _ => {}
+    }
+    match row_action {
+        Some(RowAction::Clear) => {
+            app.run(CLEAR_EVENTS, json!({})).ok();
+        }
+        Some(RowAction::LinkFiles) => {
             crate::menus::invoke(app, "ui.javascriptFilesDialog", json!({}));
         }
-        _ => {}
+        None => {}
     }
     if let Some(event) = remove
         && app.run("svgInteractivity.removeEvent", json!({ "event": event })).is_ok_and(|out| out["changed"].as_u64().unwrap_or(0) > 0)
@@ -221,9 +257,14 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 /// Clear Events is on while the objects have events. The panel reads the events each frame it shows; a
 /// panel that is not shown leaves the row off.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    // (Where the objects' events differ, some of them have events.)
-    let any = cached(app).is_some_and(|info| info.has && info.events.as_ref().is_none_or(|l| !l.is_empty()));
+    let any = cached(app).is_some_and(clearable);
     states.set(CommandRef::new(CLEAR_EVENTS), CommandState::new().enabled(any));
+}
+
+/// Clear Events has something to clear: the objects have events. (Where their events differ, some
+/// of them have events.)
+fn clearable(info: &Info) -> bool {
+    info.has && info.events.as_ref().is_none_or(|l| !l.is_empty())
 }
 
 /// The panel's own `ui.svgInteractivity.*` commands: it has none, because its menu row is the engine
@@ -480,5 +521,139 @@ mod tests {
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         assert_eq!(panel.value(caption("JavaScript:")).as_deref(), Some(script.as_str()));
         assert!(panel.in_view(&last), "the picker scrolls the selected event into view");
+    }
+
+    /// A rectangle with two events, `onclick: 1;` and `onmouseover: 2;`, in the panel.
+    fn two_events() -> Panel {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}));
+        run(&mut app, "svgInteractivity.setEvent", json!({"event": "onclick", "script": "1;"}));
+        run(&mut app, "svgInteractivity.setEvent", json!({"event": "onmouseover", "script": "2;"}));
+        Panel::new(app, show)
+    }
+
+    fn undo_len(panel: &Panel) -> usize {
+        panel.app().session.active().unwrap().history.undo.len()
+    }
+
+    #[test]
+    fn row_menu_picks_its_row_and_removes_that_event_in_one_undo_step() {
+        let mut panel = two_events();
+        panel.click("onclick: 1;");
+        assert_eq!(panel.value(caption("JavaScript:")).as_deref(), Some("1;"));
+
+        panel.secondary_click("onmouseover: 2;");
+        assert_eq!(panel.value(caption("JavaScript:")).as_deref(), Some("2;"), "the right-clicked row is picked");
+        let undo = undo_len(&panel);
+        panel.click_menu_item(tl!("Remove Event"));
+        panel.frame();
+        assert!(!panel.shows("onmouseover: 2;"), "the right-clicked event is removed");
+        assert!(panel.shows("onclick: 1;"), "the event picked before the right-click stays");
+        assert_eq!(undo_len(&panel), undo + 1);
+
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        assert!(panel.shows("onmouseover: 2;"), "one undo brings it back");
+    }
+
+    #[test]
+    fn row_menu_offers_the_panel_menu_and_footer_commands() {
+        let mut panel = two_events();
+        panel.secondary_click("onclick: 1;");
+        let mut states = CommandStates::default();
+        menu_states(&panel.app(), &mut states);
+        let panel_menu_clear = states.remove(&CommandRef::new(CLEAR_EVENTS)).is_some_and(|s| s.is_enabled());
+        assert_eq!(panel.menu_item_enabled(tl!("Clear Events")), panel_menu_clear, "Clear Events follows the panel menu");
+        assert!(panel.menu_item_enabled(tl!("Link JavaScript Files…")), "a document is open");
+
+        let undo = undo_len(&panel);
+        panel.click_menu_item(tl!("Clear Events"));
+        panel.frame();
+        assert!(!panel.shows("onclick: 1;") && !panel.shows("onmouseover: 2;"));
+        assert_eq!(undo_len(&panel), undo + 1);
+    }
+
+    #[test]
+    fn keyboard_row_menu_opens_on_the_focused_row_and_escape_returns_focus() {
+        let mut panel = two_events();
+        panel.click("onclick: 1;");
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        panel.key(egui::Key::F10, egui::Modifiers::SHIFT);
+        panel.frame();
+        assert!(panel.menu_item_enabled(tl!("Remove Event")));
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.frame();
+        assert!(!panel.shows_role(tl!("Remove Event"), craft::ui::contract::Role::MENU_ITEM));
+        assert!(panel.focused("onmouseover: 2;"), "Escape gives focus back to the row");
+
+        // Enter runs the menu's first row, Remove Event, announced in that frame like the footer's.
+        panel.key(egui::Key::F10, egui::Modifiers::SHIFT);
+        panel.frame();
+        let enter =
+            |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        panel.frame_with(vec![enter(true)]);
+        let removed = crate::i18n::fmt(tl!("Removed SVG event {event}"), &[("event", "onmouseover")]);
+        let announced = panel.announces(&removed);
+        panel.frame_with(vec![enter(false)]);
+        panel.frame();
+        assert!(announced, "the removal is announced like the footer's");
+        assert!(!panel.shows("onmouseover: 2;"));
+        assert!(panel.shows("onclick: 1;"));
+    }
+
+    #[test]
+    fn row_menu_closes_when_artwork_selection_changes_in_the_same_document() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        let ids = [0, 20, 40, 60].map(|x| run(&mut app, "shape.rectangle", json!({"x": x, "y": 0, "width": 10, "height": 10}))["id"].clone());
+        run(&mut app, "svgInteractivity.setEvent", json!({"ids": ids, "event": "onclick", "script": "1;"}));
+        let first = json!({"ids": [ids[0], ids[1], ids[3]]});
+        let second = json!({"ids": [ids[0], ids[2], ids[3]]});
+        run(&mut app, "select.set", first.clone());
+        let mut panel = Panel::new(app, show);
+        let item = tl!("Remove Event");
+        let role = craft::ui::contract::Role::MENU_ITEM;
+        panel.secondary_click("onclick: 1;");
+        assert!(panel.menu_item_enabled(item));
+
+        // Only the middle object changes, and both selections display the exact same row.
+        run(&mut panel.app(), "select.set", second);
+        panel.frame();
+        assert!(panel.shows("onclick: 1;"));
+        assert!(!panel.shows_role(item, role));
+
+        run(&mut panel.app(), "select.set", first);
+        panel.frame();
+        assert!(!panel.shows_role(item, role), "the old menu stays closed on return");
+        panel.secondary_click("onclick: 1;");
+        assert!(panel.menu_item_enabled(item), "the row can open a fresh menu");
+    }
+
+    #[test]
+    fn row_menu_closes_when_its_row_disappears_or_the_document_changes() {
+        let mut panel = two_events();
+        panel.secondary_click("onmouseover: 2;");
+        assert!(panel.menu_item_enabled(tl!("Remove Event")));
+        run(&mut panel.app(), "svgInteractivity.removeEvent", json!({"event": "onmouseover"}));
+        panel.frame();
+        assert!(!panel.shows_role(tl!("Remove Event"), craft::ui::contract::Role::MENU_ITEM));
+
+        // A second document whose object has the same event: switching to it shows a row of the same
+        // name, which the menu must not carry over to.
+        {
+            let mut app = panel.app();
+            run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+            run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}));
+            run(&mut app, "svgInteractivity.setEvent", json!({"event": "onclick", "script": "1;"}));
+            app.run("window.nextDocument", json!({})).unwrap();
+        }
+        panel.frame();
+        panel.secondary_click("onclick: 1;");
+        assert!(panel.menu_item_enabled(tl!("Remove Event")));
+        panel.app().run("window.nextDocument", json!({})).unwrap();
+        panel.frame();
+        assert!(panel.shows("onclick: 1;"), "the other document lists the same event");
+        assert!(!panel.shows_role(tl!("Remove Event"), craft::ui::contract::Role::MENU_ITEM));
     }
 }

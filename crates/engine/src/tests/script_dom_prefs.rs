@@ -104,6 +104,8 @@ fn yes_to_the_confirm_turns_the_warning_off() {
         error_icon: false,
         no_as_default: true,
         preset: String::new(),
+        color: None,
+        cmyk_document: false,
     };
     assert_eq!(s.script_dialog(), Some(want));
     assert!(s.script_dialog_turns_warning_off());

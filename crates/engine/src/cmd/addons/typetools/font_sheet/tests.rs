@@ -102,6 +102,7 @@ fn a_filter_picks_families_and_all_styles_lists_each_style() {
     let r = s.execute(COMMAND, &json!({"filter": "  sOURCE s ", "labels": false})).unwrap();
     let e = entries(&group(&s, &r));
     let names: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(e.len() >= 2 && names.len() == e.len(), "{names:?}");
     assert!(names.contains(&"Source Sans 3") && names.contains(&"Source Serif 4"), "{names:?}");
     assert!(names.iter().all(|n| n.to_lowercase().contains("source s")), "{names:?}");
     assert!(e.iter().all(|(_, t)| t.runs.len() == 1 && t.plain_text() == DEFAULT_TEXT), "no labels: the sample alone");
@@ -127,6 +128,7 @@ fn columns_share_the_room_inside_the_margin() {
     let e = entries(&group(&s, &r));
     // The first column fills before the second starts, so all three share it.
     let xs: Vec<f64> = e.iter().map(|(_, t)| origin(t).0).collect();
+    assert!(!xs.is_empty(), "the sheet has entries");
     assert!(xs.iter().all(|x| (x - board.x0 - 50.0).abs() < 1e-9), "{xs:?}");
     // One row per column: each entry starts a column, (500 − 2 × 12) / 3 wide plus the gap apart.
     let r = s.execute(COMMAND, &json!({"families": BUNDLED, "columns": 3, "margin": 50, "gap": 12, "size": 150})).unwrap();
@@ -272,6 +274,34 @@ fn coverage_checks_the_capitals_all_caps_draws() {
         .unwrap_or_else(|| panic!("Inter has every character whose capitals it has"));
     let r = s.execute(COMMAND, &json!({"families": ["Inter"], "labels": false, "text": uncased.to_string()})).unwrap();
     assert_eq!(r["fallback"], json!(["Inter"]), "{uncased:?}: {r}");
+}
+
+/// Small Caps in the normal character style draws lowercase letters as capitals too, so a font with
+/// a lowercase letter but not its capital is named in `fallback`, plain and composite fonts alike.
+#[test]
+fn coverage_checks_the_capitals_small_caps_draws() {
+    let mut s = session();
+    let face = FontDb::global().face("Inter", "Regular").unwrap();
+    let lower = (0x80..0x3000u32)
+        .filter_map(char::from_u32)
+        .find(|&c| {
+            let mut up = c.to_uppercase();
+            c.is_lowercase() && face.covers(c) && up.len() == 1 && up.next().is_some_and(|u| u != c && !face.covers(u))
+        })
+        .unwrap_or_else(|| panic!("Inter has no lowercase letter without its capital"));
+    let font = json!({"name": "CF Sheet Small Caps", "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Inter"}}});
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font]})).unwrap();
+    let text = lower.to_string();
+    let families = json!(["Inter", "CF Sheet Small Caps"]);
+    let r = s.execute(COMMAND, &json!({"families": families, "labels": false, "text": text})).unwrap();
+    assert_eq!(r["fallback"], json!([]), "{lower:?}: {r}");
+    s.execute("charStyle.edit", &json!({"name": "[Normal Character Style]", "to": "[Normal Character Style]", "attrs": {"small_caps": 70}})).unwrap();
+    let r = s.execute(COMMAND, &json!({"families": families, "labels": false, "text": text})).unwrap();
+    assert_eq!((&r["count"], &r["skipped"]), (&json!(2), &json!([])), "{r}");
+    let e = entries(&group(&s, &r));
+    assert_eq!(e.len(), 2);
+    assert!(e[0].1.runs[0].style.small_caps.is_some());
+    assert_eq!(r["fallback"], families, "{lower:?}: {r}");
 }
 
 #[test]
