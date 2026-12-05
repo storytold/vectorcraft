@@ -6468,6 +6468,52 @@ fn a_middle_button_drag_keeps_the_parts_of_a_pixel_it_moves() {
     step(&mut app, vec![middle(to, false)]);
 }
 
+/// A fit the app asks for after a pan by parts of a device pixel, at the zoom the pan kept, puts the view at the fitted
+/// center exactly: the pan's leftover part of a pixel does not round it.
+#[test]
+fn a_fit_after_a_pan_by_part_of_a_pixel_keeps_its_exact_center() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0));
+        let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.25);
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
+    let fitted = app.canvas_view().unwrap();
+    let at = fitted.rect.center();
+    // The pans start from a view whose document origin is between device pixels of the fitted one.
+    {
+        let v = app.view_mut().unwrap();
+        v.center = Point::new(v.center.x + 0.37, v.center.y + 0.21);
+    }
+    step(&mut app, vec![]);
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.3, -0.45),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..3 {
+        step(&mut app, vec![egui::Event::PointerMoved(at), wheel.clone()]);
+    }
+    let panned = app.canvas_view().unwrap();
+    assert_ne!(panned.center, fitted.center, "the wheel pans the view");
+    assert_eq!(panned.zoom, fitted.zoom, "the pan keeps the zoom");
+    assert!(app.view().unwrap().pan_rest.is_some(), "the pan keeps a rest");
+    app.view_mut().unwrap().fitted = false;
+    step(&mut app, vec![]);
+    let refit = app.canvas_view().unwrap();
+    assert_eq!(refit.zoom, fitted.zoom, "the fit gives the same zoom");
+    let (got, want) = (refit.affine() * Point::ZERO, fitted.affine() * Point::ZERO);
+    assert!((got.x - want.x).abs() < 1e-6 && (got.y - want.y).abs() < 1e-6, "the fit is not rounded: {got:?}, fitted at {want:?}");
+}
+
 /// Installing, replacing or removing a plug-in draws a document with a plug-in effect again, and a
 /// pan from the frame drawn before the change renders whole instead of copying its pixels. The key
 /// of a document without a plug-in effect does not follow the plug-ins. The other tests share the

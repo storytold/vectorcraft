@@ -186,6 +186,8 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     if refit && queued.is_empty() {
         queued.push(ViewRequest::Place(ViewCommands::FitArtboard));
     }
+    // A view the app asks for this pass (a fit, a zoom command) keeps its exact center.
+    let requested = !queued.is_empty();
     let mut cv = view.canvas(scaling, area);
     let given = cv;
     // A zoom percentage (Actual Size) counts from the density of the display that shows this
@@ -269,7 +271,9 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
             }
             // The canvas's own pans (the wheel, a middle-button drag, keys) move the view by a step from where it was.
             let pan = (!measuring).then(|| {
-                let rest = doc_windows::view(app, win).and_then(|v| v.pan_rest.filter(|rest| rest.kept == Some((v.center, v.zoom, v.rotation))));
+                let rest = doc_windows::view(app, win)
+                    .filter(|_| !requested)
+                    .and_then(|v| v.pan_rest.filter(|rest| rest.kept == Some((v.center, v.zoom, v.rotation))));
                 pan_on_device_pixels(rest, ui.ctx().input(|i| i.max_texture_side), &mut space, pass.as_mut())
             });
             body = with_canvas_space(ui, space, |ui| show_body(app, ui, &space, pass.as_ref(), win, kind, bar_shapes));
@@ -382,7 +386,8 @@ pub(crate) fn pan_step(from: CanvasView, view: CanvasView, owed: (f64, f64), pix
 /// frame ([`pan_step`], [`raster::frame_ppp`] with the display's largest texture side `max_side`), adding the part of a
 /// pixel `rest` owes, and gives the tool host the same view in `pass`. The render worker then moves the frame it kept
 /// ([`raster::render_job`]) instead of rendering the whole canvas for a pan by part of a pixel. Nothing is rounded while
-/// a zoom eases, or when the app changed the view since `rest`. Returns the rest to keep.
+/// a zoom eases, when the app changed the view since `rest`, or when the app asks for a view this pass (`rest` is None).
+/// Returns the rest to keep.
 fn pan_on_device_pixels(rest: Option<PanRest>, max_side: usize, space: &mut CanvasSpace, pass: Option<&mut ToolPass>) -> PanRest {
     let target = space.target();
     // The pixels of the art's frame, which are fewer than the device's when the frame would be wider than `max_side`.
