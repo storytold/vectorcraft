@@ -14,7 +14,7 @@ fn b64(bytes: &[u8]) -> String {
 
 /// A millimetre drawing: a 200 × 100 rectangle on layer Walls, a circle on layer Notes, a block
 /// "Mark" (a short line) inserted twice, and a paper layout holding a line.
-fn plan() -> Vec<u8> {
+pub(super) fn plan() -> Vec<u8> {
     let pairs: &[(i32, &str)] = &[
         (0, "SECTION"),
         (2, "HEADER"),
@@ -182,6 +182,33 @@ fn dxf_is_readable_and_detected_by_content() {
     let mut s = Session::new();
     let r = s.execute("document.formats", &json!({})).unwrap();
     assert!(r["readable"].as_array().unwrap().contains(&json!("dxf")));
+}
+
+/// A DXF drawing copied in a file manager pastes as its objects at 1:1, centred where the paste
+/// puts it; data that isn't a DXF drawing, and a format `clipboard.importCad` doesn't read, are
+/// refused.
+#[test]
+fn a_copied_dxf_drawing_pastes_as_its_objects() {
+    use crate::cmd::clipboard::{BITMAP, DXF, PASTE_ORDER, TEXT, file_flavour};
+    let dxf = plan();
+    assert_eq!(file_flavour("plan.dxf", &dxf, &PASTE_ORDER), Some(DXF));
+    assert_eq!(file_flavour("plan.txt", &dxf, &PASTE_ORDER), Some(DXF), "the content tells");
+    assert_eq!(file_flavour("plan.dxf", &dxf, &[TEXT, BITMAP]), None, "not when only text or a bitmap is asked for");
+    assert_eq!(file_flavour("plan.dxf", b"a note, not a drawing", &PASTE_ORDER), None, "by its bytes, not its name");
+    let mut s = page();
+    let r = s.execute("clipboard.importCad", &json!({"dataBase64": b64(&dxf), "format": "dxf"})).unwrap();
+    assert!(r["count"].as_u64().is_some_and(|n| n > 0), "{r}");
+    s.execute("edit.paste", &json!({"center": [300, 200]})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let pasted: Vec<_> = doc.layers.iter().flat_map(|l| l.children().into_iter().flatten()).collect();
+    let b = pasted.iter().fold(None, |b, n| vectorcraft_geom::union_opt(b, n.geometric_bounds())).unwrap();
+    assert!((b.width() - 200.0 * MM).abs() < 1e-6 && (b.height() - 100.0 * MM).abs() < 1e-6, "{b:?}");
+    assert!((b.center().x - 300.0).abs() < 1e-6 && (b.center().y - 200.0).abs() < 1e-6, "{b:?}");
+    let mut refused = |p: Value| s.execute("clipboard.importCad", &p).unwrap_err().to_string();
+    let plot = b64(b"IN;SP1;PA0,0;PD100,0;");
+    assert!(refused(json!({"dataBase64": plot, "format": "dxf"})).contains("isn't a DXF drawing"));
+    assert!(refused(json!({"dataBase64": b64(&dxf), "format": "svg"})).contains("format must be"));
+    assert!(refused(json!({"dataBase64": b64(&dxf)})).contains("format must be"));
 }
 
 /// A document of one 600 × 400 artboard.

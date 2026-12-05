@@ -62,9 +62,10 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// fill VectorCraft's clipboard, which the desktop app offers to other apps after the run as Edit ›
 /// Copy does.
 const INSIDE: &[(&str, &str)] = &[
-    ("", "$ File Folder UnitValue Window alert confirm localize prompt toSource"),
-    ("Window.", "alert confirm length prompt prototype"),
-    ("Window.prototype.", "add addEventListener center close constructor findElement hide remove removeEventListener show"),
+    ("", "$ %vcPaletteEvent File Folder UnitValue Window alert confirm localize prompt toSource"),
+    ("Window.", "__vcPaletteEvent alert confirm length prompt prototype"),
+    ("%vcPaletteEvent.", "length"),
+    ("Window.prototype.", "add addEventListener center close constructor findElement hide remove removeEventListener show update"),
     ("Object.prototype.", "reflect toSource"),
     ("UnitValue.", "baseUnit baseUnit= length prototype"),
     ("UnitValue.prototype.", "as baseUnit baseUnit= constructor convert toString type type= value value="),
@@ -111,7 +112,8 @@ const INSIDE: &[(&str, &str)] = &[
          concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut documents doScript \
          executeMenuCommand getIdentityMatrix getIsFileOpen getRotationMatrix getScaleMatrix getTranslationMatrix \
          invertMatrix isEqualMatrix isSingularMatrix loadAction loadAction= open paste PPDFileList preferences printPresetsList \
-         printerList redo redraw selection selection= selectTool textFonts toString typename undo unloadAction unloadAction= \
+         printerList redo redraw selection selection= selectTool showColorPicker textFonts toString typename undo unloadAction \
+         unloadAction= \
          userInteractionLevel \
          userInteractionLevel=",
     ),
@@ -149,7 +151,7 @@ const INSIDE: &[(&str, &str)] = &[
         "Layer.prototype.",
         "artworkKnockout artworkKnockout= blendingMode blendingMode= color color= compoundPathItems constructor \
          dimPlacedImages dimPlacedImages= groupItems hasSelectedArtwork hasSelectedArtwork= isIsolated layers locked \
-         locked= move name name= opacity opacity= pageItems parent pathItems pathItems= placedItems placedItems= preview \
+         locked= move name name= opacity opacity= pageItems parent pathItems placedItems placedItems= preview \
          preview= printable printable= rasterItems rasterItems= remove sliced sliced= symbolItems symbolItems= textFrames \
          toString typename visible visible= zOrder zOrderPosition",
     ),
@@ -158,7 +160,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("GroupItem.", "prototype"),
     (
         "GroupItem.prototype.",
-        "clipped clipped= compoundPathItems constructor groupItems pageItems pathItems pathItems= placedItems placedItems= \
+        "clipped clipped= compoundPathItems constructor groupItems pageItems pathItems placedItems placedItems= \
          rasterItems rasterItems= symbolItems symbolItems= textFrames",
     ),
     ("GroupItems.", "prototype"),
@@ -237,12 +239,12 @@ const INSIDE: &[(&str, &str)] = &[
          strokeWidth strokeWidth= stroked stroked=",
     ),
     ("PathPoints.", "prototype"),
-    ("PathPoints.prototype.", "add constructor index length parent removeAll typename"),
+    ("PathPoints.prototype.", "add constructor index length parent removeAll toString typename"),
     ("PathPoint.", "prototype"),
     (
         "PathPoint.prototype.",
         "anchor anchor= constructor leftDirection leftDirection= parent pointType pointType= remove rightDirection \
-         rightDirection= selected selected= typename",
+         rightDirection= selected selected= toString typename",
     ),
     ("Tags.", "prototype"),
     ("Tags.prototype.", "add constructor getByName index length parent removeAll typename"),

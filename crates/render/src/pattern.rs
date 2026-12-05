@@ -34,8 +34,8 @@ use crate::{Frame, RenderOptions, Rendered, Renderer};
 const MAX_TILE_PX: f64 = 2048.0;
 
 /// What a tile is kept under: the pattern's name, the bits of its raster scale
-/// ([`raster_scale`]), ink plane and undecoded-image mark setting.
-type TileKey = (String, u64, Ink, bool);
+/// ([`raster_scale`]), ink plane, and the undecoded-image mark and image smoothing settings.
+type TileKey = (String, u64, Ink, (bool, bool));
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -177,13 +177,13 @@ fn rasterize(
     region: Rect,
     size: (u16, u16),
     ink: Ink,
-    mark_undecoded_images: bool,
+    (mark_undecoded_images, smooth_images): (bool, bool),
 ) -> (Pixmap, bool) {
     let (w, h) = (size.0.max(1), size.1.max(1));
     let mut ctx = crate::single_threaded_context(w, h);
     let view = Affine::scale_non_uniform(w as f64 / region.width().max(1e-9), h as f64 / region.height().max(1e-9))
         * Affine::translate(-region.origin().to_vec2());
-    let opts = RenderOptions { mark_undecoded_images, ..Default::default() };
+    let opts = RenderOptions { mark_undecoded_images, smooth_images, ..Default::default() };
     r.image_left_out = Some(false);
     let pattern_images_left_out = images_left_out();
     r.check_plugins(doc);
@@ -268,7 +268,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let (pw, ph) = def.period();
     let scale = raster_scale(s, (pw, ph));
     let params = (def.tile, def.tile_type, def.overlap);
-    let key = (name.to_string(), scale.to_bits(), ink, f.opts.mark_undecoded_images);
+    let images = (f.opts.mark_undecoded_images, f.opts.smooth_images);
+    let key = (name.to_string(), scale.to_bits(), ink, images);
     let cms = vectorcraft_color::cms::active();
     let hit = CACHE.with(|c| {
         let mut c = c.borrow_mut();
@@ -297,9 +298,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
             let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
             let before = crate::paint::decode_failures();
-            let Some((pm, image_left_out)) =
-                with_tile_renderer(|r| rasterize(r, doc, def, Rect::new(0.0, 0.0, pw, ph), (w, h), ink, f.opts.mark_undecoded_images))
-            else {
+            let Some((pm, image_left_out)) = with_tile_renderer(|r| rasterize(r, doc, def, Rect::new(0.0, 0.0, pw, ph), (w, h), ink, images)) else {
                 ctx.set_paint(missing());
                 return true;
             };
@@ -325,7 +324,9 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             (pm, sx, sy)
         }
     };
-    let sampler = ImageSampler { x_extend: Extend::Repeat, y_extend: Extend::Repeat, quality: ImageQuality::Medium, alpha: 1.0 };
+    // With image smoothing off the tile is drawn with hard pixel edges, as its images were.
+    let quality = if f.opts.smooth_images { ImageQuality::Medium } else { ImageQuality::Low };
+    let sampler = ImageSampler { x_extend: Extend::Repeat, y_extend: Extend::Repeat, quality, alpha: 1.0 };
     ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler });
     ctx.set_paint_transform(xf * Affine::scale_non_uniform(1.0 / sx, 1.0 / sy));
     true
@@ -338,8 +339,8 @@ pub fn render_pattern_swatch(doc: &Document, name: &str, size: u32) -> Option<Re
     let side = w.max(h);
     let region = Rect::from_center_size((w / 2.0, h / 2.0), (side, side));
     let px = size.clamp(1, 1024) as u16;
-    let (pm, _) = with_tile_renderer(|r| rasterize(r, doc, def, region, (px, px), Ink::Display, false))?;
-    Some(Rendered { width: px as u32, height: px as u32, pixels: pm.data_as_u8_slice().to_vec() })
+    let (pm, _) = with_tile_renderer(|r| rasterize(r, doc, def, region, (px, px), Ink::Display, (false, true)))?;
+    Some(Rendered { width: px as u32, height: px as u32, pixels: crate::group::into_bytes(pm) })
 }
 
 impl Renderer {

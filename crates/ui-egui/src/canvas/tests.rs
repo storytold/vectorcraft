@@ -267,10 +267,12 @@ fn the_shown_tool_follows_the_pointer_in_the_frame_it_moves() {
 }
 
 /// One headless canvas frame with `events` → the points it paints: the centres of circles and rectangles and the
-/// points of lines and paths.
+/// points of lines and paths. The selection's anchor marks paint as the shapes their mesh is made of.
 fn painted_points(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Pos2> {
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+    super::selection::tests::RAW_MARKS.with(|on| on.set(true));
     let mut out = ctx.run_ui(raw, |ui| show(app, ui));
+    super::selection::tests::RAW_MARKS.with(|on| on.set(false));
     out.textures_delta.clear();
     let mut points = vec![];
     for shape in flat_shapes(out.shapes) {
@@ -1750,7 +1752,8 @@ fn translucent_art_over_the_paper() {
     };
     let worker = crate::canvas::render_job(&mut vectorcraft_render::Renderer::new(), &mut None, &job(&key, &doc)).img;
     let near = |a: &[u8], b: egui::Color32| a.iter().zip(b.to_array()).all(|(x, y)| x.abs_diff(y) <= 1);
-    assert!(worker.pixels.as_chunks::<4>().0.iter().zip(&shown).all(|(a, b)| near(a, *b)), "the worker's frame matches");
+    let worker: &[u8] = bytemuck::cast_slice(&worker.pixels);
+    assert!(worker.as_chunks::<4>().0.iter().zip(&shown).all(|(a, b)| near(a, *b)), "the worker's frame matches");
     // An edit renders its part again, blended too.
     app.run("paint.setFill", json!({"ids": [half], "color": "#0000ff"})).unwrap();
     let (pos, part_w, part) = upload(&mut app).expect("the edit shows");
@@ -1758,7 +1761,7 @@ fn translucent_art_over_the_paper() {
     let key = app.canvas.key.clone().unwrap();
     let doc = app.session.active().unwrap().doc.clone();
     let whole = crate::canvas::render_job(&mut vectorcraft_render::Renderer::new(), &mut None, &job(&key, &doc)).img;
-    let whole = whole.pixels.as_chunks::<4>().0;
+    let whole = bytemuck::cast_slice::<u32, u8>(&whole.pixels).as_chunks::<4>().0;
     for (i, c) in part.iter().enumerate() {
         let at = (y0 + i / part_w) * view_w as usize + x0 + i % part_w;
         assert!(near(&whole[at], *c), "the part matches the whole frame at {at}: {c:?}, {:?}", whole[at]);
@@ -2084,8 +2087,9 @@ fn dragging_with_raster_effects() {
 }
 
 /// A tool's drag on the canvas renders with `dragging` (#2558). At 3200% a rectangle with
-/// Texturizer covers more than the raster budget, so no raster is kept for it, and each frame
-/// of a Selection tool drag draws its filtered content at the drag's lower resolution. The
+/// Texturizer covers more than the raster budget, so its raster is cropped to the view: the first
+/// frame of a Selection tool drag filters its content at the drag's lower resolution, and the
+/// next moves that raster with the rectangle. The
 /// frame after the drag draws what a fresh renderer draws. A dialog's preview, an interaction
 /// without a drag, renders without `dragging` and draws the same.
 #[test]
@@ -2137,7 +2141,9 @@ fn a_drag_at_a_lower_resolution(fits_frame: bool) {
     for step in [1.0, 2.0] {
         let drawn = run(&mut app, vec![egui::Event::PointerMoved(at + vec2(13.0, 7.0) * step)]).expect("each frame of the drag renders");
         assert!(app.canvas.key.as_ref().is_some_and(|k| k.interacting && k.dragging), "step {step}");
-        assert_eq!(app.canvas.renderer.stats.previewed, 1, "the filtered content, step {step}");
+        // Cropped to the view, the first frame's raster moves with the rectangle on the second.
+        let filtered = usize::from(fits_frame || step == 1.0);
+        assert_eq!(app.canvas.renderer.stats.previewed, filtered, "the filtered content, step {step}");
         if fits_frame {
             assert_eq!(app.canvas.renderer.stats.view_sized, 0, "only the drag budget reduced the raster");
             assert!(app.canvas.whole_frames, "a whole drag preview cannot accept a full-resolution patch");
@@ -2543,7 +2549,7 @@ fn cached_frames_keep_their_scale() {
             );
         }
         // Deliver the actual replacement and verify that it replaces the cached key.
-        let img = app.canvas.renderer.render(&job.doc, job.w, job.h, job.view, &job.opts);
+        let img = app.canvas.renderer.render_words(&job.doc, job.w, job.h, job.view, &job.opts);
         let expected = job.key.clone();
         completed
             .send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 1.0, moved: 0, reused: false, view_sized: false })
@@ -2685,7 +2691,7 @@ fn a_pan_fills_the_area() {
     assert!(!fill_job.may_copy && !fill_job.may_keep, "the fill worker copies nothing and holds no frame");
     assert!(app.canvas.fill.is_none(), "nothing to draw until the fill arrives");
     // The fill arrives; the next frame draws it, and asks for no other fill.
-    let img = app.canvas.renderer.render(&fill_job.doc, fill_job.w, fill_job.h, fill_job.view, &fill_job.opts);
+    let img = app.canvas.renderer.render_words(&fill_job.doc, fill_job.w, fill_job.h, fill_job.view, &fill_job.opts);
     let (doc, opts) = (fill_job.doc, fill_job.opts);
     fill_completed
         .send(crate::render_worker::Done { key: fill_job.key, doc, opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false })
@@ -2733,12 +2739,12 @@ fn a_pan_fills_the_area() {
     assert_eq!(Some(&next.key), app.canvas.worker.as_ref().unwrap().pending.as_ref());
     app.view_mut().unwrap().center = Point::new(250.0, 150.0);
     // That fill finishes after the worker's frame: it is taken and not kept.
-    let img = app.canvas.renderer.render(&next.doc, next.w, next.h, next.view, &next.opts);
+    let img = app.canvas.renderer.render_words(&next.doc, next.w, next.h, next.view, &next.opts);
     fill_completed
         .send(crate::render_worker::Done { key: next.key, doc: next.doc, opts: next.opts, img, ms: 5.0, moved: 0, reused: false, view_sized: false })
         .unwrap();
     // The worker's frame arrives: it covers the canvas, and the fill is no longer drawn or kept.
-    let img = app.canvas.renderer.render(&job.doc, job.w, job.h, job.view, &job.opts);
+    let img = app.canvas.renderer.render_words(&job.doc, job.w, job.h, job.view, &job.opts);
     let expected = job.key.clone();
     completed
         .send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 50.0, moved: 0, reused: false, view_sized: false })
@@ -3167,6 +3173,77 @@ fn pixel_preview_smooths_bitmaps_only_when_asked() {
     assert!(!smooth(&mut app), "Pixel Preview, off by default");
     app.run("prefs.set", json!({"key": "antiAliasedBitmaps", "value": true})).unwrap();
     assert!(smooth(&mut app), "Pixel Preview, on");
+}
+
+/// File Handling › Display Bitmaps as Anti-aliased Images (#10712): on by default, the canvas
+/// smooths images out of Pixel Preview as it always has; off, it draws them with each pixel taking
+/// its nearest image pixel. Pixel Preview keeps following its own preference.
+#[test]
+fn every_view_smooths_bitmaps_unless_turned_off() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let ctx = crate::testing::ui_context();
+    let smooth = |app: &mut VectorcraftApp| {
+        let (_, mut delta) = frame_output(app, &ctx);
+        delta.clear();
+        app.canvas.key.as_ref().map(|k| k.smooth_images).unwrap()
+    };
+    assert!(smooth(&mut app), "on by default");
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": false})).unwrap();
+    assert!(!smooth(&mut app), "off: nearest sampling in Preview");
+    app.run("prefs.set", json!({"key": "antiAliasedBitmaps", "value": true})).unwrap();
+    app.ui.view.pixel_preview = true;
+    app.view_mut().unwrap().zoom = 8.0;
+    assert!(smooth(&mut app), "Pixel Preview follows its own preference");
+    app.ui.view.pixel_preview = false;
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": true})).unwrap();
+    assert!(smooth(&mut app), "on again");
+}
+
+/// File Handling › Display Bitmaps as Anti-aliased Images (#10712), in the canvas's pixels: a 2×2
+/// black and white checker zoomed far in shows only black and white with the setting off, and a
+/// ramp of greys between its squares with it on.
+#[test]
+fn a_zoomed_in_bitmap_shows_hard_pixels_with_smoothing_off() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    let img = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba(if (x + y) % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let data = vectorcraft_format::base64_encode(&png);
+    app.run("file.place", json!({"name": "checker.png", "dataBase64": data, "link": false, "at": [200, 150]})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let ctx = crate::testing::ui_context();
+    // How many pixels of the canvas's middle row, across the checker's top row, are neither its
+    // black nor its white.
+    let greys = |app: &mut VectorcraftApp| {
+        let (_, mut delta) = frame_output(app, &ctx);
+        let art = app.canvas.texture.as_ref().unwrap().id();
+        let (w, h, px) = delta
+            .set
+            .iter()
+            .find(|e| e.0.eq(&art))
+            .and_then(|e| e.1.last())
+            .map(|d| {
+                let egui::ImageData::Color(img) = &d.image;
+                (img.width(), img.height(), img.pixels.clone())
+            })
+            .expect("the art rendered");
+        delta.clear();
+        // The checker is centered in the view, 2 pt square at a zoom of 32: 64 pixels a side.
+        let (cx, y) = (w / 2, h / 2 - 16);
+        (cx - 28..cx + 28).filter(|x| (16..240).contains(&px[y * w + x].r())).count()
+    };
+    frame_output(&mut app, &ctx).1.clear(); // the first frame fits the view to the artboard
+    let view = app.view_mut().unwrap();
+    (view.zoom, view.center) = (32.0, Point::new(200.0, 150.0));
+    assert!(greys(&mut app) >= 8, "on by default: a ramp from black to white");
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": false})).unwrap();
+    assert_eq!(greys(&mut app), 0, "off: each pixel is black or white");
 }
 
 /// Appearance of Black › On Screen (#394): Display All Blacks Accurately (the default) shows
@@ -5956,7 +6033,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
     // It is newer than displayed revision 2: it MUST be accepted and uploaded.
     let mut rev5_key = initial_key.clone();
     rev5_key.revision = 5;
-    let img5 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![200; 400] };
+    let img5 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![u32::from_ne_bytes([200; 4]); 100] };
     done_tx
         .send(crate::render_worker::Done {
             key: rev5_key,
@@ -5980,7 +6057,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
     // Worker completes an older revision 3 (out of order). It is older than displayed 5, so discarded.
     let mut rev3_key = initial_key.clone();
     rev3_key.revision = 3;
-    let img3 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![150; 400] };
+    let img3 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![u32::from_ne_bytes([150; 4]); 100] };
     done_tx
         .send(crate::render_worker::Done {
             key: rev3_key,
@@ -6003,7 +6080,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
     // Worker completes another intermediate revision 8. Newer than displayed 5, so uploaded.
     let mut rev8_key = initial_key.clone();
     rev8_key.revision = 8;
-    let img8 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![180; 400] };
+    let img8 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![u32::from_ne_bytes([180; 4]); 100] };
     done_tx
         .send(crate::render_worker::Done {
             key: rev8_key,
@@ -6026,7 +6103,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
     // Finally, the settling frame at revision 10 completes: it is accepted and uploaded.
     let mut rev10_key = initial_key;
     rev10_key.revision = 10;
-    let img10 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![255; 400] };
+    let img10 = vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![u32::MAX; 100] };
     done_tx
         .send(crate::render_worker::Done {
             key: rev10_key,
@@ -6096,7 +6173,7 @@ fn the_contour_bar_sets_corners_and_bakes() {
 
 /// A frame the render worker finished for `job`: white pixels of the job's size.
 fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
-    let img = vectorcraft_render::Rendered { width: job.w, height: job.h, pixels: vec![255; job.w as usize * job.h as usize * 4] };
+    let img = vectorcraft_render::Rendered { width: job.w, height: job.h, pixels: vec![u32::MAX; job.w as usize * job.h as usize] };
     crate::render_worker::Done {
         key: job.key.clone(),
         doc: job.doc.clone(),
@@ -6162,9 +6239,9 @@ fn a_whole_pixel_pan() {
         let frame = render_job(&mut r, &mut kept, &job);
         assert!(frame.reused, "{pan:?}");
         let at = ((64 + pan.1 as i64) * 256 + 128 + pan.0 as i64) as usize * 4;
-        assert_eq!(frame.img.pixels[at..at + 4], [1, 2, 3, 4], "{pan:?}: the marked pixel moved with the art");
+        let mut img = bytemuck::cast_slice::<u32, u8>(&frame.img.pixels).to_vec();
+        assert_eq!(img[at..at + 4], [1, 2, 3, 4], "{pan:?}: the marked pixel moved with the art");
         let whole = vectorcraft_render::Renderer::new().render(&doc, 256, 128, job.view, &job.opts);
-        let mut img = frame.img.pixels;
         img[at..at + 4].copy_from_slice(&whole.pixels[at..at + 4]);
         assert_eq!(img, whole.pixels, "{pan:?}: the same picture as a whole render");
     }
@@ -6426,11 +6503,12 @@ fn worker_frames_match_a_fresh_render() {
         let frame = render_job(&mut r, &mut kept, &job);
         assert_eq!(frame.reused, copies, "{name}");
         let whole = vectorcraft_render::Renderer::new().render(&job.doc, job.w, job.h, job.view, &job.opts);
+        let pixels: &[u8] = bytemuck::cast_slice(&frame.img.pixels);
         if copies {
-            let off = frame.img.pixels.iter().zip(&whole.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+            let off = pixels.iter().zip(&whole.pixels).map(|(a, b)| a.abs_diff(*b)).max();
             assert!(off.is_some_and(|d| d <= 1), "{name}: {off:?}");
         } else {
-            assert_eq!(frame.img.pixels, whole.pixels, "{name}");
+            assert!(pixels == whole.pixels.as_slice(), "{name}");
         }
     }
 }
@@ -6489,7 +6567,7 @@ fn a_pan_over_art() {
         let pan = job(-40.0);
         let frame = render_job(&mut r, &mut kept, &pan);
         let whole = vectorcraft_render::Renderer::new().render(&pan.doc, pan.w, pan.h, pan.view, &pan.opts);
-        let off = frame.img.pixels.iter().zip(&whole.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+        let off = bytemuck::cast_slice::<u32, u8>(&frame.img.pixels).iter().zip(&whole.pixels).map(|(a, b)| a.abs_diff(*b)).max();
         assert!(off.is_some_and(|d| d <= 1), "{name}: a channel differs by {off:?}");
         assert!(!frame.reused, "{name}: the pan renders whole");
         assert!(kept.is_none(), "{name}: the frame is not kept");
@@ -6959,4 +7037,23 @@ fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
         app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
     }
     assert!(asks() > before, "once the view is still, the tool gives the cursor again");
+}
+
+#[test]
+fn the_worker_s_frame_reaches_its_texture_image_in_the_buffer_it_was_rendered_into() {
+    let (doc, key) = pan_doc();
+    let mut r = vectorcraft_render::Renderer::new();
+    let job = pan_job(&doc, &key, (0.0, 0.0));
+    let frame = render_job(&mut r, &mut None, &job).img;
+    let at = frame.pixels.as_ptr() as usize;
+    let color = color_image_owned(frame);
+    assert_eq!(color.pixels.as_ptr() as usize, at, "the frame's pixels are handed to the image, not copied");
+    let bytes = vectorcraft_render::Renderer::new().render(&doc, job.w, job.h, job.view, &job.opts);
+    assert!(color.pixels == color_image(&bytes).pixels, "the image holds the frame's pixels");
+    assert_eq!(color.size, [256, 128]);
+    // A raster whose pixels don't match its size gives an empty image of that size.
+    let short = vectorcraft_render::Rendered { width: 3, height: 2, pixels: vec![u32::MAX; 5] };
+    let empty = color_image_owned(short);
+    assert_eq!(empty.pixels.len(), 6, "the empty image has one pixel per position of its size");
+    assert!(empty.size == [3, 2] && empty.pixels.iter().all(|c| *c == Color32::TRANSPARENT), "a raster of the wrong length is not shown");
 }

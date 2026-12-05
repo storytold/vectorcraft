@@ -9,6 +9,47 @@ use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, f
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
 use crate::{RenderOptions, Rendered, Renderer};
 
+/// Rasterize and culling include the complete rendered image under lights from opposite sides.
+#[test]
+fn rendered_three_d_painted_bounds_hold_both_shadows() {
+    let d = Document::new(400.0, 400.0);
+    for id in [vectorcraft_effects::EXTRUDE, vectorcraft_effects::REVOLVE] {
+        let mut n = Node::path(
+            vectorcraft_doc::NodeId(100),
+            shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        n.appearance.effects.push(
+            vectorcraft_effects::new_effect(
+                id,
+                &json!({
+                    "depth": 40, "rotationX": 0, "rotationY": 0, "rotationZ": 0, "shadow": true,
+                    "lights": [{"rotation": 0, "height": 30, "intensity": 100}, {"rotation": 180, "height": 30, "intensity": 100}],
+                    "render": {"mode": "rendered", "quality": "low"}
+                }),
+            )
+            .unwrap(),
+        );
+        let rasterize = crate::drawn_bounds(&d, &n).unwrap();
+        let culling = crate::painted_bounds(&d, &n).unwrap();
+        let art = vectorcraft_effects::revolve_art_drawn_in(Some(&d), &n).or_else(|| vectorcraft_effects::solid_art_drawn_in(Some(&d), &n)).unwrap();
+        let mut images = 0;
+        art.walk(&mut |piece| {
+            if matches!(piece.kind, vectorcraft_doc::NodeKind::Image(_)) {
+                images += 1;
+                let image = piece.visual_bounds().unwrap();
+                for bounds in [rasterize, culling] {
+                    assert!(
+                        bounds.x0 <= image.x0 && bounds.y0 <= image.y0 && bounds.x1 >= image.x1 && bounds.y1 >= image.y1,
+                        "{id}: {bounds:?} holds {image:?}"
+                    );
+                }
+            }
+        });
+        assert_eq!(images, 1, "{id}: draws the rendered image");
+    }
+}
+
 /// The hash renderers compare to redraw art linked to swatches changes with a global swatch's
 /// color and spot flag and with the Spot Colors option.
 #[test]
@@ -1718,7 +1759,7 @@ fn a_drag_renders_raster_effects_within_the_drag_budget() {
     let dragged = r.render(&d, 1600, 1000, view, &drag).pixels;
     assert_eq!(r.stats.previewed, 2, "the shadow and the filtered content");
     assert_eq!(r.stats.moved, 2, "counted as moved: the frame after the drag renders them again");
-    assert!(r.pixel_fx.is_empty() && r.shadows.values().all(|e| e.stamp < r.stamp), "no raster kept");
+    assert!(r.pixel_fx.values().all(|e| e.moved) && r.shadows.values().all(|e| e.stamp < r.stamp), "only rasters marked moved kept");
     assert!(dragged != fresh, "at the drag's lower resolution");
     let after = r.render(&d, 1600, 1000, view, &still).pixels;
     assert_eq!((r.stats.previewed, r.stats.moved), (0, 0));
@@ -1740,6 +1781,112 @@ fn a_drag_renders_raster_effects_within_the_drag_budget() {
     assert_eq!((r.shadows.len(), r.stats.previewed), (kept, 1), "the scaled shadow");
     let after = r.render(&scaled, 1600, 1000, view, &still).pixels;
     assert!(after == threaded().render(&scaled, 1600, 1000, view, &still).pixels, "the frame after the drag");
+}
+
+/// At 6400% a Texturized 200 × 150 pt rectangle covers 12800 × 9600 px, past the pixel budget,
+/// so its raster is cropped to the view. A drag filters it once, and the drag's later frames
+/// move that raster with the object until the object leaves the raster's slack, also when the
+/// view shows an edge of the object, and until a pan shows what the raster does not cover.
+#[test]
+fn a_zoomed_drag_moves_the_cropped_raster_with_its_object() {
+    let base = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("texture.texturizer", json!({}))]);
+    let id = base.layers[0].children().unwrap()[0].id;
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let drag = RenderOptions { interacting: true, dragging: true, ..still.clone() };
+    // The rectangle moved by (`dx`, `dy`) device pixels.
+    let moved = |dx: f64, dy: f64| {
+        let mut d = base.clone();
+        d.node_mut(id).unwrap().transform(Affine::translate((dx / 64.0, dy / 64.0)), false);
+        d
+    };
+    // A still frame, then eight drag frames: the filters each ran.
+    let drag_through = |r: &mut Renderer, view: Affine| {
+        let _ = r.render(&base, 1600, 1000, view, &still);
+        (1..=8).fold(0, |n, i| {
+            let _ = r.render(&moved(20.0 * f64::from(i), 13.0 * f64::from(i)), 1600, 1000, view, &drag);
+            n + r.stats.previewed
+        })
+    };
+    // Centered on (290, 175), the view shows the rectangle's right edge.
+    let edge = Affine::translate((800.0, 500.0)) * Affine::scale(64.0) * Affine::translate((-290.0, -175.0));
+    assert_eq!(drag_through(&mut Renderer::new(), edge), 1, "with the object's edge in view");
+    let view = Affine::translate((800.0, 500.0)) * Affine::scale(64.0) * Affine::translate((-200.0, -175.0));
+    let mut panned = Renderer::new();
+    assert_eq!(drag_through(&mut panned, view), 1, "the first drag frame filters the content, and the next seven move its raster");
+    // The raster covers between 250 and 300 px around the view as it was when the drag began, and
+    // the rectangle moved 160 px to the right of where it was.
+    let held = moved(160.0, 104.0);
+    let _ = panned.render(&held, 1600, 1000, view, &drag);
+    assert_eq!(panned.stats.previewed, 0, "where the drag's last frame left it");
+    for dx in [40.0, 10.5] {
+        let _ = panned.render(&held, 1600, 1000, Affine::translate((dx, 0.0)) * view, &drag);
+        assert_eq!(panned.stats.previewed, 0, "a pan within the raster's margin draws the kept raster ({dx} px)");
+    }
+    let _ = panned.render(&held, 1600, 1000, Affine::translate((200.0, 0.0)) * view, &drag);
+    assert_eq!(panned.stats.previewed, 1, "a pan that shows what the moved raster does not cover filters the content again");
+    let live = RenderOptions { dragging: false, ..drag.clone() };
+    let pixels = panned.render(&held, 1600, 1000, view, &live).pixels;
+    assert!(pixels == Renderer::new().render(&held, 1600, 1000, view, &live).pixels, "an interaction without a drag");
+    let mut r = Renderer::new();
+    assert_eq!(drag_through(&mut r, view), 1);
+    let last = moved(1000.0, 0.0);
+    let _ = r.render(&last, 1600, 1000, view, &drag);
+    assert_eq!(r.stats.previewed, 1, "a move past the raster's slack filters the content again");
+    let after = r.render(&last, 1600, 1000, view, &still).pixels;
+    let mut fresh = Renderer::new();
+    assert!(after == fresh.render(&last, 1600, 1000, view, &still).pixels, "the frame after the drag");
+    let kept = r.pixel_fx.values().find(|e| e.node.is(last.node(id).unwrap()) && e.valid.is_none()).unwrap();
+    let fresh = fresh.pixel_fx.values().next().unwrap();
+    assert_eq!(
+        (kept.image.width(), kept.image.height()),
+        (fresh.image.width(), fresh.image.height()),
+        "the first still frame keeps the same crop as a fresh renderer"
+    );
+
+    // Only a narrow strip at the rectangle's right edge lies in view, so its crop fits the drag budget.
+    let strip = Affine::translate((300.0, 500.0)) * Affine::scale(64.0) * Affine::translate((-300.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&moved(20.0, 13.0), 1600, 1000, strip, &drag);
+    assert_eq!(r.stats.previewed, 0, "the narrow crop keeps full resolution");
+    assert_eq!(r.pixel_fx.values().filter(|e| e.valid.is_some()).count(), 1, "the drag keeps one cropped raster");
+    assert!(r.pixel_fx.values().any(|e| e.valid.is_some() && e.k == 1.0), "the kept raster uses scale 1");
+    let image = r.pixel_fx.values().find(|e| e.valid.is_some()).unwrap().image.clone();
+    for i in 2..=4 {
+        let _ = r.render(&moved(20.0 * f64::from(i), 13.0 * f64::from(i)), 1600, 1000, strip, &drag);
+        assert_eq!(r.stats.previewed, 0, "a later frame within the slack keeps full resolution");
+        assert_eq!(r.pixel_fx.values().filter(|e| e.valid.is_some()).count(), 1, "the drag keeps one cropped raster");
+        let kept = r.pixel_fx.values().find(|e| e.valid.is_some()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&image, &kept.image), "a later frame within the slack draws the kept raster");
+    }
+    // The crop grows past the drag budget while the visible content stays within the 255 px slack.
+    let _ = r.render(&moved(120.0, 13.0), 1600, 1000, strip, &drag);
+    assert_eq!(r.stats.previewed, 0, "crossing the drag budget draws the full-resolution raster");
+    let kept = r.pixel_fx.values().find(|e| e.valid.is_some()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&image, &kept.image), "crossing the drag budget draws the kept raster");
+}
+
+#[test]
+fn a_zoomed_drag_keeps_the_sampling_footprint_inside_the_valid_crop() {
+    let base = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("texture.texturizer", json!({}))]);
+    let id = base.layers[0].children().unwrap()[0].id;
+    let drag = RenderOptions { interacting: true, dragging: true, background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = Affine::translate((800.0, 500.0)) * Affine::scale(64.0) * Affine::translate((-200.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&base, 1600, 1000, view, &drag);
+    let kept = r.pixel_fx.values().find(|e| e.valid.is_some()).unwrap();
+    assert!(kept.k < 1.0, "the drag raster uses a lower resolution");
+    let valid = kept.valid.unwrap();
+    let at = view * kept.anchor;
+    let footprint = 1.0 + (1.0 / kept.k).ceil();
+    let gap = (1.0 + footprint) / 2.0;
+    let dx = -at.x - valid.x0 - gap;
+    let left = -(at.x + dx);
+    assert!(left - 1.0 > valid.x0, "the visible edge and placement rounding stay inside the valid crop");
+    assert!(left - footprint < valid.x0, "the sampling footprint reaches past the valid crop");
+    let mut moved = base.clone();
+    moved.node_mut(id).unwrap().transform(Affine::translate((dx / 64.0, 0.0)), false);
+    let _ = r.render(&moved, 1600, 1000, view, &drag);
+    assert_eq!(r.stats.previewed, 1, "the sampling footprint outside the valid crop filters the content again");
 }
 
 #[test]
@@ -2232,4 +2379,37 @@ fn geometry_effects_work_from_bounds_that_hold_lone_anchors() {
             assert!((p.x - first.x).abs() < 1e-9 && (p.y - first.y).abs() < 1e-9, "{path:?} starts at {p:?}, not {first:?}");
         }
     }
+}
+
+#[test]
+fn rendered_art_follows_document_raster_resolution() {
+    let mut d = Document::new(200.0, 200.0);
+    d.raster_effects_ppi = 36.0;
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(50.0, 50.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    n.appearance.effects.push(crate::effects::new_effect("threeD.extrude", &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    let n = Arc::new(n);
+    let mut renderer = Renderer::new();
+    // The width of the art's image, counted only when the image carries its pixels.
+    let image_width = |art: &Node| {
+        let mut width = 0;
+        art.walk(&mut |n| {
+            if let vectorcraft_doc::NodeKind::Image(image) = &n.kind {
+                assert!(image.pixels.is_some(), "the rendered image has no pixels");
+                width = image.width;
+            }
+        });
+        width
+    };
+    let before = renderer.fx_art(&d.symbol_boxes(), &n, true);
+    d.raster_effects_ppi = 144.0;
+    renderer.stamp += 1;
+    let measured = renderer.measured_fx_art(&d.symbol_boxes(), &n);
+    let after = renderer.fx_art(&d.symbol_boxes(), &n, true);
+    assert!(image_width(&before) > 0);
+    assert!(image_width(&after) > image_width(&before));
+    assert!(Arc::ptr_eq(&measured, &after));
 }

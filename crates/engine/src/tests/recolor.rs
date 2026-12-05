@@ -2088,6 +2088,76 @@ fn theme_picker_leaves_out_art_a_curved_clipping_path_hides() {
     assert_eq!(pick_theme(&mut s, all), ["rgb 255 0 0"], "the corner square is hidden");
 }
 
+/// A filled rectangle without a stroke.
+fn filled(s: &mut Session, [x, y, w, h]: [f64; 4], fill: &str) -> NodeId {
+    let id = NodeId(run(s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h}))["id"].as_u64().unwrap());
+    run(s, "paint.setFill", json!({"ids": [id.0], "color": fill}));
+    run(s, "paint.setStroke", json!({"ids": [id.0], "none": true}));
+    id
+}
+
+/// An enabled opacity mask that clips shows the art only where its mask art is lighter than black: white mask art over
+/// the red square of three lets red alone through, and black mask art hides all three. Inside a clip group, the masked
+/// art shows only where the mask and the clipping path both let it.
+#[test]
+fn theme_picker_reads_only_what_a_clipping_opacity_mask_shows() {
+    let all = json!({"picks": [{"rect": [-10, -10, 120, 110]}]});
+    // A red, a blue and a green square under one mask.
+    let masked = |[red, blue, green]: [[f64; 4]; 3], mask_art: [f64; 4], mask_fill: &str| {
+        let mut s = session();
+        let red = filled(&mut s, red, "#ff0000");
+        let blue = filled(&mut s, blue, "#0000ff");
+        let green = filled(&mut s, green, "#00ff00");
+        let mask = filled(&mut s, mask_art, mask_fill);
+        run(&mut s, "select.set", json!({"ids": [red.0, blue.0, green.0, mask.0]}));
+        let g = NodeId(run(&mut s, "transparency.makeOpacityMask", json!({"clip": true}))["id"].as_u64().unwrap());
+        (s, g)
+    };
+    // Red runs from x 10 to 25, blue from 40 to 55 and green from 70 to 85; the mask art covers red alone.
+    let in_a_row = [[10.0, 10.0, 15.0, 15.0], [40.0, 10.0, 15.0, 15.0], [70.0, 10.0, 15.0, 15.0]];
+    let over_red = [5.0, 5.0, 25.0, 25.0];
+    let (mut s, _) = masked(in_a_row, over_red, "#ffffff");
+    assert_eq!(pick_theme(&mut s, all.clone()), ["rgb 255 0 0"], "white mask art over the red square");
+    let (mut s, _) = masked(in_a_row, over_red, "#000000");
+    assert!(pick_theme(&mut s, all.clone()).is_empty(), "black mask art hides every square");
+    // Red sits in the top left corner of a 100 × 100 ellipse's box, outside the ellipse; blue and green are inside it.
+    // The mask art covers red and blue, and the ellipse clips the masked group.
+    let around_an_ellipse = [[0.0, 0.0, 8.0, 8.0], [40.0, 40.0, 15.0, 15.0], [70.0, 40.0, 15.0, 15.0]];
+    let (mut s, g) = masked(around_an_ellipse, [-5.0, -5.0, 65.0, 65.0], "#ffffff");
+    let e = NodeId(run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [g.0, e.0]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    assert_eq!(pick_theme(&mut s, all), ["rgb 0 0 255"], "only blue shows through both");
+}
+
+/// A blend a marquee touches is read whole: a marquee over a middle step alone takes the colors of both end objects,
+/// also when a clip group around the blend hides the end objects.
+#[test]
+fn theme_picker_reads_a_blend_whole() {
+    let mut s = session();
+    let circle = |s: &mut Session, x: f64, fill: &str| {
+        let id = NodeId(run(s, "shape.ellipse", json!({"x": x, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+        run(s, "paint.setFill", json!({"ids": [id.0], "color": fill}));
+        run(s, "paint.setStroke", json!({"ids": [id.0], "none": true}));
+        id
+    };
+    // The end objects are centered on x 20 and 260; the 3 steps between them on x 80, 140 and 200.
+    let (red, blue) = (circle(&mut s, 10.0, "#ff0000"), circle(&mut s, 250.0, "#0000ff"));
+    run(&mut s, "select.set", json!({"ids": [red.0, blue.0]}));
+    let blend = NodeId(run(&mut s, "object.blend.make", json!({"steps": 3}))["id"].as_u64().unwrap());
+    let middle = json!({"picks": [{"rect": [135, 15, 145, 25]}]});
+    let mut got = pick_theme(&mut s, middle.clone());
+    got.sort();
+    assert_eq!(got, ["rgb 0 0 255", "rgb 255 0 0"], "the middle step gives both end colors");
+    // A clipping path over the middle step alone.
+    let clip = filled(&mut s, [120.0, 5.0, 40.0, 30.0], "#00ff00");
+    run(&mut s, "select.set", json!({"ids": [blend.0, clip.0]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    let mut got = pick_theme(&mut s, middle);
+    got.sort();
+    assert_eq!(got, ["rgb 0 0 255", "rgb 255 0 0"], "the clip group around the blend leaves the end objects in");
+}
+
 /// In isolation mode a click and a marquee read only the isolated art.
 #[test]
 fn theme_picker_reads_only_the_isolated_art() {

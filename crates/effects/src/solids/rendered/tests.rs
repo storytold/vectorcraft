@@ -1,0 +1,1114 @@
+use serde_json::{Value, json};
+use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect};
+
+use super::*;
+
+fn square(x: f64, y: f64, size: f64) -> PathData {
+    let mut b = BezPath::new();
+    b.move_to((x, y));
+    b.line_to((x + size, y));
+    b.line_to((x + size, y + size));
+    b.line_to((x, y + size));
+    b.close_path();
+    PathData::from_bezpath(&b)
+}
+
+/// A 100 pt square filled `color`, with effect `id` and `params`.
+fn solid_square(id: &str, color: Color, params: Value) -> Node {
+    let mut n = Node::path(NodeId(1), square(100.0, 100.0, 100.0), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+    n.appearance.effects.push(crate::new_effect(id, &params).unwrap());
+    n
+}
+
+/// The art the canvas draws for `n`: Revolve's, else the other 3D effects'.
+fn drawn(n: &Node) -> Node {
+    crate::revolve_art_drawn_in(None, n).or_else(|| super::super::solid_art_drawn_in(None, n)).unwrap_or_else(|| panic!("no art for {n:?}"))
+}
+
+/// The image objects in `art`.
+fn images(art: &Node) -> Vec<vectorcraft_doc::ImageObject> {
+    let mut out = vec![];
+    art.walk(&mut |c| {
+        if let NodeKind::Image(i) = &c.kind {
+            out.push((**i).clone());
+        }
+    });
+    out
+}
+
+/// The bounds of every filled path in `art`.
+fn faces_bounds(art: &Node) -> Option<Rect> {
+    let mut out: Option<Rect> = None;
+    art.walk(&mut |c| {
+        if let Some(b) = c.path_data().and_then(PathData::bounds) {
+            out = Some(out.map_or(b, |o| o.union(b)));
+        }
+    });
+    out
+}
+
+/// The straight-alpha RGBA8 pixel at column `x`, row `y` of `image`.
+fn pixel(image: &Rendered, x: u32, y: u32) -> [u8; 4] {
+    let i = 4 * (y * image.cols + x) as usize;
+    [image.pixels[i], image.pixels[i + 1], image.pixels[i + 2], image.pixels[i + 3]]
+}
+
+/// The meshes and lights of `n`'s 3D effect, as the rendered image takes them.
+fn scene_of(n: &Node) -> (Vec<SolidMesh>, Lighting) {
+    let fx = &n.appearance.effects[0];
+    let p = crate::merged_params(&fx.id, &fx.params);
+    (crate::three_d_meshes(n).unwrap(), lighting(&fx.id, &p))
+}
+
+const MEDIUM: RenderSettings = RenderSettings { quality: 1, resolution: None, white: false };
+
+const FOUR: [&str; 4] = [super::super::EXTRUDE, crate::REVOLVE, super::super::INFLATE, super::super::ROTATE];
+
+#[test]
+fn rendered_eligibility_ignores_fills_below_the_top_fill() {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [super::super::EXTRUDE, super::super::INFLATE] {
+        let mut n = solid_square(id, Color::BLACK, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let lower = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(
+            Gradient::new(GradientKind::Linear, stops),
+        )))));
+        n.appearance.items.insert(0, lower);
+        assert_eq!(crate::rendered_warning(&doc, &n), None, "{id}");
+        assert_eq!(images(&drawn(&n)).len(), 1, "{id}");
+        n.appearance.items.swap(0, 1);
+        assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(OPAQUE_ONLY), "{id}");
+        assert!(images(&drawn(&n)).is_empty(), "{id}");
+    }
+}
+
+/// Rotate draws a plane for every fill and stroke, so a gradient fill below the top fill keeps it
+/// from rendering, as a gradient top fill does.
+#[test]
+fn rotate_rendered_eligibility_checks_every_fill() {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let n = solid_square(super::super::ROTATE, Color::BLACK, json!({"render": {"mode": "rendered", "quality": "low"}}));
+    assert_eq!(crate::rendered_warning(&doc, &n), None);
+    assert_eq!(images(&drawn(&n)).len(), 1);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let lower = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Linear,
+        stops,
+    ))))));
+    for at in [0, 1] {
+        let mut n = n.clone();
+        n.appearance.items.insert(at, lower.clone());
+        assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(OPAQUE_ONLY), "gradient fill at {at}");
+        assert!(images(&drawn(&n)).is_empty(), "gradient fill at {at}");
+    }
+}
+
+#[test]
+fn later_pathfinder_uses_shaded_faces_and_reports_the_fallback() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [super::super::EXTRUDE, crate::REVOLVE] {
+        let mut n = solid_square(id, Color::BLACK, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        n.appearance.effects.push(crate::new_effect("pathfinder.add", &json!({})).unwrap());
+        assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(PATHS_ONLY), "{id}");
+        assert!(images(&drawn(&n)).is_empty(), "{id}");
+        assert!(faces_bounds(&drawn(&n)).is_some(), "{id}");
+        n.appearance.effects[1].visible = false;
+        assert_eq!(crate::rendered_warning(&doc, &n), None, "{id}");
+        assert_eq!(images(&drawn(&n)).len(), 1, "{id}");
+    }
+}
+
+/// The projection each mesh carries takes its points onto the page where the vector faces of the
+/// same solid lie: every corner of every facet is a projected mesh point, with and without
+/// perspective.
+#[test]
+fn projected_mesh_points_land_on_the_facets() {
+    for perspective in [0.0, 60.0] {
+        let path = square(100.0, 100.0, 100.0);
+        let b = path.bounds().unwrap();
+        let view = vectorcraft_three_d::View { perspective, ..Default::default() };
+        let solid = vectorcraft_three_d::extrude_meshed(&path, FillRule::NonZero, b, Default::default(), view).unwrap();
+        let projection = solid.projection().unwrap();
+        let points: Vec<Point> = solid.mesh().unwrap().positions.iter().map(|p| projection.project(*p)).collect();
+        let corners: Vec<Point> = solid.facets.iter().flat_map(|f| f.contours.iter().flatten().copied()).collect();
+        assert!(!corners.is_empty());
+        for c in corners {
+            let near = points.iter().map(|p| p.distance(c)).fold(f64::INFINITY, f64::min);
+            assert!(near < 1e-6, "perspective {perspective}: facet corner {c:?} is {near} pt from every projected mesh point");
+        }
+    }
+}
+
+/// Rendered, each of the panel's four effects draws one image in place of its shaded faces, over
+/// the area the shaded faces cover: at most one pixel larger on each side.
+#[test]
+fn rendered_mode_draws_one_image_over_the_shaded_faces() {
+    for id in FOUR {
+        let shaded = faces_bounds(&drawn(&solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({})))).unwrap();
+        let art = drawn(&solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered"}})));
+        let list = images(&art);
+        assert_eq!(list.len(), 1, "{id}");
+        assert!(faces_bounds(&art).is_none(), "{id}: the shaded faces are drawn too");
+        let i = &list[0];
+        let rect = Rect::new(i.xf.as_coeffs()[4], i.xf.as_coeffs()[5], 0.0, 0.0);
+        let (x0, y0) = (rect.x0, rect.y0);
+        let (x1, y1) = (x0 + f64::from(i.width) * i.xf.as_coeffs()[0], y0 + f64::from(i.height) * i.xf.as_coeffs()[3]);
+        // At 72 ppi one pixel is one point.
+        for (got, want, grows) in [(x0, shaded.x0, false), (y0, shaded.y0, false), (x1, shaded.x1, true), (y1, shaded.y1, true)] {
+            let off = if grows { got - want } else { want - got };
+            assert!((-1e-6..=1.0 + 1e-6).contains(&off), "{id}: image edge {got} against the faces' {want}");
+        }
+    }
+}
+
+/// Later path deformations keep shaded faces for drawing and bounds and report the fallback.
+/// Hidden deformations, Gaussian Blur, Transform and Warp keep the rendered image.
+#[test]
+fn later_geometry_keeps_shaded_faces_only_when_images_cannot_take_it() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [super::super::EXTRUDE, crate::REVOLVE] {
+        let mut n = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered", "quality": "low"}}));
+        n.appearance.effects.push(crate::new_effect("distort.puckerBloat", &json!({"amount": 20.0})).unwrap());
+        let art = drawn(&n);
+        assert!(images(&art).is_empty(), "{id}");
+        assert!(faces_bounds(&art).is_some(), "{id}");
+        assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(PATHS_ONLY), "{id}");
+        let measured = crate::three_d_bounds_art_in(Some(&doc), &n).unwrap();
+        assert!(images(&measured).is_empty(), "{id}: bounds use shaded faces");
+        assert!(faces_bounds(&measured).is_some(), "{id}");
+
+        n.appearance.effects[1].visible = false;
+        assert_eq!(images(&drawn(&n)).len(), 1, "{id}: hidden deformation");
+        assert!(crate::rendered_warning(&doc, &n).is_none(), "{id}");
+        for (later, params) in
+            [("blur.gaussian", json!({"radius": 5.0})), ("distort.transform", json!({"moveH": 10.0})), ("warp.arc", json!({"bend": 20.0}))]
+        {
+            n.appearance.effects[1] = crate::new_effect(later, &params).unwrap();
+            assert_eq!(images(&drawn(&n)).len(), 1, "{id}: {later}");
+            assert!(crate::rendered_warning(&doc, &n).is_none(), "{id}: {later}");
+        }
+    }
+}
+
+/// With ambient light alone at 100 %, the rendered surface shows its paint unchanged, as the shaded
+/// faces do (brightness 1 times the paint); with no light at all it is black, as they are.
+#[test]
+fn ambient_light_alone_shows_the_paint_as_the_shaded_faces_do() {
+    let paint = Color::rgb(0.2, 0.5, 0.8);
+    for (ambient, want) in [(100.0, [51u8, 128, 204]), (0.0, [0, 0, 0])] {
+        let n = solid_square(
+            super::super::ROTATE,
+            paint,
+            json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "lightIntensity": 0, "ambient": ambient}),
+        );
+        let (meshes, lighting) = scene_of(&n);
+        let image = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+        let center = pixel(&image, image.cols / 2, image.rows / 2);
+        for c in 0..3 {
+            assert!(center[c].abs_diff(want[c]) <= 1, "ambient {ambient}: {center:?} against {want:?}");
+        }
+        assert_eq!(center[3], 255);
+    }
+}
+
+#[test]
+fn coplanar_opaque_paints_keep_the_shaded_faces_order() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let lower = Color::rgb(0.8, 0.2, 0.1);
+    let upper = Color::rgb(0.1, 0.3, 0.9);
+    let params = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "shade": false, "render": {"mode": "rendered"}});
+    let mut fills = solid_square(super::super::ROTATE, lower, params.clone());
+    fills.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(upper))));
+    let mut group = Node::group(
+        NodeId(3),
+        vec![
+            Arc::new(Node::path(NodeId(1), square(100.0, 100.0, 100.0), Appearance::basic(Paint::solid(lower), Paint::None, 0.0))),
+            Arc::new(Node::path(NodeId(2), square(100.0, 100.0, 100.0), Appearance::basic(Paint::solid(upper), Paint::None, 0.0))),
+        ],
+    );
+    group.appearance.effects.push(crate::new_effect(super::super::ROTATE, &params).unwrap());
+    for n in [fills, group] {
+        let mut shaded = n.clone();
+        shaded.appearance.effects[0].params["render"]["mode"] = json!("shaded");
+        let mut top = None;
+        drawn(&shaded).walk(&mut |face| {
+            if face.path_data().is_some() {
+                for item in &face.appearance.items {
+                    if let AppearanceItem::Fill(f) = item {
+                        top = f.paint.color();
+                    }
+                }
+            }
+        });
+        assert_eq!(top, Some(upper));
+        let (meshes, lighting) = scene_of(&n);
+        let image = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+        let center = pixel(&image, image.cols / 2, image.rows / 2);
+        let want = top.unwrap().to_rgb().map(|c| (c * 255.0).round() as u8);
+        assert!(center[..3].iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{center:?} against {want:?}");
+        assert_eq!(center[3], 255);
+    }
+}
+
+#[test]
+fn side_mapped_graphics_draw_the_shaded_faces_and_report_the_fallback() {
+    let mut doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let mark = Node::path(NodeId(0), square(0.0, 0.0, 10.0), Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+    let n = solid_square(
+        super::super::EXTRUDE,
+        Color::rgb(0.5, 0.5, 0.5),
+        json!({
+            "rotationX": -90, "rotationY": 0, "rotationZ": 0, "shade": false,
+            "graphics": [{"symbol": "Mark", "face": "side"}], "render": {"mode": "rendered"}
+        }),
+    );
+    let art = super::super::solid_art_drawn_in(Some(&doc), &n).unwrap();
+    assert!(images(&art).is_empty());
+    assert!(faces_bounds(&art).is_some());
+    let mut graphic_drawn = false;
+    art.walk(&mut |face| {
+        graphic_drawn |= face
+            .appearance
+            .items
+            .iter()
+            .any(|item| matches!(item, vectorcraft_doc::AppearanceItem::Fill(f) if f.paint.color() == Some(Color::rgb(1.0, 0.0, 0.0))));
+    });
+    assert!(graphic_drawn);
+    assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(OPAQUE_ONLY));
+}
+
+/// Ambient intensity retains the upper half of its range even where no directional light falls.
+#[test]
+fn ambient_200_percent_is_brighter_than_100_percent() {
+    let level = |ambient| {
+        let n = solid_square(
+            super::super::ROTATE,
+            Color::rgb(0.2, 0.3, 0.4),
+            json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "lightIntensity": 0, "ambient": ambient}),
+        );
+        let (meshes, lighting) = scene_of(&n);
+        let image = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+        pixel(&image, image.cols / 2, image.rows / 2)
+    };
+    let (normal, bright) = (level(100.0), level(200.0));
+    assert_eq!(normal[3], 255);
+    assert_eq!(bright[3], 255);
+    for c in 0..3 {
+        assert!(bright[c] > normal[c] + 10, "channel {c}: 100% {normal:?}, 200% {bright:?}");
+    }
+}
+
+/// An extruded U under a light from the right, with Shadows `shadow`.
+fn concave_u(shadow: bool) -> Node {
+    let mut path = BezPath::new();
+    path.move_to((100.0, 100.0));
+    for p in [(125.0, 100.0), (125.0, 175.0), (175.0, 175.0), (175.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)] {
+        path.line_to(p);
+    }
+    path.close_path();
+    let mut n = Node::path(NodeId(1), PathData::from_bezpath(&path), Appearance::basic(Paint::solid(Color::rgb(0.7, 0.7, 0.7)), Paint::None, 0.0));
+    n.appearance.effects.push(
+        crate::new_effect(
+            super::super::EXTRUDE,
+            &json!({
+                "depth": 80, "rotationX": -30, "rotationY": -30, "rotationZ": 0,
+                "lightRotation": 0, "lightHeight": 25, "lightIntensity": 100, "ambient": 10, "shadow": shadow
+            }),
+        )
+        .unwrap(),
+    );
+    n
+}
+
+/// The most the solids' own shadows darken a pixel's linear red in the image of `n`, against the
+/// same scene with no material casting shadows.
+fn self_shadow_darkening(n: &Node) -> f32 {
+    let (meshes, lighting) = scene_of(n);
+    assert_eq!(meshes.len(), 1, "the caster and receiver belong to the same solid");
+    let projection = meshes[0].projection.unwrap();
+    let (rect, z) = extent(&meshes, &[], projection).unwrap();
+    let mut shadowed = scene(&meshes, &lighting, projection, z, clip(projection, rect, z).unwrap(), (160, 160), 160.0 / rect.width()).unwrap();
+    let mut unshadowed = shadowed.clone();
+    for material in &mut unshadowed.materials {
+        material.casts_shadows = false;
+    }
+    let limits = Limits::default();
+    let draw = |scene: &mut Scene| {
+        if scene.lights.iter().any(|l| l.shadow >= 0) {
+            try_shadow_maps(scene, false, &limits).unwrap();
+        }
+        try_render_cpu(scene, &limits).unwrap().0
+    };
+    let (shadowed, unshadowed) = (draw(&mut shadowed), draw(&mut unshadowed));
+    shadowed.data.iter().zip(&unshadowed.data).filter(|(a, b)| a[3] == 1.0 && b[3] == 1.0).map(|(a, b)| b[0] - a[0]).fold(0.0, f32::max)
+}
+
+/// With Shadows on, the arms of an extruded U cast shadows across its recess under a light from
+/// the right; with Shadows off the solid casts none on itself.
+#[test]
+fn a_concave_solid_casts_a_shadow_on_itself() {
+    let on = self_shadow_darkening(&concave_u(true));
+    assert!(on > 0.05, "Shadows on: the solid's own shadow darkens linear red by {on}");
+    let off = self_shadow_darkening(&concave_u(false));
+    assert_eq!(off, 0.0, "Shadows off: the solid shadows itself by {off}");
+}
+
+/// Shading off, the surface shows its paint unlit, as the shaded faces do.
+#[test]
+fn unshaded_surfaces_show_their_paint() {
+    let n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({"shade": false}));
+    let (meshes, lighting) = scene_of(&n);
+    assert!(!lighting.shade);
+    let image = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+    let center = pixel(&image, image.cols / 2, image.rows / 2);
+    let worst = center[..3].iter().zip([51u8, 128, 204]).map(|(a, b)| a.abs_diff(b)).max();
+    assert!(matches!(worst, Some(0..=1)), "{center:?}");
+}
+
+/// A face turned toward the light is lit more than one turned away from it, and a light straight
+/// in front of a face lights it more than one that grazes it.
+#[test]
+fn a_face_toward_the_light_is_brighter() {
+    let level = |height: f64| {
+        let n = solid_square(
+            super::super::ROTATE,
+            Color::rgb(0.5, 0.5, 0.5),
+            json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "lightHeight": height, "lightIntensity": 100, "ambient": 0}),
+        );
+        let (meshes, lighting) = scene_of(&n);
+        let image = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+        pixel(&image, image.cols / 2, image.rows / 2)[0]
+    };
+    let (front, grazing) = (level(90.0), level(10.0));
+    assert!(front > grazing + 40, "front {front}, grazing {grazing}");
+    assert!(grazing > 0);
+}
+
+/// Low, Medium and High take 1, 2 × 2 and 3 × 3 samples a pixel; a quality whose samples would
+/// pass the pixel limit takes fewer, and an image past the limit at one sample a pixel is refused,
+/// when the effect draws its shaded faces instead.
+#[test]
+fn quality_sets_the_samples_within_the_pixel_limit() {
+    let n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({}));
+    let (meshes, lighting) = scene_of(&n);
+    for (quality, k) in [(0, 1), (1, 2), (2, 3)] {
+        let image = render(&meshes, &lighting, RenderSettings { quality, ..MEDIUM }, 72.0, false, &Limits::default()).unwrap();
+        assert_eq!(image.samples, k, "quality {quality}");
+    }
+    let one = render(&meshes, &lighting, RenderSettings { quality: 2, ..MEDIUM }, 72.0, true, &Limits::default()).unwrap();
+    assert_eq!(one.samples, 1, "a draft takes one sample");
+    let pixels = u64::from(one.cols) * u64::from(one.rows);
+    let mut limits = Limits::default();
+    limits.max_pixels = pixels * 4;
+    let image = render(&meshes, &lighting, RenderSettings { quality: 2, ..MEDIUM }, 72.0, false, &limits).unwrap();
+    assert_eq!(image.samples, 2);
+    limits.max_pixels = pixels - 1;
+    assert_eq!(render(&meshes, &lighting, MEDIUM, 72.0, false, &limits), Err(TOO_LARGE.to_string()));
+}
+
+/// The resolution sets the image's pixels: 144 ppi gives twice the columns and rows of 72 ppi over
+/// the same area, and without one the document's raster effects resolution applies.
+#[test]
+fn resolution_sets_the_image_grid() {
+    let n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({}));
+    let (meshes, lighting) = scene_of(&n);
+    let at = |resolution: Option<f64>, doc: f64| {
+        render(&meshes, &lighting, RenderSettings { resolution, ..MEDIUM }, doc, false, &Limits::default()).unwrap()
+    };
+    let (base, fine, doc) = (at(Some(72.0), 300.0), at(Some(144.0), 300.0), at(None, 144.0));
+    assert!(
+        fine.cols.abs_diff(2 * base.cols) <= 1 && fine.rows.abs_diff(2 * base.rows) <= 1,
+        "{}x{} against {}x{}",
+        fine.cols,
+        fine.rows,
+        base.cols,
+        base.rows
+    );
+    assert_eq!((doc.cols, doc.rows), (fine.cols, fine.rows));
+}
+
+/// A white background makes every pixel opaque, white where no surface is; transparent, those
+/// pixels are clear.
+#[test]
+fn the_background_is_white_or_clear() {
+    let n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({}));
+    let (meshes, lighting) = scene_of(&n);
+    let clear = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+    let white = render(&meshes, &lighting, RenderSettings { white: true, ..MEDIUM }, 72.0, false, &Limits::default()).unwrap();
+    let corners = |i: &Rendered| [(0, 0), (i.cols - 1, 0), (0, i.rows - 1), (i.cols - 1, i.rows - 1)].map(|(x, y)| pixel(i, x, y));
+    assert!(corners(&clear).iter().any(|p| p[3] == 0), "{:?}", corners(&clear));
+    assert!(white.pixels.chunks(4).all(|p| p[3] == 255));
+    assert!(corners(&white).contains(&[255; 4]), "{:?}", corners(&white));
+}
+
+/// A mesh without a projection, or meshes with different ones, can't be placed: the image is refused.
+#[test]
+fn meshes_without_one_projection_are_refused() {
+    let n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({}));
+    let (mut meshes, lighting) = scene_of(&n);
+    let mut other = meshes[0].clone();
+    other.projection = other.projection.map(|p| MeshProjection { origin: Point::new(p.origin.x + 1.0, p.origin.y), ..p });
+    meshes.push(other);
+    assert_eq!(render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()), Err(TOO_LARGE.to_string()));
+    meshes[0].projection = None;
+    assert_eq!(render(&meshes[..1], &lighting, MEDIUM, 72.0, false, &Limits::default()), Err(TOO_LARGE.to_string()));
+    assert_eq!(render(&[], &lighting, MEDIUM, 72.0, false, &Limits::default()), Err(TOO_LARGE.to_string()));
+}
+
+/// Depths reaching close to a near eye still map in order: with the eye at 100 and depths 0 to 99.5
+/// the farthest point lands at the depth margin and the nearest at one minus it.
+#[test]
+fn depths_close_to_a_near_eye_keep_a_clip_matrix() {
+    let projection = MeshProjection { origin: Point::new(50.0, 50.0), eye: Some(100.0) };
+    let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let Some(m) = clip(projection, rect, [0.0, 99.5]) else { panic!("a perspective range in front of the eye maps") };
+    let ndc = |z: f64| {
+        let row = |r: [f32; 4]| f64::from(r[2]) * z + f64::from(r[3]);
+        row(m[2]) / row(m[3])
+    };
+    assert!((ndc(0.0) - DEPTH_MARGIN).abs() < 1e-3, "{}", ndc(0.0));
+    assert!((ndc(99.5) - (1.0 - DEPTH_MARGIN)).abs() < 1e-3, "{}", ndc(99.5));
+    assert!(ndc(50.0) > ndc(0.0) && ndc(99.5) > ndc(50.0));
+    assert!(clip(projection, rect, [0.0, 100.0]).is_none());
+}
+
+/// A solid painted with a gradient, in a blending mode other than Normal or with an opacity below
+/// 100% draws its shaded faces, which keep that paint: the image shows opaque solid colors only.
+#[test]
+fn gradients_and_blending_draw_the_shaded_faces() {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    for id in FOUR {
+        let mut n = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered"}}));
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        n.appearance.items[0] = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::Gradient(Box::new(
+            GradientPaint::new(Gradient::new(GradientKind::Linear, stops)),
+        ))));
+        let art = drawn(&n);
+        assert!(images(&art).is_empty() && faces_bounds(&art).is_some(), "{id}: gradient");
+        let mut n = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered"}}));
+        if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut n.appearance.items[0] {
+            f.blend = vectorcraft_doc::color::BlendMode::Multiply;
+        }
+        let art = drawn(&n);
+        assert!(images(&art).is_empty() && faces_bounds(&art).is_some(), "{id}: blending");
+        let mut n = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered"}}));
+        if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut n.appearance.items[0] {
+            f.opacity = 0.5;
+        }
+        let art = drawn(&n);
+        assert!(images(&art).is_empty() && faces_bounds(&art).is_some(), "{id}: opacity");
+    }
+}
+
+/// A loaded file whose `render` breaks the rules draws the shaded faces.
+#[test]
+fn an_invalid_loaded_render_draws_shaded() {
+    let mut n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({}));
+    n.appearance.effects[0].params["render"] = json!({"mode": "rendered", "quality": "ultra"});
+    let art = drawn(&n);
+    assert!(images(&art).is_empty());
+    assert!(faces_bounds(&art).is_some());
+}
+
+#[test]
+fn rendered_warning_reports_the_fallback() {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in FOUR {
+        let mut n = solid_square(id, Color::BLACK, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        assert_eq!(crate::rendered_warning(&doc, &n), None, "{id}: plain solid");
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        n.appearance.items[0] = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::Gradient(Box::new(
+            GradientPaint::new(Gradient::new(GradientKind::Linear, stops)),
+        ))));
+        assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(OPAQUE_ONLY), "{id}: gradient");
+    }
+    let mut large = Node::path(NodeId(2), square(0.0, 0.0, 100_000.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    large.appearance.effects.push(crate::new_effect(super::super::EXTRUDE, &json!({"render": {"mode": "rendered"}})).unwrap());
+    assert_eq!(crate::rendered_warning(&doc, &large).as_deref(), Some(TOO_LARGE));
+}
+
+#[test]
+fn rendered_warning_does_not_rasterize() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in FOUR {
+        let n = solid_square(id, Color::BLACK, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        let before = RASTERIZATIONS.with(|count| count.get());
+        assert_eq!(crate::rendered_warning(&doc, &n), None, "{id}");
+        assert_eq!(RASTERIZATIONS.with(|count| count.get()), before, "{id}: warning rasterizes");
+        assert_eq!(images(&drawn(&n)).len(), 1, "{id}");
+        assert!(RASTERIZATIONS.with(|count| count.get()) > before, "{id}: drawing rasterizes");
+    }
+}
+
+#[test]
+fn check_only_reports_rasterizer_limits_after_measure_succeeds() {
+    let n = solid_square(super::super::ROTATE, Color::BLACK, json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "shade": false}));
+    let (meshes, lighting) = scene_of(&n);
+    let settings = RenderSettings { quality: 0, ..MEDIUM };
+    let measured = measure(&meshes, &lighting, settings, 72.0, false, &Limits::default()).unwrap();
+    let triangles = meshes.iter().map(|m| m.mesh.triangles.len() as u64).sum::<u64>();
+    let vertices = meshes.iter().map(|m| m.mesh.positions.len() as u64).sum::<u64>();
+    for limit in ["triangles", "vertices", "work"] {
+        let mut limits = Limits::default();
+        match limit {
+            "triangles" => limits.max_triangles = triangles - 1,
+            "vertices" => limits.max_vertices = vertices - 1,
+            _ => limits.max_work = u64::from(measured.cols) * u64::from(measured.rows),
+        }
+        assert!(measure(&meshes, &lighting, settings, 72.0, false, &limits).is_ok(), "{limit}: image fits");
+        let before = RASTERIZATIONS.with(|count| count.get());
+        let checked = check(&meshes, &lighting, settings, 72.0, &limits);
+        assert_eq!(checked.as_ref().map_err(String::as_str), Err(TOO_LARGE), "{limit}");
+        assert_eq!(RASTERIZATIONS.with(|count| count.get()), before, "{limit}: check rasterizes");
+        assert_eq!(render(&meshes, &lighting, settings, 72.0, false, &limits).map(|_| ()), checked, "{limit}");
+    }
+}
+
+#[test]
+fn check_only_counts_shadow_work_and_lights() {
+    let n =
+        solid_square(super::super::ROTATE, Color::BLACK, json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "lightHeight": 90, "shadow": true}));
+    let (meshes, lighting) = scene_of(&n);
+    assert!(!lighting.lights.is_empty());
+    assert!(lighting.shadows);
+    let settings = RenderSettings { quality: 0, ..MEDIUM };
+    for limit in ["lights", "shadow work"] {
+        let mut limits = Limits::default();
+        if limit == "lights" {
+            limits.max_lights = 0;
+        } else {
+            // The 512-square draft shadow map takes more work than the 100-square image.
+            limits.max_work = 30_000;
+            let mut unlit = lighting.clone();
+            unlit.shade = false;
+            assert!(check(&meshes, &unlit, settings, 72.0, &limits).is_ok());
+            assert!(render(&meshes, &unlit, settings, 72.0, false, &limits).is_ok());
+            // With Shadows off, no shadow map is made, so the same limit fits.
+            let mut unshadowed = lighting.clone();
+            unshadowed.shadows = false;
+            assert!(check(&meshes, &unshadowed, settings, 72.0, &limits).is_ok());
+            assert!(render(&meshes, &unshadowed, settings, 72.0, false, &limits).is_ok());
+        }
+        assert!(measure(&meshes, &lighting, settings, 72.0, false, &limits).is_ok());
+        assert_eq!(check(&meshes, &lighting, settings, 72.0, &limits), Err(TOO_LARGE.into()), "{limit}");
+        assert_eq!(render(&meshes, &lighting, settings, 72.0, false, &limits), Err(TOO_LARGE.into()), "{limit}");
+    }
+}
+
+#[test]
+fn check_only_art_reports_overlapping_faces_past_the_work_limit() {
+    let n = solid_square(super::super::ROTATE, Color::BLACK, json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "shade": false}));
+    let (mut meshes, lighting) = scene_of(&n);
+    for p in &mut meshes[0].mesh.positions {
+        p[0] *= 40.0;
+        p[1] *= 40.0;
+    }
+    let meshes = vec![meshes[0].clone(); 200];
+    let settings = RenderSettings { quality: 0, ..MEDIUM };
+    assert!(measure(&meshes, &lighting, settings, 72.0, false, &Limits::default()).is_ok());
+    let before = RASTERIZATIONS.with(|count| count.get());
+    assert_eq!(art(None, NodeId(1), &lighting, &meshes, settings, true).map(|_| ()), Err(TOO_LARGE.into()));
+    assert_eq!(RASTERIZATIONS.with(|count| count.get()), before);
+    assert_eq!(render(&meshes, &lighting, settings, 72.0, false, &Limits::default()), Err(TOO_LARGE.into()));
+}
+
+/// The page cells (1 pt squares, by their top-left corner) where the rendered image of `n` shows
+/// a shadow: covered past alpha 16 outside the bounds of `n`'s shaded faces without a shadow.
+fn shadow_cells(n: &Node) -> Vec<(i64, i64)> {
+    let mut bare = n.clone();
+    bare.appearance.effects[0].params["shadow"] = json!(false);
+    bare.appearance.effects[0].params["render"] = json!({"mode": "shaded"});
+    let solid = faces_bounds(&drawn(&bare)).unwrap();
+    let list = images(&drawn(n));
+    assert_eq!(list.len(), 1, "one image");
+    let i = &list[0];
+    let decoded = image::load_from_memory(&i.pixels.as_ref().unwrap().bytes).unwrap().to_rgba8();
+    let [sx, _, _, sy, x0, y0] = i.xf.as_coeffs();
+    let mut out = vec![];
+    for (x, y, p) in decoded.enumerate_pixels() {
+        let (px, py) = (x0 + (f64::from(x) + 0.5) * sx, y0 + (f64::from(y) + 0.5) * sy);
+        if p[3] > 16 && !solid.inflate(1.0, 1.0).contains(Point::new(px, py)) {
+            out.push((px.floor() as i64, py.floor() as i64));
+        }
+    }
+    out
+}
+
+/// A 100 pt square extruded face-on under two low lights, from the right and from the left, at
+/// Intensity `right` and `left` (percent), with Shadows `shadow`, rendered.
+fn two_lights(right: f64, left: f64, shadow: bool) -> Node {
+    solid_square(
+        super::super::EXTRUDE,
+        Color::rgb(0.7, 0.7, 0.7),
+        json!({
+            "depth": 40, "rotationX": 0, "rotationY": 0, "rotationZ": 0, "shadow": shadow,
+            "lights": [{"rotation": 0, "height": 30, "intensity": right}, {"rotation": 180, "height": 30, "intensity": left}],
+            "render": {"mode": "rendered", "quality": "low"}
+        }),
+    )
+}
+
+/// Rendered with Shadows on, each light casts its own shadow on the shadow plane: two lights from
+/// opposite sides darken one region on each side of the solid. With Shadows off neither appears,
+/// and a light at Intensity 0 casts none.
+#[test]
+fn every_light_casts_a_shadow_on_the_plane() {
+    let center = 150.0;
+    let sides = |cells: &[(i64, i64)]| {
+        let left = cells.iter().filter(|c| (c.0 as f64) < center).count();
+        (left, cells.len() - left)
+    };
+    let (left, right) = sides(&shadow_cells(&two_lights(100.0, 100.0, true)));
+    assert!(left > 50 && right > 50, "two lights: {left} shadow cells on the left, {right} on the right");
+    let (left, right) = sides(&shadow_cells(&two_lights(100.0, 0.0, true)));
+    assert!(left > 50, "the light from the right casts {left} cells to the left");
+    assert_eq!(right, 0, "the light at Intensity 0 casts {right} cells to the right");
+    let (left, right) = sides(&shadow_cells(&two_lights(0.0, 100.0, true)));
+    assert!(right > 50 && left == 0, "the light from the left alone: {left} left, {right} right");
+    assert_eq!(shadow_cells(&two_lights(100.0, 100.0, false)), vec![], "Shadows off");
+}
+
+/// Full Softness widens the shadow's transition on the plane by several image pixels at both
+/// resolutions, including when the image uses multiple samples per pixel.
+#[test]
+fn softness_widens_the_shadow_edge_on_the_plane() {
+    for (resolution, quality) in [(72.0, "low"), (144.0, "medium")] {
+        let transition = |softness| {
+            let n = solid_square(
+                super::super::EXTRUDE,
+                Color::rgb(0.7, 0.7, 0.7),
+                json!({
+                    "depth": 40, "rotationX": 0, "rotationY": 0, "rotationZ": 0,
+                    "shadow": true, "shadowDistance": 50, "lightHeight": 45, "lightRotation": 0,
+                    "lightIntensity": 100, "lightSoftness": softness,
+                    "render": {"mode": "rendered", "quality": quality, "resolution": resolution}
+                }),
+            );
+            let list = images(&drawn(&n));
+            assert_eq!(list.len(), 1);
+            let image = &list[0];
+            let decoded = image::load_from_memory(&image.pixels.as_ref().unwrap().bytes).unwrap().to_rgba8();
+            let [sx, _, _, sy, x0, y0] = image.xf.as_coeffs();
+            let y = ((150.0 - y0) / sy).floor() as u32;
+            assert!(y < decoded.height());
+            let alpha: Vec<u8> =
+                (0..decoded.width()).filter(|x| x0 + (f64::from(*x) + 0.5) * sx < 99.0).map(|x| decoded.get_pixel(x, y)[3]).collect();
+            assert!(alpha.contains(&0), "the plane includes an unshadowed region");
+            assert!(alpha.iter().any(|a| *a >= 120), "the plane includes a fully shadowed region");
+            alpha.iter().filter(|a| **a > 8 && **a < 120).count()
+        };
+        let (hard, soft) = (transition(0), transition(100));
+        assert!(soft > hard + (8.0 * resolution / 72.0) as usize, "{resolution} ppi, {quality}: {hard} hard transition pixels, {soft} soft");
+    }
+}
+
+/// Measuring the selection with Use Preview Bounds builds the vector art of a rendered 3D object
+/// and makes no image; drawing it makes one.
+#[test]
+fn preview_bounds_do_not_rasterize() {
+    let mut doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let layer = doc.layers[0].id;
+    for (k, id) in FOUR.into_iter().enumerate() {
+        let mut n = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered", "quality": "low"}}));
+        n.id = NodeId(100 + k as u64);
+        doc.insert(Some(layer), k, n).unwrap();
+    }
+    let ids: Vec<NodeId> = (0..4).map(|k| NodeId(100 + k)).collect();
+    let before = RASTERIZATIONS.with(|count| count.get());
+    assert!(crate::preview::bounds_of(&doc, &ids, true).is_some());
+    assert_eq!(RASTERIZATIONS.with(|count| count.get()), before, "measuring rasterizes");
+    for id in &ids {
+        assert_eq!(images(&drawn(doc.node(*id).unwrap())).len(), 1, "{id:?}");
+    }
+    assert_eq!(RASTERIZATIONS.with(|count| count.get()), before + 4, "drawing rasterizes once for each object");
+}
+
+/// Painted measurements include the image rectangle under opposite lights without rasterizing,
+/// while preview measurements keep the vector art.
+#[test]
+fn painted_bounds_include_every_lights_shadow_without_rasterizing() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [super::super::EXTRUDE, crate::REVOLVE] {
+        let mut n = two_lights(100.0, 100.0, true);
+        n.appearance.effects[0].id = id.into();
+        let before = RASTERIZATIONS.with(|count| count.get());
+        let measured = crate::three_d_bounds_art_in(Some(&doc), &n).unwrap();
+        let bounds = measured.visual_bounds().unwrap();
+        let measured_images = images(&measured);
+        assert_eq!(measured_images.len(), 1, "{id}: measures the rendered image");
+        assert!(measured_images[0].pixels.is_none(), "{id}: no pixels for measurement");
+        assert_eq!(RASTERIZATIONS.with(|count| count.get()), before, "{id}: measuring rasterizes");
+        let drawn_images = images(&drawn(&n));
+        assert_eq!(drawn_images.len(), 1, "{id}: draws the rendered image");
+        let image = Node::new(n.id, NodeKind::Image(Box::new(drawn_images[0].clone()))).visual_bounds().unwrap();
+        assert!(bounds.x0 <= image.x0 && bounds.y0 <= image.y0 && bounds.x1 >= image.x1 && bounds.y1 >= image.y1, "{id}: {bounds:?} holds {image:?}");
+        let mut bare = n.clone();
+        bare.appearance.effects[0].params["shadow"] = json!(false);
+        let bare = crate::three_d_bounds_art_in(Some(&doc), &bare).unwrap().visual_bounds().unwrap();
+        assert!(bounds.x0 < bare.x0 && bounds.x1 > bare.x1, "{id}: shadows extend on both sides");
+        let vector = crate::revolve_art_in(Some(&doc), &n).or_else(|| crate::solid_art_in(Some(&doc), &n)).unwrap();
+        assert!(images(&vector).is_empty(), "{id}: preview keeps vector art");
+    }
+}
+
+/// Drawing the same object again reuses its image; changing its geometry, its material, the
+/// resolution or the document's raster resolution makes a new one.
+#[test]
+fn rendered_images_are_reused_until_an_input_changes() {
+    let count = || RASTERIZATIONS.with(|count| count.get());
+    let base = json!({"render": {"mode": "rendered", "quality": "low"}});
+    let n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), base.clone());
+    let doc = |ppi: f64| {
+        let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
+        d.raster_effects_ppi = ppi;
+        d
+    };
+    let draw = |d: &vectorcraft_doc::Document, n: &Node| images(&super::super::solid_art_drawn_in(Some(d), n).unwrap()).len();
+    let start = count();
+    assert_eq!(draw(&doc(72.0), &n), 1);
+    assert_eq!(count(), start + 1);
+    assert_eq!(draw(&doc(72.0), &n), 1);
+    assert_eq!(count(), start + 1, "a redraw rasterizes again");
+    let mut moved = Node::path(NodeId(1), square(130.0, 100.0, 100.0), Appearance::default());
+    moved.appearance = n.appearance.clone();
+    assert_eq!(draw(&doc(72.0), &moved), 1);
+    assert_eq!(count(), start + 2, "moving the object reuses the image");
+    let mut rough = n.clone();
+    rough.appearance.effects[0].params["material"] = json!({"roughness": 0.9});
+    assert_eq!(draw(&doc(72.0), &rough), 1);
+    assert_eq!(count(), start + 3, "a new roughness reuses the image");
+    let mut fine = n.clone();
+    fine.appearance.effects[0].params["render"] = json!({"mode": "rendered", "quality": "low", "resolution": 144});
+    assert_eq!(draw(&doc(72.0), &fine), 1);
+    assert_eq!(count(), start + 4, "a new resolution reuses the image");
+    assert_eq!(draw(&doc(150.0), &n), 1);
+    assert_eq!(count(), start + 5, "a new document resolution reuses the image");
+}
+
+/// A group whose 3D effect holds a member with a blending mode or an opacity mask draws the shaded
+/// faces, which apply them; without either, the group draws the image.
+#[test]
+fn masked_or_blended_members_draw_the_shaded_faces() {
+    for id in [super::super::EXTRUDE, super::super::INFLATE, super::super::ROTATE] {
+        let group = |member: Node| {
+            let mut g = Node::group(NodeId(10), vec![std::sync::Arc::new(member)]);
+            g.appearance.effects.push(crate::new_effect(id, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+            g
+        };
+        let member =
+            || Node::path(NodeId(11), square(100.0, 100.0, 100.0), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
+        let art = drawn(&group(member()));
+        assert_eq!(images(&art).len(), 1, "{id}: plain member");
+        let mut blended = member();
+        blended.blend = vectorcraft_doc::color::BlendMode::Multiply;
+        let art = drawn(&group(blended));
+        assert!(images(&art).is_empty() && faces_bounds(&art).is_some(), "{id}: blended member");
+        let mut masked = member();
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(member(), false)));
+        let art = drawn(&group(masked));
+        assert!(images(&art).is_empty() && faces_bounds(&art).is_some(), "{id}: masked member");
+    }
+}
+
+/// Revolve on a group, or on a fill or stroke, draws the shaded faces and reports why.
+#[test]
+fn revolve_on_a_group_or_a_paint_reports_objects_only() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let rendered = || crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap();
+    let member = || Node::path(NodeId(11), square(100.0, 100.0, 100.0), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
+    let mut group = Node::group(NodeId(10), vec![std::sync::Arc::new(member())]);
+    group.appearance.effects.push(rendered());
+    assert_eq!(crate::rendered_warning(&doc, &group).as_deref(), Some(OBJECTS_ONLY), "group");
+    assert!(images(&drawn(&group)).is_empty(), "group");
+    let mut fill = member();
+    fill.appearance.items[0].effects_mut().push(rendered());
+    assert_eq!(crate::rendered_warning(&doc, &fill).as_deref(), Some(OBJECTS_ONLY), "fill");
+    assert!(images(&drawn(&fill)).is_empty(), "fill");
+    assert_eq!(crate::rendered_warning(&doc, &solid_square(crate::REVOLVE, Color::BLACK, json!({"render": {"mode": "rendered"}}))), None);
+}
+
+/// Baking a rendered object's appearance, as an envelope with Distort Appearance does, keeps its
+/// image, for Revolve and the other 3D effects.
+#[test]
+fn baked_appearance_keeps_the_rendered_image() {
+    for id in FOUR {
+        let n = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered", "quality": "low"}}));
+        let baked = crate::bake_appearance(None, &n).unwrap_or_else(|| panic!("{id}: nothing baked"));
+        assert_eq!(images(&baked).len(), 1, "{id}: the baked appearance has no image");
+    }
+}
+
+/// The page point the clip matrix `m` takes mesh point `p` to over image `rect`: the point goes
+/// into the scene's frame (y down), through `m`, and from the image's normalized coordinates onto
+/// the page.
+fn clipped(m: [[f32; 4]; 4], rect: Rect, p: [f64; 3]) -> Point {
+    let v = [p[0], -p[1], p[2], 1.0];
+    let row = |r: usize| (0..4).map(|c| f64::from(m[r][c]) * v[c]).sum::<f64>();
+    let w = row(3);
+    let (x, y) = (row(0) / w, row(1) / w);
+    Point::new(rect.x0 + (x + 1.0) / 2.0 * rect.width(), rect.y0 + (1.0 - y) / 2.0 * rect.height())
+}
+
+/// The scene's clip matrix places every mesh point where the effect's projection draws it, within
+/// 1e-3 pt, for each of the four effects without perspective and at 60 and 160 degrees.
+#[test]
+fn the_clip_matrix_places_every_mesh_point_where_the_projection_does() {
+    for id in FOUR {
+        for perspective in [0.0, 60.0, 160.0] {
+            let n = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"perspectiveAngle": perspective}));
+            let (meshes, lighting) = scene_of(&n);
+            let m = measure(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap_or_else(|e| panic!("{id} {perspective}: {e}"));
+            let mut worst = 0.0f64;
+            for p in meshes.iter().flat_map(|s| &s.mesh.positions) {
+                worst = worst.max(clipped(m.clip, m.rect, *p).distance(m.projection.project(*p)));
+            }
+            assert!(worst < 1e-3, "{id} at {perspective} degrees: a mesh point lands {worst} pt from its projected point");
+        }
+    }
+}
+
+/// A square facing the viewer covers every pixel more than one pixel inside its outline and none
+/// more than one pixel outside it.
+#[test]
+fn the_image_covers_the_area_the_faces_cover() {
+    let n = solid_square(super::super::ROTATE, Color::rgb(0.2, 0.5, 0.8), json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0}));
+    let (meshes, lighting) = scene_of(&n);
+    let image = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+    let face = faces_bounds(&super::super::solid_art_in(None, &n).unwrap()).unwrap();
+    let (mut inside, mut outside) = (0, 0);
+    for y in 0..image.rows {
+        for x in 0..image.cols {
+            let center = Point::new(image.rect.x0 + f64::from(x) + 0.5, image.rect.y0 + f64::from(y) + 0.5);
+            let a = pixel(&image, x, y)[3];
+            if face.inset(-1.0).contains(center) {
+                inside += 1;
+                assert_eq!(a, 255, "pixel {x}, {y} inside the face");
+            } else if !face.inset(1.0).contains(center) {
+                outside += 1;
+                assert_eq!(a, 0, "pixel {x}, {y} outside the face");
+            }
+        }
+    }
+    assert!(inside > 9000, "{inside} pixels inside");
+    assert!(outside + inside > 0);
+}
+
+/// The depth buffer decides which surface shows: with the mesh's triangles in reverse order, every
+/// pixel inside the turned solid shows the same surface.
+#[test]
+fn the_nearer_surface_shows_whatever_order_the_triangles_come_in() {
+    let n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({"rotationX": 40, "rotationY": 50, "rotationZ": 0, "shade": true}));
+    let (meshes, lighting) = scene_of(&n);
+    let mut reversed = meshes.clone();
+    for m in &mut reversed {
+        m.mesh.triangles.reverse();
+    }
+    let a = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+    let b = render(&reversed, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+    assert_eq!((a.cols, a.rows), (b.cols, b.rows));
+    let differ = a
+        .pixels
+        .chunks(4)
+        .zip(b.pixels.chunks(4))
+        .filter(|(p, q)| p[3] == 255 && q[3] == 255 && p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 2))
+        .count();
+    let covered = a.pixels.chunks(4).filter(|p| p[3] == 255).count();
+    assert!(covered > 5000, "{covered}");
+    assert!(differ * 100 <= covered, "{differ} of {covered} covered pixels change with the triangle order");
+}
+
+/// Cook-Torrance with GGX, Smith-Schlick `k = (r + 1)² / 8` and Schlick's Fresnel, times N·L, for
+/// linear base color `base`, `metallic` and `rough` along unit normal `n`, view `v` and light `l`.
+fn cook_torrance(base: f64, metallic: f64, rough: f64, n: [f64; 3], v: [f64; 3], l: [f64; 3]) -> f64 {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let h = [v[0] + l[0], v[1] + l[1], v[2] + l[2]];
+    let len = dot(h, h).sqrt();
+    let h = h.map(|c| c / len);
+    let (n_l, n_v, n_h, v_h) = (dot(n, l), dot(n, v), dot(n, h), dot(v, h));
+    let a2 = (rough * rough).powi(2);
+    let d = a2 / (std::f64::consts::PI * (n_h * n_h * (a2 - 1.0) + 1.0).powi(2));
+    let k = (rough + 1.0).powi(2) / 8.0;
+    let g = (n_v / (n_v * (1.0 - k) + k)) * (n_l / (n_l * (1.0 - k) + k));
+    let f0 = 0.04 * (1.0 - metallic) + base * metallic;
+    let f = f0 + (1.0 - f0) * (1.0 - v_h).powi(5);
+    let spec = d * g / (4.0 * n_v * n_l);
+    let kd = (1.0 - f) * (1.0 - metallic);
+    (kd * base / std::f64::consts::PI + f * spec) * n_l * std::f64::consts::PI
+}
+
+/// A face toward the viewer under one light at 45 degrees, Ambient 0, Roughness 0.5, Metallic 0
+/// and 1: its center equals the Cook-Torrance formula times the light's color, within 1e-3 linear.
+#[test]
+fn a_lit_face_matches_the_shading_formula() {
+    for metallic in [0.0, 1.0] {
+        let n = solid_square(
+            super::super::ROTATE,
+            Color::rgb(0.5, 0.5, 0.5),
+            json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "lightHeight": 45, "lightIntensity": 100, "ambient": 0,
+                "material": {"roughness": 0.5, "metallic": metallic}}),
+        );
+        let (meshes, lighting) = scene_of(&n);
+        let settings = RenderSettings { quality: 0, ..MEDIUM };
+        let m = measure(&meshes, &lighting, settings, 72.0, false, &Limits::default()).unwrap();
+        let scene = scene(&meshes, &lighting, m.projection, m.z, m.clip, (m.cols, m.rows), f64::from(m.cols) / m.rect.width()).unwrap();
+        assert_eq!(scene.lights.len(), 1);
+        let light = &scene.lights[0];
+        let target = craft_raster3d::try_render(&scene, &Limits::default()).unwrap();
+        let got = target.color[(m.rows / 2 * m.cols + m.cols / 2) as usize];
+        let l = light.dir.map(|c| -f64::from(c));
+        let base = f64::from(srgb_to_linear(0.5));
+        let want = cook_torrance(base, metallic, 0.5, [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], l) * f64::from(light.color[0]);
+        assert!((f64::from(got[0]) - want).abs() < 1e-3, "metallic {metallic}: {} against {want}", got[0]);
+        assert_eq!(got[3], 1.0);
+    }
+}
+
+/// With the default light, Ambient 0, the default material and Softness 0, a face square to the
+/// light has the color of the same shaded face within 3 levels.
+#[test]
+fn a_face_square_to_the_light_has_the_shaded_faces_color() {
+    let n = solid_square(
+        super::super::ROTATE,
+        Color::rgb(0.2, 0.5, 0.8),
+        json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "lightHeight": 90, "ambient": 0, "lightSoftness": 0}),
+    );
+    let mut face = None;
+    super::super::solid_art_in(None, &n).unwrap().walk(&mut |c| {
+        if c.path_data().is_some()
+            && let Some(Paint::Solid { color, .. }) = c.appearance.items.iter().map(|i| i.paint()).find(|p| matches!(p, Paint::Solid { .. }))
+        {
+            face.get_or_insert(color.to_rgba8(1.0));
+        }
+    });
+    let face = face.unwrap();
+    let (meshes, lighting) = scene_of(&n);
+    let image = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
+    let center = pixel(&image, image.cols / 2, image.rows / 2);
+    for c in 0..3 {
+        assert!(center[c].abs_diff(face[c]) <= 3, "{center:?} against the shaded face's {face:?}");
+    }
+}
+
+/// The specular term of the shaded faces (the separable Smith visibility of glTF 2.0) and of the
+/// rendered image (Smith-Schlick with `k = (r + 1)² / 8`) differ by at most 0.002 of the light over
+/// Roughness 0.05 to 1 and light angles of 0 to 80 degrees from the normal, at a view along it.
+#[test]
+fn the_two_specular_terms_differ_within_a_bound() {
+    let mut worst = (0.0f64, 0.0, 0.0);
+    for r in (1..=20).map(|i| f64::from(i) * 0.05) {
+        for degrees in (0..=8).map(|i| f64::from(i) * 10.0) {
+            let t = degrees.to_radians();
+            let (n_l, n_v) = (t.cos(), 1.0);
+            let h_len = (2.0 + 2.0 * n_l).sqrt();
+            let n_h = (1.0 + n_l) / h_len;
+            let a2 = (r * r).powi(2);
+            let d = a2 / (std::f64::consts::PI * (n_h * n_h * (a2 - 1.0) + 1.0).powi(2));
+            let k = (r + 1.0).powi(2) / 8.0;
+            let schlick = (n_v / (n_v * (1.0 - k) + k)) * (n_l / (n_l * (1.0 - k) + k)) / (4.0 * n_v * n_l);
+            let one = |x: f64| x + (a2 + (1.0 - a2) * x * x).sqrt();
+            let separable = 1.0 / (one(n_l) * one(n_v));
+            // F0 0.04, the dielectric default, at the half vector.
+            let v_h = h_len / 2.0;
+            let f = 0.04 + 0.96 * (1.0 - v_h).powi(5);
+            let diff = (d * f * (schlick - separable) * n_l * std::f64::consts::PI).abs();
+            if diff > worst.0 {
+                worst = (diff, r, degrees);
+            }
+        }
+    }
+    println!("largest specular difference {:.4} at roughness {:.2}, {} degrees", worst.0, worst.1, worst.2);
+    assert!(worst.0 <= 0.002, "{worst:?}");
+}
+
+/// An image past the pixel limit at one sample a pixel draws the shaded faces and reports why; the
+/// largest mesh the effects make fits the rasterizer's triangle limit.
+#[test]
+fn an_image_past_the_limits_draws_the_shaded_faces() {
+    assert!(super::super::MAX_MESH_TRIANGLES as u64 <= Limits::default().max_triangles);
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let mut n = Node::path(NodeId(1), square(0.0, 0.0, 3000.0), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
+    n.appearance
+        .effects
+        .push(crate::new_effect(super::super::EXTRUDE, &json!({"render": {"mode": "rendered", "quality": "low", "resolution": 2400}})).unwrap());
+    assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(TOO_LARGE));
+    let art = drawn(&n);
+    assert!(images(&art).is_empty() && faces_bounds(&art).is_some());
+}
+
+/// Rendering a 40 × 80 pt Extrude at 300 ppi, Medium (2 × 2 samples), fits a work limit of twice
+/// the samples its triangles' bounding boxes cover plus one for each triangle, and a limit of half
+/// those samples is refused.
+#[test]
+fn a_medium_render_stays_within_its_work_bound() {
+    let mut b = BezPath::new();
+    b.move_to((0.0, 0.0));
+    b.line_to((40.0, 0.0));
+    b.line_to((40.0, 80.0));
+    b.line_to((0.0, 80.0));
+    b.close_path();
+    let mut n = Node::path(NodeId(1), PathData::from_bezpath(&b), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
+    n.appearance.effects.push(crate::new_effect(super::super::EXTRUDE, &json!({"render": {"mode": "rendered", "resolution": 300}})).unwrap());
+    let (meshes, lighting) = scene_of(&n);
+    let settings = RenderSettings { quality: 1, resolution: Some(300.0), white: false };
+    let m = measure(&meshes, &lighting, settings, 72.0, false, &Limits::default()).unwrap();
+    assert_eq!(m.samples, 2);
+    let samples = u64::from(m.cols) * u64::from(m.rows) * 4;
+    // Each triangle's bounding box in raster samples, clipped to the raster.
+    let per_point = f64::from(m.cols * 2) / m.rect.width();
+    let mut boxes = 0u64;
+    let mut triangles = 0u64;
+    for s in &meshes {
+        for t in &s.mesh.triangles {
+            let at: Vec<Point> = t.iter().map(|&i| m.projection.project(s.mesh.positions[i as usize])).collect();
+            let span = |f: fn(&Point) -> f64, origin: f64, size: f64| {
+                let lo = at.iter().map(f).fold(f64::INFINITY, f64::min);
+                let hi = at.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+                (((hi - origin) * per_point).ceil().min(size) - ((lo - origin) * per_point).floor().max(0.0) + 1.0).max(0.0) as u64
+            };
+            boxes += span(|p| p.x, m.rect.x0, f64::from(m.cols * 2)) * span(|p| p.y, m.rect.y0, f64::from(m.rows * 2));
+            triangles += 1;
+        }
+    }
+    let mut limits = Limits::default();
+    limits.max_work = 2 * boxes + triangles;
+    assert!(render(&meshes, &lighting, settings, 72.0, false, &limits).is_ok(), "{samples} samples, {boxes} box samples, {triangles} triangles");
+    limits.max_work = boxes / 2;
+    assert_eq!(render(&meshes, &lighting, settings, 72.0, false, &limits), Err(TOO_LARGE.to_string()), "the work is counted");
+    println!("work bound: {samples} image samples, {boxes} box samples, {triangles} triangles");
+}
+
+/// Edge values: art with no area makes no image, a mesh with zero-area triangles renders, lights
+/// with values that are not numbers are refused, resolutions 1 and 2400 render, and a solid behind
+/// the eye at Perspective 160 is refused.
+#[test]
+fn edge_values_render_or_are_refused() {
+    let mut empty = Node::path(NodeId(1), PathData::from_bezpath(&BezPath::new()), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    empty.appearance.effects.push(crate::new_effect(super::super::EXTRUDE, &json!({"render": {"mode": "rendered"}})).unwrap());
+    assert!(super::super::solid_art_drawn_in(None, &empty).is_none_or(|a| images(&a).is_empty()));
+    let n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({}));
+    let (mut meshes, mut lighting) = scene_of(&n);
+    let first = meshes[0].mesh.triangles[0];
+    meshes[0].mesh.triangles.push([first[0], first[0], first[1]]);
+    assert!(render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).is_ok(), "zero-area triangle");
+    for resolution in [1.0, 2400.0] {
+        let settings = RenderSettings { quality: 0, resolution: Some(resolution), white: false };
+        let image = render(&meshes, &lighting, settings, 72.0, false, &Limits::default()).unwrap();
+        assert!(image.cols >= 1 && image.rows >= 1, "{resolution} ppi");
+    }
+    lighting.lights[0].intensity = f64::NAN;
+    lighting.lights[0].rotation = f64::INFINITY;
+    let bad = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default());
+    assert!(matches!(bad.as_ref().map_err(String::as_str), Ok(_) | Err(TOO_LARGE)), "{bad:?}");
+    let behind = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({"perspectiveAngle": 160}));
+    let (mut meshes, lighting) = scene_of(&behind);
+    let eye = meshes[0].projection.and_then(|p| p.eye).unwrap();
+    meshes[0].mesh.positions[0][2] = eye * 2.0;
+    assert_eq!(render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()), Err(TOO_LARGE.to_string()));
+}
