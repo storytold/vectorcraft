@@ -32,9 +32,17 @@ use craft::ui::style::{ComponentStyle, StyleCx, SurfaceLook};
 use egui::{Rect, Response, Vec2};
 
 const PROFILE_COL: ColumnKey = ColumnKey::new("profile");
+/// The narrowest the closed control and the open list get, in points: room for a built-in's thumbnail and its
+/// longest label.
 const DROPDOWN_MIN_WIDTH: f32 = 132.0;
+/// The widest the closed control gets, in points, however long the picked profile's name.
 const CLOSED_MAX_WIDTH: f32 = 145.0;
+/// The rows Page Up and Page Down step the closed control by.
 const PAGE_ROWS: isize = 12;
+/// The size of a saved profile's thumbnail in the open list, in points.
+const SAVED_THUMB: Vec2 = Vec2::new(80.0, 20.0);
+/// The space left above and below a saved profile's thumbnail inside its row, in points.
+const SAVED_THUMB_INSET: f32 = 2.0;
 const FACE: PartKey = PartKey::new("face");
 const POPUP: &str = "list";
 const LIST_SALT: &str = "items";
@@ -87,7 +95,7 @@ impl ProfileGraphic {
     }
 
     fn sample() -> Self {
-        Self::new(|_, _, _| {}, None, Vec2::new(80.0, 20.0))
+        Self::new(|_, _, _| {}, None, SAVED_THUMB)
     }
 }
 
@@ -113,7 +121,7 @@ impl Component for ProfileGraphic {
 
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let painter = ui.content_painter(cx);
-        (self.paint)(&painter, cx.rect.shrink2(Vec2::new(0.0, 2.0)), self.points.as_deref());
+        (self.paint)(&painter, cx.rect.shrink2(Vec2::new(0.0, SAVED_THUMB_INSET)), self.points.as_deref());
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> Response {
@@ -188,7 +196,8 @@ struct PickerMemory {
     previewed: bool,
 }
 
-/// Custom dropdown for stroke width profiles with Illustrator-style management footer and reordering.
+/// The Profile drop-down: the width profile list, with a footer that adds the stroke's profile, deletes a saved one
+/// and resets the list.
 #[derive(Component, Props)]
 #[component(overlay, sample = ProfileSelect::sample)]
 pub(super) struct ProfileSelect {
@@ -586,7 +595,7 @@ fn show_popup_body(
                 } else {
                     ListRow::new("").accessible_name(entry.label.clone()).option().cells(icx.cells()).cell_field(
                         PROFILE_COL,
-                        ProfileGraphic::new(paint, points, Vec2::new(80.0, 20.0)),
+                        ProfileGraphic::new(paint, points, SAVED_THUMB),
                         |_| {},
                     )
                 }
