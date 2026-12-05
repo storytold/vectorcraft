@@ -593,3 +593,59 @@ fn acknowledging_import_loss_does_not_overwrite_the_source_with_another_drawing(
     assert!(after_switch == saved, "drawing B must never overwrite A's file");
     assert!(after_original != saved, "approval in drawing A must still save A");
 }
+
+/// Puts `bytes` at `path` as a new file, as a cloud-sync folder puts a file back after uploading
+/// it: the file gets a new inode and new change and modification times.
+fn put_back(path: &str, bytes: &[u8]) {
+    let next = format!("{path}.sync");
+    std::fs::write(&next, bytes).unwrap();
+    std::fs::rename(&next, path).unwrap();
+}
+
+/// Once its baseline digest is recorded, Save writes without asking while the file holds the
+/// bytes the app last read or wrote (#10734), and asks once they differ, even at the same length.
+#[test]
+fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
+    let d = dir("same-bytes");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut writer = app();
+    writer.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut writer);
+    writer.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut writer);
+    let mut app = app();
+    io::open_path(&mut app, &path).unwrap();
+    assert!(io::save::wait_for_contents(&app).is_some(), "the opened file's baseline is recorded before sync");
+
+    let saved = |app: &VectorcraftApp| vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap().node_count() == objects(app);
+    // File › Save, once the file has been compared: did it ask?
+    let save = |app: &mut VectorcraftApp| {
+        rect(app);
+        assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+        io::save::wait_for_checks(app);
+        crate::background::wait_all(app);
+        if !app.any_dialog_open() {
+            assert!(io::save::wait_for_contents(app).is_some(), "the written file's baseline is recorded before sync");
+        }
+        app.any_dialog_open()
+    };
+
+    // Read from the file: the same bytes put back.
+    put_back(&path, &std::fs::read(&path).unwrap());
+    assert!(!save(&mut app));
+    assert!(saved(&app));
+
+    // Written by that save: the same bytes put back.
+    put_back(&path, &std::fs::read(&path).unwrap());
+    assert!(!save(&mut app));
+    assert!(saved(&app));
+
+    // Other bytes of the same length.
+    let mut other = std::fs::read(&path).unwrap();
+    let last = other.last_mut().unwrap();
+    *last ^= 0xff;
+    put_back(&path, &other);
+    assert!(save(&mut app), "asks whether to replace the file");
+    assert_eq!(std::fs::read(&path).unwrap(), other, "nothing is written before the answer");
+    let _ = std::fs::remove_dir_all(d);
+}

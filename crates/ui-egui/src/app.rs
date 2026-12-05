@@ -658,6 +658,7 @@ impl VectorcraftApp {
         if !self.background.jobs.is_empty()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()
+            || io::save::checks_pending(self)
             || plugin_runs::any_pending(self)
             || !self.placing.pending.is_empty()
             || !self.trace_runs.running.is_empty()

@@ -178,7 +178,7 @@ pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
     if let Some(st) = index.and_then(|i| app.session.documents().get(i))
         && let Some(path) = &st.path
     {
-        app.saves.watch.known_now(st.uid, Path::new(path));
+        app.saves.known_now(st.uid, Path::new(path));
     }
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
