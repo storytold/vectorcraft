@@ -428,7 +428,22 @@ pub(crate) fn unembed(app: &mut VectorcraftApp, id: u64, name: &str) {
         }
         return;
     }
-    ask(app, PickRequest::save("links").file_name(name), move |app, path| {
+    ask_unembed(app, id, PickRequest::save("links").file_name(name));
+}
+
+/// Asks `request`'s save panel where to write embedded image `id`, and unembeds it there. In the
+/// document portal, which takes only the name answered, a name without an extension opens the panel
+/// again with the stored format's extension added, in the answer's folder.
+fn ask_unembed(app: &mut VectorcraftApp, id: u64, request: PickRequest) {
+    ask(app, request, move |app, path| {
+        let written = vectorcraft_engine::cmd::links::unembed_path(&app.session, id, &path);
+        if let Some((name, folder)) = written.and_then(|written| crate::io::save::portal_ask_again(app, &path, &written)) {
+            let mut request = PickRequest::save("links").file_name(name);
+            if let Some(folder) = folder {
+                request = request.directory(folder);
+            }
+            return ask_unembed(app, id, request);
+        }
         let r = app.run("links.unembed", json!({ "id": id, "path": path }));
         report(app, r, |v| format!("Unembedded to {}", v["path"].as_str().unwrap_or_default()));
     });

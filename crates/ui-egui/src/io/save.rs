@@ -498,10 +498,8 @@ fn ask_path(
         let Picked::Saved { path: picked, .. } = picked else { return Err("cancelled".into()) };
         let picked = picked.to_string_lossy().into_owned();
         let path = with_written_extension(&picked, &ext, &keeps);
-        if portal_renamed(&picked, &path) {
-            let name = confirm_portal_name(app, &picked, &path);
-            // The panel opens again in the folder of its last answer.
-            let folder = std::path::Path::new(&picked).parent().map(|p| p.to_string_lossy().into_owned());
+        if let Some((name, folder)) = portal_ask_again(app, &picked, &path) {
+            let folder = folder.map(|p| p.to_string_lossy().into_owned());
             return ask_path(app, None, name, folder, filters, ext, keeps, then);
         }
         replaces_unasked(app, &picked, &path, then)
@@ -535,6 +533,17 @@ fn confirm_portal_name(app: &mut VectorcraftApp, picked: &str, path: &str) -> St
     let name = fileio::file_name(path);
     app.status(format!("The file chooser can only save “{}”: confirm “{name}” to save it", fileio::file_name(picked)));
     name
+}
+
+/// When `path`, the file the save panel's answer `picked` was made into, is another name in a
+/// folder of the document portal ([`portal_renamed`]): the name for the save panel to ask with
+/// again and the folder of the answer, for it to open in. The status bar says why.
+pub(crate) fn portal_ask_again(app: &mut VectorcraftApp, picked: &str, path: &str) -> Option<(String, Option<PathBuf>)> {
+    if !portal_renamed(picked, path) {
+        return None;
+    }
+    let name = confirm_portal_name(app, picked, path);
+    Some((name, std::path::Path::new(picked).parent().map(std::path::Path::to_path_buf)))
 }
 
 /// `path` as typed in a save panel for a file with extension `ext`: kept when its extension is
