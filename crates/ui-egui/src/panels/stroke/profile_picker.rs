@@ -6,10 +6,11 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+use craft::behavior::nav::{StepResult, ValueAxes, ValueSteps};
 use craft::behavior::overlay::MinWidth;
 use craft::behavior::{
     CancelReason, ColumnKey, ColumnWidth, DisplayOrder, EditEvent, GesturePhase, HitLevel, HitPriority, IconId, ItemSource, Metrics, NavMove,
-    PartKey, Proposal, Selection, Sense, TypeAhead,
+    PartKey, Proposal, Selection, Sense, TypeAhead, WheelPhase, wheel_step,
 };
 use craft::ui::contract::overlay::OverlayFit;
 use craft::ui::contract::{
@@ -23,15 +24,14 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::{SelectFace, toggle_on_key};
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::runtime::env::Label;
-use craft::ui::runtime::focus::KeyUse;
+use craft::ui::runtime::focus::{FocusMove, KeyUse};
 use craft::ui::runtime::memory::Remember as _;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::sections::{FooterAction, FooterBar};
-use craft::ui::style::{ComponentStyle, StyleCx};
+use craft::ui::style::{ComponentStyle, StyleCx, SurfaceLook};
 use egui::{Rect, Response, Vec2};
 
 const UNIFORM_ID: &str = "uniform";
-const SEPARATOR_KEY: &str = "__profile_separator__";
 const PROFILE_COL: ColumnKey = ColumnKey::new("profile");
 const DROPDOWN_MIN_WIDTH: f32 = 132.0;
 const CLOSED_MAX_WIDTH: f32 = 145.0;
@@ -39,6 +39,27 @@ const PAGE_ROWS: isize = 12;
 const FACE: PartKey = PartKey::new("face");
 const POPUP: &str = "list";
 const LIST_SALT: &str = "items";
+
+/// Row identity in the profile list, keeping the non-interactive divider distinct from any
+/// user-saved profile name (even a literal `"__profile_separator__"`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ProfileRowKey {
+    Profile(String),
+    Separator,
+}
+
+impl ProfileRowKey {
+    fn profile(&self) -> Option<&str> {
+        match self {
+            ProfileRowKey::Profile(id) => Some(id.as_str()),
+            ProfileRowKey::Separator => None,
+        }
+    }
+
+    fn is_reorderable(&self) -> bool {
+        self.profile().is_some_and(|id| id != UNIFORM_ID)
+    }
+}
 
 /// One silhouette sample `(t, left_offset, right_offset)` returned by `stroke::silhouette`.
 pub(super) type ProfileSample = (f64, f64, f64);
@@ -157,6 +178,8 @@ pub(super) type ProfilePaint = fn(&ContentPainterCx, Rect, Option<&[ProfileSampl
 
 #[derive(Clone, Debug, PartialEq, ComponentStyle)]
 pub(super) struct ProfileSelectStyle {
+    #[style(surface)]
+    surface: SurfaceLook,
     #[style(metrics)]
     metrics: Metrics,
 }
@@ -283,13 +306,13 @@ impl<'a> ProfileRows<'a> {
     }
 }
 
-impl DisplayOrder<String> for ProfileRows<'_> {
+impl DisplayOrder<ProfileRowKey> for ProfileRows<'_> {
     fn len(&self) -> usize {
         self.entries.len() + usize::from(self.separator)
     }
 
-    fn key(&self, at: usize) -> String {
-        self.entry_at(at).map_or_else(|| SEPARATOR_KEY.to_owned(), |e| e.id.clone())
+    fn key(&self, at: usize) -> ProfileRowKey {
+        self.entry_at(at).map_or(ProfileRowKey::Separator, |e| ProfileRowKey::Profile(e.id.clone()))
     }
 
     fn is_section(&self, at: usize) -> bool {
@@ -305,7 +328,7 @@ impl DisplayOrder<String> for ProfileRows<'_> {
     }
 }
 
-impl ItemSource<String> for ProfileRows<'_> {}
+impl ItemSource<ProfileRowKey> for ProfileRows<'_> {}
 
 impl Component for ProfileSelect {
     const ROLE: Role = Role::COMBO_BOX;
@@ -314,12 +337,12 @@ impl Component for ProfileSelect {
     type Style = ProfileSelectStyle;
     type Output = ProfileSelectOutput;
 
-    fn style(_: &StyleCx<'_>, _: ProfileSelectStyleKey) -> ProfileSelectStyle {
-        ProfileSelectStyle { metrics: Metrics::new() }
+    fn style(cx: &StyleCx<'_>, _: ProfileSelectStyleKey) -> ProfileSelectStyle {
+        ProfileSelectStyle { surface: cx.dropdown(), metrics: Metrics::new() }
     }
 
     fn sense(&self) -> Sense {
-        Sense::CLICK | Sense::FOCUS | Sense::TAKE_FOCUS | Sense::WHEEL
+        Sense::CLICK | Sense::FOCUS | Sense::TAKE_FOCUS | Sense::WHEEL_Y
     }
 
     fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
@@ -351,23 +374,24 @@ impl Component for ProfileSelect {
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
         let popup = cx.popup(POPUP);
         toggle_on_key(cx, popup);
-        if popup.is_open(cx) {
-            return;
+        if !popup.is_open(cx) && !cx.in_wheel_run() && matches!(cx.gesture(), Some(GesturePhase::Begin | GesturePhase::Update)) {
+            cx.cancel(CancelReason::Dismissed);
         }
         if let Some(wheel) = cx.take_wheel() {
-            let notch = if wheel.lines.y != 0.0 {
-                wheel.lines.y.trunc() as isize
-            } else if wheel.scroll.y != 0.0 {
-                wheel.scroll.y.signum() as isize
-            } else {
-                0
-            };
-            if notch != 0
-                && let Some(target) = self.step_entry(cx.value().cloned().as_ref(), -notch)
+            if matches!(wheel.phase, WheelPhase::End) {
+                cx.wheel_run(wheel.phase, None);
+            } else if let StepResult::Set(along) =
+                wheel_step(&ValueSteps::new(0.0, -f64::MAX, f64::MAX, 1.0, 1.0).fine(1.0), ValueAxes::Both, &wheel, cx.env.direction().is_rtl())
+                && along != 0.0
             {
-                cx.propose(target);
-                cx.commit();
+                let steps = along.round() as isize;
+                if let Some(target) = self.step_entry(cx.value().cloned().as_ref(), -steps) {
+                    cx.wheel_run(wheel.phase, Some(target));
+                }
             }
+        }
+        if popup.is_open(cx) {
+            return;
         }
         if !cx.is_focused() {
             return;
@@ -422,11 +446,12 @@ impl Component for ProfileSelect {
         }
 
         let current = cx.value().cloned().filter(|id| !id.is_empty());
-        let reveal = cx.memory::<PickerMemory>().reveal_on_open.take().or_else(|| fresh.then(|| current.clone()).flatten());
-        let selection = current.as_ref().map_or_else(Selection::default, |id| Selection::single(id.clone()));
+        let reveal =
+            cx.memory::<PickerMemory>().reveal_on_open.take().or_else(|| fresh.then(|| current.clone()).flatten()).map(ProfileRowKey::Profile);
+        let selection = current.as_ref().map_or_else(Selection::default, |id| Selection::single(ProfileRowKey::Profile(id.clone())));
         let saved: HashSet<String> = self.entries.iter().filter(|e| !e.built_in).map(|e| e.id.clone()).collect();
         let can_reorder = self.actions.can_reorder && self.has_separator();
-        let view = PopupView { list_id, selection: &selection, reveal: reveal.as_deref(), saved: &saved, can_reorder };
+        let view = PopupView { list_id, selection: &selection, reveal: reveal.as_ref(), saved: &saved, can_reorder };
 
         let body_out = ui.show(popup, overlay, |ui, _| show_popup_body(ui, cx, self, view));
 
@@ -443,9 +468,13 @@ impl Component for ProfileSelect {
         if let Some(reason) = ui.closing(popup) {
             let mem = cx.memory::<PickerMemory>();
             mem.menu = None;
-            if std::mem::take(&mut mem.previewed) {
-                let cancel = if reason == CloseReason::Escape { CancelReason::Escape } else { CancelReason::Dismissed };
-                cx.cancel(cancel);
+            if std::mem::take(&mut mem.previewed) && matches!(cx.gesture(), Some(GesturePhase::Begin | GesturePhase::Update)) {
+                match reason {
+                    CloseReason::FocusLeft(FocusMove::Keys) => cx.commit(),
+                    CloseReason::FocusLeft(_) => cx.cancel(CancelReason::Blur),
+                    CloseReason::Escape => cx.cancel(CancelReason::Escape),
+                    _ => cx.cancel(CancelReason::Dismissed),
+                }
             }
         }
     }
@@ -465,30 +494,35 @@ impl Component for ProfileSelect {
 }
 
 impl ProfileSelect {
-    fn handle_list_events(&mut self, cx: &mut Cx<'_, Self>, popup: PopupHandle, events: &[CollectionEvent<String, RowEvent>]) {
+    fn handle_list_events(&mut self, cx: &mut Cx<'_, Self>, popup: PopupHandle, events: &[CollectionEvent<ProfileRowKey, RowEvent>]) {
         for event in events {
             match event {
-                CollectionEvent::LeadMoved { key, by: LeadSource::Keys } if key != SEPARATOR_KEY => {
+                CollectionEvent::LeadMoved { key: ProfileRowKey::Profile(key), by: LeadSource::Keys } => {
                     cx.memory::<PickerMemory>().previewed = true;
                     cx.propose(key.clone());
                 }
-                CollectionEvent::Activate(key) | CollectionEvent::Item(key, RowEvent::ThumbClicked { .. }) if key != SEPARATOR_KEY => {
+                CollectionEvent::Activate(ProfileRowKey::Profile(key))
+                | CollectionEvent::Item(ProfileRowKey::Profile(key), RowEvent::ThumbClicked { .. }) => {
                     cx.propose(key.clone());
                     cx.commit();
                     cx.memory::<PickerMemory>().previewed = false;
                     popup.close(cx);
                 }
                 CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) => {
-                    if after.key != UNIFORM_ID && after.key != SEPARATOR_KEY {
-                        self.action = Some(ProfileAction::Move { name: after.key.clone(), to: after.to.saturating_sub(2) });
+                    if let ProfileRowKey::Profile(key) = &after.key
+                        && key != UNIFORM_ID
+                    {
+                        self.action = Some(ProfileAction::Move { name: key.clone(), to: after.to.saturating_sub(2) });
                     }
                 }
                 CollectionEvent::Rename(edit) => {
                     let ended = matches!(edit.phase(), Some(GesturePhase::Commit) | None);
-                    if let Some(rename) = edit.value().filter(|_| ended) {
+                    if let Some(rename) = edit.value().filter(|_| ended)
+                        && let ProfileRowKey::Profile(key) = &rename.key
+                    {
                         let trimmed = rename.name.trim();
-                        if !trimmed.is_empty() && trimmed != rename.key {
-                            self.action = Some(ProfileAction::Rename { name: rename.key.clone(), to: trimmed.to_owned() });
+                        if !trimmed.is_empty() && trimmed != key {
+                            self.action = Some(ProfileAction::Rename { name: key.clone(), to: trimmed.to_owned() });
                         }
                     }
                 }
@@ -501,8 +535,8 @@ impl ProfileSelect {
 #[derive(Clone, Copy)]
 struct PopupView<'a> {
     list_id: egui::Id,
-    selection: &'a Selection<String>,
-    reveal: Option<&'a str>,
+    selection: &'a Selection<ProfileRowKey>,
+    reveal: Option<&'a ProfileRowKey>,
     saved: &'a HashSet<String>,
     can_reorder: bool,
 }
@@ -512,7 +546,7 @@ fn show_popup_body(
     cx: &mut Cx<'_, ProfileSelect>,
     picker: &ProfileSelect,
     view: PopupView<'_>,
-) -> (Vec<CollectionEvent<String, RowEvent>>, Option<ProfileAction>, Option<ProfileAction>) {
+) -> (Vec<CollectionEvent<ProfileRowKey, RowEvent>>, Option<ProfileAction>, Option<ProfileAction>) {
     let mut footer_action = None;
     let mut events = Vec::new();
     let mut list_resp = None;
@@ -530,7 +564,7 @@ fn show_popup_body(
         })
         .show(ui, |ui, _| {
             let saved_for_rename = view.saved.clone();
-            let mut list = List::<String>::options(label.clone())
+            let mut list = List::<ProfileRowKey>::options(label.clone())
                 .id(view.list_id)
                 .header(false)
                 .columns(vec![ColumnSpec::new(PROFILE_COL, Label::Empty, ColumnWidth::fill(1.0))])
@@ -538,23 +572,23 @@ fn show_popup_body(
                 .activate(ActivateOn::Click)
                 .lead_on_open(LeadOnOpen::First)
                 .selection(Bind::given(view.selection.clone()))
-                .can_rename(move |key: &String| saved_for_rename.contains(key));
+                .can_rename(move |key: &ProfileRowKey| key.profile().is_some_and(|id| saved_for_rename.contains(id)));
 
             if view.can_reorder {
                 list = list
-                    .can_drag(|key: &String| key != UNIFORM_ID && key != SEPARATOR_KEY)
+                    .can_drag(|key: &ProfileRowKey| key.is_reorderable())
                     .reorder(ReorderRule::new())
-                    .accepts(|drag, _, insert| !drag.keys.iter().any(|k| k == UNIFORM_ID || k == SEPARATOR_KEY) && insert >= 2);
+                    .accepts(|drag, _, insert| drag.keys.iter().all(ProfileRowKey::is_reorderable) && insert >= 2);
             }
             if let Some(key) = view.reveal {
-                list = list.reveal(key.to_owned());
+                list = list.reveal(key.clone());
             }
 
             let out = list.show_items(ui, &rows, &mut |key, icx| {
-                if key == SEPARATOR_KEY {
+                let ProfileRowKey::Profile(id) = key else {
                     return ListRow::separator();
-                }
-                let Some(entry) = picker.option(key) else {
+                };
+                let Some(entry) = picker.option(id) else {
                     return ListRow::spacer();
                 };
                 let points = entry.points.clone();
@@ -579,9 +613,9 @@ fn show_popup_body(
     let list_response = list_resp.unwrap_or_else(|| ui.response().clone());
     for event in &events {
         if let CollectionEvent::ContextMenu(request) = event
-            && request.key != SEPARATOR_KEY
+            && let Some(id) = request.key.profile()
         {
-            cx.memory::<PickerMemory>().menu = Some(request.key.clone());
+            cx.memory::<PickerMemory>().menu = Some(id.to_owned());
         }
     }
     let menu_action = show_row_menu(ui, cx, picker, view.list_id, &list_response, view.saved);
@@ -597,16 +631,17 @@ fn show_footer(ui: &mut egui::Ui, list_id: egui::Id, actions: ProfileActions) ->
             .enabled(actions.can_delete)
             .takes_drops_disabled(true)
             .drop_hint(tl!("Delete Profile"))
-            .accepts_drops::<ListDrag<String>>(move |drag| drag.list == list_id && drag.keys.iter().any(|k| k != UNIFORM_ID && k != SEPARATOR_KEY)),
+            .accepts_drops::<ListDrag<ProfileRowKey>>(move |drag| drag.list == list_id && drag.keys.iter().any(ProfileRowKey::is_reorderable)),
         FooterAction::new(IconId::new("dc-new-item"), tl!("Add to Profiles")).enabled(actions.can_add),
     ])
     .show_footer(ui);
 
     if let Some(drop) = &bar.dropped
         && drop.index == 1
-        && let Some(key) = drop.payload::<ListDrag<String>>().and_then(|d| d.keys.iter().find(|k| *k != UNIFORM_ID && *k != SEPARATOR_KEY))
+        && let Some(id) = drop.payload::<ListDrag<ProfileRowKey>>().and_then(|d| d.keys.iter().find_map(ProfileRowKey::profile))
+        && id != UNIFORM_ID
     {
-        return Some(ProfileAction::Delete(Some(key.clone())));
+        return Some(ProfileAction::Delete(Some(id.to_owned())));
     }
     match bar.picked {
         Some(0) => Some(ProfileAction::Reset),
@@ -663,7 +698,7 @@ fn show_row_menu(
         }
     });
     if start_rename {
-        request_rename(ui, list_id, &target);
+        request_rename(ui, list_id, &ProfileRowKey::Profile(target));
     }
     if action.is_some() || start_rename || shown.closed.is_some() {
         cx.memory::<PickerMemory>().menu = None;

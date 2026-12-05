@@ -503,3 +503,40 @@ fn dropdown_expands_into_available_vertical_space() {
     );
     assert!(panel.shows("Reset Profiles"), "footer remains visible with expanded list");
 }
+
+#[test]
+fn dropdown_keeps_sentinel_named_profile_interactive_and_commits_tab_preview() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0})).unwrap();
+    session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
+    session.execute("stroke.widthProfile.add", &serde_json::json!({"name": "__profile_separator__"})).unwrap();
+    session.execute("stroke.set", &serde_json::json!({"profile": "uniform"})).unwrap();
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+
+    // A saved profile literally named "__profile_separator__" stays selectable and applies.
+    panel.click_role("Profile", Role::COMBO_BOX);
+    assert!(panel.shows("__profile_separator__"));
+    panel.click("__profile_separator__");
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("__profile_separator__"));
+
+    // Keyboard preview followed by Tab commits the previewed profile instead of cancelling it.
+    panel.click_role("Profile", Role::COMBO_BOX);
+    panel.click("Uniform");
+    panel.click_role("Profile", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Lens"));
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Lens"));
+
+    // A fractional scroll-wheel delta steps the closed profile control cleanly.
+    let face_center = panel.rect("Profile").center();
+    panel.scroll_at(face_center, -0.5);
+    assert_ne!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Lens"));
+}
