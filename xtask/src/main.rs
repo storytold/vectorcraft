@@ -465,8 +465,9 @@ fn cmd_ci_shard() -> Result<(), String> {
 ///
 /// In a leg that saves the cache, the library and binary tests' builds record their units in
 /// `CRAFT_CACHE_UNITS` (xtask/src/cache_units.rs), xtask's own build included, and the
-/// integration tests' builds do not, so the saved entry holds every dependency and
-/// dev-dependency the tests build with and none of the integration tests' executables.
+/// integration tests' builds do not. The trim keeps an unrecorded unit built during the job, so
+/// once the archives are written this deletes the integration tests' executables, and the saved
+/// entry holds every dependency and dev-dependency the tests build with and none of them.
 fn cmd_ci_archive() -> Result<(), String> {
     let var = |key: &str| {
         std::env::var(key).ok().filter(|v| !v.is_empty()).ok_or_else(|| format!("ci archive: {key} is not set (the gate workflow sets it)"))
@@ -479,9 +480,10 @@ fn cmd_ci_archive() -> Result<(), String> {
     cache_units::record_xtask()?;
     let checked = shards::run()?;
     let archived = archived_runs(&checked)?;
+    let mut integration = Vec::new();
     for (units, r) in archive_builds(&checked) {
         let (c, what) = test_build(&r, units);
-        if units { cache_units::run(c, &what)? } else { run(c, &what)? }
+        if units { cache_units::run(c, &what)? } else { integration.extend(cache_units::run_unrecorded(c, &what)?) }
     }
     for (i, (shard, r)) in checked.iter().zip(archived).enumerate() {
         let file = dir.join((i + 1).to_string()).join(&name);
@@ -500,6 +502,7 @@ fn cmd_ci_archive() -> Result<(), String> {
         let what = format!("cargo nextest archive {} ({}) --archive-file {}", r.targets.shown(), shards::names(&r.crates), file.display());
         run(c, &what)?;
     }
+    cache_units::drop_units(&integration);
     Ok(())
 }
 
