@@ -532,8 +532,14 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
             if let Some(converted) = &source.converted {
                 app.placing.keep_next = Some(Box::new(converted.held.clone()));
             }
+            // The drawing placed is the one the dialog showed, not the file as it is on disk now;
+            // its link and the journal keep the path.
+            if let Some(path) = &source.path {
+                app.placing.bytes_next = Some((path.clone(), source.file.clone()));
+            }
             let r = crate::place::run_for_user(app, &p).map(|_| ());
             app.placing.keep_next = None;
+            app.placing.bytes_next = None;
             if let (Some(current), Some(insertion)) = (current, restore) {
                 current.restore_changed(&insertion, app);
             }
@@ -962,6 +968,56 @@ mod tests {
             crate::io::open_file(&mut app, &plan, true).unwrap();
             assert_eq!(app.opening.converting.len(), 2);
             finish_conversions(&mut app);
+        });
+    }
+
+    /// A DWG drawing placed through its dialog is the drawing the dialog previewed: a file written
+    /// over it on disk while the dialog is open is not placed.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn ok_places_the_drawing_the_dialog_previewed() {
+        fn placed_size(app: &mut VectorcraftApp) -> (f64, f64) {
+            while !app.placing.pending.is_empty() {
+                crate::placing::wait(app);
+                crate::placing::poll(app);
+            }
+            let st = app.session.doc().unwrap();
+            let mut out: Option<vectorcraft_geom::Rect> = None;
+            st.doc.node(st.selection.objects[0]).unwrap().walk(&mut |c| {
+                if let Some(b) = c.path_data().and_then(vectorcraft_geom::PathData::bounds) {
+                    out = Some(out.map_or(b, |o| o.union(b)));
+                }
+            });
+            let r = out.unwrap();
+            (r.width(), r.height())
+        }
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-previewed");
+        let flatter = String::from_utf8(drawing()).unwrap().replace(" 21\n50\n", " 21\n10\n");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+            finish_conversions(&mut app);
+            host::confirm(&mut app, KIND).unwrap();
+            let previewed = placed_size(&mut app);
+            crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+            finish_conversions(&mut app);
+            assert_eq!(host::fields(&app, KIND)["mode"], "place");
+            std::fs::write(&plan, craft_dwg::dxf_to_dwg_as(flatter.as_bytes(), "AC1018").unwrap()).unwrap();
+            let before = app.session.doc().unwrap().selection.objects.clone();
+            host::confirm(&mut app, KIND).unwrap();
+            let size = placed_size(&mut app);
+            assert_ne!(app.session.doc().unwrap().selection.objects, before, "OK places a new object");
+            assert_eq!(size, previewed, "OK places the drawing the dialog opened on");
+            assert!(app.placing.bytes_next.is_none());
+            // Placed again, the file as it is on disk now is read.
+            let before = app.session.doc().unwrap().selection.objects.clone();
+            crate::place::run_for_user(&mut app, &json!({ "path": plan, "showImportOptions": false })).unwrap();
+            let size = placed_size(&mut app);
+            assert_ne!(app.session.doc().unwrap().selection.objects, before, "the place adds a new object");
+            assert_ne!(size, previewed, "a later place reads the new file");
         });
     }
 

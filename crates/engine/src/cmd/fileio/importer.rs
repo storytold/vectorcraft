@@ -17,6 +17,7 @@
 //! layers and artboards (its manifest's `outputKinds`): the artboards it returns replace the one
 //! around the art of a new document, and File › Place leaves them out.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -202,15 +203,41 @@ fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
 /// The file `file.place`'s params `p` name, as [`super::source`] reads it for command `cmd`, except
 /// that a file an importer would place (one `importer` names, or an extension no built-in format
 /// reads that an importer which places its files lists) is read, or decoded, only when it is at
-/// most [`import::MAX_INPUT_BYTES`] long.
-pub(crate) fn place_source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
+/// most [`import::MAX_INPUT_BYTES`] long. `given`: the bytes of the file `path` names, read already,
+/// which are borrowed instead of reading the path again (by the same size rule).
+pub(crate) fn place_source<'a, 'b>(p: &'a Value, cmd: &str, given: Option<&'b [u8]>) -> Result<PlaceSource<'a, 'b>> {
     match str_param(p, "path") {
-        Some(path) => Ok(Source { name: path, bytes: read_path_for(path, p, Mode::Place, cmd)?, path: Some(path) }),
+        Some(path) => {
+            let bytes: Cow<'b, [u8]> = match given {
+                Some(bytes) => {
+                    // The roots in force now still apply to the path, though it is not read again.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    super::may_read(path)?;
+                    let explicit = named(p, cmd)?.is_some();
+                    let importer = explicit || importer_reads(&extension(path), Mode::Place);
+                    let built_in = !explicit && detect(path, bytes.get(..SNIFF_BYTES).unwrap_or(bytes)).is_some();
+                    if importer && !built_in && bytes.len() > import::MAX_INPUT_BYTES {
+                        return Err(too_large(path, Mode::Place));
+                    }
+                    Cow::Borrowed(bytes)
+                }
+                None => Cow::Owned(read_path_for(path, p, Mode::Place, cmd)?),
+            };
+            Ok(PlaceSource { name: path, bytes, path: Some(path) })
+        }
         None => {
             check_data_for(p, Mode::Place, cmd)?;
-            super::source(p, cmd)
+            let Source { name, bytes, path } = super::source(p, cmd)?;
+            Ok(PlaceSource { name, bytes: Cow::Owned(bytes), path })
         }
     }
+}
+
+/// The file [`place_source`] gives: as [`Source`], its bytes borrowed when they were given.
+pub(crate) struct PlaceSource<'a, 'b> {
+    pub name: &'a str,
+    pub bytes: Cow<'b, [u8]>,
+    pub path: Option<&'a str>,
 }
 
 /// What [`read`] gives: the importer's format, the new document, its objects' ids, the artboards
