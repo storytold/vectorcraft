@@ -103,6 +103,27 @@ fn kept_text(session: &mut Session, font: &CompositeFont) -> (NodeId, Node) {
 }
 
 #[test]
+fn placing_a_document_whose_composite_font_names_an_installed_font_keeps_the_installed_font() {
+    let _context = FontContext::hold();
+    assert!(FontDb::global().has_installed_family("Source Sans 3"), "CONTROL: the bundled test face is installed");
+    let mut source = destination(&[]);
+    source.execute("text.create", &json!({"x": 4, "y": 16, "text": "Ab", "font": "Source Sans 3"})).unwrap();
+    let mut doc: Document = document(&source).clone();
+    *doc.composite_fonts = vec![CompositeFont::new("Source Sans 3", "NativeInstalledNamePart", "Regular")];
+    let dir = TempDir::new("native-composite-installed");
+    let path = dir.join("installed.vectorcraft");
+    let options = vectorcraft_format::SaveOptions { include_linked: true, precision: None, ..Default::default() };
+    std::fs::write(&path, vectorcraft_format::save_with(&doc, &options).unwrap()).unwrap();
+    for linked in [false, true] {
+        let mut session = destination(&[]);
+        let id = place(&mut session, &path, linked);
+        assert_eq!(placed_family(&session, id), "Source Sans 3", "the placed type keeps the installed family it was measured in");
+        let fonts = &document(&session).composite_fonts;
+        assert!(fonts.is_empty(), "no composite font comes in for a name the source could not use: {fonts:?}");
+    }
+}
+
+#[test]
 fn native_composite_meanings_survive_editable_and_embedded_placement() {
     let _context = FontContext::hold();
     let dir = TempDir::new("native-composite");
