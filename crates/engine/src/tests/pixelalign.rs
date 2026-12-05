@@ -329,6 +329,45 @@ fn a_path_with_live_corners_snaps_its_inner_edges() {
     assert!(pts.iter().all(|p| (p.1 - 20.3).abs() > 1e-6), "{pts:?}");
 }
 
+/// With relative radii, a move that bends a straightened corner and that the snap takes back
+/// leaves the path, its stored radius and the undo history as they were, and the corner rounds at
+/// its radius when a later move bends it.
+#[test]
+fn a_snap_that_takes_back_a_move_keeps_a_straightened_corners_relative_radius() {
+    let mut s = new_doc();
+    let id = path(&mut s, "M10 10 L40 20 L70 10 L70 40 L10 40 Z", 2.0);
+    s.execute("object.setLiveShape", &json!({"id": id, "corners": [1], "radius": 4})).unwrap();
+    // The corner's two anchors as drawn are 1 and 2: straighten it.
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": 0.0, "dy": -10.0})).unwrap();
+    s.execute("object.setLiveShape", &json!({"id": id, "relativeRadii": true})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [id]})).unwrap();
+    let live = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone();
+        let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("no Live Corners") };
+        (path.clone(), live.clone())
+    };
+    let (path_before, live_before) = live(&s);
+    assert_eq!(points(&s, id), [(10.0, 10.0), (40.0, 10.0), (70.0, 10.0), (70.0, 40.0), (10.0, 40.0)]);
+    let undo = undo_len(&s);
+    // The straight corner and the anchor after it: the move bends the corner, the snap undoes it.
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": 0.0, "dy": 0.3})).unwrap();
+    let (path_after, live_after) = live(&s);
+    assert_eq!(path_after, path_before);
+    assert_eq!(live_after, live_before, "the stored radius is unchanged");
+    assert_eq!(undo_len(&s), undo, "no undo step for a move the snap took back");
+    // Bend it again: it rounds at 4 points.
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": 0.0, "dy": 10.0})).unwrap();
+    let (path, live) = live(&s);
+    let c = vectorcraft_doc::LiveCorners::new(&path, Some(&*live)).unwrap();
+    assert!((c.drawn_radius(1) - 4.0).abs() < 1e-6, "{live:?}");
+}
+
 /// `path.setAnchors` and `object.setLiveShape` snap a pixel-aligned path again after they replace
 /// its geometry.
 #[test]
