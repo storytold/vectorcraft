@@ -696,7 +696,8 @@ fn a_hidden_palette_window_does_not_cover_the_canvas() {
     let id = h.app.dialogs().expect("a window").with(|host| host.open_dialogs().last().map(|d| d.id)).expect("a dialog is open");
     assert!(h.app.dialogs().expect("a window").with(|host| host.cancel_by_id(&ctx, id)), "the dialog took the answer");
     crate::dialogs::host::pump(&mut h.app, &ctx);
-    h.frames(2);
+    // The palettes show again in the pass after the one that saw the dialog gone, which that pass asks for.
+    h.frames(3);
     assert!(!h.app.any_dialog_open(), "the dialog closed");
     assert!(os_window_at(&h.app, &h.ctx, middle), "the palette covers the canvas again once the dialog closes");
 }

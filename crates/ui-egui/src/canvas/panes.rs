@@ -101,11 +101,6 @@ pub struct Panes {
     /// panes drawn so far, by window, with their layers. Their drop catchers show after the current window's body
     /// ([`super::drops::show`]).
     pub(crate) drops: Option<Vec<(Win, egui::Rect, egui::LayerId)>>,
-    /// Art released over a pane in the frame the pointer reached it, applied after the current window's body.
-    pub(crate) released: Option<(Win, super::drops::Dropped)>,
-    /// The `(uid, revision)` of the document whose carried art was released this pass, before the release gave up its
-    /// move: the drop catchers that run after the release still take that art.
-    pub(crate) released_from: Option<(u64, u64)>,
 }
 
 impl Panes {
@@ -387,7 +382,6 @@ pub(crate) fn tiled_area(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
             show_body(app, ui, w, cell, BodyKind::Live);
         }
         catch_waiting(app, ui);
-        drop_released(app);
         note_fits(app, &areas, &unfitted);
     });
     let activated = split.output.activated;
@@ -398,15 +392,6 @@ pub(crate) fn tiled_area(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
         crate::doc_windows::show_window(app, w);
     }
     true
-}
-
-/// Drops the art released over a pane in the frame the pointer reached it ([`super::drops::released_on_pane`]), once
-/// the panes that could have taken it as a drop have drawn.
-pub(crate) fn drop_released(app: &mut VectorcraftApp) {
-    app.canvas.panes.released_from = None;
-    if let Some((w, drop)) = app.canvas.panes.released.take() {
-        super::drops::drop_on_pane(app, w, &drop);
-    }
 }
 
 /// Shows the drop catchers of the panes that waited ([`super::drops::show`]) for the current window's body, whose tool
