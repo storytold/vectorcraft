@@ -57,6 +57,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("file.openRecent8", "Open Recent File 8", "", "{}"),
     ("file.openRecent9", "Open Recent File 9", "", "{}"),
     ("file.openRecent10", "Open Recent File 10", "", "{}"),
+    (
+        "file.openProviderRecent",
+        "Open Recent Provider File",
+        "",
+        "{connectionId, resourceId} request a project from the current provider's recent files → {requestId}",
+    ),
     ("view.goto1", "Saved View 1", "", "{} go to the 1. saved view"),
     ("view.goto2", "Saved View 2", "", "{} go to the 2. saved view"),
     ("view.goto3", "Saved View 3", "", "{} go to the 3. saved view"),

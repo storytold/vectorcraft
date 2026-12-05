@@ -733,6 +733,21 @@ fn plan(app: &VectorcraftApp, mode: SaveMode, p: &Value) -> Result<SavePlan, Str
     fileio::save_plan(&app.session, mode, p).map_err(|e| e.to_string())
 }
 
+/// The optional provider handles interactive Save and Save As without an explicit path or format.
+fn provider_save(app: &mut VectorcraftApp, mode: SaveMode, p: &Value) -> Option<Result<Value, String>> {
+    let explicit = ["path", "format"].into_iter().any(|key| p.get(key).is_some_and(|v| !v.is_null()));
+    if !matches!(mode, SaveMode::Save | SaveMode::SaveAs) || explicit || app.automation_asked() {
+        return None;
+    }
+    if app.file_providers.enabled() {
+        return Some(crate::file_provider_app::save(app, mode == SaveMode::SaveAs));
+    }
+    app.session
+        .active()
+        .filter(|doc| if doc.path.is_some() { app.file_providers.pending_for(doc.uid) } else { app.file_providers.owns_document(doc.uid) })
+        .map(|_| Err(tl!("Enable the file provider before saving this provider document").into()))
+}
+
 /// Ordinary File > Save alone offers another destination when its own location refuses writes.
 /// Save Changes during Close/Quit continues to use [`save`].
 pub(crate) fn save_current(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
@@ -742,6 +757,9 @@ pub(crate) fn save_current(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
 /// The same entry with a resolved Documents folder (also permits deterministic host-free tests).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, folder: Option<String>) -> Result<Value, String> {
+    if let Some(result) = provider_save(app, SaveMode::Save, p) {
+        return result;
+    }
     remember_view(app);
     let first = plan(app, SaveMode::Save, &acknowledged(p))?;
     let own = !app.automation_asked()
@@ -750,7 +768,7 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, folder: Optio
         && first.path.is_some()
         && app.session.active().is_some_and(|st| !st.converted && !st.recovered && st.path == first.path && st.format == first.format.id);
     if !own {
-        return save(app, SaveMode::Save, p, true);
+        return save_suggesting(app, SaveMode::Save, p, true, None);
     }
     if let Some(r) = first.path.as_deref().and_then(|path| ask_before_losing(app, path, "file.save", p)) {
         return Ok(r);
@@ -790,6 +808,9 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, _folder: Opti
 /// → `{path, format, warnings…}` once written, or `{pending: <dialog kind>,
 /// path?}` while a dialog is open.
 pub fn save(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_options: bool) -> Result<Value, String> {
+    if let Some(result) = provider_save(app, mode, p) {
+        return result;
+    }
     save_suggesting(app, mode, p, ask_options, None)
 }
 
@@ -1113,8 +1134,9 @@ fn write_plan(
         Some(path) => format!("Saving {}", fileio::file_name(path)),
         None => "Saving".into(),
     };
-    // Without a path the bytes come back to the caller: nothing to do in the background.
-    let enabled = app.session.prefs.background_save && target.is_some();
+    // For a document with a pending provider save, apply the local checkpoint before processing
+    // a provider reply. Untargeted saves and copies can still run in the background.
+    let enabled = app.session.prefs.background_save && target.is_some() && !(retargets && app.file_providers.pending_for(uid));
     // The work writes the file; the copy makes it the document's own afterwards.
     let done = job.clone();
     // Capture the caller before background work leaves the request: it must never open a panel
@@ -1210,6 +1232,9 @@ fn write_plan(
         done.complete(&mut app.session, uid);
         let path = r["path"].as_str().unwrap_or_default().to_string();
         if retargets {
+            if r["path"].is_string() {
+                app.file_providers.unbind_document(uid);
+            }
             note_recent(app, &path);
             // The files written beside the document's file, which its next save replaces.
             let beside = ["files", "linked"].iter().flat_map(|k| r[*k].as_array().into_iter().flatten()).filter_map(Value::as_str);
@@ -1237,7 +1262,7 @@ fn write_plan(
         }
         out
     };
-    let mut r = background::run_saving(app, enabled, label, uid, progress, work, then)?;
+    let mut r = background::run_saving(app, enabled, label, (uid, retargets), progress, work, then)?;
     if let Some(path) = target.filter(|_| r.get("path").is_none()) {
         r["path"] = json!(path);
     }

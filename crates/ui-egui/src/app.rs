@@ -114,6 +114,11 @@ impl VectorcraftApp {
         };
         // PLAN: the hosts (hub-w3) replace `host` with the one they build (files, settings, jobs); every frame installs it through `frame_input`.
         let host = Arc::new(Host::builder(app_info()).i18n(i18n::shared()).build());
+        let file_providers = crate::file_providers::Host::default();
+        session.set_revert_guard({
+            let providers = file_providers.clone();
+            move || commands::check_provider_revert(&providers)
+        });
         Self {
             session,
             ui: UiState::default(),
@@ -123,6 +128,7 @@ impl VectorcraftApp {
             clipboard,
             services,
             host,
+            file_providers,
             canvas: CanvasCache {
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
@@ -427,6 +433,7 @@ impl VectorcraftApp {
             plugin_runs::poll(self);
             return false;
         }
+        crate::file_provider_app::tick(self);
         background::poll(self);
         opening::poll(self);
         plugin_runs::poll(self);

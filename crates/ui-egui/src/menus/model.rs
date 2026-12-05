@@ -18,7 +18,8 @@ use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 
 use super::labels::holds_plugin_commands;
-use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state_with, why_off};
+use super::tree::menu_tree_for_app;
+use super::{Listed, PLACEHOLDER, TODO, display_label, plugin_revision, shown_label, shown_state_with, why_off};
 use crate::i18n::LangExt as _;
 use crate::icons::ToolIcons;
 use crate::{UiState, VectorcraftApp};
@@ -125,6 +126,9 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
         (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), d.transparency_grid, d.print_tiling).hash(&mut h);
     }
     (app.system_paste, app.last_effect.is_some(), app.ui.recent_files.len(), app.ui.recent_files.first(), app.recent_fonts().len()).hash(&mut h);
+    app.file_providers.hash_recent(&mut h);
+    // Provider rows are visible only in passes outside the automation file roots.
+    vectorcraft_engine::file_access::current().is_some().hash(&mut h);
     // Apply Last Filter and Last Filter… are named after the filter that ran last.
     app.last_filters.last_id().hash(&mut h);
     app.file_dialog_open().hash(&mut h);
@@ -358,7 +362,7 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
     crate::panels::glyphs::refresh_form_faces(app);
     let listed = Listed::of(app);
     let mut build = Build { app, lang: crate::i18n::current(), states: CommandStates::new(), refs: Vec::new(), checks: Checks::default() };
-    let menus: Vec<Menu> = menu_tree_named(app.session.prefs.font_names_in_english, &listed)
+    let menus: Vec<Menu> = menu_tree_for_app(app, &listed)
         .into_iter()
         .map(|(title, nodes)| {
             let shown = build.title(title, true);

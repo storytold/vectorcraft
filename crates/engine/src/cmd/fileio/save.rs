@@ -1192,6 +1192,7 @@ impl SaveJob {
     pub fn finish(self, st: &mut DocState) {
         let retargets = self.plan.retargets();
         if let (true, Some(path)) = (retargets, self.plan.path) {
+            st.local_save_generation = st.local_save_generation.wrapping_add(1);
             if !crate::file_access::in_script_command() && st.same_content(&self.source) {
                 st.by_script = None;
             }

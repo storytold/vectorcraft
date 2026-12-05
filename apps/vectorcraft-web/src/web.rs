@@ -178,6 +178,9 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                     }
                 };
                 app.adopt_context(ctx);
+                if let Err(error) = crate::file_providers::install(app.file_providers.clone(), ctx.clone()) {
+                    log::error!("file provider capability could not be installed: {error:?}");
+                }
                 Ok(Box::new(WebShell { app: Some(app), host, canvas: page, loss, dropped: FileDrops::default() }))
             }),
         )
@@ -411,6 +414,7 @@ impl eframe::App for WebShell {
         let Some(app) = &mut self.app else { return };
         app.tick(ctx);
         embed::logic(ctx, || app.close_decision());
+        crate::file_providers::publish(&app.file_providers);
     }
 
     /// Gather browser drops and forward host pointer events before egui runs.
@@ -423,8 +427,8 @@ impl eframe::App for WebShell {
         }
     }
 
-    /// Read host paste and drop input once in the UI phase, hand files to the app's drop targets, run
-    /// the app UI, then poll control replies.
+    /// Read host paste and drop input once in the UI phase, run the app UI, then deliver any
+    /// file-provider events it queued.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(app) = &mut self.app {
@@ -455,6 +459,7 @@ impl eframe::App for WebShell {
                 }
             }
             app.ui(ui);
+            crate::file_providers::publish(&app.file_providers);
         }
     }
 }

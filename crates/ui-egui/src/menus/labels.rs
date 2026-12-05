@@ -172,6 +172,7 @@ pub(crate) fn shows_a_name(id: &str, label: &str) -> bool {
             "text.setStyle"
                 | "plugin.dialog"
                 | "file.openWith"
+                | crate::file_providers::OPEN_RECENT
                 | "window.toolbar.custom"
                 | "svgFilter.apply"
                 | crate::scripts_menu::COMMAND

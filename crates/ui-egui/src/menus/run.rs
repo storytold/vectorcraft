@@ -232,6 +232,7 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(path) => io::open_reporting(app, &path),
             None => Err("no such recent file".into()),
         },
+        crate::file_providers::OPEN_RECENT => open_provider_recent(app, p),
         "type.findFont" => {
             crate::find_font::open(app);
             Ok(Value::Null)
@@ -239,6 +240,19 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         _ => return None,
     };
     Some(r)
+}
+
+fn open_provider_recent(app: &VectorcraftApp, p: &Value) -> Result<Value, String> {
+    if vectorcraft_engine::file_access::current().is_some() {
+        return Err("file provider resources are unavailable under automation file roots".into());
+    }
+    let connection = p.get("connectionId").and_then(Value::as_str).ok_or("connectionId must be a string")?;
+    let resource = p.get("resourceId").and_then(Value::as_str).ok_or("resourceId must be a string")?;
+    let request = app.file_providers.request_open_recent(connection, resource)?;
+    if let Some(ctx) = &app.ui_ctx {
+        ctx.request_repaint();
+    }
+    Ok(json!({ "requestId": request }))
 }
 
 /// UI commands, part 2.

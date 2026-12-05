@@ -25,6 +25,12 @@ fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {
 }
 
 impl Session {
+    /// Refuse Revert while the frontend holds an operation that a reload would interrupt.
+    /// The guard is checked when Revert executes, including when a script or batch invokes it.
+    pub fn set_revert_guard(&mut self, guard: impl Fn() -> std::result::Result<(), String> + Send + Sync + 'static) {
+        self.revert_guard = Some(Box::new(guard));
+    }
+
     /// Run a command callback and keep warnings from every preview it settles or restores.
     pub(crate) fn command_with_settled_warnings(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         let (r, settled) = self.collect_settled_warnings(f);
@@ -112,6 +118,11 @@ impl Session {
         // A step of a batch a script runs is held to the same rule as the script's own commands.
         if self.script_in_run && crate::script::refused_to_scripts(id) && self.script_unfenced != Some(id) {
             return Err(EngineError::Other(crate::script::refused_text(id)));
+        }
+        if id == "file.revert"
+            && let Some(guard) = &self.revert_guard
+        {
+            guard().map_err(EngineError::Other)?;
         }
         // An edit the active tool is computing on another thread (a Shape Builder merge) is
         // applied before a command that may edit, select, save or give a document a new revision,

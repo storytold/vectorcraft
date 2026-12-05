@@ -1,9 +1,10 @@
 use super::slots::{PERSPECTIVE_SLOTS, RECENT_FONT_IDS, RECENT_IDS, SAVED_SELECTION_IDS, SAVED_VIEW_IDS};
 use super::submenus::{INSERT_BREAK, INSERT_SPECIAL, INSERT_WHITESPACE, PATH_EFFECTS, TYPE_SIZES, effect_menu, font_items, insert_items};
-use super::{Node, Sep, c, cp, json, sub};
+use super::{Node, Sep, c, cp, heading, json, placeholder, sub};
 use craft::keymap::CommandRef;
 use craft::menu::{Item, ItemRole, Platforms};
 
+use crate::file_providers::{OPEN_RECENT, RecentResources};
 use crate::i18n::LangExt as _;
 
 /// `label` running `id`, and with Shift+Alt held as it is chosen, `id` within the selected object's group.
@@ -45,14 +46,46 @@ impl Listed {
 }
 
 pub fn menu_tree_named(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec<Node>)> {
-    let mut tree = built_in_tree(english_names, listed);
+    build_tree(english_names, listed, None)
+}
+
+pub(super) fn menu_tree_for_app(app: &crate::VectorcraftApp, listed: &Listed) -> Vec<(&'static str, Vec<Node>)> {
+    let provider = if vectorcraft_engine::file_access::current().is_none() { app.file_providers.recent_resources() } else { None };
+    build_tree(app.session.prefs.font_names_in_english, listed, provider.as_ref())
+}
+
+fn build_tree(english_names: bool, listed: &Listed, provider: Option<&RecentResources>) -> Vec<(&'static str, Vec<Node>)> {
+    let mut tree = built_in_tree(english_names, listed, provider);
     crate::dialogs::plugin::place_commands(&mut tree);
     tree
 }
 
+fn open_recent_menu(provider: Option<&RecentResources>) -> Node {
+    let mut items = Vec::new();
+    if let Some(provider) = provider {
+        items.push(Node::heading(provider.heading()));
+        if provider.resources.is_empty() {
+            items.push(placeholder("No recent files from this provider"));
+        }
+        for resource in &provider.resources {
+            let mut item = Item::new(CommandRef::with_params(OPEN_RECENT, provider.open_params(&resource.id)), resource.name.clone());
+            if !resource.updated_at.is_empty() {
+                item = item.tooltip(resource.updated_at.clone());
+            }
+            items.push(Node::Item(item));
+        }
+        items.push(Sep);
+        items.push(heading("Recent files on this device"));
+    }
+    items.extend(RECENT_IDS.iter().map(|id| c("Recent File", id)));
+    items.push(Sep);
+    items.push(c("Clear Recent Files", "file.clearRecent"));
+    sub("Open Recent Files", items)
+}
+
 /// The menus with each plug-in command in its plug-in's submenu, before
 /// [`crate::dialogs::plugin::place_commands`] moves those whose manifest names another menu.
-fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec<Node>)> {
+fn built_in_tree(english_names: bool, listed: &Listed, provider: Option<&RecentResources>) -> Vec<(&'static str, Vec<Node>)> {
     let panel = |label: &'static str, id: &'static str| cp(label, "window.panel", json!({ "panel": id, "toggle": true }));
     vec![
         (
@@ -68,12 +101,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("New from Template…", "file.newFromTemplate"),
                 c("Open…", "file.open"),
                 sub("Open With", crate::dialogs::plugin::open_with_menu()),
-                sub("Open Recent Files", {
-                    let mut v: Vec<Node> = RECENT_IDS.iter().map(|id| c("Recent File", id)).collect();
-                    v.push(Sep);
-                    v.push(c("Clear Recent Files", "file.clearRecent"));
-                    v
-                }),
+                open_recent_menu(provider),
                 c("Show in Folder", "file.reveal"),
                 Sep,
                 c("Close", "file.close"),

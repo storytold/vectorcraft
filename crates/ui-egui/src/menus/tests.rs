@@ -1657,6 +1657,61 @@ fn recent_files_track_opens_and_saves() {
 }
 
 #[test]
+fn recent_provider_menu_follows_the_connected_account() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    use crate::file_providers::{OPEN_RECENT, Resource};
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    crate::io::note_recent(&mut app, "Device drawing.vectorcraft");
+    let ctx = crate::testing::ui_context();
+    let host = app.file_providers.clone();
+    host.set_session("fixture-session-0123456789abcdef".into()).unwrap();
+    let publish = |namespace: &str, name: &str| {
+        let connection = host.connect("fixture".into(), "External storage".into(), namespace.into()).unwrap();
+        host.set_resources(&connection, vec![Resource { id: "drawing".into(), name: name.into(), updated_at: String::new() }]).unwrap();
+    };
+    publish("account-a", "First drawing.vectorcraft");
+    host.set_enabled(false).unwrap();
+    model::refresh(&mut app, &ctx);
+    assert!(!app.menus.bar.items().iter().any(|item| item.command.id == OPEN_RECENT));
+
+    host.set_enabled(true).unwrap();
+    model::refresh(&mut app, &ctx);
+    let first = app.menus.bar.items().into_iter().find(|item| item.command.id == OPEN_RECENT).unwrap();
+    assert_eq!(first.label, "First drawing.vectorcraft");
+    let stale = first.command.params.clone();
+    let cwd = std::env::current_dir().unwrap();
+    let roots = AutomationRoots::new(&[&cwd], &[]).unwrap();
+    confine(roots.as_ref(), || {
+        model::refresh(&mut app, &ctx);
+        assert!(!app.menus.bar.items().iter().any(|item| item.command.id == OPEN_RECENT));
+    });
+    model::refresh(&mut app, &ctx);
+    assert!(app.menus.bar.items().iter().any(|item| item.command.id == OPEN_RECENT));
+
+    app.run("file.clearRecent", json!({})).unwrap();
+    assert_eq!(app.run("file.recentFiles", json!({})).unwrap(), json!([]));
+    assert!(menu_entries(&app).iter().any(|entry| entry.command.as_deref() == Some(OPEN_RECENT)));
+
+    host.disconnect().unwrap();
+    publish("account-b", "Second drawing.vectorcraft");
+    host.set_enabled(true).unwrap();
+    model::refresh(&mut app, &ctx);
+    let second = app.menus.bar.items().into_iter().find(|item| item.command.id == OPEN_RECENT).unwrap();
+    assert_eq!(second.label, "Second drawing.vectorcraft");
+    let current = second.command.params.clone();
+    assert!(app.run(OPEN_RECENT, stale).is_err());
+    assert!(host.take_events().is_empty());
+    let result = app.run(OPEN_RECENT, current).unwrap();
+    let events = host.take_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].metadata["type"], "openRequested");
+    assert_eq!(events[0].metadata["requestId"], result["requestId"]);
+    assert_eq!(events[0].metadata["namespace"], "account-b");
+}
+
+#[test]
 fn every_bound_menu_command_exists() {
     fn walk(nodes: &[Node], bad: &mut Vec<String>) {
         for n in nodes {

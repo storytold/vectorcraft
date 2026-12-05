@@ -379,6 +379,8 @@ pub struct Session {
     pub(crate) screens_hand_off: Option<Option<cmd::fileio::ScreenExport>>,
     /// Where Data Recovery keeps its copies ([`cmd::recovery`]).
     pub recovery: cmd::recovery::Recovery,
+    /// A frontend may refuse Revert while it owns an operation outside the session.
+    revert_guard: Option<Box<dyn Fn() -> std::result::Result<(), String> + Send + Sync>>,
     /// The running script's job, while there is one: the mutation lease ([`script`]).
     pub(crate) script_key: Option<script::JobKey>,
     /// The named script engines this session keeps ([`script`]).

@@ -45,6 +45,8 @@ mod edits;
 pub mod export_progress;
 mod fields;
 mod file_asks;
+mod file_provider_app;
+pub mod file_providers;
 pub mod find_font;
 pub mod font_menu;
 mod frame_rate;
@@ -156,6 +158,8 @@ pub struct VectorcraftApp {
     /// The app's services as the framework reads them (language, catalogs, jobs, files), handed
     /// to every frame in [`Self::frame_input`].
     pub host: Arc<Host>,
+    /// Optional storage capability, enabled by the web host.
+    pub file_providers: file_providers::Host,
     pub canvas: CanvasCache,
     /// The main window's display profile, which the canvas is drawn through
     /// ([`display_profile`]); the desktop app reports what it reads into it.

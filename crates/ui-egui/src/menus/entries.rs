@@ -4,7 +4,7 @@ use super::context::context_items;
 use super::labels::{display_label, dynamic_label, effect_item_label, item_shortcut_in, spelling_item_label, unlock_item_label};
 use super::slots::{recent_readable, recent_slot};
 use super::state::{command_shortcuts, shown_state};
-use super::tree::{Listed, menu_tree_named};
+use super::tree::{Listed, menu_tree_for_app, menu_tree_named};
 use super::{Node, Serialize, Value, VectorcraftApp, unbound};
 
 /// The label of the menu item that runs `id` with `p` and reads `label` in English, as the menus
@@ -35,7 +35,7 @@ pub struct MenuEntry {
 pub fn menu_entries(app: &VectorcraftApp) -> Vec<MenuEntry> {
     let mut out = vec![];
     let chord = command_shortcuts(app);
-    for (title, items) in menu_tree_named(app.session.prefs.font_names_in_english, &Listed::of(app)) {
+    for (title, items) in menu_tree_for_app(app, &Listed::of(app)) {
         flatten(app, &chord, vec![title.to_string()], vec![crate::i18n::t(title).to_string()], &items, &mut out);
     }
     out

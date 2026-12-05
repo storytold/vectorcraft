@@ -8,9 +8,12 @@
 //! `ui.dialog.set {field: "choice", value: "dontSave"}` then `ui.dialog.confirm`, or
 //! `ui.dialog.cancel`. [`pump`] reads the answer each frame.
 
+use std::sync::Arc;
+
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
 use craft::ui::dialog::{HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use serde_json::{Value, json};
+use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::fileio::SaveMode;
 
 use crate::{VectorcraftApp, io};
@@ -54,13 +57,27 @@ pub(crate) struct Closing {
     /// still open.
     front: Option<u64>,
     then: Then,
-    /// The document whose save waits on a later frame (its Save As or a replace question).
-    saving: Option<u64>,
+    saving: Option<Saving>,
+}
+
+struct Saving {
+    uid: u64,
+    wait: SaveWait,
+}
+
+enum SaveWait {
+    Local,
+    ProviderPending(String),
+    ProviderSaved { revision: u64, snapshot: Arc<Document> },
+    ProviderFailed,
 }
 
 /// Nothing closes while a file dialog's sheet is on the window (macOS): what asked for it runs
 /// again when it answers. (Elsewhere the dialog is a window of its own, and closing goes on.)
 pub(crate) fn refuse_while_picking(app: &VectorcraftApp) -> Result<(), String> {
+    if app.file_providers.busy() {
+        return Err(tl!("Finish or cancel the pending file provider operation first").into());
+    }
     if app.file_sheet_open() { Err(crate::file_asks::busy().into()) } else { Ok(()) }
 }
 
@@ -107,7 +124,7 @@ pub fn close_all(app: &mut VectorcraftApp, then: &str) -> Result<Value, String> 
 
 /// Is any open document modified (the window's close button must ask first)?
 pub fn any_dirty(app: &VectorcraftApp) -> bool {
-    app.session.documents().iter().any(|d| d.is_dirty())
+    app.file_providers.busy() || app.session.documents().iter().any(|d| d.is_dirty())
 }
 
 /// The index of the open document with `uid`: documents may close while a question is open.
@@ -160,13 +177,17 @@ fn close_now(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<V
     Ok(r)
 }
 
-/// Saves document `i` and closes it. `false` when the save asked first (replacing a file that
-/// would lose what opening it left out): the document stays open and the guard waits.
-fn save_then_close(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<bool, String> {
+/// Saves document `i` and closes it. A save waiting on a file dialog or provider leaves the
+/// document open and tells the guard how to follow it.
+fn save_then_close(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Result<Option<SaveWait>, String> {
     app.session.set_active(i);
     let r = io::save(app, SaveMode::Save, &json!({}), false)?;
+    if r["pending"] == crate::file_provider_app::SAVE_PENDING {
+        let request = r["requestId"].as_str().ok_or("missing provider save request ID")?;
+        return Ok(Some(SaveWait::ProviderPending(request.into())));
+    }
     if r.get("pending").is_some() {
-        return Ok(false);
+        return Ok(Some(SaveWait::Local));
     }
     // Closing needs the file written: wait for a background save, and stop if it failed.
     if r["background"] == true {
@@ -176,7 +197,18 @@ fn save_then_close(app: &mut VectorcraftApp, i: usize, front: Option<u64>) -> Re
         }
     }
     close_now(app, i, front)?;
-    Ok(true)
+    Ok(None)
+}
+
+/// Records the terminal result only for the provider request the close guard started.
+pub(crate) fn provider_save_finished(app: &mut VectorcraftApp, request: &str, capture: &crate::file_providers::Capture, durable: bool) {
+    let Some(saving) = app.closing.as_mut().and_then(|closing| closing.saving.as_mut()) else { return };
+    if saving.uid != capture.doc || !matches!(&saving.wait, SaveWait::ProviderPending(id) if id == request) {
+        return;
+    }
+    let snapshot = capture.snapshots.iter().find(|snapshot| durable && snapshot.uid == capture.doc);
+    saving.wait =
+        snapshot.map_or(SaveWait::ProviderFailed, |snapshot| SaveWait::ProviderSaved { revision: capture.revision, snapshot: snapshot.doc.clone() });
 }
 
 /// Reads the answer to the open question and carries the operation on. An error stops the
@@ -185,9 +217,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if app.closing.is_none() {
         return;
     }
-    if let Some(uid) = app.closing.as_ref().and_then(|c| c.saving) {
-        finish_save(app, uid);
-        ctx.request_repaint();
+    if let Some(saving) = app.closing.as_ref().and_then(|c| c.saving.as_ref()) {
+        if !matches!(saving.wait, SaveWait::ProviderPending(_)) {
+            finish_save(app);
+            ctx.request_repaint();
+        }
         return;
     }
     let Some(result) = app.dialogs().and_then(|d| d.with(|h| h.take::<HostedUnsavedChangesDialog>())) else { return };
@@ -199,19 +233,37 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// The save of document `uid` that a Save answer started and that waited on a later frame: once the
-/// document is saved it closes and the operation goes on; while its dialog or write is still running
-/// it waits; given up (its Save As cancelled) the document stays open and the operation stops.
-fn finish_save(app: &mut VectorcraftApp, uid: u64) {
+/// Completes a close after a deferred save. Cancellation and changes after a provider capture keep
+/// the document open.
+fn finish_save(app: &mut VectorcraftApp) {
+    let Some(mut closing) = app.closing.take() else { return };
+    let Some(saving) = closing.saving.take() else { return };
+    let uid = saving.uid;
+    let tool_settled = if matches!(saving.wait, SaveWait::ProviderSaved { .. }) {
+        let requests = app.session.finish_tool_edit();
+        let succeeded = requests.is_ok();
+        crate::canvas::apply_requests(app, requests);
+        succeeded
+    } else {
+        true
+    };
     let doc = app.session.documents().iter().find(|d| d.uid == uid);
-    let saved = doc.is_none_or(|d| !d.is_dirty());
-    let asking = app.dialogs().is_some_and(|d| d.with(|h| !h.open_dialogs().is_empty()));
-    if !saved && (app.file_dialog_open() || asking || app.background.busy_with(uid)) {
+    let saved = match &saving.wait {
+        SaveWait::Local => doc.is_none_or(|d| !d.is_dirty()),
+        SaveWait::ProviderSaved { revision, snapshot } => {
+            tool_settled && doc.is_none_or(|d| d.revision == *revision && d.same_content(snapshot) && !d.is_dirty())
+        }
+        SaveWait::ProviderPending(_) | SaveWait::ProviderFailed => false,
+    };
+    let asking = || app.dialogs().is_some_and(|d| d.with(|h| !h.open_dialogs().is_empty()));
+    if matches!(saving.wait, SaveWait::ProviderPending(_))
+        || (matches!(saving.wait, SaveWait::Local) && !saved && (app.file_dialog_open() || asking() || app.background.busy_with(uid)))
+    {
+        closing.saving = Some(saving);
+        app.closing = Some(closing);
         return;
     }
     let title = doc.map(|d| d.title()).unwrap_or_default();
-    let Some(mut closing) = app.closing.take() else { return };
-    closing.saving = None;
     let step = match position(app, uid) {
         Some(i) if saved => match close_now(app, i, closing.front) {
             Ok(_) => closing.guard.saved(),
@@ -266,10 +318,9 @@ fn advance(app: &mut VectorcraftApp, mut closing: Closing, mut step: GuardStep<u
             GuardStep::Save(uid) => match position(app, uid) {
                 None => closing.guard.saved(),
                 Some(i) => match save_then_close(app, i, closing.front) {
-                    Ok(true) => closing.guard.saved(),
-                    // Save As or the replace-file question is open: the guard stays in `saving`.
-                    Ok(false) => {
-                        closing.saving = Some(uid);
+                    Ok(None) => closing.guard.saved(),
+                    Ok(Some(wait)) => {
+                        closing.saving = Some(Saving { uid, wait });
                         app.closing = Some(closing);
                         return;
                     }
@@ -490,6 +541,47 @@ mod tests {
             assert_eq!(docs(&app), if apply_to_all { 0 } else { 1 }, "{name}: the requested documents close");
             assert!(picker.written().is_empty(), "{name}: no file is written");
             assert!(app.closing.is_none() && !question_open(&app), "{name}: no question remains open");
+        }
+    }
+
+    #[test]
+    fn provider_save_and_close_requires_a_durable_ack_for_the_current_capture() {
+        for (status, later_edit) in [("saved", false), ("saved", true), ("cancel", false), ("download", false), ("failed", false)] {
+            let mut app = app();
+            new_doc(&mut app, true);
+            let ctx = ready_for_test(&mut app);
+            let host = app.file_providers.clone();
+            host.set_session("0123456789abcdef0123456789abcdef".into()).unwrap();
+            host.connect("test".into(), "Test storage".into(), "account".into()).unwrap();
+            close(&mut app, 0).unwrap();
+            answer(&mut app, &ctx, CloseAnswer::Save);
+            let events = host.take_events();
+            let request = events[0].metadata["requestId"].as_str().unwrap();
+            if later_edit {
+                app.run("shape.rectangle", json!({ "x": 20, "y": 20, "width": 10, "height": 10 })).unwrap();
+            } else if status == "cancel" {
+                // Even a document that became clean while waiting needs the close's own ACK.
+                app.run("edit.undo", json!({})).unwrap();
+                assert!(!app.session.active().unwrap().is_dirty());
+            }
+            pump(&mut app, &ctx);
+            assert_eq!(docs(&app), 1);
+            assert!(app.closing.is_some());
+
+            let destination = match status {
+                "cancel" => "cancel",
+                "download" => "device",
+                _ => "provider",
+            };
+            host.resolve_dialog(request, destination, "drawing.vectorcraft").unwrap();
+            if status != "cancel" {
+                let resource = if status == "saved" { "drawing" } else { "" };
+                host.result(request.into(), status.into(), resource.into()).unwrap();
+            }
+            crate::file_provider_app::tick(&mut app);
+            pump(&mut app, &ctx);
+            assert_eq!(docs(&app), usize::from(status != "saved" || later_edit), "{status}, later edit: {later_edit}");
+            assert!(app.closing.is_none());
         }
     }
 

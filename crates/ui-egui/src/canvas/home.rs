@@ -1,6 +1,6 @@
 use craft::behavior::{ColumnWidth, IconId};
 use craft::i18n::WordSet as _;
-use craft::ui::buttons::{Link, LinkLook};
+use craft::ui::buttons::{Button, Link, LinkLook};
 use craft::ui::contract::{Bind, Gap, Pad, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::display::Text;
 use craft::ui::layout::CellAlign;
@@ -11,6 +11,7 @@ use craft::ui::shell::{RecentFile, ShellWords, StartAction, StartLayout, StartLi
 use craft::ui::style::{SurfaceKind, TypeRole};
 
 use super::{Ui, VectorcraftApp, json};
+use crate::file_providers::{OPEN_RECENT, RecentResources};
 
 /// The presets the Home screen offers as templates (`file.newPresets`).
 const TEMPLATES: [&str; 6] = ["Letter", "A4", "Web 1920×1080", "Phone 390×844", "Postcard", "Social Square Post 1080×1080"];
@@ -24,6 +25,7 @@ const TWO: &[ColumnWidth] = &[ColumnWidth::fill(1.0); 2];
 
 /// The Home screen (`app.home`; with no document open, unless its preference is off).
 pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
+    let provider = app.file_providers.recent_resources();
     let recent: Vec<RecentFile> = crate::io::recent_files(app)
         .iter()
         .map(|path| {
@@ -45,11 +47,12 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
         links.push(StartLink::url(tl!(label), Some(IconId::new(icon)), url));
     }
     let mut pressed = None;
+    let mut provider_choice = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
-    let words = recent_words(app.ui_language());
-    // Production's community links read in the accent alone, with no underline, and the recent files are headed
-    // "Recent Files".
-    let set_env = |overrides: &mut Overrides| {
+    let recent_heading = if provider.is_some() { "Recent files on this device" } else { "Recent Files" };
+    let words = recent_words(app.ui_language(), recent_heading);
+    // Production's community links read in the accent alone, with no underline.
+    let page_overrides = |overrides: &mut Overrides| {
         overrides.values.set(LinkLook::Plain);
         if let Some(words) = words {
             overrides.words = Some(WordsOverride::Overlay(words));
@@ -68,9 +71,19 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
         .links(&links)
         .links_title(tl!("Community"))
         .section(StartPlace::AfterSections, |ui, _| learn(ui, &mut pressed));
-    let out = with_env(&mut child, set_env, |ui| start.show(ui));
+    let start = if let Some(provider) = &provider {
+        start.section(StartPlace::BeforeRecent, |ui, _| provider_recents(ui, provider, &mut provider_choice))
+    } else {
+        start
+    };
+    let out = with_env(&mut child, page_overrides, |ui| start.show(ui));
     for action in out.actions {
         run_action(app, action);
+    }
+    if let Some(params) = provider_choice
+        && let Err(e) = app.run(OPEN_RECENT, params)
+    {
+        app.status(e);
     }
     if let Some((command, args)) = pressed
         && let Err(e) = app.run(command, args)
@@ -79,15 +92,32 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
     }
 }
 
-/// VectorCraft's heading for the Home screen's recent files, "Recent Files", over the framework's "Recent". Outside
-/// English, a language whose catalog does not translate it keeps the framework's translation.
+/// The host supplies its own account-scoped list before the shared device history.
+fn provider_recents(ui: &mut Ui, provider: &RecentResources, pressed: &mut Option<serde_json::Value>) {
+    let section = Section::fixed(provider.heading()).quiet_header().header_gap(Gap::PageHeading);
+    let _ = section.show(ui, |ui, _| {
+        if provider.resources.is_empty() {
+            let _ = Text::new(tl!("No recent files from this provider")).show(ui);
+        }
+        for resource in &provider.resources {
+            let mut button = Button::new(resource.name.clone()).id_salt(resource.id.clone());
+            if !resource.updated_at.is_empty() {
+                button = button.tooltip(resource.updated_at.clone()).description(resource.updated_at.clone());
+            }
+            if clicked(&button.show(ui)) {
+                *pressed = Some(provider.open_params(&resource.id));
+            }
+        }
+    });
+}
+
+/// Override the Home screen's Recent heading only if the editor can localize the chosen label.
 // Workaround for craft-libs#4890: once the craft-libs pin includes it, the start screen's `recent_title` heads the
 // list, and this word row is removed.
-fn recent_words(lang: crate::i18n::Lang) -> Option<WordRows> {
-    const ENGLISH: &str = "Recent Files";
-    let shown = crate::i18n::tr(lang, ENGLISH);
+fn recent_words(lang: crate::i18n::Lang, english: &str) -> Option<WordRows> {
+    let shown = crate::i18n::tr(lang, english);
     let word = ShellWords::word("startScreen.recent")?;
-    (lang == crate::i18n::Lang::EN || shown != ENGLISH).then(|| WordRows::new().row(word, shown))
+    (lang == crate::i18n::Lang::EN || shown != english).then(|| WordRows::new().row(word, shown))
 }
 
 /// What the start screen's user did. A command that fails says why in the status bar (#6160).
@@ -147,5 +177,19 @@ fn learn(ui: &mut Ui, pressed: &mut Option<(&'static str, serde_json::Value)>) {
         *pressed = Some(("learn.skills", json!({})));
     } else if let Some(id) = tutorial {
         *pressed = Some(("learn.show", json!({ "tutorial": id })));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recent_words;
+    use crate::i18n::{Lang, LangExt};
+
+    #[test]
+    fn a_missing_recent_translation_keeps_the_shell_heading() {
+        let english = "A recent files test label absent from the catalogs";
+        let german = Lang::from_code("de").expect("German catalog");
+        assert!(recent_words(Lang::EN, english).is_some());
+        assert!(recent_words(german, english).is_none());
     }
 }
