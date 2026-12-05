@@ -47,6 +47,7 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
     ("ExternalObject", "var lib = new ExternalObject(n);", "nativeCode"),
     ("Document.prototype.saveAs", "app.activeDocument.saveAs(f);", "filesWritten"),
     ("Document.prototype.exportFile", "app.activeDocument.exportFile(f, ExportType.PNG24);", "filesWritten"),
+    ("Document.prototype.exportForScreens", "app.activeDocument.exportForScreens(f, ExportForScreensType.SE_PNG24);", "filesWritten"),
     ("Document.prototype.imageCapture", "app.activeDocument.imageCapture(f);", "filesWritten"),
     ("SaveOptions.SAVECHANGES", "app.activeDocument.close(SaveOptions.SAVECHANGES);", "filesWritten"),
 ];
@@ -340,6 +341,13 @@ const INSIDE: &[(&str, &str)] = &[
     ("Document.prototype.", "rasterize windowCapture windowCapture="),
     ("AntiAliasingMethod.", "ARTOPTIMIZED None TYPEOPTIMIZED"),
     ("RasterizationColorModel.", "BITMAP DEFAULTCOLORMODEL GRAYSCALE"),
+    // The enumerations of exporting for screens (`AntiAliasingMethod`, `SVGCSSPropertyLocation` and `SVGFontType` are above).
+    ("", "ExportForScreensScaleType ExportForScreensType JPEGCompressionMethodType RasterImageLocation SVGIdType"),
+    ("ExportForScreensScaleType.", "SCALEBYFACTOR SCALEBYHEIGHT SCALEBYRESOLUTION SCALEBYWIDTH"),
+    ("ExportForScreensType.", "SE_JPEG100 SE_JPEG20 SE_JPEG50 SE_JPEG80 SE_PDF SE_PNG24 SE_PNG8 SE_SVG"),
+    ("JPEGCompressionMethodType.", "BASELINEOPTIMIZED BASELINESTANDARD PROGRESSIVE"),
+    ("RasterImageLocation.", "EMBED LINK PRESERVE"),
+    ("SVGIdType.", "SVGIDMINIMAL SVGIDREGULAR SVGIDUNIQUE"),
     // The enumerations of placed and raster items.
     ("", "ImageColorSpace RasterLinkState"),
     ("ImageColorSpace.", "CMYK DeviceN Grayscale Indexed LAB RGB Separation"),
@@ -435,6 +443,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("PrintTiling.", "TILEFULLPAGES TILEIMAGEABLEAREAS TILESINGLEFULLPAGE"),
     ("PrinterPostScriptLevelEnum.", "PSLEVEL1 PSLEVEL2 PSLEVEL3"),
     ("PrintingBounds.", "ARTBOARDBOUNDS ARTWORKBOUNDS"),
+    // The text classes and their enumerations.
     (
         "",
         "CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
@@ -572,7 +581,9 @@ const INSIDE: &[(&str, &str)] = &[
 const BARE_CLASSES: &str = "BlendItem CMYKColor EnvelopeItem GradientColor GraphItem GrayColor IntertwineItem LabColor \
      MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor SymbolItem cmykColor \
      EPSSaveOptions ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions \
-     ImageCaptureOptions RasterizeOptions";
+     ImageCaptureOptions RasterizeOptions \
+     ExportForScreensItemToExport ExportForScreensOptionsJPEG ExportForScreensOptionsPNG24 \
+     ExportForScreensOptionsPNG8 ExportForScreensOptionsWebOptimizedSVG ExportForScreensPDFOptions";
 
 /// The name the checker does not read, which also stands for its members: `vc` is VectorCraft's
 /// own API, and what `vc.run` does depends on the command it runs.
