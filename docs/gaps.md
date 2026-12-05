@@ -868,11 +868,11 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   `#engine` script directive (#1183 is open). Scripts have `app`, the open documents, new documents, each document's
   selection, its page items, layers, groups, compound paths and artboards, its text frames with their text ranges and
   character and paragraph attributes, their links to each other and the stories they form, its character and
-  paragraph styles, the installed fonts, each document's variables, data sets and variable libraries, and its
-  linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem` and `RasterItem`).
+  paragraph styles, the installed fonts, and each document's variables, data sets and variable libraries.
   `Document.pathItems` makes paths and reads and changes their points, colors, stroke options and transforms.
-  Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile` and `app.open`, read a
-  document's `fullName`, `path` and `saved`, and close it with `Document.close`.
+  Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile`,
+  `Document.exportForScreens` and `app.open`, read a document's `fullName`, `path` and `saved`, and close it with
+  `Document.close`.
   Scripts also have each document's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
   and `RasterItem`), and trace them with `trace()`, which gives the Image Trace object as a `PluginItem` with its
   `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for are still missing.

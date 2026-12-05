@@ -5,12 +5,14 @@
 //! it is left out or `undefined` ([`DEFAULT_TITLE`]), and `errorIcon` and `noAsDflt` as the
 //! boolean `Boolean(value)` gives. `alert` returns `undefined`, `confirm` `true` for Yes and
 //! `false` for No, and `prompt` the text in its field for OK and `null` for Cancel.
+//! `app.showColorPicker(color)` ([`show_color_picker`]) opens the Color Picker on a color and
+//! returns the color picked for OK, or a new object of the color it was given for Cancel.
 //!
 //! In the app the run waits at the call for the person's answer, and spends no fuel while it
-//! waits; every dialog also has Stop, which ends the run and puts everything back. A run with
-//! nobody to ask takes its answers, in order, from `script.run`'s `answers`; a call with no
-//! answer left, or with the next answer for another kind of dialog, ends the run. The report's
-//! `dialogs` lists each dialog and its answer.
+//! waits; every dialog but the Color Picker also has Stop, which ends the run and puts
+//! everything back. A run with nobody to ask takes its answers, in order, from `script.run`'s
+//! `answers`; a call with no answer left, or with the next answer for another kind of dialog,
+//! ends the run. The report's `dialogs` lists each dialog and its answer.
 //!
 //! The values here are VectorCraft's own limits: [`MAX_MESSAGE_BYTES`], [`MAX_TITLE_BYTES`],
 //! [`MAX_PROMPT_BYTES`], [`MAX_ANSWERS`], [`MAX_ANSWERS_BYTES`], [`MAX_RECORDS`] and
@@ -21,6 +23,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
+use vectorcraft_color::Color;
 use vectorcraft_js::{Arg, Data, HostError, HostFunction, LimitKind, Realm, RunError, RunErrorKind};
 
 use super::scriptui::{self, ScriptUiDialog, Showing, UiEvent, UiStep};
@@ -51,22 +54,34 @@ pub enum DialogKind {
     Prompt,
     /// A ScriptUI dialog's `show()` ([`super::scriptui`]).
     Window,
+    /// `app.showColorPicker`.
+    ColorPicker,
 }
 
 impl DialogKind {
-    /// The function's name, which is also the `kind` of an answer and of a report's dialog.
+    /// The `kind` of an answer and of a report's dialog, which is also the function's name for
+    /// `alert`, `confirm` and `prompt`.
     pub fn id(self) -> &'static str {
         match self {
             Self::Alert => "alert",
             Self::Confirm => "confirm",
             Self::Prompt => "prompt",
             Self::Window => "window",
+            Self::ColorPicker => "colorPicker",
+        }
+    }
+
+    /// The function's name, as its errors give it.
+    fn function(self) -> &'static str {
+        match self {
+            Self::ColorPicker => "showColorPicker",
+            k => k.id(),
         }
     }
 }
 
 /// A dialog a script opened, which waits for its answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScriptDialog {
     pub kind: DialogKind,
     pub message: String,
@@ -78,10 +93,15 @@ pub struct ScriptDialog {
     pub no_as_default: bool,
     /// `prompt`: the text its field starts with.
     pub preset: String,
+    /// `showColorPicker`: the color the picker starts with. `None` for the other dialogs.
+    pub color: Option<Color>,
+    /// `showColorPicker`: the run's active document is in CMYK when the picker opens, so the app
+    /// gives an RGB pick back as CMYK. False for the other dialogs.
+    pub cmyk_document: bool,
 }
 
 /// The answer to a [`ScriptDialog`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DialogAnswer {
     /// OK, for `alert`.
     Ok,
@@ -91,6 +111,8 @@ pub enum DialogAnswer {
     Prompt(Option<String>),
     /// What happens in a ScriptUI dialog, step by step, for a run with nobody to ask.
     Window(Vec<UiStep>),
+    /// OK with the color picked, or Cancel (`None`), for `showColorPicker`.
+    ColorPicker(Option<Color>),
 }
 
 impl DialogAnswer {
@@ -100,28 +122,99 @@ impl DialogAnswer {
             Self::Confirm(_) => DialogKind::Confirm,
             Self::Prompt(_) => DialogKind::Prompt,
             Self::Window(_) => DialogKind::Window,
+            Self::ColorPicker(_) => DialogKind::ColorPicker,
         }
     }
 
-    /// What the function returns.
-    fn data(&self) -> Data {
+    /// What the function returns for dialog `d`: for Cancel in the Color Picker, the color it
+    /// started with.
+    fn data(&self, d: &ScriptDialog) -> Data {
         match self {
             Self::Ok | Self::Window(_) => Data::Undefined,
             Self::Confirm(b) => Data::Bool(*b),
             Self::Prompt(Some(t)) => Data::String(t.clone()),
             Self::Prompt(None) => Data::Null,
+            Self::ColorPicker(picked) => picked.or(d.color).as_ref().map_or(Data::Null, super::dom::color_data),
         }
     }
 
-    /// The answer as a report gives it: `"ok"`, a boolean, a string or `null`.
+    /// The answer as a report gives it: `"ok"`, a boolean, a string, a color as the paint commands
+    /// take it, or `null`.
     fn json(&self) -> Value {
         match self {
             Self::Ok => json!("ok"),
             Self::Confirm(b) => json!(b),
             Self::Prompt(t) => json!(t),
             Self::Window(steps) => json!(steps.len()),
+            Self::ColorPicker(c) => c.as_ref().map_or(Value::Null, color_json),
         }
     }
+}
+
+/// `c` as the paint commands take it.
+fn color_json(c: &Color) -> Value {
+    serde_json::to_value(c).unwrap_or(Value::Null)
+}
+
+/// Are `c`'s components in their ranges: 0 to 1, and for Lab, L from 0 to 100 and a and b from
+/// -128 to 128, as a script's `LabColor` takes them?
+fn in_range(c: &Color) -> bool {
+    let unit = |v: &[f32]| v.iter().all(|x| (0.0..=1.0).contains(x));
+    match *c {
+        Color::Rgb { r, g, b } => unit(&[r, g, b]),
+        Color::Cmyk { c, m, y, k } => unit(&[c, m, y, k]),
+        Color::Gray { k } => unit(&[k]),
+        Color::Lab { l, a, b } => (0.0..=100.0).contains(&l) && [a, b].iter().all(|x| (-128.0..=128.0).contains(x)),
+    }
+}
+
+/// The color of a `colorPicker` answer, each component in its range ([`in_range`]). A color key
+/// such as `"rgb 300 0 0"` is checked as written, since reading it as a key puts its components
+/// into their ranges. An array or object is checked as written too, in f64 and with the scale
+/// [`crate::cmd::color_value`] reads it in, so that a component just past a limit is not rounded
+/// onto it when it narrows to f32.
+fn answer_color(v: &Value) -> Option<Color> {
+    // Parsed as f64, so that a value just past a limit is not rounded onto it.
+    let within = |v: &[f64], lo: f64, hi: f64| v.iter().all(|x| (lo..=hi).contains(x));
+    let num = |o: &serde_json::Map<String, Value>, key: &str| o.get(key).and_then(Value::as_f64);
+    let written_in_range = match v {
+        Value::String(s) if Color::from_hex(s).is_none() => {
+            let mut it = s.split_whitespace();
+            let model = it.next()?.to_ascii_lowercase();
+            let n: Vec<f64> = it.map(|t| t.parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Option<_>>()?;
+            match (model.as_str(), n.as_slice()) {
+                ("rgb", [_, _, _]) => within(&n, 0.0, 255.0),
+                ("cmyk", [_, _, _, _]) | ("gray", [_]) => within(&n, 0.0, 100.0),
+                ("lab", [l, a, b]) => within(&[*l], 0.0, 100.0) && within(&[*a, *b], -128.0, 128.0),
+                _ => return None,
+            }
+        }
+        Value::Array(a) if a.len() >= 3 => within(&[a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?], 0.0, 1.0),
+        Value::Object(o) => {
+            if let (Some(c), Some(m), Some(y), Some(k)) = (num(o, "c"), num(o, "m"), num(o, "y"), num(o, "k")) {
+                let scale = if [c, m, y, k].iter().any(|x| *x > 1.0) { 100.0 } else { 1.0 };
+                within(&[c, m, y, k], 0.0, scale)
+            } else if let Some(g) = o.get("gray") {
+                let g = g.as_f64()?;
+                within(&[if g > 1.0 { g / 100.0 } else { g }], 0.0, 1.0)
+            } else if let (Some(l), Some(a), Some(b), None) = (num(o, "l"), num(o, "a"), num(o, "b"), o.get("model")) {
+                within(&[l], 0.0, 100.0) && within(&[a, b], -128.0, 128.0)
+            } else {
+                match o.get("model").and_then(Value::as_str) {
+                    Some("rgb") => within(&[num(o, "r")?, num(o, "g")?, num(o, "b")?], 0.0, 1.0),
+                    Some("cmyk") => within(&[num(o, "c")?, num(o, "m")?, num(o, "y")?, num(o, "k")?], 0.0, 1.0),
+                    Some("gray") => within(&[num(o, "k")?], 0.0, 1.0),
+                    Some("lab") => within(&[num(o, "l")?], 0.0, 100.0) && within(&[num(o, "a")?, num(o, "b")?], -128.0, 128.0),
+                    _ => true,
+                }
+            }
+        }
+        _ => true,
+    };
+    if !written_in_range {
+        return None;
+    }
+    crate::cmd::color_value(v).filter(in_range)
 }
 
 /// `text` as a dialog shows it. With `lines`, a line feed, a carriage return or the two together
@@ -156,9 +249,10 @@ pub fn cut_to(text: &str, max: usize) -> &str {
 }
 
 /// `script.run`'s `answers`: a list of `{kind: "alert", value: "ok"}`, `{kind: "confirm", value:
-/// true | false}`, `{kind: "prompt", value: text | null}` and `{kind: "window", value: [step, ...]}`
-/// ([`super::scriptui`]). An empty object, which the parameter took before dialogs existed, is an
-/// empty list.
+/// true | false}`, `{kind: "prompt", value: text | null}`, `{kind: "window", value: [step, ...]}`
+/// ([`super::scriptui`]) and `{kind: "colorPicker", value: color | null}`, the color in any form
+/// the paint commands take. An empty object, which the parameter took before dialogs existed, is
+/// an empty list.
 pub(crate) fn parse_answers(v: Option<&Value>) -> Result<Vec<DialogAnswer>, String> {
     let list = match v {
         None => return Ok(Vec::new()),
@@ -196,7 +290,12 @@ fn known_answer(o: &Map<String, Value>) -> Result<DialogAnswer, &'static str> {
         (Some("prompt"), Value::String(s)) if s.len() <= MAX_PROMPT_BYTES => Ok(DialogAnswer::Prompt(Some(s.clone()))),
         (Some("prompt"), Value::String(_)) => Err("is longer than 16 KiB"),
         (Some("prompt"), _) => Err("is a prompt's answer, whose `value` must be a string or null"),
-        _ => Err("must have `kind` alert, confirm, prompt or window"),
+        (Some("colorPicker"), Value::Null) => Ok(DialogAnswer::ColorPicker(None)),
+        (Some("colorPicker"), v) => match answer_color(v) {
+            Some(c) => Ok(DialogAnswer::ColorPicker(Some(c))),
+            None => Err("is a color picker's answer, whose `value` must be a color or null"),
+        },
+        _ => Err("must have `kind` alert, confirm, prompt, window or colorPicker"),
     }
 }
 
@@ -465,9 +564,10 @@ impl Dialogs {
         }
         let Some(d) = waiting.take() else { return false };
         drop(waiting);
+        let data = answer.data(&d);
         let on_yes = self.on_yes.take();
         // A confirm the app opened returns `undefined` to the call that opened it.
-        let data = if on_yes.is_some() { Data::Undefined } else { answer.data() };
+        let data = if on_yes.is_some() { Data::Undefined } else { data };
         if answer == DialogAnswer::Confirm(true) {
             self.approved.set(on_yes);
         }
@@ -523,13 +623,16 @@ impl Dialogs {
     fn record(&self, d: &ScriptDialog, answer: Value) {
         let mut r = Map::new();
         r.insert("kind".into(), json!(d.kind.id()));
-        r.insert("message".into(), json!(d.message));
-        r.insert("title".into(), json!(d.title.as_deref().unwrap_or(DEFAULT_TITLE)));
+        if d.kind != DialogKind::ColorPicker {
+            r.insert("message".into(), json!(d.message));
+            r.insert("title".into(), json!(d.title.as_deref().unwrap_or(DEFAULT_TITLE)));
+        }
         match d.kind {
             DialogKind::Alert => r.insert("errorIcon".into(), json!(d.error_icon)),
             DialogKind::Confirm => r.insert("noAsDefault".into(), json!(d.no_as_default)),
             DialogKind::Prompt => r.insert("preset".into(), json!(d.preset)),
             DialogKind::Window => None,
+            DialogKind::ColorPicker => r.insert("color".into(), d.color.as_ref().map_or(Value::Null, color_json)),
         };
         r.insert("answer".into(), answer);
         self.push_record(Value::Object(r));
@@ -584,7 +687,8 @@ fn open(host: &Host, kind: DialogKind, args: &[Data]) -> Result<Data, HostError>
     host.charge_call(args.iter().map(super::data_size).sum())?;
     let Some(message) = text(args, 0) else { return Err(HostError::Type(format!("{name}: give a message"))) };
     let (title, error_icon, no_as_default, preset) = match kind {
-        DialogKind::Alert => (text(args, 1), flag(args, 2), false, String::new()),
+        // `showColorPicker` opens through `show_color_picker`, not here.
+        DialogKind::Alert | DialogKind::ColorPicker => (text(args, 1), flag(args, 2), false, String::new()),
         DialogKind::Confirm => (text(args, 2), false, flag(args, 1), String::new()),
         DialogKind::Prompt => {
             let Some(preset) = text(args, 1) else { return Err(HostError::Type(format!("{name}: give the text the field starts with"))) };
@@ -601,7 +705,33 @@ fn open(host: &Host, kind: DialogKind, args: &[Data]) -> Result<Data, HostError>
     if preset.len() > MAX_PROMPT_BYTES {
         return Err(HostError::Range(format!("{name}: the text the field starts with is longer than 16 KiB")));
     }
-    let dialog = ScriptDialog { kind, message, title, error_icon, no_as_default, preset };
+    wait_or_answer(host, ScriptDialog { kind, message, title, error_icon, no_as_default, preset, color: None, cmyk_document: false })
+}
+
+/// `app.showColorPicker(color)`: the Color Picker on `color`. It returns the color picked for OK,
+/// and a new object of `color` for Cancel.
+pub(super) fn show_color_picker(host: &Host, color: Color) -> Result<Data, HostError> {
+    // During a slice the session holds the run's working copy, whose active document may be one
+    // the script made; between slices the app sees the documents as they were before the run.
+    let cmyk_document = host.session.borrow().active().is_some_and(|s| s.doc.color_mode == crate::doc::ColorMode::Cmyk);
+    let dialog = ScriptDialog {
+        kind: DialogKind::ColorPicker,
+        message: String::new(),
+        title: None,
+        error_icon: false,
+        no_as_default: false,
+        preset: String::new(),
+        color: Some(color),
+        cmyk_document,
+    };
+    wait_or_answer(host, dialog)
+}
+
+/// Opens `dialog`: in the app the run waits at it, and a run with nobody to ask takes the next of
+/// `answers`.
+fn wait_or_answer(host: &Host, dialog: ScriptDialog) -> Result<Data, HostError> {
+    let kind = dialog.kind;
+    let name = kind.function();
     let d = &host.dialogs;
     if d.framed {
         if !d.can_wait.get() {
@@ -616,11 +746,11 @@ fn open(host: &Host, kind: DialogKind, args: &[Data]) -> Result<Data, HostError>
     match next {
         Some(a) if a.kind() == kind => {
             d.record(&dialog, a.json());
-            Ok(a.data())
+            Ok(a.data(&dialog))
         }
         Some(a) => {
             d.record(&dialog, json!("missing"));
-            Err(HostError::Abort(format!("{name}: the next answer in `answers` is for {}, not {name}", a.kind().id())))
+            Err(HostError::Abort(format!("{name}: the next answer in `answers` is for {}, not {}", a.kind().id(), kind.id())))
         }
         None => {
             d.record(&dialog, json!("missing"));

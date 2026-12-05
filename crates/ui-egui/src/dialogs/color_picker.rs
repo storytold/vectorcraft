@@ -31,6 +31,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::ColorMode;
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
+use vectorcraft_engine::script::DialogAnswer;
 
 use super::preview::LivePreview;
 use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values};
@@ -49,6 +50,9 @@ pub(crate) enum Target {
     Artboard { document: u64, reverts: u64, index: usize },
     /// A colour row `key` of the open dialog `parent`.
     Answer { parent: DialogId, key: String },
+    /// The answer to a running script's `app.showColorPicker`, which opened it on `color`; `cmyk`:
+    /// the run's active document is in CMYK.
+    Script { color: Color, cmyk: bool },
 }
 
 impl Target {
@@ -60,7 +64,8 @@ impl Target {
         let (document, reverts) = match self {
             Self::Fill { document, reverts } | Self::Stroke { document, reverts } => (*document, *reverts),
             Self::Artboard { document, reverts, .. } => (Some(*document), *reverts),
-            Self::Answer { .. } => return None,
+            // A script's picker answers the run whichever document is active.
+            Self::Answer { .. } | Self::Script { .. } => return None,
         };
         match (app.session.active(), document) {
             (None, None) => None,
@@ -261,28 +266,13 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     };
     let dialogs = app.dialogs().ok_or("no window")?;
     let start = srgba(&color);
-    let mut dialog = ColorPickerDialog::new(
-        match (artboard, stroke) {
-            (Some(_), _) => "artboard",
-            (None, true) => "stroke",
-            (None, false) => "fill",
-        },
-        tl!("Color Picker"),
-        start,
-    )
-    .eyedropper(true)
-    .add_to_swatches(false)
-    .gamut(gamut(app))
-    .working_rgb(WorkingRgb)
-    .swatch_view(swatch_view(app));
-    if app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk)
-        && let Some(converter) = working_cmyk()
-    {
-        dialog = dialog.cmyk(&converter);
-    }
-    if matches!(color, Color::Cmyk { .. } | Color::Lab { .. }) {
-        dialog = dialog.kept(model_values(&color));
-    }
+    let key = match (artboard, stroke) {
+        (Some(_), _) => "artboard",
+        (None, true) => "stroke",
+        (None, false) => "fill",
+    };
+    let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
+    let mut dialog = picker(app, key, &color, cmyk);
     // The host replaces a picker only for the same document and artboard.
     if let Some((document, _, index, _)) = artboard {
         dialog = dialog.instance((document, index));
@@ -311,6 +301,69 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let keep = artboard.is_some() && p.get("color").is_none();
     app.color_dialogs.pickers.push(Open { id, target, start, keep, preview: LivePreview::default(), view: Vec::new(), row: None });
     Ok(Value::Null)
+}
+
+/// The Color Picker with `key` on `color`, with the eyedropper, the gamut warning, the document's
+/// swatches and libraries, and with `cmyk` (a CMYK document) the working CMYK inks.
+fn picker(app: &VectorcraftApp, key: &str, color: &Color, cmyk: bool) -> ColorPickerDialog {
+    let mut dialog = ColorPickerDialog::new(key, tl!("Color Picker"), srgba(color))
+        .eyedropper(true)
+        .add_to_swatches(false)
+        .gamut(gamut(app))
+        .working_rgb(WorkingRgb)
+        .swatch_view(swatch_view(app));
+    if cmyk && let Some(converter) = working_cmyk() {
+        dialog = dialog.cmyk(&converter);
+    }
+    if matches!(color, Color::Cmyk { .. } | Color::Lab { .. }) {
+        dialog = dialog.kept(model_values(color));
+    }
+    dialog
+}
+
+/// Opens the Color Picker a running script's `app.showColorPicker` waits at, on `color`; `cmyk`:
+/// the run's own active document is in CMYK, which the session does not show between slices. It
+/// previews nothing; its OK and Cancel answer the run ([`finish`]).
+pub(crate) fn open_for_script(app: &mut VectorcraftApp, color: Color, cmyk: bool) {
+    let Some(dialogs) = app.dialogs() else { return };
+    // The given colour's own values, so that OK can tell an untouched pick from another model's.
+    // The Only Web Colors setting of earlier pickers is not recalled, so the colour opens as given.
+    let dialog = picker(app, SCRIPT_KEY, &color, cmyk).kept(model_values(&color)).web_colors_remembered(false);
+    let id = dialogs.with(|h| h.open(dialog));
+    app.color_dialogs.pickers.retain(|o| o.id != id);
+    let target = Target::Script { color, cmyk };
+    app.color_dialogs.pickers.push(Open {
+        id,
+        target,
+        start: srgba(&color),
+        keep: false,
+        preview: LivePreview::default(),
+        view: Vec::new(),
+        row: None,
+    });
+}
+
+/// The key of the Color Picker a script opens.
+pub(crate) const SCRIPT_KEY: &str = "script";
+
+/// The id of the Color Picker a running script waits at, while it is open or its answer is not
+/// yet given.
+pub(crate) fn script_picker(app: &VectorcraftApp) -> Option<DialogId> {
+    app.color_dialogs.pickers.iter().find(|o| matches!(o.target, Target::Script { .. })).map(|o| o.id)
+}
+
+/// Closes the script's Color Picker once the run no longer waits at it, and drops its answer. A
+/// screen pick the picker started ends with it; a pick another owner started keeps running.
+pub(crate) fn forget_script(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let Some(id) = script_picker(app) else { return };
+    app.color_dialogs.pickers.retain(|o| o.id != id);
+    screen_color::cancel_for(app, ctx, owner(id));
+    if let Some(dialogs) = app.dialogs() {
+        dialogs.with(|h| {
+            h.cancel_by_id(ctx, id);
+            let _ = h.take_by_id::<ColorPickerDialog>(id);
+        });
+    }
 }
 
 /// The reason `ui.dialog.confirm` with `params` fails, when it would confirm a picker whose Recolor
@@ -394,6 +447,7 @@ fn settle(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &craft::ui::sh
         })
     });
     let Some((current, gesture)) = live else {
+        screen_color::cancel_for(app, ctx, owner(open.id));
         let result = dialogs.with(|h| h.take_by_id::<ColorPickerDialog>(open.id));
         finish(app, dialogs, open, result);
         return false;
@@ -448,6 +502,15 @@ fn finish(
                 dialogs.with(|h| h.answer_color(*parent, key, r.picked.color));
             }
         }
+        // OK on the colour it opened with, in the model it opened with, gives that colour back.
+        (Some(DialogResult::Ok(r)), Target::Script { color: given, cmyk }) => {
+            let untouched = r.picked.color == open.start && r.picked.model == Some(model_values(given));
+            let picked = if untouched { *given } else { in_model(*cmyk, color_of(&r.picked)) };
+            app.session.script_answer(DialogAnswer::ColorPicker(Some(picked)));
+        }
+        (_, Target::Script { .. }) => {
+            app.session.script_answer(DialogAnswer::ColorPicker(None));
+        }
         (Some(DialogResult::Ok(r)), _) => {
             if let Err(e) = commit(app, open, preview, &r.picked) {
                 app.status(e);
@@ -462,14 +525,19 @@ fn paint_command(target: &Target, c: Color) -> (&'static str, Value) {
     match target {
         Target::Artboard { index, .. } => ("artboard.setProps", json!({ "index": index, "color": color_json(&c) })),
         Target::Stroke { .. } => ("paint.setStroke", json!({ "color": color_json(&c) })),
-        Target::Fill { .. } | Target::Answer { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
+        Target::Fill { .. } | Target::Answer { .. } | Target::Script { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
     }
 }
 
-/// The picked colour as the document takes it: an RGB colour is CMYK in a CMYK document; CMYK,
-/// grey and Lab colours stay as they are.
+/// The picked colour as the active document takes it ([`in_model`]).
 fn in_document_model(app: &VectorcraftApp, c: Color) -> Color {
-    if matches!(c, Color::Rgb { .. }) && app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk) {
+    in_model(app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk), c)
+}
+
+/// The picked colour as a document takes it: an RGB colour is CMYK in a CMYK document (`cmyk`);
+/// CMYK, grey and Lab colours stay as they are.
+fn in_model(cmyk: bool, c: Color) -> Color {
+    if cmyk && matches!(c, Color::Rgb { .. }) {
         let [cy, m, y, k] = c.to_cmyk_managed(cms::active().settings().intent);
         return Color::cmyk(cy, m, y, k);
     }
@@ -480,8 +548,9 @@ fn in_document_model(app: &VectorcraftApp, c: Color) -> Color {
 /// preview. Nothing previews until the colour first changes, nor without a selection (the colour
 /// then only becomes the default paint, on OK). An artboard shows it with or without a selection.
 fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
-    // A picker over a command dialog only fills a row; the dialog previews it.
-    if matches!(open.target, Target::Answer { .. }) || !open.target.in_active_document(app) {
+    // A picker over a command dialog only fills a row; the dialog previews it. A script's picker
+    // only answers the script.
+    if matches!(open.target, Target::Answer { .. } | Target::Script { .. }) || !open.target.in_active_document(app) {
         return;
     }
     let (cmd, params) = paint_command(&open.target, in_document_model(app, color_of(picked)));

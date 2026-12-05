@@ -78,7 +78,7 @@ pub struct Selection {
 }
 
 /// See [`Selection::symbol_part`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SymbolPart {
     /// The symbol instance.
     pub instance: NodeId,

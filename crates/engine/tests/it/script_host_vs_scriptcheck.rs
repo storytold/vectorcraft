@@ -47,6 +47,7 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
     ("ExternalObject", "var lib = new ExternalObject(n);", "nativeCode"),
     ("Document.prototype.saveAs", "app.activeDocument.saveAs(f);", "filesWritten"),
     ("Document.prototype.exportFile", "app.activeDocument.exportFile(f, ExportType.PNG24);", "filesWritten"),
+    ("Document.prototype.exportForScreens", "app.activeDocument.exportForScreens(f, ExportForScreensType.SE_PNG24);", "filesWritten"),
     ("Document.prototype.imageCapture", "app.activeDocument.imageCapture(f);", "filesWritten"),
     ("SaveOptions.SAVECHANGES", "app.activeDocument.close(SaveOptions.SAVECHANGES);", "filesWritten"),
 ];
@@ -98,12 +99,14 @@ const INSIDE: &[(&str, &str)] = &[
     ),
     (
         "",
-        "activeDocument activeDocument= app Application Artboard Artboards BlendModes CompoundPathItem CompoundPathItems \
-         CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
+        "activeDocument activeDocument= app Application Artboard Artboards BlendModes Brush Brushes ColorModel CompoundPathItem \
+         CompoundPathItems CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
          DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement \
-         GroupItem GroupItems Layer Layers PageItem PageItems PathItem PathItems PathPoint PathPointSelection PathPoints \
-         PlacedItem PlacedItems PluginItem PointType PolarityValues Preferences RasterItem RasterItems RulerUnits ScreenMode selection \
-         selection= StrokeCap StrokeJoin Tag Tags TracingObject TracingOptions Transformation View Views ZOrderMethod",
+         GraphicStyle GraphicStyles GroupItem GroupItems Layer Layers PageItem PageItems PathItem PathItems PathPoint \
+         PathPointSelection PathPoints PlacedItem PlacedItems PluginItem PointType PolarityValues Preferences RasterItem RasterItems \
+         RulerUnits ScreenMode selection selection= Spot SpotColorKind Spots StrokeCap StrokeJoin Swatch SwatchGroup SwatchGroups \
+         Swatches Symbol SymbolItem SymbolItems SymbolRegistrationPoint Symbols Tag Tags TracingObject TracingOptions Transformation \
+         View Views ZOrderMethod",
     ),
     ("Application.", "prototype"),
     (
@@ -112,7 +115,8 @@ const INSIDE: &[(&str, &str)] = &[
          concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut documents doScript \
          executeMenuCommand getIdentityMatrix getIsFileOpen getRotationMatrix getScaleMatrix getTranslationMatrix \
          invertMatrix isEqualMatrix isSingularMatrix loadAction loadAction= open paste PPDFileList preferences printPresetsList \
-         printerList redo redraw selection selection= selectTool textFonts toString typename undo unloadAction unloadAction= \
+         printerList redo redraw selection selection= selectTool showColorPicker textFonts toString typename undo unloadAction \
+         unloadAction= \
          userInteractionLevel \
          userInteractionLevel=",
     ),
@@ -131,15 +135,15 @@ const INSIDE: &[(&str, &str)] = &[
     ("Document.", "prototype"),
     (
         "Document.prototype.",
-        "activeLayer activeLayer= artboards characterStyles close compoundPathItems constructor convertCoordinate \
+        "activeLayer activeLayer= artboards brushes characterStyles close compoundPathItems constructor convertCoordinate \
          defaultFillColor defaultFillColor= defaultFillOverprint defaultFillOverprint= defaultFilled defaultFilled= \
          defaultStrokeCap defaultStrokeCap= defaultStrokeColor defaultStrokeColor= defaultStrokeDashOffset \
          defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
-         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace fullName groupItems \
-         height layers name pageItems paragraphStyles parent path pathItems placedItems rasterItems rulerOrigin \
-         rulerOrigin= rulerUnits saved saved= scaleFactor selection selection= stories swatches swatches= \
-         symbols symbols= tags textFrames toString typename views width",
+         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace fullName gradients \
+         gradients= graphicStyles groupItems height layers name pageItems paragraphStyles parent path pathItems patterns \
+         patterns= placedItems rasterItems rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selection selection= \
+         spots stories swatchGroups swatches symbolItems symbols tags textFrames toString typename views width",
     ),
     ("Views.", "prototype"),
     ("Views.prototype.", "constructor index length parent toString typename"),
@@ -150,7 +154,7 @@ const INSIDE: &[(&str, &str)] = &[
         "Layer.prototype.",
         "artworkKnockout artworkKnockout= blendingMode blendingMode= color color= compoundPathItems constructor \
          dimPlacedImages dimPlacedImages= groupItems hasSelectedArtwork hasSelectedArtwork= isIsolated layers locked \
-         locked= move name name= opacity opacity= pageItems parent pathItems pathItems= placedItems placedItems= preview \
+         locked= move name name= opacity opacity= pageItems parent pathItems placedItems placedItems= preview \
          preview= printable printable= rasterItems rasterItems= remove sliced sliced= symbolItems symbolItems= textFrames \
          toString typename visible visible= zOrder zOrderPosition",
     ),
@@ -159,7 +163,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("GroupItem.", "prototype"),
     (
         "GroupItem.prototype.",
-        "clipped clipped= compoundPathItems constructor groupItems pageItems pathItems pathItems= placedItems placedItems= \
+        "clipped clipped= compoundPathItems constructor groupItems pageItems pathItems placedItems placedItems= \
          rasterItems rasterItems= symbolItems symbolItems= textFrames",
     ),
     ("GroupItems.", "prototype"),
@@ -238,13 +242,42 @@ const INSIDE: &[(&str, &str)] = &[
          strokeWidth strokeWidth= stroked stroked=",
     ),
     ("PathPoints.", "prototype"),
-    ("PathPoints.prototype.", "add constructor index length parent removeAll typename"),
+    ("PathPoints.prototype.", "add constructor index length parent removeAll toString typename"),
     ("PathPoint.", "prototype"),
     (
         "PathPoint.prototype.",
         "anchor anchor= constructor leftDirection leftDirection= parent pointType pointType= remove rightDirection \
-         rightDirection= selected selected= typename",
+         rightDirection= selected selected= toString typename",
     ),
+    ("Swatches.", "prototype"),
+    ("Swatches.prototype.", "add constructor getByName getSelected getSelected= index length parent removeAll typename"),
+    ("Swatch.", "prototype"),
+    ("Swatch.prototype.", "color color= constructor name name= parent remove typename"),
+    ("Spots.", "prototype"),
+    ("Spots.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Spot.", "prototype"),
+    ("Spot.prototype.", "color color= colorType colorType= constructor getInternalColor name name= parent remove spotKind typename"),
+    ("SwatchGroups.", "prototype"),
+    ("SwatchGroups.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("SwatchGroup.", "prototype"),
+    ("SwatchGroup.prototype.", "addSpot addSwatch constructor getAllSwatches name name= parent remove removeAll typename"),
+    ("Symbols.", "prototype"),
+    ("Symbols.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Symbol.", "prototype"),
+    ("Symbol.prototype.", "constructor duplicate name name= parent remove typename"),
+    ("SymbolItems.", "prototype"),
+    ("SymbolItems.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("SymbolItem.", "prototype"),
+    ("SymbolItem.prototype.", "constructor symbol symbol="),
+    ("GraphicStyles.", "prototype"),
+    ("GraphicStyles.prototype.", "constructor getByName index length parent removeAll typename"),
+    ("GraphicStyle.", "prototype"),
+    ("GraphicStyle.prototype.", "applyTo constructor mergeTo name name= parent remove typename"),
+    ("Brushes.", "prototype"),
+    ("Brushes.prototype.", "constructor getByName index length parent typename"),
+    ("Brush.", "prototype"),
+    ("Brush.prototype.", "applyTo constructor name parent typename"),
+    ("ColorModel.", "PROCESS REGISTRATION SPOT"),
     ("Tags.", "prototype"),
     ("Tags.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("Tag.", "prototype"),
@@ -271,8 +304,14 @@ const INSIDE: &[(&str, &str)] = &[
     ("PolarityValues.", "NEGATIVE POSITIVE"),
     ("RulerUnits.", "Centimeters Inches Millimeters Picas Pixels Points Qs Unknown"),
     ("ScreenMode.", "DESKTOP FULLSCREEN MULTIWINDOW"),
+    ("SpotColorKind.", "SPOTCMYK SPOTLAB SPOTRGB"),
     ("StrokeCap.", "BUTTENDCAP PROJECTINGENDCAP ROUNDENDCAP"),
     ("StrokeJoin.", "BEVELENDJOIN MITERENDJOIN ROUNDENDJOIN"),
+    (
+        "SymbolRegistrationPoint.",
+        "SYMBOLBOTTOMLEFTPOINT SYMBOLBOTTOMMIDDLEPOINT SYMBOLBOTTOMRIGHTPOINT SYMBOLCENTERPOINT SYMBOLMIDDLELEFTPOINT \
+         SYMBOLMIDDLERIGHTPOINT SYMBOLTOPLEFTPOINT SYMBOLTOPMIDDLEPOINT SYMBOLTOPRIGHTPOINT",
+    ),
     ("Transformation.", "BOTTOM BOTTOMLEFT BOTTOMRIGHT CENTER DOCUMENTORIGIN LEFT RIGHT TOP TOPLEFT TOPRIGHT"),
     ("ZOrderMethod.", "BRINGFORWARD BRINGTOFRONT SENDBACKWARD SENDTOBACK"),
     // The enumerations of saving, exporting and opening.
@@ -339,6 +378,13 @@ const INSIDE: &[(&str, &str)] = &[
     ("Document.prototype.", "rasterize windowCapture windowCapture="),
     ("AntiAliasingMethod.", "ARTOPTIMIZED None TYPEOPTIMIZED"),
     ("RasterizationColorModel.", "BITMAP DEFAULTCOLORMODEL GRAYSCALE"),
+    // The enumerations of exporting for screens (`AntiAliasingMethod`, `SVGCSSPropertyLocation` and `SVGFontType` are above).
+    ("", "ExportForScreensScaleType ExportForScreensType JPEGCompressionMethodType RasterImageLocation SVGIdType"),
+    ("ExportForScreensScaleType.", "SCALEBYFACTOR SCALEBYHEIGHT SCALEBYRESOLUTION SCALEBYWIDTH"),
+    ("ExportForScreensType.", "SE_JPEG100 SE_JPEG20 SE_JPEG50 SE_JPEG80 SE_PDF SE_PNG24 SE_PNG8 SE_SVG"),
+    ("JPEGCompressionMethodType.", "BASELINEOPTIMIZED BASELINESTANDARD PROGRESSIVE"),
+    ("RasterImageLocation.", "EMBED LINK PRESERVE"),
+    ("SVGIdType.", "SVGIDMINIMAL SVGIDREGULAR SVGIDUNIQUE"),
     // The enumerations of placed and raster items.
     ("", "ImageColorSpace RasterLinkState"),
     ("ImageColorSpace.", "CMYK DeviceN Grayscale Indexed LAB RGB Separation"),
@@ -434,6 +480,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("PrintTiling.", "TILEFULLPAGES TILEIMAGEABLEAREAS TILESINGLEFULLPAGE"),
     ("PrinterPostScriptLevelEnum.", "PSLEVEL1 PSLEVEL2 PSLEVEL3"),
     ("PrintingBounds.", "ARTBOARDBOUNDS ARTWORKBOUNDS"),
+    // The text classes and their enumerations.
     (
         "",
         "CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
@@ -569,9 +616,11 @@ const INSIDE: &[(&str, &str)] = &[
 /// that have no members of their own, the color classes, and the save, export, rasterize and image
 /// capture option classes.
 const BARE_CLASSES: &str = "BlendItem CMYKColor EnvelopeItem GradientColor GraphItem GrayColor IntertwineItem LabColor \
-     MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor SymbolItem cmykColor \
+     MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor cmykColor \
      EPSSaveOptions ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions \
-     ImageCaptureOptions RasterizeOptions";
+     ImageCaptureOptions RasterizeOptions \
+     ExportForScreensItemToExport ExportForScreensOptionsJPEG ExportForScreensOptionsPNG24 \
+     ExportForScreensOptionsPNG8 ExportForScreensOptionsWebOptimizedSVG ExportForScreensPDFOptions";
 
 /// The name the checker does not read, which also stands for its members: `vc` is VectorCraft's
 /// own API, and what `vc.run` does depends on the command it runs.
