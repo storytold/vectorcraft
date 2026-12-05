@@ -713,7 +713,7 @@ impl VectorcraftApp {
         if ctx.current_pass_index() == 0
             && let Some(u) = self.pending_url.take()
         {
-            ctx.open_url(egui::OpenUrl::new_tab(u));
+            self.open_pending_url(ctx, u);
         }
         self.flush_clipboard_out();
         self.drain_inbox();
