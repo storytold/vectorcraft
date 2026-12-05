@@ -182,16 +182,23 @@ fn region_data(doc: &model::Document<'_>) -> HashMap<u64, Vec<u8>> {
             if !whole {
                 continue;
             }
-            // Fewer bytes than the record declares means the data was cut short or damaged.
-            match size {
-                Some(n) if n <= bytes.len() => bytes.truncate(n),
-                Some(_) => continue,
-                None => {}
+            if let Some(bytes) = sized_region(bytes, size, super::acis::MAX_BYTES) {
+                out.insert(handle, bytes);
             }
-            out.insert(handle, bytes);
         }
     }
     out
+}
+
+/// A region's `bytes` cut to its declared `size`, or `None` when the record declares more bytes
+/// than it holds (the data was cut short or damaged) or the data is longer than `limit`.
+pub(super) fn sized_region(mut bytes: Vec<u8>, size: Option<usize>, limit: usize) -> Option<Vec<u8>> {
+    match size {
+        Some(n) if n <= bytes.len() => bytes.truncate(n),
+        Some(_) => return None,
+        None => {}
+    }
+    (bytes.len() <= limit).then_some(bytes)
 }
 
 /// Hex digits' bytes, two digits each, onto `out`. False when `hex` has a character that is not
