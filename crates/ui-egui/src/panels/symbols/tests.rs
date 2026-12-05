@@ -13,8 +13,9 @@ fn symbols(app: &mut VectorcraftApp) -> Vec<String> {
 }
 
 /// Pixels of `img` that something paints opaquely, and those of them that are red.
-fn painted(img: &vectorcraft_render::Rendered) -> (usize, usize) {
-    let painted: Vec<&[u8; 4]> = img.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).collect();
+fn painted(img: &vectorcraft_render::Rendered<Vec<u32>>) -> (usize, usize) {
+    let bytes: &[u8] = bytemuck::cast_slice(&img.pixels);
+    let painted: Vec<&[u8; 4]> = bytes.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).collect();
     let red = painted.iter().filter(|p| p[0] > 150 && p[1] < 80 && p[2] < 80).count();
     (painted.len(), red)
 }
@@ -1318,6 +1319,26 @@ fn an_imported_symbols_thumbnail_frames_its_whole_art() {
     };
     let (inset_x, inset_y) = (w * 3 / 40, h * 3 / 40);
     assert!(orange(inset_x, inset_y) && orange(w - 1 - inset_x, h - 1 - inset_y), "{w} × {h}");
+}
+
+/// Both pictures of a symbol become images in the pixels they were rendered into.
+#[test]
+fn a_symbols_pictures_are_handed_to_their_images_without_a_copy() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Wide"})).unwrap();
+    let doc = &*s.doc().unwrap().doc;
+    let art = vectorcraft_effects::graphic_bounds(doc, "Wide").expect("the art's bounds");
+    let pictures = SymbolPictures { doc, name: "Wide" };
+    for (what, key) in [
+        ("the symbol", SymbolThumb::Symbol { key: 1 }),
+        ("its art", SymbolThumb::Art { key: 1, w: 40, h: 30, art: [art.x0, art.y0, art.x1, art.y1].map(f64::to_bits) }),
+    ] {
+        crate::canvas::clear_handed_over();
+        let ThumbRender::Ready(image) = pictures.render(&key, &ThumbRequest::for_cell(40.0, 1.0)) else { panic!("{what} renders at once") };
+        crate::canvas::assert_handed_over(&image, what);
+    }
 }
 
 /// A document with symbol "Leaf", whose instance stands where its rectangle was, and symbol

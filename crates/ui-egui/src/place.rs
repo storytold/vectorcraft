@@ -111,6 +111,9 @@ pub struct PlaceState {
     /// [`ASKED`]), with the automation roots the cursor was loaded in: its OK, pressed outside any
     /// roots, places the file within them. Cleared when the cursor is loaded again.
     asked: Option<(u64, std::sync::Arc<vectorcraft_engine::file_access::AutomationRoots>)>,
+    /// The size the loaded cursor's thumbnail and count took when last shown, which places them on the side of the
+    /// pointer where they fit ([`cursor_overlay`]).
+    cursor_size: Vec2,
 }
 
 /// The `file.place` param that ties an import options dialog's OK to the click of the place cursor
@@ -346,7 +349,27 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
             }
             r
         }
-        _ => engine(app, "file.place", &p),
+        _ => match crate::placing::given_bytes(app, &p) {
+            // A drawing placed through its import options places the bytes the dialog showed.
+            Some(bytes) => {
+                // The edit the tool computes on another thread comes first; when it fails, nothing
+                // is placed, as `file.place` run as a command does.
+                let r = app.session.finish_tool_edit();
+                let failed = r.as_ref().err().map(ToString::to_string);
+                crate::canvas::apply_requests(app, r);
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(bytes).read());
+                let r = job.and_then(|read| app.session.place_read(read)).map_err(|e| e.to_string());
+                app.sync_views();
+                if let Err(e) = &r {
+                    app.status(e.clone());
+                }
+                r
+            }
+            None => engine(app, "file.place", &p),
+        },
     }
 }
 
@@ -735,7 +758,7 @@ fn set_aside_import_options(p: &mut Value) {
     let ext = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension).unwrap_or_default();
     let keys: &[&str] = match ext.as_str() {
         "pdf" | "ai" | "ait" => &["page", "crop"],
-        "dxf" | "dwg" => &["dxf"],
+        e if crate::dialogs::dxf_import::is_drawing_ext(e) => &["dxf"],
         "psd" | "pdd" | "psb" => &["layers", "hiddenLayers", "importSlices"],
         _ if crate::dialogs::text_import::is_text(p) => &["text"],
         _ => &[],
@@ -778,7 +801,8 @@ fn clicked_at_full_size(app: &VectorcraftApp, p: &Value) -> Value {
         return p;
     }
     let Some(name) = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::file_name) else { return p };
-    if !matches!(fileio::extension(&name).as_str(), "pdf" | "ai" | "ait" | "dxf" | "dwg") {
+    let ext = fileio::extension(&name);
+    if !matches!(ext.as_str(), "pdf" | "ai" | "ait") && !crate::dialogs::dxf_import::is_drawing_ext(&ext) {
         return p;
     }
     let r: Vec<f64> = p.get("rect").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
@@ -817,35 +841,66 @@ pub(crate) fn show_thumbnails(app: &mut VectorcraftApp, r: &Value, asks: bool) {
         .collect();
 }
 
-/// The loaded place cursor at `at` in the overlay layer `ui`: the current file's thumbnail with the
-/// number of files loaded. A thumbnail is named by its place in the cursor's list, which
-/// [`show_thumbnails`] replaces only together with a new load number.
-pub fn cursor_overlay(app: &mut VectorcraftApp, ui: &mut egui::Ui, at: egui::Pos2) {
+/// The loaded place cursor beside the pointer at `pointer`, `offset` from it, over `ui` (the canvas
+/// `canvas`): the current file's thumbnail and, for a load of more than one file, the files left of
+/// the load (`remaining/total`, `1/3` for the last of three). An empty cursor shows nothing. A
+/// thumbnail is named by its place in the cursor's list, which [`show_thumbnails`] replaces only
+/// together with a new load number.
+pub(crate) fn cursor_overlay(app: &mut VectorcraftApp, ui: &mut egui::Ui, pointer: egui::Pos2, canvas: egui::Rect, offset: Vec2) {
+    let size = app.place.cursor_size;
+    let shown = show_cursor(app, ui, beside(pointer, offset, size, canvas)).unwrap_or(Vec2::ZERO);
+    // The first frame of a new size placed it by the old one.
+    if shown != size {
+        app.place.cursor_size = shown;
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Where a box of `size` goes beside the pointer at `pointer` in `canvas`: `offset` below and to its
+/// right, on an axis where that passes the canvas's edge `offset` above or to its left instead, and
+/// inside the canvas where it fits on neither side.
+fn beside(pointer: egui::Pos2, offset: Vec2, size: Vec2, canvas: egui::Rect) -> egui::Pos2 {
+    let axis = |at: f32, offset: f32, len: f32, min: f32, max: f32| {
+        let after = at + offset;
+        let start = if after + len > max { at - offset - len } else { after };
+        start.min(max - len).max(min)
+    };
+    egui::pos2(axis(pointer.x, offset.x, size.x, canvas.min.x, canvas.max.x), axis(pointer.y, offset.y, size.y, canvas.min.y, canvas.max.y))
+}
+
+/// [`cursor_overlay`]'s thumbnail and count with their top-left corner at `at`, and the size they
+/// took; `None` for an empty cursor.
+fn show_cursor(app: &VectorcraftApp, ui: &mut egui::Ui, at: egui::Pos2) -> Option<Vec2> {
     let opts = app.session.tool_options();
     let count = opts["count"].as_u64().unwrap_or(0);
+    if count == 0 {
+        return None;
+    }
+    let total = opts["total"].as_u64().unwrap_or(count).max(count);
     let name = opts["name"].as_str().unwrap_or_default();
     let found = (app.place.queue_load == app.session.place_queue_loads()).then(|| app.place.cursor_thumbnail(&opts)).flatten();
     let revision = Revision::new(app.place.queue_load);
-    let room = egui::Rect::from_min_max(at, ui.max_rect().max.max(at));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
-        match found {
-            Some((key, image)) => {
-                let side = |n: usize| u16::try_from(n.max(1)).unwrap_or(u16::MAX);
-                let [w, h] = image.size;
-                Picture::new(name.to_string(), key as u64, &|| image.clone())
-                    .revision(revision)
-                    .aspect(ThumbAspect::new(side(w), side(h)))
-                    .extent(PictureSize::Thumb(ThumbSize::Medium))
-                    .show(ui);
-            }
-            None => {
-                Text::new(name.to_string()).shade(Shade::Muted).show(ui);
-            }
+    let room = egui::Rect::from_min_max(at, ui.clip_rect().max.max(at));
+    // A child `Ui`: the overlay takes no room in the canvas's layout.
+    let ui = &mut ui.new_child(egui::UiBuilder::new().id_salt("place-cursor").max_rect(room));
+    match found {
+        Some((key, image)) => {
+            let side = |n: usize| u16::try_from(n.max(1)).unwrap_or(u16::MAX);
+            let [w, h] = image.size;
+            Picture::new(name.to_string(), key as u64, &|| image.clone())
+                .revision(revision)
+                .aspect(ThumbAspect::new(side(w), side(h)))
+                .extent(PictureSize::Thumb(ThumbSize::Medium))
+                .show(ui);
         }
-        if count > 1 {
-            Badge::count(u32::try_from(count).unwrap_or(u32::MAX)).show(ui);
+        None => {
+            Text::new(name.to_string()).shade(Shade::Muted).show(ui);
         }
-    });
+    }
+    if total > 1 {
+        Badge::new(format!("{count}/{total}")).show(ui);
+    }
+    Some(ui.min_rect().size())
 }
 
 // ---------- drops ----------
@@ -1296,9 +1351,12 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
         });
     }
     Row::new().fit_rank(rank::GROUP).show(ui, |ui, _| crate::panels::image_trace::trace_button(app, ui));
-    for (label, cmd) in
-        [(tl!("Mask"), "object.maskImage"), (tl!("Crop Image"), "ui.cropImage"), (tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND)]
-    {
+    for (label, cmd) in [
+        (tl!("Mask"), "object.maskImage"),
+        (tl!("Crop Image"), "ui.cropImage"),
+        (tl!("Concept to Vector"), crate::panels::concept_vector::OPEN),
+        (tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND),
+    ] {
         Row::new().fit_rank(rank::GROUP).show(ui, |ui, _| {
             if clicked(&Button::new(label.to_string()).show(ui)) {
                 crate::menus::invoke(app, cmd, json!({}));

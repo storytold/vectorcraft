@@ -118,9 +118,18 @@ pub struct DocState {
     /// pasted bitmap) is dropped when this has changed by the time it finishes; edits do not
     /// change it, and a batch that fails puts it back with the document.
     pub reverts: u64,
-    /// Advances when Undo or Redo restores an older document snapshot. The same node ID can name different objects
+    /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
+    /// Advances when a canceled interaction, Exit Symbol Editing Mode taking
+    /// back the entering step, Discard Empty Type taking back the step that made the text, or a command
+    /// that panicked puts back an older document snapshot. A canceled plug-in run advances it
+    /// when its calls changed the document. A preview advances it when it discards an earlier preview
+    /// that allocated node IDs, or fails after discarding an earlier preview's document change.
+    /// A command run during a tool interaction advances it when it sets aside a preview that allocated
+    /// node IDs.
+    /// The same node ID can name different objects across that boundary.
+    pub rollbacks: u64,
     /// Preferences › User Interface › Open Documents As Tabs when the document opened: cleared,
     /// the UI opens it in a floating window of its own.
     pub opened_as_tab: bool,
@@ -556,6 +565,7 @@ impl DocState {
             activated: 0,
             reverts: 0,
             history_restores: 0,
+            rollbacks: 0,
             opened_as_tab: true,
             mask_view: None,
             spelling_ignored: Default::default(),
@@ -812,6 +822,9 @@ impl DocState {
     /// End the interaction in progress, undoing what it changed.
     pub(crate) fn undo_interaction(&mut self) {
         if let Some(it) = self.interaction.take() {
+            if !Arc::ptr_eq(&self.doc, &it.doc) {
+                self.rollbacks += 1;
+            }
             self.doc = it.doc;
             self.selection = Arc::unwrap_or_clone(it.selection);
             self.sync_new_art();

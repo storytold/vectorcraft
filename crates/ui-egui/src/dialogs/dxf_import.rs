@@ -332,9 +332,16 @@ impl HoldsOk for DxfImportDialog {
     }
 }
 
-/// Is `ext` the extension of a drawing this dialog opens (DXF, or DWG converted to DXF)?
+/// Is `ext` the extension (or format id) of a drawing this dialog opens (DXF, or DWG converted to
+/// DXF)?
 pub(crate) fn is_drawing_ext(ext: &str) -> bool {
-    matches!(ext, "dxf" | "dwg")
+    ext == "dxf" || is_dwg_ext(ext)
+}
+
+/// Is `ext` the extension (or format id) of a DWG drawing: `.dwg`, a `.dws` standards file or a
+/// `.dwt` template?
+pub(crate) fn is_dwg_ext(ext: &str) -> bool {
+    fileio::readable_format(ext).is_some_and(|f| fileio::reads_as_dwg(f.id))
 }
 
 /// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
@@ -351,7 +358,7 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
 /// drawing is converted on a job of its own ([`crate::opening::convert_drawing`]) and its dialog
 /// opens once that is done ([`converted`]) → true; false when `bytes` aren't a DWG drawing.
 pub fn convert_in_background(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    if !vectorcraft_cad::is_dwg(bytes) || fileio::detect(name, bytes).is_none_or(|f| f.id != "dwg") {
+    if !vectorcraft_cad::dwg::DECODES || !vectorcraft_cad::is_dwg(bytes) || fileio::detect(name, bytes).is_none_or(|f| !fileio::reads_as_dwg(f.id)) {
         return false;
     }
     crate::opening::convert_drawing(app, name, bytes.to_vec(), path, place.cloned());
@@ -365,10 +372,10 @@ pub fn convert_in_background(app: &mut VectorcraftApp, name: &str, bytes: &[u8],
 /// converted (true).
 pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool {
     let named = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension);
-    if p.get("dxf").is_some() || named.as_deref() != Some("dwg") {
+    if !vectorcraft_cad::dwg::DECODES || p.get("dxf").is_some() || !named.as_deref().is_some_and(is_dwg_ext) {
         return false;
     }
-    let Some((name, bytes, path)) = place_source(app, p, |ext| ext == "dwg") else { return false };
+    let Some((name, bytes, path)) = place_source(app, p, is_dwg_ext) else { return false };
     if !vectorcraft_cad::is_dwg(&bytes) {
         return false;
     }
@@ -443,8 +450,8 @@ fn show(
     open_held(app, dialog, move |app, choices| confirm(app, &source, choices)).is_some()
 }
 
-/// `file.place` with params `p` asks first (true) when they name a `.dxf` or `.dwg` drawing and no
-/// `dxf` options.
+/// `file.place` with params `p` asks first (true) when they name a `.dxf`, `.dwg`, `.dws` or `.dwt`
+/// drawing and no `dxf` options.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     let named = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension);
     if p.get("dxf").is_some() || !named.as_deref().is_some_and(is_drawing_ext) {
@@ -456,7 +463,8 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
 
 /// The `dxf` options a drawing `file.place` params `p` name is placed with when Show Import Options
 /// is off: the choices confirmed last (fit, lineweights, centring, layers), the drawing at 1:1 in
-/// its own unit. `None` when `p` names no `.dxf` or `.dwg` drawing or already gives `dxf` options.
+/// its own unit. `None` when `p` names no DXF or DWG drawing ([`is_drawing_ext`]) or already gives
+/// `dxf` options.
 pub fn last_options(app: &VectorcraftApp, p: &Value) -> Option<Value> {
     let named = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension);
     if p.get("dxf").is_some() || !named.as_deref().is_some_and(is_drawing_ext) {
@@ -524,8 +532,14 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
             if let Some(converted) = &source.converted {
                 app.placing.keep_next = Some(Box::new(converted.held.clone()));
             }
+            // The drawing placed is the one the dialog showed, not the file as it is on disk now;
+            // its link and the journal keep the path.
+            if let Some(path) = &source.path {
+                app.placing.bytes_next = Some((path.clone(), source.file.clone()));
+            }
             let r = crate::place::run_for_user(app, &p).map(|_| ());
             app.placing.keep_next = None;
+            app.placing.bytes_next = None;
             if let (Some(current), Some(insertion)) = (current, restore) {
                 current.restore_changed(&insertion, app);
             }
@@ -808,6 +822,46 @@ mod tests {
         });
     }
 
+    /// A `.dwt` template and a `.dws` standards file are DWG drawings: they are converted off the UI
+    /// thread and go through the dialog as a `.dwg` does, and the template opens untitled.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_dwt_template_and_a_dws_file_open_and_place_as_dwg_drawings() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let dwg = craft_dwg::dxf_to_dwg_as(&drawing(), "AC1018").unwrap();
+        let dir = crate::tests_folder::Folder::new("dxf-import-dwt-dws");
+        let (template, standards) = (dir.join("plan.dwt"), dir.join("plan.dws"));
+        std::fs::write(&template, &dwg).unwrap();
+        std::fs::write(&standards, &dwg).unwrap();
+        let (template, standards) = (template.to_string_lossy().into_owned(), standards.to_string_lossy().into_owned());
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            crate::io::open_file(&mut app, &template, true).unwrap();
+            assert!(!host::is_open(&app, KIND) && app.opening.converting.len() == 1, "the template is converted first");
+            finish_conversions(&mut app);
+            assert_eq!(host::fields(&app, KIND)["mode"], "open");
+            host::confirm(&mut app, KIND).unwrap();
+            let st = app.session.doc().unwrap();
+            assert!(st.doc.title.starts_with("Untitled"), "a template opens untitled: {}", st.doc.title);
+            let w = st.doc.artboards[0].rect.width();
+            assert!((w - 100.0 * Unit::Millimeters.points()).abs() < 1e-6, "the model space line at 1:1: {w}");
+            crate::io::open_file(&mut app, &standards, true).unwrap();
+            assert_eq!(app.opening.converting.len(), 1, "the standards file is converted first");
+            finish_conversions(&mut app);
+            host::confirm(&mut app, KIND).unwrap();
+            assert_eq!(app.session.doc().unwrap().doc.title, "plan.dws");
+            // Placed by the user, each is converted first and asks for its options.
+            for path in [&template, &standards] {
+                crate::place::run_for_user(&mut app, &json!({ "path": path })).unwrap();
+                assert!(!host::is_open(&app, KIND), "{path}");
+                finish_conversions(&mut app);
+                assert_eq!(host::fields(&app, KIND)["mode"], "place", "{path}");
+                host::cancel(&app, KIND);
+            }
+        });
+    }
+
     /// Waits for the DWG conversions under way to finish, then lets [`crate::opening::poll`] hand
     /// them on.
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
@@ -914,6 +968,56 @@ mod tests {
             crate::io::open_file(&mut app, &plan, true).unwrap();
             assert_eq!(app.opening.converting.len(), 2);
             finish_conversions(&mut app);
+        });
+    }
+
+    /// A DWG drawing placed through its dialog is the drawing the dialog previewed: a file written
+    /// over it on disk while the dialog is open is not placed.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn ok_places_the_drawing_the_dialog_previewed() {
+        fn placed_size(app: &mut VectorcraftApp) -> (f64, f64) {
+            while !app.placing.pending.is_empty() {
+                crate::placing::wait(app);
+                crate::placing::poll(app);
+            }
+            let st = app.session.doc().unwrap();
+            let mut out: Option<vectorcraft_geom::Rect> = None;
+            st.doc.node(st.selection.objects[0]).unwrap().walk(&mut |c| {
+                if let Some(b) = c.path_data().and_then(vectorcraft_geom::PathData::bounds) {
+                    out = Some(out.map_or(b, |o| o.union(b)));
+                }
+            });
+            let r = out.unwrap();
+            (r.width(), r.height())
+        }
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-previewed");
+        let flatter = String::from_utf8(drawing()).unwrap().replace(" 21\n50\n", " 21\n10\n");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+            finish_conversions(&mut app);
+            host::confirm(&mut app, KIND).unwrap();
+            let previewed = placed_size(&mut app);
+            crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+            finish_conversions(&mut app);
+            assert_eq!(host::fields(&app, KIND)["mode"], "place");
+            std::fs::write(&plan, craft_dwg::dxf_to_dwg_as(flatter.as_bytes(), "AC1018").unwrap()).unwrap();
+            let before = app.session.doc().unwrap().selection.objects.clone();
+            host::confirm(&mut app, KIND).unwrap();
+            let size = placed_size(&mut app);
+            assert_ne!(app.session.doc().unwrap().selection.objects, before, "OK places a new object");
+            assert_eq!(size, previewed, "OK places the drawing the dialog opened on");
+            assert!(app.placing.bytes_next.is_none());
+            // Placed again, the file as it is on disk now is read.
+            let before = app.session.doc().unwrap().selection.objects.clone();
+            crate::place::run_for_user(&mut app, &json!({ "path": plan, "showImportOptions": false })).unwrap();
+            let size = placed_size(&mut app);
+            assert_ne!(app.session.doc().unwrap().selection.objects, before, "the place adds a new object");
+            assert_ne!(size, previewed, "a later place reads the new file");
         });
     }
 

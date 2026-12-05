@@ -81,9 +81,6 @@ pub struct CanvasCache {
     /// The Hand, Zoom and Rotate View tools the Space key and its chords lend the canvas, between
     /// passes; the tool adapter takes it out for its call and puts it back.
     pub momentary: Option<craft::ui::canvas::Momentary>,
-    /// The keys down when the held momentary command started; empty while none is held or when none started it.
-    /// Temporary, with `tool_adapter::end_missed_momentary` (craft-libs#5056).
-    pub momentary_keys: Vec<craft::keymap::Key>,
     pub hand: Option<craft::ui::canvas::HandTool>,
     /// The selected Zoom tool keeps its press and drag rectangle between canvas passes.
     pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
@@ -126,6 +123,9 @@ pub struct CanvasCache {
     /// The uid of the document a tab rest showed while art carried off the canvas waits over it: only its canvas takes
     /// the art, so a target closed or left by other means carries nothing (`canvas::drops`).
     pub carry_target: Option<u64>,
+    /// The tool host ended the tool's press with a `Removed` cancel in this pass: the canvas was hidden for a pass, as
+    /// when art carried off it rests on another document's tab and comes back (`tool_adapter::resume_carry`).
+    pub removed_press: bool,
     /// The last drag the tool was sent and the screen point it was at: when the view scrolls under the held
     /// pointer, the drag goes on at that point in the scrolled view.
     pub last_drag: Option<(egui::Pos2, vectorcraft_tools::PointerEvent)>,
@@ -160,6 +160,14 @@ pub struct CanvasCache {
     pub(crate) global_edit_count: Option<(crate::panels::properties::GlobalEditKey, usize)>,
     /// The selected live shape's angle, for (document uid, revision, kind of shape).
     pub shape_angle: Option<ShapeAngleCache>,
+    /// The shape-wide edit target, for (document uid, revision).
+    pub(crate) shape_edit_target: Option<((u64, u64), egui::IdSalt)>,
+    /// The corners a live shape's Corner Radius field sets, as one hash, for (document uid,
+    /// File › Revert count, revision).
+    pub(crate) radius_corners: Option<((u64, u64, u64), u64)>,
+    /// The selected live rectangles the per-corner fields set, as one hash, for (document uid,
+    /// File › Revert count, revision).
+    pub(crate) selected_rectangles: Option<((u64, u64, u64), u64)>,
     /// The Image Trace presets, for the session's preset revision.
     pub(crate) trace_presets: Option<(u64, Arc<crate::panels::image_trace::PresetList>)>,
     /// What the Image Trace panel traces, for (document uid, revision).

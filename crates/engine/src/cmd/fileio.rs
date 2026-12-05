@@ -13,10 +13,10 @@
 //!   per-format options (`file.formatOptions`); [`save_with`] is the one save path of every frontend.
 //! - `pdf`: PDF settings and presets for every PDF export, `document.exportPdf`.
 //! - `pdfimport`: the PDF pages, box and password `document.open` and Place read, `document.pdfInfo`.
-//! - `dxf`: DXF export options, `document.exportDxf`, and the formats that can't be written (DWG, PageMaker).
+//! - `dxf`: DXF and DWG export options, `document.exportDxf`, and the formats that can't be written (PageMaker).
 //! - `eps`: EPS export options (flattened transparency, previews, the embedded document), `document.exportEps`.
 //! - `dxfimport`: the DXF options `document.open` and Place read, `document.dxfInfo`.
-//! - `metafile`: EMF and WMF export, open and place; PICT open and place.
+//! - `metafile`: EMF and WMF export, open and place; PICT and CGM open and place.
 //! - `cdr`: `.cdr` drawings of versions 1 to 27 and `.cdt` templates, and `.cmx` files with
 //!   32-bit coordinates, open and place.
 //! - `cmx`: `.cmx` export (a page for each chosen artboard, a layer for each layer with art on it).
@@ -117,8 +117,8 @@ pub use save::{
 };
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, ROW_KEYS as SCREEN_ROW_KEYS, UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS,
-    check_settings as check_screen_settings, export as export_screens, safe_file_name, store_settings as store_screen_settings,
-    with_export_preset as with_screen_export_preset,
+    check_settings as check_screen_settings, export as export_screens, safe_file_name, sharing_names as sharing_screen_names,
+    store_settings as store_screen_settings, with_export_preset as with_screen_export_preset,
 };
 pub use screens::{
     PRESET_FILE_EXTS as SCREEN_EXPORT_PRESET_EXTS, PRESET_FILE_FORMAT as SCREEN_EXPORT_PRESET_FORMAT, PRESET_KEYS as SCREEN_EXPORT_PRESET_KEYS,
@@ -151,9 +151,9 @@ mod formats;
 pub(crate) use access::FILES_READ;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
+pub(crate) use access::{READ_TOO_LARGE, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
-pub(crate) use access::{check_images_in, check_scripts_of, with_readable_settings_folder};
 pub use access::{check_linked_images, check_linked_scripts, write_file_with, write_save_file, write_save_file_with};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -178,14 +178,15 @@ pub(crate) use export_names::{
     artboard_file_names_keeping_dots, default_name, merge, unique_file_names_keeping_dots, with_black_output, write_or_return,
 };
 use export_names::{distinct_names_by, write_encoded};
-pub(crate) use formats::is_own_title;
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};
 pub use formats::{
-    DOC_EXTS, DOCX_EXTS, FORMATS, Format, FormatOption, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_EXTS, UNASSOCIATED_EXTS, builtin_open_filters,
-    export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats, library_open_filters, open_extensions,
-    open_filters, opens_as_other, opens_with_importer, place_dialog_filters, place_filters, places_with_importer, plugin_formats, read_extensions,
-    readable_format, readable_format_for_name, titled_for_export, writable_format,
+    DOC_EXTS, DOCX_EXTS, FORMATS, Format, FormatOption, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_DOCUMENT_EXTS, TEXT_EXTS, UNASSOCIATED_EXTS,
+    builtin_open_filters, export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats, library_open_filters,
+    open_extensions, open_exts, open_filters, opens_as_other, opens_with_importer, place_dialog_filters, place_exts, place_filters,
+    places_with_importer, plugin_formats, read_extensions, readable_format, readable_format_for_name, reads_as_dwg, titled_for_export,
+    writable_format,
 };
+pub(crate) use formats::{is_own_title, reads};
 
 #[cfg(test)]
 mod tests;
@@ -246,6 +247,9 @@ mod tests_svgimport;
 #[cfg(test)]
 mod tests_eps;
 
+// The CGM reader waits on craft-libs#5410 (the `cgm` feature).
+#[cfg(all(test, feature = "cgm"))]
+mod tests_cgm;
 #[cfg(test)]
 mod tests_dwgimport;
 #[cfg(test)]

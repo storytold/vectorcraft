@@ -10,7 +10,7 @@
 //!   [`fileio::psd_slices`]).
 //! - An SVG becomes one group of its art; so does a DXF drawing, read with the DXF options
 //!   (`dxf`, [`fileio::dxfimport`]), and an HP-GL plot file (`vectorcraft_cad::hpgl`).
-//! - An EMF, WMF or PICT picture becomes one group, clipped to its frame (`crop: "crop"`) or
+//! - An EMF, WMF, PICT or CGM picture becomes one group, clipped to its frame (`crop: "crop"`) or
 //!   bounded by its art (`crop: "bounding"`).
 //! - An EPS file (or a PostScript .ai) becomes one group, clipped to its bounding box or bounded by
 //!   its art: the document an EPS file of ours carries, else what its PostScript draws, else its
@@ -183,66 +183,112 @@ pub(crate) fn pt_per_px(ppi: Option<(f64, f64)>) -> (f64, f64) {
 
 /// [`load_sliced`] without the slices.
 fn load(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool) -> Result<Loaded> {
-    load_into(p, cmd, board, link_pdf, &mut vec![])
+    load_into(p, cmd, board, link_pdf, None, &mut vec![])
 }
 
 /// [`load_into`], with the slices of a PSD or PSB file that `importSlices` brings in.
-fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool) -> Result<(Loaded, Slices)> {
+fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: Option<&[u8]>) -> Result<(Loaded, Slices)> {
     let mut slices = vec![];
-    let l = load_into(p, cmd, board, link_pdf, &mut slices)?;
+    let l = load_into(p, cmd, board, link_pdf, given, &mut slices)?;
     Ok((l, slices))
+}
+
+/// The story of the text, RTF or Word file `name` holding `bytes`, with its format and warnings; a
+/// text file is decoded with the `text` options of `p` (errors of command `cmd`). `None` when the
+/// file is none of these.
+fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(text::Story, &'static Format, Vec<String>)>> {
+    // An Affinity file is recognised by its signature, whatever its name says.
+    if fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str()) && !vectorcraft_affinity::is_affinity(bytes) {
+        let text = text::import(bytes, text::TextOptions::parse(p, cmd)?, cmd)?;
+        return Ok(Some((text::Story::plain(text), &text::FORMAT, vec![])));
+    }
+    // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
+    if rtf::is_rtf(bytes) {
+        return Ok(Some((rtf::import(bytes, cmd)?, &rtf::FORMAT, vec![])));
+    }
+    // A Word document is recognized by its name or by its package's `word/document.xml`.
+    if docx::is_docx(name, bytes) {
+        return Ok(Some((docx::import(bytes, cmd)?, &docx::FORMAT, vec![])));
+    }
+    // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
+    // stream.
+    if doc::is_doc(name, bytes) {
+        let (story, warnings) = doc::import(bytes, cmd)?;
+        return Ok(Some((story, &doc::FORMAT, warnings)));
+    }
+    Ok(None)
+}
+
+/// Whether File › Open reads the file `name` holding `bytes` as a text, RTF or Word document: its
+/// extension is one of [`fileio::TEXT_DOCUMENT_EXTS`], and it does not start with a PDF header
+/// (`%PDF-`, a digit, `.`, and a digit) or an Affinity signature (such a file opens as that format,
+/// whatever its name says).
+pub fn opens_as_text(name: &str, bytes: &[u8]) -> bool {
+    let pdf = bytes.starts_with(b"%PDF-")
+        && bytes.get(5).is_some_and(u8::is_ascii_digit)
+        && bytes.get(6) == Some(&b'.')
+        && bytes.get(7).is_some_and(u8::is_ascii_digit);
+    fileio::TEXT_DOCUMENT_EXTS.contains(&fileio::extension(name).as_str()) && !pdf && !vectorcraft_affinity::is_affinity(bytes)
+}
+
+/// The size of the document File › Open makes of a text, RTF or Word file: a letter page.
+const TEXT_DOCUMENT: (f64, f64) = (612.0, 792.0);
+
+/// File › Open of the text, RTF or Word file `name` holding `bytes` (`document.open`, whose params
+/// `p` give a text file's `text` options): a new letter-size document whose first layer holds the
+/// file's text as area type, in a frame 36 pt inside the artboard, as File › Place sets it, with
+/// the file's format and warnings. `None` when the file's extension is not one of
+/// [`fileio::TEXT_DOCUMENT_EXTS`], when it starts with a PDF or Affinity signature
+/// ([`opens_as_text`]), or when its content is none of these files.
+pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Option<(Document, &'static Format, Vec<String>)>> {
+    const C: &str = "document.open";
+    if !opens_as_text(name, bytes) {
+        return Ok(None);
+    }
+    let Some((story, format, warnings)) = text_story(name, bytes, p, C)? else { return Ok(None) };
+    // The RTF reader places what it reads of a file cut short; File › Open refuses it as damaged.
+    if format.id == rtf::FORMAT.id && !rtf::is_complete(bytes) {
+        return Err(bad(C, format!("`{}` is damaged: it ends inside an RTF group", fileio::file_name(name))));
+    }
+    if story.plain_text().trim().is_empty() {
+        return Err(bad(C, format!("`{}` has no text to open", fileio::file_name(name))));
+    }
+    let mut d = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
+    let frame = text_frame(d.artboards.first().map(|a| a.rect));
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup))));
+    let node = transformed(node, Affine::translate(frame.origin().to_vec2()));
+    let layer = d.layers.first().map(|l| l.id);
+    d.insert(layer, usize::MAX, node)?;
+    d.title = fileio::file_name(name);
+    Ok(Some((d, format, warnings)))
 }
 
 /// The file `p` names, read into placeable art; a DXF drawing's Fit to Artboard fills `board`
 /// (unless the params name their own box). A PDF/.ai page or an EPS file read from a path is placed
 /// linked with Link when `link_pdf` (false for the queries, which read it embedded). A PSD or PSB
 /// file's slices go to `slices`. A file an importer plug-in places (the one `importer` names, or one
-/// no built-in format reads) is read by it ([`plugin_art`]).
-fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_out: &mut Slices) -> Result<Loaded> {
-    let src = fileio::importer::place_source(p, cmd)?;
+/// no built-in format reads) is read by it ([`plugin_art`]). `given`: the bytes of the file `p`'s
+/// `path` names, read already ([`PlaceJob::with_bytes`]).
+fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: Option<&[u8]>, slices_out: &mut Slices) -> Result<Loaded> {
+    let src = fileio::importer::place_source(p, cmd, given)?;
     let name = fileio::file_name(src.name);
     if let Some(plugin) = fileio::importer::named_for_place(src.name, p, cmd)? {
         return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
     }
-    // An Affinity file is recognised by its signature, whatever its name says.
-    if fileio::TEXT_EXTS.contains(&fileio::extension(src.name).as_str()) && !vectorcraft_affinity::is_affinity(&src.bytes) {
-        let text = text::import(&src.bytes, text::TextOptions::parse(p, cmd)?, cmd)?;
-        if text.trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        let art = Art::Text(text::Story::plain(text));
-        return Ok(Loaded { name, format: &text::FORMAT, art, natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
-    }
-    // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
-    if rtf::is_rtf(&src.bytes) {
-        let story = rtf::import(&src.bytes, cmd)?;
+    if let Some((story, format, warnings)) = text_story(src.name, &src.bytes, p, cmd)? {
         if story.plain_text().trim().is_empty() {
             return Err(bad(cmd, format!("`{name}` has no text to place")));
         }
-        return Ok(Loaded { name, format: &rtf::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
+        return Ok(Loaded { name, format, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
     }
-    // A Word document is recognized by its name or by its package's `word/document.xml`.
-    if docx::is_docx(src.name, &src.bytes) {
-        let story = docx::import(&src.bytes, cmd)?;
-        if story.plain_text().trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        return Ok(Loaded { name, format: &docx::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
+    let format = fileio::detect(src.name, &src.bytes);
+    if format.is_none_or(|f| !fileio::reads(f))
+        && let Some(plugin) = fileio::importer::for_place(src.name)
+    {
+        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
     }
-    // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
-    // stream.
-    if doc::is_doc(src.name, &src.bytes) {
-        let (story, warnings) = doc::import(&src.bytes, cmd)?;
-        if story.plain_text().trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        return Ok(Loaded { name, format: &doc::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
-    }
-    let Some(format) = fileio::detect(src.name, &src.bytes) else {
-        return match fileio::importer::for_place(src.name) {
-            Some(plugin) => plugin_art(name, src.name, &src.bytes, &plugin, p, cmd),
-            None => Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)"))),
-        };
+    let Some(format) = format else {
+        return Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")));
     };
     let page = match p.get("page") {
         None => 1,
@@ -357,7 +403,7 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
         let (natural, warnings) = (s.frame, s.warnings.clone());
         return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
-    let anchored = matches!(format.id, "dxf" | "dwg") && (opts.dxf.fit || !opts.dxf.center);
+    let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
     let (mut doc, warnings) = {
         // Of the open options, only a DXF or DWG drawing's apply (the colour mode stays the file's).
         let o = fileio::LoadOptions { dxf: opts.dxf, ..Default::default() };
@@ -373,14 +419,18 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
             ));
         }
         // Linked images show their files, found from its folder.
-        super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        if matches!(format.id, "dxf" | "dwg") {
+            l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
+            super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
+        }
         (l.doc, l.warnings)
     };
     doc.drop_edit_modes();
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
     let layers = std::mem::take(&mut doc.layers);
     let symbols = doc.symbol_boxes();
-    let (nodes, clip) = if matches!(format.id, "svg" | "svgz" | "dxf" | "dwg" | "hpgl") {
+    let (nodes, clip) = if matches!(format.id, "svg" | "svgz" | "dxf" | "hpgl") || fileio::reads_as_dwg(format.id) {
         // An SVG with `crop: "crop"` asked for is framed and clipped by its viewBox (its artboard),
         // as a PDF by its page: art drawn on a shared canvas keeps its place and scale (#788). By
         // default, as Illustrator places one, it is its art's bounds.
@@ -760,7 +810,12 @@ pub struct PlaceJob {
     /// The object Replace swaps as it was when Place started.
     replaced: Option<Node>,
     target: Option<Rect>,
+    /// The bytes of the file `path` names, read already ([`PlaceJob::with_bytes`]).
+    bytes: Option<GivenBytes>,
 }
+
+/// The bytes of a file read already, shared with whoever read them ([`PlaceJob::with_bytes`]).
+pub type GivenBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// A file [`PlaceJob::read`] read, which [`Session::place_read`] places.
 pub struct PlaceRead {
@@ -775,6 +830,14 @@ impl PlaceJob {
         str_param(&self.params, "path").or_else(|| str_param(&self.params, "name")).map(fileio::file_name).unwrap_or_else(|| "Untitled".into())
     }
 
+    /// The job placing `bytes` as the file its `path` names, which [`PlaceJob::read`] then does not
+    /// read again: the placed object's link and the journaled params keep the path. Without a
+    /// `path` the bytes are not used.
+    pub fn with_bytes(mut self, bytes: GivenBytes) -> Self {
+        self.bytes = Some(bytes);
+        self
+    }
+
     /// Read and decode the file, as `file.place` does, without the session. The pixels of a PNG,
     /// JPEG, GIF or WebP file are decoded here to check that they can be read (an error when they
     /// can't), a linked image's preview is made from that decode, and the decoded pixels are kept in
@@ -782,7 +845,7 @@ impl PlaceJob {
     /// ([`super::links::readable_and_kept`]).
     pub fn read(self) -> Result<PlaceRead> {
         crate::cancel::check()?;
-        let (mut loaded, slices) = load_sliced(&self.params, PLACE, self.target, true)?;
+        let (mut loaded, slices) = load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_deref().map(AsRef::as_ref))?;
         let linked = loaded.link.is_some() && bool_or(&self.params, "link", true);
         match &mut loaded.art {
             Art::Image(img, _) => {
@@ -941,12 +1004,12 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         (true, _) => return Err(bad(PLACE, "replace: select the one object to replace")),
     };
     let replaced = old.and_then(|id| st.doc.node(id)).cloned();
-    Ok(PlaceJob { doc: st.uid, params: s.prefs.with_pdf_font_choice(p), old, replaced, target: board_at(&st.doc, at) })
+    Ok(PlaceJob { doc: st.uid, params: s.prefs.with_pdf_font_choice(p), old, replaced, target: board_at(&st.doc, at), bytes: None })
 }
 
 /// Place the file `read` holds in the active document.
 fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
-    let PlaceRead { job: PlaceJob { params, old, target: read_for, .. }, mut loaded, slices: read_slices } = read;
+    let PlaceRead { job: PlaceJob { params, old, target: read_for, bytes, .. }, mut loaded, slices: read_slices } = read;
     let p = &params;
     let template = bool_or(p, "template", false);
     let at = at_param(p)?;
@@ -957,10 +1020,11 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         None => None,
     };
     // The artboard under `at` as it is now, as a replay of the journal finds it: a DXF drawing laid
-    // out on the artboard it was read for is read again when that artboard changed meanwhile.
+    // out on the artboard it was read for is read again when that artboard changed meanwhile, from
+    // the same bytes when the job was given them.
     let target = board_at(&st.doc, at);
     if loaded.board.is_some() && target != read_for {
-        loaded = load(p, PLACE, target, true)?;
+        loaded = load_into(p, PLACE, target, true, bytes.as_deref().map(AsRef::as_ref), &mut vec![])?;
     }
     // Type reflows rather than scales: its frame takes the size it is placed at.
     let is_text = matches!(loaded.art, Art::Text(_));
@@ -1347,7 +1411,7 @@ pub fn read_info(p: &Value) -> Result<Value> {
     check_switches(p, &["link"], "file.place.info")?;
     check_numbers(p, &["thumbnail"], "file.place.info")?;
     // A PDF/.ai page linked or not has the same size and art.
-    let (mut l, slices) = load_sliced(p, "file.place.info", None, false)?;
+    let (mut l, slices) = load_sliced(p, "file.place.info", None, false, None)?;
     let natural = l.natural;
     let mut out = json!({
         "name": l.name,

@@ -380,15 +380,22 @@ impl Live<'_> {
 
 impl PreferencesModel for Live<'_> {
     fn pages(&self) -> Vec<PageSpec<'_>> {
-        let pages = PREF_CATEGORIES.iter().map(|&cat| self.page(cat));
+        let mut pages: Vec<PageSpec<'_>> = PREF_CATEGORIES.iter().map(|&cat| self.page(cat)).collect();
+        // Language Packs after Hyphenation: a page of its own, which installs and removes at once (nothing waits for
+        // OK, and there is nothing to reset).
+        let packs = PageSpec::custom(crate::language_packs::PAGE, tl!(crate::language_packs::PAGE))
+            .resettable(false)
+            .keywords(tl!("spelling dictionary hyphenation language download install remove"));
+        let at = pages.iter().position(|p| p.id == "Hyphenation").map_or(pages.len(), |i| i + 1);
+        pages.insert(at, packs);
         // The agent settings, drawn whole by the framework's Agents page, on the desktop.
         #[cfg(not(target_arch = "wasm32"))]
-        let pages = pages.chain(self.app.agents.is_some().then(|| {
+        if self.app.agents.is_some() {
             use crate::agents::PAGE_TITLE;
             let keywords = "agents AI MCP ArtCraft Launcher control port folders";
-            PageSpec::custom(PAGE_TITLE, tl!(PAGE_TITLE)).keywords(keywords).resettable(false)
-        }));
-        pages.collect()
+            pages.push(PageSpec::custom(PAGE_TITLE, tl!(PAGE_TITLE)).keywords(keywords).resettable(false));
+        }
+        pages
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
@@ -464,7 +471,10 @@ impl PreferencesModel for Live<'_> {
         if page == crate::agents::PAGE_TITLE {
             return agents_page(self, ui);
         }
-        let _ = (ui, page);
+        if page == crate::language_packs::PAGE {
+            crate::language_packs::page(self.app, ui);
+        }
+        // Nothing of the draft changes: a pack installs or is removed at once.
         false
     }
 
@@ -524,6 +534,19 @@ impl PreferencesDraft for Live<'_> {
             let read = self.w.source.get::<Map<String, Value>>(AGENTS_KEY).unwrap_or_default();
             let given: Map<String, Value> =
                 agents.iter().filter(|(k, v)| *k != "allowAgentControl" && read.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            // Agents can't widen the folders they work in. Once automation drove the window, its agent settings are
+            // put back as they were read for as long as it stays open (a field may still hold injected text), and OK
+            // applies nothing. An OK automation sends is refused and leaves the draft as it is.
+            if !given.is_empty() && self.app.automation_is_acting() {
+                return Err(tl!("Agents can't change the agent settings: the person sets them in Preferences › AI Integrations.").into());
+            }
+            if !given.is_empty() && self.w.automated {
+                self.w.draft.set(AGENTS_KEY, &read);
+                return Err(tl!(
+                    "The agent settings were changed while automation used this window, so they were put back: only the person at the keyboard can change them. Close Preferences and open it again to change them."
+                )
+                .into());
+            }
             if !given.is_empty() {
                 self.app.run("prefs.agents", Value::Object(given))?;
             }

@@ -570,6 +570,7 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
                                 | "tga"
                                 | "psd"
                                 | "dxf"
+                                | "dwg"
                                 | "emf"
                                 | "wmf"
                                 | "hpgl"
@@ -785,7 +786,7 @@ fn is_openable(path: &str) -> bool {
     if ext.is_empty() {
         return false;
     }
-    open_extensions().iter().any(|e| *e == ext) || FORMATS.iter().any(|f| f.read && f.extensions.iter().any(|e| *e == ext))
+    open_extensions().iter().any(|e| *e == ext) || FORMATS.iter().any(|f| super::formats::reads(f) && f.extensions.iter().any(|e| *e == ext))
 }
 
 #[cfg(test)]

@@ -430,9 +430,40 @@ fn the_wells_show_a_gradient_and_none_as_the_tools_proxy_does() {
     }
 }
 
+/// With the Color or the Gradient panel open as a pop-out, each frame at rest runs one pass of the window: no frame
+/// runs a second pass that egui discards.
+#[test]
+fn an_open_color_or_gradient_pop_out_runs_one_pass_a_frame() {
+    for panel in ["color", "gradient"] {
+        let mut app = app();
+        app.run("window.panel", json!({"panel": panel})).unwrap();
+        let ctx = crate::testing::ui_context();
+        let mut time = 0.0;
+        let mut passes = |app: &mut VectorcraftApp| {
+            time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                focused: true,
+                ..Default::default()
+            };
+            let before = ctx.cumulative_pass_nr();
+            let _ = crate::testing::app_frame(app, &ctx, raw);
+            ctx.cumulative_pass_nr() - before
+        };
+        for _ in 0..4 {
+            passes(&mut app);
+        }
+        assert_eq!(app.ui.open_panel.as_deref(), Some(panel), "the {panel} pop-out is open");
+        let counted: Vec<u64> = (0..10).map(|_| passes(&mut app)).collect();
+        assert_eq!(counted, vec![1; 10], "the {panel} pop-out: one pass in each of 10 frames at rest");
+    }
+}
+
 #[test]
 fn the_color_panel_edits_the_selected_stroke_well_without_changing_fill() {
     use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
 
     let mut app = app();
     app.run("paint.setFill", json!({"color": "#224466"})).unwrap();
@@ -440,8 +471,8 @@ fn the_color_panel_edits_the_selected_stroke_well_without_changing_fill() {
     app.run("paint.toggleActive", json!({"fill": true})).unwrap();
     let mut panel = Panel::new(app, show);
     let (fill, stroke) = paints_hex(&panel.app());
-    let fill_well = panel.rect("Fill");
-    let stroke_well = panel.rect("Stroke");
+    let fill_well = panel.rect_role_with_value(Role::RADIO_BUTTON, &fill);
+    let stroke_well = panel.rect_role_with_value(Role::RADIO_BUTTON, &stroke);
     let stroke_hit = egui::pos2(stroke_well.center().x, (fill_well.bottom() + stroke_well.bottom()) / 2.0);
     assert!(stroke_well.contains(stroke_hit) && !fill_well.contains(stroke_hit), "click the exposed part of Stroke");
     panel.click_at(stroke_hit);
@@ -457,7 +488,9 @@ fn the_color_panel_edits_the_selected_stroke_well_without_changing_fill() {
     panel.click("None");
     assert_eq!(paints_hex(&panel.app()), ("#ffffff".into(), String::new()));
 
-    panel.click("Fill");
+    let fill_hit = egui::pos2(fill_well.center().x, (fill_well.top() + stroke_well.top()) / 2.0);
+    assert!(fill_well.contains(fill_hit) && !stroke_well.contains(fill_hit), "click the exposed part of Fill");
+    panel.click_at(fill_hit);
     assert!(panel.app().session.fill_active);
     panel.click("Black");
     assert_eq!(paints_hex(&panel.app()), ("#000000".into(), String::new()));

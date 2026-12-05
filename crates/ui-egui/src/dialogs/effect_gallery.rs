@@ -18,7 +18,7 @@ use craft::imaging::ui::filter_gallery::{
 };
 use craft::theme::variant::Tone;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Props as _, Sampler as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::layout_components::{Row, Stack};
@@ -39,7 +39,7 @@ use vectorcraft_geom::{Affine, Point};
 use super::effect;
 use super::effect_params::{EffectCx, effect_params};
 use super::form::json_of;
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
 use crate::file_asks::Owner;
@@ -343,6 +343,9 @@ pub(crate) struct EffectGalleryDialog {
     held: HeldAnswer<Value>,
     /// A Browse press waiting for the app's file dialog, with the layer it belongs to.
     asked: Option<LayerId>,
+    /// The canvas the gallery previews on (from [`preview_canvas`]): the modal layer leaves it undimmed, and the
+    /// wheel still moves its view.
+    canvas: Option<egui::Id>,
 }
 
 impl EffectGalleryDialog {
@@ -363,6 +366,7 @@ impl EffectGalleryDialog {
             preview_on: true,
             held: HeldAnswer::new(),
             asked: None,
+            canvas: preview_canvas(app),
         }
     }
 
@@ -423,7 +427,8 @@ impl StackDialog for EffectGalleryDialog {
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Value>> {
         let words = Env::of(ui).words::<CommonWords>();
-        let EffectGalleryDialog { open, catalog, index, session, selected, preview_on, held, asked, .. } = self;
+        let EffectGalleryDialog { open, catalog, index, session, selected, preview_on, held, asked, canvas, .. } = self;
+        let canvas = *canvas;
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
         // A refusal is cleared once the stack changes, so one still held is for the stack shown.
@@ -455,6 +460,9 @@ impl StackDialog for EffectGalleryDialog {
             pressed = None;
             if finish {
                 cx.request_close_as(CloseReason::Activated);
+            }
+            if let Some(canvas) = canvas {
+                cx.keep_view_open(canvas);
             }
             let Some(layer) = effects.get(current) else { return };
             let image = || color_image(&preview_rgba(&visible, PREVIEW_W, PREVIEW_H), PREVIEW_W, PREVIEW_H);

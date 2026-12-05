@@ -64,7 +64,7 @@ vectorcraft-cad = { workspace = true }
 vectorcraft-eps = { workspace = true }
 vectorcraft-format = { workspace = true }
 egui = { workspace = true, features = ["bytemuck", "default_fonts", "monochrome_emoji_fonts"] }
-# With egui's `bytemuck`: copies rendered rasters into egui images whole (`canvas::color_image`).
+# With egui's `bytemuck`: hands rendered rasters to egui images in their own buffers (`canvas::color_image_owned`).
 # `default_fonts`: egui 0.37 makes its bundled faces opt-in, and a dependency's dev-features do not
 # reach our tests; `theme::install_fonts` starts from `FontDefinitions::default()`, which is empty
 # without them (production would lay out tofu, and the no-interface-fonts tests would bind nothing).
@@ -74,6 +74,9 @@ craft-image-codecs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+# Unpacks the interface language catalogs, which build.rs stores Brotli-compressed (src/i18n.rs).
+# Pure Rust, builds for wasm32, and already in Cargo.lock through craft-i18n.
+brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
 
 # Floating panels open in OS windows of their own on the desktop; on the web they stay in the page.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -105,21 +108,28 @@ egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 egui_extras = { workspace = true }
 vectorcraft-apischema = { workspace = true }
 vectorcraft-testkit = { workspace = true }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 wat = { workspace = true }
+# Compresses bad catalogs for the i18n unpacking tests.
+brotli = { version = "9", default-features = false, features = ["std"] }
 
 [build-dependencies]
 serde_json = { workspace = true }
 toml = "1"
+# Compresses the interface language catalogs (src/i18n/*.tsv); already in Cargo.lock through craft-i18n.
+brotli = { version = "9", default-features = false, features = ["std"] }
 
 # The files of other crates that this crate's tests read, for CI's test selection.
 [package.metadata.craft]
 reads = [
     "crates/engine/src/cmd/addons/cutting/banner.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
+    "docs/control-protocol.md",
+    "docs/mcp.md",
     "packaging/macos/nightly-lib.sh",
     "packaging/macos/nightly_plist.py",
 ]

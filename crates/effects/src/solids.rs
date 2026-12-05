@@ -689,7 +689,12 @@ fn masked(id: NodeId, surfaces: Vec<(&[Scope], Arc<Node>)>) -> Vec<Arc<Node>> {
 
 /// Does any of `shapes` sit in a scope with an opacity mask or a blending mode other than Normal?
 pub(crate) fn has_masks(shapes: &[Profile]) -> bool {
-    shapes.iter().any(|s| s.scopes.iter().any(composites))
+    profiles_have_masks(shapes.iter())
+}
+
+/// Does any profile sit in a scope with an opacity mask or a blending mode other than Normal?
+pub(crate) fn profiles_have_masks<'a>(mut shapes: impl Iterator<Item = &'a Profile>) -> bool {
+    shapes.any(|s| s.scopes.iter().any(composites))
 }
 
 /// One shape a solid is built from: its outline and fill rule, the fills and strokes that paint
@@ -721,7 +726,7 @@ const MAX_MEMBERS: usize = 4096;
 
 /// The most triangles the meshes of one 3D effect hold together (about 290 MB of corners and
 /// normals): past it the object is too complex to export.
-const MAX_MESH_TRIANGLES: usize = 2_000_000;
+pub(crate) const MAX_MESH_TRIANGLES: usize = 2_000_000;
 
 /// The most facets of solid colors under colored lights that one 3D effect draws as faces of their
 /// own, to go in one order with other solids' faces. Each such face is about 16 nodes, a composite
@@ -1011,6 +1016,12 @@ type Part<'a> = (&'a AppearanceItem, f32, PathData, FillRule, &'a [Scope], usize
 fn solid_items(shape: &Profile) -> impl Iterator<Item = &AppearanceItem> {
     let top_fill = shape.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
     shape.items.iter().enumerate().filter(move |(k, i)| Some(*k) == top_fill || matches!(i, AppearanceItem::Stroke(_))).map(|(_, i)| i)
+}
+
+/// The fills and strokes 3D effect `id` draws for `shapes`: every one for Rotate, which draws a
+/// plane for each ([`meshes_for`]), and [`solid_items`] for the other effects.
+fn drawn_items<'a>(id: &str, shapes: &'a [Profile]) -> Box<dyn Iterator<Item = &'a AppearanceItem> + 'a> {
+    if is_plane(id) { Box::new(shapes.iter().flat_map(|s| s.items.iter())) } else { Box::new(shapes.iter().flat_map(solid_items)) }
 }
 
 /// The parts Extrude & Bevel and Inflate build solids from: each shape's top fill and its strokes,
@@ -2086,7 +2097,7 @@ fn art_for(
     {
         let image = if rendered::reshapes_paths_only(later) {
             Err(rendered::PATHS_ONLY.into())
-        } else if mapped_graphics(&p).is_empty() && rendered::takes(shapes.iter().flat_map(solid_items), has_masks(shapes)) {
+        } else if mapped_graphics(&p).is_empty() && rendered::takes(drawn_items(&fx.id, shapes), has_masks(shapes)) {
             meshes_for(fx, shapes, &mut 0, MAX_MESH_TRIANGLES).and_then(|meshes| {
                 let lighting = rendered::lighting(&fx.id, &p);
                 let lighting = match cast_shadow_with(&fx.id, &p, shapes, rendered::plane_settings(&p, &lighting))? {

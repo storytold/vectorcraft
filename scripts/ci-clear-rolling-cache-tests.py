@@ -18,7 +18,7 @@ _spec = importlib.util.spec_from_file_location("clear", Path(__file__).with_name
 clear = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(clear)
 
-WARM = "gate / cache warm (ubuntu-24.04)"
+WARM = "gate / build (ubuntu-24.04)"
 ME = [{"name": "cold cache clear", "status": "in_progress"}]
 
 
@@ -166,8 +166,10 @@ class Workflow(unittest.TestCase):
 
 class Jobs(unittest.TestCase):
     def test_only_the_warm_leg_counts(self):
-        jobs = [{"name": "gate / test 1/5 (ubuntu-24.04)"}, {"name": "gate / build (${{ matrix.os }})"}, {"name": WARM}]
-        self.assertEqual(clear.warm_job(jobs), jobs[2])
+        jobs = [{"name": "gate / test 1/5 (ubuntu-24.04)"}, {"name": "gate / build (${{ matrix.os }})"},
+                {"name": "gate / cache warm (ubuntu-24.04)"}, {"name": WARM}]
+        self.assertEqual(clear.warm_job(jobs), jobs[3])
+        self.assertIsNone(clear.warm_job(jobs[:3]))
 
     def test_a_rerun_of_failed_jobs_skips_a_leg_that_succeeded(self):
         grace = clear.RERUN_GRACE_SECONDS

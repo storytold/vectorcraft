@@ -122,8 +122,8 @@ fn thumb_image(doc: &Arc<Document>, obj: &Node, own_mask: bool, px: u32, bg: Opt
     } else {
         obj
     };
-    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail_with(doc, n, px.max(8), bg, &super::layers::thumb_options()))?;
-    Some(crate::canvas::color_image(&img))
+    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail_words_with(doc, n, px.max(8), bg, &super::layers::thumb_options()))?;
+    Some(crate::canvas::color_image_owned(img))
 }
 
 impl ThumbSource<MaskKey> for MaskThumbs<'_> {
@@ -744,6 +744,41 @@ mod tests {
         assert_eq!(opacity_of(&panel, &b), 0.01, "Undo drops the unfinished value: 1%, not 20+1");
     }
 
+    /// A canceled undo group drops an unfinished Opacity expression, though the object it takes away and the object
+    /// made and selected after it have the same id and opacity.
+    #[test]
+    fn unfinished_opacity_is_dropped_by_a_canceled_undo_group() {
+        let mut app = new_app();
+        run_cmd(&mut app, "edit.undoGroup.begin", json!({}));
+        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
+        let mut panel = Panel::new(app, show);
+        unfinished_opacity(&mut panel);
+        run_cmd(&mut panel.app(), "edit.undoGroup.end", json!({"cancel": true}));
+        let b = run_cmd(&mut panel.app(), "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        assert_eq!(b, a, "the new rectangle has the canceled group's rectangle's id");
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b]}));
+        finish_opacity(&mut panel);
+        assert_eq!(opacity_of(&panel, &b), 0.01, "the canceled group drops the unfinished value: 1%, not 20+1");
+    }
+
+    /// Discard Empty Type drops an unfinished Opacity expression when it takes back the step that made the empty
+    /// text, though the object made and selected after it has the same id and opacity.
+    #[test]
+    fn unfinished_opacity_is_dropped_by_discard_empty_type() {
+        let mut app = new_app();
+        let a = run_cmd(&mut app, "text.create", json!({"x": 10, "y": 40, "text": ""}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
+        let mut panel = Panel::new(app, show);
+        unfinished_opacity(&mut panel);
+        run_cmd(&mut panel.app(), "text.discardEmpty", json!({"id": a}));
+        let b = run_cmd(&mut panel.app(), "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        assert_eq!(b, a, "the new rectangle has the discarded text's id");
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b]}));
+        finish_opacity(&mut panel);
+        assert_eq!(opacity_of(&panel, &b), 0.01, "Discard Empty Type drops the unfinished value: 1%, not 20+1");
+    }
+
     /// The same objects selected in another order keep an unfinished Opacity expression.
     #[test]
     fn unfinished_opacity_stays_when_the_same_objects_are_selected_in_another_order() {
@@ -877,6 +912,25 @@ mod tests {
         let undone = undone.expect("the object after Undo");
         assert_eq!((info.opacity, undone.opacity), (Some(100.0), 1.0));
         assert!(Arc::ptr_eq(&undone, &held(&app, n.id)), "the node Undo put back");
+    }
+
+    /// The object and mask thumbnails, on a background or none, hold the pixels they were rendered into.
+    #[test]
+    fn object_and_mask_thumbnails_are_handed_to_their_images_without_a_copy() {
+        let mut app = new_app();
+        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].clone();
+        let b = run_cmd(&mut app, "shape.ellipse", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [a, b]}));
+        run_cmd(&mut app, "transparency.makeOpacityMask", json!({}));
+        let n = state(&mut app).1.expect("the masked object");
+        let doc = app.session.active().unwrap().doc.clone();
+        for own_mask in [false, true] {
+            for bg in [None, Some([255; 4])] {
+                crate::canvas::clear_handed_over();
+                let image = thumb_image(&doc, &n, own_mask, 44, bg).expect("the thumbnail draws");
+                crate::canvas::assert_handed_over(&image, &format!("mask {own_mask}, background {bg:?}"));
+            }
+        }
     }
 
     #[test]
