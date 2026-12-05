@@ -19885,6 +19885,7 @@ Converter and in its panel (`window.panel {panel: "unitConverter"}`). Neither co
 `addon.units.convert {value, unit?}` accepts a number, or text with a unit suffix and
 `+ - * /` arithmetic, where `x`, `X` and `×` multiply as `*` does (`"10mm"`, `"1in/2"`, `"2p6"`, `"1080/2 px"`,
 `"3cm*50%"`, `"2x3 mm"`, `"13q"`). The command reads an unambiguous decimal comma as a point (`"0,5 mm"`).
+Digits may be any Unicode 16 decimal digits, one set per number (`"१२ mm"`, `"૪૫*૨"`); `"1२"` is refused.
 It refuses numbers that look like grouped integers, whether alone (`"1,000 mm"`) or in arithmetic (`"1,500+2"`).
 Text may contain at most 1024 bytes and 128 `+ - * /` signs (each multiplication sign counts).
 A number without a suffix is in `unit` (a unit's name, suffix or key: `points`, `picas`, `inches`, `millimeters`,
