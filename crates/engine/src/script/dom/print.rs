@@ -21,6 +21,7 @@
 //! - `print` with `jobOptions.file` writes a file, a `File` the script may write
 //!   ([`super::super::files`]), and `printerName` does not apply. PostScript is written when the
 //!   name ends with `.ps` or `postScriptOptions.postScriptLevel` is set, a print-ready PDF otherwise.
+//!   The PostScript is level 2 when `postScriptLevel` is not assigned, the default it reads as.
 //! - `print` without a file prepares a job for the printer `printerName` names, or for the
 //!   system's default printer when it is empty or not assigned ([`super::super::printing`]): a
 //!   print-ready PDF composed when `print` is called, which the run keeps until it ends. A name
@@ -36,6 +37,7 @@
 //! - A property the help pages list that is not mapped accepts the default its help page gives
 //!   and throws an error that says it is not available yet at any other value.
 //! - `fitToPage` set to true wins over the scale factors and the tiling mode.
+//!   With no scale or tiling assigned, false clears a base fit mode and preserves other base scaling modes.
 //! - With `printAllArtboards` set to false, `artboardRange` picks the artboards; without a range
 //!   every artboard prints. With `printAllArtboards` not assigned, an assigned `artboardRange`
 //!   replaces the range of the settings `print` starts from, which prints when those settings
@@ -46,6 +48,9 @@
 //!   with another extension.
 //! - With one of `horizontalScale` and `verticalScale` assigned, the other keeps its value in the
 //!   settings `print` starts from.
+//! - `bitmapResolution` is `file.print`'s `advanced.bitmapResolution`: 0 prints at the document's
+//!   raster effects resolution, and 1 to 9600 ppi at that resolution; `print` throws, before
+//!   anything is written, for a value between 0 and 1.
 //! - `print` throws, before anything is written, when an assigned `artboardRange` names an artboard
 //!   the document does not have, also with `printAllArtboards` true; when `printPreset` or
 //!   `flattenerPreset` is not the name of a preset (any case); when `colorManagementOptions.name` is
@@ -54,6 +59,7 @@
 //!   `width` or `height` is assigned above 0. An assigned name that is empty or only spaces,
 //!   or that holds `/`, `\` or a control character (also at either end), throws too. Each checked
 //!   name goes to `file.print` without the spaces around it. `PPDName` takes only the empty string.
+//!   Paper `width` and `height` take 0 (not assigned) or 72 to 14,400 pt.
 //! - A run makes at most [`MAX_OPTION_OBJECTS`] option objects.
 //! - `app.printerList` lists the printers the frontend listed for the run as `Printer` objects,
 //!   whose `name` is read-only and whose `printerInfo` is not available yet. It throws with no
@@ -150,8 +156,8 @@ const PDF_OVERPRINT: &[&str] = &["DISCARDPDFOVERPRINT", "PRESERVEPDFOVERPRINT"];
 const POSTSCRIPT_IMAGE_COMPRESSION: &[&str] = &["IMAGECOMPRESSIONNONE", "JPEG", "RLE"];
 const POSTSCRIPT_LEVEL: &[&str] = &["PSLEVEL1", "PSLEVEL2", "PSLEVEL3"];
 
-/// The enumerations these members use, as `dom`'s are made. `PDFOverprint` comes from
-/// [`super::save_open::ENUMS`].
+/// The enumerations these members use, as `dom`'s are made. `PDFOverprint` and `PageMarksTypes`
+/// come from [`super::save_open::ENUMS`].
 pub(super) const ENUMS: &[(&str, &[&str])] = &[
     ("PrintColorProfile", PRINT_COLOR_PROFILE),
     ("PrintColorIntent", PRINT_COLOR_INTENT),
@@ -163,7 +169,6 @@ pub(super) const ENUMS: &[(&str, &[&str])] = &[
     ("PrintingBounds", PRINTING_BOUNDS),
     ("PrintFontDownloadMode", PRINT_FONT_DOWNLOAD_MODE),
     ("FontSubstitutionPolicy", FONT_SUBSTITUTION_POLICY),
-    ("PageMarksTypes", PAGE_MARKS_TYPES),
     ("PostScriptImageCompressionType", POSTSCRIPT_IMAGE_COMPRESSION),
     ("PrinterPostScriptLevelEnum", POSTSCRIPT_LEVEL),
 ];
@@ -176,6 +181,8 @@ enum Kind {
     Number(f64, f64),
     /// A whole number from the first to the second.
     Whole(u64, u64),
+    /// A paper side in points: 0 (not assigned) or a custom size from 72 to 14,400.
+    PaperSize,
     Text,
     /// A value of the enumeration (its name and members); only the members in the last list are
     /// available.
@@ -209,7 +216,7 @@ impl Start {
 
     fn matches(self, kind: Kind, d: &Data) -> bool {
         match (self, d) {
-            (Start::Num(a), Data::Number(b)) => (a - b).abs() < 1e-9,
+            (Start::Num(a), Data::Number(b)) => a == *b,
             (Start::None, _) => false,
             _ => self.value(kind) == *d,
         }
@@ -264,7 +271,7 @@ const JOB: Class = Class {
     name: "PrintJobOptions",
     fields: &[
         f("artboardRange", Kind::Text, Start::Text("1-")),
-        kept("bitmapResolution", Kind::Number(0.0, f64::MAX), Start::Num(0.0)),
+        f("bitmapResolution", Kind::Number(0.0, vectorcraft_pdf::MAX_BITMAP_RESOLUTION), Start::Num(0.0)),
         f("collate", Kind::Bool, Start::Bool(false)),
         f("copies", Kind::Whole(1, 999), Start::Num(1.0)),
         f(
@@ -355,13 +362,17 @@ const MARKS: Class = Class {
 const PAPER: Class = Class {
     name: "PrintPaperOptions",
     fields: &[
-        f("height", Kind::Number(0.0, 14_400.0), Start::Num(0.0)),
+        f("height", Kind::PaperSize, Start::Num(0.0)),
         f("name", Kind::Text, Start::None),
         kept("offset", Kind::Number(0.0, 14_400.0), Start::Num(0.0)),
         f("transverse", Kind::Bool, Start::Bool(false)),
-        f("width", Kind::Number(0.0, 14_400.0), Start::Num(0.0)),
+        f("width", Kind::PaperSize, Start::Num(0.0)),
     ],
 };
+
+/// The custom paper sizes `file.print` takes, in points.
+const MIN_PAPER: f64 = 72.0;
+const MAX_PAPER: f64 = 14_400.0;
 
 const POSTSCRIPT: Class = Class {
     name: "PrintPostScriptOptions",
@@ -436,6 +447,14 @@ fn checked(h: &Host, class: &Class, field: &Field, d: &Data) -> std::result::Res
             Data::Number(n) if n.is_finite() => {
                 if !(lo..=hi).contains(n) {
                     return Err(HostError::Range(format!("{what} must be from {lo} to {hi}")));
+                }
+            }
+            _ => return Err(HostError::Type(format!("{what} must be a finite number"))),
+        },
+        Kind::PaperSize => match d {
+            Data::Number(n) if n.is_finite() => {
+                if *n != 0.0 && !(MIN_PAPER..=MAX_PAPER).contains(n) {
+                    return Err(HostError::Range(format!("{what} must be 0 or from {MIN_PAPER} to {MAX_PAPER}")));
                 }
             }
             _ => return Err(HostError::Type(format!("{what} must be a finite number"))),
@@ -529,6 +548,7 @@ fn property(link: &Link, class: usize, field: usize) -> HostMember {
 /// What a `PrintOptions` asks `file.print` for.
 #[derive(Default)]
 struct Job {
+    clear_fit: bool,
     preset: Option<String>,
     file: Option<Data>,
     /// The assigned `printerName`.
@@ -545,10 +565,12 @@ struct Job {
     paper_size: bool,
     /// `colorProfileMode` is `SOURCEPROFILE`: the colors print as they are, whatever `name` says.
     source: bool,
-    /// `colorProfileMode` is assigned `CUSTOMPROFILE`: `name` must name the profile.
+    /// `colorProfileMode` is assigned `CUSTOMPROFILE`: `name` or the base settings must name the profile.
     custom: bool,
     /// `printArea` is assigned: the artboards print even when the base settings ignore them.
     print_area: bool,
+    /// `position` is assigned: an untiled job does not use the saved Print Tiling origin.
+    position: bool,
     /// The groups of `settings`: the top level and each nested object by its key.
     top: Map<String, Value>,
     groups: Vec<(&'static str, Map<String, Value>)>,
@@ -675,6 +697,9 @@ fn map_job(h: &Host, slot: usize, job: &mut Job) {
             "printAsBitmap" => {
                 job.group("advanced").insert("printAsBitmap".into(), json!(flag(v)));
             }
+            "bitmapResolution" => {
+                job.group("advanced").insert("bitmapResolution".into(), json!(number_of(v)));
+            }
             "file" => job.file = Some(v.clone()),
             "artboardRange" => {
                 job.range = Some(string_of(v)).filter(|r| !r.trim().is_empty());
@@ -682,6 +707,9 @@ fn map_job(h: &Host, slot: usize, job: &mut Job) {
                 // settings still decide whether a range prints.
                 if let Some(range) = job.range.as_ref().filter(|_| value("printAllArtboards").is_none()) {
                     s.insert("range".into(), json!(range));
+                }
+                if job.range.is_none() && value("printAllArtboards").is_none() {
+                    s.insert("artboards".into(), json!("all"));
                 }
             }
             "printArea" => job.print_area = true,
@@ -756,11 +784,12 @@ fn map_coordinate(h: &Host, slot: usize, job: &mut Job) -> std::result::Result<(
         Some(t)
     } else if scaled {
         Some("custom")
-    } else if fit.is_some() || tiling.is_some() {
+    } else if tiling.is_some() {
         Some("none")
     } else {
         None
     };
+    job.clear_fit = fit == Some(false) && scaling.is_none();
     if let Some(scaling) = scaling {
         job.top.insert("scaling".into(), json!(scaling));
     }
@@ -809,6 +838,7 @@ fn map_coordinate(h: &Host, slot: usize, job: &mut Job) -> std::result::Result<(
                     _ => "center",
                 };
                 job.group("placement").insert("origin".into(), json!(origin));
+                job.position = true;
             }
             _ => {}
         }
@@ -874,6 +904,10 @@ fn map_postscript(h: &Host, slot: usize, job: &mut Job) {
     }
 }
 
+pub(crate) fn postscript_name(path: &str, windows: bool) -> bool {
+    super::save_open::filename_for_suffix(path, windows).to_lowercase().ends_with(".ps")
+}
+
 /// `document.print(options?)`: `file.print` of the document to the file `jobOptions.file` names,
 /// with the assigned options over the document's print settings, or without a file the job for a
 /// printer ([`prepare`]).
@@ -890,11 +924,15 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
     let Some(file) = job.file.take() else { return prepare(h, doc, job) };
     check_names(h, doc, &mut job)?;
     let path = file_path(&file, "print")?;
+    // The format follows the name `jobOptions.file` gives, not the real path a link leads to.
+    let postscript = job.level.is_some() || postscript_name(path, cfg!(windows));
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     let mut p = print_params(&mut job);
-    // The format follows the name `jobOptions.file` gives, not the real path a link leads to.
-    let postscript = job.level.is_some() || crate::cmd::fileio::extension(path) == "ps";
     p.insert("format".into(), json!(if postscript { "postscript" } else { "pdf" }));
+    // PostScript prints at the level the options read as: an unassigned `postScriptLevel` is `PSLEVEL2`.
+    if postscript {
+        p.insert("level".into(), json!(job.level.unwrap_or(2)));
+    }
     p.insert("path".into(), json!(plain(real)?));
     let printed = exactly(h, || on_doc(h, doc.uid, false, |h| unfenced(h, PRINT, || command(h, PRINT, &Value::Object(p)))))?;
     // What the job lost or how its options apply: one Script Console line each.
@@ -995,22 +1033,39 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
 /// each assigned name against the list it must come from, and puts the checked names into the
 /// job: a print or flattener preset by its name (any case), an RGB or CMYK color profile by its
 /// name (any case) and a paper by its id or label. An empty name, or one with a path separator or
-/// a control character, throws, and so does `CUSTOMPROFILE` with no profile `name`.
+/// a control character, throws, and so does `CUSTOMPROFILE` with no profile `name` and no profile in the base settings.
 fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), HostError> {
-    let (count, saved_ignore) = with_doc(h, doc, |_, st| {
+    let (count, saved_ignore, saved_fit, saved_tiled, mut base_profile) = with_doc(h, doc, |_, st| {
         let mode = st.doc.print_setup.as_ref().and_then(|v| v.get("artboards")).and_then(Value::as_str);
-        (st.doc.artboards.len(), mode == Some("ignore"))
+        let scaling = st.doc.print_setup.as_ref().and_then(|v| v.get("scaling")).and_then(Value::as_str);
+        let profile = st.doc.print_setup.as_ref().and_then(|v| v.get("color")).and_then(|v| v.get("profile")).and_then(Value::as_str);
+        let tiled = matches!(scaling, Some("tileFull" | "tileImageable"));
+        (st.doc.artboards.len(), mode == Some("ignore"), scaling == Some("fit"), tiled, profile.unwrap_or("").to_string())
     });
     if let Some(range) = &job.range {
         vectorcraft_doc::range::parse_range(range, count).map_err(|e| HostError::Range(format!("PrintJobOptions.artboardRange: {e}")))?;
     }
     let s = h.session.borrow();
     let mut base_ignore = saved_ignore;
+    let mut base_fit = saved_fit;
+    let mut base_tiled = saved_tiled;
     if let Some(name) = job.preset.take() {
         let n = plain_name("PrintOptions.printPreset", "print preset", &name)?;
         let preset = s.print_preset_settings(n).ok_or_else(|| no_such("PrintOptions.printPreset", "print preset", &name))?;
         base_ignore = matches!(preset.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
+        base_fit = matches!(preset.scaling, vectorcraft_pdf::PrintScaling::Fit);
+        base_tiled = preset.scaling.tiles();
+        base_profile.clone_from(&preset.color.profile);
         job.preset = Some(n.to_string());
+    }
+    if job.clear_fit && base_fit {
+        job.top.insert("scaling".into(), json!("none"));
+    }
+    // A placed Print Tiling origin replaces the placement, so an assigned `position` clears it
+    // for this job when the job does not tile; the saved settings keep it.
+    let tiled = job.top.get("scaling").and_then(Value::as_str).map_or(base_tiled, |s| matches!(s, "tileFull" | "tileImageable"));
+    if job.position && !tiled {
+        job.group("tileOrigin").insert("placed".into(), json!(false));
     }
     // An assigned `printArea` prints by artboard when the base settings ignore the artboards: the
     // assigned `artboardRange` when there is one, otherwise every artboard.
@@ -1025,9 +1080,6 @@ fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), Hos
         }
         job.group("advanced").insert("flattenerPreset".into(), json!(n));
     }
-    if job.custom && job.profile.is_none() {
-        return Err(HostError::Error("PrintColorManagementOptions.name must name a color profile for CUSTOMPROFILE".into()));
-    }
     if let Some(name) = job.profile.take() {
         let what = "PrintColorManagementOptions.name";
         let n = plain_name(what, "color profile", &name)?;
@@ -1039,6 +1091,8 @@ fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), Hos
         if !job.source {
             job.group("color").insert("profile".into(), json!(profile.name));
         }
+    } else if job.custom && base_profile.trim().is_empty() {
+        return Err(HostError::Error("PrintColorManagementOptions.name must name a color profile for CUSTOMPROFILE".into()));
     }
     if let Some(name) = job.paper.take() {
         let n = plain_name("PrintPaperOptions.name", "paper", &name)?;
@@ -1155,10 +1209,16 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
 fn field_info(field: &Field) -> MemberInfo {
     match field.kind {
         Kind::Bool => typed("boolean"),
-        // A field with no upper limit, such as `bitmapResolution`, reports no maximum.
+        // A field with no upper limit reports no maximum.
         Kind::Number(min, max) => MemberInfo { min: Some(min), max: (max < f64::MAX).then_some(max), ..typed("number") },
         #[allow(clippy::cast_precision_loss)]
         Kind::Whole(min, max) => MemberInfo { min: Some(min as f64), max: Some(max as f64), ..typed("number") },
+        Kind::PaperSize => MemberInfo {
+            min: Some(0.0),
+            max: Some(MAX_PAPER),
+            description: Some(format!("0 (not assigned) or a custom size from {MIN_PAPER} to {MAX_PAPER} pt")),
+            ..typed("number")
+        },
         Kind::Text => typed("string"),
         Kind::Choice(name, _, _) | Kind::Child(name) => typed(name),
         Kind::File => typed("File"),

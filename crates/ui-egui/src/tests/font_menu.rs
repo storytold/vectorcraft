@@ -30,9 +30,9 @@ fn recent_fonts_follow_committed_choices_and_the_count_preference() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({})).unwrap();
     let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Recent fonts", "font": "Inter"})).unwrap()["id"].clone();
-    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     assert!(app.recent_fonts().is_empty());
-    apply_preview(&mut app, owner(), Preview::Ended);
+    apply_preview(&mut app, owner(), Preview::Ended, None);
     assert!(app.recent_fonts().is_empty());
     apply_family(&mut app, set("Inter", "Source Serif 4"), None);
     app.run("text.setStyle", json!({"font": "Inter"})).unwrap();
@@ -161,22 +161,40 @@ fn preview_changes_the_text_live_and_only_a_choice_is_a_step() {
     let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
     assert_eq!(sample_text(&app).as_deref(), Some("Gagaku"));
     let before = steps(&app);
-    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     assert_eq!(font_of(&app, id), "Source Serif 4", "previewed on the text");
     assert_eq!(
         crate::panels::character::values(&mut app).family.as_deref(),
         Some("Inter"),
         "the picker must still be able to commit the previewed row"
     );
-    apply_preview(&mut app, owner(), Preview::Shows("Source Sans 3".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Sans 3".into()), None);
     assert_eq!(font_of(&app, id), "Source Sans 3");
-    apply_preview(&mut app, owner(), Preview::Ended);
+    apply_preview(&mut app, owner(), Preview::Ended, None);
     assert_eq!((font_of(&app, id), steps(&app)), ("Inter".to_string(), before), "the preview leaves nothing behind");
-    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     apply_family(&mut app, set("Inter", "Source Serif 4"), None);
     assert_eq!((font_of(&app, id), steps(&app)), ("Source Serif 4".to_string(), before + 1), "one step");
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(font_of(&app, id), "Inter");
+}
+
+/// #10798: a style row under the pointer previews the type in that style; the family row after it previews the family
+/// in its own style, and the end of the preview puts the type back.
+#[test]
+fn a_style_row_previews_its_style_on_the_text() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    let styles = FontDb::global().styles("Inter");
+    let style = styles.iter().find(|s| *s != "Regular").unwrap_or_else(|| panic!("Inter has a style besides Regular: {styles:?}"));
+    apply_preview(&mut app, owner(), Preview::Shows("Inter".into()), Some(style));
+    let s = first_style(&app, id);
+    assert_eq!((s.font_family.as_str(), s.font_style.as_str()), ("Inter", style.as_str()), "the hovered style shows on the text");
+    apply_preview(&mut app, owner(), Preview::Shows("Inter".into()), None);
+    assert_eq!(first_style(&app, id).font_style, "Regular", "the family row shows the type's own style");
+    apply_preview(&mut app, owner(), Preview::Shows("Inter".into()), Some(style));
+    apply_preview(&mut app, owner(), Preview::Ended, None);
+    assert_eq!(first_style(&app, id).font_style, "Regular", "the preview leaves nothing behind");
 }
 
 /// A preview whose picker isn't shown any more (the text was deselected, the panel closed) is undone.
@@ -187,7 +205,7 @@ fn a_preview_left_open_by_a_menu_that_is_gone_is_undone() {
     let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Gagaku", "font": "Inter"})).unwrap()["id"].as_u64().unwrap();
     app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
     let steps = app.session.active().unwrap().history.undo.len();
-    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     assert!(app.session.in_interaction());
     let previewer = app.font_preview_owner.expect("the app records who previews");
     end_previews(&mut app, &[previewer]);

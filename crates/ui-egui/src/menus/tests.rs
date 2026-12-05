@@ -1231,6 +1231,30 @@ fn app_with_a_rectangle() -> VectorcraftApp {
     app
 }
 
+#[test]
+fn graph_menu_requires_a_live_graph_and_explicit_ids_still_work() {
+    let mut app = app_with_a_rectangle();
+    let rectangle = app.session.active().unwrap().selection.objects[0];
+    let commands = ["graph.setData", "graph.setType", "graph.column", "graph.marker"];
+    assert!(commands.iter().all(|id| !enabled(&app, id)));
+    assert!(enabled(&app, "graph.design"));
+
+    let graph = app.run("graph.create", json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 120})).unwrap();
+    let graph = vectorcraft_doc::NodeId(graph["id"].as_u64().unwrap());
+    let state = app.session.active().unwrap();
+    let member = state.doc.node(graph).unwrap().children().unwrap()[0].id;
+    assert!(commands.iter().all(|id| enabled(&app, id)));
+    app.run("select.set", json!({"ids": [member.0]})).unwrap();
+    assert!(commands.iter().all(|id| enabled(&app, id)));
+    app.run("select.none", json!({})).unwrap();
+    assert!(commands.iter().all(|id| !enabled(&app, id)));
+
+    app.run("select.set", json!({"ids": [rectangle.0]})).unwrap();
+    let data = app.session.execute("graph.setData", &json!({"id": graph.0})).unwrap();
+    assert!(data["csv"].is_string());
+    assert_eq!(app.session.active().unwrap().selection.objects, [rectangle]);
+}
+
 /// The in-window Edit menu draws Undo and Redo with the step's name, as the History panel lists it.
 #[test]
 fn the_edit_menu_draws_undo_and_redo_with_the_step_name() {

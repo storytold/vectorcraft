@@ -895,6 +895,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Object"], "Perspective"),
     (&["Object"], "Live Paint"),
     (&["Object"], "Image Trace"),
+    (&["Object"], "Concept to Vector…"),
     (&["Object"], "Text Wrap"),
     (&["Object"], "Clipping Mask"),
     (&["Object"], "Compound Path"),
