@@ -168,11 +168,15 @@ pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
     app.saves.checks.keys().any(|uid| !held(app, *uid))
 }
 
-/// Whether document `uid`'s save has to wait: writing it activates its document, which would
-/// put it under an open dialog or file picker of another document, or cancel a drag in progress
-/// in the active one.
+/// Whether document `uid`'s save has to wait: the document shows a dialog's preview or a drag not
+/// yet committed, which the save would write (typing in progress is saved, as by any Save), or
+/// writing it activates its document, which would put it under an open dialog or file picker of
+/// another document, or cancel a drag in progress in the active one.
 #[cfg(not(target_arch = "wasm32"))]
 fn held(app: &VectorcraftApp, uid: u64) -> bool {
+    if app.session.documents().iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label != "Typing")) {
+        return true;
+    }
     let active = app.session.active();
     active.map(|d| d.uid) != Some(uid)
         && (app.any_dialog_open() || app.file_dialog_open() || active.is_some_and(|d| d.interaction.is_some()) || app.canvas.grab.is_some())
@@ -224,6 +228,14 @@ fn finish(app: &mut VectorcraftApp, uid: u64, retargets: bool, out: &Result<Valu
         _ => flow.failed(&uid),
     }
     if !matches!(out, Ok(v) if v.get("pending").is_some()) {
+        // A comparison still pending belongs to the save this one ends (a save with an explicit path
+        // ran meanwhile): it is dropped and its flow freed, since its answer would ask about the file
+        // with no save left to apply the answer.
+        if app.saves.checks.remove(&uid).is_some()
+            && let Some(flow) = app.saves.flows.get_mut(&uid)
+        {
+            let _ = flow.cancel(app.host.files());
+        }
         terminate(app, uid, out.clone());
     }
 }
@@ -322,7 +334,8 @@ pub(crate) fn wait_for_checks(app: &mut VectorcraftApp) {
     resume_checked(app, true);
 }
 
-/// Waits for every save's file comparison to answer, leaving each answer for the next [`pump`].
+/// Waits for every save's file comparison to answer and its thread to end (its wake included),
+/// leaving each answer for the next [`pump`].
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn wait_for_answers(app: &mut VectorcraftApp) {
     for check in app.saves.checks.values_mut() {
@@ -330,6 +343,8 @@ pub(crate) fn wait_for_answers(app: &mut VectorcraftApp) {
         if let Ok(same) = check.answer.recv() {
             let _ = send.send(same);
         }
+        // The thread drops its sender as it ends, after its wake.
+        let _ = check.answer.recv();
         check.answer = answer;
     }
 }
@@ -339,7 +354,7 @@ pub(crate) fn wait_for_answers(app: &mut VectorcraftApp) {
 pub(crate) fn wait_for_contents(app: &VectorcraftApp) -> Option<FileStamp> {
     let document = app.session.active()?;
     let path = Path::new(document.path.as_deref()?);
-    app.saves.contents.check(document.uid, path)?.recv().ok().flatten()
+    app.saves.contents.check(document.uid, path, Wake::none())?.recv().ok().flatten()
 }
 
 /// The web has no save flows: nothing answers between passes.
@@ -396,13 +411,21 @@ fn ask_changed_on_disk(app: &mut VectorcraftApp, key: u64, path: &Path) -> Resul
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// Asks the window for a frame, from any thread; does nothing without a window.
+fn ui_wake(app: &VectorcraftApp) -> Wake {
+    app.ui_ctx.clone().map_or_else(Wake::none, |ctx| Wake::new(move || ctx.request_repaint()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn proceed(app: &mut VectorcraftApp, step: SaveStep<u64>) -> Result<Value, String> {
     match step {
         SaveStep::Picking => Ok(json!({ "pending": "fileDialog" })),
         // Before asking, the file is compared with the bytes the app last read or wrote: a file
         // whose metadata alone changed (a cloud-sync folder sets attributes on it, or puts the same
         // bytes back as a new file) is written over without asking (#10734). [`pump`] goes on.
-        SaveStep::AskChangedOnDisk { key, path } => match app.saves.contents.check(key, &path) {
+        // The comparison's thread asks for a frame once it answers: a save started from the UI comes
+        // after this frame's repaint decision.
+        SaveStep::AskChangedOnDisk { key, path } => match app.saves.contents.check(key, &path, ui_wake(app)) {
             Some(answer) => {
                 app.saves.checks.insert(key, Checking { path, answer });
                 Ok(json!({ "pending": "checkingFile" }))

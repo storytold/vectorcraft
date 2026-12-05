@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+use craft::host::Wake;
 use craft::platform::watch::FileStamp;
 use sha2::{Digest, Sha256};
 
@@ -81,8 +82,9 @@ impl SavedContents {
     /// Starts comparing document `key`'s file at `path` with the version the app last read or
     /// wrote, on a thread of its own that first waits for that version's digest. The answer is
     /// the file's version now when it holds the same bytes, and `None` when the bytes differ, the
-    /// file can't be read, or no digest of `path` was taken. `None` here when no thread starts.
-    pub(crate) fn check(&self, key: u64, path: &Path) -> Option<Receiver<Option<FileStamp>>> {
+    /// file can't be read, or no digest of `path` was taken. `wake` runs once the answer is sent,
+    /// so a frame collects it. `None` here when no thread starts.
+    pub(crate) fn check(&self, key: u64, path: &Path, wake: Wake) -> Option<Receiver<Option<FileStamp>>> {
         let pending = lock(&self.state).pending.remove(&key);
         let state = Arc::clone(&self.state);
         let path = path.to_path_buf();
@@ -94,6 +96,7 @@ impl SavedContents {
             }
             // The caller may be gone (its document closed): the answer is dropped.
             let _ = send.send(unchanged(&state, key, &path));
+            wake.wake();
         };
         std::thread::Builder::new().name("vectorcraft-file-check".into()).spawn(work).ok().map(|_| answer)
     }
@@ -164,7 +167,7 @@ mod tests {
         let contents = SavedContents::new();
         for uid in [1, 2] {
             contents.note(uid, path, stamp);
-            assert!(contents.check(uid, path).unwrap().recv().unwrap().is_some());
+            assert!(contents.check(uid, path, Wake::none()).unwrap().recv().unwrap().is_some());
         }
         // A third document closes while its digest handle is still retained.
         contents.note(3, path, stamp);
@@ -178,8 +181,8 @@ mod tests {
                 assert!(!state.notes.contains_key(&uid));
             }
         }
-        assert!(contents.check(1, path).unwrap().recv().unwrap().is_none());
-        assert!(contents.check(3, path).unwrap().recv().unwrap().is_none());
-        assert!(contents.check(2, path).unwrap().recv().unwrap().is_some());
+        assert!(contents.check(1, path, Wake::none()).unwrap().recv().unwrap().is_none());
+        assert!(contents.check(3, path, Wake::none()).unwrap().recv().unwrap().is_none());
+        assert!(contents.check(2, path, Wake::none()).unwrap().recv().unwrap().is_some());
     }
 }

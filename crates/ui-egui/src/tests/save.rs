@@ -796,3 +796,66 @@ fn a_comparison_waits_while_a_drag_goes_on_in_another_document() {
     assert!(unwritten, "nothing is written while the drag goes on");
     assert!(written, "the save finishes once the drag ends");
 }
+
+/// A comparison's thread asks for a frame once it answers: a save started from the UI comes after
+/// that frame's repaint decision, and an idle app draws no other frame.
+#[test]
+fn a_comparison_asks_for_a_frame_once_it_answers() {
+    let (d, _path, mut app) = opened_then_put_back("compare-answer-wake", true);
+    let ctx = settled();
+    app.ui_ctx = Some(ctx.clone());
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    io::save::wait_for_answers(&mut app);
+    let woke = ctx.has_requested_repaint();
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(woke, "the answer asks for a frame");
+}
+
+/// A comparison that answers while a dialog previews a change in the save's own document waits for
+/// the preview to end, so the file never holds a change the dialog's Cancel takes back.
+#[test]
+fn a_comparison_waits_while_its_own_document_shows_a_preview() {
+    let (d, path, mut app) = opened_then_put_back("compare-own-preview", true);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.begin_interaction("Move").unwrap();
+    io::save::wait_for_answers(&mut app);
+    let ctx = egui::Context::default();
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    let previewing = app.session.active().is_some_and(|d| d.interaction.is_some());
+    // Once the preview is canceled, the save goes on and writes the file.
+    app.session.cancel_interaction().unwrap();
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(previewing, "the preview stays open");
+    assert!(unwritten, "nothing is written while the preview is shown");
+    assert!(written, "the save finishes once the preview ends");
+}
+
+/// A save with an explicit path that ends while a comparison is pending drops the comparison: its
+/// answer would ask about the file with no save left to apply the answer.
+#[test]
+fn a_save_that_ends_first_drops_the_pending_comparison() {
+    let (d, path, mut app) = opened_then_put_back("compare-overtaken", true);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let pending = io::save::checks_pending(&app);
+    rect(&mut app);
+    let next = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(!asked, "no changed-on-disk question without a save to answer it");
+    assert!(!pending, "the comparison is dropped");
+    assert!(next.is_ok(), "the next save starts: {next:?}");
+}
