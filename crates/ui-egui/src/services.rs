@@ -101,6 +101,11 @@ pub struct Services {
     /// Open a file (or a folder) in the system's default app for it (desktop: Edit Original, Show
     /// Package). Without it (the web) those answer with an error.
     pub open_file: Option<RevealFn>,
+    /// Open a `file:` URL of a file the app wrote (View PDF after Saving, Save for Web's and SVG
+    /// Options' Show in Browser) in the web browser (desktop). The UI runtime's link
+    /// opener opens only `http`, `https` and `mailto` links. Without it the URL goes to egui like
+    /// any other link.
+    pub open_file_url: Option<RevealFn>,
     /// Open a file in PhotoCraft where it is installed (desktop: Edit Original of a raster image
     /// with Preferences › File Handling › Use System Defaults for Edit Original off); `Ok(false)`
     /// when it isn't. Without it Edit Original uses `open_file`.

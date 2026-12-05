@@ -625,9 +625,8 @@ impl Component for ArtMarks<'_> {
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let style = &cx.style;
         let draw = ui.draw();
-        for quad in self.fade {
-            draw.data_fill(&PaintShape::Polygon(quad.to_vec()), FADE_OUTSIDE);
-        }
+        let pieces: Vec<_> = self.fade.iter().map(|quad| quad.to_vec()).collect();
+        draw.data_fill_tiled(&pieces, FADE_OUTSIDE);
         let bleed = self.bleed.iter().map(|path| (path, style.bleed));
         for (path, color) in bleed.chain(self.artboard_marks.iter().map(|path| (path, style.marks))) {
             for (points, closed) in path_runs(&self.view, path) {

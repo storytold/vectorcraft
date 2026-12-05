@@ -593,3 +593,327 @@ fn acknowledging_import_loss_does_not_overwrite_the_source_with_another_drawing(
     assert!(after_switch == saved, "drawing B must never overwrite A's file");
     assert!(after_original != saved, "approval in drawing A must still save A");
 }
+
+/// Puts `bytes` at `path` as a new file, as a cloud-sync folder puts a file back after uploading
+/// it: the file gets a new inode and new change and modification times.
+fn put_back(path: &str, bytes: &[u8]) {
+    let next = format!("{path}.sync");
+    std::fs::write(&next, bytes).unwrap();
+    std::fs::rename(&next, path).unwrap();
+}
+
+/// Once its baseline digest is recorded, Save writes without asking while the file holds the
+/// bytes the app last read or wrote (#10734), and asks once they differ, even at the same length.
+#[test]
+fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
+    let d = dir("same-bytes");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut writer = app();
+    writer.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut writer);
+    writer.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut writer);
+    let mut app = app();
+    io::open_path(&mut app, &path).unwrap();
+    assert!(io::save::wait_for_contents(&app).is_some(), "the opened file's baseline is recorded before sync");
+
+    let saved = |app: &VectorcraftApp| vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap().node_count() == objects(app);
+    // File › Save, once the file has been compared: did it ask?
+    let save = |app: &mut VectorcraftApp| {
+        rect(app);
+        assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+        io::save::wait_for_checks(app);
+        crate::background::wait_all(app);
+        if !app.any_dialog_open() {
+            assert!(io::save::wait_for_contents(app).is_some(), "the written file's baseline is recorded before sync");
+        }
+        app.any_dialog_open()
+    };
+
+    // Read from the file: the same bytes put back.
+    put_back(&path, &std::fs::read(&path).unwrap());
+    assert!(!save(&mut app));
+    assert!(saved(&app));
+
+    // Written by that save: the same bytes put back.
+    put_back(&path, &std::fs::read(&path).unwrap());
+    assert!(!save(&mut app));
+    assert!(saved(&app));
+
+    // Other bytes of the same length.
+    let mut other = std::fs::read(&path).unwrap();
+    let last = other.last_mut().unwrap();
+    *last ^= 0xff;
+    put_back(&path, &other);
+    assert!(save(&mut app), "asks whether to replace the file");
+    assert_eq!(std::fs::read(&path).unwrap(), other, "nothing is written before the answer");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Opens a file saved by another app, with the file then put back (with other bytes of the same
+/// length unless `same`), and one more object: File › Save compares the file before it writes.
+fn opened_then_put_back(tag: &str, same: bool) -> (std::path::PathBuf, String, VectorcraftApp) {
+    let d = dir(tag);
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut writer = app();
+    writer.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut writer);
+    writer.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut writer);
+    let mut app = app();
+    io::open_path(&mut app, &path).unwrap();
+    assert!(io::save::wait_for_contents(&app).is_some(), "the opened file's baseline is recorded");
+    let mut other = std::fs::read(&path).unwrap();
+    if !same {
+        let last = other.last_mut().unwrap();
+        *last ^= 0xff;
+    }
+    put_back(&path, &other);
+    rect(&mut app);
+    (d, path, app)
+}
+
+/// A comparison that answers after the document took another file does not ask about the old one.
+#[test]
+fn a_comparison_for_a_file_the_document_no_longer_uses_asks_nothing() {
+    let (d, path, mut app) = opened_then_put_back("compare-retargeted", false);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    let other = d.join("b.vectorcraft").to_string_lossy().to_string();
+    app.session.doc_mut().unwrap().path = Some(other.clone());
+    let before = std::fs::read(&path).unwrap();
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let pending = io::save::checks_pending(&app);
+    let after = std::fs::read(&path).unwrap();
+    // The dropped save freed the flow: the next File › Save writes the new file.
+    let next = app.run("file.save", json!({}));
+    crate::background::wait_all(&mut app);
+    let wrote_new = std::path::Path::new(&other).exists();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(next.is_ok(), "the next save starts: {next:?}");
+    assert!(wrote_new, "the next save writes the document's new file");
+    assert!(!asked, "no changed-on-disk question about a file the document no longer uses");
+    assert!(!pending, "the comparison is dropped");
+    assert_eq!(after, before, "the old file is not written");
+}
+
+/// A comparison that answers while a dialog is open over another document waits for it to close,
+/// so the save does not activate its own document under the dialog.
+#[test]
+fn a_comparison_waits_while_a_dialog_is_open_over_another_document() {
+    let (d, path, mut app) = opened_then_put_back("compare-under-dialog", true);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let prompt = craft::ui::dialog::StandardPrompt::changed_on_disk("other");
+    app.dialogs().unwrap().with(|h| h.open(prompt));
+    io::save::wait_for_answers(&mut app);
+    let ctx = egui::Context::default();
+    io::save::pump(&mut app, &ctx);
+    let active = app.session.active_index();
+    let pending = io::save::checks_pending(&app);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    // Once the dialog closes, the save goes on and writes the file.
+    answer_top(&mut app, false);
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(active, Some(1), "the document under the dialog stays active");
+    assert!(!pending, "no frames are asked for while the save waits for the dialog");
+    assert!(unwritten, "nothing is written while the dialog is open");
+    assert!(written, "the save finishes once the dialog closes");
+}
+
+/// A context whose first frames have run, so it asks for no more frames of its own.
+fn settled() -> egui::Context {
+    let ctx = egui::Context::default();
+    for _ in 0..10 {
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    }
+    assert!(!ctx.has_requested_repaint(), "the context settled");
+    ctx
+}
+
+/// A save that waited for a dialog asks for a frame in the pass whose UI closes the dialog, since
+/// its pump ran earlier in that pass and an idle app draws no other frame.
+#[test]
+fn a_comparison_held_by_a_dialog_asks_for_a_frame_once_the_dialog_closes() {
+    let (d, _path, mut app) = opened_then_put_back("compare-wake", true);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let prompt = craft::ui::dialog::StandardPrompt::changed_on_disk("other");
+    app.dialogs().unwrap().with(|h| h.open(prompt));
+    io::save::wait_for_answers(&mut app);
+    io::save::pump(&mut app, &egui::Context::default());
+    let open = settled();
+    io::save::after_ui(&mut app, &open);
+    let while_open = open.has_requested_repaint();
+    // The dialog's own pump, which runs after the save's, takes its answer.
+    let id = open_dialogs(&app).pop().map(|d| d.id).expect("a dialog is open");
+    let window = app.ui_ctx.clone().expect("a window context");
+    app.dialogs().unwrap().with(|h| {
+        assert!(h.cancel_by_id(&window, id));
+        let _ = h.take_by_id::<craft::ui::dialog::StandardPrompt>(id);
+    });
+    let closed = settled();
+    io::save::after_ui(&mut app, &closed);
+    let after_close = closed.has_requested_repaint();
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(!while_open, "no frame is asked for while the dialog is open");
+    assert!(after_close, "a frame is asked for once the dialog has closed");
+}
+
+/// A comparison that answers while a drag goes on in another document waits for the drag to end,
+/// so making the save's document active does not cancel the drag.
+#[test]
+fn a_comparison_waits_while_a_drag_goes_on_in_another_document() {
+    let (d, path, mut app) = opened_then_put_back("compare-under-drag", true);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.begin_interaction("drag").unwrap();
+    io::save::wait_for_answers(&mut app);
+    let ctx = egui::Context::default();
+    io::save::pump(&mut app, &ctx);
+    let active = app.session.active_index();
+    let dragging = app.session.active().is_some_and(|d| d.interaction.is_some());
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    // Once the drag ends, the save goes on and writes the file.
+    app.session.commit_interaction().unwrap();
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(active, Some(1), "the document with the drag stays active");
+    assert!(dragging, "the drag is not canceled");
+    assert!(unwritten, "nothing is written while the drag goes on");
+    assert!(written, "the save finishes once the drag ends");
+}
+
+/// A comparison's thread asks for a frame once it answers: a save started from the UI comes after
+/// that frame's repaint decision, and an idle app draws no other frame.
+#[test]
+fn a_comparison_asks_for_a_frame_once_it_answers() {
+    let (d, _path, mut app) = opened_then_put_back("compare-answer-wake", true);
+    let ctx = settled();
+    app.ui_ctx = Some(ctx.clone());
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    io::save::wait_for_answers(&mut app);
+    let woke = ctx.has_requested_repaint();
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(woke, "the answer asks for a frame");
+}
+
+/// A comparison that answers while a dialog previews a change in the save's own document waits for
+/// the preview to end, so the file never holds a change the dialog's Cancel takes back.
+#[test]
+fn a_comparison_waits_while_its_own_document_shows_a_preview() {
+    let (d, path, mut app) = opened_then_put_back("compare-own-preview", true);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.begin_interaction("Move").unwrap();
+    io::save::wait_for_answers(&mut app);
+    let ctx = egui::Context::default();
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    let previewing = app.session.active().is_some_and(|d| d.interaction.is_some());
+    // Once the preview is canceled, the save goes on and writes the file.
+    app.session.cancel_interaction().unwrap();
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(previewing, "the preview stays open");
+    assert!(unwritten, "nothing is written while the preview is shown");
+    assert!(written, "the save finishes once the preview ends");
+}
+
+/// A save with an explicit path that ends while a comparison is pending drops the comparison: its
+/// answer would ask about the file with no save left to apply the answer.
+#[test]
+fn a_save_that_ends_first_drops_the_pending_comparison() {
+    let (d, path, mut app) = opened_then_put_back("compare-overtaken", true);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let pending = io::save::checks_pending(&app);
+    rect(&mut app);
+    let next = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(!asked, "no changed-on-disk question without a save to answer it");
+    assert!(!pending, "the comparison is dropped");
+    assert!(next.is_ok(), "the next save starts: {next:?}");
+}
+
+/// A comparison that answers while a script runs waits for the script to end, since writing
+/// activates the save's document and the engine refuses that while a script runs.
+#[test]
+fn a_comparison_waits_while_a_script_runs() {
+    let (d, path, mut app) = opened_then_put_back("compare-under-script", true);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.session.execute("script.run", &json!({"source": "1", "name": "t.js"})).unwrap();
+    io::save::wait_for_answers(&mut app);
+    let ctx = egui::Context::default();
+    io::save::pump(&mut app, &ctx);
+    let running = app.session.script_running();
+    let pending = io::save::checks_pending(&app);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    // Once the script ends, the save goes on and writes the file.
+    for _ in 0..10_000 {
+        if app.session.script_pump().is_some() {
+            break;
+        }
+    }
+    let ended = !app.session.script_running();
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(running, "the script runs while the comparison answers");
+    assert!(!pending, "no frames are asked for while the save waits for the script");
+    assert!(unwritten, "nothing is written while the script runs");
+    assert!(ended, "the script ended");
+    assert!(written, "the save finishes once the script ends");
+}
+
+/// Close with Save waits while the save compares the document's file, then closes the document
+/// once the save has written it.
+#[test]
+fn close_waits_while_its_save_compares_the_file() {
+    let (d, path, mut app) = opened_then_put_back("compare-close", true);
+    let before = std::fs::read(&path).unwrap();
+    let uid = app.session.active().unwrap().uid;
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    crate::unsaved::saving_for_test(&mut app, uid);
+    let ctx = egui::Context::default();
+    crate::unsaved::pump(&mut app, &ctx);
+    let waiting = app.closing.is_some();
+    let open = app.session.documents().len();
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    crate::unsaved::pump(&mut app, &ctx);
+    let closed = app.session.documents().is_empty();
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(waiting, "Close waits for the comparison");
+    assert_eq!(open, 1, "the document stays open while its file is compared");
+    assert!(written, "the save writes the file");
+    assert!(closed, "the document closes once it is saved");
+}
