@@ -190,9 +190,11 @@ impl Renderer {
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
                 let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, k, patch);
                 self.hairline = hairline;
-                let pixels = downsample(&big.pixels, big.width as usize, big.height as usize, k as usize);
+                let mut pixels = P::blank(w as usize * h as usize);
+                downsample(&big.pixels, big.width as usize, k as usize, pixels.bytes_mut());
+                #[cfg(test)]
+                group::FINISHED.with(|p| p.set(pixels.bytes_mut().as_ptr() as usize));
                 drop(big);
-                let pixels = P::from_bytes(pixels);
                 self.stats.micros = now().saturating_sub(start);
                 return Rendered { width: w, height: h, pixels };
             }
@@ -457,6 +459,12 @@ impl Renderer {
         self.region(doc, region, scale, opts)
     }
 
+    /// [`Self::render_region_with`] with the pixels in words of four bytes, as
+    /// [`Self::render_words`] returns them.
+    pub fn render_region_with_words(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered<Vec<u32>> {
+        self.region(doc, region, scale, opts)
+    }
+
     fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered<P> {
         let (w, h) = region_pixels(region, scale);
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
@@ -487,6 +495,16 @@ impl Renderer {
 
     /// [`Self::render_node`] with `opts` (e.g. [`RenderOptions::mark_undecoded_images`]).
     pub fn render_node_with(&mut self, doc: &Document, n: &Arc<Node>, w: u16, h: u16, view: Affine, opts: &RenderOptions) -> Option<Rendered> {
+        self.node(doc, n, w, h, view, opts)
+    }
+
+    /// [`Self::render_node`] with the pixels in words of four bytes, as [`Self::render_words`]
+    /// returns them.
+    pub fn render_node_words(&mut self, doc: &Document, n: &Arc<Node>, w: u16, h: u16, view: Affine) -> Option<Rendered<Vec<u32>>> {
+        self.node(doc, n, w, h, view, &RenderOptions::default())
+    }
+
+    fn node<P: FramePixels>(&mut self, doc: &Document, n: &Arc<Node>, w: u16, h: u16, view: Affine, opts: &RenderOptions) -> Option<Rendered<P>> {
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
@@ -501,7 +519,7 @@ impl Renderer {
     /// averaged down, and [`RenderOptions::precise`] picks the quality render mode, as in a page
     /// render ([`Self::render_as`], [`Self::draw_frame`]). `cell` is as in [`Self::render_as`].
     #[allow(clippy::too_many_arguments)]
-    fn node_pixels(
+    fn node_pixels<P: FramePixels>(
         &mut self,
         doc: &Document,
         n: &Arc<Node>,
@@ -511,7 +529,7 @@ impl Renderer {
         opts: &RenderOptions,
         forced: bool,
         cell: u32,
-    ) -> Vec<u8> {
+    ) -> P {
         if opts.supersample
             && opts.anti_alias == AntiAlias::Art
             && let Some(k) = supersample_factor(u32::from(w), u32::from(h))
@@ -520,9 +538,13 @@ impl Renderer {
             // `supersample_factor` keeps each side within MAX_CONTEXT_SIDE, so it fits in a u16.
             let (bw, bh) = (u32::from(w) * k, u32::from(h) * k);
             let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
-            let big = self.node_pixels(doc, n, (bw as u16, bh as u16), Affine::scale(f64::from(k)) * view, visible, &hard, forced, k);
+            let big: Vec<u8> = self.node_pixels(doc, n, (bw as u16, bh as u16), Affine::scale(f64::from(k)) * view, visible, &hard, forced, k);
             self.hairline = hairline;
-            return downsample(&big, bw as usize, bh as usize, k as usize);
+            let mut pixels = P::blank(usize::from(w) * usize::from(h));
+            downsample(&big, bw as usize, k as usize, pixels.bytes_mut());
+            #[cfg(test)]
+            group::FINISHED.with(|p| p.set(pixels.bytes_mut().as_ptr() as usize));
+            return pixels;
         }
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
         let mut ctx = single_threaded_context(w, h);
@@ -541,10 +563,10 @@ impl Renderer {
         } else {
             self.draw_arc(&mut ctx, &frame, n);
         }
-        let pm = self.finish(&mut ctx, self.raster);
+        let pixels = P::finish(self, &mut ctx);
         self.end_frame();
         self.raster = raster;
-        group::into_bytes(pm)
+        pixels
     }
 
     /// Render any node (also one outside the tree, e.g. opacity-mask art) fitted into
@@ -568,6 +590,42 @@ impl Renderer {
         background: Option<[u8; 4]>,
         opts: &RenderOptions,
     ) -> Option<Rendered> {
+        self.node_thumbnail(doc, n, size, background, opts)
+    }
+
+    /// [`Self::render_node_thumbnail`] with the pixels in words of four bytes, as
+    /// [`Self::render_words`] returns them.
+    pub fn render_node_thumbnail_words(&mut self, doc: &Document, n: &Node, size: u32, background: Option<[u8; 4]>) -> Option<Rendered<Vec<u32>>> {
+        self.node_thumbnail(doc, n, size, background, &RenderOptions::default())
+    }
+
+    /// [`Self::render_thumbnail`] with the pixels in words of four bytes, as
+    /// [`Self::render_words`] returns them.
+    pub fn render_thumbnail_words(&mut self, doc: &Document, id: NodeId, size: u32) -> Option<Rendered<Vec<u32>>> {
+        self.node_thumbnail(doc, doc.node(id)?, size, None, &RenderOptions::default())
+    }
+
+    /// [`Self::render_node_thumbnail_with`] with the pixels in words of four bytes, as
+    /// [`Self::render_words`] returns them.
+    pub fn render_node_thumbnail_words_with(
+        &mut self,
+        doc: &Document,
+        n: &Node,
+        size: u32,
+        background: Option<[u8; 4]>,
+        opts: &RenderOptions,
+    ) -> Option<Rendered<Vec<u32>>> {
+        self.node_thumbnail(doc, n, size, background, opts)
+    }
+
+    fn node_thumbnail<P: FramePixels>(
+        &mut self,
+        doc: &Document,
+        n: &Node,
+        size: u32,
+        background: Option<[u8; 4]>,
+        opts: &RenderOptions,
+    ) -> Option<Rendered<P>> {
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
@@ -576,9 +634,9 @@ impl Renderer {
         // A 1-pixel margin on each side, unless the thumbnail is too small to keep one.
         let s = (w as f64 - 2.0).max(1.0) / b.width().max(b.height()).max(1e-6);
         let view = Affine::translate((w as f64 / 2.0, w as f64 / 2.0)) * Affine::scale(s) * Affine::translate(-b.center().to_vec2());
-        let mut pixels = self.node_pixels(doc, &Arc::new(n.clone()), (w, w), view, b.inflate(1.0, 1.0), opts, true, 1);
+        let mut pixels: P = self.node_pixels(doc, &Arc::new(n.clone()), (w, w), view, b.inflate(1.0, 1.0), opts, true, 1);
         if let Some(bg) = background {
-            over_background(&mut pixels, bg);
+            over_background(pixels.bytes_mut(), bg);
         }
         Some(Rendered { width: w as u32, height: w as u32, pixels })
     }
@@ -608,6 +666,8 @@ pub(crate) trait FramePixels: Sized {
     fn finish(r: &mut Renderer, ctx: &mut RenderContext) -> Self;
     /// The pixels in `bytes` (four a pixel).
     fn from_bytes(bytes: Vec<u8>) -> Self;
+    /// `pixels` transparent pixels, to be written through [`Self::bytes_mut`].
+    fn blank(pixels: usize) -> Self;
     /// The pixels as bytes, four a pixel.
     fn bytes_mut(&mut self) -> &mut [u8];
 }
@@ -619,6 +679,10 @@ impl FramePixels for Vec<u8> {
 
     fn from_bytes(bytes: Vec<u8>) -> Self {
         bytes
+    }
+
+    fn blank(pixels: usize) -> Self {
+        vec![0; pixels * 4]
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {
@@ -647,6 +711,10 @@ impl FramePixels for Vec<u32> {
 
     fn from_bytes(bytes: Vec<u8>) -> Self {
         bytes.as_chunks::<4>().0.iter().map(|p| u32::from_ne_bytes(*p)).collect()
+    }
+
+    fn blank(pixels: usize) -> Self {
+        vec![0; pixels]
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {

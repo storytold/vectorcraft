@@ -904,10 +904,13 @@ fn dxf_xs(dxf: &str) -> Vec<f64> {
     xs
 }
 
-/// `exportFile` with `ExportType.AutoCAD` writes a DXF with the `ExportOptionsAutoCAD` options, and
-/// DWG, the help page's default format, throws without writing a file.
+/// `exportFile` with `ExportType.AutoCAD` writes a DWG, the help page's default format, or a DXF
+/// with the `ExportOptionsAutoCAD` options; a DWG of a release before 2000 throws without writing a
+/// file. craft-dwg writes DWG everywhere but wasm32 and FreeBSD on aarch64.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 #[test]
-fn an_autocad_export_writes_a_dxf_with_its_options() {
+fn an_autocad_export_writes_a_dwg_or_a_dxf_with_its_options() {
+    vectorcraft_cad::dwg::allow_in_process();
     let base = folder("autocad");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
@@ -919,7 +922,9 @@ fn an_autocad_export_writes_a_dxf_with_its_options() {
             "Folder.userData; var dir = {d}, d = app.documents.add(DocumentColorSpace.RGB, 200, 100);\n\
              vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}});\n\
              var o = new ExportOptionsAutoCAD(); vc.log([o.typename, o.exportFileFormat, o.version, ExportType.AUTOCAD === ExportType.AutoCAD]);\n\
-             try {{ d.exportFile(new File(dir + '/w'), ExportType.AutoCAD, o); }} catch (e) {{ vc.log(String(e)); }}\n\
+             d.exportFile(new File(dir + '/w'), ExportType.AutoCAD, o);\n\
+             o.version = AutoCADCompatibility.AutoCADRelease14;\n\
+             try {{ d.exportFile(new File(dir + '/old'), ExportType.AutoCAD, o); }} catch (e) {{ vc.log(String(e)); }}\n\
              o.exportFileFormat = AutoCADExportFileFormat.DXF; o.version = AutoCADCompatibility.AutoCADRelease15;\n\
              o.unit = AutoCADUnit.Inches; o.unitScaleRatio = 1000; o.colors = AutoCADColors.Max256Colors; o.rasterFormat = AutoCADRasterFormat.JPEG;\n\
              d.exportFile(new File(dir + '/a'), ExportType.AutoCAD, o);\n\
@@ -930,8 +935,11 @@ fn an_autocad_export_writes_a_dxf_with_its_options() {
         ),
     );
     assert_eq!(out[0], json!(["ExportOptionsAutoCAD", "AutoCADExportFileFormat.DWG", "AutoCADCompatibility.AutoCADRelease24", true]));
-    assert!(out[1].as_str().is_some_and(|e| e.contains("DWG is not available")), "{}", out[1]);
-    assert!(!dir.join("w.dxf").exists() && !dir.join("w.dwg").exists() && !dir.join("w").exists(), "DWG writes nothing");
+    let w = std::fs::read(dir.join("w.dwg")).unwrap();
+    assert_eq!(&w[..6], b"AC1024", "the default AutoCADRelease24 is the 2010 format");
+    assert!(!dir.join("w.dxf").exists());
+    assert!(out[1].as_str().is_some_and(|e| e.contains("DWG needs AutoCADRelease15")), "{}", out[1]);
+    assert!(!dir.join("old.dwg").exists() && !dir.join("old").exists(), "a refused DWG writes nothing");
     let a = std::fs::read_to_string(dir.join("a.dxf")).unwrap();
     let b = std::fs::read_to_string(dir.join("b.DXF")).unwrap();
     assert!(!dir.join("b.DXF.dxf").exists(), "a name that ends with the extension keeps it");
@@ -1421,10 +1429,11 @@ fn bad_arguments_are_refused_with_an_error() {
             "from 0 to 100",
         ),
         (format!("app.activeDocument.exportFile({f}, ExportType.GIF, {{}});"), "not available yet"),
-        (format!("app.activeDocument.exportFile({f}, ExportType.AutoCAD);"), "DWG is not available"),
         (
-            format!("var o = new ExportOptionsAutoCAD(); o.exportFileFormat = undefined; app.activeDocument.exportFile({f}, ExportType.AUTOCAD, o);"),
-            "DWG is not available",
+            format!(
+                "var o = new ExportOptionsAutoCAD(); o.exportFileFormat = undefined; o.version = AutoCADCompatibility.AutoCADRelease13; app.activeDocument.exportFile({f}, ExportType.AUTOCAD, o);"
+            ),
+            "DWG needs AutoCADRelease15",
         ),
         (
             format!(

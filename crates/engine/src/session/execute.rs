@@ -473,6 +473,9 @@ impl Session {
                 for (uid, doc, selection, interaction, history) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
+                    if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
+                        st.rollbacks += 1;
+                    }
                     st.doc = doc;
                     st.selection = selection;
                     st.interaction = interaction;

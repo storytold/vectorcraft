@@ -160,6 +160,8 @@ pub struct CanvasCache {
     pub(crate) global_edit_count: Option<(crate::panels::properties::GlobalEditKey, usize)>,
     /// The selected live shape's angle, for (document uid, revision, kind of shape).
     pub shape_angle: Option<ShapeAngleCache>,
+    /// The shape-wide edit target, for (document uid, revision).
+    pub(crate) shape_edit_target: Option<((u64, u64), egui::IdSalt)>,
     /// The corners a live shape's Corner Radius field sets, as one hash, for (document uid,
     /// File › Revert count, revision).
     pub(crate) radius_corners: Option<((u64, u64, u64), u64)>,

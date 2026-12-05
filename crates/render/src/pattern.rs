@@ -28,6 +28,7 @@ use vello_cpu::{Pixmap, RenderContext};
 
 use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
+use crate::renderer::FramePixels;
 use crate::{Frame, RenderOptions, Rendered, Renderer};
 
 /// Largest super-tile raster side (pixels).
@@ -244,8 +245,22 @@ fn rasterize(
     region: Rect,
     size: (u16, u16),
     ink: Ink,
-    (mark_undecoded_images, smooth_images, three_d_draft): (bool, bool, bool),
+    images: (bool, bool, bool),
 ) -> (Pixmap, bool) {
+    rasterize_as(r, doc, def, (region, size), ink, images, |r, ctx| r.finish(ctx, r.raster))
+}
+
+/// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
+/// `finish`.
+fn rasterize_as<T>(
+    r: &mut Renderer,
+    doc: &Document,
+    def: &PatternDef,
+    (region, size): (Rect, (u16, u16)),
+    ink: Ink,
+    (mark_undecoded_images, smooth_images, three_d_draft): (bool, bool, bool),
+    finish: impl FnOnce(&mut Renderer, &mut RenderContext) -> T,
+) -> (T, bool) {
     #[cfg(test)]
     DRAWN.with(|n| n.set(n.get() + 1));
     let (w, h) = (size.0.max(1), size.1.max(1));
@@ -283,7 +298,7 @@ fn rasterize(
             r.draw_arc(&mut ctx, &frame, a);
         }
     }
-    (r.finish(&mut ctx, r.raster), r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out)
+    (finish(r, &mut ctx), r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out)
 }
 
 /// Run `f` with the shared off-screen renderer (None when nested too deep: a pattern whose art
@@ -439,13 +454,23 @@ fn set_tile_paint(ctx: &mut RenderContext, pm: Arc<Pixmap>, xf: Affine, (sx, sy)
 
 /// A swatch thumbnail of pattern `name`: the tiling around the tile, fitted into `size`².
 pub fn render_pattern_swatch(doc: &Document, name: &str, size: u32) -> Option<Rendered> {
+    pattern_swatch(doc, name, size)
+}
+
+/// [`render_pattern_swatch`] with the pixels in words of four bytes, as
+/// [`Renderer::render_words`] returns them.
+pub fn render_pattern_swatch_words(doc: &Document, name: &str, size: u32) -> Option<Rendered<Vec<u32>>> {
+    pattern_swatch(doc, name, size)
+}
+
+fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Option<Rendered<P>> {
     let def = doc.pattern(name)?;
     let (w, h) = (def.width(), def.height());
     let side = w.max(h);
     let region = Rect::from_center_size((w / 2.0, h / 2.0), (side, side));
     let px = size.clamp(1, 1024) as u16;
-    let (pm, _) = with_tile_renderer(|r| rasterize(r, doc, def, region, (px, px), Ink::Display, (false, true, false)))?;
-    Some(Rendered { width: px as u32, height: px as u32, pixels: crate::group::into_bytes(pm) })
+    let (pixels, _) = with_tile_renderer(|r| rasterize_as(r, doc, def, (region, (px, px)), Ink::Display, (false, true, false), P::finish))?;
+    Some(Rendered { width: px as u32, height: px as u32, pixels })
 }
 
 impl Renderer {
