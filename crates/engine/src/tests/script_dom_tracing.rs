@@ -1560,6 +1560,27 @@ fn retrace_keeps_the_tracing_note_and_tags() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Tracing again moves the tracing's attributes to the new tracing: it copies them once, when it
+/// reads the tracing out of the document, and not again for the new object.
+#[test]
+fn retrace_copies_the_tracing_attributes_once() {
+    let base = folder("retrace-attribute-copies");
+    let (mut s, _) = session(&base, false);
+    log(
+        &mut s,
+        &base,
+        "var p = app.activeDocument.rasterItems[0].trace(); p.note = 'keep me'; var t = p.tags.add(); t.name = 'job'; t.value = '42';",
+    );
+    let id = traces(&s)[0];
+    let before = vectorcraft_doc::attribute_copies();
+    let r = s.execute("imageTrace.make", &json!({"id": id.0, "params": {"threshold": 100}})).unwrap();
+    assert_eq!(vectorcraft_doc::attribute_copies() - before, 1, "copies of the attributes");
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let note = s.active().unwrap().doc.node(id).and_then(|n| n.extras().attrs.as_deref().map(|a| a.note.clone()));
+    assert_eq!(note.as_deref(), Some("keep me"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `pathItems.removeAll()` and `textFrames.removeAll()` refuse to leave an image at the bottom of an
 /// ordinary group named as a tracing, before the document changes.
 #[test]
