@@ -10,6 +10,23 @@ use crate::*;
 
 const DENIED: &str = "Script file access denied";
 
+#[test]
+fn postscript_suffix_recognizes_windows_filename_aliases() {
+    use crate::script::dom::postscript_name;
+
+    for suffix in [".", " ", ". .  ", "..."] {
+        for prefix in ["", "/exports/", "C:\\exports\\"] {
+            let name = format!("{prefix}proof.PS{suffix}");
+            assert!(postscript_name(&name, true), "{name}");
+            assert!(!postscript_name(&name, false), "{name}");
+        }
+    }
+    for name in ["proof.pdf", "proof.ps\t", "proof.ps\u{a0}", "folder.ps/proof", "folder.ps\\proof"] {
+        assert!(!postscript_name(name, true), "{name}");
+    }
+    assert!(postscript_name("proof.ps", false));
+}
+
 /// A test's folder, removed when the test ends, a failed assertion included.
 struct Workspace(PathBuf);
 
@@ -40,6 +57,20 @@ fn folder(name: &str) -> Workspace {
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
     Workspace(std::fs::canonicalize(&base).unwrap())
+}
+
+#[test]
+fn a_workspace_is_removed_when_its_test_panics() {
+    let base = folder("removed-on-panic");
+    let path = base.to_path_buf();
+    assert!(
+        std::panic::catch_unwind(move || {
+            let _held = base;
+            panic!("a failed assertion");
+        })
+        .is_err()
+    );
+    assert!(!path.exists());
 }
 
 /// A session whose scripts keep their data folders in `base/settings/Script Data`, with a
@@ -82,6 +113,95 @@ fn pages(path: &Path) -> Vec<(f64, f64)> {
 }
 
 #[test]
+fn print_blank_assigned_range_clears_the_saved_range() {
+    let base = folder("blank-range");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("print.setup", &json!({"settings": {"artboards": "range", "range": "1"}})).unwrap();
+    for (name, range) in [("empty.pdf", ""), ("spaces.pdf", "   ")] {
+        logged(
+            &mut s,
+            &base,
+            &format!(
+                "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({});
+                 o.jobOptions.artboardRange = '{}'; app.activeDocument.print(o);",
+                quoted(&dir.join(name)),
+                range
+            ),
+        );
+        assert_eq!(pages(&dir.join(name)).len(), s.active().unwrap().doc.artboards.len());
+    }
+    assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["range"], json!("1"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_uses_the_assigned_file_object_after_its_path_changes() {
+    let base = folder("file-reference");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var o = new PrintOptions(), f = new File({}); o.jobOptions.file = f;
+             vc.log(o.jobOptions.file === f); vc.log(f.changePath({}));
+             app.activeDocument.print(o); vc.log(o.jobOptions.file === f);
+             vc.log(f.rename('renamed.pdf')); app.activeDocument.print(o);
+             o.jobOptions.file = null; vc.log(o.jobOptions.file == null);",
+            quoted(&dir.join("old.pdf")),
+            quoted(&dir.join("new.ps"))
+        ),
+    );
+    assert_eq!(out, json!([true, true, true, true, true]));
+    assert!(!dir.join("old.pdf").exists());
+    assert!(!dir.join("new.ps").exists());
+    assert!(std::fs::read(dir.join("renamed.pdf")).unwrap().starts_with(b"%PDF"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_custom_profile_requires_an_assigned_or_base_profile() {
+    let base = folder("custom-profile-required");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let path = dir.join("custom.pdf");
+    std::fs::write(&path, "original").unwrap();
+    let script = format!(
+        "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({});
+         o.colorManagementOptions.colorProfileMode = PrintColorProfile.CUSTOMPROFILE; app.activeDocument.print(o);",
+        quoted(&path)
+    );
+    let error = failure(&mut s, &base, &script);
+    assert!(error.contains("must name a color profile for CUSTOMPROFILE"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    s.execute("print.setup", &json!({"settings": {"color": {"profile": "sRGB IEC61966-2.1"}}})).unwrap();
+    logged(&mut s, &base, &script);
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
+    let preset_script = script.replace("app.activeDocument.print(o);", "o.printPreset = '[Default]'; app.activeDocument.print(o);");
+    let error = failure(&mut s, &base, &preset_script);
+    assert!(error.contains("must name a color profile for CUSTOMPROFILE"), "{error}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_dot_ps_file_names_write_postscript() {
+    let base = folder("dot-ps");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    for name in [".ps", ".PS"] {
+        let path = dir.join(name);
+        logged(
+            &mut s,
+            &base,
+            &format!("Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({}); app.activeDocument.print(o);", quoted(&path)),
+        );
+        assert!(std::fs::read(&path).unwrap().starts_with(b"%!PS"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn print_writes_the_file_with_the_assigned_options_over_the_saved_settings() {
     let base = folder("happy");
     let mut s = session(&base);
@@ -108,6 +228,8 @@ fn print_writes_the_file_with_the_assigned_options_over_the_saved_settings() {
              j.file = new File(dir + '/c.ps'); doc.print(o);\n\
              o.postScriptOptions.postScriptLevel = PrinterPostScriptLevelEnum.PSLEVEL2; j.file = new File(dir + '/level2.prn');\n\
              doc.print(o);\n\
+             o.postScriptOptions.postScriptLevel = PrinterPostScriptLevelEnum.PSLEVEL3; j.file = new File(dir + '/level3.ps');\n\
+             doc.print(o);\n\
              vc.log([app.printPresetsList[0], app.PPDFileList.length]);"
         ),
     );
@@ -120,9 +242,11 @@ fn print_writes_the_file_with_the_assigned_options_over_the_saved_settings() {
     assert_eq!(pages(&dir.join("a.pdf")).len(), 6, "two artboards, three copies");
     assert_eq!(pages(&dir.join("b.pdf")), vec![(595.0, 842.0)], "artboard 2 only, on upright A4");
     let ps = std::fs::read_to_string(dir.join("c.ps")).unwrap();
-    assert!(ps.starts_with("%!PS") && !ps.contains("%%LanguageLevel: 2"), "a .ps name alone: {}", &ps[..ps.len().min(200)]);
+    assert!(ps.starts_with("%!PS") && ps.contains("%%LanguageLevel: 2"), "a .ps name alone prints at PSLEVEL2: {}", &ps[..ps.len().min(200)]);
     let ps = std::fs::read_to_string(dir.join("level2.prn")).unwrap();
     assert!(ps.starts_with("%!PS") && ps.contains("%%LanguageLevel: 2"), "a level alone: {}", &ps[..ps.len().min(200)]);
+    let ps = std::fs::read_to_string(dir.join("level3.ps")).unwrap();
+    assert!(ps.starts_with("%!PS") && ps.contains("%%LanguageLevel: 3"), "an assigned PSLEVEL3: {}", &ps[..ps.len().min(200)]);
     assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"], saved, "printing leaves the saved settings as they are");
     assert_eq!(s.active().unwrap().history.undo.len(), undo, "and adds no undo step");
     // The commands stay closed to vc.run, before and after a print.
@@ -389,6 +513,92 @@ fn file_print_max_pages_composes_only_what_fits() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn a_print_job_file_can_be_read_and_assigned_to_another_job() {
+    let base = folder("file-getter");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let path = dir.join("proof 100%.pdf");
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var first = new PrintJobOptions(), second = new PrintJobOptions();
+             first.file = new File({}); second.file = first.file;
+             vc.log([second.file instanceof File, second.file.fsName === first.file.fsName]);
+             var o = new PrintOptions(); o.jobOptions = second; app.activeDocument.print(o);",
+            quoted(&path)
+        ),
+    );
+    assert_eq!(out[0], json!([true, true]));
+    assert!(!pages(&path).is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_scale_assignment_and_reflection_share_the_supported_range() {
+    let base = folder("scale-range");
+    let mut s = session(&base);
+    let out = logged(
+        &mut s,
+        &base,
+        "var c = new PrintCoordinateOptions();
+         var names = ['horizontalScale', 'verticalScale'];
+         for (var i = 0; i < names.length; i++) {
+             var name = names[i], info = c.reflect.find(name);
+             c[name] = info.max;
+             try { c[name] = info.max + 0.01; vc.log('accepted'); }
+             catch (e) { vc.log([e.name, c[name] === info.max, info.max === 10000]); }
+         }",
+    );
+    assert_eq!(out, json!([["RangeError", true, true], ["RangeError", true, true]]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn disabling_fit_preserves_other_base_scaling_modes() {
+    let base = folder("fit-false");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let boxes = |path: &Path| {
+        let mut boxes = Vec::new();
+        vectorcraft_pdf::import(&std::fs::read(path).unwrap()).unwrap().walk(|node| {
+            if let Some(bounds) = node.path_data().and_then(|p| p.bounds()) {
+                boxes.push(bounds);
+            }
+        });
+        boxes
+    };
+    for mode in ["tileFull", "tileImageable", "custom", "fit"] {
+        let settings = json!({"scaling": mode, "scale": {"width": 500, "height": 500}});
+        s.execute("print.setup", &json!({"settings": settings})).unwrap();
+        s.execute("print.presets.save", &json!({"name": "Base", "settings": settings})).unwrap();
+        let override_settings = if mode == "fit" { json!({"scaling": "none"}) } else { json!({}) };
+        let want = s.execute("file.print", &json!({"settings": override_settings, "path": dir.join("want.pdf").to_string_lossy()})).unwrap();
+        for preset in [false, true] {
+            if preset {
+                s.execute("print.setup", &json!({"settings": {"scaling": "none"}})).unwrap();
+            }
+            let out = dir.join(format!("{mode}-{preset}.pdf"));
+            let select = if preset { "o.printPreset = 'Base';" } else { "" };
+            logged(
+                &mut s,
+                &base,
+                &format!(
+                    "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({});
+                     {select} o.coordinateOptions.fitToPage = false; app.activeDocument.print(o);",
+                    quoted(&out)
+                ),
+            );
+            let expected = boxes(&dir.join("want.pdf"));
+            assert!(!expected.is_empty());
+            assert_eq!(boxes(&out), expected, "{mode}, preset: {preset}");
+            assert_eq!(pages(&out).len() as u64, want["pages"].as_u64().unwrap());
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A job past `maxPages` is turned away before its raster effects are flattened.
 #[test]
 fn file_print_max_pages_turns_a_job_away_before_raster_effects_are_flattened() {
@@ -439,6 +649,9 @@ fn print_options_refuse_bad_values() {
         ("c.verticalScale = 20000;", "RangeError", "verticalScale must be from 1 to 10000"),
         ("c.verticalScale = 0;", "RangeError", "verticalScale must be from 1 to 10000"),
         ("m.trimMarksWeight = -1;", "RangeError", "trimMarksWeight must be from 0"),
+        ("o.paperOptions.width = 36;", "RangeError", "width must be 0 or from 72 to 14400"),
+        ("o.paperOptions.height = 71.9;", "RangeError", "height must be 0 or from 72 to 14400"),
+        ("o.paperOptions.width = 72; o.paperOptions.width = 0; o.paperOptions.width = 1;", "RangeError", "width must be 0 or from 72"),
         ("c.orientation = 'PrintOrientation.SIDEWAYS';", "TypeError", "orientation must be a PrintOrientation value"),
         ("c.orientation = 'PrintTiling.TILEFULLPAGES';", "TypeError", "orientation must be a PrintOrientation value"),
         ("j.file = 'C:/out.pdf';", "TypeError", "file must be a File"),
@@ -590,6 +803,68 @@ fn one_assigned_scale_factor_keeps_the_saved_other() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The pixel sizes of the images in the PDF at `path`.
+fn image_sizes(path: &Path) -> Vec<(u32, u32)> {
+    let back = vectorcraft_pdf::import(&std::fs::read(path).unwrap()).unwrap();
+    let mut sizes = vec![];
+    back.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+            sizes.push((im.width, im.height));
+        }
+    });
+    sizes
+}
+
+/// `PrintJobOptions.bitmapResolution` sets the resolution Print as Bitmap prints at, as
+/// `advanced.bitmapResolution` does; 0 keeps the document's raster effects resolution.
+#[test]
+fn bitmap_resolution_sets_the_printed_image_size() {
+    let base = folder("bitmap");
+    let mut s = session(&base);
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
+    let saved = s.execute("print.setup", &json!({})).unwrap()["settings"].clone();
+    let dir = data_folder(&mut s, &base);
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var o = new PrintOptions(), j = o.jobOptions;\n\
+             vc.log(j.bitmapResolution);\n\
+             j.printAsBitmap = true; j.printAllArtboards = false; j.artboardRange = '1';\n\
+             j.bitmapResolution = 144; j.file = new File({}); app.activeDocument.print(o);\n\
+             j.bitmapResolution = 0; j.file = new File({}); app.activeDocument.print(o);\n\
+             vc.log(j.bitmapResolution);",
+            quoted(&dir.join("a.pdf")),
+            quoted(&dir.join("b.pdf"))
+        ),
+    );
+    assert_eq!(out, json!([0, 0]));
+    assert_eq!(image_sizes(&dir.join("a.pdf")), [(600, 400)], "a 300 by 200 pt artboard at 144 ppi");
+    assert_eq!(image_sizes(&dir.join("b.pdf")), [(300, 200)], "at the raster effects resolution, 72 ppi");
+    let settings = json!({"artboards": "range", "range": "1", "advanced": {"printAsBitmap": true, "bitmapResolution": 144}});
+    s.execute("file.print", &json!({"settings": settings, "path": dir.join("want.pdf").to_string_lossy()})).unwrap();
+    assert_eq!(image_sizes(&dir.join("want.pdf")), image_sizes(&dir.join("a.pdf")), "the same image as the command prints");
+    assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"], saved, "the saved settings stay as they are");
+    let file = format!("j.file = new File({});", quoted(&dir.join("x.pdf")));
+    for (case, kind, part) in [
+        ("j.bitmapResolution = 9601;", "RangeError", "bitmapResolution must be from 0 to 9600"),
+        ("j.bitmapResolution = -1;", "RangeError", "bitmapResolution must be from 0 to 9600"),
+        ("j.bitmapResolution = NaN;", "TypeError", "bitmapResolution"),
+        ("j.bitmapResolution = Infinity;", "TypeError", "bitmapResolution"),
+        ("j.bitmapResolution = '300';", "TypeError", "bitmapResolution must be a finite number"),
+        (
+            &format!("{file} j.printAsBitmap = true; j.bitmapResolution = 0.5; app.activeDocument.print(o);"),
+            "",
+            "advanced.bitmapResolution must be 1–9600 ppi",
+        ),
+    ] {
+        let e = failure(&mut s, &base, &format!("Folder.userData; var o = new PrintOptions(), j = o.jobOptions; {case}"));
+        assert!(e.contains(kind) && e.contains(part), "{case}: {e}");
+    }
+    assert!(!dir.join("x.pdf").exists(), "nothing printed");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// An assigned `artboardRange` replaces a saved range, an assigned `printArea` prints by artboard over
 /// saved settings that ignore the artboards, and two scale factors that differ by any amount print
 /// unlinked.
@@ -614,11 +889,43 @@ fn assigned_job_and_scale_options_apply_over_the_saved_settings() {
     assert_eq!(print(&mut s, "ignore.pdf", ""), 1, "all the art as one page");
     assert_eq!(print(&mut s, "area.pdf", "o.jobOptions.printArea = PrintingBounds.ARTBOARDBOUNDS;"), 2, "each artboard prints");
     assert_eq!(print(&mut s, "range-ignored.pdf", "o.jobOptions.artboardRange = '2';"), 1, "a range alone keeps ignoring the artboards");
+    s.execute("artboard.setProps", &json!({"index": 1, "width": 150})).unwrap();
     let area_range = "o.jobOptions.printArea = PrintingBounds.ARTBOARDBOUNDS; o.jobOptions.artboardRange = '2';";
     assert_eq!(print(&mut s, "area-range.pdf", area_range), 1, "printArea with a range prints the range");
+    let info = vectorcraft_pdf::info(&std::fs::read(dir.join("area-range.pdf")).unwrap(), None).unwrap();
+    let trim = info.pages[0].boxes.iter().find(|(k, _)| *k == vectorcraft_pdf::CropTo::Trim).map(|(_, r)| *r).unwrap();
+    assert_eq!((trim.width().round(), trim.height().round()), (150.0, 200.0), "the page is artboard 2");
     let scaled = "o.coordinateOptions.horizontalScale = 100; o.coordinateOptions.verticalScale = 100.0000000005;";
     assert!(print(&mut s, "scale.pdf", scaled) >= 1, "factors that differ by a tiny amount print unlinked");
     assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["artboards"], json!("ignore"), "the saved settings stay");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An assigned `position` places an untiled print even when the saved Print Tiling origin is
+/// placed; the saved origin stays.
+#[test]
+fn an_assigned_position_replaces_a_placed_tile_origin() {
+    let base = folder("position");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let trim = |s: &mut Session, name: &str, body: &str| {
+        let file = quoted(&dir.join(name));
+        logged(
+            s,
+            &base,
+            &format!("Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({file}); {body} app.activeDocument.print(o);"),
+        );
+        let info = vectorcraft_pdf::info(&std::fs::read(dir.join(name)).unwrap(), None).unwrap();
+        let b = info.pages[0].boxes.iter().find(|(k, _)| *k == vectorcraft_pdf::CropTo::Trim).map(|(_, r)| *r).unwrap();
+        [b.x0, b.y0, b.x1, b.y1].map(f64::round)
+    };
+    let top_left = "o.coordinateOptions.position = PrintPosition.TRANSLATETOPLEFT;";
+    s.execute("print.setup", &json!({"settings": {"artboards": "range", "range": "1"}})).unwrap();
+    let plain = trim(&mut s, "plain.pdf", top_left);
+    s.execute("print.setup", &json!({"settings": {"tileOrigin": {"placed": true, "x": 100, "y": 0}}})).unwrap();
+    assert_ne!(trim(&mut s, "placed.pdf", ""), plain, "the placed origin moves the art");
+    assert_eq!(trim(&mut s, "assigned.pdf", top_left), plain, "the assigned position wins");
+    assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["tileOrigin"]["placed"], json!(true), "the saved origin stays");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -644,7 +951,8 @@ fn option_groups_print_what_their_settings_print() {
         assert!(text.starts_with("%!PS"), "{}: {}", path.display(), &text[..text.len().min(40)]);
         text.lines().filter(|l| !l.starts_with("%%CreationDate:")).collect::<Vec<_>>().join("\n")
     };
-    s.execute("file.print", &json!({"format": "postscript", "path": dir.join("plain.ps").to_string_lossy()})).unwrap();
+    // A script prints PostScript at level 2 unless `postScriptLevel` is assigned.
+    s.execute("file.print", &json!({"format": "postscript", "level": 2, "path": dir.join("plain.ps").to_string_lossy()})).unwrap();
     let plain = undated(&dir.join("plain.ps"));
     let mut wrong = Vec::new();
     let cases = [
@@ -667,7 +975,7 @@ fn option_groups_print_what_their_settings_print() {
     ];
     for (i, (body, settings)) in cases.iter().enumerate() {
         let [want, got] = ["want", "got"].map(|name| dir.join(format!("{name}{i}.ps")));
-        s.execute("file.print", &json!({"format": "postscript", "settings": settings, "path": want.to_string_lossy()})).unwrap();
+        s.execute("file.print", &json!({"format": "postscript", "level": 2, "settings": settings, "path": want.to_string_lossy()})).unwrap();
         logged(
             &mut s,
             &base,

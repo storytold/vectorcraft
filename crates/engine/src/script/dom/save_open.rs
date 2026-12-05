@@ -67,6 +67,7 @@
 //!   Page and crop options require PDF content, including PDF-compatible `.ai` and `.ait` files.
 //!   Built-in file reads by script commands reject files over 8 MiB and cap the read at 8 MiB plus one byte.
 //! - Optional arguments use defaults when omitted or `undefined`; explicit `null` throws a type error.
+//! - Each method sends command warnings to the Script Console with its name as the prefix.
 //! - `app.userInteractionLevel` starts at `UserInteractionLevel.DISPLAYALERTS` in each run. The
 //!   commands a script runs never show a dialog, so the level does not change what they do, and it
 //!   never allows a file the script's grants do not.
@@ -919,7 +920,7 @@ pub(super) fn command_warnings(h: &Host, method: &str, result: &Data) {
 /// a linked image an open could not read. → the command's answer.
 fn warned(h: &Host, method: &str, id: &str, p: &Value) -> Answer {
     let (answer, value) = super::super::command_value(h, id, p)?;
-    for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+    for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().take(super::MAX_LISTED).filter_map(Value::as_str) {
         super::super::each_line(&format!("{method}: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
     }
     Ok(answer)
@@ -963,8 +964,8 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
     let given_options = given(arg(a, 2));
     // Without options, a path ending in `.ai`, `.eps` or `.pdf` takes the defaults a new options
     // object of that format's class holds.
-    let extension = path.rsplit(['/', '\\']).next().and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
-    let by_extension = SAVE_CLASSES.iter().find(|(_, f)| Some(*f) == extension.as_deref()).map(|(c, _)| fresh(c));
+    let named_format = save_format_for_name(path, cfg!(windows)).map(|f| f.id);
+    let by_extension = SAVE_CLASSES.iter().find(|(_, f)| Some(*f) == named_format).map(|(c, _)| fresh(c));
     if let Some(o) = given_options.or(by_extension.as_ref()) {
         let name = typename(o);
         let Some((class, format)) = SAVE_CLASSES.iter().find(|(c, _)| Some(c.name) == name) else {
@@ -982,20 +983,38 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
         } else if !q.is_empty() {
             p.insert("options".into(), Value::Object(q));
         }
-    } else {
-        let format = crate::cmd::fileio::format_for_name(path).map_or_else(|| super::with_doc(h, doc, |_, st| st.format), |f| f.id);
+    }
+    // Without options, the format of the file name as the platform reads it (on Windows, without
+    // trailing dots and spaces), else the document's own.
+    if !p.contains_key("format") {
+        let format = named_format.unwrap_or_else(|| super::with_doc(h, doc, |_, st| st.format));
         p.insert("format".into(), json!(format));
     }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     p.insert("path".into(), json!(plain(real)?));
-    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "saveAs", "file.saveAs", &Value::Object(p))))?;
+    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "Document.saveAs", "file.saveAs", &Value::Object(p))))?;
     Ok(Data::Undefined)
 }
 
-/// `path` with the extension of `kind` added, unless its name already ends with one of them.
-fn with_extension(path: &str, kind: &ExportKind, svgz: bool) -> String {
-    let extensions: &[&str] = if svgz { &["svgz"] } else { kind.extensions };
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
+fn save_format_for_name(path: &str, windows: bool) -> Option<&'static crate::cmd::fileio::Format> {
+    let name = filename_for_suffix(path, windows);
+    // A name that is only a dot and an extension, such as `.pdf`, picks its format only for the
+    // `.ai`, `.eps` and `.pdf` options classes; any other name takes the usual extension rule.
+    match name.rsplit_once('.') {
+        Some(("", extension)) if SAVE_CLASSES.iter().any(|(_, f)| extension.eq_ignore_ascii_case(f)) => {
+            crate::cmd::fileio::format_for_name(&format!("x.{extension}"))
+        }
+        _ => crate::cmd::fileio::format_for_name(name),
+    }
+}
+
+pub(crate) fn filename_for_suffix(path: &str, windows: bool) -> &str {
+    let name = if windows { path.rsplit(['/', '\\']).next() } else { path.rsplit('/').next() }.unwrap_or(path);
+    if windows { name.trim_end_matches(['.', ' ']) } else { name }
+}
+
+pub(crate) fn with_extension(path: &str, extensions: &[&str], windows: bool) -> String {
+    let name = filename_for_suffix(path, windows).to_lowercase();
     match extensions.first() {
         Some(first) if !extensions.iter().any(|e| name.ends_with(&format!(".{e}"))) => format!("{path}.{first}"),
         _ => path.to_string(),
@@ -1058,10 +1077,10 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     } else {
         p.insert("useArtboards".into(), json!(false));
     }
-    let named = with_extension(path, &kind, svgz);
+    let named = with_extension(path, if svgz { &["svgz"] } else { kind.extensions }, cfg!(windows));
     let real = h.disk.borrow().save_target(&named).map_err(|m| refused(m, &named))?;
     p.insert("path".into(), json!(plain(real)?));
-    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "exportFile", "document.export", &Value::Object(p))))?;
+    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "Document.exportFile", "document.export", &Value::Object(p))))?;
     Ok(Data::Undefined)
 }
 
@@ -1110,9 +1129,19 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
     }
     // The command opens the given path; a real path that is not valid UTF-8 is still refused.
     let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
+    // The document's size is read before any of it is; a placed image keeps its own limit and message.
+    if std::fs::metadata(&real).is_ok_and(|m| m.len() > super::super::files::MAX_OPEN_BYTES) {
+        return Err(refused(super::super::files::OPEN_TOO_LARGE, path));
+    }
     plain(real)?;
     p.insert("path".into(), json!(plain(std::path::PathBuf::from(path))?));
-    let r = exactly(h, || warned(h, "open", "document.open", &Value::Object(p)))?;
+    let r = crate::cmd::fileio::with_read_limit(super::super::files::MAX_OPEN_BYTES as usize, || {
+        exactly(h, || warned(h, "app.open", "document.open", &Value::Object(p)))
+    })
+    .map_err(|e| match e {
+        HostError::Error(message) if message == crate::cmd::fileio::READ_TOO_LARGE => refused(super::super::files::OPEN_TOO_LARGE, path),
+        e => e,
+    })?;
     let index = match &r {
         Data::Object(items) => items.iter().find_map(|(k, v)| match (k.as_str(), v) {
             ("index", Data::Number(n)) => whole(*n).and_then(|i| usize::try_from(i).ok()),
@@ -1283,7 +1312,7 @@ fn doc_close(h: &Host, a: &[Data]) -> Answer {
                 let name = super::with_doc(h, doc, |_, st| st.title());
                 let real = h.disk.borrow().save_target(&path).map_err(|m| refused(m, &name))?;
                 let p = json!({"path": plain(real)?, "format": format});
-                exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "close", "file.saveAs", &p)))?;
+                exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "Document.close", "file.saveAs", &p)))?;
             }
             _ => return Err(HostError::Error(UNSAVED_CHANGES.into())),
         }
@@ -1339,4 +1368,38 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
     })
     .chain(screens::classes(link))
     .collect()
+}
+
+#[cfg(test)]
+mod save_format_tests {
+    use super::save_format_for_name;
+
+    #[test]
+    fn save_as_selects_the_format_from_windows_filename_aliases() {
+        for extension in ["svg", "svgz", "ai", "eps", "pdf"] {
+            for suffix in [".", " ", ". .  ", "..."] {
+                for prefix in ["", "/exports/", "C:\\exports\\"] {
+                    let name = format!("{prefix}drawing.{}{suffix}", extension.to_ascii_uppercase());
+                    assert_eq!(save_format_for_name(&name, true).map(|f| f.id), Some(extension), "{name}");
+                    assert!(save_format_for_name(&name, false).is_none(), "{name}");
+                }
+            }
+        }
+        for name in ["drawing", "drawing. . ", "drawing.svg\t", "drawing.svg\u{a0}", "folder.svg/drawing", "folder.svg\\drawing"] {
+            assert!(save_format_for_name(name, true).is_none(), "{name}");
+        }
+        // Production passes `cfg!(windows)`; a Windows host still splits this name at the backslash.
+        #[cfg(unix)]
+        assert_eq!(save_format_for_name("proof\\.svg", false).map(|f| f.id), Some("svg"));
+        #[cfg(windows)]
+        assert!(save_format_for_name("proof\\.svg", false).is_none());
+        for windows in [false, true] {
+            assert_eq!(save_format_for_name(".pdf", windows).map(|f| f.id), Some("pdf"));
+            assert!(save_format_for_name(".svg", windows).is_none());
+            assert!(save_format_for_name("/exports/.png", windows).is_none());
+            assert_eq!(save_format_for_name("/exports/.eps", windows).map(|f| f.id), Some("eps"));
+            assert_eq!(save_format_for_name("drawing.svg", windows).map(|f| f.id), Some("svg"));
+            assert_eq!(save_format_for_name("drawing.svgz", windows).map(|f| f.id), Some("svgz"));
+        }
+    }
 }
