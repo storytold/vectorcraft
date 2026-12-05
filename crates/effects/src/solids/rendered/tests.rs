@@ -792,6 +792,37 @@ fn rendered_images_are_reused_until_an_input_changes() {
     assert_eq!(count(), start + 5, "a new document resolution reuses the image");
 }
 
+/// The draft art, drawn while a 3D and Materials panel control is dragged, holds the image Low
+/// quality draws at every quality, and reuses it; the drawn art keeps the effect's own quality.
+#[test]
+fn a_draft_draws_the_low_quality_image() {
+    let pixels = |art: &Node| images(art).iter().map(|i| i.pixels.as_ref().map(|b| b.bytes.to_vec())).collect::<Vec<_>>();
+    let draft = |n: &Node| {
+        crate::revolve_art_draft_in(None, n).or_else(|| super::super::solid_art_draft_in(None, n)).unwrap_or_else(|| panic!("no draft art for {n:?}"))
+    };
+    for id in FOUR {
+        let at = |quality: &str| solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered", "quality": quality}}));
+        let (low, high) = (at("low"), at("high"));
+        let low_image = pixels(&drawn(&low));
+        assert_eq!(low_image.len(), 1, "{id}: Low draws one image");
+        assert_ne!(pixels(&drawn(&high)), low_image, "{id}: High draws its own image");
+        let before = RASTERIZATIONS.with(|count| count.get());
+        assert_eq!(pixels(&draft(&high)), low_image, "{id}: a draft of High draws the Low image");
+        assert_eq!(pixels(&draft(&low)), low_image, "{id}: a draft of Low draws the Low image");
+        assert_eq!(RASTERIZATIONS.with(|count| count.get()), before, "{id}: a draft reuses the Low image");
+        let group = |quality: &str| {
+            let member =
+                Node::path(NodeId(11), square(100.0, 100.0, 100.0), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
+            let mut g = Node::group(NodeId(10), vec![std::sync::Arc::new(member)]);
+            g.appearance.effects.push(crate::new_effect(id, &json!({"render": {"mode": "rendered", "quality": quality}})).unwrap());
+            g
+        };
+        let low_group = pixels(&drawn(&group("low")));
+        assert_eq!(low_group.len(), 1, "{id}: a Low group draws one image");
+        assert_eq!(pixels(&draft(&group("high"))), low_group, "{id}: a draft of a High group draws the Low image");
+    }
+}
+
 /// A group whose 3D effect holds a member with a blending mode or an opacity mask draws the shaded
 /// faces, which apply them; without either, the group draws the image.
 #[test]

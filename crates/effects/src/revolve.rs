@@ -1107,6 +1107,12 @@ pub fn revolve_art_drawn_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     art_reporting(doc, n, false, Build::Draw, &mut None)
 }
 
+/// [`revolve_art_drawn_in`] as the canvas draws it while a 3D and Materials panel control is
+/// dragged: a rendered image is made at Low quality, whatever quality the effect holds.
+pub fn revolve_art_draft_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    art_reporting(doc, n, false, Build::Draft, &mut None)
+}
+
 /// [`revolve_art_in`], or with `expand` Revolve's Expand Appearance art, built for `build`, with
 /// the reason a rendered image can't be made kept in `warning`.
 pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warning: &mut Option<String>) -> Option<Node> {
@@ -1245,7 +1251,7 @@ fn surface_image(
     warning: &mut Option<String>,
 ) -> Option<Arc<Node>> {
     let p = merged_params(&fx.id, &fx.params);
-    let settings = crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?;
+    let settings = to.build.settings(crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?);
     let paint = item.paint();
     let opacity = item.opacity();
     let result = if crate::solids::rendered::reshapes_paths_only(later) {
@@ -1289,7 +1295,7 @@ fn members_image(
     warning: &mut Option<String>,
 ) -> Option<Arc<Node>> {
     let p = merged_params(&fx.id, &fx.params);
-    let settings = crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?;
+    let settings = to.build.settings(crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?);
     let profiles = shapes.iter().filter(|s| surface_item(&s.items).is_some());
     let surfaces = profiles.clone().filter_map(|s| surface_item(&s.items));
     let result = if profiles.clone().next().is_none() {
