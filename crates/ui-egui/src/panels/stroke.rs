@@ -921,7 +921,6 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
             && brushed != Some(true)
             && crate::menus::enabled(app, "stroke.widthProfile.delete"),
         can_reset: crate::menus::enabled(app, "stroke.widthProfile.reset"),
-        can_reorder: brushed != Some(true),
     };
     let select = ProfileSelect::new(tl!("Profile"), Bind::given(picked), entries, paint_profile, actions);
     let select = match unlisted {
@@ -953,12 +952,6 @@ fn apply_profile_action(app: &mut VectorcraftApp, action: ProfileAction) {
         }
         ProfileAction::Reset => {
             crate::dialogs::confirm::ask(app, tl!("Do you want to reset profiles?"), "", "stroke.widthProfile.reset", json!({}));
-        }
-        ProfileAction::Move { name, to } => {
-            crate::menus::invoke(app, "stroke.widthProfile.move", json!({"name": name, "to": to}));
-        }
-        ProfileAction::Rename { name, to } => {
-            crate::menus::invoke(app, "stroke.widthProfile.rename", json!({"name": name, "to": to}));
         }
     }
 }

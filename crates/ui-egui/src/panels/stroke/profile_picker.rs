@@ -1,7 +1,7 @@
 //! The Variable Width Profile dropdown (`ProfileSelect`): a combo box whose popup shows the width
-//! profile list with drag/keyboard reordering (keeping Uniform pinned first), built-in labels and
-//! captionless user-added thumbnails, right-click row actions, and a footer bar with Add to
-//! Profiles…, Delete Profile, and Reset Profiles.
+//! profile list with built-in labels and captionless user-added thumbnails, a right-click Delete
+//! Profile on saved rows, and a footer bar with Add to Profiles…, Delete Profile, and Reset
+//! Profiles.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -9,14 +9,14 @@ use std::collections::HashSet;
 use craft::behavior::nav::{StepResult, ValueAxes, ValueSteps};
 use craft::behavior::overlay::MinWidth;
 use craft::behavior::{
-    CancelReason, ColumnKey, ColumnWidth, DisplayOrder, EditEvent, GesturePhase, HitLevel, HitPriority, IconId, ItemSource, Metrics, NavMove,
-    PartKey, Proposal, Selection, Sense, TypeAhead, WheelPhase, wheel_step,
+    CancelReason, ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, HitLevel, HitPriority, IconId, ItemSource, Metrics, NavMove, PartKey,
+    Proposal, Selection, Sense, TypeAhead, WheelPhase, wheel_step,
 };
 use craft::ui::contract::overlay::OverlayFit;
 use craft::ui::contract::{
     Access, ActivateOn, Bind, BindMut, CollectionEvent, ColumnSpec, Common, Component, Cx, Edit as _, EditResponse, Focus as _, HoverLead, Input,
-    LeadOnOpen, LeadSource, ListDrag, MeasureCx, Outcome, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Popup, PopupHandle,
-    Props, ReorderRule, Role, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _, request_rename,
+    LeadOnOpen, LeadSource, MeasureCx, Outcome, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Popup, PopupHandle, Props, Role,
+    Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _,
 };
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize};
@@ -31,7 +31,6 @@ use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::style::{ComponentStyle, StyleCx, SurfaceLook};
 use egui::{Rect, Response, Vec2};
 
-const UNIFORM_ID: &str = "uniform";
 const PROFILE_COL: ColumnKey = ColumnKey::new("profile");
 const DROPDOWN_MIN_WIDTH: f32 = 132.0;
 const CLOSED_MAX_WIDTH: f32 = 145.0;
@@ -54,10 +53,6 @@ impl ProfileRowKey {
             ProfileRowKey::Profile(id) => Some(id.as_str()),
             ProfileRowKey::Separator => None,
         }
-    }
-
-    fn is_reorderable(&self) -> bool {
-        self.profile().is_some_and(|id| id != UNIFORM_ID)
     }
 }
 
@@ -135,27 +130,24 @@ pub(super) struct ProfileOption {
     pub label: String,
     /// Profile silhouette samples (`None` for Uniform).
     pub points: Option<Vec<ProfileSample>>,
-    /// Built-in profiles keep their text captions in the dropdown and cannot be renamed.
+    /// Built-in profiles keep their text captions in the dropdown and cannot be deleted.
     pub built_in: bool,
 }
 
-/// Enable state for the management controls inside the dropdown footer and row menu.
+/// Enable state for the management controls inside the dropdown footer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ProfileActions {
     pub can_add: bool,
     pub can_delete: bool,
     pub can_reset: bool,
-    pub can_reorder: bool,
 }
 
-/// A management action requested by the dropdown footer, row menu, drag-reorder, or inline rename.
+/// A management action requested by the dropdown footer or a saved row's menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ProfileAction {
     Add,
     Delete(Option<String>),
     Reset,
-    Move { name: String, to: usize },
-    Rename { name: String, to: String },
 }
 
 /// Output of [`ProfileSelect`]: the underlying profile pick/preview edit and any management action.
@@ -453,8 +445,7 @@ impl Component for ProfileSelect {
             cx.memory::<PickerMemory>().reveal_on_open.take().or_else(|| fresh.then(|| current.clone()).flatten()).map(ProfileRowKey::Profile);
         let selection = current.as_ref().map_or_else(Selection::default, |id| Selection::single(ProfileRowKey::Profile(id.clone())));
         let saved: HashSet<String> = self.entries.iter().filter(|e| !e.built_in).map(|e| e.id.clone()).collect();
-        let can_reorder = self.actions.can_reorder && self.has_separator();
-        let view = PopupView { list_id, selection: &selection, reveal: reveal.as_ref(), saved: &saved, can_reorder };
+        let view = PopupView { list_id, selection: &selection, reveal: reveal.as_ref(), saved: &saved };
 
         let body_out = ui.show(popup, overlay, |ui, _| show_popup_body(ui, cx, self, view));
 
@@ -511,24 +502,6 @@ impl ProfileSelect {
                     cx.memory::<PickerMemory>().previewed = false;
                     popup.close(cx);
                 }
-                CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) => {
-                    if let ProfileRowKey::Profile(key) = &after.key
-                        && key != UNIFORM_ID
-                    {
-                        self.action = Some(ProfileAction::Move { name: key.clone(), to: after.to.saturating_sub(2) });
-                    }
-                }
-                CollectionEvent::Rename(edit) => {
-                    let ended = matches!(edit.phase(), Some(GesturePhase::Commit) | None);
-                    if let Some(rename) = edit.value().filter(|_| ended)
-                        && let ProfileRowKey::Profile(key) = &rename.key
-                    {
-                        let trimmed = rename.name.trim();
-                        if !trimmed.is_empty() && trimmed != key {
-                            self.action = Some(ProfileAction::Rename { name: key.clone(), to: trimmed.to_owned() });
-                        }
-                    }
-                }
                 _ => {}
             }
         }
@@ -541,7 +514,6 @@ struct PopupView<'a> {
     selection: &'a Selection<ProfileRowKey>,
     reveal: Option<&'a ProfileRowKey>,
     saved: &'a HashSet<String>,
-    can_reorder: bool,
 }
 
 fn show_popup_body(
@@ -563,10 +535,9 @@ fn show_popup_body(
     Stack::new()
         .fill_width()
         .footer(|ui, _| {
-            footer_action = show_footer(ui, view.list_id, actions, view.saved);
+            footer_action = show_footer(ui, actions);
         })
         .show(ui, |ui, _| {
-            let saved_for_rename = view.saved.clone();
             let mut list = List::<ProfileRowKey>::options(label.clone())
                 .id(view.list_id)
                 .header(false)
@@ -574,15 +545,7 @@ fn show_popup_body(
                 .hover_lead(HoverLead::Lead)
                 .activate(ActivateOn::Click)
                 .lead_on_open(LeadOnOpen::First)
-                .selection(Bind::given(view.selection.clone()))
-                .can_rename(move |key: &ProfileRowKey| key.profile().is_some_and(|id| saved_for_rename.contains(id)));
-
-            if view.can_reorder {
-                list = list
-                    .can_drag(|key: &ProfileRowKey| key.is_reorderable())
-                    .reorder(ReorderRule::new())
-                    .accepts(|drag, _, insert| drag.keys.iter().all(ProfileRowKey::is_reorderable) && insert >= 2);
-            }
+                .selection(Bind::given(view.selection.clone()));
             if let Some(key) = view.reveal {
                 list = list.reveal(key.clone());
             }
@@ -615,40 +578,28 @@ fn show_popup_body(
 
     let list_response = list_resp.unwrap_or_else(|| ui.response().clone());
     for event in &events {
+        // Only a saved row has a menu: its one item deletes it, and a built-in can't be deleted.
         if let CollectionEvent::ContextMenu(request) = event
             && let Some(id) = request.key.profile()
+            && view.saved.contains(id)
         {
             cx.memory::<PickerMemory>().menu = Some(id.to_owned());
         }
     }
-    let menu_action = show_row_menu(ui, cx, picker, view.list_id, &list_response, view.saved);
+    let menu_action = show_row_menu(ui, cx, picker, &list_response);
     (events, footer_action, menu_action)
 }
 
-fn show_footer(ui: &mut egui::Ui, list_id: egui::Id, actions: ProfileActions, saved: &HashSet<String>) -> Option<ProfileAction> {
-    // Only saved profiles can be deleted; the built-in ones stay in the list.
-    let droppable = saved.clone();
-    let is_saved = move |key: &ProfileRowKey| key.profile().is_some_and(|id| droppable.contains(id));
+fn show_footer(ui: &mut egui::Ui, actions: ProfileActions) -> Option<ProfileAction> {
     // End-edge placement lays out actions from the right edge inward, so index 0 (`Reset Profiles`)
     // sits rightmost, with `Delete Profile` and `Add to Profiles` to its left.
     let bar = FooterBar::actions([
         FooterAction::new(IconId::new("rotate-ccw"), tl!("Reset Profiles")).enabled(actions.can_reset),
-        FooterAction::new(IconId::new("trash-2"), tl!("Delete Profile"))
-            .enabled(actions.can_delete)
-            .takes_drops_disabled(true)
-            .drop_hint(tl!("Delete Profile"))
-            .accepts_drops::<ListDrag<ProfileRowKey>>(move |drag| drag.list == list_id && drag.keys.iter().any(&is_saved)),
+        FooterAction::new(IconId::new("trash-2"), tl!("Delete Profile")).enabled(actions.can_delete),
         FooterAction::new(IconId::new("dc-new-item"), tl!("Add to Profiles")).enabled(actions.can_add),
     ])
     .show_footer(ui);
 
-    if let Some(drop) = &bar.dropped
-        && drop.index == 1
-        && let Some(id) = drop.payload::<ListDrag<ProfileRowKey>>().and_then(|d| d.keys.iter().find_map(ProfileRowKey::profile))
-        && saved.contains(id)
-    {
-        return Some(ProfileAction::Delete(Some(id.to_owned())));
-    }
     match bar.picked {
         Some(0) => Some(ProfileAction::Reset),
         Some(1) => Some(ProfileAction::Delete(None)),
@@ -657,56 +608,21 @@ fn show_footer(ui: &mut egui::Ui, list_id: egui::Id, actions: ProfileActions, sa
     }
 }
 
-fn show_row_menu(
-    ui: &mut egui::Ui,
-    cx: &mut Cx<'_, ProfileSelect>,
-    picker: &ProfileSelect,
-    list_id: egui::Id,
-    anchor: &Response,
-    saved: &HashSet<String>,
-) -> Option<ProfileAction> {
+fn show_row_menu(ui: &mut egui::Ui, cx: &mut Cx<'_, ProfileSelect>, picker: &ProfileSelect, anchor: &Response) -> Option<ProfileAction> {
     let target = cx.memory::<PickerMemory>().menu.clone()?;
-    let Some(entry) = picker.option(&target) else {
+    let Some(entry) = picker.option(&target).filter(|e| !e.built_in) else {
         cx.memory::<PickerMemory>().menu = None;
         return None;
     };
     let title = entry.label.clone();
-    let is_uniform = target == UNIFORM_ID;
-    let is_saved = saved.contains(&target);
-    let pos = picker.entries.iter().position(|e| e.id == target).unwrap_or(0);
-    let last = picker.entries.len().saturating_sub(1);
-    let can_up = !is_uniform && picker.actions.can_reorder && pos > 1;
-    let can_down = !is_uniform && picker.actions.can_reorder && pos < last;
 
     let mut action = None;
-    let mut start_rename = false;
     let shown = Menu::context(title, anchor).show(ui, |ui, _| {
-        if is_uniform {
-            if MenuItem::new(tl!("Reset Profiles")).enabled(picker.actions.can_reset).show(ui).ran {
-                action = Some(ProfileAction::Reset);
-            }
-            return;
-        }
-        if MenuItem::new(tl!("Move Up")).enabled(can_up).show(ui).ran {
-            // `entries[1..]` holds reorderable items, so removing `target` at `pos - 1` and placing
-            // it one slot earlier targets `pos - 2`.
-            action = Some(ProfileAction::Move { name: target.clone(), to: pos.saturating_sub(2) });
-        }
-        if MenuItem::new(tl!("Move Down")).enabled(can_down).show(ui).ran {
-            // After removing `target` at `pos - 1`, placing it one slot later targets `pos`.
-            action = Some(ProfileAction::Move { name: target.clone(), to: pos });
-        }
-        if is_saved && MenuItem::new(tl!("Rename…")).show(ui).ran {
-            start_rename = true;
-        }
-        if is_saved && MenuItem::new(tl!("Delete Profile")).show(ui).ran {
+        if MenuItem::new(tl!("Delete Profile")).show(ui).ran {
             action = Some(ProfileAction::Delete(Some(target.clone())));
         }
     });
-    if start_rename {
-        request_rename(ui, list_id, &ProfileRowKey::Profile(target));
-    }
-    if action.is_some() || start_rename || shown.closed.is_some() {
+    if action.is_some() || shown.closed.is_some() {
         cx.memory::<PickerMemory>().menu = None;
     }
     action

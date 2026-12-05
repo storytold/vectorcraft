@@ -325,7 +325,6 @@ fn arrowhead_select_lists_the_notched_arrow_after_arrow() {
 fn dropdown_footer_manages_profiles_and_confirms_reset() {
     use craft::ui::contract::Role;
     use craft::ui::dialog::StackDialog as _;
-    use egui::Modifiers;
 
     let mut session = vectorcraft_engine::Session::new();
     session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
@@ -368,21 +367,6 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
     assert!(popup_captions.is_empty(), "user-added profile shows no caption text in the pulldown: {popup_captions:?}");
     assert!(!panel.painted("Wave").is_empty(), "built-in profile still shows its caption text");
 
-    // Dragging a user-added profile row reorders it past built-in profiles while keeping Uniform first.
-    let wave_rect = panel.rect("Wave");
-    let saved_rect = panel.rect(&saved_label);
-    let top_target = wave_rect.left_top() + egui::vec2(wave_rect.width() * 0.75, 2.0);
-    panel.drag_between(saved_rect.center(), top_target, Modifiers::NONE);
-    let order_after_drag: Vec<String> = panel.app().session.profile_entries().map(|e| e.id.to_owned()).collect();
-    let saved_pos = order_after_drag.iter().position(|id| id == &saved_label).unwrap();
-    let wave_pos = order_after_drag.iter().position(|id| id == "wave").unwrap();
-    assert_eq!(order_after_drag[0], "uniform", "Uniform stays first after drag reorder");
-    assert!(
-        saved_pos < wave_pos,
-        "custom profile reordered ahead of Wave by dragging (saved_rect={saved_rect:?}, wave_rect={wave_rect:?}, open_after={}): {order_after_drag:?}",
-        panel.shows("Reset Profiles")
-    );
-
     // No three-dot menu buttons appear next to any profile row.
     assert!(!panel.shows("More (Uniform)"));
     assert!(!panel.shows("More (Wave)"));
@@ -419,7 +403,7 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
 }
 
 #[test]
-fn dropdown_reordering_moves_presets_via_row_menu_and_keeps_uniform_pinned() {
+fn dropdown_row_menu_deletes_saved_profiles_only() {
     use craft::ui::contract::Role;
 
     let mut session = vectorcraft_engine::Session::new();
@@ -431,36 +415,20 @@ fn dropdown_reordering_moves_presets_via_row_menu_and_keeps_uniform_pinned() {
 
     let app = crate::VectorcraftApp::new(session, Default::default());
     let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
-
-    assert!(panel.rect("Profile").width() <= 165.0, "closed dropdown shrinks to compact width: {:?}", panel.rect("Profile"));
     panel.click_role("Profile", Role::COMBO_BOX);
 
-    // Uniform's context menu only exposes Reset Profiles and never offers Move Up / Move Down.
-    panel.secondary_click("Uniform");
-    assert!(panel.shows_role("Reset Profiles", Role::MENU_ITEM), "Uniform menu shows Reset Profiles");
-    assert!(!panel.shows("Move Up"), "Uniform cannot move up");
-    assert!(!panel.shows("Move Down"), "Uniform cannot move down");
-    assert!(!panel.shows_role("Delete Profile", Role::MENU_ITEM), "Uniform cannot be deleted");
-    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    // A built-in row offers no Delete Profile.
+    for built_in in ["Uniform", "Wave"] {
+        panel.secondary_click(built_in);
+        assert!(!panel.shows_role("Delete Profile", Role::MENU_ITEM), "{built_in} can't be deleted");
+    }
 
-    // Moving saved profile "Mine" up moves it ahead of Wave while leaving Uniform at index 0.
+    // A saved row's menu deletes it.
     panel.secondary_click("Mine");
-    assert!(panel.shows_role("Rename…", Role::MENU_ITEM), "saved profile exposes Rename…");
-    assert!(panel.shows_role("Delete Profile", Role::MENU_ITEM), "saved profile exposes Delete Profile");
-    panel.click("Move Up");
-
-    let ids: Vec<String> = panel.app().session.profile_entries().map(|e| e.id.to_owned()).collect();
-    assert_eq!(ids[0], "uniform", "Uniform remains pinned first after reordering");
-    assert_eq!(ids[ids.len() - 2], "Mine", "Mine moves up one slot before Wave");
-
-    // Move built-in "Wave" up past "Mine" too.
-    panel.secondary_click("Wave");
-    panel.click("Move Up");
-    let ids_after: Vec<String> = panel.app().session.profile_entries().map(|e| e.id.to_owned()).collect();
-    assert_eq!(ids_after[0], "uniform");
-    let wave_pos = ids_after.iter().position(|id| id == "wave").unwrap();
-    let mine_pos = ids_after.iter().position(|id| id == "Mine").unwrap();
-    assert!(wave_pos < mine_pos, "built-in preset reorders past saved profile: {ids_after:?}");
+    assert!(panel.shows_role("Delete Profile", Role::MENU_ITEM), "a saved profile offers Delete Profile");
+    panel.click_menu_item("Delete Profile");
+    assert!(!panel.app().session.profile_entries().any(|e| e.id == "Mine"), "the saved profile is deleted");
+    assert!(panel.app().session.profile_entries().any(|e| e.id == "wave"), "the built-ins stay");
 }
 
 #[test]
