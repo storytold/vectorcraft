@@ -12026,7 +12026,8 @@ Placement does not trim composite font or character set names as `type.composite
 effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with several files: headless, drive it
 with `pointer_gesture` (a click places at 100% with the top-left corner there, a drag at the dragged size) and
 `press_key` (Left/Right/Up/Down cycle, Escape discards the current file). The place tool's state includes a
-read-only `sourceIndex`: the current file's zero-based position in the original load, or null when empty.
+read-only `sourceIndex`: the current file's zero-based position in the original load, or null when empty, and a
+read-only `total`: how many files the load held (0 when empty), which the app's cursor shows as `count/total`.
 It stays with that file when other files are placed or discarded; `current` indexes the remaining files.
 In the app, same-named files also keep their own queued size and password requirement. Choosing another PDF
 page after a cursor click places that page at its own size; a drag keeps the chosen box.

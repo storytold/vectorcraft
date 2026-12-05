@@ -464,6 +464,17 @@ impl Panel {
         part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())
     }
 
+    /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
+    pub(crate) fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
+        let tree = self.fixture.tree();
+        self.fixture
+            .by_role(role)
+            .into_iter()
+            .find(|target| tree.value_of(target.node) == Some(value))
+            .unwrap_or_else(|| panic!("no {role:?} with value {value:?}"))
+            .rect
+    }
+
     /// The value text of the control named `name`.
     pub(crate) fn value(&self, name: &str) -> Option<String> {
         self.fixture.tree().value_of(self.look(name).node).map(str::to_owned)
