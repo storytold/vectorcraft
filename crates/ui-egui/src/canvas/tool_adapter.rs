@@ -866,7 +866,8 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     response
 }
 
-/// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture.
+/// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture, and the
+/// loaded place cursor's file over them.
 fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass, view_info: ViewInfo) {
     let Some(space) = pass.space else { return };
     let revolve = crate::dialogs::three_d::gizmo_shown(app);
@@ -892,6 +893,16 @@ fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass, view_in
         }
     }
     super::overlays::show(app, ui, &space, &list, &extra);
+    // The loaded place cursor shows its current file and the files left beside the pointer, while the canvas has the
+    // pointer and no view tool is held.
+    if app.session.tool_id() == "place"
+        && app.ui.screen_mode < 3
+        && app.hover_doc.is_some()
+        && !view_tool_held(app)
+        && let Some(at) = ui.input(|i| i.pointer.hover_pos())
+    {
+        crate::place::cursor_overlay(app, ui, at, space.view.rect, super::overlays::BADGE_OFFSET);
+    }
 }
 
 /// Whether the canvas has a tool gesture in progress. Only the current window's body is live: panes and the other
