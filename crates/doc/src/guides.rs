@@ -30,17 +30,39 @@ pub struct Guide {
     /// Hidden on its own (its layer's visibility is separate).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Optional finite span `(a, b)` along the guide's axis (`(y0, y1)` for a vertical guide,
+    /// `(x0, x1)` for a horizontal one), with `a < b`. None: runs across its artboard (an
+    /// artboard guide) or the whole canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<(f64, f64)>,
 }
 
 impl Guide {
     /// A canvas guide.
     pub fn new(vertical: bool, pos: f64) -> Self {
-        Self { vertical, pos, artboard: None, layer: None, id: None, name: None, locked: false, hidden: false }
+        Self { vertical, pos, artboard: None, layer: None, id: None, name: None, locked: false, hidden: false, span: None }
     }
 
-    /// Moved by `d` (a vertical guide across, a horizontal one down).
+    /// Normalize an optional finite span `(a, b)`:
+    /// - `None` stays `None`.
+    /// - Non-finite endpoints (`NaN`, `±∞`) or zero-length (`a == b`) clear to `None` (a full guide).
+    /// - Reversed endpoints (`a > b`) are ordered as `(b, a)`.
+    pub fn clean_span(span: Option<(f64, f64)>) -> Option<(f64, f64)> {
+        let (a, b) = span?;
+        if !a.is_finite() || !b.is_finite() || a == b {
+            return None;
+        }
+        Some(if a < b { (a, b) } else { (b, a) })
+    }
+
+    /// Moved by `d` (a vertical guide across by `d.x` and its finite span along by `d.y`; a
+    /// horizontal guide down by `d.y` and its finite span along by `d.x`).
     pub fn moved(&self, d: Vec2) -> Self {
-        Self { pos: self.pos + if self.vertical { d.x } else { d.y }, ..self.clone() }
+        let span = self.span.map(|(a, b)| {
+            let along = if self.vertical { d.y } else { d.x };
+            (a + along, b + along)
+        });
+        Self { pos: self.pos + if self.vertical { d.x } else { d.y }, span, ..self.clone() }
     }
 }
 
