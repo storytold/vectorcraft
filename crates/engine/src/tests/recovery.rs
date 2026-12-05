@@ -517,8 +517,8 @@ fn folder_areas_are_locked_by_running_apps() {
     let mine = b.recovery.own_area().unwrap().to_string();
     assert!(dir.join(&mine).join("Untitled-1-1.vectorcraft").is_file());
     // An empty folder a crash left (no copies) is tidied by the next list.
-    std::fs::create_dir_all(dir.join("123-1")).unwrap();
-    std::fs::write(dir.join("123-1").join(".lock"), b"").unwrap();
+    drop(store.lock("123-1").unwrap());
+    assert!(dir.join("123-1").join(".lock").is_file());
     b.execute("file.recovery.list", &json!({})).unwrap();
     assert!(!dir.join("123-1").exists());
     // B quits with nothing unsaved: its folder goes too.
@@ -526,6 +526,37 @@ fn folder_areas_are_locked_by_running_apps() {
     b.execute("file.close", &json!({})).unwrap();
     cmd::recovery::forget_all(&mut b);
     assert!(!dir.join(&mine).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The recovery folder can be one the user keeps other folders in (the desktop): listing, restoring
+/// and discarding copies, and quitting, never lock, empty or remove a folder the store didn't make,
+/// even one named like an area that has a lock file of its own (#9667).
+#[test]
+fn folders_the_store_did_not_make_are_left_alone() {
+    let dir = std::env::temp_dir().join(format!("vc-recovery-foreign-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let user = dir.join("data-tracking");
+    let named = dir.join("2024-1");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::create_dir_all(&named).unwrap();
+    std::fs::write(user.join("data-tracking.txt"), b"mine").unwrap();
+    std::fs::write(named.join("notes.json"), b"{}").unwrap();
+    std::fs::write(named.join(".lock"), b"").unwrap();
+    let (a, area) = saved_in(&dir);
+    drop(a);
+    let mut b = Session::new();
+    b.prefs.recovery_folder = dir.to_string_lossy().to_string();
+    assert_eq!(offered(&mut b), ["Untitled-1"], "the crashed app's copy is still offered");
+    b.execute("file.recovery.restore", &json!({})).unwrap();
+    b.execute("file.recovery.discard", &json!({})).unwrap();
+    b.execute("file.recovery.list", &json!({})).unwrap();
+    b.execute("file.close", &json!({})).unwrap();
+    cmd::recovery::forget_all(&mut b);
+    assert!(!dir.join(&area).exists(), "the store's own areas still go");
+    assert_eq!(std::fs::read(user.join("data-tracking.txt")).unwrap(), b"mine");
+    assert!(!user.join(".lock").exists(), "no lock file is made in a folder the store didn't make");
+    assert!(named.join("notes.json").is_file() && named.join(".lock").is_file());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -773,7 +804,7 @@ fn an_area_tidied_away_before_it_is_locked_is_busy() {
     std::fs::remove_file(&path).unwrap();
     assert!(matches!(FolderStore::take(opened, &path), Ok(Lock::Busy)));
     // The folder went before it was checked or its lock file opened.
-    std::fs::remove_dir(&area).unwrap();
+    std::fs::remove_dir_all(&area).unwrap();
     assert!(matches!(FolderStore::lock_area(&area), Ok(Lock::Busy)));
     // A lock file made again under the same name is not the one opened, also where it keeps the
     // removed one's creation time (NTFS does within 15 seconds).

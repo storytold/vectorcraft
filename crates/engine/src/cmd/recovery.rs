@@ -128,6 +128,12 @@ pub trait RecoveryStore: Send + Sync {
     fn announced(&self, _area: &str) -> Option<bool> {
         None
     }
+    /// Did this app make area `area`, so tidying it away removes nothing else (default: yes)? An
+    /// area it can't prove it made keeps every entry: its copies are still offered, restored and
+    /// discarded one by one, but nothing else in it is removed.
+    fn made(&self, _area: &str) -> bool {
+        true
+    }
     /// Tidy away area `area` once it holds no copies (its lock file and folder). The caller holds
     /// the area until this returns.
     fn remove_area(&self, _area: &str) {}
@@ -247,6 +253,12 @@ pub struct FolderStore(std::path::PathBuf);
 #[cfg(not(target_arch = "wasm32"))]
 const LOCK_FILE: &str = ".lock";
 
+/// The file that marks a folder as an area a [`FolderStore`] made, and what it holds. Only an area
+/// with it is ever tidied away, and only in such an area is a lock file made: a folder the store
+/// didn't make (the recovery folder can be one the user keeps other folders in) is left alone.
+#[cfg(not(target_arch = "wasm32"))]
+const AREA_MARK: (&str, &str) = (".vectorcraft-recovery-area", "VectorCraft Data Recovery area\n");
+
 #[cfg(not(target_arch = "wasm32"))]
 impl FolderStore {
     pub fn new(folder: impl Into<std::path::PathBuf>) -> Self {
@@ -256,6 +268,40 @@ impl FolderStore {
     /// Is `part` a plain file or folder name (no separators, not hidden)?
     fn plain(part: &str) -> bool {
         !part.starts_with('.') && std::path::Path::new(part).file_name().is_some_and(|f| f == part)
+    }
+
+    /// Is `name` an area's name as [`claim`] makes them (`<digits>-<digits>`)? Other folders in the
+    /// recovery folder are no areas.
+    fn area_name(name: &str) -> bool {
+        let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+        name.split_once('-').is_some_and(|(a, b)| digits(a) && digits(b))
+    }
+
+    /// Did this store make area folder `dir` ([`AREA_MARK`])?
+    fn marked(dir: &std::path::Path) -> bool {
+        let mark = dir.join(AREA_MARK.0);
+        Self::own_area(dir).is_ok()
+            && std::fs::symlink_metadata(&mark).is_ok_and(|m| m.file_type().is_file())
+            && std::fs::read(&mark).is_ok_and(|b| b == AREA_MARK.1.as_bytes())
+    }
+
+    /// Make area folder `dir` (and the store's folder) unless it is there, marked as made by this
+    /// store ([`AREA_MARK`]). A folder that is there already stays as it is.
+    fn make_area(&self, dir: &std::path::Path) -> std::result::Result<(), String> {
+        Self::create_area(&self.0)?;
+        let mut builder = std::fs::DirBuilder::new();
+        // Not recursive: whether this call made the folder tells whether it is the store's.
+        builder.recursive(false);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(dir) {
+            Ok(()) => {
+                let mark = dir.join(AREA_MARK.0);
+                std::fs::write(&mark, AREA_MARK.1).map_err(|e| Self::file_error(&mark, &e))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(Self::folder_error(dir, &e, true)),
+        }
     }
 
     /// The folder of area `area`.
@@ -481,7 +527,7 @@ impl RecoveryStore for FolderStore {
     fn write(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
         let f = self.file(name)?;
         if let Some(dir) = f.parent() {
-            Self::create_area(dir)?;
+            self.make_area(dir)?;
             Self::own_area(dir)?;
         }
         // A read refuses a link (`read`), and a write must too: the atomic writer replaces the
@@ -502,12 +548,21 @@ impl RecoveryStore for FolderStore {
         true
     }
     fn areas(&self) -> std::result::Result<Vec<String>, String> {
-        Self::names(&self.0, true)
+        Ok(Self::names(&self.0, true)?.into_iter().filter(|n| Self::area_name(n)).collect())
     }
     fn lock(&self, area: &str) -> std::result::Result<Lock, String> {
         let dir = self.area(area)?;
-        Self::create_area(&dir)?;
-        Self::lock_area(&dir)
+        self.make_area(&dir)?;
+        // A lock file is made only in an area this store made. One an older version made has its
+        // lock file already; any other folder is not an area, and counts as another app's.
+        if Self::marked(&dir) || std::fs::symlink_metadata(dir.join(LOCK_FILE)).is_ok_and(|m| m.file_type().is_file()) {
+            Self::lock_area(&dir)
+        } else {
+            Ok(Lock::Busy)
+        }
+    }
+    fn made(&self, area: &str) -> bool {
+        self.area(area).is_ok_and(|dir| Self::marked(&dir))
     }
     fn still_held(&self, area: &str, hold: &(dyn std::any::Any + Send + Sync)) -> bool {
         let (Some(file), Ok(dir)) = (hold.downcast_ref::<crate::store::LockedFile>().map(crate::store::LockedFile::file), self.area(area)) else {
@@ -523,8 +578,10 @@ impl RecoveryStore for FolderStore {
     }
     fn remove_area(&self, area: &str) {
         // Best effort: whatever is left is tidied at a later launch. A folder that isn't empty
-        // (copies came back meanwhile) stays. The caller still holds the lock here.
-        if let Ok(dir) = self.area(area) {
+        // (copies came back meanwhile) stays. The caller still holds the lock here. Only an area
+        // this store made goes, its mark first: another app then finds it held or gone.
+        if let Some(dir) = self.area(area).ok().filter(|d| Self::marked(d)) {
+            let _ = std::fs::remove_file(dir.join(AREA_MARK.0));
             let _ = std::fs::remove_file(dir.join(LOCK_FILE));
             let _ = std::fs::remove_dir(&dir);
         }
@@ -831,6 +888,10 @@ pub fn release(s: &mut Session) {
     let Some(Own { store, area, hold, .. }) = s.recovery.own.take() else { return };
     // Its `keeps-` entries go with the area's other entries.
     s.recovery.marked.clear();
+    // Only an area the store made goes (see `tidy`).
+    if !store.made(&area) {
+        return;
+    }
     let mine = |n: &String| n.split_once('/').is_some_and(|(a, _)| a == area);
     for name in store.list().unwrap_or_default().iter().filter(|n| mine(n)) {
         let _ = store.remove(name);
@@ -1395,7 +1456,9 @@ fn holder(s: &Session, store: &dyn RecoveryStore, area: &str) -> Owner {
 fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) {
     let names = store.list().unwrap_or_default();
     let mine: Vec<&String> = names.iter().filter(|n| n.split_once('/').is_some_and(|(a, _)| a == area)).collect();
-    if mine.iter().any(|n| n.ends_with(DOC_EXT)) {
+    // A folder the store can't prove it made (one the user keeps in the recovery folder) keeps
+    // whatever is in it.
+    if mine.iter().any(|n| n.ends_with(DOC_EXT)) || !store.made(area) {
         return;
     }
     for n in mine {
