@@ -3503,7 +3503,11 @@ through `$`:
   When the format is selected by a `.vctemplate` path, `saveAs` writes a template copy and leaves the document's
   file and saved state unchanged.
   `Document.exportFile(file, exportType, options?)` runs `document.export` and leaves the document's file as it is.
-  `app.open(file, documentColorSpace?, options?)` runs `document.open` and gives the new `Document`
+  Each method sends command warnings to the Script Console with its name as the prefix: `Document.saveAs: `,
+  `Document.exportFile: ` or `app.open: `. Without options, `saveAs` selects the format from the supplied name before following a link.
+  `app.open(file, documentColorSpace?, options?)` runs `document.open` and gives the new `Document`; a file
+  larger than 128 MiB, the most a script command reads, throws before it is read: above 256 MiB the error is
+  `Script document exceeds 256 MiB`, and otherwise it ends `file exceeds 128 MiB`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Document/, https://ai-scripting.docsforadobe.dev/jsobjref/Application/).
   `file` is a `File`. `new IllustratorSaveOptions()`, `new EPSSaveOptions()` and `new PDFSaveOptions()` pick the
   format (https://ai-scripting.docsforadobe.dev/jsobjref/IllustratorSaveOptions/,
@@ -3555,7 +3559,9 @@ through `$`:
   path whose real file name is not valid UTF-8 throws `Script file path is not valid UTF-8` before anything is written
   or opened.
   VectorCraft's own rules: each path is checked as a `File` opened for reading or writing is checked, before the
-  command runs. A path outside the script's folders throws `Script file access denied`, also when it is an open
+  command runs. A resolved path that is not valid UTF-8 throws before the command runs. `app.open` keeps the
+  supplied name for format detection, so a `.vctemplate` link to a native document opens an untitled copy.
+  A path outside the script's folders throws `Script file access denied`, also when it is an open
   document's file, a link that leads outside them, or the settings folder; a read-only file throws `Script file is
   read-only`; a file a `File` object holds open for writing throws `Script file is open for writing` on `saveAs`
   and `exportFile`, and `Script file access denied` when a command would write it besides the file named; and the
@@ -3567,8 +3573,9 @@ through `$`:
   visible art. An SVG with `embedRasterImages` false also writes the document's embedded images beside it, and a
   DXF of a drawing with placed raster images writes each image it exports beside it as a PNG file, or a JPEG
   file with `rasterFormat` `AutoCADRasterFormat.JPEG`; those files must travel with the DXF. When the script's
-  folders refuse one of those files, or one is a folder or an existing read-only file, none of them is written; a
-  write that fails once the
+  folders refuse one of those files, or one is a folder or an existing read-only file, or a destination-collision
+  check fails, none of them is written. Destinations that resolve to the same file are refused, including two names
+  in one folder that differ only in letter case. A write that fails once the
   first file is in place leaves the files written before it. A listed option that is not mapped is accepted at its help page's default, and any other value throws
   an error that says it is not available yet, as does `ExportType.FLASH`. A property the help
   pages do not list throws an error that names it (`PDFFileOptions` also accepts its read-only `typename` and
@@ -3603,7 +3610,7 @@ through `$`:
   `SaveOptions.PROMPTTOSAVECHANGES`, the default, throws an error and leaves the document open, since a script cannot
   show the prompt. A bad value throws an error before anything is written. The warnings of the save or export that
   `saveAs`, `exportFile`, `app.open` and `close` run go to the console, each after the method's name
-  (`saveAs: …`).
+  (`Document.saveAs: …`, `Document.exportFile: …`, `app.open: …`, `Document.close: …`).
 - `Document.exportForScreens(exportFolder, exportFormat, options?, itemToExport?, fileNamePrefix?)` runs
   `document.exportForScreens` with one format row into `exportFolder`, a `Folder` (or a `File`, read as the folder at
   its path) (https://www.indesignjs.de/indesignapi/illustrator/Document.html). `exportFormat` is an
@@ -3647,7 +3654,7 @@ through `$`:
   another class throws. `null` in place of the options, `itemToExport` or `fileNamePrefix` throws a TypeError. A bad option value throws an error before anything is written. Each export checks the scale of
   each of its items before it writes, and an item too large to draw throws after the files before it are written. A
   size gives each region its own scale, so a size that only a later export's items make out of range throws after the
-  earlier exports' files are written. The warnings of each export go to the console after `exportForScreens: `.
+  earlier exports' files are written. The warnings of each export go to the console after `Document.exportForScreens: `.
 - `Document.placedItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItems/) lists the document's linked
   images and `Document.rasterItems` (https://ai-scripting.docsforadobe.dev/jsobjref/RasterItems/) its embedded ones,
   topmost first as `pageItems` lists them, each with `length`, `[i]`, `index(key)`, `getByName(name)` and `removeAll()`. `placedItems.add()`
@@ -3738,9 +3745,10 @@ through `$`:
   its help page's default until it is assigned, and a `PrintOptions` holds its option objects by reference, so a change
   made after the assignment is printed. `print` maps `printPreset` (a print preset's name) and `flattenerPreset`;
   `copies` (1 to 999), `collate`, `reversePages`, `designation`, `printAllArtboards`, `artboardRange`,
-  `printAsBitmap` and `file` of the job; `colorProfileMode` (`SOURCEPROFILE` and `CUSTOMPROFILE`), `intent` and
-  `name` (an RGB or CMYK profile) of color management; `colorSeparationMode` (`COMPOSITE` and
-  `HOSTBASEDSEPARATION`), `convertSpotColors` and `overPrintBlack`; `emulsion`, `fitToPage`, `horizontalScale` and
+  `printAsBitmap`, `bitmapResolution` (`advanced.bitmapResolution`: 0 for the document's raster effects resolution,
+  or 1 to 9600 ppi; `print` throws for a value between 0 and 1) and `file` of the job; `colorProfileMode`
+  (`SOURCEPROFILE` and `CUSTOMPROFILE`), `intent` and `name` (an RGB or CMYK profile) of color management;
+  `colorSeparationMode` (`COMPOSITE` and `HOSTBASEDSEPARATION`), `convertSpotColors` and `overPrintBlack`; `emulsion`, `fitToPage`, `horizontalScale` and
   `verticalScale` (1 to 1000), `orientation`, `position` and `tiling`; `overprint` of the flattener; `colorBars`,
   `pageInfoMarks`, `registrationMarks`, `trimMarks`, `pageMarksType` and `trimMarksWeight`; `name`, `width`,
   `height` and `transverse` of the paper; and `negativePrinting` and `postScriptLevel` (`PSLEVEL2` and `PSLEVEL3`).
@@ -3749,9 +3757,11 @@ through `$`:
   `PrintPosition`, `PrintTiling`, `PrintArtworkDesignation`, `PrintingBounds`, `PrintFontDownloadMode`,
   `FontSubstitutionPolicy`, `PageMarksTypes`, `PostScriptImageCompressionType` and `PrinterPostScriptLevelEnum` hold
   strings such as `"PrintTiling.TILEFULLPAGES"`. VectorCraft's own rules: `print` writes the file `jobOptions.file`
-  names, checked as `saveAs` checks its file: PostScript when the name ends with `.ps` or `postScriptLevel` is
+  names. `jobOptions.file` keeps the assigned File object and uses its current path when printing.
+  The file is checked as `saveAs` checks its file: PostScript when the name ends with `.ps` (any case, including `.ps` alone) or `postScriptLevel` is
   assigned, a print-ready PDF otherwise, also when that name is a link to a file with another extension, and
-  `printerName` does not apply. Without a file, `print` prints to the
+  `printerName` does not apply. The PostScript is level 2 when `postScriptLevel` is not assigned, the default it
+  reads as. Without a file, `print` prints to the
   printer `printerName` names, or to the system's default printer when it is `""` or not assigned
   (https://ai-scripting.docsforadobe.dev/jsobjref/PrintOptions/). The name must be exactly the name of a printer the
   app listed for the run, or `print` throws `PrintOptions.printerName names no installed printer`; with no default
@@ -3780,19 +3790,24 @@ through `$`:
   is never read as a path, a URL or a command. `fitToPage` set to true wins over the scale factors and the tiling
   mode. With `printAllArtboards` false, `artboardRange` picks the artboards, and without a range every artboard
   prints. With `printAllArtboards` not assigned, an assigned `artboardRange` replaces the range of the settings
-  `print` starts from, which prints when those settings print a range. `print` starts from the preset's settings
+  `print` starts from, which prints when those settings print a range. An assigned empty or whitespace-only range
+  prints every artboard. `print` starts from the preset's settings
   when `printPreset` is assigned, otherwise from the document's saved settings. When those settings ignore the
   artboards, an assigned `printArea` prints the artboards an assigned `artboardRange` names, or each artboard without
   a range. With one of `horizontalScale` and `verticalScale` assigned, the other keeps its value in the settings
-  `print` starts from. `print` throws before anything is written when an assigned `artboardRange` names an
+  `print` starts from. With no scale or tiling assigned, `fitToPage = false` clears a base fit mode and preserves
+  other base scaling modes. An assigned `position` places an untiled job even when the base settings hold a placed
+  Print Tiling origin; the saved settings keep that origin. `print` throws before anything is written when an assigned `artboardRange` names an
   artboard the document does not have, also with `printAllArtboards` true, when `printPreset` or `flattenerPreset`
   is not a preset's name (any case), when `colorManagementOptions.name` is not an RGB or CMYK profile's name (any
-  case) or `colorProfileMode` is assigned `CUSTOMPROFILE` without a `name`, when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
-  and `width` or `height` is assigned above 0. An assigned name that is empty or only spaces, or holds `/`, `\` or
+  case), when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
+  and `width` or `height` is assigned above 0. `CUSTOMPROFILE` requires an assigned profile name or a profile in
+  the base settings; otherwise `print` throws before writing. An assigned name that is empty or only spaces, or holds `/`, `\` or
   a control character (also at either end), throws too, and each checked name is sent without the spaces around it.
   `PPDName` takes only `""`. A listed option that is not mapped, or a value that is not mapped such as
   `PrintingBounds.ARTWORKBOUNDS`, `INRIPSEPARATION`, `PSLEVEL1` or a scale above 1000 with `fitToPage` not true,
-  throws an error that says it is not available yet. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
+  throws an error that says it is not available yet. Paper `width` and `height` take 0 (not assigned) or 72 to
+  14,400 pt. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
   out of range, a string longer than 4,096 bytes, an option object of the wrong class or from an earlier run, and a
   path given as a string all throw. A run makes at most 256 option objects. Each warning `file.print` gives goes to
   the Script Console as a line that starts with `Document.print: `. `vc.run` still cannot run `file.print` or
@@ -7013,6 +7028,55 @@ already walks Image Trace. Short agent entry points:
   nothing, and a built-in preset's name, `Custom` or another saved preset's name keeps the editor open. Delete selects
   the saved preset below the deleted one, else the one above it, else Default. Import… asks whether to replace saved presets whose names the file holds (Cancel
   keeps them), and Export… writes every saved preset.
+- Concept to Vector: `conceptVector.providers` lists the providers that `conceptVector.generate` can call by id, with
+  their styles. The built-in `offline.traceStyles` makes the styles `outline`, `inkLines`, `flatColor`, `detailedColor`
+  and `grayTones` with Image Trace on this computer; it takes no prompt and makes vector art only. A provider is used
+  only when it is named: an unknown one is an error, and so is one that takes no image, makes no vector art, or does
+  not support a non-empty `prompt`, each with that reason; no other provider is used in its place. Results are vector
+  art, so `output` other than `"vector"` is an error for every provider. `flatColor` traces abutting fills and lays
+  seam fills under them, as Image Trace's Abutting method with Fills does, when they fit within the limits below.
+  `conceptVector.generate {id?, provider, styles: [style id…], detail?: 0-100, prompt?, output?: "vector"}` makes one
+  variation of the image (or unexpanded Image Trace object) for each of 1 to 8 different styles and keeps them as a job of
+  the session; it does not change the document and is not journaled. A source that is locked or hidden, itself or by a
+  layer or group around it, or that is on a locked artboard, is refused. Results are
+  checked whatever provider made them: one variation per style in the order asked, every point finite and near the
+  image, every subpath with an anchor point, at most 250,000 paths (each subpath of a compound path counted as one)
+  and 1,000,000 anchor points in all. The reply lists each variation's `style`, `label`,
+  `paths`, `anchors`, `bounds` in the image's pixels and `warnings` (for example that a large image was traced scaled
+  down to 16 megapixels). `conceptVector.results {job}` returns the job again, and `conceptVector.cancel {job}` drops
+  its variations. The session keeps the 4 newest jobs until their document closes. A `conceptVector.generate` in a
+  script stops when the script is asked to stop, and keeps no job. A script that ends with an error,
+  like a batch, leaves the jobs as they were: the jobs it made are dropped, and a job it canceled, or whose document it
+  closed, is kept.
+  `conceptVector.insert {job, variations: [style id…]}` puts a group of each chosen variation, named after its style and
+  in the provider's order, to the right of the image, each the image's size with 24 pt between them, moved further
+  right past other visible art, also where a variation reaches past its image-sized box (the next one then starts 24
+  pt past what it paints); it is one undo step and selects the groups. A variation with no paths is left out, and when
+  every chosen one has none, nothing changes (no undo step, `ids` empty). The groups go above the outermost clip group or
+  opacity-masked group around the image, so that it does not hide them, and above the outermost envelope, blend,
+  repeat or other live object, the outermost group whose members it makes or places (a graph, an Objects on Path,
+  Shaper, dimension, flare or Live Paint group, a compound shape), and the outermost group with effects or fills and strokes of its
+  own, around it, whose content stays as it is. It is an error when the job was canceled or dropped, when its document
+  is not the active one, when the object, its pixels or its placement changed, when the object is now locked or hidden,
+  or when it is on a layer with a clipping mask, an opacity mask, or effects, fills or strokes of its own, or when the
+  object or a group around it has effects that move or reshape it (Transform, a warp), which show the image away from
+  its placement, or when its image is distorted (Perspective Distort or Free Distort) and drawn at its corners instead
+  of by its transform. Jobs are not saved, so an insert or a cancel played from recorded steps (an action, a journal played
+  again, or a step of a batch played again) is an error too. Example, where insert takes the `job`
+  that generate returned (job numbers count up through the session, so 1 only for its first job):
+
+  ```json
+  {"command": "conceptVector.generate", "params": {"provider": "offline.traceStyles", "styles": ["outline", "flatColor"], "detail": 60}}
+  {"command": "conceptVector.insert", "params": {"job": 1, "variations": ["flatColor"]}}
+  ```
+
+  In the app, `ui.conceptVector` opens the Concept to Vector panel, which runs the same commands; Generate shows a progress bar
+  and Cancel. On the desktop it runs off the UI thread unless `VECTORCRAFT_SYNC_OPEN` is set, in which case it runs at
+  once on the UI thread; the web build runs it on the UI thread one part a frame, and
+  Cancel takes effect before the next part. `ui.conceptVector.generate` does what Generate does and returns
+  `{running: true}` while the styles are made, else `{running: false, job}`; `ui.conceptVector.cancel` does what Cancel
+  does. A Generate after a Cancel starts once the canceled run's thread has ended. The panel shows a job's results only
+  while the document it was made in is the active one, and a preview that leaves part of its variation out says so.
 - Live Paint: `livePaint.make`, `livePaint.merge`, `livePaint.fill {group?, point}`, `livePaint.strokeEdge`,
   `livePaint.info {group?|id?}`, `livePaint.release`, `livePaint.expand`, and `livePaint.gapOptions {ids?, detect?, size?,
   color?, closeGaps?}` (Object › Live Paint › Gap Options). Make gives each covered face the fill rows that draw of
@@ -7531,10 +7595,12 @@ values), `resolution` (`null` for Document Raster Effects Settings › Resolutio
 `background` (`"transparent"`, the default, or `"white"`). A quality whose samples would pass 16,777,216 pixels
 takes fewer, and an image past that limit at one sample a pixel draws the shaded faces. The shaded faces are also
 drawn for a scene past the renderer's limits on triangles, vertices, lights or work, for a mesh point at or behind
-the eye, for Revolve on a group or on a fill or stroke, for solids painted with a gradient, a pattern, graphics, an
+the eye, for solids painted with a gradient, a pattern, graphics, an
 opacity below 100% or a blending mode other than Normal, and for a later geometry effect that reshapes paths but
 leaves images unchanged. Extrude & Bevel and Inflate check the top fill and the strokes they build solids from; Rotate
-checks every fill and stroke, since it draws a plane for each. The status bar and
+checks every fill and stroke, since it draws a plane for each. Revolve on a group draws every member's surface in one
+image and checks each member's surface fill or stroke; Revolve on a fill or stroke draws that fill's or stroke's
+surface as an image under the effects after it. The status bar and
 the command result's `warning` field report when the shaded faces are drawn instead. A `render` that is not an
 object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic)
 are refused before the document changes. In wireframe mode the graphics' art is not checked against the graphics
@@ -8019,6 +8085,11 @@ the largest first. Dragging the edge between two parts moves width between them,
 become the `weights` field, which moves the rows' current colors and previews the result. The New Color Group menu
 beside the link button runs `swatch.newGroup` right away, as its own undo step: Save All Colors saves the new colors
 of the rows that are not excluded, hold current colors or were added on the Edit tab, and still have one, in row order, and Save Prominent Colors saves the bar's colors in the bar's order.
+
+While the Recolor Artwork dialog is open, the canvas of the window it opened in is not dimmed, so the preview shows the
+art's true colors; the wheel scrolls and zooms the view. While the Color Theme Picker is on, its clicks and
+Shift-drags on the art reach the canvas; other presses on the canvas stay blocked. A Color Picker opened from a row
+leaves the canvas undimmed too.
 
 The Recolor Artwork dialog lists the document's color groups on its right, or under the tabs in a window too narrow
 for both ([Advanced recolor options overview](https://helpx.adobe.com/illustrator/desktop/manage-colors/learn-color-basics/edit-colors-dialog-overview.html)).
@@ -9437,6 +9508,14 @@ is not a whole number of 0 or more, such as 1.5, -1 or "1" ("`subpath` must be a
 an `anchor` or `segment` in the same way. The document does not change and no undo step is recorded.
 `path.moveAnchor` to the point the anchor is at, and `path.setHandle` to the point the handle is at on an anchor that
 keeps its kind, leave the document as it is and record no undo step.
+`path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
+`path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
+the Anchor Point, Add Anchor Point and Delete Anchor Point tools, the Pen with Alt and the Pen's Auto Add/Delete work
+on selected type on a path as on a path (#10862); the type lays out again along the edited path, and its brackets keep
+their fractions of the path. `path.removeAnchor` refuses to leave the type's path with fewer than two anchors, and an
+edit that would put it past the canvas is refused; the document does not change. `path.insertAnchor` leaves the type
+selected whole, with no direct-selected anchors, so the arrow keys and `path.moveAnchors` move the whole type. The
+Scissors tool does not cut type on a path.
 On a path with Live Corners that store a radius (rounded, or straightened by an earlier move), `path.moveAnchor` and
 `path.moveAnchors` (and the arrow keys) move the uncut corner
 each moved anchor belongs to by the drag delta and cut the corners again at their radii. The corners stay live; a live
@@ -11561,13 +11640,26 @@ a pin back restores the original; every pin must be on the art's mesh, and empty
 Initially (and after `paint.default`) new art has a white fill and a 1 pt black stroke.
 New objects take the fill and stroke proxies (`paint.setFill` / `paint.setStroke` and the weight, whatever is
 selected) on top of a template. With nothing selected, `stroke.set` / `stroke.setAdvanced` (cap, join, dashes,
-arrowheads, profile…) and `graphicStyle.apply` (every fill, stroke and effect, opacity, blend mode and the link to the
-style; `add: true` stacks it) set that template instead of editing art. With the Appearance panel's New Art Has Basic
+arrowheads, profile…) and `graphicStyle.apply` (every fill, stroke and effect, opacity, blend mode, isolate, knockout and
+the link to the style; `add: true` stacks it) set that template instead of editing art. With the Appearance panel's New Art Has Basic
 Appearance on (the default), a `select.*` command or `layer.target` that changes the selection loads the proxies and
 the weight from it: only a paint or weight the selected objects share, and art without paint (a placed image that isn't
 colorized) changes nothing. With the option off (`appearance.setNewArtBasic {on: false}`, the preference `newArtBasic`) new art takes the
 whole appearance of the last selected object. `appearance.newArt` reports what the next object gets; `paint.default`
 resets it.
+New type (`text.create`) takes the template's fills, strokes and effects when the template is more than one plain fill
+and stroke or comes from a graphic style; otherwise it has no fills or strokes of its own and its characters keep their
+color. The look `paint.default` gives in a document whose Default Graphic Style was redefined is the document's default,
+and new type made with it keeps its characters' color too. The same look taken from a selection (New Art Has Basic
+Appearance off) gives new type its fills, strokes and effects. With Override Character Color on, its characters lose the fill and stroke the template paints, as when a
+graphic style is applied to type; a `color` given to `text.create` keeps the characters' fill. Type made with a graphic
+style's look takes the style's opacity and blend mode and is linked to it; otherwise the type keeps its own opacity and
+blend mode. New art and type are linked to the style only in the document the style was picked in, or the selection
+it was taken from was in; in another document they take the look, with the style's opacity and blend mode, without
+the link. A style redefined after it was picked gives new art and type the look picked, without the link, its isolate
+or its knockout. When text wrap moves new area type as it is made (an Auto Size frame below a wrap object grows), the
+template's placed gradients fit the frame the type ends with. Area type made with `text.create` and `area` takes the
+template too; Type on a Path and area type made with `text.createInPath` keep the default appearance.
 `appearance.setNewArtBasic` rejects an `on` value that is not a boolean. Omitting `on` toggles the current preference.
 `appearance.setNewArt {fill?, stroke?, weight?, cap?, join?, miterLimit?, dash?, dashOffset?, fillOverprint?,
 strokeOverprint?}` sets new art's fill, stroke and stroke options whatever is selected, and leaves the selection, its
@@ -11832,7 +11924,8 @@ be one of …", and a `visible` that is not true or false fails with "`visible` 
 every group as it is. The groups and their contents are VectorCraft's own.
 `window.taskBar.actions {action, visible?}` (desktop app) turns one of the Contextual Task Bar's actions or chips on
 (`visible: true`), off (`false`) or toggles it (omitted or null), and returns `{action, visible}`. The actions are `imageTrace`,
-`cropImage`, `removeBackground`, `removeAnchorPoints`, `join` (Connect and Join), `cutPath`, `convertToCorner`,
+`cropImage`, `removeBackground`, `conceptToVector` (Concept to Vector), `removeAnchorPoints`,
+`join` (Connect and Join), `cutPath`, `convertToCorner`,
 `convertToSmooth`, `group`, `makeClippingMask`, `unite`, `expand`, `editClippingPath`, `releaseClippingMask`,
 `ungroup`, `isolate`, `editPath`, `releaseCompoundPath`, `createOutlines`, `convertToPointType`, `convertToAreaType`,
 `typeOnPathOptions`, `centerOnTop`, `centerOnBottom`, `dynamicText`, `offsetPath`, `simplify`, `smooth`, `duplicate`,
@@ -12026,7 +12119,8 @@ Placement does not trim composite font or character set names as `type.composite
 effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with several files: headless, drive it
 with `pointer_gesture` (a click places at 100% with the top-left corner there, a drag at the dragged size) and
 `press_key` (Left/Right/Up/Down cycle, Escape discards the current file). The place tool's state includes a
-read-only `sourceIndex`: the current file's zero-based position in the original load, or null when empty.
+read-only `sourceIndex`: the current file's zero-based position in the original load, or null when empty, and a
+read-only `total`: how many files the load held (0 when empty), which the app's cursor shows as `count/total`.
 It stays with that file when other files are placed or discarded; `current` indexes the remaining files.
 In the app, same-named files also keep their own queued size and password requirement. Choosing another PDF
 page after a cursor click places that page at its own size; a drag keeps the chosen box.
@@ -14356,16 +14450,23 @@ the placement then shows as placed by the tool, with a Reset button; dragging th
 ## Print advanced options
 
 The Print dialog's Advanced section and the printer profile are print settings too (`print.setup`, `print.preview`,
-`file.print`): `advanced: {printAsBitmap, overprints: preserve|discard|simulate, flattenerPreset}` and `color:
-{profile}`. In composite output, `preserve` writes overprinting fills and strokes with an overprinting graphics state
-(`/OP`, as PDF export does), `discard` makes overprinting fills and strokes knock out and `simulate` prints them
+`file.print`): `advanced: {printAsBitmap, bitmapResolution, overprints: preserve|discard|simulate, flattenerPreset}`
+and `color: {profile}`. In composite output, `preserve` writes overprinting fills and strokes with an overprinting
+graphics state (`/OP`, as PDF export does), `discard` makes overprinting fills and strokes knock out and `simulate` prints them
 as Overprint Preview shows them (darkened); either way the file has no overprint left. Separations always keep
 overprints. `flattenerPreset` (High Resolution, Medium Resolution, Low Resolution or a saved preset,
 `flattener.presets.list`) flattens transparency before printing, as Object → Flatten Transparency does; empty, a
 PDF keeps it live (PostScript, which has none, uses `file.print`'s `flattenerPreset`, else this one, else medium).
-`printAsBitmap` prints each composite page as one image of the art at the document's raster effects resolution,
-or at the highest resolution that fits when the image would be larger than 64 million pixels or longer than 32,768
-pixels a side.
+`printAsBitmap` prints each composite page as one image of the art at `bitmapResolution`, or at the highest
+resolution that fits when the image would be larger than 64 million pixels or longer than 32,768 pixels a side.
+The resolution is measured on paper: a page printed at 200%, or enlarged by Fit to Page, renders that many more
+pixels. `bitmapResolution` is VectorCraft's own range, 1 to 9600 ppi, and 0 (the default) prints at the document's raster
+effects resolution; any other value is an error. When a page prints below a `bitmapResolution` that was given, the
+reply's `warnings` (and `print.preview`'s) say at what resolution; a page with no art that draws prints no image
+and gets no warning (`print.preview` goes by the bounds of the art, without drawing it). Separations and pages that
+do not print as a bitmap leave it unused. Given in `file.print`'s `settings`, it applies to that job only;
+`print.setup` saves it with the document. (https://ai-scripting.docsforadobe.dev/jsobjref/PrintJobOptions/ lists a
+job's bitmap resolution with a minimum of 0 and does not say what 0 does.)
 `color.profile` names an RGB or CMYK profile: composite PDF colours are converted to it with `color.intent` (CMYK
 colours keep their numbers with `preserveNumbers`), so a CMYK profile writes device CMYK; separations separate with a
 CMYK one. Settings saved before these options load with their defaults.
@@ -17537,6 +17638,9 @@ without `spacing` are errors that change
 nothing, and a call that changes no blend records no undo step. With no blend selected and no `id`, the call sets the
 spacing and orientation new blends start with. The Blend panel's Ramp and Shift sliders run it on the selected blends:
 a drag previews and its release records one undo step. Blend Options sends only the spacing or orientation set in the dialog.
+While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
+wheel over it still scrolls the view. Other dialogs with a Preview box on the canvas (envelope, path, Flare Tool,
+Justification, Proof Setup, Swatch Options, add-on and command dialogs) work the same way.
 
 `object.blend.setEasing {id?, easingType?, ramp?, colorShift?}` sets one blend's easing and color shift (the
 first selected blend without `id`) and returns `{id, easingType, ramp, colorShift, changed}`; omitted values are kept.

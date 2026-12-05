@@ -257,6 +257,6 @@ fn ruler_labels_carry_the_sign_and_the_steps_decimals() {
         (1.0, 0.0625, "1"),
         (1.1875, 0.0625, "1.1875"),
     ] {
-        assert_eq!(x.tick_label(&units, value, step), want, "the tick at {value} of a {step} step");
+        assert_eq!(x.tick_label(&units, value, step), crate::tests::regional_text(want), "the tick at {value} of a {step} step");
     }
 }

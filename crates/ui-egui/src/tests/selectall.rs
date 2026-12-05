@@ -2,7 +2,8 @@
 //! a focused text field selects its own text, the Type tool editing selects the text being edited,
 //! the Artboards panel selects every artboard after a click on one of its rows with the Artboard
 //! tool, and only otherwise are all the objects selected. The clipboard keys follow it too: Copy
-//! and Cut copy the text selected in a field or in a panel's label before the art.
+//! and Cut copy the text selected in a field or in a panel's label before the art. Tab while the
+//! Type tool edits types a tab and leaves the panels.
 
 use egui::accesskit::{Node, NodeId};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
@@ -204,6 +205,51 @@ fn cmd_a_while_editing_type_selects_all_of_its_text() {
     let doc = a.app.session.execute("document.inspect", &json!({})).unwrap();
     let names: Vec<_> = doc["layers"][0]["children"].as_array().unwrap().iter().map(|c| c["name"].clone()).collect();
     assert!(names.contains(&json!("Z")), "{names:?}");
+}
+
+/// #10817: while the Type tool edits, Tab types a tab character and Shift+Tab does nothing; neither
+/// hides the panels. Once the edit ends, Tab hides them again.
+#[test]
+fn tab_while_editing_type_types_a_tab_and_keeps_the_panels() {
+    let mut a = App::new();
+    a.app.select_tool("type");
+    let view = a.app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        a.app.session.pointer(&PointerEvent::new(kind, 100.0, 200.0), view).unwrap();
+    }
+    a.frame(vec![]);
+    a.frame(vec![Event::Text("abc".into())]);
+    let text = |a: &App| {
+        let (id, _, _) = crate::panels::character::text_editing(&a.app).expect("the Type tool edits");
+        match &a.app.session.active().unwrap().doc.node(id).unwrap().kind {
+            vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+            _ => panic!("not text"),
+        }
+    };
+    assert_eq!(text(&a), "abc");
+    assert!(crate::panel_docking::panels_shown(&a.app));
+    // A press and its release, as a keyboard sends them.
+    let tap = |key, modifiers| [press(key, modifiers), Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }];
+    a.frame(tap(Key::Tab, Modifiers::NONE).to_vec());
+    a.frame(vec![]);
+    assert_eq!(text(&a), "abc\t", "Tab types a tab");
+    assert!(crate::panel_docking::panels_shown(&a.app), "Tab leaves the panels");
+    a.frame(tap(Key::Tab, Modifiers::SHIFT).to_vec());
+    a.frame(vec![]);
+    assert_eq!(text(&a), "abc\t", "Shift+Tab types nothing");
+    assert!(crate::panel_docking::panels_shown(&a.app), "Shift+Tab leaves the panels");
+    // Two taps in one frame type two tabs.
+    a.frame([tap(Key::Tab, Modifiers::NONE), tap(Key::Tab, Modifiers::NONE)].concat());
+    a.frame(vec![]);
+    assert_eq!(text(&a), "abc\t\t\t");
+    assert!(crate::panel_docking::panels_shown(&a.app));
+    // Escape ends the edit: Tab hides the panels again.
+    a.frame(tap(Key::Escape, Modifiers::NONE).to_vec());
+    a.frame(vec![]);
+    assert!(crate::panels::character::text_editing(&a.app).is_none(), "the edit ended");
+    a.frame(tap(Key::Tab, Modifiers::NONE).to_vec());
+    a.frame(vec![]);
+    assert!(!crate::panel_docking::panels_shown(&a.app), "Tab hides the panels outside an edit");
 }
 
 /// With the Artboard tool, Cmd+A after a click on an Artboards panel row selects every artboard
