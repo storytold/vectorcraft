@@ -29,3 +29,7 @@ serde_json = { workspace = true }
 # The tests lay type out in the bundled fonts (the workspace leaves turning them on to the engine)
 # and in fonts built in code (`vectorcraft_text::test_fonts`).
 vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }
+
+# Writes the R12, R13 and R14 DWG files the import tests read. Left out where craft-dwg leaves it out.
+[target.'cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))'.dev-dependencies]
+acadrust = { workspace = true }

@@ -8716,6 +8716,7 @@ dependencies = [
 name = "vectorcraft-cad"
 version = "0.25.1"
 dependencies = [
+ "acadrust",
  "craft-dwg",
  "craft-dxf",
  "craft-image-codecs",
@@ -8792,6 +8793,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tiff",
  "vectorcraft-color",
+ "vectorcraft-doc",
  "vectorcraft-geom 0.25.1",
  "zune-jpeg",
 ]

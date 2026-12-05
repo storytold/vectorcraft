@@ -534,7 +534,8 @@ fn export_extensions_name_every_writable_format() {
             "tga",
             "psd",
             "cmx",
-            "pct"
+            "pct",
+            "dwg"
         ]
     );
     for e in exts {
@@ -572,7 +573,8 @@ fn formats_query_lists_readers_writers_and_options() {
             "tga",
             "psd",
             "cmx",
-            "pict"
+            "pict",
+            "dwg"
         ]
     );
     assert!(ids("readable").contains(&"tiff".to_string()) && ids("readable").contains(&"ait".to_string()));
@@ -659,7 +661,7 @@ fn export_without_path_returns_bytes_and_never_retargets() {
     let r = s.execute("document.export", &json!({"format": "jpg"})).unwrap();
     assert_eq!(&b64(&r)[..2], [0xFF, 0xD8]);
     assert!(r.get("path").is_none());
-    assert!(s.execute("document.export", &json!({"path": dir.join("x.dwg").to_string_lossy()})).is_err(), "DWG can't be written");
+    assert!(s.execute("document.export", &json!({"path": dir.join("x.pmd").to_string_lossy()})).is_err(), "PageMaker can't be written");
     // A never-saved document hands its native bytes back.
     let mut s = session(10.0, 10.0, 1);
     let r = s.execute("document.save", &json!({})).unwrap();
