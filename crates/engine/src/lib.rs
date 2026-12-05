@@ -8,6 +8,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod cmd;
+pub mod concept_vector;
 pub mod file_access;
 pub mod guard;
 pub mod inspect;
@@ -359,6 +360,9 @@ pub struct Session {
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
+    /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
+    /// saved.
+    pub(crate) concept: cmd::conceptvector::ConceptState,
     /// The installed fonts a [`cmd::RetypeSearch`] found, until the next `type.retype` or
     /// `type.retypeFonts` takes it ([`cmd::RetypeFound::hand_in`]).
     pub(crate) retype_hand_off: Option<cmd::RetypeFound>,
