@@ -110,6 +110,19 @@ pub struct GradientUi {
     pub(crate) location_scrub: Option<LocationScrub>,
     /// A Location gesture's stop was lost and the selection cleared outside a panel pass; the next pass announces it.
     pub(crate) location_lost: bool,
+    /// A Location gesture's stop was lost in another edit's preview it joined and the selection was cleared: the stop
+    /// selected when it began, selected again if that preview is canceled or undone.
+    pub(crate) location_restore: Option<LocationRestore>,
+}
+
+/// The selection a Location gesture cleared in a joined preview, and the preview whose rollback restores it.
+#[derive(Clone, Debug)]
+pub(crate) struct LocationRestore {
+    owner: StopOwner,
+    from: usize,
+    /// The stop at `from` when the gesture began; another stop at that index is not selected.
+    stop: GradientStop,
+    interaction: LocationInteraction,
 }
 
 /// A Location gesture on a stop. The stop stays selected by its index when the gesture began, while every value the
@@ -131,6 +144,9 @@ pub(crate) struct LocationScrub {
     opened: bool,
     /// The selected stop's index when the gesture began, the selected stop until the gesture ends.
     from: usize,
+    /// The selected stop when the first Location gesture in the same preview began, which a canceled joined preview
+    /// selects again; `None` when that index was past the end of the stops.
+    origin: Option<GradientStop>,
     /// The moved stop's index when the gesture began. It differs from `from` when the gesture began inside a preview
     /// an earlier gesture joined, where the field shows that gesture's moved stop.
     start: usize,
@@ -155,7 +171,11 @@ struct LocationInteraction {
 
 /// Whether the active document's interaction is the one the Location gesture's preview runs in.
 fn owns_location_interaction(s: &LocationScrub, app: &VectorcraftApp) -> bool {
-    let Some(owner) = &s.interaction else { return false };
+    s.interaction.as_ref().is_some_and(|owner| is_open_interaction(owner, app))
+}
+
+/// Whether the active document's interaction is `owner`.
+fn is_open_interaction(owner: &LocationInteraction, app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|state| {
         (state.uid, state.reverts) == owner.document
             && state.interaction.as_ref().is_some_and(|interaction| owner.selection.as_ptr() == Arc::as_ptr(&interaction.selection))
@@ -171,10 +191,20 @@ fn location_scrub_may_select(app: &VectorcraftApp) -> bool {
 /// Selects the moved stop, or clears the selection if it cannot be identified, and drops the Location gesture's
 /// tracking when its gesture is among `removed`. When its recorded interaction is no longer open, only a uniquely
 /// identified moved stop replaces its starting selection. A retired gesture leaves selection unchanged. A preview the
-/// gesture opened and still owns is committed, as a removed preview keeps what it showed.
+/// gesture opened and still owns is committed, as a removed preview keeps what it showed. A gesture that joined another
+/// edit's preview still open keeps its tracking and the selection while its moved stop is found.
 pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[GestureId]) {
     if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| removed.contains(&s.id)) {
-        if location_scrub_may_select(app) {
+        // A gesture that joined another edit's preview still open keeps its tracking and the selection while its moved
+        // stop is found, so the selection follows that preview's commit or cancel; a lost stop clears the selection.
+        let joined =
+            location_scrub_may_select(app) && app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| s.interaction.is_some() && !s.opened);
+        if joined && let Some(s) = scrub_of(app) {
+            if current(app).is_some_and(|g| scrub_at(s, &g.gradient.stops).is_some()) {
+                return;
+            }
+            clear_joined_location_stop(app);
+        } else if location_scrub_may_select(app) {
             if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| s.opened && owns_location_interaction(s, app)) {
                 if let Err(e) = app.session.commit_interaction() {
                     app.ui.status = e.to_string();
@@ -209,13 +239,8 @@ fn select_location_scrub_stop(app: &mut VectorcraftApp) {
 /// Returns true when the selection was cleared.
 fn settle_lost_location_scrub(app: &mut VectorcraftApp, stops: &[GradientStop]) -> bool {
     let Some(s) = scrub_of(app).filter(|s| s.interaction.is_some() && !owns_location_interaction(s, app)) else { return false };
-    let (Some(interaction), Some(state)) = (&s.interaction, app.session.active()) else { return false };
-    let replaced_document = interaction.started.as_ptr() != interaction.wrote.as_ptr();
-    let canceled = replaced_document
-        && (interaction.started.as_ptr() == Arc::as_ptr(&state.doc)
-            || state.interaction.as_ref().is_some_and(|open| interaction.started.as_ptr() == Arc::as_ptr(&open.doc)));
-    let undone = replaced_document && state.history.redo.iter().any(|entry| interaction.wrote.as_ptr() == Arc::as_ptr(&entry.doc));
-    if canceled || undone {
+    let Some(interaction) = &s.interaction else { return false };
+    if app.session.active().is_none() || rolled_back(interaction, app) {
         return false;
     }
     let at = scrub_at(s, stops);
@@ -240,6 +265,66 @@ fn settle_lost_location_scrub(app: &mut VectorcraftApp, stops: &[GradientStop]) 
     let lost = at.is_none() && app.session.selected_stop().is_none();
     app.ui.gradient_panel.location_lost |= lost;
     lost
+}
+
+/// Whether the ended `interaction` was canceled or undone. Document pointers identify that only when the gesture's
+/// write replaced the document; a preview is canceled when the document, or the start of the interaction open now, is
+/// the one the interaction started from.
+fn rolled_back(interaction: &LocationInteraction, app: &VectorcraftApp) -> bool {
+    let Some(state) = app.session.active() else { return false };
+    let replaced_document = interaction.started.as_ptr() != interaction.wrote.as_ptr();
+    let canceled = replaced_document
+        && (interaction.started.as_ptr() == Arc::as_ptr(&state.doc)
+            || state.interaction.as_ref().is_some_and(|open| interaction.started.as_ptr() == Arc::as_ptr(&open.doc)));
+    let undone = replaced_document && state.history.redo.iter().any(|entry| interaction.wrote.as_ptr() == Arc::as_ptr(&entry.doc));
+    canceled || undone
+}
+
+/// Clears the selection when a Location gesture's stop is lost in another edit's preview it joined, which stays open.
+/// The next panel pass reports the loss, and the stop the gesture began on is selected again if that preview is
+/// canceled or undone.
+fn clear_joined_location_stop(app: &mut VectorcraftApp) {
+    let restore = scrub_of(app)
+        .and_then(|s| Some(LocationRestore { owner: s.owner, from: s.from, stop: s.origin.clone()?, interaction: s.interaction.clone()? }));
+    select_stop(app, None);
+    if app.session.selected_stop().is_none() {
+        app.ui.gradient_panel.location_lost = true;
+        if restore.is_some() {
+            app.ui.gradient_panel.location_restore = restore;
+        }
+    }
+}
+
+/// Once the preview a lost Location gesture joined has ended, selects the stop the gesture began on again if that
+/// preview was canceled or undone, neither a stop nor a midpoint is selected, the same gradient is shown and that stop
+/// is back at its index. A preview still open keeps the record. Returns true when the stop was selected again.
+fn settle_location_restore(app: &mut VectorcraftApp) -> bool {
+    let Some(r) = app.ui.gradient_panel.location_restore.as_ref() else { return false };
+    if is_open_interaction(&r.interaction, app) {
+        return false;
+    }
+    let stops = current(app).map(|g| g.gradient.stops).unwrap_or_default();
+    let restore = rolled_back(&r.interaction, app)
+        && app.session.selected_stop().is_none()
+        && selected_mid(app, stops.len()).is_none()
+        && app.session.gradient_owner() == r.owner
+        && stops.get(r.from) == Some(&r.stop);
+    let from = r.from;
+    app.ui.gradient_panel.location_restore = None;
+    if restore {
+        select_stop(app, Some(from));
+    }
+    restore && app.session.selected_stop() == Some(from)
+}
+
+/// Settles lost and restored Location selections for this panel pass and announces each change.
+fn announce_location_changes(app: &mut VectorcraftApp, ui: &Ui) {
+    let restored = settle_location_restore(app);
+    if end_lost_location_scrub(app) {
+        announce(ui.ctx(), tl!("The stop was changed by another edit. No stop is selected."), Politeness::Polite);
+    } else if restored {
+        announce(ui.ctx(), tl!("Another edit was canceled. The stop is selected again."), Politeness::Polite);
+    }
 }
 
 /// Ends tracking of a non-retired Location gesture whose `event` belongs to it but must not write: its recorded
@@ -281,6 +366,7 @@ fn end_stale_location_scrub(app: &mut VectorcraftApp, event: &EditEvent<Option<f
 /// Returns true when the stop is lost and no stop is selected, now or since the last call. No current gradient
 /// leaves tracking unchanged.
 fn end_lost_location_scrub(app: &mut VectorcraftApp) -> bool {
+    settle_location_restore(app);
     let lost = end_lost_location_scrub_now(app);
     let pending = std::mem::take(&mut app.ui.gradient_panel.location_lost);
     (pending && app.session.selected_stop().is_none()) || lost
@@ -306,8 +392,10 @@ fn end_lost_location_scrub_now(app: &mut VectorcraftApp) -> bool {
             app.ui.status = e.to_string();
         }
         app.sync_views();
+        select_stop(app, None);
+    } else {
+        clear_joined_location_stop(app);
     }
-    select_stop(app, None);
     if let Some(s) = app.ui.gradient_panel.location_scrub.as_mut() {
         s.retired = true;
     }
@@ -587,8 +675,8 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     let points = is_grad && edits_points(app, &g);
     if hidden {
         if !points {
-            if is_grad && end_lost_location_scrub(app) {
-                announce(ui.ctx(), tl!("The stop was changed by another edit. No stop is selected."), Politeness::Polite);
+            if is_grad {
+                announce_location_changes(app, ui);
             }
             stops_editor(app, ui, &g, is_grad);
         }
@@ -621,8 +709,8 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     // their fields.
     if freeform {
         draw_row(app, ui, shown_points(&g).mode);
-        if is_grad && end_lost_location_scrub(app) {
-            announce(ui.ctx(), tl!("The stop was changed by another edit. No stop is selected."), Politeness::Polite);
+        if is_grad {
+            announce_location_changes(app, ui);
         }
         stops_editor(app, ui, &g, is_grad);
         host_fields(app, ui, &g.gradient, is_grad);
@@ -648,8 +736,8 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
             aspect_field(app, ui, &g, placed);
         });
     });
-    if is_grad && end_lost_location_scrub(app) {
-        announce(ui.ctx(), tl!("The stop was changed by another edit. No stop is selected."), Politeness::Polite);
+    if is_grad {
+        announce_location_changes(app, ui);
     }
     stops_editor(app, ui, &g, is_grad);
     host_fields(app, ui, &g.gradient, is_grad);
@@ -1029,7 +1117,9 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
 /// identified. Ending a gesture whose recorded interaction is no longer open leaves the selection unchanged;
 /// a gesture with no recorded interaction can still select its stop.
 /// A gesture that joined another edit's preview leaves that preview open when it ends, and its tracking stays until
-/// that preview ends so the selection follows its commit or cancel. Events belonging to a retired
+/// that preview ends so the selection follows its commit or cancel; when its stop is lost there, the selection is
+/// cleared and selected again if that preview is canceled. A gesture that begins while a tracked gesture's stop cannot
+/// be identified moves nothing. Events belonging to a retired
 /// gesture, to a gesture whose recorded interaction is no longer open, or to a gesture begun on a gradient no longer
 /// shown are discarded, and its tracking ends on `Commit` or `Cancel`.
 fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is_grad: bool) {
@@ -1053,21 +1143,42 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
             EditEvent::Begin { id, .. } => {
                 let owner = app.session.gradient_owner();
                 // Inside a preview an earlier gesture joined, the field shows that gesture's moved stop, which may sit
-                // at another index than the selected one: the new gesture moves the stop shown.
+                // at another index than the selected one, or past the end of stops another edit removed: the new
+                // gesture moves the stop shown.
                 let shown = shown_stop(app, &stops).filter(|i| *i < stops.len());
-                app.ui.gradient_panel.location_scrub = sel.filter(|_| mid.is_none()).map(|i| LocationScrub {
-                    id: *id,
-                    retired: false,
-                    owner,
-                    interaction: None,
-                    opened: false,
-                    from: i,
-                    start: shown.unwrap_or(i),
-                    at: shown.unwrap_or(i),
-                    stop: stops[shown.unwrap_or(i)].clone(),
-                    began: stops.clone(),
-                    stops,
-                });
+                let live =
+                    app.session.in_interaction() && scrub_of(app).is_some_and(|s| s.interaction.is_none() || owns_location_interaction(s, app));
+                if live && shown.is_none() {
+                    // Another edit changed the tracked stop since the last panel pass: the stop cannot be identified,
+                    // so the loss check settles the selection and this gesture's events move nothing.
+                    end_lost_location_scrub_now(app);
+                    if let Some(s) = app.ui.gradient_panel.location_scrub.as_mut() {
+                        s.id = *id;
+                        s.retired = true;
+                    }
+                    continue;
+                }
+                let target = shown.or(sel);
+                // A gesture begun in a preview an earlier live gesture wrote into keeps that gesture's starting stop.
+                let origin = match scrub_of(app).filter(|_| live) {
+                    Some(s) => s.origin.clone(),
+                    None => sel.map(|i| stops[i].clone()),
+                };
+                app.ui.gradient_panel.location_scrub =
+                    app.session.selected_stop().filter(|_| mid.is_none()).zip(target).map(|(i, at)| LocationScrub {
+                        id: *id,
+                        retired: false,
+                        owner,
+                        interaction: None,
+                        opened: false,
+                        from: i,
+                        origin,
+                        start: at,
+                        at,
+                        stop: stops[at].clone(),
+                        began: stops.clone(),
+                        stops,
+                    });
                 continue;
             }
             _ => scrub_of(app)
@@ -1088,7 +1199,7 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
             if gesture == Some(None) {
                 if matches!(event, EditEvent::Commit { .. } | EditEvent::Set { .. }) {
                     if joined {
-                        select_stop(app, None);
+                        clear_joined_location_stop(app);
                         return;
                     }
                     if opened {
@@ -1138,8 +1249,7 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
         if !joined_cancel {
             apply_event(app, event, &EditPath::Preview, &mut apply);
         } else if gesture == Some(None) && app.session.selected_stop().is_some() {
-            select_stop(app, None);
-            app.ui.gradient_panel.location_lost |= app.session.selected_stop().is_none();
+            clear_joined_location_stop(app);
         }
         if let EditEvent::Cancel { reason, .. } = event
             && was_in_interaction
