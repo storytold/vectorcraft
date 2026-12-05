@@ -1,5 +1,6 @@
 //! Clipboard flavours: what Copy offers other apps besides SVG (PNG, PDF and plain text) and what
-//! Paste takes from them (bitmaps, plain text, PDF, EPS and Windows metafiles).
+//! Paste takes from them (bitmaps, plain text, PDF, EPS, Windows metafiles, and copied CAD drawing
+//! and plot files).
 //!
 //! The UI owns the platform clipboard (`Services::system_clipboard` in the egui frontend): on Copy
 //! it publishes [`Session::clipboard_flavours`]; before a Paste it turns what another app put on
@@ -34,9 +35,20 @@ pub const EPS: &str = "application/postscript";
 /// reads it as `document.open` does, from its editing data. The type is VectorCraft's own: no
 /// system clipboard carries it, and Paste asks for [`PDF`] to get it.
 pub const AI: &str = "application/x-ai";
+/// A DXF drawing file copied in a file manager ([`file_flavour`]): Paste reads it with
+/// `clipboard.importCad`. No system clipboard carries it, and Paste takes it when it asks for any
+/// vector art.
+pub const DXF: &str = "image/vnd.dxf";
+/// A DWG drawing file copied in a file manager, read as [`DXF`] is.
+pub const DWG: &str = "image/vnd.dwg";
+/// An HP-GL plot file (`.plt`, `.hpgl`…) copied in a file manager, read as [`DXF`] is.
+pub const HPGL: &str = "application/vnd.hp-hpgl";
 /// What Paste reads from other apps, best first: vector art before text, text before bitmaps
 /// (word processors offer a picture of copied text too).
 pub const PASTE_ORDER: [&str; 6] = [SVG, PDF, EPS, EMF, TEXT, BITMAP];
+/// The types Paste asks for that a copied CAD drawing or plot file ([`DXF`], [`DWG`], [`HPGL`])
+/// pastes as.
+const VECTOR_ART: [&str; 4] = [SVG, PDF, EPS, EMF];
 /// Is `text` only an address (a web page's, an image's, a file's)? A browser's Copy Image puts the
 /// image's address as text next to the picture: then the picture is what Paste takes (#597). An
 /// address alone pastes as text, and nothing is fetched.
@@ -76,25 +88,31 @@ pub const FILE_HEAD: usize = 4096;
 /// What a file copied in a file manager pastes as, if one of `mimes` (`image/*`: any bitmap):
 /// SVG, PDF, EPS, a Windows metafile or a bitmap (its own `image/…` type), told from its first
 /// [`FILE_HEAD`] bytes and its name. A `.ai` or `.ait` file is [`AI`] when its bytes are a PDF (it
-/// pastes when PDF is asked for) and EPS when they are PostScript. The file's bytes are that
-/// flavour's data.
+/// pastes when PDF is asked for) and EPS when they are PostScript. A DXF or DWG drawing or an
+/// HP-GL plot file is [`DXF`], [`DWG`] or [`HPGL`], and pastes when any vector art (SVG, PDF, EPS
+/// or EMF) is asked for. The file's bytes are that flavour's data.
 pub fn file_flavour(name: &str, head: &[u8], mimes: &[&str]) -> Option<&'static str> {
     let f = fileio::detect(name, head)?;
-    let (asked, mime) = match f.id {
-        "svg" => (SVG, SVG),
+    let (asked, mime): (&[&str], _) = match f.id {
+        "svg" => (&[SVG], SVG),
         // `detect` names gzip data SVGZ (a compressed native file aside); `clipboard.importSvg`
         // reads SVGZ data.
-        "svgz" if unpacks_to_svg(head) => (SVG, SVG),
-        "pdf" => (PDF, PDF),
-        "ps" => (EPS, EPS),
-        "eps" => (EPS, EPS),
-        "ai" | "ait" if head.starts_with(b"%PDF") => (PDF, AI),
-        "ai" | "ait" if vectorcraft_pdf::is_postscript(head) => (EPS, EPS),
-        "emf" | "wmf" => (EMF, EMF),
-        _ if f.raster => (BITMAP, f.mime),
+        "svgz" if unpacks_to_svg(head) => (&[SVG], SVG),
+        "pdf" => (&[PDF], PDF),
+        "ps" => (&[EPS], EPS),
+        "eps" => (&[EPS], EPS),
+        "ai" | "ait" if head.starts_with(b"%PDF") => (&[PDF], AI),
+        "ai" | "ait" if vectorcraft_pdf::is_postscript(head) => (&[EPS], EPS),
+        "emf" | "wmf" => (&[EMF], EMF),
+        // A file with a drawing's or a plot file's name may hold something else (`.plt` is also a
+        // chart program's script): it pastes only when its bytes are a drawing or a plot.
+        "dxf" if vectorcraft_cad::is_dxf(head) => (&VECTOR_ART, DXF),
+        "dwg" if vectorcraft_cad::is_dwg(head) => (&VECTOR_ART, DWG),
+        "hpgl" if vectorcraft_cad::hpgl::is_named_hpgl(head) => (&VECTOR_ART, HPGL),
+        _ if f.raster => (&[BITMAP], f.mime),
         _ => return None,
     };
-    mimes.contains(&asked).then_some(mime)
+    mimes.iter().any(|m| asked.contains(m)).then_some(mime)
 }
 
 /// Does gzip data `head` (a file's first bytes, often a stream cut short) unpack to SVG markup?
@@ -221,6 +239,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{dataBase64 (EPS or other PostScript bytes), center?: [x, y]} replace the clipboard with the picture's objects as document.open reads an EPS (editable paths, type and images, with the images, patterns and swatches they use; a hidden layer's objects hidden), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.paste",
             has_doc,
             import_eps
+        ),
+        cmd!(
+            query "clipboard.importCad",
+            "Load CAD Drawing into Clipboard",
+            [],
+            None,
+            "{dataBase64 (a DXF or DWG drawing, or an HP-GL plot file), format: dxf|dwg|hpgl (what the data is; data of another format is refused), center?: [x, y]} replace the clipboard with the drawing's objects as document.open reads the file (DXF and DWG: the Model layout at 1:1 in its own unit), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.paste. The app runs it for a .dxf, .dwg or HP-GL file copied in a file manager",
+            has_doc,
+            import_cad
         ),
     ]
 }
@@ -563,6 +590,22 @@ fn import_eps(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the data isn't an EPS or PostScript picture"));
     }
     import_picture(s, p, C, "Clipboard.eps", &bytes)
+}
+
+fn import_cad(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "clipboard.importCad";
+    let (is_it, name, not_it): (fn(&[u8]) -> bool, _, _) = match p.get("format").and_then(Value::as_str) {
+        Some("dxf") => (vectorcraft_cad::is_dxf, "Clipboard.dxf", "the data isn't a DXF drawing"),
+        Some("dwg") => (vectorcraft_cad::is_dwg, "Clipboard.dwg", "the data isn't a DWG drawing"),
+        Some("hpgl") => (vectorcraft_cad::hpgl::is_named_hpgl, "Clipboard.plt", "the data isn't an HP-GL plot file"),
+        _ => return Err(bad(C, "format must be dxf, dwg or hpgl")),
+    };
+    let bytes = data_param(p, C)?;
+    // Data of another format is refused, not read as the format its name gives.
+    if !is_it(&bytes) {
+        return Err(bad(C, not_it));
+    }
+    import_picture(s, p, C, name, &bytes)
 }
 
 /// Replace the clipboard with the objects of the picture `bytes`, read as the file `name` is
