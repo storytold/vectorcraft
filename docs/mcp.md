@@ -12683,7 +12683,10 @@ no linked file, and `warnings` carries "an image couldn't be decoded and is miss
 images.
 
 DWG drawings open and place (see DXF import) but can't be written: `document.formats` lists `dwg` as readable and
-not writable, and exporting to it answers with the hint to export DXF. PICT files open and place (see PICT
+not writable, and exporting to it answers with the hint to export DXF. Web builds and FreeBSD on 64-bit ARM have no
+DWG decoder: there `document.formats` lists `dwg` as neither readable nor writable, File › Open, File › Place and
+`openExtensions` list `.dwg` only for an installed importer plug-in that reads it, and a DWG drawing opens or places
+only through such a plug-in. PICT files open and place (see PICT
 import) but can't be written.
 
 ```json
@@ -12714,7 +12717,7 @@ transparency resolve through layers and blocks. What is left out (viewports, ima
 vertices are missing, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
 
 DWG drawings (by content or the `.dwg` extension) open, place and answer `document.dxfInfo` the same way, with the
-same `dxf` options: craft-dwg converts the drawing to DXF (acadrust 0.6.6, MPL-2.0) and the DXF reader reads that.
+same `dxf` options, in builds with a DWG decoder (not web builds or FreeBSD on 64-bit ARM): craft-dwg converts the drawing to DXF (acadrust 0.6.6, MPL-2.0) and the DXF reader reads that.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
 a damaged file stops that copy, not the app; it gives up after 30 minutes. Files over 512 MiB, or whose DXF would
 pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`. R1.x and

@@ -61,7 +61,7 @@ pub(super) fn pick(name: &str, bytes: &[u8], p: &Value) -> Result<Option<Arc<Plu
         check_extension(C, plugin.manifest(), name)?;
         return Ok(Some(plugin));
     }
-    if detect(name, bytes).is_some() {
+    if detect(name, bytes).is_some_and(super::formats::reads) {
         return Ok(None);
     }
     Ok(import::for_extension(&extension(name)).into_iter().next())
@@ -97,7 +97,7 @@ fn importer_reads(ext: &str, mode: Mode) -> bool {
     super::readable_format(ext).is_none()
         && match mode {
             Mode::Import => !import::for_extension(ext).is_empty(),
-            Mode::Place => !super::PLACE_EXTS.contains(&ext) && !import::placing(ext).is_empty(),
+            Mode::Place => !super::place_exts().contains(&ext) && !import::placing(ext).is_empty(),
         }
 }
 
@@ -140,7 +140,7 @@ fn check_data_for(p: &Value, mode: Mode, cmd: &str) -> Result<()> {
     if !explicit {
         let start: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).take(SNIFF_BYTES / 3 * 4).collect();
         let head = std::str::from_utf8(&start).ok().and_then(vectorcraft_format::base64_decode);
-        if head.is_some_and(|head| detect(name, &head).is_some()) {
+        if head.is_some_and(|head| detect(name, &head).is_some_and(super::formats::reads)) {
             return Ok(());
         }
     }
@@ -171,7 +171,7 @@ fn read_path_for(path: &str, p: &Value, mode: Mode, cmd: &str) -> Result<Vec<u8>
     if head.len() < SNIFF_BYTES {
         return Ok(head);
     }
-    if detect(path, &head).is_some() {
+    if detect(path, &head).is_some_and(super::formats::reads) {
         return super::read_file(path);
     }
     read_for_importer(path, mode)
