@@ -29,11 +29,18 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
         ("cursor-mark-ring", include_bytes!("../../../assets/cursors/cursor-mark-ring.svg")),
         ("cursor-mark-square", include_bytes!("../../../assets/cursors/cursor-mark-square.svg")),
         ("cursor-mark-star", include_bytes!("../../../assets/cursors/cursor-mark-star.svg")),
+        ("cursor-move", include_bytes!("../../../assets/cursors/cursor-move.svg")),
+        ("cursor-not-allowed", include_bytes!("../../../assets/cursors/cursor-not-allowed.svg")),
         ("cursor-pen-convert", include_bytes!("../../../assets/cursors/cursor-pen-convert.svg")),
         ("cursor-pen-curvature", include_bytes!("../../../assets/cursors/cursor-pen-curvature.svg")),
         ("cursor-pen-join", include_bytes!("../../../assets/cursors/cursor-pen-join.svg")),
         ("cursor-pen-new", include_bytes!("../../../assets/cursors/cursor-pen-new.svg")),
         ("cursor-reshape-segment", include_bytes!("../../../assets/cursors/cursor-reshape-segment.svg")),
+        ("cursor-resize-h", include_bytes!("../../../assets/cursors/cursor-resize-h.svg")),
+        ("cursor-resize-nesw", include_bytes!("../../../assets/cursors/cursor-resize-nesw.svg")),
+        ("cursor-resize-nwse", include_bytes!("../../../assets/cursors/cursor-resize-nwse.svg")),
+        ("cursor-resize-v", include_bytes!("../../../assets/cursors/cursor-resize-v.svg")),
+        ("cursor-type-vertical", include_bytes!("../../../assets/cursors/cursor-type-vertical.svg")),
     ],
 );
 
@@ -45,6 +52,8 @@ const PIPETTE_TIP: Vec2 = Vec2::new(2.0, 22.0);
 const CARET: Vec2 = Vec2::new(12.0, 6.0);
 /// The blade's point of the knife, at the box's upper right.
 const BLADE_POINT: Vec2 = Vec2::new(20.0, 4.0);
+/// The middle of the box: the crossing of the move, resize and not-allowed glyphs and the vertical I-beam's center.
+const CENTER: Vec2 = Vec2::new(12.0, 12.0);
 /// The bottom of the drop below the paint bucket.
 const BUCKET_DROP: Vec2 = Vec2::new(20.0, 22.0);
 /// The bottom of the drop beside the Live Paint diamond.
@@ -91,12 +100,12 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::GroupSelection => badged(CursorBadge::Add),
         Cursor::SelectionMove => badged(CursorBadge::Move),
         Cursor::SelectionCopy => badged(CursorBadge::Copy),
-        Cursor::Move => system(CursorIcon::Move),
+        Cursor::Move => tool("cursor-move", CENTER, None),
         Cursor::Crosshair => PaintedCursor::Crosshair.into(),
-        Cursor::ResizeH => system(CursorIcon::ResizeHorizontal),
-        Cursor::ResizeV => system(CursorIcon::ResizeVertical),
-        Cursor::ResizeNwSe => system(CursorIcon::ResizeNwSe),
-        Cursor::ResizeNeSw => system(CursorIcon::ResizeNeSw),
+        Cursor::ResizeH => tool("cursor-resize-h", CENTER, None),
+        Cursor::ResizeV => tool("cursor-resize-v", CENTER, None),
+        Cursor::ResizeNwSe => tool("cursor-resize-nwse", CENTER, None),
+        Cursor::ResizeNeSw => tool("cursor-resize-nesw", CENTER, None),
         Cursor::ShearH => PaintedCursor::skew(Vec2::new(1.0, 0.0)).into(),
         Cursor::ShearV => PaintedCursor::skew(Vec2::new(0.0, -1.0)).into(),
         Cursor::Rotate => turn_toward(0),
@@ -112,16 +121,18 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::PenConvert => tool("cursor-pen-convert", TIP, None),
         Cursor::Curvature => tool("cursor-pen-curvature", TIP, None),
         Cursor::AnchorPoint => tool("cursor-anchor-point", CARET, None),
-        Cursor::Text => system(CursorIcon::Text),
-        Cursor::TypeVertical | Cursor::TypeAreaVertical | Cursor::TypeOnPathVertical => system(CursorIcon::VerticalText),
+        Cursor::Text => PaintedCursor::IBeam.into(),
+        Cursor::TypeVertical | Cursor::TypeAreaVertical | Cursor::TypeOnPathVertical => tool("cursor-type-vertical", CENTER, None),
         Cursor::TypeArea => PaintedCursor::type_on(false).into(),
         Cursor::TypeOnPath => PaintedCursor::type_on(true).into(),
         Cursor::Hand => PaintedCursor::Hand.into(),
-        Cursor::HandGrab => system(CursorIcon::Grabbing),
+        // The framework draws the hand closed while the primary button is down.
+        Cursor::HandGrab => PaintedCursor::Hand.into(),
         Cursor::ZoomIn => PaintedCursor::zoom(false).into(),
         Cursor::ZoomOut => PaintedCursor::zoom(true).into(),
         Cursor::Eyedropper => tool("pipette", PIPETTE_TIP, None),
-        Cursor::NotAllowed => system(CursorIcon::NotAllowed),
+        Cursor::NotAllowed => tool("cursor-not-allowed", CENTER, None),
+        // The window-wide wait pointer of a long operation, not a canvas tool's cursor.
         Cursor::Busy => system(CursorIcon::Progress),
         Cursor::AddStop => badged(CursorBadge::Add),
         Cursor::RemoveStop => badged(CursorBadge::Subtract),

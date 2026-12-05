@@ -377,7 +377,11 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
             ));
         }
         // Linked images show their files, found from its folder.
-        super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        if matches!(format.id, "dxf" | "dwg") {
+            l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
+            super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
+        }
         (l.doc, l.warnings)
     };
     doc.drop_edit_modes();

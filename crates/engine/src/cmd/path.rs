@@ -2212,9 +2212,13 @@ pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: boo
             }
         }
         emptied.finish(d)?;
-        for p in compounds {
+        // A compound path left empty by an inner one that went is checked again after it.
+        let mut compounds = compounds;
+        while let Some(p) = compounds.pop_first() {
             if d.node(p).is_some_and(|n| n.children().is_some_and(|c| c.is_empty())) {
+                let up = d.parent_of(p).filter(|u| matches!(d.node(*u).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
                 d.remove(p)?;
+                compounds.extend(up);
             }
         }
         super::edit::release_empty_clips(d, clipped);

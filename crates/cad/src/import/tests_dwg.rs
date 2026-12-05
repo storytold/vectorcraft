@@ -77,9 +77,24 @@ fn a_damaged_dwg_is_an_error_that_names_dwg() {
     let e = import(&cut, &ImportOptions::default()).unwrap_err();
     assert!(e.contains("DWG"), "{e}");
     assert!(info(&cut).is_err());
-    // An R1.x or R2.x drawing is refused without reading it.
-    for old in [&b"AC1.50\x00\x00\x00\x00"[..], b"AC2.10\x00\x00\x00\x00", b"MC0.0\x00\x00\x00\x00"] {
+    // A drawing of a version the DWG reader skips is refused by its version, without reading it.
+    for (old, name) in [
+        (&b"AC1.50\x00\x00\x00\x00"[..], "DWG R2.05 (AC1.50)"),
+        (b"MC0.0\x00\x00\x00\x00", "DWG R1.0 (MC0.0)"),
+        (b"AC1004\x00\x00\x00\x00", "DWG R9 (AC1004)"),
+    ] {
         let e = import(old, &ImportOptions::default()).unwrap_err();
-        assert!(e.contains("version can't be read") && e.contains("DXF"), "{e}");
+        assert!(e.starts_with(&format!("this drawing is {name},")) && e.contains("DXF"), "{e}");
+        assert_eq!(info(old).unwrap_err(), e);
     }
+    assert_eq!(import(b"AC1018", &ImportOptions::default()).unwrap_err(), "DWG: the file is cut short");
+}
+
+#[test]
+fn a_dwg_drawing_with_an_ad_version_code_comes_in_as_its_ac_one_does() {
+    let o = ImportOptions { unit: Some(Unit::Millimeters), scale: Some(1.0), ..ImportOptions::default() };
+    let ac = dwg();
+    let mut ad = ac.clone();
+    ad[1] = b'D';
+    assert_eq!(art(&import(&ad, &o).unwrap().document), art(&import(&ac, &o).unwrap().document));
 }
