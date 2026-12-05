@@ -181,6 +181,7 @@ impl VectorcraftApp {
                 multi_color: None,
                 global_edit_count: None,
                 shape_angle: None,
+                shape_edit_target: None,
                 radius_corners: None,
                 selected_rectangles: None,
                 trace_presets: None,
@@ -253,6 +254,8 @@ impl VectorcraftApp {
             trace_runs: Default::default(),
             concept_runs: Default::default(),
             retype_runs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            language_packs: Default::default(),
             recovery: Default::default(),
             closing: None,
             prefs: None,
@@ -668,6 +671,7 @@ impl VectorcraftApp {
         if !self.background.jobs.is_empty()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()
+            || io::save::checks_pending(self)
             || plugin_runs::any_pending(self)
             || !self.placing.pending.is_empty()
             || !self.trace_runs.running.is_empty()
@@ -696,6 +700,7 @@ impl VectorcraftApp {
         if self.session.poll_language_packs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -768,6 +773,7 @@ impl VectorcraftApp {
                     && let Some(view) = app.canvas_view()
                 {
                     chrome::isolation_bar(app, ui, view.rect);
+                    crate::language_packs::bar(app, ui, view.rect);
                 }
             });
     }
@@ -787,6 +793,7 @@ impl VectorcraftApp {
                 self.handle_input(&ctx);
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
+                io::save::after_ui(self, &ctx);
                 // What the canvas, a panel, a dialog or a window key changed in this pass reaches
                 // the plug-ins that react to it now, since an idle app draws no further frame; a
                 // line a handler wrote shows in the next one. The handlers' time counts toward the

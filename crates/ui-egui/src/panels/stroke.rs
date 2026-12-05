@@ -5,12 +5,17 @@
 
 use std::sync::LazyLock;
 
+mod profile_picker;
+use profile_picker::{ProfileAction, ProfileActions, ProfileOption, ProfileSample, ProfileSelect};
+
 use craft::behavior::{ColumnWidth, EditEvent, GestureId, IconId, Mixed};
 use craft::draw::ui::stroke::{self as draw, StrokeEditor, StrokeField, StrokeSections};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Segmented;
-use craft::ui::contract::{Bind, EditResponse, Entry, FieldLabelRole, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec};
+use craft::ui::contract::{
+    Bind, EditResponse, Entry, FieldLabelRole, Inner, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec,
+};
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Grid, Row};
@@ -24,7 +29,7 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::style::DataColor;
 use craft::ui::text::{LinkMode, LinkedFields};
 use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
-use egui::{Rect, Ui, pos2};
+use egui::{Rect, Response, Ui, pos2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ArrowAlign, Arrowhead, Dash, Document, LineCap, LineJoin, Node, StrokeAlign, StrokeLayer, Unit, WidthProfile};
@@ -56,8 +61,6 @@ pub(crate) struct StrokePanel {
     pub scale_linked: bool,
     /// The cache of [`brush_keeps_size`], keyed by (document uid, revision, active Appearance row).
     pub brushed: Option<(BrushedKey, Option<bool>)>,
-    /// The Stroke popover of the weight's link label is open.
-    pub link_open: bool,
     /// The running gesture of a Stroke panel select.
     pub select_gesture: Option<SelectGesture>,
 }
@@ -447,24 +450,26 @@ pub(crate) fn apply_weight(app: &mut VectorcraftApp, out: &NumberOutput, target:
     });
 }
 
-/// The weight field in a row labelled `label` with the side label `side`: the output of the number field, none when
-/// the row's body did not run.
-fn weight_row(app: &VectorcraftApp, ui: &mut Ui, label: &'static str, side: SideLabel, weight: Option<f64>) -> Option<NumberOutput> {
-    Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight).show(ui)).inner
+/// The weight field in a row labelled `label` with the side label `side`: the field response and the output of
+/// the number field when the row's body ran.
+fn weight_row(app: &VectorcraftApp, ui: &mut Ui, label: &'static str, side: SideLabel, weight: Option<f64>) -> Inner<Response, NumberOutput> {
+    Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight).show(ui))
 }
 
 /// The weight field whose link side label (`label`: the Control bar's "Stroke:", the Properties panel's "Stroke")
-/// opens the Stroke panel in a popover under it, and whose drag scrubs the weight. The field keeps its name, Weight:
-/// the label beside the Stroke chip says which paint it is the weight of.
+/// opens the Stroke panel in a popover anchored to it, and whose drag scrubs the weight. The field keeps its name,
+/// Weight: the label beside the Stroke chip says which paint it is the weight of.
 pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
-    let mut open = app.ui.stroke_panel.link_open;
-    if let Some(out) = weight_row(app, ui, label, side, weight) {
+    let field = weight_row(app, ui, label, side, weight);
+    let open_id = field.output.id.with("stroke_popover_open");
+    let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    if let Some(out) = field.inner {
         apply_weight(app, &out, WeightTarget::Shown);
         open ^= out.link;
     }
-    Popover::new(tl!("Stroke"), Bind::bound(&mut open)).show(ui, |ui, _| show(app, ui));
-    app.ui.stroke_panel.link_open = open;
+    Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| show(app, ui));
+    ui.data_mut(|d| d.insert_temp(open_id, open));
 }
 
 /// The Stroke panel: the weight, the stroke editor (cap, corner, align, dashes), arrowheads, scale, align and the
@@ -492,7 +497,7 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = current_stroke(app);
     let mixed = stroke_mixed(app, ui.ctx());
     let weight = shown_weight(app, st.as_ref(), &mixed);
-    if let Some(out) = weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight) {
+    if let Some(out) = weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight).inner {
         apply_weight(app, &out, WeightTarget::Shown);
     }
     if app.ui.stroke_panel.hide_options {
@@ -887,57 +892,82 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         brush_keeps_size(app, shown.as_ref())
     };
     let mut entries = vec![];
-    // Each entry's id and silhouette, as `WidthProfile::points`.
-    let mut shapes: Vec<(String, Option<Vec<_>>)> = vec![];
     let mut picked = String::new();
-    let mut divide = true;
     for e in app.session.profile_entries().filter(|e| brushed != Some(true) || e.matches(None)) {
-        if !e.built_in && std::mem::take(&mut divide) {
-            entries.push(Entry::separator());
-        }
         if e.matches(cur) {
             picked = e.id.to_string();
         }
         // A saved profile's name is the user's.
-        entries.push(Entry::new(e.id.to_string(), super::label_or_name(e.label, e.built_in).to_string()));
-        shapes.push((e.id.to_string(), silhouette(e.points).map(<[_]>::to_vec)));
+        entries.push(ProfileOption {
+            id: e.id.to_string(),
+            label: super::label_or_name(e.label, e.built_in).to_string(),
+            points: silhouette(e.points).map(<[ProfileSample]>::to_vec),
+            built_in: e.built_in,
+        });
     }
     let brush_tip = tl!("The stroke's brush keeps its own size, so a width profile does not change it. Remove the brush to use a profile.");
     // While a brush keeps the size of a profiled stroke the select stays on, to its Uniform row, and still says why.
     let tip = TooltipSpec::new(if brushed == Some(true) { brush_tip } else { tl!("Variable Width Profile") }).disabled_text(brush_tip);
     // A profile no row shows (an unsaved one, or a listed one the brushed list leaves out) is drawn and named on the
-    // face under the empty id, without a row of its own.
+    // face without a row of its own.
     let unlisted = match cur {
         Some(profile) if picked.is_empty() => {
-            shapes.push((String::new(), silhouette(&profile.points).map(<[_]>::to_vec)));
-            Some(app.session.profile_entry(Some(profile)).map_or(tl!("Custom"), |e| super::label_or_name(e.label, e.built_in)).to_owned())
+            let label = app.session.profile_entry(Some(profile)).map_or(tl!("Custom"), |e| super::label_or_name(e.label, e.built_in)).to_owned();
+            Some((label, silhouette(&profile.points).map(<[ProfileSample]>::to_vec)))
         }
         _ => None,
     };
-    let select = Select::new(tl!("Profile"), Bind::given(picked), &entries);
+    let actions = ProfileActions {
+        can_add: cur.is_some() && brushed != Some(true) && crate::menus::enabled(app, "stroke.widthProfile.add"),
+        can_delete: cur.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| !e.built_in)
+            && brushed != Some(true)
+            && crate::menus::enabled(app, "stroke.widthProfile.delete"),
+        can_reset: crate::menus::enabled(app, "stroke.widthProfile.reset"),
+    };
+    let select = ProfileSelect::new(tl!("Profile"), Bind::given(picked), entries, paint_profile, actions);
     let select = match unlisted {
-        Some(label) => select.unlisted_label(label),
+        Some((label, points)) => select.unlisted(label, points),
         None => select,
     };
     let out = select
-        .picture(|id: &String, cx, rect| {
-            if let Some((_, points)) = shapes.iter().find(|(i, _)| i == id) {
-                paint_profile(cx, rect, points.as_deref());
-            }
-        })
         // Brushed strokes with a profile still open the list, to its Uniform row.
         .enabled(brushed != Some(false))
         .tooltip(tip)
         .show(ui);
     // A cancel puts back what the gesture changed instead of applying the empty id, which names no profile.
-    apply_select(app, "profile", &out, |app, id| set(app, json!({"profile": id})));
+    apply_select(app, "profile", &out.edit, |app, id| set(app, json!({"profile": id})));
+    if let Some(action) = out.action {
+        apply_profile_action(app, action);
+    }
+}
+
+fn apply_profile_action(app: &mut VectorcraftApp, action: ProfileAction) {
+    match action {
+        // Asks for the new profile's name, as the ≡ menu's Add to Profiles… does.
+        ProfileAction::Add => {
+            let params = add_profile_params(app);
+            crate::menus::invoke(app, "ui.paramDialog", params);
+        }
+        ProfileAction::Delete(Some(name)) => {
+            crate::menus::invoke(app, "stroke.widthProfile.delete", json!({"name": name}));
+        }
+        ProfileAction::Delete(None) => {
+            crate::menus::invoke(app, "stroke.widthProfile.delete", json!({}));
+        }
+        ProfileAction::Reset => {
+            crate::dialogs::confirm::ask(app, tl!("Do you want to reset profiles?"), "", "stroke.widthProfile.reset", json!({}));
+        }
+    }
+}
+
+/// The `ui.paramDialog` params that ask for the name of a new saved profile.
+fn add_profile_params(app: &VectorcraftApp) -> Value {
+    json!({"command": "stroke.widthProfile.add", "label": "Variable Width Profile", "params": {"name": app.session.next_profile_name()}})
 }
 
 /// The command a ≡ menu row runs to ask for the name of a new saved profile.
 fn add_profile(app: &VectorcraftApp) -> CommandRef {
-    let params =
-        json!({"command": "stroke.widthProfile.add", "label": "Variable Width Profile", "params": {"name": app.session.next_profile_name()}});
-    CommandRef::with_params("ui.paramDialog", params)
+    CommandRef::with_params("ui.paramDialog", add_profile_params(app))
 }
 
 /// The rows of the Stroke panel's ≡ menu; their titles and enabled flags come from [`menu_states`].
