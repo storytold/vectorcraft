@@ -429,12 +429,7 @@ fn drawing_tools_pull_direction_handles_from_a_selected_type_path() {
         let ctx = crate::testing::ui_context();
         let modifiers = Modifiers { alt, ..Default::default() };
         let draw = |app: &mut VectorcraftApp, events| {
-            let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
-                events,
-                modifiers,
-                ..Default::default()
-            };
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
             crate::testing::app_frame(app, &ctx, raw);
         };
         draw(&mut app, vec![]);
@@ -442,7 +437,7 @@ fn drawing_tools_pull_direction_handles_from_a_selected_type_path() {
         let view = app.canvas_view().unwrap();
         let (from, to) = (view.to_screen(start), view.to_screen(end));
         let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
-        draw(&mut app, vec![Event::PointerMoved(from), button(from, true)]);
+        draw(&mut app, vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(from), button(from, true)]);
         draw(&mut app, vec![Event::PointerMoved(from.lerp(to, 0.5))]);
         draw(&mut app, vec![Event::PointerMoved(to)]);
         draw(&mut app, vec![button(to, false)]);
