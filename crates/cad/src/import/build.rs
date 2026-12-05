@@ -72,6 +72,35 @@ struct Inherit {
     layer: Option<String>,
 }
 
+/// Objects, path elements, dash lengths and text bytes taken from the import's limits.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cost {
+    nodes: usize,
+    elements: usize,
+    dash_values: usize,
+    text_bytes: usize,
+}
+
+impl Cost {
+    fn minus(self, o: Cost) -> Cost {
+        Cost {
+            nodes: self.nodes.saturating_sub(o.nodes),
+            elements: self.elements.saturating_sub(o.elements),
+            dash_values: self.dash_values.saturating_sub(o.dash_values),
+            text_bytes: self.text_bytes.saturating_sub(o.text_bytes),
+        }
+    }
+
+    fn plus(self, o: Cost) -> Cost {
+        Cost {
+            nodes: self.nodes.saturating_add(o.nodes),
+            elements: self.elements.saturating_add(o.elements),
+            dash_values: self.dash_values.saturating_add(o.dash_values),
+            text_bytes: self.text_bytes.saturating_add(o.text_bytes),
+        }
+    }
+}
+
 pub(crate) struct Build<'d, 'a> {
     d: &'d Drawing<'a>,
     o: &'d ImportOptions,
@@ -94,6 +123,15 @@ pub(crate) struct Build<'d, 'a> {
     /// symbol made (none: its art has no clips).
     clip_reach: Option<Rect>,
     symbol_reach: HashMap<String, Rect>,
+    /// What each symbol's own art took from the limits (not the symbols made while drawing it),
+    /// how many instances place each symbol, and what the symbols made inside the one being
+    /// drawn took.
+    symbol_cost: HashMap<String, Cost>,
+    uses: HashMap<String, usize>,
+    nested: Cost,
+    /// Each symbol's place in the document's symbols, and the symbols whose art was taken out.
+    symbol_slot: HashMap<String, usize>,
+    empty: HashSet<String>,
     /// Document space per drawing unit, and its symbols' (no translation).
     map: Affine,
     symbol_map: Affine,
@@ -160,6 +198,11 @@ impl<'d, 'a> Build<'d, 'a> {
             in_symbol: 0,
             clip_reach: None,
             symbol_reach: HashMap::new(),
+            symbol_cost: HashMap::new(),
+            uses: HashMap::new(),
+            symbol_slot: HashMap::new(),
+            empty: HashSet::new(),
+            nested: Cost::default(),
             map: Affine::IDENTITY,
             symbol_map: Affine::IDENTITY,
             lw_scale: 1.0,
@@ -190,6 +233,72 @@ impl<'d, 'a> Build<'d, 'a> {
                 false
             }
         }
+    }
+
+    /// What the import has taken from its limits so far.
+    fn cost(&self) -> Cost {
+        Cost { nodes: self.nodes, elements: self.elements, dash_values: self.dash_values, text_bytes: self.text_bytes }
+    }
+
+    fn set_cost(&mut self, c: Cost) {
+        self.nodes = c.nodes;
+        self.elements = c.elements;
+        self.dash_values = c.dash_values;
+        self.text_bytes = c.text_bytes;
+    }
+
+    /// Take symbol `name`'s art out when no instance places it, giving back its share of the limits
+    /// and its art's instances of other symbols (and in turn those that no instance places any
+    /// more); the art, when it was taken. The symbol stays empty until [`Self::restore`] puts the
+    /// art back or [`Self::symbol`] draws it again, and is dropped at the end if still empty.
+    fn take_unused(&mut self, name: &str) -> Option<Arc<Node>> {
+        let first = self.take_art(name)?;
+        // A worklist, not recursion: chains of symbols can be long.
+        let mut todo = placed_symbols(&first);
+        while let Some(s) = todo.pop() {
+            if let Some(n) = self.uses.get_mut(&s) {
+                *n = n.saturating_sub(1);
+            }
+            if let Some(art) = self.take_art(&s) {
+                todo.extend(placed_symbols(&art));
+            }
+        }
+        Some(first)
+    }
+
+    /// Symbol `name`'s art, taken out with its share of the limits when no instance places it.
+    fn take_art(&mut self, name: &str) -> Option<Arc<Node>> {
+        if self.uses.get(name).is_some_and(|n| *n > 0) || self.empty.contains(name) {
+            return None;
+        }
+        let i = *self.symbol_slot.get(name)?;
+        let id = self.doc.alloc_id();
+        let art = std::mem::replace(&mut self.doc.symbols.get_mut(i)?.art, Arc::new(Node::group(id, vec![])));
+        self.set_cost(self.cost().minus(self.symbol_cost.get(name).copied().unwrap_or_default()));
+        self.empty.insert(name.to_string());
+        Some(art)
+    }
+
+    /// Put `art`, taken from symbol `name` by [`Self::take_unused`], back, charging its share of
+    /// the limits again; false (nothing changed) when that share no longer fits.
+    fn restore(&mut self, name: &str, art: Arc<Node>) -> bool {
+        let t = self.cost().plus(self.symbol_cost.get(name).copied().unwrap_or_default());
+        let inner = placed_symbols(&art);
+        // Its instances of symbols that are empty now need those drawn again.
+        let fits = t.nodes < MAX_NODES && t.elements <= MAX_ELEMENTS && t.dash_values <= MAX_DASH_VALUES && t.text_bytes <= MAX_TEXT_BYTES;
+        if !fits || inner.iter().any(|s| self.empty.contains(s)) {
+            return false;
+        }
+        let Some(slot) = self.symbol_slot.get(name).and_then(|i| self.doc.symbols.get_mut(*i)) else {
+            return false;
+        };
+        slot.art = art;
+        self.set_cost(t);
+        self.empty.remove(name);
+        for s in inner {
+            *self.uses.entry(s).or_default() += 1;
+        }
+        true
     }
 
     /// Import `layout`; `natural` and `ratio` are points per drawing unit in the drawing's own
@@ -716,7 +825,10 @@ impl<'d, 'a> Build<'d, 'a> {
         let base = self.d.blocks.get(&ins.block).map_or(Point::ZERO, |b| b.base);
         let unbase = Affine::translate(-base.to_vec2());
         let anonymous = ins.block.starts_with('*');
-        let symbol = if anonymous { None } else { self.symbol(&ins.block, &child, depth) };
+        // An empty symbol is drawn again only for a cell that places an instance of it.
+        let symbol = if anonymous { None } else { self.symbol(&ins.block, &child, depth, false) };
+        // The symbol's art when this insert took it out.
+        let mut taken = None;
         let mut parts = vec![];
         for cell in &ins.cells {
             let node = match &symbol {
@@ -729,19 +841,40 @@ impl<'d, 'a> Build<'d, 'a> {
                     // Its image clips where this instance places them: inside another symbol, their
                     // box joins that symbol's; else, when it may leave the canvas, this placement
                     // draws the block's art, which checks each clip where it lands.
-                    let reach = self.symbol_reach.get(name).map(|r| placed_reach(xf, *r));
-                    let leaves = reach.is_some_and(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_EXTENT));
+                    let reach_of = |b: &Self| b.symbol_reach.get(name).map(|r| placed_reach(xf, *r));
+                    let leaves = |r: Option<Rect>| r.is_some_and(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_EXTENT));
+                    let mut reach = reach_of(self);
+                    // An empty symbol is drawn again (or its taken art put back) unless this placement
+                    // draws the art anyway; the art drawn again may reach further.
+                    if self.empty.contains(name) && (self.in_symbol > 0 || !leaves(reach)) {
+                        let back = taken.take().is_some_and(|art| self.restore(name, art));
+                        if !back && self.symbol(&ins.block, &child, depth, true).is_none() {
+                            continue;
+                        }
+                        if self.nodes >= MAX_NODES {
+                            self.warn(TOO_MANY);
+                            break;
+                        }
+                        reach = reach_of(self);
+                    }
                     if let Some(b) = reach
                         && self.in_symbol > 0
                     {
                         self.clip_reach = Some(self.clip_reach.map_or(b, |r| r.union(b)));
-                    } else if leaves {
+                    } else if leaves(reach) {
+                        // This placement draws the art instead of the symbol. The art of a symbol
+                        // no instance places yet is taken out, so that it isn't kept and charged
+                        // as well; an instance in a later cell puts it back.
+                        if taken.is_none() {
+                            taken = self.take_unused(name);
+                        }
                         parts.extend(self.art(&ins.block, map * *cell * unbase, &child, depth));
                         continue;
                     }
                     if !self.charge_text(name.len()) {
                         break;
                     }
+                    *self.uses.entry(name.clone()).or_default() += 1;
                     self.nodes += 1;
                     Some(Node::new(self.doc.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf }))
                 }
@@ -796,36 +929,74 @@ impl<'d, 'a> Build<'d, 'a> {
         }
     }
 
-    /// The symbol for block `name` placed with `inh` (made once per look).
-    fn symbol(&mut self, name: &str, inh: &Inherit, depth: u32) -> Option<String> {
+    /// The symbol for block `name` placed with `inh` (made once per look). One whose art was
+    /// taken out is drawn again when `draw` is set, and else returned empty.
+    fn symbol(&mut self, name: &str, inh: &Inherit, depth: u32, draw: bool) -> Option<String> {
         let inh = if self.is_sensitive(name, depth) { inh.clone() } else { Inherit::default() };
         let key = (name.to_string(), inh);
         if let Some(s) = self.symbols.get(&key) {
-            return s.clone();
-        }
-        let base = self.d.blocks.get(name).map_or(Point::ZERO, |b| b.base);
-        let map = self.symbol_map * Affine::translate(-base.to_vec2());
-        let outer = self.clip_reach.take();
-        self.in_symbol += 1;
-        let art = self.art(name, map, &key.1, depth);
-        self.in_symbol -= 1;
-        let reach = std::mem::replace(&mut self.clip_reach, outer);
-        let made = art.and_then(|art| {
-            let label = self.d.blocks.get(name).map_or(name, |b| b.name.as_str());
-            // The symbol keeps its name: text, as its instances' copies of it are.
-            if !self.charge_text(label.len()) {
-                return None;
+            let s = s.clone()?;
+            if !draw || !self.empty.contains(&s) {
+                return Some(s);
             }
+            let (art, reach, cost) = self.symbol_art(name, &key.1, depth);
+            let slot = self.symbol_slot.get(&s).and_then(|i| self.doc.symbols.get_mut(*i));
+            return match (art, slot) {
+                (Some(art), Some(slot)) => {
+                    slot.art = Arc::new(art);
+                    self.symbol_cost.insert(s.clone(), cost);
+                    match reach {
+                        Some(b) => self.symbol_reach.insert(s.clone(), b),
+                        None => self.symbol_reach.remove(&s),
+                    };
+                    self.empty.remove(&s);
+                    Some(s)
+                }
+                // Nothing of it fits now: what it took goes back, and it stays empty.
+                _ => {
+                    self.set_cost(self.cost().minus(cost));
+                    self.nested = self.nested.minus(cost);
+                    None
+                }
+            };
+        }
+        let (art, reach, cost) = self.symbol_art(name, &key.1, depth);
+        let made = art.map(|art| {
+            let label = self.d.blocks.get(name).map_or(name, |b| b.name.as_str());
             let symbol = unique(label, &mut self.next_suffix, &self.symbol_names);
             self.symbol_names.insert(symbol.clone());
             if let Some(b) = reach {
                 self.symbol_reach.insert(symbol.clone(), b);
             }
+            self.symbol_slot.insert(symbol.clone(), self.doc.symbols.len());
+            self.symbol_cost.insert(symbol.clone(), cost);
             self.doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: Arc::new(art) });
-            Some(symbol)
+            symbol
         });
         self.symbols.insert(key, made.clone());
         made
+    }
+
+    /// The art of the symbol for block `name` placed with `inh`, the box of its image clips, and
+    /// what it took from the limits itself (not the symbols made while drawing it, which other
+    /// instances may use).
+    fn symbol_art(&mut self, name: &str, inh: &Inherit, depth: u32) -> (Option<Node>, Option<Rect>, Cost) {
+        let base = self.d.blocks.get(name).map_or(Point::ZERO, |b| b.base);
+        let map = self.symbol_map * Affine::translate(-base.to_vec2());
+        let outer = self.clip_reach.take();
+        let before = self.cost();
+        let outer_nested = std::mem::take(&mut self.nested);
+        self.in_symbol += 1;
+        let art = self.art(name, map, inh, depth);
+        self.in_symbol -= 1;
+        let reach = std::mem::replace(&mut self.clip_reach, outer);
+        let label = self.d.blocks.get(name).map_or(name, |b| b.name.as_str()).len();
+        // The symbol keeps its name: text, as its instances' copies of it are.
+        let art = art.filter(|_| self.charge_text(label));
+        let total = self.cost().minus(before);
+        let own = total.minus(self.nested);
+        self.nested = outer_nested.plus(total);
+        (art, reach, own)
     }
 }
 
@@ -838,6 +1009,17 @@ pub(crate) fn placed_reach(xf: Affine, r: Rect) -> Rect {
         true => corners.iter().fold(Rect::from_points(corners[0], corners[0]), |b, p| b.union_pt(*p)),
         false => Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY),
     }
+}
+
+/// The symbol of each instance in `art`, once per instance.
+fn placed_symbols(art: &Node) -> Vec<String> {
+    let mut out = vec![];
+    art.walk(&mut |n: &Node| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            out.push(symbol.clone());
+        }
+    });
+    out
 }
 
 /// Every symbol of `doc` that no instance on its layers places, directly or through other

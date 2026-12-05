@@ -347,6 +347,62 @@ fn a_clipped_image_far_out_in_a_named_block_comes_in_when_its_insert_places_it_o
     assert!(r.document.symbols.is_empty(), "{:?}", r.document.symbols.iter().map(|s| &s.name).collect::<Vec<_>>());
 }
 
+#[test]
+fn a_symbol_that_only_placements_drawn_as_art_use_is_not_charged_twice() {
+    // Block B holds a 600,000-point polyline and an image whose clip reaches out of range where an
+    // insert at the origin places it, so that insert draws B's art instead of an instance.
+    let mut owned: Vec<(i32, String)> = vec![(0, "BLOCK".into()), (2, "B".into()), (70, "0".into()), (10, "0".into()), (20, "0".into())];
+    owned.extend([(0, "IMAGE".into()), (8, "Photos".into()), (100, "AcDbRasterImage".into()), (10, "10".into()), (20, "20".into())]);
+    owned.extend([(11, "2".into()), (21, "0".into()), (12, "0".into()), (22, "2".into()), (13, "30".into()), (23, "10".into())]);
+    owned.extend([(340, "1F".into()), (280, "1".into()), (71, "2".into()), (91, "3".into()), (14, "-0.5".into()), (24, "-0.5".into())]);
+    owned.extend([(14, "2000010".into()), (24, "-0.5".into()), (14, "-0.5".into()), (24, "9.5".into())]);
+    owned.extend([(0, "LWPOLYLINE".into()), (8, "Photos".into()), (90, "600000".into()), (70, "0".into())]);
+    for i in 0..600_000 {
+        owned.extend([(10, format!("{}", i % 100)), (20, format!("{}", i / 100))]);
+    }
+    owned.push((0, "ENDBLK".into()));
+    let block: Vec<(i32, &str)> = owned.iter().map(|(c, v)| (*c, v.as_str())).collect();
+    let at_origin = [(0, "INSERT"), (8, "Photos"), (2, "B"), (10, "0"), (20, "0")];
+    let r = import(&with_blocks(&block, &at_origin, &def("1F", "scan.png")), &points()).unwrap();
+    // 1,200,000 points if the unused symbol stayed charged: past the tests' limit of 1,000,000.
+    assert!(!r.warnings.iter().any(|w| w.contains("path points")), "{:?}", r.warnings);
+    assert!(nodes(&r.document).iter().any(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })), "the block's polyline");
+    assert!(r.document.symbols.is_empty());
+    // A second insert that places B in range makes the symbol again, which is charged again: its
+    // polyline no longer fits, and the first insert's stays.
+    let both = [(0, "INSERT"), (8, "Photos"), (2, "B"), (10, "0"), (20, "0"), (0, "INSERT"), (8, "Photos"), (2, "B"), (10, "-2000000"), (20, "0")];
+    let r = import(&with_blocks(&block, &both, &def("1F", "scan.png")), &points()).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("path points")), "{:?}", r.warnings);
+    let placed = nodes(&r.document);
+    assert!(placed.iter().any(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })), "the first insert's polyline");
+    assert!(placed.iter().any(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })), "the second insert's instance");
+    assert_eq!(r.document.symbols.len(), 1);
+}
+
+#[test]
+fn a_symbol_that_only_a_removed_symbol_placed_is_removed_with_it() {
+    // Block B holds a 600,000-point polyline and an image whose clip reaches out of range where the
+    // drawing's insert of block A, which places B, puts it. That insert draws A's art and removes
+    // A's symbol; B's symbol, which only A's art placed, goes too, so drawing B's art fits.
+    let mut owned: Vec<(i32, String)> = vec![(0, "BLOCK".into()), (2, "B".into()), (70, "0".into()), (10, "0".into()), (20, "0".into())];
+    owned.extend([(0, "LWPOLYLINE".into()), (8, "Photos".into()), (90, "600000".into()), (70, "0".into())]);
+    for i in 0..600_000 {
+        owned.extend([(10, format!("{}", i % 100)), (20, format!("{}", i / 100))]);
+    }
+    owned.extend([(0, "IMAGE".into()), (8, "Photos".into()), (100, "AcDbRasterImage".into()), (10, "10".into()), (20, "20".into())]);
+    owned.extend([(11, "2".into()), (21, "0".into()), (12, "0".into()), (22, "2".into()), (13, "30".into()), (23, "10".into())]);
+    owned.extend([(340, "1F".into()), (280, "1".into()), (71, "2".into()), (91, "3".into()), (14, "-0.5".into()), (24, "-0.5".into())]);
+    owned.extend([(14, "2000010".into()), (24, "-0.5".into()), (14, "-0.5".into()), (24, "9.5".into()), (0, "ENDBLK".into())]);
+    owned.extend([(0, "BLOCK".into()), (2, "A".into()), (70, "0".into()), (10, "0".into()), (20, "0".into())]);
+    owned.extend([(0, "INSERT".into()), (8, "Photos".into()), (2, "B".into()), (10, "0".into()), (20, "0".into()), (0, "ENDBLK".into())]);
+    let blocks: Vec<(i32, &str)> = owned.iter().map(|(c, v)| (*c, v.as_str())).collect();
+    let insert = [(0, "INSERT"), (8, "Photos"), (2, "A"), (10, "0"), (20, "0")];
+    let r = import(&with_blocks(&blocks, &insert, &def("1F", "scan.png")), &points()).unwrap();
+    assert!(!r.warnings.iter().any(|w| w.contains("path points")), "{:?}", r.warnings);
+    assert!(nodes(&r.document).iter().any(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })), "B's polyline");
+    assert!(r.document.symbols.is_empty());
+}
+
 /// Block B holds an image clipped by a triangle with a corner at (`far`, −0.5) in pixel space, and
 /// block A places B by `inner` beside an image of its own clipped near it; the drawing places A
 /// at the origin scaled by `outer`.
