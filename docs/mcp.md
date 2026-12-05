@@ -13305,8 +13305,13 @@ Each of these adds one warning, with a count: images and pattern brushes whose b
 out; clips that can't be applied as the file sets them; and raster operations other than a plain copy, drawn as a
 plain copy or left out.
 `clipboard.importEmf {dataBase64, center?}` loads an EMF or WMF picture into the clipboard for `edit.paste`; the app
-pastes `image/emf` from the system clipboard ahead of text and bitmaps when the platform's clipboard service offers it
-(the Windows desktop service doesn't read metafiles yet).
+pastes `image/emf` from the system clipboard ahead of text and bitmaps when the platform's clipboard service offers it.
+On Windows the desktop app reads the enhanced metafile (`CF_ENHMETAFILE`) that CAD and office apps copy as vector art;
+Windows makes one from an older metafile (`CF_METAFILEPICT`) too.
+`clipboard.importCad {dataBase64, format: "dxf"|"dwg"|"hpgl", center?}` loads a DXF or DWG drawing or an HP-GL plot
+file into the clipboard for `edit.paste`, read as `document.open` reads the file (DXF and DWG: the Model layout at 1:1
+in the drawing's unit); data that is not the format named is refused. The app runs it for a `.dxf`, `.dwg` or HP-GL file
+copied in a file manager, when the paste asks for vector art.
 
 The type size comes from the font's height. A negative height is the em. A positive height is the character cell, and
 the em is the cell times the face's units per em divided by its OS/2 `usWinAscent` plus `usWinDescent`, with a
