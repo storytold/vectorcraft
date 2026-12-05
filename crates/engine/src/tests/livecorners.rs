@@ -1656,6 +1656,25 @@ fn adding_an_anchor_keeps_the_selected_segments_on_their_sides() {
     assert!(st.selection.anchors.get(&id).is_some_and(|a| a.contains(&(0, ai))), "{:?}", st.selection.anchors);
 }
 
+/// The anchors selected as the ends of selected segments stay just those ends when an anchor
+/// point is added on another side: the far anchors of the corners at a selected side's ends are
+/// not selected, so an arrow-key nudge does not move them.
+#[test]
+fn adding_an_anchor_selects_only_the_ends_of_the_selected_segments() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let (top, curve, bottom) = (segment_between(&s, id, 0, 1), segment_between(&s, id, 2, 2), segment_between(&s, id, 2, 3));
+    s.execute("select.segments", &json!({"id": id.0, "segments": [[0, top], [0, curve]], "mode": "set"})).unwrap();
+    s.execute("path.insertAnchor", &json!({"id": id.0, "segment": bottom, "t": 0.5})).unwrap();
+    let n = node_path(&s, id).0.subpaths[0].anchors.len();
+    // The new anchor is the outline's anchor 3, after the corners at the selected segments' ends.
+    let (top, curve) = (segment_between(&s, id, 0, 1), segment_between(&s, id, 2, 2));
+    let want: BTreeSet<AnchorRef> = [top, (top + 1) % n, curve, (curve + 1) % n].map(|a| (0, a)).into();
+    let st = s.doc().unwrap();
+    assert_eq!(st.selection.anchors.get(&id), Some(&want));
+    assert_eq!(st.selection.segments.get(&id), Some(&[(0, top), (0, curve)].into()));
+}
+
 /// An anchor point added on a corner's curve turns the corners into plain anchor points, as
 /// before, and the status bar says so.
 #[test]

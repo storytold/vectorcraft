@@ -458,7 +458,7 @@ fn rebuild_corner_outline(
 /// that does not exist, or a path [`edit_corner_anchors`] leaves as it is.
 pub fn insert_corner_anchor(path: &mut PathData, live: &mut Option<Box<LiveShape>>, si: usize, seg: usize, t: f64) -> Option<usize> {
     let (target, first, local) = {
-        let lc = LiveCorners::new(path, live.as_deref())?;
+        let lc = LiveCorners::new(path, Some(live.as_deref()?))?;
         let sp = path.subpaths.get(si)?;
         let from = lc.sources.get(si)?;
         if seg >= sp.segment_count() || from.len() != sp.anchors.len() {
@@ -510,7 +510,7 @@ pub fn remove_corner_anchors(
     anchors: &BTreeSet<AnchorRef>,
     mut remove: impl FnMut(&mut SubPath, &[usize]),
 ) -> Option<()> {
-    let outline = LiveCorners::new(path, live.as_deref())?.outline_anchors(anchors);
+    let outline = LiveCorners::new(path, Some(live.as_deref()?))?.outline_anchors(anchors);
     if outline.is_empty() {
         return None;
     }

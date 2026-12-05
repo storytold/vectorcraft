@@ -293,6 +293,8 @@ pub(in crate::cmd) fn remove_anchors_following(
 /// follow the removed ones; `None`, changing nothing, when the corners can't stay live.
 fn remove_live_corner_anchors(d: &mut Document, id: NodeId, anchors: &[(usize, usize)], curvature: bool) -> Option<BTreeSet<(usize, usize)>> {
     let NodeKind::Path { path, live, .. } = &mut d.node_mut(id)?.kind else { return None };
+    // A plain path has no corners to keep.
+    live.as_ref()?;
     let set: BTreeSet<(usize, usize)> = anchors.iter().copied().collect();
     let lc = vectorcraft_doc::LiveCorners::new(path, live.as_deref())?;
     let shape: Vec<(usize, bool)> = lc.base.subpaths.iter().map(|sp| (sp.anchors.len(), sp.closed)).collect();

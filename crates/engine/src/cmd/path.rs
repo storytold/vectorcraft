@@ -1,6 +1,6 @@
 //! Path editing commands (used by the Pen and Direct Selection tools and Object → Path).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -2462,11 +2462,15 @@ fn stretch_weights(anchors: &Anchors, closed: bool, roles: &[Stretch]) -> Vec<[f
 /// anchors of the outline as `segments` (the path's selected segments before), each listed in
 /// `before` and `after` as [`corner_sources`] gives them, `before` numbered as the outline is after
 /// the addition. A selected `split` gives both its halves, and the new anchor is selected with
-/// them, as [`renumber_after_insert`] selects them on a plain path.
+/// them, as [`renumber_after_insert`] selects them on a plain path. A segment whose two ends were
+/// in `held` (the selected anchors that end a selected segment, as drawn before) has the ends of
+/// its segments as drawn selected, and no other anchor of their corners.
+#[allow(clippy::too_many_arguments)]
 fn remap_corner_segments(
     sel: &mut Selection,
     id: NodeId,
     segments: &BTreeSet<SegmentRef>,
+    held: &BTreeSet<AnchorRef>,
     before: &[Vec<usize>],
     after: &[Vec<usize>],
     split: SegmentRef,
@@ -2476,23 +2480,62 @@ fn remap_corner_segments(
         let v = sources.get(si)?;
         Some((*v.get(g)?, *v.get((g + 1) % v.len())?))
     };
-    let drawn =
-        |si: usize, pair: (usize, usize)| after.get(si).and_then(|v| (0..v.len()).find(|&g| ends(after, (si, g)) == Some(pair))).map(|g| (si, g));
+    // Each subpath's segments as drawn by the corners at their ends, the first one for each pair.
+    let index: Vec<HashMap<(usize, usize), usize>> = after
+        .iter()
+        .enumerate()
+        .map(|(si, v)| {
+            let mut m = HashMap::new();
+            for g in 0..v.len() {
+                if let Some(pair) = ends(after, (si, g)) {
+                    m.entry(pair).or_insert(g);
+                }
+            }
+            m
+        })
+        .collect();
+    let drawn = |si: usize, pair: (usize, usize)| index.get(si).and_then(|m| m.get(&pair)).map(|&g| (si, g));
     let mut out = BTreeSet::new();
+    let mut picked = BTreeSet::new();
     for &r in segments {
         let Some((a, b)) = ends(before, r) else { continue };
-        if r == split {
-            out.extend([drawn(r.0, (a, new)), drawn(r.0, (new, b))].into_iter().flatten());
-            if let Some(ai) = after.get(r.0).and_then(|v| v.iter().position(|k| *k == new)) {
-                sel.anchors.entry(id).or_default().insert((r.0, ai));
-            }
+        let found: Vec<SegmentRef> = if r == split {
+            [drawn(r.0, (a, new)), drawn(r.0, (new, b))].into_iter().flatten().collect()
         } else {
-            out.extend(drawn(r.0, (a, b)));
+            drawn(r.0, (a, b)).into_iter().collect()
+        };
+        let len = before.get(r.0).map_or(0, Vec::len);
+        if len > 0 && held.contains(&r) && held.contains(&(r.0, (r.1 + 1) % len)) {
+            let n = after.get(r.0).map_or(0, Vec::len);
+            picked.extend(found.iter().flat_map(|&(si, g)| [(si, g), (si, (g + 1) % n.max(1))]));
         }
+        if r == split
+            && let Some(ai) = after.get(r.0).and_then(|v| v.iter().position(|k| *k == new))
+        {
+            picked.insert((r.0, ai));
+        }
+        out.extend(found);
+    }
+    if !picked.is_empty() {
+        sel.anchors.entry(id).or_default().extend(picked);
+    }
+    if sel.anchors.get(&id).is_some_and(BTreeSet::is_empty) {
+        sel.anchors.remove(&id);
     }
     if !out.is_empty() {
         sel.segments.insert(id, out);
     }
+}
+
+/// The anchors as drawn that end the segments in `segments`, on subpaths of the lengths `sources`
+/// lists ([`corner_sources`]).
+fn segment_ends(segments: &BTreeSet<SegmentRef>, sources: &[Vec<usize>]) -> BTreeSet<AnchorRef> {
+    let mut out = BTreeSet::new();
+    for &(si, g) in segments {
+        let Some(n) = sources.get(si).map(Vec::len).filter(|n| *n > 0 && g < *n) else { continue };
+        out.extend([(si, g), (si, (g + 1) % n)]);
+    }
+    out
 }
 
 fn renumber_after_insert(sel: &mut Selection, id: NodeId, si: usize, added: usize) {
@@ -2675,25 +2718,40 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             sel.add(id);
             return Ok((idx, false));
         }
-        let sp = d.node(id).and_then(Node::path_data).ok_or(EngineError::NoNode(id))?.subpaths.get(si);
-        if seg >= sp.ok_or_else(|| EngineError::Other("no such subpath".into()))?.segment_count() {
+        let (path, live) = match d.node(id).map(|n| &n.kind) {
+            Some(NodeKind::Path { path, live, .. }) => (path, live),
+            Some(_) => return Err(EngineError::Other(format!("object {id} is not a path"))),
+            None => return Err(EngineError::NoNode(id)),
+        };
+        if seg >= path.subpaths.get(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?.segment_count() {
             return Err(EngineError::Other("no such segment".into()));
         }
-        let before = corner_sources(d, id);
-        let cut = d.node(id).and_then(vectorcraft_doc::LiveCorners::of).is_some_and(|lc| lc.is_cut());
-        let kept = match d.node_mut(id).map(|n| &mut n.kind) {
-            Some(NodeKind::Path { path, live, .. }) => vectorcraft_doc::insert_corner_anchor(path, live, si, seg, t),
+        // A plain path has no corners to keep, so it skips the Live Corners work.
+        let (before, cut) = match live.as_deref().and_then(|l| vectorcraft_doc::LiveCorners::new(path, Some(l))) {
+            Some(lc) => (Some(lc.sources().to_vec()), lc.is_cut()),
+            None => (None, false),
+        };
+        let kept = match (&before, d.node_mut(id).map(|n| &mut n.kind)) {
+            (Some(_), Some(NodeKind::Path { path, live, .. })) => vectorcraft_doc::insert_corner_anchor(path, live, si, seg, t),
             _ => None,
         };
-        let idx = match (kept, before, corner_sources(d, id)) {
+        let after = if kept.is_some() { corner_sources(d, id) } else { None };
+        let idx = match (kept, before, after) {
             // The corners stay live: the selection follows the corners its anchors come from, the
             // outline's anchors after the new one numbered one higher.
             (Some(idx), Some(before), Some(after)) => {
                 let new = after.get(si).and_then(|v| v.get(idx)).copied().unwrap_or(usize::MAX);
                 let before: Vec<Vec<usize>> = before.iter().map(|v| v.iter().map(|k| if *k >= new { k + 1 } else { *k }).collect()).collect();
                 let segments = sel.segments.get(&id).cloned().unwrap_or_default();
+                // The ends of selected segments follow the segments, not their whole corners.
+                let ends = segment_ends(&segments, &before);
+                let mut held = BTreeSet::new();
+                if let Some(set) = sel.anchors.get_mut(&id) {
+                    held = set.intersection(&ends).copied().collect();
+                    set.retain(|r| !ends.contains(r));
+                }
                 remap_corner_anchors(sel, id, &before, &after);
-                remap_corner_segments(sel, id, &segments, &before, &after, (si, seg), new);
+                remap_corner_segments(sel, id, &segments, &held, &before, &after, (si, seg), new);
                 idx
             }
             _ => {
