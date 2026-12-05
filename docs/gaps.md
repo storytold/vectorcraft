@@ -870,8 +870,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   character and paragraph attributes, their links to each other and the stories they form, its character and
   paragraph styles, the installed fonts, and each document's variables, data sets and variable libraries.
   `Document.pathItems` makes paths and reads and changes their points, colors, stroke options and transforms.
-  Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile` and `app.open`, read a
-  document's `fullName`, `path` and `saved`, and close it with `Document.close`.
+  Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile`,
+  `Document.exportForScreens` and `app.open`, read a document's `fullName`, `path` and `saved`, and close it with
+  `Document.close`.
   Scripts also have each document's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
   and `RasterItem`), and trace them with `trace()`, which gives the Image Trace object as a `PluginItem` with its
   `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for are still missing.
@@ -1013,9 +1014,13 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G18 Generative AI features
 
+- **Done:** Concept to Vector in part: Window › Concept to Vector makes 1 to 5 styles of one selected image
+  side by side and inserts the ticked ones beside it as one undo step (`conceptVector.*`). Providers plug in
+  by id (`crates/engine/src/concept_vector.rs`), and a request to any provider makes up to 8 variations; the
+  only provider is built in and makes five offline Image Trace styles.
 - **Missing:** Text to Vector Graphic, Generative Recolor, Generative Shape Fill (#766), Generative Expand,
-  Concept to Vector, Prompt to Edit, Rewrite Text. Adobe's run on its cloud models; ours would be a pluggable
-  provider.
+  Concept to Vector's prompt-led generation and raster output, Prompt to Edit, Rewrite Text. In the reference
+  app these run on cloud models; ours would be a pluggable provider.
 - **Needs:** an owner decision on models and providers.
 - **Estimate:** 30–60 h after that decision.
 

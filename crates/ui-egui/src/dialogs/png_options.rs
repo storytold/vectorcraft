@@ -1,6 +1,6 @@
 //! The raster export options: PNG Options (resolution, background, anti-aliasing, interlaced),
 //! JPEG Options (no transparency; colour model, quality 0–10, method and scans, profile, image
-//! map), WebP Options (lossless, or lossy at a quality 0–100), and PNG-8 and GIF Options (the palette: colour reduction, colours, dither,
+//! map), WebP Options (lossless, or lossy at a quality 0–100, and the profile), and PNG-8 and GIF Options (the palette: colour reduction, colours, dither,
 //! transparency and its dither, matte), TIFF, BMP and Targa Options ([`super::tiff_bmp_tga`]) and PSD Options
 //! ([`super::psd_options`]). Fields
 //! are `document.export` params (format, path, artboard choice…); `__`-prefixed ones are the
@@ -93,8 +93,10 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, f: &Format, mut params: Value,
     let initial = fields_of(&raster_rows(id, false, size, &DialogFields::new()), &map);
     let dialog = HostedParamDialog::new(&ctx, key.clone(), initial, move |fields| {
         normalize_colors(fields);
-        if id == "bmp" {
-            tiff_bmp_tga::normalize_bmp(fields);
+        match id {
+            "bmp" => tiff_bmp_tga::normalize_bmp(fields),
+            "tga" => tiff_bmp_tga::normalize_tga(fields),
+            _ => {}
         }
         ParamDialog::new(key.clone(), heading(label), raster_rows(id, false, size, fields)).values(Bind::bound(fields)).ok_label(tl!("Export").into())
     });
@@ -115,7 +117,7 @@ pub(super) fn defaults(app: &VectorcraftApp, f: &Format) -> Map<String, Value> {
             o.insert("interlaced".into(), json!(false));
         }
         "webp" => {
-            o.extend([("lossless".into(), json!(true)), ("quality".into(), json!(WEBP_QUALITY))]);
+            o.extend([("lossless".into(), json!(true)), ("quality".into(), json!(WEBP_QUALITY)), ("embedIcc".into(), json!(true))]);
         }
         "jpg" => {
             let model = if cmyk { ColorModel::Cmyk } else { ColorModel::Rgb };
@@ -337,7 +339,7 @@ fn quality_row() -> Param {
 }
 
 /// The WebP Options rows: Lossless or Lossy compression, and the quality 0–100 that Lossy uses
-/// (disabled while Lossless is chosen, keeping its value).
+/// (disabled while Lossless is chosen, keeping its value), and Embed ICC Profile (sRGB).
 fn webp_rows() -> Vec<Param> {
     let [lossless, lossy] = WEBP_COMPRESSION_LABELS;
     let compression = ParamKind::radio(vec![("true".into(), tl!(lossless).into()), ("false".into(), tl!(lossy).into())], Some("true".into()));
@@ -345,6 +347,7 @@ fn webp_rows() -> Vec<Param> {
         Param::new("lossless", tl!("Compression:"), compression),
         Param::new("quality", tl!("Quality:"), ParamKind::range(0.0, 100.0, f64::from(WEBP_QUALITY), SliderScale::Linear))
             .enabled_when("lossless", "false"),
+        check("embedIcc", tl!("Embed ICC Profile"), true),
     ]
 }
 

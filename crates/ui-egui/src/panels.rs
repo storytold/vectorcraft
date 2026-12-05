@@ -16,6 +16,7 @@ pub mod color;
 pub mod color_guide;
 pub mod color_themes;
 pub mod color_wheel;
+pub mod concept_vector;
 pub mod css_properties;
 pub mod discover;
 pub mod doc_info;
@@ -603,6 +604,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         variables::ID => variables::show(app, ui),
         "colorThemes" => color_themes::show(app, ui),
         color_wheel::ID => color_wheel::show(app, ui),
+        concept_vector::ID => concept_vector::show(app, ui),
         links::ID => links::show(app, ui),
         preflight::ID => preflight::show(app, ui),
         asset_export::ID => asset_export::show(app, ui),
@@ -1261,6 +1263,15 @@ pub(crate) fn whole_steps(range: std::ops::RangeInclusive<f64>) -> ChannelRule {
     let mut rule = ChannelRule::ALPHA;
     rule.range = range;
     rule
+}
+
+/// An opacity stored as an f32 fraction (0 to 1), as the percent an Opacity field shows: the whole percent when it
+/// stores as the same f32, so that an arrow key steps on from it, and the exact percent otherwise. 51 % stores as
+/// 0.51f32, which reads back as 50.999999 %; an Up press from there would step to 51 % again.
+pub(crate) fn shown_percent(fraction: f32) -> f64 {
+    let percent = f64::from(fraction) * 100.0;
+    let whole = percent.round();
+    if (whole / 100.0) as f32 == fraction { whole } else { percent }
 }
 
 /// A section of a panel or dialog under its heading in label text: the reference app's section headings are regular

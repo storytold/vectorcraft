@@ -118,7 +118,7 @@ pub struct DocState {
     /// pasted bitmap) is dropped when this has changed by the time it finishes; edits do not
     /// change it, and a batch that fails puts it back with the document.
     pub reverts: u64,
-    /// Advances when Undo or Redo restores an older document snapshot. The same node ID can name different objects
+    /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
     /// Advances when a canceled undo group, undo scope or interaction, Exit Symbol Editing Mode taking

@@ -147,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Artboard",
             ["Window", "Artboards"],
             None,
-            "{index | indices: [index…]} delete artboards (with their guides) in one step; one is always left, and a locked one is an error",
+            "{index | indices: [index…]} delete artboards (with their guides) in one step; one is always left, and a locked one, or the one an open Create Font Sheet dialog uses, is an error",
             has_doc,
             artboard_delete
         ),
@@ -156,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Empty Artboards",
             ["Window", "Artboards"],
             None,
-            "{} delete every artboard with no artwork on it (no object, hidden, locked and template art included, whose visual bounds meet or touch it, clip groups and clipping layers by their members inside the clip; guides don't count), with its guides, in one step; locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked one left, artboard 1 can go) → {deleted: [index…]} (the indices before deleting)",
+            "{} delete every artboard with no artwork on it (no object, hidden, locked and template art included, whose visual bounds meet or touch it, clip groups and clipping layers by their members inside the clip; guides don't count), with its guides, in one step; locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked one left, artboard 1 can go); an error, with nothing deleted, when one of them is the artboard an open Create Font Sheet dialog uses → {deleted: [index…]} (the indices before deleting)",
             has_empty_artboards,
             artboard_delete_empty
         ),
@@ -192,7 +192,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make/Release Clipping Mask",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and moves to the bottom (new art added on top is clipped); release: it stops clipping, the clipping path stays unpainted → {clip}",
+            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and moves to the bottom (new art added on top is clipped; a Shaper group is refused and changes nothing); release: it stops clipping, the clipping path stays unpainted → {clip}",
             has_doc,
             clip_toggle
         ),
@@ -526,6 +526,11 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let id = given.or(row).or(group).or(st.current_layer()).ok_or_else(|| bad("layer.clippingMask.toggle", "no layer"))?;
+    // A Shaper group keeps its source art first; a clipping path there would replace it. The
+    // check comes before the edit so that a refused call leaves any typing as it is.
+    if st.doc.node(id).is_some_and(|n| !n.clips() && n.extras().shaper.is_some()) {
+        return Err(bad("layer.clippingMask.toggle", format!("{} is a Shaper group, whose contents are made from its source art", id.0)));
+    }
     let clip = s.edit("Make/Release Clipping Mask", |d, _| {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
@@ -1220,9 +1225,23 @@ fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn artboard_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let indices = super::panelcmds::artboard_indices(&s.doc()?.doc, p, "artboard.delete")?;
+    refuse_guarded(s, &indices)?;
     super::panelcmds::refuse_locked(&s.doc()?.doc, &indices)?;
     s.edit("Delete Artboard", |d, sel| remove_artboards(d, sel, &indices))?;
     ok()
+}
+
+/// The session's artboard deletion guard's message when deleting artboards `indices` of the
+/// active document would delete the artboard it protects.
+pub(crate) fn refuse_guarded(s: &Session, indices: &[usize]) -> Result<()> {
+    let Some(guard) = &s.artboard_deletion_guard else { return Ok(()) };
+    let state = s.doc()?;
+    if (state.uid, state.reverts) == guard.document
+        && indices.iter().any(|&index| state.doc.artboards.get(index).is_some_and(|a| a.id == guard.artboard))
+    {
+        return Err(EngineError::Other(guard.message.clone()));
+    }
+    Ok(())
 }
 
 /// Delete artboards `indices` (sorted, each once) of `d` with their guides; at least one must be
@@ -1301,6 +1320,7 @@ fn artboard_delete_empty(s: &mut Session, _: &Value) -> Result<Value> {
     if indices.is_empty() {
         return Err(EngineError::Other("no empty artboards to delete".into()));
     }
+    refuse_guarded(s, &indices)?;
     s.edit("Delete Empty Artboards", |d, sel| remove_artboards(d, sel, &indices))?;
     Ok(json!({ "deleted": indices }))
 }

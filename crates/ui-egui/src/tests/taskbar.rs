@@ -1624,7 +1624,7 @@ fn the_smooth_tools_fidelity_label_is_one_line_beside_its_field() {
         let labels = tree.with_role(craft::ui::contract::Role::LABEL);
         assert!(labels.iter().any(|key| tree.name_of(*key) == Some("Fidelity:")), "the label is in the access tree");
         let run = |text: &str| fx.texts().iter().find(|t| t.text == text).cloned().unwrap_or_else(|| panic!("no `{text}` painted"));
-        let (label, value) = (run("Fidelity:"), run("2.50 px"));
+        let (label, value) = (run("Fidelity:"), run(&crate::tests::regional_text("2.50 px")));
         assert!(label.rect.height() < 2.0 * value.rect.height(), "the label is one line: {:?}", label.rect);
         assert!((label.baseline - value.baseline).abs() <= 1.0, "the label sits on the field's baseline: {label:?} {value:?}");
     });

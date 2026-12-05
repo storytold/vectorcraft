@@ -99,12 +99,19 @@ fn family_names(d: &Document) -> Result<BTreeSet<String>> {
             note(family);
         }
     }
-    let mut graphs = Vec::new();
+    let (mut graphs, mut dimensions) = (Vec::new(), Vec::new());
     view.visit_stored(|node, _| {
+        // A dimension's options name the family its label is redrawn in.
+        if let Some(dimension) = &node.extras().dimension {
+            dimensions.push(dimension.options.font_family.clone());
+        }
         if node.extras().graph.is_some() {
             graphs.push(node.id);
         }
     });
+    for mut family in dimensions {
+        note(&mut family);
+    }
     for id in graphs {
         if let Some(node) = view.stored_node_mut(id) {
             graph_families(node, &mut note);
@@ -112,6 +119,9 @@ fn family_names(d: &Document) -> Result<BTreeSet<String>> {
     }
     fn brush_graphs(node: &mut Node, note: &mut impl FnMut(&mut String)) {
         graph_families(node, note);
+        if let Some(dimension) = node.extras_if_any().and_then(|extras| extras.dimension.as_mut()) {
+            note(&mut dimension.options.font_family);
+        }
         if let Some(mask) = node.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
             brush_graphs(Arc::make_mut(&mut mask.art), note);
         }
@@ -145,9 +155,15 @@ pub(super) fn node_families(node: &mut Node, visit: &mut impl FnMut(&mut String)
             visit(&mut font.family);
         }
     }
-    // A live dimension makes its label again from its options.
-    if let Some(dimension) = node.extras_if_any().and_then(|extras| extras.dimension.as_deref_mut()) {
-        visit(&mut dimension.options.font_family);
+    // A dimension redraws its label from its own options, so they follow the label's family.
+    // A spelling that already names the same font, or one too long for the options, is kept.
+    if let Some(dimension) = node.extras_if_any().and_then(|extras| extras.dimension.as_mut()) {
+        let family = &mut dimension.options.font_family;
+        let mut renamed = family.clone();
+        visit(&mut renamed);
+        if !CompositeFont::same_name(&renamed, family) && renamed.len() <= ALIAS_BYTES_MAX {
+            *family = renamed;
+        }
     }
     graph_families(node, visit);
 }
@@ -170,12 +186,22 @@ impl CompositeImport {
     }
 }
 
+/// The longest family name in bytes that a dimension's options keep (`DimensionOptions::validate`).
+const ALIAS_BYTES_MAX: usize = 256;
+
 fn composite_alias(base: &str, reserved: &BTreeSet<String>, cmd: &str) -> Result<String> {
     let db = FontDb::global();
     let mut number = 2_u64;
     loop {
         let suffix = format!(" {number}");
-        let stem: String = base.chars().take(COMPOSITE_NAME_MAX.saturating_sub(suffix.chars().count())).collect();
+        let bytes = ALIAS_BYTES_MAX.saturating_sub(suffix.len());
+        let mut stem = String::new();
+        for c in base.chars().take(COMPOSITE_NAME_MAX.saturating_sub(suffix.chars().count())) {
+            if stem.len() + c.len_utf8() > bytes {
+                break;
+            }
+            stem.push(c);
+        }
         let name = format!("{}{suffix}", stem.trim_end());
         if CompositeFont::clean_name(&name).as_deref() == Some(name.as_str())
             && !reserved.contains(&name.to_lowercase())
@@ -189,7 +215,13 @@ fn composite_alias(base: &str, reserved: &BTreeSet<String>, cmd: &str) -> Result
 
 /// Plan used incoming definitions before changing either document or the font database.
 /// Keep existing meanings even for an uninstalled family that destination art still names.
-pub(super) fn plan_import(source: Vec<CompositeFont>, source_families: BTreeSet<String>, target: &Document, cmd: &str) -> Result<CompositeImport> {
+pub(super) fn plan_import(
+    source: Vec<CompositeFont>,
+    source_families: BTreeSet<String>,
+    dimension_families: BTreeSet<String>,
+    target: &Document,
+    cmd: &str,
+) -> Result<CompositeImport> {
     if source.len() > COMPOSITE_FONTS_MAX || target.composite_fonts.len() > COMPOSITE_FONTS_MAX {
         return Err(bad(cmd, format!("a document keeps at most {COMPOSITE_FONTS_MAX} composite fonts")));
     }
@@ -230,12 +262,15 @@ pub(super) fn plan_import(source: Vec<CompositeFont>, source_families: BTreeSet<
     let mut names = BTreeMap::new();
     let mut combined = target.composite_fonts.to_vec();
     for font in source {
-        let equivalent = |other: &&CompositeFont| other.parts == font.parts && other.custom == font.custom;
-        let mut reused = CompositeFont::named(&target.composite_fonts, &font.name).filter(equivalent);
+        let dimension = dimension_families.contains(&font.name.to_lowercase());
+        let equal = |other: &&CompositeFont| other.parts == font.parts && other.custom == font.custom;
+        // A dimension keeps its own spelling of a reused name of the same font, so only an alias
+        // under another name has to fit the bytes its options keep.
+        let mut reused = CompositeFont::named(&target.composite_fonts, &font.name).filter(equal);
         let needs_alias = reused.is_none() && (target_taken.contains(&font.name.to_lowercase()) || db.has_installed_family(&font.name));
         if needs_alias {
             // A repeated import reuses its already-installed equal alias.
-            reused = target.composite_fonts.iter().find(equivalent);
+            reused = target.composite_fonts.iter().find(|other| equal(other) && (!dimension || other.name.len() <= ALIAS_BYTES_MAX));
         }
         let name = match reused {
             Some(other) => other.name.clone(),
