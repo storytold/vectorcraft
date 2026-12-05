@@ -3,8 +3,7 @@
 //! complete.
 //!
 //! In CI the gate's `build` job builds every shard's tests once and writes one nextest archive per
-//! shard (`cargo xtask ci archive`, [`Shard::filterset`]), and each shard runs its tests from its
-//! archive. Without an archive a shard builds and runs the tests of its own crates and what they
+//! shard (`cargo xtask ci archive`), and each shard runs its tests from its archive. Without an archive a shard builds and runs the tests of its own crates and what they
 //! depend on. The `cargo xtask ci` steps that are not tests run in the gate's `lint` leg
 //! (`cargo xtask ci checks`). [`GROUPS`] names the crates of the first shards; every other
 //! workspace member goes to the [`Group::Rest`] shard, so a new crate is tested without a change
@@ -72,16 +71,6 @@ impl Targets {
             Targets::Integration => "--test '*'",
         }
     }
-
-    /// The nextest filterset of the test binaries [`Targets::args`] selects among a build of
-    /// `--lib --bins --tests`: `None` for all of them.
-    pub fn filterset(self) -> Option<&'static str> {
-        match self {
-            Targets::All => None,
-            Targets::Units => Some("kind(lib) | kind(proc-macro) | kind(bin)"),
-            Targets::Integration => Some("kind(test)"),
-        }
-    }
 }
 
 /// Crates whose tests run on several shards, one [`Group::Part`] each.
@@ -120,16 +109,13 @@ pub static UI_EGUI: Split = Split {
 };
 
 /// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length, and its
-/// `shard-members` names each shard's crates. vectorcraft-engine's integration tests run on
-/// shard 4, which already builds the engine library for the app crates.
+/// `shard-members` names each shard's crates. Each shard makes one run: `cargo xtask ci archive`
+/// writes a shard's archive with the run's package and target selection.
 pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),
-    Group::Targets(&[(Targets::Units, &["vectorcraft-engine"])]),
-    Group::Targets(&[
-        (Targets::All, &["vectorcraft", "vectorcraft-web", "vectorcraft-cli", "vectorcraft-mcp", "xtask"]),
-        (Targets::Integration, &["vectorcraft-engine"]),
-    ]),
+    Group::Targets(&[(Targets::All, &["vectorcraft-engine"])]),
+    Group::Targets(&[(Targets::All, &["vectorcraft", "vectorcraft-web", "vectorcraft-cli", "vectorcraft-mcp", "xtask"])]),
     Group::Rest,
 ];
 
@@ -152,24 +138,6 @@ pub struct Member {
 pub struct Shard {
     pub runs: Vec<Run>,
     pub part: Option<Part>,
-}
-
-impl Shard {
-    /// The nextest filterset of the test binaries this shard runs, among a workspace build of
-    /// `--lib --bins --tests`: each run's crates (`package(=…)`), with its targets' kinds.
-    pub fn filterset(&self) -> String {
-        self.runs
-            .iter()
-            .map(|r| {
-                let packages = r.crates.iter().map(|m| format!("package(={})", m.name)).collect::<Vec<_>>().join(" | ");
-                match r.targets.filterset() {
-                    None => format!("({packages})"),
-                    Some(kinds) => format!("(({packages}) & ({kinds}))"),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" | ")
-    }
 }
 
 /// One test run of a shard: the given targets of these crates.
@@ -532,96 +500,6 @@ pub fn run() -> Result<Vec<Shard>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Whether the filterset `expr` (`package(=…)` and `kind(…)` terms joined by `|` and `&`, with
-    /// parentheses) matches a test binary of `package` whose kind is `kind`, as nextest reads
-    /// those terms: `&` binds tighter than `|`.
-    fn matches(expr: &str, package: &str, kind: &str) -> bool {
-        fn any(s: &mut &str, package: &str, kind: &str) -> bool {
-            let mut found = all(s, package, kind);
-            while let Some(rest) = s.trim_start().strip_prefix('|') {
-                *s = rest;
-                found |= all(s, package, kind);
-            }
-            found
-        }
-        fn all(s: &mut &str, package: &str, kind: &str) -> bool {
-            let mut found = term(s, package, kind);
-            while let Some(rest) = s.trim_start().strip_prefix('&') {
-                *s = rest;
-                found &= term(s, package, kind);
-            }
-            found
-        }
-        fn term(s: &mut &str, package: &str, kind: &str) -> bool {
-            *s = s.trim_start();
-            if let Some(rest) = s.strip_prefix('(') {
-                *s = rest;
-                let found = any(s, package, kind);
-                *s = s.trim_start().strip_prefix(')').unwrap_or_else(|| panic!("no `)` before `{s}`"));
-                return found;
-            }
-            let (call, rest) = s.split_once(')').unwrap_or_else(|| panic!("no `)` in `{s}`"));
-            *s = rest;
-            match call.split_once('(') {
-                Some(("package", name)) => name.strip_prefix('=') == Some(package),
-                Some(("kind", k)) => k == kind,
-                _ => panic!("unknown term `{call})`"),
-            }
-        }
-        let mut s = expr;
-        let found = any(&mut s, package, kind);
-        assert!(s.trim().is_empty(), "`{s}` left over in `{expr}`");
-        found
-    }
-
-    #[test]
-    fn a_shard_s_archive_holds_the_test_binaries_of_its_runs() {
-        let units = Shard { runs: vec![Run { targets: Targets::Units, crates: vec![m("a")] }], part: None };
-        let other = Shard { runs: vec![Run::all(vec![m("b"), m("c")]), Run { targets: Targets::Integration, crates: vec![m("a")] }], part: None };
-        let (units, other) = (units.filterset(), other.filterset());
-        for kind in ["lib", "proc-macro", "bin"] {
-            assert!(matches(&units, "a", kind) && !matches(&other, "a", kind), "a {kind}");
-        }
-        assert!(!matches(&units, "a", "test") && matches(&other, "a", "test"));
-        for (package, kind) in [("b", "lib"), ("b", "test"), ("c", "bin")] {
-            assert!(matches(&other, package, kind) && !matches(&units, package, kind), "{package} {kind}");
-        }
-        assert!(!matches(&other, "d", "lib"));
-        // In this workspace each test binary is in the archive of one shard, and a split's later
-        // parts take part 1's archive.
-        let meta = crate::metadata().unwrap();
-        let ws = members(&meta).unwrap();
-        let real = assign(GROUPS, &ws).unwrap();
-        let mut binaries = 0;
-        for p in meta["packages"].as_array().unwrap().iter().filter(|p| ws.iter().any(|m| p["id"] == m.id.as_str())) {
-            let name = p["name"].as_str().unwrap();
-            for target in p["targets"].as_array().unwrap().iter().filter(|t| t["test"] != false) {
-                let kinds: Vec<&str> = target["kind"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-                let kind = if kinds.contains(&"proc-macro") {
-                    "proc-macro"
-                } else if kinds.iter().any(|k| k.ends_with("lib")) {
-                    "lib"
-                } else if let [k @ ("bin" | "test")] = kinds.as_slice() {
-                    k
-                } else {
-                    continue;
-                };
-                binaries += 1;
-                let owners: Vec<usize> = (0..real.len())
-                    .filter(|&i| real[i].part.is_none_or(|p| p.is_first()) && matches(&real[i].filterset(), name, kind))
-                    .map(|i| i + 1)
-                    .collect();
-                assert_eq!(owners.len(), 1, "{name}'s {kind} test binary is in the archive of shards {owners:?}");
-            }
-        }
-        assert!(binaries > ws.len(), "{binaries} test binaries for {} members", ws.len());
-        for (i, shard) in real.iter().enumerate() {
-            if let Some(p) = shard.part.filter(|p| !p.is_first()) {
-                assert_eq!(shard.filterset(), real[i + 1 - p.index].filterset(), "shard {}", i + 1);
-            }
-        }
-    }
 
     fn m(name: &str) -> Member {
         Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true }
