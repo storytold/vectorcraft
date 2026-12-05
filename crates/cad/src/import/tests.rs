@@ -1806,6 +1806,332 @@ fn a_block_cut_off_by_the_nesting_limit_keeps_the_art_a_shallower_placement_draw
 }
 
 #[test]
+fn a_dashed_block_cut_off_by_the_nesting_limit_keeps_its_art_for_a_shallow_placement_at_the_same_scale() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "P" has a dashed line and places "C", which has a solid line. The anonymous chain
+    // *B1 > ... > *B7 places "P" at scale 10 too deep to draw "C"; the drawing places "P" at
+    // scale 1, the chain, then "P" at scale 10.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "C"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "10"), (11, "100"), (21, "10"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "C"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let chain = 7;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*B{i}").into_boxed_str());
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        if i == chain {
+            blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (41, "10"), (42, "10"), (0, "ENDBLK")]);
+        } else {
+            let next: &'static str = Box::leak(format!("*B{}", i + 1).into_boxed_str());
+            blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+        }
+    }
+    let top = [
+        (0, "INSERT"),
+        (2, "P"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (2, "*B1"),
+        (10, "0"),
+        (20, "200"),
+        (0, "INSERT"),
+        (2, "P"),
+        (10, "0"),
+        (20, "400"),
+        (41, "10"),
+        (42, "10"),
+    ];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    let insts = leaves(&doc);
+    let [first, deep, last] = &insts[..] else { panic!("{names:?}: {insts:?}") };
+    assert_eq!(instance_strokes(&doc, first).len(), 2, "{names:?}");
+    assert_eq!(instance_strokes(&doc, deep).len(), 1, "{names:?}: the deep placement draws only the dashed line");
+    assert_eq!(instance_strokes(&doc, last).len(), 2, "{names:?}: the shallow placement at scale 10 draws the line of C");
+}
+
+#[test]
+fn a_dashed_block_placed_inside_its_own_child_keeps_its_art_for_a_direct_placement_at_the_same_scale() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "P" has a dashed line and places *A, which has a solid line and places "P". The drawing
+    // places "P" at scale 1, *A at scale 10, then "P" at scale 10.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*A"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "*A"), (70, "1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "10"), (11, "100"), (21, "10")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let top = [
+        (0, "INSERT"),
+        (2, "P"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (2, "*A"),
+        (10, "0"),
+        (20, "200"),
+        (41, "10"),
+        (42, "10"),
+        (0, "INSERT"),
+        (2, "P"),
+        (10, "0"),
+        (20, "400"),
+        (41, "10"),
+        (42, "10"),
+    ];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    let insts = leaves(&doc);
+    let last = insts.last().unwrap_or_else(|| panic!("{names:?}"));
+    assert_eq!(instance_strokes(&doc, last).len(), 2, "{names:?}: the direct placement at scale 10 draws the line of *A");
+}
+
+#[test]
+fn a_block_whose_dashes_are_in_an_ancestor_shares_one_symbol_across_its_scales() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "P" has a solid line and places "D"; "D" has a dashed line and places "P". The drawing
+    // places "P", then "D" at scales 2 and 3, inside which "P" leaves out "D" and its dashes.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "10"), (11, "100"), (21, "10")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "D"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "D"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let top = [
+        (0, "INSERT"),
+        (2, "P"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (2, "D"),
+        (10, "0"),
+        (20, "200"),
+        (41, "2"),
+        (42, "2"),
+        (0, "INSERT"),
+        (2, "D"),
+        (10, "0"),
+        (20, "400"),
+        (41, "3"),
+        (42, "3"),
+    ];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    // One "P" placed directly, and one for its solid art inside "D" at either scale.
+    assert_eq!(names.iter().filter(|n| n.starts_with('P')).count(), 2, "{names:?}");
+}
+
+#[test]
+fn a_block_reaching_dashes_by_two_ancestors_in_turn_is_scale_checked_once_for_each() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "P" has a solid line and places *A1 and *A2, each with a dashed line and an insert of "P".
+    // Inside *A1, "P" reaches dashes only through *A2, and inside *A2 only through *A1. The drawing
+    // places *A1 and *A2 in turn.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "10"), (11, "100"), (21, "10")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*A1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*A2"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    for a in ["*A1", "*A2"] {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, a), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "LINE"), (8, "0"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let insert = |block: &'static str| [(0, "INSERT"), (2, block), (10, "0"), (20, "0")];
+    let top: Vec<(i32, &str)> = (0..500).flat_map(|_| [insert("*A1"), insert("*A2")]).flatten().collect();
+    build::SCALED_LOOK_ITEMS.with(|n| n.set(0));
+    let r = open(&drawing(&[], &tables, &blocks, &top), &points());
+    let looked = build::SCALED_LOOK_ITEMS.with(std::cell::Cell::get);
+    assert!(looked < 100, "{looked} items looked at");
+    assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
+#[test]
+fn blocks_placing_each_other_share_one_symbol_shallow_and_near_the_nesting_limit() {
+    // "A" and "B" each have a solid line and place each other. The drawing places "B", then "A",
+    // then the anonymous chain *C1 > ... > *C6, which places "A" six levels deep: "A" and "B"
+    // still draw there, and the copy of "A" inside "B" is left out in both placements.
+    let mut blocks: Vec<(i32, &'static str)> = vec![];
+    for (name, other) in [("A", "B"), ("B", "A")] {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, other), (10, "0"), (20, "10"), (0, "ENDBLK")]);
+    }
+    let chain = 6;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*C{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "A" } else { Box::leak(format!("*C{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let insert = |block: &'static str| [(0, "INSERT"), (2, block), (10, "0"), (20, "0")];
+    let top: Vec<(i32, &str)> = [insert("B"), insert("A"), insert("*C1")].concat();
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    // One "A" inside "B", which leaves out "B", and one for both placements of "A" itself.
+    assert_eq!(names.iter().filter(|n| n.starts_with('A')).count(), 2, "{names:?}");
+}
+
+#[test]
+fn a_block_placed_at_the_nesting_limit_first_leaves_its_partner_one_symbol() {
+    // "A" and "B" each have a solid line and place each other. The anonymous chain *D1 > ... > *D7
+    // places "A" seven levels deep, where it draws only its line; *C1 > ... > *C6 places "B" six
+    // levels deep, where "B" draws "A", which leaves out "B". The drawing places the two chains,
+    // then "B", which draws the same art.
+    let mut blocks: Vec<(i32, &'static str)> = vec![];
+    for (name, other) in [("A", "B"), ("B", "A")] {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, other), (10, "0"), (20, "10"), (0, "ENDBLK")]);
+    }
+    for (prefix, chain, target) in [("D", 7, "A"), ("C", 6, "B")] {
+        for i in 1..=chain {
+            let name: &'static str = Box::leak(format!("*{prefix}{i}").into_boxed_str());
+            let next: &'static str = if i == chain { target } else { Box::leak(format!("*{prefix}{}", i + 1).into_boxed_str()) };
+            blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+            blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+        }
+    }
+    let insert = |block: &'static str| [(0, "INSERT"), (2, block), (10, "0"), (20, "0")];
+    let top: Vec<(i32, &str)> = [insert("*D1"), insert("*C1"), insert("B")].concat();
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.iter().filter(|n| n.starts_with('B')).count(), 1, "{names:?}");
+}
+
+#[test]
+fn a_block_placing_its_anonymous_parent_shares_one_symbol_at_the_nesting_limit() {
+    // "P" has a solid line and places *A; *A places "P". Inside *A, "P" leaves out *A at any
+    // depth. The drawing places *A, then the chain *C1 > ... > *C6, which places *A six levels
+    // deep, so "P" is seven levels deep there.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*A"), (10, "0"), (20, "10"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "*A"), (70, "1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let chain = 6;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*C{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "*A" } else { Box::leak(format!("*C{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let insert = |block: &'static str| [(0, "INSERT"), (2, block), (10, "0"), (20, "0")];
+    let top: Vec<(i32, &str)> = [insert("*A"), insert("*C1")].concat();
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(leaves(&doc).len(), 2, "{names:?}");
+    assert_eq!(names, ["P"]);
+}
+
+#[test]
+fn a_block_reaching_other_ancestors_only_through_a_left_out_one_shares_one_symbol() {
+    // "O" places "W1" and "W2", each of which places "P"; "P" has a solid line and places "O".
+    // Inside either wrapper, "P" leaves out "O", and with it the other wrapper.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "O"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "W1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "W2"), (10, "0"), (20, "100"), (0, "ENDBLK")]);
+    for w in ["W1", "W2"] {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, w), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "O"), (10, "0"), (20, "10"), (0, "ENDBLK")]);
+    let top = [(0, "INSERT"), (2, "O"), (10, "0"), (20, "0")];
+    let doc = open(&drawing(&[], &[], &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.iter().filter(|n| n.starts_with('P')).count(), 1, "{names:?}");
+}
+
+#[test]
+fn a_block_placing_its_ancestors_only_on_a_hidden_layer_shares_one_symbol_under_each() {
+    let tables = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (0, "ENDTAB")];
+    // "P" has a solid line and places "W1" and "W2" on a hidden layer; "W1" and "W2" each place
+    // "P". The drawing places "W1" and "W2".
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "P"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "Off"), (2, "W1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "Off"), (2, "W2"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    for w in ["W1", "W2"] {
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, w), (70, "0"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let top = [(0, "INSERT"), (2, "W1"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "W2"), (10, "0"), (20, "200")];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.iter().filter(|n| n.starts_with('P')).count(), 1, "{names:?}");
+}
+
+#[test]
+fn an_anonymous_block_is_scale_checked_with_the_layer_it_is_drawn_on() {
+    let tables = [
+        (0, "TABLE"),
+        (2, "LTYPE"),
+        (0, "LTYPE"),
+        (2, "DASHED"),
+        (73, "2"),
+        (40, "15"),
+        (49, "10"),
+        (49, "-5"),
+        (0, "ENDTAB"),
+        (0, "TABLE"),
+        (2, "LAYER"),
+        (0, "LAYER"),
+        (2, "Dashy"),
+        (70, "0"),
+        (62, "7"),
+        (6, "DASHED"),
+        (0, "ENDTAB"),
+    ];
+    // *D has a line on layer 0 in the layer's linetype. *P places *D on layer 0 with its own
+    // color, lineweight and linetype, so *P alone does not look like it follows its insert.
+    // "N" places *P on "Dashy", whose linetype *D's line takes. "M" places *P too, and the chain
+    // *B1 > ... > *B6 places "M" where *D is past the nesting limit. The drawing places the
+    // chain, then "N" at scales 1 and 10.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "*D"), (70, "1"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "*P"), (70, "1"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (6, "CONTINUOUS"), (62, "1"), (370, "25"), (2, "*D"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "N"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "Dashy"), (2, "*P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    blocks.extend([(0, "BLOCK"), (8, "0"), (2, "M"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "INSERT"), (8, "0"), (2, "*P"), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    let chain = 6;
+    for i in 1..=chain {
+        let name: &'static str = Box::leak(format!("*B{i}").into_boxed_str());
+        let next: &'static str = if i == chain { "M" } else { Box::leak(format!("*B{}", i + 1).into_boxed_str()) };
+        blocks.extend([(0, "BLOCK"), (8, "0"), (2, name), (70, "1"), (10, "0"), (20, "0")]);
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, next), (10, "0"), (20, "0"), (0, "ENDBLK")]);
+    }
+    let top = [
+        (0, "INSERT"),
+        (2, "*B1"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (2, "N"),
+        (10, "0"),
+        (20, "200"),
+        (0, "INSERT"),
+        (2, "N"),
+        (10, "0"),
+        (20, "400"),
+        (41, "10"),
+        (42, "10"),
+    ];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    let insts = leaves(&doc);
+    let [.., one, ten] = &insts[..] else { panic!("{names:?}: {insts:?}") };
+    let dashes = |n: &Node| instance_strokes(&doc, n).first().map(|s| s.0.clone()).unwrap_or_default();
+    let (a, b) = (dashes(one), dashes(ten));
+    assert!(!a.is_empty(), "{names:?}: N draws *D's line dashed");
+    assert_eq!(b, a.iter().map(|v| v * 10.0).collect::<Vec<_>>(), "{names:?}: N at scale 10 scales its dashes");
+}
+
+#[test]
 fn a_block_left_out_inside_itself_does_not_fix_the_scale_of_another_placement() {
     let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
     // "D" places "P" and has a dashed line; "P" has a solid line and places "D". Placed from "D",
@@ -2036,6 +2362,8 @@ fn placing_a_block_inside_itself_many_times_stays_within_the_work_budget() {
     let top: Vec<(i32, &str)> = (0..20_000).flat_map(|_| [(0, "INSERT"), (2, "C0"), (10, "0"), (20, "0")]).collect();
     let r = open(&drawing(&[], &[], &blocks, &top), &points());
     assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+    let c0 = r.document.symbols.iter().filter(|s| s.name.starts_with("C0")).count();
+    assert_eq!(c0, 1, "every placement of C0 shares one symbol");
 }
 
 #[test]
