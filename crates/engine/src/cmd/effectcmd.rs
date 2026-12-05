@@ -490,8 +490,9 @@ fn edit_effects_at(
         t.2.sort_unstable();
         t.2.dedup();
     }
-    left_out.retain(|id| targets.iter().all(|t| t.0 != *id));
-    left_out.dedup();
+    // A target left out of every index, once, in the order the targets first come up.
+    let mut seen = HashSet::new();
+    left_out.retain(|id| targets.iter().all(|t| t.0 != *id) && seen.insert(*id));
     let done = s.edit(label, |d, _| {
         let mut done = vec![];
         for (id, at, idx) in &targets {

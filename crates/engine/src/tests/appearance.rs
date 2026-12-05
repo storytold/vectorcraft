@@ -898,6 +898,23 @@ fn an_aligned_remove_or_duplicate_leaves_another_effect_at_its_index_alone() {
     }
 }
 
+/// Several indices at once: a target left out of each of them is listed once, and counted once
+/// in the warning.
+#[test]
+fn an_aligned_remove_of_several_effects_lists_each_object_left_out_once() {
+    let mut s = session();
+    let [a, b, c] = [rect(&mut s, 50.0), rect(&mut s, 200.0), rect(&mut s, 300.0)];
+    for effect in ["blur.gaussian", "distort.twist"] {
+        run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": effect, "item": null}));
+    }
+    run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "stylize.feather", "item": null}));
+    run(&mut s, "effect.apply", json!({"ids": [c.0], "effect": "distort.roughen", "item": null}));
+    let reply = run(&mut s, "effect.remove", json!({"ids": [a.0, b.0, c.0], "indices": [0, 1], "item": null, "aligned": true}));
+    assert_eq!((&reply["ids"], &reply["skipped"]), (&json!([a.0]), &json!([b.0, c.0])), "{reply}");
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("of 3 ") && !warning.contains('5'), "three objects were given: {warning}");
+}
+
 /// b `[Fill red, Fill white, Stroke]` above a `[Fill white, Stroke]`, selected b first: b's rows 1
 /// and 2 equal a's rows 0 and 1.
 fn reversed_pair(s: &mut Session) -> (NodeId, NodeId) {
