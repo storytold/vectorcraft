@@ -278,7 +278,8 @@ impl Reads {
         let pattern = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Pattern { .. });
         n.walk(&mut |c| {
             self.plugins |= effects::has_plugin_effect(c);
-            self.three_d |= effects::has_revolve(c) || effects::has_solid(c);
+            // A plug-in's painted pieces can name a pattern whose art holds 3D effects.
+            self.three_d |= effects::has_revolve(c) || effects::has_solid(c) || effects::has_plugin_effect(c);
             for item in &c.appearance.items {
                 self.patterns |= pattern(item.paint());
                 self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
