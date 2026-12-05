@@ -876,7 +876,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `set_paint` | `{fill?, stroke?, strokeWidth?, ids?}` | Applies to the selection (or `ids`) and becomes the default for new art. Returns `{applied, objects}`: `objects` is the number of objects painted, as the `objects` of the `paint.setFill`, `paint.setStroke` and `stroke.set` replies (the largest of them): a selected group counts the objects inside it. When it is 0, a `note` says that only the paint for new art changed. When some of those commands painted objects and others painted none (a fill while the Shape Builder is the active tool, say), `unpainted` lists the commands that painted none, with a `note`. |
 | `press_key` | `{key, mods?}` | Remote: a real key event. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). |
 | `type_text` | `{text}` | Remote only. |
-| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` cannot change a `__` field other than the dialog's controls held under a `__` name (such as Save PDF's `__section` or the Preferences `__search`): the `__command` and `__params` of a `confirm` or `command` dialog, and every other `__` field that holds what OK acts on, are refused with "the `<kind>` dialog cannot set protected field `<field>`", so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`) and the reply to `confirm` or `cancel` (or `null`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
+| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` cannot change a `__` field other than the dialog's controls held under a `__` name (such as Save PDF's `__section` or the Preferences `__search`): the `__command` and `__params` of a `confirm` or `command` dialog, and every other `__` field that holds what OK acts on, are refused with "the `<kind>` dialog cannot set protected field `<field>`", so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
 | `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window; `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
@@ -3414,7 +3414,8 @@ through `$`:
   without art releases its mask in the same undo step. `groupItems.add()` makes an empty group on top of the
   layer's or group's contents, or of the current layer's for the document's collection, and `compoundPathItems.add()`
   makes an empty compound path in the same place
-  (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItems/). A path that `move` or `duplicate` puts into a
+  (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItems/). In a Shaper group, `groupItems.add()`,
+  `compoundPathItems.add()` and `clipped = true` throw and change nothing. A path that `move` or `duplicate` puts into a
   compound path becomes one of its paths and gives up its own paint, as Make Compound Path leaves its paths. The
   compound path becomes pixel-aligned when the path was, or when the compound path it leaves was. A path moved
   into an already pixel-aligned compound path is snapped to the pixel grid. An empty
@@ -3445,6 +3446,8 @@ through `$`:
   since the source image stays at the bottom, and index 1 puts it directly above the source image), as one undo step
   named Group, and
   gives `{id}`. With `compound: true` it adds an empty compound path instead, as one undo step named Compound Path.
+  A Shaper group is refused as `parent` and changes nothing, since its contents are made from the source art it holds
+  at the bottom.
   An omitted key takes its default (`parent`: the current layer; `index`: on top; `compound`: false).
   Explicit `null` is refused for `parent`, `index` and `compound`.
   The selection stays as it is. `node.move` also puts a path into a shown, unlocked compound path (its layer and
@@ -3700,11 +3703,14 @@ through `$`:
   `TracingOptions` and the tracing's `Tags` and `Tag` objects follow the new object, and a run traces again at most
   10,000 times. Tracing again throws
   `Cannot retrace a tracing containing added artwork`, with nothing changed, when the tracing holds an object its trace
-  did not make, whether this run, an earlier run or a command added it, and `releaseTracing()` throws
+  did not make, whether this run, an earlier run or a command added it (any opacity mask on the tracing or on an object
+  the trace made counts, whether or not the trace made its art; the source image's own mask does not, since both keep
+  the image whole), and `releaseTracing()` throws
   `Cannot release a tracing containing added artwork` in the same case. When no object was added, both throw
   `Cannot edit page item <id>`, with nothing changed, when an object the trace made is locked. `imageTrace.make` records the objects it made in
   the tracing's `trace` settings as `made`, ranges of ids `[[first, last], ...]`, and a copy of the tracing records
-  their copies. A tracing saved without `made` is checked only for objects added in the same run. `threshold` takes a whole
+  their copies. A tracing saved without `made` is checked only for objects added in the same run, but an opacity
+  mask counts with or without `made`, even one it held before the run. `threshold` takes a whole
   number from 0 to 255, `maxColors` from 2 to 256 and `minArea` (the Noise setting, in pixels) from 0 to the largest
   image the tracer reads; `fills` and `strokes` cannot both be `false`; `palette` is `""` (automatic), `"Limited"`,
   `"Full Tone"` or `"Document Library"`; `viewRaster` and `viewVector` take only the pairs that match an Image Trace
@@ -5389,7 +5395,8 @@ paints behind the clipped art and its stroke over it, not clipped, on screen and
 `layer.clippingMask.toggle {id?}` is the Layers panel's clipping mask button: the top object of the layer `id` (default:
 the one highlighted layer or group row, else the one selected group, else the current layer) becomes its clipping path (unpainted, moved to the bottom of the layer,
 so art added later is clipped too); called again it releases the mask. It returns `{clip}`, and the Layers panel
-underlines clipping-path names.
+underlines clipping-path names. Making a mask in a Shaper group is refused and changes nothing, since the group's
+source art stays at its bottom.
 
 ## Object selection
 
@@ -17911,6 +17918,30 @@ opacity of the groups they were in. From the selection, locked and hidden groups
 apart the locked and hidden groups the ids name and the groups inside the groups and layers they name (a named layer
 stays a layer), but not groups on a locked artboard; an object of a hidden group becomes hidden, and an object of a
 locked group becomes locked. Locked and hidden objects stay locked or hidden and are left out of the selection.
+
+`addon.cleanup.releaseAll {scope?, ids?, groups?, clipGroups?, compoundPaths?}` (Object › Plug-ins › Artwork Cleanup ›
+Release All Containers…) takes apart every container at every level of nesting as one undo step, so that only the
+objects they held are left. `scope` is `"selection"` or `"document"`; by default it is the selection, or the document
+while nothing is selected. `ids` names the objects, groups and layers to release in instead of `scope`; giving both is
+an error. Duplicate IDs are an error. A null `ids` counts as left out: `scope` applies, and without `scope` the command uses the selection, or the document while nothing is selected; a null `scope`, `groups`, `clipGroups` or `compoundPaths` is an error.
+`groups` ungroups groups, `clipGroups` ungroups clipping groups and makes layers stop clipping unless
+their clipping path or clipped artwork overlaps a locked artboard (released clipping paths stay as plain paths), and
+`compoundPaths` turns compound paths, and paths of several subpaths, into one path per subpath. Each is true by default,
+and at least one must be true.
+Layers stay. Objects keep the opacity of
+the groups and compound paths they were in, and the paths of a compound path take its paint. Objects with live effects
+on their appearance or fill and stroke rows, groups with fill or stroke rows of their own, objects with an opacity mask, compound shapes, Live Paint groups, graphs,
+dimensions, flares, Objects on Path, generated art, Shaper Groups,
+Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole,
+including directly selected or named descendants. The entire clipping mask subtree of a clipping group or layer that
+stays is left as it is, including directly selected or named descendants. From the selection or the document, locked and hidden objects
+and objects on a locked artboard stay whole. With `ids`, the locked and hidden containers it names, or that are in what
+it names, are taken apart too and their objects become locked or hidden as the containers were, but containers on a
+locked artboard stay whole. The selection keeps what it held, with each object taken apart replaced by the objects
+left in its place, and locked and hidden objects left out. With nothing to release, the document, the selection and the
+undo history stay as they are. It replies `{scope ("selection", "document" or "ids"), ids, groups, clipGroups,
+compoundPaths}`, the last three counting what it released. The dialog previews on the canvas and turns OK off when no
+kind is ticked, or when Selection is chosen with nothing selected.
 
 `addon.cleanup.rejoin {gap?, ids?}` welds the selected open paths whose ends lie within `gap` (0 to 6 pt, 0.1 by
 default) back into paths. Each end joins one other end: where several are in reach, the one the path turns least to go

@@ -679,6 +679,34 @@ fn a_shrunk_thumbnail_keeps_its_color_beside_clear_pixels() {
     }
 }
 
+/// A library longer than the panel scrolls: the wheel over the items brings the last one into view, in the list view
+/// and in the thumbnail view, while the footer's New Group stays in view.
+#[test]
+fn a_long_library_scrolls_with_the_wheel() {
+    for list in [false, true] {
+        let mut app = app();
+        app.run("library.create", json!({"name": "Brand"})).unwrap();
+        for i in 0..400 {
+            app.run("library.add", json!({"kind": "fillColor", "color": format!("#{:06x}", i * 0x9731), "name": format!("Swatch {i}")})).unwrap();
+        }
+        app.ui.libraries_list_view = list;
+        let mut panel = Harness::new(app, show);
+        panel.room(egui::vec2(300.0, 400.0));
+        panel.frame();
+        panel.frame();
+        assert!(panel.in_view("Swatch 0"), "the first item shows (list view {list})");
+        assert!(!panel.in_view("Swatch 399"), "the last item starts out of view (list view {list})");
+        let at = panel.rect("Swatch 0").center();
+        for _ in 0..40 {
+            panel.scroll_at(at, -400.0);
+        }
+        panel.frame();
+        assert!(panel.in_view("Swatch 399"), "the wheel scrolls the last item into view (list view {list})");
+        assert!(!panel.in_view("Swatch 0"), "the first item scrolls out of view (list view {list})");
+        assert!(panel.in_view("New Group"), "the footer stays in view (list view {list})");
+    }
+}
+
 /// Graphic thumbnails decoded while the panel draws one frame.
 fn decoded(panel: &mut Harness) -> usize {
     super::counters::DECODED.with(|c| c.set(0));
