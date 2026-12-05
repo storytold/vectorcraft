@@ -589,7 +589,8 @@ fn install_checked(
         let v = i.write_hosted(d)?;
         undo.define_global(i, &name, Prop::Data { value: v, flags: 0 })?;
     }
-    Ok(())
+    // The prototypes, constructors and members are made without a reservation of their own.
+    i.reserve_heap(0)
 }
 
 /// Adds the global properties `globals`, each read with its getter and assigned with its setter as

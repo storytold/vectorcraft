@@ -1391,7 +1391,7 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
 /// The compound paths that deleting the objects `ids` together leaves with no members, sorted by
 /// id: a compound path counts when each of its members is deleted or is such a compound path, so
 /// a compound path holding only an emptied inner one is emptied too.
-pub(crate) fn emptied_compounds(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+fn emptied_compounds(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut gone: BTreeSet<NodeId> = ids.iter().copied().collect();
     let mut emptied = BTreeSet::new();
     loop {
