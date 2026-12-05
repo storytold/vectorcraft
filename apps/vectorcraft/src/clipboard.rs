@@ -1206,7 +1206,8 @@ mod portable {
         /// the same read is made again, since the clipboard may have changed hands meanwhile.
         /// `None`, so the paste takes the internal clipboard, when that answer doesn't come or the
         /// clipboard, read as `ours` was written (its text or its bitmap), holds what `ours` put
-        /// there; when that takes a read of its own, copied files are read before it. Otherwise
+        /// there; when that takes a read of its own, copied files are read before it, and before a
+        /// bitmap read the text as well. Otherwise
         /// the clipboard is read as
         /// [`Clipboard::read_now_or_later`] and the paste read it, the new answer standing in for
         /// the read it answers: copied files, else
@@ -1232,6 +1233,7 @@ mod portable {
                 None => None,
             };
             let mut check = None;
+            let mut text_first = None;
             let mut files_read = false;
             if let Some(written) = written.filter(|w| answer.as_ref().is_some_and(|a| a.request() != *w)) {
                 // Copied files are read first: a Copy made here writes none, and a read of the
@@ -1241,6 +1243,11 @@ mod portable {
                     return Some(f);
                 }
                 files_read = true;
+                // The text is read before a bitmap check for the same reason: a bitmap read that
+                // gets no answer leaves the worker busy for the text's read.
+                if written == Request::Image && mimes.contains(&TEXT) && !answer.as_ref().is_some_and(|a| a.request() == Request::Text) {
+                    text_first = Some(fresh(Request::Text));
+                }
                 check = Some(fresh(written));
             }
             let held = match (check.as_ref().or(answer.as_ref()), ours) {
@@ -1251,7 +1258,11 @@ mod portable {
             if held {
                 return None;
             }
-            let mut read = |request: Request| match answer.take_if(|a| a.request() == request).or_else(|| check.take_if(|a| a.request() == request)) {
+            let mut read = |request: Request| match answer
+                .take_if(|a| a.request() == request)
+                .or_else(|| check.take_if(|a| a.request() == request))
+                .or_else(|| text_first.take_if(|a| a.request() == request))
+            {
                 Some(answer) => answer,
                 None => fresh(request),
             };
@@ -2152,6 +2163,29 @@ mod portable {
             assert_eq!(paste.join().ok().flatten().map(|f| (f.mime, f.data)), Some((PNG, png)));
             // The files were read before any bitmap read that could leave the worker busy.
             assert_eq!(*asked.lock().unwrap(), [Request::Text, Request::Text, Request::Files]);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_paste_after_an_unanswered_files_read_reads_the_text_before_the_bitmap() {
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            // The owner offers text and no files; a bitmap read would get no answer in its wait.
+            let (mut cb, release) = slow_owner(move |request| {
+                seen.lock().unwrap().push(request);
+                match request {
+                    Request::Files => Answer::Files(vec![]),
+                    Request::Text => Answer::Text(Ok("copied elsewhere".into())),
+                    Request::Image => Answer::failed(request, "none".into()),
+                }
+            });
+            assert!(cb.read_waiting(Request::Files, Duration::ZERO).files().is_empty());
+            let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the files read is kept for the paste");
+            let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
+            drop(release);
+            assert_eq!(paste.join().ok().flatten().map(|f| (f.mime, f.data)), Some((TEXT, b"copied elsewhere".to_vec())));
+            // The text was read before the bitmap read that could leave the worker busy.
+            assert_eq!(*asked.lock().unwrap(), [Request::Files, Request::Files, Request::Text, Request::Image]);
         }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
