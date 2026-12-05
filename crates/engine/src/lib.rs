@@ -58,6 +58,12 @@ pub use vectorcraft_tools as tools;
 pub use vectorcraft_doc::MAX_COORD;
 const _: () = assert!(vectorcraft_doc::MAX_DEPTH == 32, "TOO_DEEP (and its catalog rows) names the cap");
 
+pub struct ArtboardDeletionGuard {
+    pub document: (u64, u64),
+    pub artboard: u32,
+    pub message: String,
+}
+
 /// The maximum number of newest swatch renames a session keeps until they are taken.
 pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
 
@@ -67,6 +73,7 @@ pub struct Session {
     pub prefs: Prefs,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
+    pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
     /// Fill/stroke for new art (the toolbar proxy).
     pub paint: PaintDefaults,
     /// Which proxy is in front (true = Fill, false = Stroke) — the X key toggles.

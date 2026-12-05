@@ -799,6 +799,10 @@ fn main() -> std::process::ExitCode {
     // window, so eframe's windows are recorded as it makes and drops them (`quit_windows`).
     #[cfg(target_os = "linux")]
     let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(quit_windows::Hooks)), ..options };
+    // Floating panels and dialogs that draw their own title bar stay borderless on Windows, as the
+    // main window does (`window_frame`, #10797).
+    #[cfg(all(windows, feature = "wgpu"))]
+    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(window_frame::Hooks)), ..options };
     #[cfg(feature = "wgpu")]
     let options = {
         let mut options = options;
