@@ -378,8 +378,11 @@ fn a_draft_shows_the_kept_tile_of_a_pattern_nested_too_deep() {
     // tiles: the frames are drawn again, from new art, until neither changed.
     loop {
         let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
-        let counts = nested_too_deep_frames();
+        let (red, counts) = nested_too_deep_frames();
         if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+            assert!(red[0], "a frame draws P4's kept tile inside P1");
+            assert!(red[1], "a draft draws P4's kept tile inside P1");
+            assert!(red[2], "the next draft draws P4's draft tile inside P1");
             assert_eq!(counts.0, 3, "the next draft draws P1, P2 and P3 again");
             assert_eq!(counts.1, 0, "the draft after that draws them from their tiles");
             return;
@@ -388,8 +391,9 @@ fn a_draft_shows_the_kept_tile_of_a_pattern_nested_too_deep() {
 }
 
 /// [`a_draft_shows_the_kept_tile_of_a_pattern_nested_too_deep`]'s frames: how many tiles the
-/// second draft and the third draft drew.
-fn nested_too_deep_frames() -> (u64, u64) {
+/// second draft and the third draft drew, and whether the first three frames drew red at (5, 5).
+/// The caller checks the pixels only after it has checked that no plug-in or font changed.
+fn nested_too_deep_frames() -> ([bool; 3], (u64, u64)) {
     let mut d = Document::new(200.0, 200.0);
     let dot = Node::path(
         NodeId(920),
@@ -422,17 +426,17 @@ fn nested_too_deep_frames() -> (u64, u64) {
     let draft = RenderOptions { three_d_draft: true, ..still.clone() };
     let mut r = Renderer::new();
     r.render(&alone, 200, 200, Affine::IDENTITY, &still);
-    assert!(is_red(r.render(&d, 200, 200, Affine::IDENTITY, &still).pixel(5, 5)), "a frame draws P4's kept tile inside P1");
-    assert!(is_red(r.render(&d, 200, 200, Affine::IDENTITY, &draft).pixel(5, 5)), "a draft draws P4's kept tile inside P1");
+    let frame = is_red(r.render(&d, 200, 200, Affine::IDENTITY, &still).pixel(5, 5));
+    let first_draft = is_red(r.render(&d, 200, 200, Affine::IDENTITY, &draft).pixel(5, 5));
     // The tiles drawn around the kept tile are not kept: the next draft draws them again, around
     // the draft tile of P4 the object filled with P4 drew, and keeps them.
     let drawn = || DRAWN.with(std::cell::Cell::get);
     let start = drawn();
-    assert!(is_red(r.render(&d, 200, 200, Affine::IDENTITY, &draft).pixel(5, 5)), "the next draft draws P4's draft tile inside P1");
+    let next_draft = is_red(r.render(&d, 200, 200, Affine::IDENTITY, &draft).pixel(5, 5));
     let second = drawn() - start;
     let start = drawn();
     r.render(&d, 200, 200, Affine::IDENTITY, &draft);
-    (second, drawn() - start)
+    ([frame, first_draft, next_draft], (second, drawn() - start))
 }
 
 /// Low-quality 3D can change a tile through a character fill or stroke with a pattern that holds a
