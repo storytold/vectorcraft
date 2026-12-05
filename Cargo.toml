@@ -207,6 +207,9 @@ hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "69c746e9a
 hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "69c746e9a8e2865d1664fe498b141790cf0da77b" }
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "69c746e9a8e2865d1664fe498b141790cf0da77b" }
 linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "69c746e9a8e2865d1664fe498b141790cf0da77b" }
+# skrifa 0.44 (epaint, glifo, usvg) with the automatic hinter's long blue-zone exit (craft-libs vendor/skrifa).
+# It stays at this rev until craft-libs#5222 merges.
+skrifa = { git = "https://github.com/storytold/craft-libs", rev = "37d0532f42eb3421769c8a454e3e25a20fbcff97" }
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
 epaint = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }

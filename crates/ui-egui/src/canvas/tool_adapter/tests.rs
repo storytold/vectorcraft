@@ -215,3 +215,138 @@ fn the_caps_lock_command_before_the_first_frame_stays_in_place() {
     frame(&mut app, &ctx, vec![]);
     assert!(app.session.caps_lock);
 }
+
+/// The moves of one pass reach the Pencil together: the pass previews the stroke once, and the path the release draws
+/// runs from the press to the last move.
+#[test]
+fn a_pencil_pass_of_four_moves_previews_once() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("pencil");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let view = app.canvas_view().unwrap();
+    let on_wave = |x: f64| Point::new(x, 150.0 + 20.0 * (x / 15.0).sin());
+    let at = |x: f64| view.to_screen(on_wave(x));
+    let button =
+        |x: f64, pressed| egui::Event::PointerButton { pos: at(x), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let moves = |from: f64, n: u32| (1..=n).map(|i| egui::Event::PointerMoved(at(from + 6.0 * f64::from(i)))).collect::<Vec<_>>();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at(100.0)), button(100.0, true)]);
+    frame(&mut app, &ctx, moves(100.0, 4));
+    // Each preview the pass runs moves the revision by the same amount.
+    let revision = |app: &VectorcraftApp| app.session.active().unwrap().revision;
+    let before = revision(&app);
+    frame(&mut app, &ctx, moves(124.0, 1));
+    let one = revision(&app) - before;
+    assert!(one > 0, "a pass of one move previews the stroke");
+    let before = revision(&app);
+    frame(&mut app, &ctx, moves(130.0, 4));
+    assert_eq!(revision(&app) - before, one, "a pass of 4 moves previews the stroke once, as a pass of one move does");
+    frame(&mut app, &ctx, vec![button(154.0, false)]);
+    let mut ends = vec![];
+    app.session.active().unwrap().doc.walk(|n| {
+        if let Some(pd) = n.path_data() {
+            ends.extend(pd.subpaths.iter().filter_map(|sp| Some((sp.anchors.first()?.p, sp.anchors.last()?.p))));
+        }
+    });
+    let near = |a: Point, x: f64| a.distance(on_wave(x)) < 0.5;
+    assert!(matches!(ends.as_slice(), [(first, last)] if near(*first, 100.0) && near(*last, 154.0)), "{ends:?}");
+}
+
+/// The release reaches the Pencil after the moves of its pass: a pass of 4 moves and the release previews the moves
+/// once, as a pass of one move and the release does, and the path runs from the press to the release.
+#[test]
+fn a_pencil_release_with_moves_previews_once() {
+    // The revision's change in the pass that releases after `last` moves, and the ends of the paths drawn.
+    let stroke = |last: u32| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool("pencil");
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let on_wave = |x: f64| Point::new(x, 150.0 + 20.0 * (x / 15.0).sin());
+        let at = |x: f64| view.to_screen(on_wave(x));
+        let button =
+            |x: f64, pressed| egui::Event::PointerButton { pos: at(x), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let moves = |from: f64, n: u32| (1..=n).map(|i| egui::Event::PointerMoved(at(from + 6.0 * f64::from(i)))).collect::<Vec<_>>();
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at(100.0)), button(100.0, true)]);
+        frame(&mut app, &ctx, moves(100.0, 4));
+        let before = app.session.active().unwrap().revision;
+        let end = 124.0 + 6.0 * f64::from(last);
+        let mut pass = moves(124.0, last);
+        pass.push(button(end, false));
+        frame(&mut app, &ctx, pass);
+        let changed = app.session.active().unwrap().revision - before;
+        let mut ends = vec![];
+        app.session.active().unwrap().doc.walk(|n| {
+            if let Some(pd) = n.path_data() {
+                ends.extend(pd.subpaths.iter().filter_map(|sp| Some((sp.anchors.first()?.p, sp.anchors.last()?.p))));
+            }
+        });
+        let near = |a: Point, x: f64| a.distance(on_wave(x)) < 0.5;
+        assert!(matches!(ends.as_slice(), [(first, last)] if near(*first, 100.0) && near(*last, end)), "{ends:?}");
+        changed
+    };
+    let one = stroke(1);
+    assert!(one > stroke(0), "a move in the release's pass previews the stroke");
+    assert_eq!(stroke(4), one, "a pass of 4 moves and the release previews the moves once, as a pass of one move does");
+}
+
+/// The Pencil draws the same path when the moves come in passes of 4, the last one with the release, as when each move
+/// comes in a pass of its own: the moves inside a pass bend the path.
+#[test]
+fn a_pencil_stroke_in_passes_of_four_keeps_every_bend() {
+    let stroke = |grouped: bool| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool("pencil");
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let start = view.to_screen(Point::new(80.0, 150.0));
+        let end = view.to_screen(Point::new(320.0, 150.0));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        // Every fourth move lies on the chord: a path made from the last move of each pass alone has no bend.
+        let moves: Vec<_> = (1..=12)
+            .zip([90.0, 210.0, 90.0, 150.0, 90.0, 210.0, 90.0, 150.0, 90.0, 210.0, 90.0, 150.0])
+            .map(|(i, y)| egui::Event::PointerMoved(view.to_screen(Point::new(80.0 + 20.0 * f64::from(i), y))))
+            .collect();
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        let pass_size = if grouped { 4 } else { 1 };
+        for (i, chunk) in moves.chunks(pass_size).enumerate() {
+            let mut events = chunk.to_vec();
+            if grouped && (i + 1) * pass_size == moves.len() {
+                events.push(button(end, false));
+            }
+            frame(&mut app, &ctx, events);
+        }
+        if !grouped {
+            frame(&mut app, &ctx, vec![button(end, false)]);
+        }
+        let mut paths = vec![];
+        app.session.active().unwrap().doc.walk(|n| {
+            if let Some(pd) = n.path_data() {
+                paths.push(pd.clone());
+            }
+        });
+        paths
+    };
+    let separate = stroke(false);
+    let grouped = stroke(true);
+    assert_eq!(grouped, separate, "grouping moves with the release preserves every path's data");
+    assert_eq!(separate.len(), 1, "the stroke creates one path");
+    assert_eq!(separate[0].subpaths.len(), 1, "the stroke creates one subpath");
+    let anchors = &separate[0].subpaths[0].anchors;
+    let first = anchors.first().unwrap().p;
+    let last = anchors.last().unwrap().p;
+    let chord = first.distance(last);
+    assert!(chord > 1.0, "the stroke has distinct endpoints");
+    assert!(
+        anchors.iter().any(|a| {
+            let cross = (last.x - first.x) * (a.p.y - first.y) - (last.y - first.y) * (a.p.x - first.x);
+            cross.abs() / chord > 1.0
+        }),
+        "the finished path has a bend more than 1 pt from its chord"
+    );
+}

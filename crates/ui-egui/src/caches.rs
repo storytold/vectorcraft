@@ -163,6 +163,12 @@ pub struct CanvasCache {
     pub(crate) global_edit_count: Option<(crate::panels::properties::GlobalEditKey, usize)>,
     /// The selected live shape's angle, for (document uid, revision, kind of shape).
     pub shape_angle: Option<ShapeAngleCache>,
+    /// The corners a live shape's Corner Radius field sets, as one hash, for (document uid,
+    /// File › Revert count, revision).
+    pub(crate) radius_corners: Option<((u64, u64, u64), u64)>,
+    /// The selected live rectangles the per-corner fields set, as one hash, for (document uid,
+    /// File › Revert count, revision).
+    pub(crate) selected_rectangles: Option<((u64, u64, u64), u64)>,
     /// The Image Trace presets, for the session's preset revision.
     pub(crate) trace_presets: Option<(u64, Arc<crate::panels::image_trace::PresetList>)>,
     /// What the Image Trace panel traces, for (document uid, revision).

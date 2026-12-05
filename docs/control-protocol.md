@@ -955,11 +955,11 @@ with `overprints: "preserve"`. Its `ui.dialog.confirm` sets every option as `fla
 in the dropdown or with `ui.dialog.set {flattenerPreset}`, drops `flattener`, and so does `ui.epsOptionsDialog` with
 a `flattenerPreset` and no `flattener`.
 
-Data Recovery: at launch, copies left behind by a crash open the `recovery` dialog (never copies another running
-instance keeps, so instances started side by side for screenshots don't get it). Fields: `copies` (`[{file, title,
-saved}]`, from `file.recovery.list`) and `discard`. `ui.dialog.confirm` restores them all (`file.recovery.restore`
-each, opening "<name> [Recovered]" documents), `discard: true` then confirm deletes them, `ui.dialog.cancel` keeps them
-for the next launch. While copies are written in the background `ui.inspect` lists them under `background`
+Data Recovery: at launch, the app asks about each copy left behind by a crash in turn (never copies another running
+instance keeps, so instances started side by side for screenshots don't get it). `ui.inspect` lists each question in
+`dialogs` with key null and one field, `choice`: `recover` (the default) or `discard`. `ui.dialog.confirm` answers for that copy: `recover` restores it (`file.recovery.restore`, opening a
+"<name> [Recovered]" document) and `discard` deletes it (`file.recovery.discard`); the next copy is then asked about.
+`ui.dialog.cancel` keeps that copy and every later one for the next launch. While copies are written in the background `ui.inspect` lists them under `background`
 ("Saving recovery data for <name>"). After a restore the status bar shows the count followed by the first of the
 restored documents' notes: each document's lines about its linked files, then its warnings (what reading the copy left
 out first), named with the document's title when more than one was restored. Hovering the message lists them all. The
@@ -1026,15 +1026,15 @@ document starts on `cmyk`), `layers` (true: Write Layers; false: Flat Image, who
 `preserveText`, `maxEditability` and `hiddenLayers` (with layers) and `embedIcc`. `ui.dialog.set` the fields and
 `ui.dialog.confirm` writes the file(s) with `document.export`; with Flat Image it leaves `preserveText` out.
 
-Print: File → Print… (`file.print` with no params, Ctrl/Cmd+P) opens the `print` dialog on the document's print
-settings. Its fields are the `print.setup` settings (`copies`, `artboards`, `range`, `media`, `orientation`,
-`placement`, `scaling`, `marks`, `bleed`, `output`, `graphics`, `color`, `margin`…; a section is an object, as
-`{field: "marks", value: {"trim": true}}`) plus `printer` (a name from `print.printers`, `""` the system's default) and
-`toFile` (save the job as a PDF), and the UI-only `__section` (General, Marks and Bleed, Output, Graphics, Color
-Management, Advanced, Summary) and `__sheet` (the page the preview shows, 0-based). `ui.dialog.confirm` (Print) keeps
-the settings with the document (`print.setup`, one undo step) and prints them: to the printer through the system's
-print queue (the web: the browser's print dialog), else, with `toFile` or no printing available, a save panel for the
-PDF. With `discard: true` it is Done: it only keeps the settings. Settings that can't print (a missing artboard, a
+Print: File → Print… (`file.print` with no params, Ctrl/Cmd+P) opens the Print dialog on the document's print
+settings. `ui.inspect` lists it last in `dialogs`, with key null. Its fields are the `print.setup` settings (`copies`,
+`artboards`, `range`, `media`, `orientation`, `placement`, `scaling`, `marks`, `bleed`, `output`, `graphics`,
+`color`, `margin`…; a section is an object, as `{field: "marks", value: {"trim": true}}`) plus `printer` (a name from
+`print.printers`, or `PDF File`, with which Print saves the job as a PDF), and the UI-only `section` (General, Marks and Bleed, Output, Graphics, Color Management, Advanced,
+Summary) and `sheet` (the page the preview shows, 0-based). `ui.dialog.confirm` (Print) keeps the settings with the
+document (`print.setup`, one undo step) and prints them: to the printer through the system's print queue (the web:
+the browser's print dialog), else, with `PDF File` or no printing available, a save panel for the PDF. After
+`ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it only keeps the settings. Settings that can't print (a missing artboard, a
 range of no tiles) answer with an error and keep the dialog open. `file.print {settings?, printer?, toFile?, path?}`
 prints without the dialog; `print.printers` lists the printers and `print.printerSetup {printer?}` opens their system
 settings (Setup…). Desktop submission returns `{background: true, printed: false, printer, status}`
@@ -1049,13 +1049,13 @@ reply `{ok: false, error: "…"}`; later spooler failures appear in `ui.inspect`
 no second reply or structured backend error object. Headless MCP keeps its engine-only `file.print`
 result (`path` or `dataBase64`, plus the same print metadata); no spooler fields are added there.
 
-Print presets: in the `print` dialog, `preset` names the print preset whose settings were loaded last; setting it
+Print presets: in the Print dialog, `preset` names the print preset whose settings were loaded last; setting it
 (`ui.dialog.set {field: "preset", value: "Posters"}`) loads that preset's settings, and the list reads `[Custom]` once
 they differ. Save Preset… shows a name field (`__savePresetAs`): while it shows, `ui.dialog.confirm` saves the dialog's
 settings as that preset (`print.presets.save`) and selects it instead of printing. `ui.printPresetsDialog {selected?}`
 opens Edit → Print Presets (dialog `printPresets`, field `selected`); `[Default]` is protected. New… and Edit… open the
 preset editor, which `ui.printPresetDialog {name? (a saved preset to edit) | preset? (the preset a new one starts
-from)}` opens too: dialog `printPreset`, the Print dialog's settings fields plus `name`; `ui.dialog.confirm` runs
+from)}` opens too, listed last in `dialogs` with key null: the Print dialog's settings fields plus `name`; `ui.dialog.confirm` runs
 `print.presets.save` and returns to Print Presets (a new preset can't take a name in use). Delete, Import… and
 Export… are `print.presets.delete`, `print.presets.import` and `print.presets.export`; `ui.dialog.confirm` closes.
 Opening a `.vcprintpresets` file with `app.open` imports its presets.
