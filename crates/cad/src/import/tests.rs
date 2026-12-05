@@ -1617,6 +1617,53 @@ fn dashes_on_a_hidden_layer_leave_a_block_one_symbol_for_every_scale() {
 }
 
 #[test]
+fn a_dashed_pattern_hatch_leaves_a_block_one_symbol_for_every_scale() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "Mark": a pattern hatch in a dashed linetype, whose lines are drawn without it.
+    let mut blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Mark"), (70, "0"), (10, "0"), (20, "0")];
+    blocks.extend([
+        (0, "HATCH"),
+        (8, "0"),
+        (6, "DASHED"),
+        (10, "0"),
+        (20, "0"),
+        (30, "0"),
+        (2, "ANSI31"),
+        (70, "0"),
+        (71, "0"),
+        (91, "1"),
+        (92, "2"),
+        (72, "0"),
+        (73, "1"),
+        (93, "4"),
+        (10, "0"),
+        (20, "0"),
+        (10, "100"),
+        (20, "0"),
+        (10, "100"),
+        (20, "50"),
+        (10, "0"),
+        (20, "50"),
+        (97, "0"),
+        (75, "0"),
+        (76, "1"),
+        (78, "1"),
+        (53, "0"),
+        (43, "0"),
+        (44, "5"),
+        (45, "0"),
+        (46, "10"),
+        (79, "0"),
+        (98, "0"),
+        (0, "ENDBLK"),
+    ]);
+    let inserts = [(0, "INSERT"), (2, "Mark"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Mark"), (10, "0"), (20, "100"), (41, "10"), (42, "10")];
+    let doc = open(&drawing(&[], &tables, &blocks, &inserts), &points()).document;
+    assert_eq!(leaves(&doc).len(), 2);
+    assert_eq!(doc.symbols.len(), 1, "{:?}", doc.symbols.iter().map(|s| &s.name).collect::<Vec<_>>());
+}
+
+#[test]
 fn a_block_first_seen_at_the_nesting_limit_still_scales_its_dashes_when_placed_shallow() {
     let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
     // "Root" first places the anonymous block "*P" through a chain of anonymous blocks

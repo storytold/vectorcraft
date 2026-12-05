@@ -1205,7 +1205,8 @@ impl<'d, 'a> Build<'d, 'a> {
                 Geom::Path { width, .. } => {
                     *width > 0.0 || self.d.linetypes.get(&self.linetype(&it.props, inh)).is_some_and(|p| p.iter().take(64).any(|v| *v < 0.0))
                 }
-                Geom::Text(_) | Geom::Image(_) => false,
+                // Gradients fill, and pattern lines carry their own dashes at the lineweight.
+                Geom::Shaded { .. } | Geom::Text(_) | Geom::Image(_) => false,
                 Geom::Insert(ins) => {
                     let child = self.inherit(&it.props, inh);
                     let child = if self.is_sensitive(&ins.block, depth + 1) { child } else { Inherit::default() };
