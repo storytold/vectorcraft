@@ -24,7 +24,8 @@ const THINNEST: f64 = 0.25;
 /// The most objects an import makes.
 const MAX_NODES: usize = 2_000_000;
 /// The most block work an import does, whatever it produces: one per insert copy drawn, and one
-/// per item of the block looked at for it (art on hidden layers too).
+/// per item of the block looked at for it (art on hidden layers too), and the same for each block
+/// whose dashes and widths are checked for a symbol's scale.
 const MAX_VISITS: usize = if cfg!(test) { 1_000_000 } else { 20_000_000 };
 /// The most path elements an import makes (blocks drawn as art are copied for every placement).
 pub(crate) const MAX_ELEMENTS: usize = if cfg!(test) { 1_000_000 } else { 4_000_000 };
@@ -568,7 +569,9 @@ impl<'d, 'a> Build<'d, 'a> {
         // Text space is y-down points; the item's is y-up drawing units.
         let m = map * t.xf * Affine::FLIP_Y;
         let s = m.determinant().abs().sqrt();
-        if !(s > 1e-12 && s.is_finite()) {
+        // Any invertible map will do: a symbol drawn at a tiny insert scale draws its text far
+        // below a point per unit, and its instances scale it back up.
+        if !(s > 0.0 && s.is_finite() && s.recip().is_finite()) {
             return None;
         }
         let d = self.d;
@@ -691,12 +694,27 @@ impl<'d, 'a> Build<'d, 'a> {
         if let Some(s) = self.scaled_looks.get(&key) {
             return *s;
         }
-        let Some(items) = self.block(name) else { return false };
+        let items = self.block(name);
+        // Looking at a block's items counts against the block work as placing it does, so the
+        // scan stops at the same limit as `art`.
+        self.visits = self.visits.saturating_add(1 + items.as_ref().map_or(0, |i| i.len()));
+        if self.visits > MAX_VISITS {
+            self.warn(TOO_MUCH_BLOCK_WORK);
+            return false;
+        }
+        let Some(items) = items else { return false };
         if !self.enter(name, depth) {
             return false;
         }
         let mut s = false;
         for it in items.iter() {
+            #[cfg(test)]
+            SCALED_LOOK_ITEMS.with(|n| n.set(n.get().saturating_add(1)));
+            // Art on a hidden layer is not drawn (see `art`), so it does not make the block's
+            // look depend on its scale.
+            if self.d.layer(self.layer_name(&it.props, inh)).is_some_and(|l| l.hidden) && it.props.layer != "0" {
+                continue;
+            }
             s = match &it.geom {
                 Geom::Path { fill: true, .. } => false,
                 Geom::Path { width, .. } => {
@@ -782,6 +800,8 @@ fn rgb_color([r, g, b]: [u8; 3]) -> Color {
 thread_local! {
     /// How many names [`unique`] tried on this thread (tests).
     pub(crate) static SYMBOL_NAMES_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many block items [`Build::is_scaled_look`] looked at on this thread (tests).
+    pub(crate) static SCALED_LOOK_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `taken` holds `name`, counted as one name tried (tests).

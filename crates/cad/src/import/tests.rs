@@ -981,6 +981,132 @@ fn scaled_inserts_scale_their_blocks_dashes_and_polyline_widths() {
 }
 
 #[test]
+fn dashes_on_a_hidden_layer_leave_a_block_one_symbol_for_every_scale() {
+    let tables = [
+        (0, "TABLE"),
+        (2, "LTYPE"),
+        (0, "LTYPE"),
+        (2, "DASHED"),
+        (73, "2"),
+        (40, "15"),
+        (49, "10"),
+        (49, "-5"),
+        (0, "ENDTAB"),
+        (0, "TABLE"),
+        (2, "LAYER"),
+        (0, "LAYER"),
+        (2, "Off"),
+        (70, "0"),
+        (62, "-1"),
+        (0, "ENDTAB"),
+    ];
+    // "Mark": a solid line, and a dashed line on a hidden layer, which is not drawn.
+    let blocks = [
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Mark"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (10, "0"),
+        (20, "0"),
+        (11, "100"),
+        (21, "0"),
+        (0, "LINE"),
+        (8, "Off"),
+        (6, "DASHED"),
+        (10, "0"),
+        (20, "10"),
+        (11, "100"),
+        (21, "10"),
+        (0, "ENDBLK"),
+    ];
+    let inserts = [(0, "INSERT"), (2, "Mark"), (10, "0"), (20, "0"), (0, "INSERT"), (2, "Mark"), (10, "0"), (20, "100"), (41, "10"), (42, "10")];
+    let doc = open(&drawing(&[], &tables, &blocks, &inserts), &points()).document;
+    assert_eq!(leaves(&doc).len(), 2);
+    assert_eq!(doc.symbols.len(), 1, "{:?}", doc.symbols.iter().map(|s| &s.name).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_scale_check_of_blocks_stops_at_the_work_budget() {
+    // "Outer" places "Leaf" 1,100 times, each in its own color, and "Leaf" has 1,000 solid
+    // lines that take their insert's color: 1,100,000 items to look at, past the 1,000,000
+    // tests import with.
+    let mut blocks: Vec<(i32, &'static str)> = vec![(0, "BLOCK"), (8, "0"), (2, "Leaf"), (70, "0"), (10, "0"), (20, "0")];
+    for _ in 0..1000 {
+        blocks.extend([(0, "LINE"), (8, "0"), (62, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+    }
+    blocks.extend([(0, "ENDBLK"), (0, "BLOCK"), (8, "0"), (2, "Outer"), (70, "0"), (10, "0"), (20, "0")]);
+    for i in 0..1100 {
+        let color: &'static str = Box::leak((i + 1).to_string().into_boxed_str());
+        blocks.extend([(0, "INSERT"), (8, "0"), (2, "Leaf"), (420, color), (10, "0"), (20, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    let top = [(0, "INSERT"), (2, "Outer"), (10, "0"), (20, "0")];
+    build::SCALED_LOOK_ITEMS.with(|n| n.set(0));
+    let r = open(&drawing(&[], &[], &blocks, &top), &points());
+    let looked = build::SCALED_LOOK_ITEMS.with(std::cell::Cell::get);
+    assert!(looked <= 1_000_000, "{looked} items looked at");
+    assert!(r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
+#[test]
+fn text_in_a_dashed_block_inserted_at_a_tiny_scale_is_kept() {
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    // "Inner" draws a dashed line and a label; "Outer" places it at 1e-7, and the drawing places
+    // "Outer" at 1e-7, so "Inner"'s symbol is drawn at 1e-14.
+    let blocks = [
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Inner"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (6, "DASHED"),
+        (10, "0"),
+        (20, "0"),
+        (11, "100"),
+        (21, "0"),
+        (0, "TEXT"),
+        (8, "0"),
+        (10, "0"),
+        (20, "10"),
+        (40, "5"),
+        (1, "Label"),
+        (0, "ENDBLK"),
+        (0, "BLOCK"),
+        (8, "0"),
+        (2, "Outer"),
+        (70, "0"),
+        (10, "0"),
+        (20, "0"),
+        (0, "INSERT"),
+        (8, "0"),
+        (2, "Inner"),
+        (10, "0"),
+        (20, "0"),
+        (41, "1e-7"),
+        (42, "1e-7"),
+        (0, "ENDBLK"),
+    ];
+    let top = [(0, "INSERT"), (2, "Outer"), (10, "0"), (20, "0"), (41, "1e-7"), (42, "1e-7")];
+    let doc = open(&drawing(&[], &tables, &blocks, &top), &points()).document;
+    let mut texts = vec![];
+    for s in &doc.symbols {
+        s.art.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                texts.push(t.plain_text());
+            }
+        });
+    }
+    assert_eq!(texts, ["Label"]);
+}
+
+#[test]
 fn many_by_block_looks_import_in_linear_time() {
     let by_block: &[(i32, &str)] = &[(0, "LINE"), (8, "0"), (62, "0"), (10, "5"), (20, "5"), (11, "15"), (21, "5")];
     let n = 4000;
