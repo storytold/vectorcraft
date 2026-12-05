@@ -4529,8 +4529,11 @@ https://www.indesignjs.de/indesignapi/illustrator/illustrator.d.ts describe it. 
 `CMYKColor`, `GrayColor` or `LabColor`; anything else throws a `TypeError`, and a component out of its range throws a
 `RangeError`. The rest of this paragraph gives VectorCraft's own rules. OK returns the color picked; in the app,
 when the run's active document (a document the script made included) is in CMYK, an RGB pick is returned as CMYK, so
-the color's `typename` can differ from the picker's model and from the color given. The pick is converted through the
-RGB and CMYK profiles assigned to the run's active document, not those of the document the window shows. An answer taken from `answers`
+the color's `typename` can differ from the picker's model and from the color given. RGB values typed into the
+picker convert from the RGB profile of the document the window shows (the working RGB profile when it shows none) to the RGB profile of the run's active
+document, and in a CMYK document they then separate through that document's CMYK profile. Hex, screen-sample and HSB
+picks, and typed values that Only Web Colors snaps, start in display sRGB and convert only through the active
+document's profiles. An answer taken from `answers`
 keeps the color model it was given. The picker opens on the color as
 given, whatever Only Web Colors was left at in another picker. OK with both the color and its model unchanged, and Cancel, return a new object of the color the
 script gave. The picker shows no preview on the selection and has no Stop button: the status bar's Stop and quitting
