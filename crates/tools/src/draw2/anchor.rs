@@ -20,10 +20,18 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_geom::{ParamCurve, Point};
 
 use super::{FEEDBACK, hit_anchor, hit_segment, insert_anchor, remove_anchor};
-use crate::direct::hit_handle;
+use crate::direct::{active_type_path_handles, hit_handle, selected_type_path_anchor};
 use crate::guides::{DrawSnap, HandleSnap};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
-use vectorcraft_geom::constrain_angle_from;
+use vectorcraft_geom::{Anchor, constrain_angle_from};
+
+fn anchor_in_document(doc: &vectorcraft_doc::Document, id: NodeId, si: usize, ai: usize) -> Option<Anchor> {
+    let node = doc.node(id)?;
+    if let vectorcraft_doc::NodeKind::Text(text) = &node.kind {
+        return text.type_path()?.subpaths.get(si)?.anchors.get(ai).copied();
+    }
+    node.path_data()?.subpaths.get(si)?.anchors.get(ai).copied()
+}
 
 #[derive(Clone, Copy, Debug)]
 enum State {
@@ -276,14 +284,14 @@ impl AnchorTool {
     }
 
     fn anchor_pos(cx: &ToolContext, id: NodeId, si: usize, ai: usize) -> Option<Point> {
-        cx.doc.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai).map(|a| a.p))
+        anchor_in_document(cx.doc, id, si, ai).map(|a| a.p)
     }
 
     /// Where anchor `ai` is in the document a preview edits: the document as the interaction
     /// began, since each preview runs on that, otherwise the document `cx` shows.
     fn began_anchor_pos(cx: &ToolContext, id: NodeId, si: usize, ai: usize) -> Option<Point> {
         let d = cx.interaction_doc.unwrap_or(cx.doc);
-        d.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai).map(|a| a.p))
+        anchor_in_document(d, id, si, ai).map(|a| a.p)
     }
 
     /// Where a blend's spine point `ai` is in the spine a spine edit changes: the spine pinned
@@ -358,6 +366,12 @@ impl AnchorTool {
             | State::SpineHandle { id, .. }
             | State::Reshape { id, .. } => Some((cx.selection.contains(id), cx.doc.index_path(id))),
         };
+        if let Some((id, si, ai, _)) = selected_type_path_anchor(cx, p) {
+            let candidate = State::Convert { id, si, ai, start: p, began: false };
+            if rank(candidate) > rank(target) {
+                target = candidate;
+            }
+        }
         for (id, path) in crate::direct::selected_spines(cx) {
             let candidate = if let Some((ai, out)) = Self::spine_handle(cx, &path, p, point) {
                 State::SpineHandle { id, ai, out, start: p, began: false }
@@ -402,12 +416,10 @@ impl AnchorTool {
     /// instead of converting it. Any other press is kept.
     fn moving(cx: &ToolContext, st: State) -> State {
         match st {
-            State::Convert { id, si, ai, start, .. } => {
-                match cx.doc.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai).map(|a| a.p)) {
-                    Some(from) => State::Move { id, si, ai, from, start, began: false },
-                    None => st,
-                }
-            }
+            State::Convert { id, si, ai, start, .. } => match Self::anchor_pos(cx, id, si, ai) {
+                Some(from) => State::Move { id, si, ai, from, start, began: false },
+                None => st,
+            },
             State::SpineConvert { id, ai, start, .. } => {
                 match crate::direct::spines(cx)
                     .into_iter()
@@ -627,7 +639,13 @@ impl Tool for AnchorTool {
                         let d = Self::move_delta(cx, start, p, ev.mods.shift);
                         self.measure = Some((p, d.x, d.y));
                         let q = from + d;
-                        Action::Preview("path.moveAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai, "x": q.x, "y": q.y}))
+                        if cx.doc.node(id).is_some_and(crate::select::is_path_type) {
+                            let Some(original) = Self::began_anchor_pos(cx, id, si, ai) else { return out };
+                            let delta = q - original;
+                            Action::Preview("text.reshapePath".into(), json!({"id": id.0, "anchors": [[si, ai]], "dx": delta.x, "dy": delta.y}))
+                        } else {
+                            Action::Preview("path.moveAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai, "x": q.x, "y": q.y}))
+                        }
                     }
                     State::SpineMove { id, ai, from, start, .. } => {
                         let d = Self::move_delta(cx, start, p, ev.mods.shift);
@@ -705,12 +723,7 @@ impl Tool for AnchorTool {
                         vec![Action::Commit]
                     }
                     State::Convert { id, si, ai, began: false, .. } => {
-                        let has_handles = cx
-                            .doc
-                            .node(id)
-                            .and_then(|n| n.path_data())
-                            .and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai))
-                            .is_some_and(|a| a.has_in() || a.has_out());
+                        let has_handles = anchor_in_document(cx.doc, id, si, ai).is_some_and(|a| a.has_in() || a.has_out());
                         if has_handles {
                             vec![Action::Exec("path.convertAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai, "to": "corner"}))]
                         } else {
@@ -780,6 +793,9 @@ impl Tool for AnchorTool {
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = if self.id == "anchorPoint" { Self::spine_overlays(cx) } else { vec![] };
+        if let State::Convert { id, si, ai, began: true, .. } = self.state {
+            active_type_path_handles(&mut out, cx, id, si, ai);
+        }
         if matches!(self.state, State::Handle { .. }) {
             out.extend(self.guides.iter().cloned());
         }

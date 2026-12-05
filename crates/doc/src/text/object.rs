@@ -456,6 +456,15 @@ impl TextObject {
     pub fn move_path_anchors(&mut self, refs: &[(usize, usize)], d: Vec2) -> bool {
         matches!(self.kind, TextKind::OnPath { .. }) && self.reshape_local(|path, to_text| move_anchors(path, to_text, refs, d))
     }
+    /// Replace one baseline anchor using document coordinates, preserving the text and bracket fractions.
+    pub fn replace_path_anchor(&mut self, (si, ai): (usize, usize), anchor: vectorcraft_geom::Anchor) -> bool {
+        matches!(self.kind, TextKind::OnPath { .. })
+            && self.reshape_local(|path, to_text| {
+                let Some(current) = path.anchor_mut(si, ai) else { return false };
+                *current = anchor.transform(to_text);
+                true
+            })
+    }
     /// Move the out (`out`) or in direction handle of anchor `ai` of subpath `si` of type on a
     /// path's path to `pos` in document space, as a path's anchor takes it
     /// ([`vectorcraft_geom::Anchor::set_handle`]; `independent`: that side only, the anchor a

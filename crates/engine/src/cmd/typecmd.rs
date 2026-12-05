@@ -1464,6 +1464,23 @@ fn reshape_area(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+pub(super) fn convert_path_anchor(
+    s: &mut Session,
+    id: NodeId,
+    si: usize,
+    ai: usize,
+    convert: impl FnOnce(&mut vectorcraft_geom::SubPath) -> Result<()>,
+) -> Result<Value> {
+    edit_type_path(s, "path.convertAnchor", "Convert Anchor Point", id, |t| {
+        let mut path = t.type_path().ok_or_else(|| bad("path.convertAnchor", "not type on a path"))?;
+        let subpath = path.subpaths.get_mut(si).ok_or_else(|| bad("path.convertAnchor", "no such subpath"))?;
+        let before = subpath.anchors.get(ai).copied();
+        convert(subpath)?;
+        let anchor = *subpath.anchors.get(ai).ok_or_else(|| bad("path.convertAnchor", "no such anchor"))?;
+        Ok(before == Some(anchor) || t.replace_path_anchor((si, ai), anchor))
+    })
+}
+
 fn reshape_path(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.reshapePath";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
@@ -1474,26 +1491,7 @@ fn reshape_path(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "missing anchors [[subpath, anchor]…]"));
     }
     let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
-    let node = s.doc()?.doc.node(id);
-    let on_path = matches!(node.map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }));
-    if !on_path || node.is_some_and(|n| n.extras().perspective.is_some()) {
-        return Err(bad(C, "not type on a path outside perspective"));
-    }
-    // Anchors moved by no distance are no undo step.
-    edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
-        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
-        let before = t.kind.clone();
-        let within = |t: &TextObject| {
-            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
-        };
-        if !(t.move_path_anchors(&refs, d) && within(t)) {
-            t.kind = before;
-            return Err(bad(C, "no such path anchor, or the path would reach past the canvas"));
-        }
-        refresh_bounds(t);
-        Ok(((), false))
-    })?;
-    ok()
+    edit_type_path(s, C, "Reshape Type Path", id, |t| Ok(t.move_path_anchors(&refs, d)))
 }
 
 fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1508,21 +1506,25 @@ fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
     if symmetric && independent {
         return Err(bad(C, "`independent` and `symmetric` cannot both be true"));
     }
+    edit_type_path(s, C, "Reshape Type Path", id, |t| Ok(t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric)))
+}
+
+fn edit_type_path(s: &mut Session, cmd: &str, label: &str, id: NodeId, edit: impl FnOnce(&mut TextObject) -> Result<bool>) -> Result<Value> {
     let node = s.doc()?.doc.node(id);
     let on_path = matches!(node.map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }));
     if !on_path || node.is_some_and(|n| n.extras().perspective.is_some()) {
-        return Err(bad(C, "not type on a path outside perspective"));
+        return Err(bad(cmd, "not type on a path outside perspective"));
     }
-    // A handle moved to where it is is no undo step.
-    edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
+    // Edits that leave the baseline as it was do not create an undo step.
+    edit_if_nodes_changed(s, label, &[id], |doc| {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
         let before = t.kind.clone();
         let within = |t: &TextObject| {
             t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
         };
-        if !(t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric) && within(t)) {
+        if !(edit(t)? && within(t)) {
             t.kind = before;
-            return Err(bad(C, "no such path anchor, or the path would reach past the canvas"));
+            return Err(bad(cmd, "no such path anchor, or the path would reach past the canvas"));
         }
         refresh_bounds(t);
         Ok(((), false))

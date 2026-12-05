@@ -28,7 +28,7 @@ use vectorcraft_geom::{Anchor, BezPath, Point, Rect, SubPath, Vec2, constrain_an
 use vectorcraft_pathops::addons::pathtools::SMOOTH_RATIO;
 use vectorcraft_pathops::addons::pen::{leave_handle, straighten_segment};
 
-use crate::direct::hit_handle;
+use crate::direct::{active_type_path_handles, hit_handle, selected_type_path_anchor};
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
 use crate::guides::{DrawSnap, Leave};
 use crate::pen::{active_path, close_drag, continue_from, first_anchor, open_end_at};
@@ -100,6 +100,13 @@ enum Target {
         n: usize,
         closed: bool,
     },
+    /// Alt-drag on a selected text path pulls its outgoing handle without adding a path point.
+    TypePathPoint {
+        id: NodeId,
+        si: usize,
+        ai: usize,
+        at: Point,
+    },
     /// A handle of a selected anchor at `anchor`, the handle at `h`.
     Handle {
         id: NodeId,
@@ -153,7 +160,12 @@ impl SmartPenTool {
     fn marquee_event(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
         match (ev.kind, self.marquee) {
             (PointerKind::Down, None) if ev.mods.alt && self.active(cx).is_none() && self.hit(cx, ev.pos) == Hit::Nothing => {
-                self.marquee = Some((ev.pos, ev.pos, ev.mods.shift));
+                if let Some((id, si, ai, at)) = selected_type_path_anchor(cx, ev.pos) {
+                    self.press =
+                        Some(Press { at: ev.pos, mods: ev.mods, dragged: false, begun: false, what: Target::TypePathPoint { id, si, ai, at } });
+                } else {
+                    self.marquee = Some((ev.pos, ev.pos, ev.mods.shift));
+                }
                 Some(vec![])
             }
             (PointerKind::Drag | PointerKind::Move, Some((a, _, toggle))) => {
@@ -377,6 +389,11 @@ impl SmartPenTool {
                 let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": "out", "x": h.x, "y": h.y});
                 ("Move Direction Handle", Action::Preview("path.setHandle".into(), params))
             }
+            Target::TypePathPoint { id, si, ai, at } => {
+                let h = Self::handle_to(cx, at, ev.pos, at, shift, false);
+                let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": "out", "x": h.x, "y": h.y});
+                ("Move Direction Handle", Action::Preview("text.setPathHandle".into(), params))
+            }
             Target::Point { id, si, ai, p, .. } => {
                 let to = if shift { p + constrain_angle_from(ev.pos - pr.at, 45.0, cx.constrain_angle) } else { p + (ev.pos - pr.at) };
                 (
@@ -574,6 +591,9 @@ impl Tool for SmartPenTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = vec![];
+        if let Some(Press { what: Target::TypePathPoint { id, si, ai, .. }, begun: true, .. }) = self.press.as_ref() {
+            active_type_path_handles(&mut o, cx, *id, *si, *ai);
+        }
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.press.is_none()
             && let (Some((id, _, sp)), Some(h)) = (self.active(cx), self.hover)
@@ -608,6 +628,7 @@ impl Tool for SmartPenTool {
             Hit::Segment(..) => Cursor::ReshapeSegment,
             Hit::Continue(..) => Cursor::PenContinue,
             Hit::Nothing if self.active(cx).is_some() => Cursor::PenDrawing,
+            Hit::Nothing if m.alt && selected_type_path_anchor(cx, p).is_some() => Cursor::AnchorPoint,
             Hit::Nothing => Cursor::SmartPen,
         }
     }
