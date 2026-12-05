@@ -2644,11 +2644,10 @@ impl Session {
                     RunError { kind: RunErrorKind::Limit(kind), message: format!("limit reached: {kind:?}"), line: 0, column: 0, authored: false };
                 return Some(self.script_failed(job, &e));
             }
-            // One more allowance may still leave the growth past it: the person is asked again
-            // while they may be, and past that the run ends unkept.
-            if let Err(HostError::Abort(message)) = job.host.charge_growth(0, 0) {
-                let e = RunError { kind: RunErrorKind::Limit(LimitKind::Host), message, line: 0, column: 0, authored: false };
-                return Some(self.script_failed(job, &e));
+            // What the script added must fit the allowance the last answer gave: past it, the
+            // person is asked again, as a running script is at its next charge.
+            if let Err(e) = job.host.charge_growth(0, 0) {
+                return Some(self.script_failed(job, &end_flush_error(e)));
             }
             if job.host.waiting.get() {
                 JOBS.with(|jobs| jobs.borrow_mut().insert(key.id, job));
@@ -2682,14 +2681,24 @@ impl Session {
                 self.script_key = Some(key);
                 None
             }
-            // The point changes written as the script ended went past the growth allowance.
-            Ok(Ok(Progress::Done(_))) if job.host.waiting.get() => {
-                job.finished = true;
-                JOBS.with(|jobs| jobs.borrow_mut().insert(key.id, job));
-                self.script_key = Some(key);
-                None
+            Ok(Ok(Progress::Done(_))) => {
+                // What the script added must fit the allowance the last answer gave, which one
+                // answer can leave short of what the script had already added.
+                if !job.host.waiting.get()
+                    && let Err(e) = job.host.charge_growth(0, 0)
+                {
+                    return Some(self.script_failed(job, &end_flush_error(e)));
+                }
+                // The point changes written as the script ended, or what it added before, went past
+                // the growth allowance.
+                if job.host.waiting.get() {
+                    job.finished = true;
+                    JOBS.with(|jobs| jobs.borrow_mut().insert(key.id, job));
+                    self.script_key = Some(key);
+                    return None;
+                }
+                Some(self.script_ended(job))
             }
-            Ok(Ok(Progress::Done(_))) => Some(self.script_ended(job)),
         }
     }
 
@@ -3188,6 +3197,9 @@ thread_local! {
     pub(crate) static TEST_GROWTH_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the data a run may pass to and from commands in place of [`MAX_BRIDGE_BYTES`].
     pub(crate) static TEST_BRIDGE_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: how many times the object model worked out where the points of each subpath of a
+    /// path start.
+    pub(crate) static LAYOUTS_BUILT: Cell<u64> = const { Cell::new(0) };
     /// Tests: the heap of a named engine in place of [`ENGINE_HEAP_BYTES`].
     pub(crate) static TEST_ENGINE_HEAP: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: the bytes of source maps a named engine keeps, in place of [`KEPT_MAP_BYTES`].

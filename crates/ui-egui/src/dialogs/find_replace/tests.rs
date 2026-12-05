@@ -650,3 +650,25 @@ fn edit_find_next_starts_at_the_first_restored_match_with_that_frame_selected() 
     assert_eq!(selected(&p), vec![first]);
     assert_eq!(undo_steps(&p), before);
 }
+
+/// `ui.findAndReplace` and `ui.paramDialog` with edit.findReplace open the dialog that `ui.inspect` lists with key null
+/// and the fields the params text names, as both params texts say.
+#[test]
+fn params_texts_match_what_ui_inspect_lists() {
+    let expected = ["find", "replace", "matchCase", "wholeWord", "backwards", "hiddenLayers", "lockedLayers", "action"];
+    let doc = |command: &str| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == command).expect("registered").3;
+    for (command, params) in [("ui.findAndReplace", json!({})), ("ui.paramDialog", json!({"command": super::COMMAND, "params": {}}))] {
+        let mut app = crate::testing::windowed(app_with(&["alpha"]).0);
+        app.run(command, params).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let ui = crate::control::inspect(&app, &ctx);
+        let entry = ui["dialogs"].as_array().and_then(|d| d.last()).cloned().expect("a dialog");
+        assert_eq!(entry.get("key"), Some(&Value::Null), "{command}: {entry}");
+        assert!(doc(command).contains("with key null"), "{command} opens a dialog with key null, which its params text does not say");
+        let missing: Vec<&str> = expected.iter().copied().filter(|f| entry["fields"].get(*f).is_none()).collect();
+        assert!(missing.is_empty(), "{command}: ui.inspect does not list {missing:?}");
+    }
+    let named = doc("ui.paramDialog");
+    let unnamed: Vec<&str> = expected.iter().copied().filter(|f| !named.contains(*f)).collect();
+    assert!(unnamed.is_empty(), "the params text of ui.paramDialog does not name {unnamed:?}");
+}

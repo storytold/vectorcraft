@@ -163,6 +163,13 @@ impl AutomationRoots {
         within(&self.read, &other.read) && within(&self.write, &other.write)
     }
 
+    /// Whether these roots and `other` let the same files be read: each read root of either lies
+    /// inside a read root of the other.
+    pub(crate) fn same_reads(&self, other: &Self) -> bool {
+        let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
+        within(&self.read, &other.read) && within(&other.read, &self.read)
+    }
+
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
     pub fn describe(&self) -> String {
         let list = |roots: &[Root]| {

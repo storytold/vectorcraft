@@ -89,6 +89,8 @@ fn versions_3_and_4_open_and_place_as_editable_art() {
             assert_eq!(r["format"], "cdr", "{version} {name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
             assert!(w.iter().any(|w| w.contains("text, bitmaps")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
+            // The reader opens PowerClip frames from version 4 on.
+            assert_eq!(w.iter().any(|w| w.contains("PowerClip")), version >= 400, "{version}: {w:?}");
         }
         let doc = &s.doc().unwrap().doc;
         assert_eq!((doc.artboards[0].rect.width().round(), doc.artboards[0].rect.height().round()), (612.0, 792.0), "{version}");
@@ -533,6 +535,35 @@ fn containers_open_as_clipping_groups() {
     assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }));
     assert_eq!(children[0].appearance.items.len(), 1, "the container keeps its fill");
     assert!(children[1..].iter().all(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })));
+}
+
+/// A container whose clipped group holds only objects the reader leaves out (a bitmap here), or
+/// whose group holds a container of that same group, opens as a plain shape, and the warnings
+/// say that such frames opened empty.
+#[test]
+fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
+    let v = V(1100);
+    let rect = |w: f64, extra: Vec<(u32, Vec<u8>)>| {
+        let mut args = vec![(30, v.rect(w, w, 0.0))];
+        args.extend(extra);
+        synth::object(v, 1, &args, None)
+    };
+    let open = |clipped: Vec<synth::Node>| {
+        let doc = list(b"doc ", vec![synth::clpt(vec![(5, clipped)])]);
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![rect(40.0, vec![synth::container(5)])])]);
+        super::cdr::import(&synth::riff(1100, &[chunk(b"vrsn", 1100u16.to_le_bytes().to_vec()), doc, page])).unwrap()
+    };
+    let frames = "PowerClip frames whose contents were left out opened empty";
+    let (doc, warnings) = open(vec![synth::object(v, 5, &[(30, v.rect(10.0, 10.0, 0.0))], None)]);
+    let p = paths(&doc);
+    let [frame] = p.as_slice() else { panic!("{p:?}") };
+    assert!(matches!(frame.kind, NodeKind::Path { clipping: false, .. }), "{:?}", frame.kind);
+    assert!(warnings.iter().any(|w| w.contains("text, bitmaps")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
+    // The inner container names the group already being read, so it is left out at the limit.
+    let (_, warnings) = open(vec![rect(10.0, vec![synth::container(5)])]);
+    assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
 }
 
 /// An object with a lens or transparency opens opaque, and the warnings say so.

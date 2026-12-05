@@ -119,10 +119,11 @@ fn no_stale_marks_after_a_change(tool: &str) {
 
     // The display preferences.
     app.session.active_mut().unwrap().selection.segments.clear();
+    let at_default = marks(&app).options.anchor_size.unwrap();
     app.session.prefs.anchor_size = 6;
     app.session.prefs.handle_style = "hollow".into();
     let options = marks(&app).options;
-    assert_eq!((options.anchor_size, options.handles), (Some(8.0), HandleStyle::Hollow));
+    assert_eq!((options.anchor_size, options.handles), (Some(at_default + 3.0), HandleStyle::Hollow), "Size 6 is three points up");
     app.session.prefs.show_handles_multiple_anchors = false;
     assert_eq!(marks(&app).handles, HandlesShown::OneAnchor);
     app.session.prefs.show_handles_multiple_anchors = true;
@@ -875,12 +876,32 @@ fn curvature_marks_existing_paths_as_circles_and_leaves_a_drafts_points_to_the_t
 
 #[test]
 fn anchor_size_scales_anchors_and_handles() {
-    let options = |size: u32, style: &str| path_options(&Prefs { anchor_size: size, handle_style: style.into(), ..Default::default() });
+    let options =
+        |size: u32, style: &str| path_options(&Prefs { anchor_size: size, handle_style: style.into(), ..Default::default() }, "directSelection");
     assert_eq!(options(3, "solid").anchor_size, Some(ANCHOR_AT_DEFAULT_SIZE));
     let large = options(7, "large");
     assert_eq!((large.anchor_size, large.handles), (Some(ANCHOR_AT_DEFAULT_SIZE + 4.0), HandleStyle::Large));
     assert_eq!(options(99, "solid").anchor_size, Some(ANCHOR_AT_DEFAULT_SIZE + 4.0), "Size stays within 1–7");
     assert_eq!(options(3, "solid").handles, HandleStyle::Solid);
+}
+
+/// Anchors are a point smaller under the selection tools that move objects than under the tools that edit anchors,
+/// at every Size.
+#[test]
+fn anchors_are_smaller_under_the_selection_tool_than_under_the_tools_that_edit_them() {
+    let (mut app, _) = scene();
+    let mut size_under = |tool: &str| {
+        app.select_tool(tool);
+        assert!(!shown_paths(&marks(&app)).is_empty(), "{tool} shows the selection's anchors");
+        marks(&app).options.anchor_size.unwrap()
+    };
+    let (selection, group, direct, pen) = (size_under("selection"), size_under("groupSelection"), size_under("directSelection"), size_under("pen"));
+    assert_eq!(direct, ANCHOR_AT_DEFAULT_SIZE);
+    assert_eq!(pen, direct, "the Pen tool draws anchors as Direct Selection does");
+    assert_eq!(selection, direct - SELECTING_ANCHOR_SHRINK);
+    assert_eq!(group, selection, "Group Selection moves objects as the Selection tool does");
+    let largest = |tool: &str| path_options(&Prefs { anchor_size: 7, ..Default::default() }, tool).anchor_size.unwrap();
+    assert_eq!(largest("directSelection") - largest("selection"), SELECTING_ANCHOR_SHRINK, "Size grows both alike");
 }
 
 /// The revision is of the drawn outline: the same paths and colour give one value, other paths or another colour do not.
