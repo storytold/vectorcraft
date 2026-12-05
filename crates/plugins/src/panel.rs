@@ -102,9 +102,10 @@ pub struct Given<'a> {
     pub state: &'a Value,
     /// The panel's fields as they are, by field id.
     pub values: &'a Value,
-    /// The selected paths and compound paths, as a filter is given them
-    /// ([`crate::objects::encode_objects`]).
-    pub objects: Vec<Value>,
+    /// The document and the ids of the selected objects (`None` without a document, or without
+    /// `doc.read`): the panel is given their paths and compound paths as a filter is given them
+    /// ([`crate::objects::encode_input_with`]), within what is left of its input allowance.
+    pub objects: Option<(&'a vectorcraft_doc::Document, &'a [vectorcraft_doc::NodeId])>,
     /// What it keeps with the active document (`null` without one, or when it keeps nothing).
     pub document_data: Value,
 }
@@ -133,12 +134,35 @@ pub fn run(plugin: &Plugin, given: Given) -> Result<Answer> {
     if m.kind != Kind::Panel {
         return Err(Error::Params(format!("`{}` is a {}, not a panel", m.id, m.kind.name())));
     }
-    let input = json!({"event": given.event.to_json(), "state": given.state, "values": given.values, "objects": given.objects});
-    let input = serde_json::to_vec(&input).map_err(|e| Error::Params(e.to_string()))?;
     let mut params = Value::Object(m.resolve_params(&Value::Null)?);
     params["_context"] = json!({"mode": "panel", "documentData": given.document_data});
     let params = serde_json::to_vec(&params).map_err(|e| Error::Params(e.to_string()))?;
+    // The input and the parameters may use half the plug-in's memory together, as a filter's do.
+    let capacity = (plugin.limits().max_memory_bytes / 2).min(i32::MAX as usize).saturating_sub(params.len());
+    let input = input(&given, capacity)?;
     decode(&plugin.run(&input, &params)?)
+}
+
+/// The input of panel event `given`: `{"event", "state", "values", "objects"}`, its objects
+/// written one at a time within `capacity` bytes of input in all. A selection past that is a
+/// [`Error::Limit`], before the rest of it is written.
+fn input(given: &Given, capacity: usize) -> Result<Vec<u8>> {
+    let head = json!({"event": given.event.to_json(), "state": given.state, "values": given.values});
+    let mut input = serde_json::to_vec(&head).map_err(|e| Error::Params(e.to_string()))?;
+    // The encoder counts 14 bytes for `{"objects":[]}`; written into the input in place of its
+    // closing `}`, the list and `,"objects":` add 13 to it.
+    let room = capacity.saturating_sub(input.len()).saturating_add(1);
+    let objects = match given.objects {
+        Some((doc, ids)) => crate::objects::encode_input_with(doc, ids, &[], room)?.0,
+        None => b"{\"objects\":[]}".to_vec(),
+    };
+    // `{"objects":[…]}` becomes the last member of the input.
+    let list = objects.strip_prefix(b"{\"objects\":").and_then(|b| b.strip_suffix(b"}")).ok_or_else(|| Error::Params("objects".into()))?;
+    input.pop();
+    input.extend_from_slice(b",\"objects\":");
+    input.extend_from_slice(list);
+    input.push(b'}');
+    Ok(input)
 }
 
 /// A panel's output: `{"panel": {…}, "state"?: …, "commands"?: [{"command", "params"?}]}`, or
@@ -265,5 +289,35 @@ mod tests {
         assert!(matches!(decode(json!({"panel": {}, "state": big}).to_string().as_bytes()), Err(Error::Output(_))));
         let many: Vec<Value> = (0..=MAX_COMMANDS).map(|_| json!({"command": "select.none"})).collect();
         assert!(matches!(decode(json!({"panel": {}, "commands": many}).to_string().as_bytes()), Err(Error::Output(_))));
+    }
+
+    /// The input carries the event, state, values and selected paths; a selection past the input
+    /// allowance is a limit error, not an input that is cut short or built whole first.
+    #[test]
+    fn a_panel_input_holds_the_selection_within_its_allowance() {
+        use vectorcraft_doc::{Appearance, Document, Node};
+        use vectorcraft_geom::{PathData, Point, SubPath};
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        let ids: Vec<_> = (0..20)
+            .map(|i| {
+                let x = f64::from(i) * 5.0;
+                let square = SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 4.0, 0.0), Point::new(x + 4.0, 4.0)], true);
+                let n = Node::path(d.alloc_id(), PathData::single(square), Appearance::default());
+                d.insert(Some(layer), usize::MAX, n).unwrap()
+            })
+            .collect();
+        let (event, state, values) = (Event::Open, json!({"k": 1}), json!({"width": 40}));
+        let given = Given { event: &event, state: &state, values: &values, objects: Some((&d, &ids)), document_data: Value::Null };
+        let whole = input(&given, usize::MAX).unwrap();
+        let v: Value = serde_json::from_slice(&whole).unwrap();
+        assert_eq!((&v["event"], &v["state"], &v["values"]), (&json!({"type": "open"}), &state, &values));
+        assert_eq!(v["objects"].as_array().map(Vec::len), Some(20), "{v}");
+        assert_eq!(input(&given, whole.len()).unwrap(), whole, "an input that just fits is whole");
+        let short = input(&given, whole.len() - 1);
+        assert!(matches!(short, Err(Error::Limit(_))), "{short:?}");
+        let none = Given { objects: None, ..given };
+        let v: Value = serde_json::from_slice(&input(&none, usize::MAX).unwrap()).unwrap();
+        assert_eq!(v["objects"], json!([]));
     }
 }

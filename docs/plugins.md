@@ -322,8 +322,9 @@ the object is drawn as if the effect weren't there, and the record is kept for w
 ### Panels
 
 A panel plug-in (`"kind": "panel"`) answers each event of its panel through `plugin.panelEvent`. With `doc.read` it is
-given the selected paths and compound paths as a filter is, and with `state` the data it keeps with the document;
-every event also hands it the event, what it kept at its last event and the panel's field values. It returns what the
+given the selected paths and compound paths as a filter is, and with `state` the `documentData` kept with the document
+under its id. A panel reads that data and does not change it: its output has no `documentData`, and its own `state` is
+not saved with the document. Every event also hands it the event, what it kept at its last event and the panel's field values. It returns what the
 panel shows, what it keeps and commands to run ([output](#output)). Each event runs a fresh instance with a light
 filter's budget: the host keeps the panel's `state` (at most 4 MiB of JSON, not saved), hands it back with the next
 event and forgets it when the plug-in is removed. Undo and Redo leave the `state` as it is and send no event of their
@@ -371,7 +372,7 @@ the panel, with the app's own controls:
 | `button` | a button: a `click` event | `id`, `label`, `enabled`? (default true) |
 | `file` | a button that opens a file dialog: a `file` event | `id`, `label`, `extensions`? (lower-case, without the dot; default: any file), `enabled`? |
 | `string` | a text field | `id`, `label`?, `value`?, `multiline`? |
-| `number`, `int` | a number field (`int`: whole numbers) | `id`, `label`?, `value`?, `min`?, `max`?, `step`?, `unit`? |
+| `number`, `int` | a number field (`int`: whole numbers within `min` and `max`; with none between them, it sends no change) | `id`, `label`?, `value`?, `min`?, `max`?, `step`?, `unit`? |
 | `bool` | a checkbox | `id`, `label`, `value`? |
 | `choice` | a dropdown | `id`, `label`?, `options` (strings), `value`? |
 | `row` | its `items` side by side | `items` |
@@ -503,7 +504,7 @@ capability model proposed for PhotoCraft plug-ins
 |---|---|---|
 | `doc.read` | filter, effect, exporter, panel | Read the objects it is given, and the [document information](#document-information) its `context` lists. |
 | `doc.write` | filter, effect with `commands`, generator | Change, add and delete objects in the document. |
-| `state` | filter, effect with `commands`, panel | Keep data of its own with the document (`documentData`). |
+| `state` | filter, effect with `commands`, panel | Keep data of its own with the document (`documentData`). A panel only reads it: what it keeps between events (its output's `state`) stays in the session and is not saved. |
 | `effect.render` | effect | Change how the objects its effect is applied to are drawn. |
 | `export.write` | exporter | Write the document as a file in its own format. |
 | `import.read` | importer | Read files you open in its format and make documents from them. |
@@ -1543,7 +1544,8 @@ nothing of any width or height, places nothing.
 A **panel** is given something else as its input: `{"event": {"type": "click", "target": "add"}, "state": …,
 "values": {"width": 40}, "objects": [...]}` (the event is `open`, `click`, `change`, `file` or `selection`,
 [panels](#panels); the objects as a filter gets them, with `doc.read`, else none). Its `_context` is `{"mode": "panel",
-"documentData": …}`: what it keeps with the active document, with `state`, as a filter's. It returns `{"panel": {…},
+"documentData": …}`: what is kept with the active document under its id, with `state`, as a filter's, which a panel
+reads and cannot change. It returns `{"panel": {…},
 "state"?: …, "commands"?: [{"command": "shape.rectangle", "params"?: {…}}]}`: `panel` is what the panel shows
 (`{"items": [...]}`), `state` what it keeps until its next event (left out: what it kept; `null`: nothing), and at most
 256 commands, in order, each one its `commandAllowlist` names. A decline or an invalid output runs nothing and keeps the
@@ -1679,7 +1681,7 @@ the file's columns and a data set for each of its rows (`variable.define`, `text
 `dataset.next`), one undo step per click. Its manifest names those commands in `commandAllowlist`, so installing it
 asks for `ui.panel` and `commands` and lists them. It reads nothing of the document, so Place Text always makes new
 variables and data sets: in a document that already has one with the same name, the click runs nothing and the panel
-says why. A file with more than 32 text columns or 128 rows is refused when it loads. `crates/plugins/example-panel/build.sh` builds it, File › Open of the
+says why. A file with more than 32 text columns or 128 rows, or with a quoted cell that isn't closed, is refused when it loads. `crates/plugins/example-panel/build.sh` builds it, File › Open of the
 `.wasm` installs it, and **Window › Plug-ins › CSV Rows** shows its panel. It is not a workspace member either.
 
 ## JavaScript filters

@@ -640,7 +640,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `plugin.panelEvent`: panel `id`'s answer to `event`. It is given the event, what it kept at its
 /// last event and the panel's `values`; with `doc.read`, the selected paths and compound paths (as
-/// a filter is), and with `state`, the data it keeps with the document. It returns what its panel
+/// a filter is, within its input allowance and with an edit in progress committed first), and with
+/// `state`, the data it keeps with the document. It returns what its panel
 /// shows, what it keeps and commands, which run as one `command.batch`: one undo step, all rolled
 /// back when one fails, journaled as the batch (the event itself isn't). Each command must be one
 /// its manifest's `commandAllowlist` names and a plug-in may call, with arguments that name no
@@ -681,20 +682,24 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v @ Value::Object(_)) => v.clone(),
         Some(_) => return Err(bad(C, "`values` must be an object of the panel's fields")),
     };
+    // The panel is given the document with an edit in progress committed, as a filter that calls
+    // commands is, so the commands it answers with act on what it was given. While a run holds
+    // the documents, its edit stays open (its commands are refused below), and so does the edit
+    // when the event is a `selection` one, whose answer runs no commands.
+    if event != panel::Event::Selection && !s.plugin_calls_open() {
+        super::plugin_call::settle(s)?;
+    }
     let state = s.panel_states.get(&m.id).cloned().unwrap_or(Value::Null);
     let may = m.permissions();
-    let (objects, document_data) = match s.active() {
+    let (targets, document_data) = match s.active() {
         Some(st) => {
-            let objects = if may.contains(&Permission::DocRead) {
-                objects::encode_objects(&st.doc, &objects::filter_targets(&st.doc, &st.selection.objects))
-            } else {
-                vec![]
-            };
+            let targets = may.contains(&Permission::DocRead).then(|| objects::filter_targets(&st.doc, &st.selection.objects));
             let data = if may.contains(&Permission::State) { st.doc.plugin_data(&m.id).cloned() } else { None };
-            (objects, data.unwrap_or(Value::Null))
+            (targets, data.unwrap_or(Value::Null))
         }
-        None => (vec![], Value::Null),
+        None => (None, Value::Null),
     };
+    let objects = s.active().zip(targets.as_deref()).map(|(st, ids)| (&*st.doc, ids));
     let answer = panel::run(&plugin, panel::Given { event: &event, state: &state, values: &values, objects, document_data }).map_err(err)?;
     // Commands that select would send the panel another selection event, and so on.
     if event == panel::Event::Selection && !answer.commands.is_empty() {

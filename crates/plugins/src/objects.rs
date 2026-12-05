@@ -191,12 +191,6 @@ pub fn encode_input(doc: &Document, ids: &[NodeId]) -> Vec<u8> {
     encode_input_with(doc, ids, &[], usize::MAX).map(|(bytes, _)| bytes).unwrap_or_default()
 }
 
-/// The paths and compound paths of `ids`, as [`encode`] gives each: a panel is given them with its
-/// event ([`crate::panel`]).
-pub fn encode_objects(doc: &Document, ids: &[NodeId]) -> Vec<Value> {
-    ids.iter().filter_map(|id| doc.node(*id)).filter_map(encode).collect()
-}
-
 /// [`encode_input`] for a filter that asks for `kinds` too: objects of those kinds among `ids` are
 /// in it as [`encode_read_only`] gives them, within [`MAX_INPUT_PIXELS_TOTAL`] and
 /// [`MAX_INPUT_TEXT_TOTAL`] over all of them in order, and within `capacity`, the most bytes the

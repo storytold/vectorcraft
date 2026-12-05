@@ -368,7 +368,7 @@ pub(crate) fn panel_refuses(m: &vectorcraft_plugins::Manifest, id: &str, args: &
     }
     match super::find_command(id) {
         None => Some("no command has that id"),
-        Some(spec) if denied(spec).is_some() || names_plugin(args) || names_file(id, args) => Some("a plug-in may not call it"),
+        Some(spec) if denied(spec).is_some() || names_plugin(id, args) || names_file(id, args) => Some("a plug-in may not call it"),
         Some(_) => None,
     }
 }
@@ -413,22 +413,25 @@ fn names_file(id: &str, args: &Value) -> bool {
 /// `effect`).
 const PLUGIN_KEYS: &[&str] = &["effect", "effects", "id", "command", "commands"];
 
-/// Does `v` name a plug-in anywhere: an effect or a command ([`PLUGIN_KEYS`]) whose id starts with
-/// `plugin.`, at any depth? A call that does is refused, so a plug-in never runs another, or
-/// itself. Other strings, such as text, may start with `plugin.`.
-fn names_plugin(v: &Value) -> bool {
-    names_plugin_in(v, false)
-}
-
-/// [`names_plugin`] for `v`, the value of a key in [`PLUGIN_KEYS`] (or an item of one) when
-/// `named`.
-fn names_plugin_in(v: &Value, named: bool) -> bool {
-    match v {
-        Value::String(s) => named && s.starts_with(vectorcraft_plugins::PREFIX),
-        Value::Array(a) => a.iter().any(|x| names_plugin_in(x, named)),
-        Value::Object(o) => o.iter().any(|(k, x)| names_plugin_in(x, PLUGIN_KEYS.contains(&k.as_str()))),
-        _ => false,
+/// Does `args`, the arguments of a call of command `id`, name a plug-in anywhere: an effect or a
+/// command ([`PLUGIN_KEYS`]) whose id starts with `plugin.`, at any depth? A call that does is
+/// refused, so a plug-in never runs another, or itself. Other strings, such as text, may start with
+/// `plugin.`, and so may anything inside a [`NAMED_MEMBERS`] object, whose members are names
+/// ([`ParamsPlace`]).
+fn names_plugin(id: &str, args: &Value) -> bool {
+    let mut stack: Vec<(&Value, ParamsPlace, bool)> = vec![(args, ParamsPlace::of(id), false)];
+    while let Some((v, place, named)) = stack.pop() {
+        if place.data {
+            continue;
+        }
+        match v {
+            Value::String(s) if named && s.starts_with(vectorcraft_plugins::PREFIX) => return true,
+            Value::Array(a) => stack.extend(a.iter().enumerate().map(|(i, x)| (x, place.item(i, None), named))),
+            Value::Object(o) => stack.extend(o.iter().map(|(k, x)| (x, place.member(k, None).0, PLUGIN_KEYS.contains(&k.as_str())))),
+            _ => {}
+        }
     }
+    false
 }
 
 /// Commits an edit in progress in the active document (not a preview's), as [`transaction`] does →
@@ -484,7 +487,7 @@ pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std:
     let Some(spec) = super::find_command(id) else {
         return Err(CallFailure { code: CALL_UNKNOWN_COMMAND, why: super::params::unknown_command(id).to_string() });
     };
-    if denied(spec).is_some() || names_plugin(args) || names_file(id, args) {
+    if denied(spec).is_some() || names_plugin(id, args) || names_file(id, args) {
         return Err(refused());
     }
     let before = s.active().map(|d| d.doc.clone());
@@ -871,14 +874,26 @@ mod tests {
     #[test]
     fn a_plugin_is_named_only_as_an_effect_or_a_command() {
         use serde_json::json;
-        assert!(names_plugin(&json!({"effect": "plugin.test.fx"})));
-        assert!(names_plugin(&json!({"id": "plugin.test.fx"})));
-        assert!(names_plugin(&json!({"effects": ["builtin.blur", "plugin.test.fx"]})));
-        assert!(names_plugin(&json!({"items": [{"effect": "plugin.test.fx", "params": {}}]})));
-        assert!(names_plugin(&json!({"command": "plugin.test.run"})));
-        assert!(!names_plugin(&json!({"text": "plugin.example"})));
-        assert!(!names_plugin(&json!({"name": "plugin.style", "effect": "drop-shadow"})));
-        assert!(!names_plugin(&json!({"effect": {"name": "plugin.style"}})));
+        assert!(names_plugin("effect.apply", &json!({"effect": "plugin.test.fx"})));
+        assert!(names_plugin("effect.apply", &json!({"id": "plugin.test.fx"})));
+        assert!(names_plugin("effect.apply", &json!({"effects": ["builtin.blur", "plugin.test.fx"]})));
+        assert!(names_plugin("command.batch", &json!({"items": [{"effect": "plugin.test.fx", "params": {}}]})));
+        assert!(names_plugin("command.batch", &json!({"command": "plugin.test.run"})));
+        assert!(!names_plugin("text.set", &json!({"text": "plugin.example"})));
+        assert!(!names_plugin("effect.apply", &json!({"name": "plugin.style", "effect": "drop-shadow"})));
+        assert!(!names_plugin("effect.apply", &json!({"effect": {"name": "plugin.style"}})));
+    }
+
+    /// A data set's values are named by variables, so a text variable called `effect` whose value
+    /// starts with `plugin.` names no plug-in; a real effect param beside them still does.
+    #[test]
+    fn a_data_set_value_names_no_plugin() {
+        use serde_json::json;
+        for id in ["dataset.new", "dataset.set"] {
+            assert!(!names_plugin(id, &json!({"values": {"effect": "plugin.example", "command": ["plugin.x"]}})), "{id}");
+            assert!(names_plugin(id, &json!({"effect": "plugin.example", "values": {}})), "{id}");
+        }
+        assert!(names_plugin("object.move", &json!({"values": {"effect": "plugin.example"}})));
     }
 
     /// A file or folder key counts at any depth, in objects and in arrays; a key [`NOT_FILES`] names

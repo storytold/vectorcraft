@@ -88,9 +88,12 @@ fn window_plug_ins_opens_a_panel_that_draws_its_answer_and_sends_clicks() {
     panel.frame();
     assert_eq!(paths(&mut panel.app()), before + 1);
 
-    // Removed, its panel closes.
+    // Removed, its panel closes, but not while plug-ins still load at launch: its plug-in may be
+    // one of them.
     let mut app = panel.app();
     app.run("plugin.remove", json!({"id": SHAPES})).unwrap();
+    plugin_panel::tidy_with(&mut app, true);
+    assert!(open(&app, "plugin:test.ui.panel"), "closed while plug-ins load");
     plugin_panel::tidy(&mut app);
     assert!(!open(&app, "plugin:test.ui.panel"));
 }
@@ -208,9 +211,24 @@ fn a_failed_event_says_why_and_fields_keep_their_values() {
         {"type": "choice", "id": "shape", "label": "Shape", "options": ["Square", "Circle"], "value": "Circle"},
         {"type": "row", "items": [{"type": "bool", "id": "outline", "label": "Outline"}]},
         {"type": "group", "label": "More", "items": [{"type": "button", "id": "deep", "label": "Deep"}]},
-        {"type": "group", "label": "Less", "open": false, "items": [{"type": "button", "id": "folded", "label": "Folded"}]},
+        {"type": "group", "label": "Less", "open": false, "items": [
+            {"type": "button", "id": "folded", "label": "Folded"},
+            {"type": "string", "id": "note", "label": "Note", "value": "x"},
+        ]},
     ]);
-    install(&mut panel.app(), FIELDS, &json!({"panel": {"items": fields}}));
+    // The checkbox's change reaches the plug-in: only to it does the plug-in answer with "Outline
+    // on", a panel without the Name field, and fields that give no value.
+    let changed = json!({"panel": {"items": [
+        {"type": "text", "text": "Outline on"},
+        {"type": "int", "id": "count", "label": "Count", "min": 1, "max": 9},
+        {"type": "choice", "id": "shape", "label": "Shape", "options": ["Square", "Circle"], "value": "Circle"},
+        {"type": "row", "items": [{"type": "bool", "id": "outline", "label": "Outline"}]},
+        {"type": "group", "label": "Less", "open": false, "items": [{"type": "string", "id": "note", "label": "Note"}]},
+    ]}});
+    let needle = r#"{"target":"outline","type":"change","value":true}"#;
+    let manifest = tpl::panel(FIELDS, ALLOWLIST, "[]");
+    let fields = json!({"panel": {"items": fields}}).to_string();
+    put(&mut panel.app(), tpl::when_given_else(&manifest, tpl::Given::Input, needle, &changed.to_string(), &fields));
     panel.app().ui.plugin_panels.remove(FIELDS);
     panel.frame();
     panel.frame();
@@ -219,12 +237,13 @@ fn a_failed_event_says_why_and_fields_keep_their_values() {
     }
     assert_eq!(panel.app().ui.plugin_panels[FIELDS].error, None);
     let values = Value::Object(panel.app().ui.plugin_panels[FIELDS].values.clone());
-    assert_eq!(values, json!({"name": "Leaf", "count": 3, "shape": "Circle"}));
+    assert_eq!(values, json!({"name": "Leaf", "count": 3, "shape": "Circle", "note": "x"}));
     panel.click("Outline");
-    // The answer gives the checkbox no value, so it keeps the one it was set to; the others take
-    // the answer's again.
+    assert!(panel.shows("Outline on"), "the plug-in was not sent the checkbox's change");
+    // Fields the answer gives no value keep theirs, the checkbox's as it was set and a field in a
+    // folded group's included; the Name field the answer no longer has keeps none.
     let values = Value::Object(panel.app().ui.plugin_panels[FIELDS].values.clone());
-    assert_eq!(values, json!({"name": "Leaf", "count": 3, "shape": "Circle", "outline": true}));
+    assert_eq!(values, json!({"count": 3, "shape": "Circle", "outline": true, "note": "x"}));
     // A group the answer gives `"open": false` starts folded, its items not drawn, and stays so.
     assert!(panel.shows("Less") && !panel.shows("Folded"));
     panel.frame();
@@ -284,6 +303,16 @@ fn a_file_field_sends_the_file_picked_with_its_name_and_bytes() {
     panel.frame();
     assert_eq!(panel.app().session.active().map(|d| d.uid), asked);
     assert!(panel.shows("Read data.csv"));
+
+    // A file picked for one installation of the plug-in is not sent to one installed in its place
+    // while the dialog was open.
+    panel.click("Choose Data…");
+    let wrong = json!({"panel": {"items": [file, {"type": "text", "text": "Sent to the new install"}]}});
+    put(&mut panel.app(), tpl::when_given(&tpl::panel(FILE, ALLOWLIST, "[]"), tpl::Given::Input, &needle, &wrong.to_string()));
+    picker.answer_contents(&[("/somewhere/data.csv", csv)]);
+    crate::tests::picks::poll(&mut panel.app(), &ctx);
+    panel.frame();
+    assert!(!panel.shows("Sent to the new install"));
 }
 
 const TALL: &str = "test.ui.tall";
@@ -338,6 +367,41 @@ fn a_number_field_sends_its_value_once_the_edit_commits() {
     panel.advance(1.0);
     panel.frame();
     assert_eq!(panel.app().run_count - before, 1, "sent once the gesture ends");
+}
+
+/// An `int` field with fractional bounds sends only whole numbers within them.
+#[test]
+fn an_int_field_stays_within_fractional_bounds() {
+    let mut app = app_with_rect();
+    // The answer gives no value, so the field keeps what was sent.
+    let count = json!({"type": "int", "id": "count", "label": "Count", "min": 1.2, "max": 9.8});
+    install(&mut app, NUMBER, &json!({"panel": {"items": [count]}}));
+    app.run("window.pluginPanel", json!({"id": NUMBER})).unwrap();
+    let mut panel = Panel::new(app, draw_number);
+    for (typed, sent) in [("0", 2), ("100", 9)] {
+        panel.type_into("Count", typed);
+        assert_eq!(panel.app().ui.plugin_panels[NUMBER].values["count"], json!(sent), "{typed}");
+    }
+}
+
+/// The events of one pass, a field's change and then a button's click, are both sent, in that
+/// order; one that fails stops the rest.
+#[test]
+fn the_events_of_one_pass_are_all_sent_in_order() {
+    let mut app = app_with_rect();
+    let manifest = tpl::panel(NUMBER, ALLOWLIST, "[]");
+    let clicked = r#"{"panel":{"items":[{"type":"text","text":"Clicked"}]}}"#;
+    put(&mut app, tpl::when_given_else(&manifest, tpl::Given::Input, r#""event":{"target":"go","type":"click"}"#, clicked, r#"{"panel":{}}"#));
+    let events = vec![json!({"type": "change", "target": "name", "value": "Stem"}), json!({"type": "click", "target": "go"})];
+    let before = app.run_count;
+    plugin_panel::send_all(&mut app, NUMBER, events.clone());
+    assert_eq!(app.run_count - before, 2, "the change and the click");
+    assert_eq!(app.ui.plugin_panels[NUMBER].panel["items"][0]["text"], json!("Clicked"), "the click went last");
+
+    install(&mut app, NUMBER, &json!({"error": "No."}));
+    let before = app.run_count;
+    plugin_panel::send_all(&mut app, NUMBER, events);
+    assert_eq!(app.run_count - before, 1, "the failed change stops the click");
 }
 
 const SELECTION: &str = "test.ui.selection";

@@ -13,7 +13,7 @@
 
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
-use vectorcraft_engine::Session;
+use vectorcraft_engine::{EngineError, Session};
 use vectorcraft_plugins::wat as tpl;
 use vectorcraft_plugins::{BYTES_COPIED_PER_FUEL, Error, FUEL_SLICE, Kind, Limits, Plugin};
 use vectorcraft_testkit::catch_quiet;
@@ -608,6 +608,9 @@ proptest! {
         });
         match r {
             Err(msg) => return Err(TestCaseError::fail(format!("panicked on {out}: {msg}"))),
+            // The session catches a host panic and reports it as `Internal`, with the document
+            // restored: that is a crash too.
+            Ok(Err(e @ EngineError::Internal { .. })) => return Err(TestCaseError::fail(format!("the host panicked on {out}: {e}"))),
             Ok(Err(_)) => prop_assert!(s.doc().unwrap().doc == before, "a failed event changed the document: {}", out),
             Ok(Ok(())) => {}
         }
@@ -638,6 +641,7 @@ proptest! {
         });
         match r {
             Err(msg) => return Err(TestCaseError::fail(format!("panicked on {out}: {msg}"))),
+            Ok(Err(e @ EngineError::Internal { .. })) => return Err(TestCaseError::fail(format!("the host panicked on {out}: {e}"))),
             Ok(Err(_)) => prop_assert!(s.doc().unwrap().doc == before, "a failed run changed the document: {}", out),
             Ok(Ok(())) => {}
         }
@@ -727,6 +731,7 @@ proptest! {
         let r = catch_quiet(|| s.execute("document.open", &json!({"name": "x.fzi", "dataBase64": ""})).map(|_| ()));
         match r {
             Err(msg) => return Err(TestCaseError::fail(format!("panicked on {out}: {msg}"))),
+            Ok(Err(e @ EngineError::Internal { .. })) => return Err(TestCaseError::fail(format!("the host panicked on {out}: {e}"))),
             Ok(Err(_)) => prop_assert!(s.documents().is_empty(), "a failed open opened a document: {}", out),
             Ok(Ok(())) => renders(&s, &out)?,
         }
@@ -753,6 +758,7 @@ proptest! {
         let before = s.doc().unwrap().doc.clone();
         match catch_quiet(|| s.execute("plugin.run", &json!({"id": "fuzz.bulk"})).map(|_| ())) {
             Err(msg) => return Err(TestCaseError::fail(format!("panicked on {case:?}: {msg}"))),
+            Ok(Err(e @ EngineError::Internal { .. })) => return Err(TestCaseError::fail(format!("the host panicked on {case:?}: {e}"))),
             Ok(Err(_)) => prop_assert!(s.doc().unwrap().doc == before, "a failed run changed the document: {:?}", case),
             Ok(Ok(())) => {}
         }

@@ -170,17 +170,15 @@ fn csv_text(bytes: &[u8]) -> Result<String, String> {
 }
 
 /// The text variables the header of CSV `text` names and its rows, roughly as Import Data Sets
-/// reads them: records that aren't blank, split at tabs when the first line has one and else at
-/// commas, unquoted (a quoted cell may hold line breaks) and trimmed. Left out of the columns: a
-/// first cell `name` (it names the rows), empty cells, and cells starting with `#`, `@` or `%`
-/// (visibility, image and graph variables). Each row is `{name, values}`: its first cell when the
-/// header's is `name`, else `Row <n>`, and its cell under each column. More than [`MAX_COLUMNS`]
-/// columns or [`MAX_ROWS`] rows is an error that says how many the file has.
+/// reads them: records that aren't blank, split at tabs when the first record has one outside
+/// quotes and else at commas, unquoted (a quoted cell may hold line breaks) and trimmed. Left out
+/// of the columns: a first cell `name` (it names the rows), empty cells, and cells starting with
+/// `#`, `@` or `%` (visibility, image and graph variables). Each row is `{name, values}`: its first
+/// cell when the header's is `name`, else `Row <n>`, and its cell under each column. More than
+/// [`MAX_COLUMNS`] columns or [`MAX_ROWS`] rows, or a quoted cell that isn't closed, is an error.
 fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Some(first) = text.lines().find(|l| !l.trim().is_empty()) else { return Ok((Vec::new(), Vec::new())) };
-    let sep = if first.contains('\t') { '\t' } else { ',' };
-    let mut lines = records(text, sep).into_iter();
+    let mut lines = records(text, separator(text))?.into_iter();
     let Some(header) = lines.next() else { return Ok((Vec::new(), Vec::new())) };
     let named = header.first().is_some_and(|c| c.eq_ignore_ascii_case("name"));
     let columns: Vec<(usize, String)> = header
@@ -212,9 +210,26 @@ fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
     Ok((columns.into_iter().map(|(_, c)| c).collect(), rows))
 }
 
+/// The separator of CSV `text`: a tab when its first record that isn't blank has one outside
+/// quotes, else a comma.
+fn separator(text: &str) -> char {
+    let (mut quoted, mut seen) = (false, false);
+    for c in text.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '\t' if !quoted => return '\t',
+            '\n' | '\r' if !quoted && seen => break,
+            c if !c.is_whitespace() => seen = true,
+            _ => {}
+        }
+    }
+    ','
+}
+
 /// The records of CSV `text`, each its cells: split at `sep` and at line breaks outside quotes,
-/// unquoted and trimmed. A record whose cells are all empty is left out.
-fn records(text: &str, sep: char) -> Vec<Vec<String>> {
+/// unquoted and trimmed. A record whose cells are all empty is left out. A quoted cell still open
+/// at the end of the text is an error.
+fn records(text: &str, sep: char) -> Result<Vec<Vec<String>>, String> {
     let (mut records, mut cells, mut cell, mut quoted) = (Vec::new(), Vec::new(), String::new(), false);
     let mut end = |cells: &mut Vec<String>, cell: &mut String| {
         cells.push(std::mem::take(cell));
@@ -237,8 +252,11 @@ fn records(text: &str, sep: char) -> Vec<Vec<String>> {
             c => cell.push(c),
         }
     }
+    if quoted {
+        return Err("the file has a quoted cell that isn't closed".to_string());
+    }
     end(&mut cells, &mut cell);
-    records
+    Ok(records)
 }
 
 /// Standard base64 with padding, as the host encodes a file; `None` for anything else.
@@ -282,4 +300,27 @@ fn output(v: &Value) -> i64 {
 
 fn pack(bytes: &[u8]) -> u64 {
     ((bytes.len() as u64) << 32) | bytes.as_ptr() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tab_inside_quotes_does_not_choose_the_separator() {
+        let (columns, rows) = table("\"First\tName\",City\nAlice,Paris\n").unwrap();
+        assert_eq!(columns, ["First\tName", "City"]);
+        assert_eq!(rows[0]["values"], json!({"First\tName": "Alice", "City": "Paris"}));
+        let (columns, _) = table("\n\nA\tB\n1\t2\n").unwrap();
+        assert_eq!(columns, ["A", "B"], "a tab-separated file after blank lines");
+        let (columns, _) = table("A,B\n1\t2\n").unwrap();
+        assert_eq!(columns, ["A", "B"], "a tab in a later record");
+    }
+
+    #[test]
+    fn a_quoted_cell_must_be_closed() {
+        assert!(table("Title\n\"Alice\nBob").is_err());
+        let (_, rows) = table("Title\n\"Alice\nBob\"\n").unwrap();
+        assert_eq!(rows[0]["values"], json!({"Title": "Alice\nBob"}), "a closed multi-line cell");
+    }
 }

@@ -119,6 +119,21 @@ fn a_panel_is_given_its_event_values_and_selection() {
     assert!(e.to_string().contains("panel"), "{e}");
 }
 
+/// With Real-time Drawing off, a click during a drag gives the panel the rectangle as the drag
+/// left it: the move by 7 pt is committed first, so commands the panel answers with act on what it
+/// was given.
+#[test]
+fn a_panel_is_given_the_edit_in_progress() {
+    use vectorcraft_tools::Action;
+    let mut s = session();
+    expecting(&mut s, "test.dragged", Given::Input, r#""bounds":[17.0,10.0,117.0,60.0]"#);
+    s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    s.apply_actions(vec![Action::Begin("Move".into()), Action::Preview("object.move".into(), json!({"dx": 7, "dy": 0}))]).unwrap();
+    let r = click(&mut s, "test.dragged");
+    assert!(r.is_ok(), "the panel was not given the moved rectangle: {r:?}");
+    assert!(!s.in_interaction());
+}
+
 /// A panel without `doc.read` is given no objects.
 #[test]
 fn a_panel_without_doc_read_is_given_no_objects() {

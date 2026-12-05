@@ -247,7 +247,8 @@ dialog, the reply adds `approval: "personMustStartInstall"` and nobody can confi
 Plug-ins › Install Plug-in… to install the plug-in; see [plugins.md](plugins.md).
 
 Panel plug-ins: each has a panel `plugin:<id>` that `window.panel` and `window.panel.*` show, hide, move, dock and
-close as any panel; the Window › Plug-ins items are `window.panel {panel: "plugin:<id>", toggle: true}`, and
+close as any panel. Unlike other panels, it is named only by that exact id: `plugin:` in lower case and the plug-in's
+id as it is, not in another case and not by the panel's label; the Window › Plug-ins items are `window.panel {panel: "plugin:<id>", toggle: true}`, and
 `window.pluginPanel {id}` shows one and leaves it be when it shows. `ui.docking` tells where it is. The panel sends its
 plug-in `plugin.panelEvent` when it is first drawn after opening and when its fields are used, and draws the answers
 to those: one sent with `engine.execute` changes what the plug-in keeps, not what its panel shows, until the panel's

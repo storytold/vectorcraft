@@ -153,11 +153,18 @@ pub(crate) fn float(app: &mut VectorcraftApp, panel: &str) -> Result<Value, Stri
 /// what each panel that isn't open (closed, or hidden with its group) showed, so that opened again,
 /// however it is, it asks its plug-in afresh. A panel behind another tab is open and remembers. A
 /// panel whose plug-in was installed again since it answered forgets too, and asks the new one.
+/// While plug-ins still load in the background (at launch), a panel whose plug-in isn't installed
+/// yet stays open: the workspace restores it before its plug-in loads.
 pub fn tidy(app: &mut VectorcraftApp) {
+    let loading = app.session.plugins_loading();
+    tidy_with(app, loading);
+}
+
+/// [`tidy`], with `loading` whether plug-ins still load in the background.
+pub(super) fn tidy_with(app: &mut VectorcraftApp, loading: bool) {
     for panel in open_panels(&app.ui) {
-        if parse(&panel).is_none_or(|id| installed(id).is_none())
-            && let Err(e) = app.run("window.panel.close", json!({ "panel": panel }))
-        {
+        let gone = parse(&panel).is_none_or(|id| !loading && installed(id).is_none());
+        if gone && let Err(e) = app.run("window.panel.close", json!({ "panel": panel })) {
             app.status(e);
         }
     }
@@ -180,10 +187,23 @@ fn send(app: &mut VectorcraftApp, id: &str, event: Value) {
     match r {
         Ok(v) => {
             view.panel = v.get("panel").cloned().unwrap_or(Value::Null);
-            given_values(&view.panel, &mut view.values, 0);
+            let before = std::mem::take(&mut view.values);
+            given_values(&view.panel, &before, &mut view.values, 0);
             view.error = None;
         }
         Err(e) => view.error = Some(e),
+    }
+}
+
+/// Sends the events of one pass of panel plug-in `id` (a field's edit committed as a button is
+/// clicked) in the order they happened, each with the values as the answer before it left them
+/// ([`send`]). One that fails stops the rest: the panel then says why.
+pub(super) fn send_all(app: &mut VectorcraftApp, id: &str, events: Vec<Value>) {
+    for event in events {
+        send(app, id, event);
+        if app.ui.plugin_panels.get(id).is_none_or(|v| v.error.is_some()) {
+            break;
+        }
     }
 }
 
@@ -221,15 +241,19 @@ fn selection_event(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) {
     send(app, id, json!({ "type": "selection" }));
 }
 
-/// Takes the values the fields of `panel` (an answer, or a row or group in it) are given.
-fn given_values(panel: &Value, values: &mut Map<String, Value>, depth: usize) {
+/// Takes into `values` the values of the fields of `panel` (an answer, or a row or group in it,
+/// folded or not): the value the answer gives a field, else the one it had in `before`. A field the
+/// answer no longer has keeps no value.
+fn given_values(panel: &Value, before: &Map<String, Value>, values: &mut Map<String, Value>, depth: usize) {
     let Some(items) = panel.get("items").and_then(Value::as_array) else { return };
     for item in items.iter().take(MAX_ITEMS) {
-        if let (Some(id), Some(v)) = (item.get("id").and_then(Value::as_str), item.get("value")) {
+        if let Some(id) = item.get("id").and_then(Value::as_str)
+            && let Some(v) = item.get("value").or_else(|| before.get(id))
+        {
             values.insert(id.to_string(), v.clone());
         }
         if depth < MAX_DEPTH {
-            given_values(item, values, depth + 1);
+            given_values(item, before, values, depth + 1);
         }
     }
 }
@@ -246,7 +270,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     }
     let Some(view) = app.ui.plugin_panels.get(&id).cloned() else { return };
     let (mut values, mut groups) = (view.values, view.groups);
-    let mut event = None;
+    let mut events = Vec::new();
     let mut pick = None;
     let mut budget = MAX_ITEMS;
     let can_pick = file_asks::can(app, PickKind::Open);
@@ -254,7 +278,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     Stack::new().id_salt((panel, "scroll")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
         if let Some(items) = view.panel.get("items").and_then(Value::as_array) {
             let mut f =
-                Fields { panel: &id, values: &mut values, groups: &mut groups, event: &mut event, pick: &mut pick, can_pick, budget: &mut budget };
+                Fields { panel: &id, values: &mut values, groups: &mut groups, events: &mut events, pick: &mut pick, can_pick, budget: &mut budget };
             f.items(ui, items, 0);
         }
         if let Some(e) = &view.error {
@@ -264,9 +288,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     if let Some(v) = app.ui.plugin_panels.get_mut(&id) {
         (v.values, v.groups) = (values, groups);
     }
-    if let Some(event) = event {
-        send(app, &id, event);
-    }
+    send_all(app, &id, events);
     if let Some((target, extensions)) = pick {
         pick_file(app, &id, target, extensions);
     }
@@ -278,7 +300,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
 /// File field `target` of panel plug-in `id` clicked: an open dialog for files with `extensions`
 /// (any file without them), and the file picked sent as a `file` event with its name and bytes,
 /// never its folder. A file that can't be read, or is larger than a panel takes, sends nothing and
-/// is said under the panel.
+/// is said under the panel. A file picked after the plug-in was installed again sends nothing.
 fn pick_file(app: &mut VectorcraftApp, id: &str, target: String, extensions: Vec<String>) {
     let id = id.to_string();
     let exts: Vec<&str> = extensions.iter().map(String::as_str).collect();
@@ -287,7 +309,12 @@ fn pick_file(app: &mut VectorcraftApp, id: &str, target: String, extensions: Vec
         request = request.filter(exts.join(", ").to_uppercase(), &exts);
     }
     let owner = if app.session.active().is_some() { Owner::Document } else { Owner::Free };
-    file_asks::ask(app, request, owner, move |app, picked| {
+    // A file picked for this installation of the plug-in never goes to one installed in its place
+    // while the dialog was open.
+    let serial = installed(&id).map(|p| p.serial());
+    let asker = id.clone();
+    let current = move |_: &VectorcraftApp| installed(&asker).map(|p| p.serial()) == serial;
+    file_asks::ask_while(app, request, owner, current, move |app, picked| {
         match read_picked(app, picked)? {
             Ok((name, bytes)) => {
                 let event = json!({ "type": "file", "target": target, "name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes) });
@@ -340,12 +367,13 @@ fn extensions(it: &Value) -> Vec<String> {
     list.iter().filter_map(Value::as_str).filter(valid).take(16).map(str::to_string).collect()
 }
 
-/// What drawing a panel's items collects: the values set, the groups folded, and the event to send.
+/// What drawing a panel's items collects: the values set, the groups folded, and the events to
+/// send, in order.
 struct Fields<'a> {
     panel: &'a str,
     values: &'a mut Map<String, Value>,
     groups: &'a mut BTreeMap<String, bool>,
-    event: &'a mut Option<Value>,
+    events: &'a mut Vec<Value>,
     /// The file field clicked: its id and the extensions it takes.
     pick: &'a mut Option<(String, Vec<String>)>,
     /// Whether file fields can show an open dialog here.
@@ -389,7 +417,7 @@ impl Fields<'_> {
             }
             "button" if !id.is_empty() => {
                 if Button::new(label).id_salt(key).enabled(enabled).show(ui).clicked() {
-                    *self.event = Some(json!({ "type": "click", "target": id }));
+                    self.events.push(json!({ "type": "click", "target": id }));
                 }
             }
             "file" if !id.is_empty() => {
@@ -418,6 +446,9 @@ impl Fields<'_> {
                 let int = kind == "int";
                 let num = |k: &str| it.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
                 let (min, max) = (num("min").unwrap_or(-1e9), num("max").unwrap_or(1e9));
+                // An `int` takes the whole numbers within its bounds; with none there, it sends nothing.
+                let (min, max) = if int { (min.ceil(), max.floor()) } else { (min, max.max(min)) };
+                let fits = min <= max;
                 let max = max.max(min);
                 let now = self.values.get(id).and_then(Value::as_f64).unwrap_or(0.0);
                 let (step, unit) = (num("step").filter(|s| *s > 0.0), s("unit"));
@@ -435,8 +466,9 @@ impl Fields<'_> {
                     }
                     typed = field.show(ui).edit.events.committed().copied().flatten();
                 });
-                if let Some(v) = typed.map(|v| v.clamp(min, max)).filter(|v| *v != now) {
-                    self.set(id, if int { json!(v.round() as i64) } else { json!(v) });
+                let typed = typed.filter(|_| fits).map(|v| (if int { v.round() } else { v }).clamp(min, max));
+                if let Some(v) = typed.filter(|v| *v != now) {
+                    self.set(id, if int { json!(v as i64) } else { json!(v) });
                 }
             }
             "bool" if !id.is_empty() => {
@@ -479,6 +511,6 @@ impl Fields<'_> {
     /// Field `id` was set to `value`: an event to send.
     fn set(&mut self, id: &str, value: Value) {
         self.values.insert(id.to_string(), value.clone());
-        *self.event = Some(json!({ "type": "change", "target": id, "value": value }));
+        self.events.push(json!({ "type": "change", "target": id, "value": value }));
     }
 }
