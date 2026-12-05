@@ -489,6 +489,30 @@ fn an_add_on_preview_keeps_an_edit_made_outside_the_dialog() {
 }
 
 #[test]
+fn an_add_on_preview_keeps_a_file_placed_outside_the_dialog() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-addon-place-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("placed.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&vectorcraft_doc::Document::new(80.0, 40.0))).unwrap();
+    let mut app = two_rects();
+    open_item(&mut app, "Arrange Tools", "Arrange in Grid…");
+    let id = dialog_id(&app);
+    set(&app, id, "layout", json!("row"));
+    set(&app, id, "preview", json!(true));
+    frame(&mut app);
+    assert_eq!(x0(&app, 1), 30.0, "previewed");
+    let undo = undo_len(&app);
+    app.run("file.place", json!({"path": path.to_string_lossy(), "at": [300, 300]})).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(undo_len(&app), undo + 1, "the placed file is a step of its own");
+    cancel(&app, id);
+    frame(&mut app);
+    assert!(!app.session.in_interaction());
+    assert_eq!(count(&app), 3, "Cancel keeps the placed file");
+    assert_eq!(x0(&app, 1), 100.0, "Cancel rolls the preview back");
+}
+
+#[test]
 fn an_add_on_preview_waits_for_its_opening_drawing() {
     let mut app = two_drawings();
     open_item(&mut app, "Arrange Tools", "Arrange in Grid…");
