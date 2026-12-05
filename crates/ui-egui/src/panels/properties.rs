@@ -304,6 +304,7 @@ pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
     add(super::symbols::changed_instances_selected(app), tl!("Reset"), "symbol.instance.reset");
     add(multi_color(app), tl!("Recolor"), "ui.recolorDialog");
     add(is_image, tl!("Crop Image"), "ui.cropImage");
+    add(is_image, tl!("Concept to Vector"), crate::panels::concept_vector::OPEN);
     add(is_image, tl!("Mask"), "object.maskImage");
     // Remove Background at once with its defaults.
     add(is_image, tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND);

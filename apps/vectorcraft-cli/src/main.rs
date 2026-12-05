@@ -196,8 +196,8 @@ USAGE:
 
 /// The usage text plus the formats `document.open` reads and `document.export` writes.
 fn usage() -> String {
-    use vectorcraft_engine::cmd::fileio::{OPEN_EXTS, export_extensions};
-    format!("{USAGE}\nReadable formats: .{}\nWritable formats: .{}\n", OPEN_EXTS.join(", ."), export_extensions().join(", ."))
+    use vectorcraft_engine::cmd::fileio::{export_extensions, open_exts};
+    format!("{USAGE}\nReadable formats: .{}\nWritable formats: .{}\n", open_exts().join(", ."), export_extensions().join(", ."))
 }
 
 /// Does a subcommand's `args` ask for the usage? `--help` or `-h` counts where an option goes, not as
