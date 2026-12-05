@@ -76,6 +76,27 @@ fn missing_link_markers_follow_files_relink_update_and_embed() {
     assert!(marked(&mut s).is_empty());
 }
 
+/// A caller confined to other folders sees a linked file outside them as missing, but its answer
+/// does not replace the markers drawn on the canvas.
+#[test]
+fn a_confined_marked_query_leaves_the_canvas_markers_alone() {
+    let dir = Folder::new("marker-confined");
+    let path = dir.file("art.png");
+    write(&path, &png(40, 40, RED));
+    let other = dir.0.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &path);
+    s.execute("view.showMissingLinks", &json!({"on": true})).unwrap();
+    assert!(marked(&mut s).is_empty());
+    let roots = crate::file_access::AutomationRoots::new(&[other.as_path()], &[]).unwrap();
+    assert_eq!(crate::file_access::confine(roots.as_ref(), || marked(&mut s)), vec![id.0], "the caller cannot read the file");
+    assert!(s.doc().unwrap().marked_missing_links().is_empty(), "the canvas keeps no marker for a file that is there");
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(marked(&mut s), vec![id.0]);
+    assert_eq!(s.doc().unwrap().marked_missing_links(), vec![id]);
+}
+
 #[test]
 fn missing_link_worker_refreshes_without_the_panel_and_ignores_old_art() {
     for mode in ["automatically", "askWhenModified", "manually"] {

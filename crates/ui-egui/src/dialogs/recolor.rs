@@ -2132,6 +2132,10 @@ impl StackDialog for RecolorDialog {
         self.id
     }
 
+    fn key(&self) -> Option<&str> {
+        Some(KIND)
+    }
+
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Fields>> {
         self.shown(ui)
     }
@@ -6373,5 +6377,22 @@ mod tests {
         rc.set(GROUP_STORAGE, json!(false)).unwrap();
         rc.settled();
         assert!(rc.by_label(tl!("Color Groups")).is_none(), "and hides with `groupStorage`");
+    }
+
+    /// `ui.recolorDialog` opens the dialog whose `key` its params text names, as `ui.inspect` lists it.
+    #[test]
+    fn params_text_names_the_dialog_key_ui_inspect_lists() {
+        const COMMAND: &str = "ui.recolorDialog";
+        let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
+        let mut app = app(120);
+        let red = square(&mut app, 10.0, "#ff0000");
+        app.run("select.set", json!({"ids": [red]})).unwrap();
+        let rc = opened(app, json!({}));
+        let app = rc.app();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let ui = crate::control::inspect(&app, &ctx);
+        let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+        assert_eq!(key, KIND);
+        assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
     }
 }
