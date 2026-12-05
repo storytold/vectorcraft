@@ -895,19 +895,20 @@ fn a_linked_pdf_page_outputs_as_vectors_after_the_document_reopens() {
     assert_eq!((full["images"][&key]["proxy"].clone(), full["images"][&key]["mime"].as_str()), (Value::Null, Some("application/pdf")));
 }
 
-/// Both ordinary open and linked placement keep the lower spot plate only where the top image overprints.
+/// A composite PDF exported after Open or linked Place keeps the lower spot where the top image overprints.
 #[test]
-fn opened_and_linked_pdf_spot_images_keep_the_expected_overlap_on_printed_plates() {
-    use vectorcraft_pdf::{PrintSettings, preview};
+fn opened_and_linked_pdf_spot_images_keep_the_expected_overlap_in_composite_export() {
+    use vectorcraft_pdf::{PrintOptions, preview, print};
     use vectorcraft_testkit::{pdf::spot_overprint_images, raster::render_region};
 
     let dir = Folder::new("spot-pdf-overprint");
     const DOT: (u32, u32) = (48, 48);
-    let settings = json!({
+    let settings = serde_json::from_value(json!({
         "media": "custom", "width": 96, "height": 96, "orientation": "portrait", "autoRotate": false,
         "placement": {"origin": "topLeft"}, "output": {"mode": "separations"}
-    });
-    let set: PrintSettings = serde_json::from_value(settings.clone()).unwrap();
+    }))
+    .unwrap();
+    let options = PrintOptions { settings, ..Default::default() };
 
     for overprint in [false, true] {
         let src = dir.file(if overprint { "overprint.pdf" } else { "knockout.pdf" });
@@ -917,27 +918,38 @@ fn opened_and_linked_pdf_spot_images_keep_the_expected_overlap_on_printed_plates
             let mut s = Session::new();
             if linked {
                 s.execute("file.new", &json!({"width": 96, "height": 96})).unwrap();
-                let result = s.execute("file.place", &json!({"path": src, "link": true, "rect": [0, 0, 96, 96]})).unwrap();
+                let result = s.execute("file.place", &json!({"path": src, "link": true, "crop": "media", "rect": [0, 0, 96, 96]})).unwrap();
                 assert_eq!(result["linked"], true, "{result}");
+                let object = placed(&s, NodeId(result["ids"][0].as_u64().unwrap()));
+                assert_eq!(object.bounds(), Rect::new(0.0, 0.0, 96.0, 96.0));
             } else {
                 open(&mut s, &src);
             }
 
-            // The print job expands the linked source before it creates its labelled separations.
-            let names: Vec<_> = {
-                let (doc, _) = crate::cmd::place::document::full_documents(&s.doc().unwrap().doc);
-                preview(&doc, &set).unwrap().sheets.into_iter().map(|sheet| sheet.ink.unwrap()).collect()
-            };
-            let printed = s.execute("file.print", &json!({"settings": settings})).unwrap();
-            assert_eq!(printed["pages"], json!(names.len()));
-            let output = decode(&printed);
+            let case = format!("linked={linked}, overprint={overprint}");
+            let exported =
+                s.execute("document.serialize", &json!({"format": "pdf", "preserveEditing": false, "advanced": {"overprint": "preserve"}})).unwrap();
+            assert_eq!(exported["warnings"], json!([]), "{case}: the complete drawing exports");
+            // Separate the exported page's drawn contents, as a print workflow receiving the PDF would.
+            let (doc, _) = crate::cmd::fileio::page_document(&decode(&exported), 0, &Default::default()).unwrap();
+            let mut images = Vec::new();
+            doc.walk(|n| {
+                if matches!(n.kind, NodeKind::Image(_))
+                    && let Some(Paint::Solid { swatch: Some(ink), .. }) = n.extras().colorize.as_deref()
+                {
+                    images.push((ink.clone(), n.colorize_overprints()));
+                }
+            });
+            assert_eq!(images, [(String::from("TestUnderbase"), true), (String::from("TestBlue"), overprint)], "{case}: exported spot draws");
+            let names: Vec<_> = preview(&doc, &options.settings).unwrap().sheets.into_iter().map(|sheet| sheet.ink.unwrap()).collect();
+            let output = print(&doc, &options).unwrap();
+            assert_eq!(output.pages, names.len());
             let ink_at = |ink: &str, x: u32, y: u32| {
                 let page = names.iter().position(|name| name == ink).expect("the printed ink has a page");
-                let (plate, _) = crate::cmd::fileio::page_document(&output, page, &Default::default()).unwrap();
+                let (plate, _) = crate::cmd::fileio::page_document(&output.bytes, page, &Default::default()).unwrap();
                 render_region(&plate, Rect::new(0.0, 0.0, 96.0, 96.0), 1.0).over_white(x, y)[0]
             };
 
-            let case = format!("linked={linked}, overprint={overprint}");
             assert!(ink_at("TestUnderbase", 30, 48) < 32, "{case}: underbase away from the overlap");
             let overlap = ink_at("TestUnderbase", DOT.0, DOT.1);
             assert!(if overprint { overlap < 32 } else { overlap > 223 }, "{case}: underbase overlap, got {overlap}");
