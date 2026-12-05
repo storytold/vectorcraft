@@ -122,6 +122,8 @@ pub(super) use colors::of_color as color_data;
 #[cfg(test)]
 pub(crate) use paths::POINT_LOOKS;
 #[cfg(test)]
+pub(crate) use paths::REMOVE_ALL_VISITS;
+#[cfg(test)]
 pub(crate) use paths::index_builds;
 
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};

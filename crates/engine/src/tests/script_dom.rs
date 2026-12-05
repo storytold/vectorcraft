@@ -4058,6 +4058,28 @@ const CAUGHT_PATHS_REMOVE_ALL: &str = "var p = app.activeDocument.pathItems, m =
                                        try { p.removeAll(); } catch (e) { m = e.message; }\
                                        vc.log(m); vc.log(p.length);";
 
+/// A group's `pathItems.removeAll()` walks the group, not the document: emptying a group of two
+/// paths beside 500 other paths looks at a handful of objects, and an empty group's looks at none.
+#[test]
+fn group_path_items_remove_all_walks_only_the_group() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    for i in 0..500 {
+        rect(&mut s, f64::from(i % 25) * 10.0, f64::from(i / 25) * 10.0, 5.0, 5.0);
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let start = crate::script::dom::REMOVE_ALL_VISITS.with(|n| n.get());
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.groupItems[0]; g.pathItems.removeAll(); g.pathItems.removeAll();\
+         vc.log(g.pathItems.length); vc.log(app.activeDocument.pathItems.length);",
+    );
+    let visits = crate::script::dom::REMOVE_ALL_VISITS.with(|n| n.get()) - start;
+    assert_eq!(out, vec![json!(0), json!(500)]);
+    assert!(visits <= 3, "{visits} objects walked to empty a group of two paths");
+}
+
 /// The document's `pathItems.removeAll()` refuses to delete the path that clips a group while the
 /// group keeps other art, and deletes nothing, as the scoped collections do.
 #[test]
