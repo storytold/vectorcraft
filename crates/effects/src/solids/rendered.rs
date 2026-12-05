@@ -35,9 +35,6 @@ pub(crate) fn reshapes_paths_only(effects: &[vectorcraft_doc::Effect]) -> bool {
     })
 }
 
-/// The message for Revolve on a group or on a fill or stroke, which draws its shaded faces.
-pub const OBJECTS_ONLY: &str = "Revolve renders on a single object only; showing the shaded faces instead";
-
 /// Why a visible 3D effect in rendered mode on `n` draws shaded faces instead of an image.
 /// Messages are English, to be translated when displayed. `None` when no rendered effect falls back.
 pub fn rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
