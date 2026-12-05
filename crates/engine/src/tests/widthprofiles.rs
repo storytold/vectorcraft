@@ -104,6 +104,54 @@ fn built_ins_cant_be_deleted_and_names_stay_unique() {
     assert_eq!(s.execute("stroke.widthProfile.delete", &json!({"name": "Mine"})).unwrap()["deleted"], "Mine");
 }
 
+/// Rename gives a saved profile a new name in its place in the list, applied by that name from then on. It refuses
+/// built-ins, missing, empty, taken and unchanged names, records no undo step, and leaves strokes' widths alone.
+#[test]
+fn rename_renames_a_saved_profile_in_place_and_refuses_bad_names() {
+    let (mut s, id) = session_with_line();
+    let rename = |s: &mut Session, p: Value| s.execute("stroke.widthProfile.rename", &p);
+    assert!(rename(&mut s, json!({"name": "lens", "to": "Mine"})).is_err(), "disabled with no saved profile");
+    set_profile(&mut s, id, custom());
+    s.execute("stroke.widthProfile.add", &json!({"name": "Alpha"})).unwrap();
+    set_profile(&mut s, id, WidthProfile { points: vec![(0.0, 1.0, 0.0), (1.0, 0.0, 1.0)] });
+    s.execute("stroke.widthProfile.add", &json!({"name": "Beta"})).unwrap();
+
+    for (p, says) in [
+        (json!({"name": "lens", "to": "Other"}), "built in"),
+        (json!({"name": "Taper Start", "to": "Other"}), "built in"),
+        (json!({"name": "UNIFORM", "to": "Other"}), "built in"),
+        (json!({"name": "Gamma", "to": "Other"}), "no saved profile"),
+        (json!({"name": "alpha", "to": "Other"}), "no saved profile"),
+        (json!({"name": "Alpha", "to": "   "}), "empty"),
+        (json!({"name": "Alpha", "to": "Wave"}), "already called"),
+        (json!({"name": "Alpha", "to": "taperend"}), "already called"),
+        (json!({"name": "Alpha", "to": " beta "}), "already called"),
+        (json!({"name": "Alpha", "to": "Alpha"}), "already has"),
+        (json!({"name": "Alpha"}), "missing `to`"),
+        (json!({"to": "Other"}), "missing `name`"),
+    ] {
+        let e = rename(&mut s, p.clone()).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+    }
+    assert_eq!(s.prefs.width_profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta"]);
+
+    let undo_depth = s.doc().unwrap().history.undo.len();
+    assert_eq!(rename(&mut s, json!({"name": "Alpha", "to": " Ribbon/Left "})).unwrap()["name"], "Ribbon/Left");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_depth, "the library is not part of the document");
+    // The profile keeps its place and its widths; a path character is only part of the name.
+    let list = s.execute("stroke.widthProfile.list", &json!({})).unwrap();
+    assert_eq!(ids(&list)[WidthProfile::PRESETS.len()..], ["Ribbon/Left", "Beta"]);
+    assert_eq!(s.prefs.width_profiles[0].profile, custom());
+    assert!(s.execute("stroke.set", &json!({"profile": "Alpha"})).is_err(), "the old name is gone");
+    s.execute("stroke.set", &json!({"profile": "Ribbon/Left"})).unwrap();
+    assert_eq!(profile(&s, id), Some(custom()));
+    assert_eq!(s.execute("stroke.widthProfile.list", &json!({})).unwrap()["current"], "Ribbon/Left");
+
+    // A change of case alone is a new name.
+    assert_eq!(rename(&mut s, json!({"name": "Beta", "to": "BETA"})).unwrap()["name"], "BETA");
+    assert_eq!(s.prefs.width_profiles[1].name, "BETA");
+}
+
 #[test]
 fn saved_profiles_round_trip_with_the_preferences() {
     let (mut s, id) = session_with_line();

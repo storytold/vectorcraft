@@ -73,6 +73,15 @@ pub fn specs() -> Vec<CommandSpec> {
             profile_delete
         ),
         cmd!(
+            "stroke.widthProfile.rename",
+            "Rename Profile",
+            [],
+            None,
+            "{name: a saved profile's name, to: its new name (trimmed; unique, not a built-in's, and not its current name; a change of case alone is allowed)} rename a saved profile in the Profile list (kept with the preferences, no undo step); built-in profiles can't be renamed, and strokes keep their widths → {name}",
+            has_saved_profiles,
+            profile_rename
+        ),
+        cmd!(
             "stroke.widthProfile.reset",
             "Reset Profiles",
             [],
@@ -788,6 +797,28 @@ fn profile_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let i = s.prefs.width_profiles.iter().position(|sp| sp.name == name).ok_or_else(|| bad(C, format!("no saved profile called {name}")))?;
     s.prefs.width_profiles.remove(i);
     Ok(json!({ "deleted": name }))
+}
+
+fn profile_rename(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "stroke.widthProfile.rename";
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?;
+    let to = str_param(p, "to").map(str::trim).ok_or_else(|| bad(C, "missing `to`"))?;
+    if WidthProfile::PRESETS.iter().any(|b| b.id.eq_ignore_ascii_case(name) || b.label.eq_ignore_ascii_case(name)) {
+        return Err(bad(C, format!("{name} is built in and can't be renamed")));
+    }
+    let i = s.prefs.width_profiles.iter().position(|sp| sp.name == name).ok_or_else(|| bad(C, format!("no saved profile called {name}")))?;
+    if to.is_empty() {
+        return Err(bad(C, "the name is empty"));
+    }
+    if to == name {
+        return Err(bad(C, format!("{name} already has that name")));
+    }
+    // A change of case alone keeps the profile's own name, which `profile_name_taken` counts as taken.
+    if !to.eq_ignore_ascii_case(name) && s.profile_name_taken(to) {
+        return Err(bad(C, format!("a profile is already called {to}")));
+    }
+    s.prefs.width_profiles[i].name = to.to_string();
+    Ok(json!({ "name": to }))
 }
 
 fn profile_reset(s: &mut Session, _: &Value) -> Result<Value> {
