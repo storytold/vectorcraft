@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use kurbo::{BezPath, PathEl, Point, Rect, Shape, Vec2};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Dash, LineCap, StrokeLayer, WidthProfile};
