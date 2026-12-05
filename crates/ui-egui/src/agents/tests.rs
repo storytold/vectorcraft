@@ -54,8 +54,10 @@ fn app_with_agents(base: &Path, switch: AgentSwitch) -> (VectorcraftApp, Arc<Mut
 }
 
 /// One request from an agent's client through the link's server, answered by the app's frames: the client
-/// thread hands its reply back over a channel, and the app runs a pass while it waits.
+/// thread hands its reply back over a channel, and the app runs passes until that reply arrives. The
+/// client's own call timeout ends a call the app never answers with an error, so the reply always comes.
 fn agent_request(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, method: &str, params: Value) -> Result<Value, String> {
+    use std::sync::mpsc::TryRecvError;
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let mut c = client.take().expect("a connected client");
     let sent = method.to_owned();
@@ -64,15 +66,18 @@ fn agent_request(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, m
         let r = c.call(&sent, params);
         let _ = done.send((c, r));
     });
-    for _ in 0..2000 {
+    loop {
         app.run_control(&ctx);
         app.poll_input(&ctx);
-        if let Ok((c, r)) = reply.recv_timeout(std::time::Duration::from_millis(5)) {
-            *client = Some(c);
-            return r;
+        match reply.try_recv() {
+            Ok((c, r)) => {
+                *client = Some(c);
+                return r;
+            }
+            Err(TryRecvError::Empty) => std::thread::yield_now(),
+            Err(TryRecvError::Disconnected) => panic!("the client thread for {method:?} stopped without a reply"),
         }
     }
-    panic!("the app did not answer {method:?}")
 }
 
 // With the launcher's switch naming VectorCraft, the window serves agents on loopback and publishes
