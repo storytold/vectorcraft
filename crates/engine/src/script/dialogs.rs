@@ -98,6 +98,10 @@ pub struct ScriptDialog {
     /// `showColorPicker`: the run's active document is in CMYK when the picker opens, so the app
     /// gives an RGB pick back as CMYK. False for the other dialogs.
     pub cmyk_document: bool,
+    /// `showColorPicker`: the RGB and CMYK profiles the run's active document is assigned (`None`:
+    /// none) when the picker opens, which the app converts the pick through. `(None, None)` for the
+    /// other dialogs.
+    pub profiles: (Option<String>, Option<String>),
 }
 
 /// The answer to a [`ScriptDialog`].
@@ -705,7 +709,10 @@ fn open(host: &Host, kind: DialogKind, args: &[Data]) -> Result<Data, HostError>
     if preset.len() > MAX_PROMPT_BYTES {
         return Err(HostError::Range(format!("{name}: the text the field starts with is longer than 16 KiB")));
     }
-    wait_or_answer(host, ScriptDialog { kind, message, title, error_icon, no_as_default, preset, color: None, cmyk_document: false })
+    wait_or_answer(
+        host,
+        ScriptDialog { kind, message, title, error_icon, no_as_default, preset, color: None, cmyk_document: false, profiles: (None, None) },
+    )
 }
 
 /// `app.showColorPicker(color)`: the Color Picker on `color`. It returns the color picked for OK,
@@ -713,7 +720,11 @@ fn open(host: &Host, kind: DialogKind, args: &[Data]) -> Result<Data, HostError>
 pub(super) fn show_color_picker(host: &Host, color: Color) -> Result<Data, HostError> {
     // During a slice the session holds the run's working copy, whose active document may be one
     // the script made; between slices the app sees the documents as they were before the run.
-    let cmyk_document = host.session.borrow().active().is_some_and(|s| s.doc.color_mode == crate::doc::ColorMode::Cmyk);
+    let (cmyk_document, profiles) = host
+        .session
+        .borrow()
+        .active()
+        .map_or((false, (None, None)), |s| (s.doc.color_mode == crate::doc::ColorMode::Cmyk, crate::cmd::colormgmt::doc_profiles(&s.doc)));
     let dialog = ScriptDialog {
         kind: DialogKind::ColorPicker,
         message: String::new(),
@@ -723,6 +734,7 @@ pub(super) fn show_color_picker(host: &Host, color: Color) -> Result<Data, HostE
         preset: String::new(),
         color: Some(color),
         cmyk_document,
+        profiles,
     };
     wait_or_answer(host, dialog)
 }
