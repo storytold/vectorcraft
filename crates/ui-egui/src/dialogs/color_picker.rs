@@ -328,23 +328,31 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 
 /// The Color Picker with `key` on `color`, with the eyedropper, the gamut warning, the document's
 /// swatches and libraries, and with `cmyk` (a CMYK document) the CMYK inks. `inks`: the profiles of the
-/// document the picker edits when that is not the front document; it shows the color, tests the gamut
-/// and fills the CMYK fields through them. `None`: the active profiles.
+/// document the picker edits when that is not the front document; it shows a CMYK color, tests the
+/// gamut and fills the CMYK fields through them. `None`: the active profiles.
 fn picker(app: &VectorcraftApp, key: &str, color: &Color, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
-    let active = cms::active();
     let mut dialog = ColorPickerDialog::new(key, tl!("Color Picker"), srgba_in(color, inks))
         .eyedropper(true)
         .add_to_swatches(false)
         .gamut(inks.map_or_else(|| gamut(app), |i| gamut_of(i.clone())))
         .working_rgb(WorkingRgb)
         .swatch_view(swatch_view(app));
-    if cmyk && let Some(converter) = working_cmyk(inks.unwrap_or(&active)) {
+    if let Some(cms) = picker_cmyk(cmyk, inks)
+        && let Some(converter) = working_cmyk(&cms)
+    {
         dialog = dialog.cmyk(&converter);
     }
     if matches!(color, Color::Cmyk { .. } | Color::Lab { .. }) {
         dialog = dialog.kept(model_values(color));
     }
     dialog
+}
+
+/// The color-management context whose CMYK profile the picker's CMYK fields convert through: `inks`
+/// whenever given, in an RGB document too, else the active profiles in a CMYK document (`cmyk`).
+/// `None`: the picker's built-in coated CMYK.
+fn picker_cmyk(cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> Option<Arc<cms::Cms>> {
+    inks.cloned().or_else(|| cmyk.then(cms::active))
 }
 
 /// Opens the Color Picker a running script's `app.showColorPicker` waits at, on `color`; `cmyk`:
@@ -377,10 +385,12 @@ fn script_inks(profiles: &(Option<String>, Option<String>)) -> Arc<cms::Cms> {
     cms::for_document(profiles.0.as_deref(), profiles.1.as_deref())
 }
 
-/// `color` as display sRGB through `inks` (`None`: the active profiles, as [`srgba`]).
+/// `color` as display sRGB: a CMYK color through the CMYK profile of `inks`, anything else as
+/// [`srgba`] shows it. An RGB color keeps the active RGB profile, which the picker's RGB fields
+/// ([`WorkingRgb`]) read its channel values in.
 fn srgba_in(color: &Color, inks: Option<&Arc<cms::Cms>>) -> Srgba {
     match (inks, color) {
-        (Some(inks), Color::Rgb { .. } | Color::Cmyk { .. }) => {
+        (Some(inks), Color::Cmyk { .. }) => {
             let [r, g, b] = inks.display_rgb(color);
             Srgba::rgb(r, g, b)
         }

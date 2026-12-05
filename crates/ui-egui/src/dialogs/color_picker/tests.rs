@@ -509,3 +509,22 @@ fn a_script_picker_shows_cmyk_in_the_scripts_document_profile() {
     let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
     assert_eq!(inks.settings().cmyk, cms::FOGRA52_CMYK, "the CMYK fields and gamut use the script document's profile");
 }
+
+#[test]
+fn a_script_picker_in_an_rgb_document_fills_cmyk_fields_in_the_scripts_profile() {
+    // An RGB document can carry its own CMYK profile; the picker's CMYK fields convert through it.
+    let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
+    let fields = picker_cmyk(false, Some(&inks)).map(|c| c.settings().cmyk.clone());
+    assert_eq!(fields.as_deref(), Some(cms::FOGRA52_CMYK), "the script document's CMYK profile, in an RGB document too");
+    assert!(picker_cmyk(false, None).is_none(), "the front RGB document keeps the built-in CMYK fields");
+}
+
+#[test]
+fn a_script_picker_opens_an_rgb_color_as_its_rgb_fields_read_it() {
+    // The RGB fields read channel values in the working RGB profile, so the opening swatch matches them.
+    let inks = script_inks(&(Some(cms::WIDE_GAMUT_RGB.to_string()), None));
+    let color = Color::rgb(0.5, 0.3, 0.2);
+    let [r, g, b] = inks.display_rgb(&color);
+    assert_ne!(Srgba::rgb(r, g, b), srgba(&color), "the two RGB profiles show the color differently");
+    assert_eq!(srgba_in(&color, Some(&inks)), srgba(&color), "the opening color and the RGB fields use one profile");
+}

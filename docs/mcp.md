@@ -4704,7 +4704,9 @@ the color's `typename` can differ from the picker's model and from the color giv
 picker convert from the RGB profile of the document the window shows (the working RGB profile when it shows none) to the RGB profile of the run's active
 document, and in a CMYK document they then separate through that document's CMYK profile. Hex, screen-sample and HSB
 picks, and typed values that Only Web Colors snaps, start in display sRGB and convert only through the active
-document's profiles. An answer taken from `answers`
+document's profiles. The picker's CMYK fields, its gamut warning and the swatch of a CMYK color it opens on use the
+CMYK profile of the run's active document, in an RGB document too; an RGB color opens as the document the window
+shows draws it, the profile its RGB fields read. An answer taken from `answers`
 keeps the color model it was given. The picker opens on the color as
 given, whatever Only Web Colors was left at in another picker. OK with both the color and its model unchanged, and Cancel, return a new object of the color the
 script gave. The picker shows no preview on the selection and has no Stop button: the status bar's Stop and quitting
