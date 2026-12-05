@@ -172,14 +172,21 @@ fn region_data(doc: &model::Document<'_>) -> HashMap<u64, Vec<u8>> {
             let data = r.tags.get(at + 1..).unwrap_or_default();
             let size = data.iter().find(|t| t.code == 94).and_then(|t| usize::try_from(t.i64()).ok());
             let mut bytes = Vec::new();
+            let mut whole = true;
             for t in data.iter().filter(|t| t.code == 310) {
-                hex_bytes(t.str_ref().unwrap_or_default(), &mut bytes);
-                if bytes.len() > super::acis::MAX_BYTES {
+                whole = hex_bytes(t.str_ref().unwrap_or_default().trim(), &mut bytes);
+                if !whole || bytes.len() > super::acis::MAX_BYTES {
                     break;
                 }
             }
-            if let Some(n) = size.filter(|n| *n <= bytes.len()) {
-                bytes.truncate(n);
+            if !whole {
+                continue;
+            }
+            // Fewer bytes than the record declares means the data was cut short or damaged.
+            match size {
+                Some(n) if n <= bytes.len() => bytes.truncate(n),
+                Some(_) => continue,
+                None => {}
             }
             out.insert(handle, bytes);
         }
@@ -187,14 +194,19 @@ fn region_data(doc: &model::Document<'_>) -> HashMap<u64, Vec<u8>> {
     out
 }
 
-/// Hex digits' bytes, two digits each, onto `out`.
-fn hex_bytes(hex: &str, out: &mut Vec<u8>) {
+/// Hex digits' bytes, two digits each, onto `out`. False when `hex` has a character that is not
+/// a hex digit or an odd number of digits.
+pub(super) fn hex_bytes(hex: &str, out: &mut Vec<u8>) -> bool {
     let digit = |c: u8| (c as char).to_digit(16).and_then(|d| u8::try_from(d).ok());
-    for pair in hex.as_bytes().as_chunks::<2>().0 {
-        if let (Some(hi), Some(lo)) = (digit(pair[0]), digit(pair[1])) {
-            out.push(hi << 4 | lo);
-        }
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return false;
     }
+    for pair in pairs {
+        let (Some(hi), Some(lo)) = (digit(pair[0]), digit(pair[1])) else { return false };
+        out.push(hi << 4 | lo);
+    }
+    true
 }
 
 pub(crate) fn point(p: model::Point) -> Point {
