@@ -312,7 +312,7 @@ fn commands(app: &VectorcraftApp, st: &DocState, event: LayersEvent<RowId>) -> V
         LayersEvent::Activate { row: LayerRowKey::Layer(RowId::Node(id)), on: ActivateOn::Row | ActivateOn::Thumbnail(_), .. } => {
             vec![("ui.layerOptions".into(), json!({"ids": [id.0]}))]
         }
-        LayersEvent::Delete(rows) => delete_command(&rows).into_iter().collect(),
+        LayersEvent::Delete(rows) => delete_command(&rows, isolated(st)).into_iter().collect(),
         LayersEvent::Menu { command, .. } => CommandRef::parse_key(&command).map(|c| (c.id, c.params)).into_iter().collect(),
         _ => vec![],
     }
@@ -501,14 +501,23 @@ fn art_drop(st: &DocState, payload: &DropPayload, target: NodeId, position: Laye
     Some(("layer.move".into(), json!({"ids": ids, "target": target.0, "place": place(position), "copy": copy})))
 }
 
-/// Delete or Backspace in the rows: the layer, group and object rows (`ui.layerDelete`, which asks
-/// first when a layer among them holds art), else the ruler guides.
-fn delete_command(rows: &[LayerRowKey<RowId>]) -> Option<(String, Value)> {
+/// Delete or Backspace in the rows: the layer, group and object rows and the blends of spine rows
+/// (`ui.layerDelete`, which asks first when a layer among them holds art), else the ruler guides.
+/// Spine rows with guide rows and no other row are the selected blends and guides, which go
+/// together as the trash deletes them (`edit.clear`), outside isolation mode: there guides are not
+/// deleted from the rows, so the blends alone go, and guide rows alone do nothing.
+fn delete_command(rows: &[LayerRowKey<RowId>], isolated: bool) -> Option<(String, Value)> {
     let row_of = |key: &LayerRowKey<RowId>| if let LayerRowKey::Layer(row) = key { Some(*row) } else { None };
-    let ids: Vec<u64> = rows.iter().filter_map(row_of).filter_map(|r| if let RowId::Node(id) = r { Some(id.0) } else { None }).collect();
+    let kinds = |f: fn(&RowId) -> bool| rows.iter().filter_map(row_of).any(|r| f(&r));
+    if !isolated && kinds(|r| matches!(r, RowId::Spine(_))) && kinds(|r| matches!(r, RowId::Guide(_))) && !kinds(|r| matches!(r, RowId::Node(_))) {
+        return Some(("edit.clear".into(), json!({})));
+    }
+    let node = |r: RowId| if let RowId::Node(id) | RowId::Spine(id) = r { Some(id.0) } else { None };
+    let ids: Vec<u64> = rows.iter().filter_map(row_of).filter_map(node).collect();
     if !ids.is_empty() {
         return Some(("ui.layerDelete".into(), json!({"ids": ids})));
     }
     let guides: Vec<usize> = rows.iter().filter_map(row_of).filter_map(|r| if let RowId::Guide(i) = r { Some(i) } else { None }).collect();
-    (!guides.is_empty()).then(|| ("guide.remove".into(), json!({"indexes": guides})))
+    // In isolation mode guides aren't deleted from the rows, as Delete Selection refuses them there.
+    (!isolated && !guides.is_empty()).then(|| ("guide.remove".into(), json!({"indexes": guides})))
 }
