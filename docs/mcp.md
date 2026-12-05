@@ -3434,7 +3434,8 @@ through `$`:
   chosen. The chosen artboard stays active when another is inserted before it, even if it was already the active
   one. `insert`, `remove` and `setActiveArtboardIndex` throw a `RangeError` for an index outside the list. Reading
   an index past the last artboard gives `undefined` from `artboards[i]` and throws `Not found` from
-  `artboards.index(i)`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
+  `artboards.index(i)`. `layers.index(n)` and `artboards.index(n)` on a collection whose document or layer is stale
+  throw its stale error for any number, a negative or fractional one included, before `Not found`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
   `Stale artboard`. `Layer.blendingMode`, `artworkKnockout` and `sliced` and `GroupItems.createFromFile` throw an
   error that says they are not available yet. `GroupItems.createFromFile` on a collection whose document, layer or
   group was deleted throws `Stale page item` or `Stale document` first.
