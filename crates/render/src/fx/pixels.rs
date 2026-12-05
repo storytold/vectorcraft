@@ -593,24 +593,26 @@ impl Renderer {
     }
 
     /// The inputs a raster of `n`'s content, which reads `reads`, is drawn with in frame `f`: the
-    /// color settings, the edge smoothing, the hidden objects, whether guides and template layers
-    /// are left out, the guide color and style, whether Layer Options show on screen, whether
-    /// dashed strokes draw as solid lines, the document's raster effects resolution (which a Rasterize or De-Interlace anywhere
-    /// in the content follows), the knockout `n` inherits and, while `n` holds the isolated group,
-    /// isolation mode; the pattern definitions, symbols and
+    /// color settings, the edge smoothing mode, the hidden objects, whether guides and template
+    /// layers are left out, the guide color and style, whether Layer Options show on screen,
+    /// whether dashed strokes draw as solid lines, the document's raster effects resolution (which
+    /// a Rasterize or De-Interlace anywhere in the content follows), the knockout `n` inherits and,
+    /// while `n` holds the isolated group, isolation mode; the pattern definitions, symbols and
     /// brush library it reads; for images and placed documents their pixels and files, the
-    /// layer's Dim Images and the options they are drawn with (with
-    /// [`crate::RenderOptions::kept_images_only`], also which pixels and undecodable notes the
-    /// image store holds); for type the fonts and the hyphenation exceptions, whether overprinting shows
-    /// ([`crate::proof::overprints`]) and Document Setup's substitution highlights; and the
-    /// plug-ins installed, with the names of the document's swatches and patterns and its pattern
-    /// definitions (a plug-in's painted pieces can name them), when an object in it has a plug-in
-    /// effect, and when it shows symbol or pattern art and an object in the document's symbol or
-    /// pattern art has one.
+    /// layer's Dim Images, the options they are drawn with, and (with
+    /// [`crate::RenderOptions::kept_images_only`]) which pixels and undecodable notes the image
+    /// store holds; for content that holds placed documents, shows symbol art or uses brushed
+    /// strokes, the global bitmap generation ([`crate::placed_document::generation`]) while
+    /// progressive previews are on (pattern tiles draw with them off); for type the fonts and the
+    /// hyphenation exceptions, whether overprinting shows ([`crate::proof::overprints`]) and
+    /// Document Setup's substitution highlights; and the plug-ins installed, with the names of
+    /// the document's swatches and patterns and its pattern definitions (a plug-in's painted
+    /// pieces can name them), when an object in it has a plug-in effect, and when it shows symbol
+    /// or pattern art and an object in the document's symbol or pattern art has one.
     pub(crate) fn raster_inputs(&mut self, f: &Frame, n: &Node, reads: Reads) -> Inputs {
         let doc = self.doc_inputs(f.doc);
         let mut h = DefaultHasher::new();
-        (doc.cms, f.opts.anti_alias.threshold(), self.knockout, f.doc.raster_effects_ppi.to_bits()).hash(&mut h);
+        (doc.cms, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits()).hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide
         // color and style, template layers, and sublayers drawn as their Layer Options show them.
         let o = f.opts;
@@ -638,6 +640,9 @@ impl Renderer {
             // With only kept pixels drawn, a raster is made again once the store holds more pixels
             // or notes an image as undecodable.
             o.kept_images_only.then(|| crate::images::store().added()).hash(&mut h);
+        }
+        if reads.placed_documents && o.progressive_placed {
+            crate::placed_document::generation().hash(&mut h);
         }
         if reads.brushes {
             self.brushes.library_key(f.doc, self.stamp).hash(&mut h);

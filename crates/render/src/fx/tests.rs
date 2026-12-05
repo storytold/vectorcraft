@@ -9,6 +9,59 @@ use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, f
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
 use crate::{RenderOptions, Rendered, Renderer};
 
+/// Placed documents, symbol art and brushed strokes follow progressive bitmap readiness.
+/// Plain images and paths painted only with patterns keep their rasters when a bitmap is ready.
+#[test]
+fn reads_follow_progressive_placed_documents_in_content_and_art() {
+    use super::Reads;
+    use vectorcraft_doc::{ImageObject, LinkInfo, NodeKind, PlacedDocument};
+
+    let mut d = Document::new(100.0, 100.0);
+    let placed = Node::new(
+        d.alloc_id(),
+        NodeKind::PlacedDocument(Box::new(PlacedDocument {
+            link: LinkInfo::new("/art/card.vectorcraft"),
+            key: "placed".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 20.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        })),
+    );
+    assert!(Reads::of(&placed).placed_documents, "a placed document reads progressive bitmap readiness");
+
+    let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    assert!(Reads::of(&symbol).placed_documents, "a symbol instance reads progressive bitmap readiness");
+
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Stamp".into());
+    let brushed = Node::path(d.alloc_id(), shapes::line((0.0, 0.0).into(), (20.0, 20.0).into()), appearance);
+    assert!(Reads::of(&brushed).placed_documents, "a brushed stroke reads progressive bitmap readiness");
+
+    let image = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "image".into(),
+            width: 20,
+            height: 20,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    assert!(!Reads::of(&image).placed_documents, "a plain image does not read progressive bitmap readiness");
+
+    let patterned = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+        Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+    );
+    assert!(!Reads::of(&patterned).placed_documents, "a pattern-only path does not read progressive bitmap readiness");
+}
+
 /// Rasterize and culling include the complete rendered image under lights from opposite sides.
 #[test]
 fn rendered_three_d_painted_bounds_hold_both_shadows() {
@@ -2050,6 +2103,43 @@ fn guide_style_and_layer_options_filter_the_whole_object_raster_again_after_a_pa
         let pixels = r.render(&d, 1280, 800, view(40.0), &changed).pixels;
         assert!(pixels == fresh, "{what} filters the content again");
     }
+}
+
+/// Art and Type edge smoothing share a coverage threshold, but Type snaps glyphs to the pixel
+/// grid: switching between them filters the whole-object raster of a group with type again after
+/// a pan by whole pixels.
+#[test]
+fn anti_aliasing_mode_filters_the_whole_object_text_raster_again_after_a_pan() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let mut d = Document::new(100.0, 100.0);
+    let white = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 20.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(270.013, 180.017), "Hm", style))));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(text)]);
+    group.appearance.effects = vec![Effect { id: "blur.radial".into(), params: json!({"amount": 1, "quality": "draft"}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let art = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias: crate::AntiAlias::Art, ..Default::default() };
+    let snapped = RenderOptions { anti_alias: crate::AntiAlias::Type, ..art.clone() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-280.0, -175.0));
+    with_fonts_unchanged(|| {
+        let unchanged = Renderer::new().render(&d, 1280, 800, view(40.0), &art).pixels;
+        let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &snapped).pixels;
+        assert!(fresh != unchanged, "Art and Type anti-aliasing draw different text pixels");
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view(0.0), &art);
+        let kept = r.pixel_fx.values().next().unwrap();
+        assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
+        let pixels = r.render(&d, 1280, 800, view(40.0), &snapped).pixels;
+        assert!(pixels == fresh, "changing anti-aliasing mode filters the text again after a whole-pixel pan");
+    });
 }
 
 /// A whole-object raster gives way to its view copy when the cache budget cannot hold both.

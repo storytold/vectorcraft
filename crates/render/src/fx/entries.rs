@@ -227,6 +227,10 @@ pub(crate) struct Reads {
     /// Images and placed documents: their pixels and files, and the options and the layer's Dim
     /// Images they are drawn with.
     pub(super) images: bool,
+    /// Placed documents, symbol art and brushed strokes: the global bitmap generation while
+    /// progressive previews are on. Symbol and brush art can hold placed documents. Pattern tiles
+    /// draw with progressive previews off.
+    pub(super) placed_documents: bool,
     /// Brushed strokes: the brush library.
     pub(super) brushes: bool,
     /// Type: the fonts, whether overprinting shows ([`crate::proof::overprints`]) and the
@@ -243,13 +247,24 @@ impl Reads {
         Self::of_all(std::iter::once(n))
     }
 
-    /// What the content of `nodes` reads together. A pattern's art can hold anything, as a
-    /// symbol's can, so content painted with a pattern reads everything else too (#1723).
+    /// What the content of `nodes` reads together. Pattern and symbol art can hold anything, so
+    /// content showing either reads the other document resources too (#1723). Progressive bitmap
+    /// readiness follows content that holds placed documents, shows symbol art or uses brushed
+    /// strokes. Pattern tiles draw with progressive previews off.
     pub(crate) fn of_all<'a>(nodes: impl Iterator<Item = &'a Node>) -> Self {
         let mut reads = Self::default();
         nodes.for_each(|n| reads.add(n));
+        reads.placed_documents |= reads.symbols || reads.brushes;
         if reads.symbols || reads.patterns {
-            return Self { patterns: true, symbols: true, images: true, brushes: true, text: true, plugins: reads.plugins };
+            return Self {
+                patterns: true,
+                symbols: true,
+                images: true,
+                placed_documents: reads.placed_documents,
+                brushes: true,
+                text: true,
+                plugins: reads.plugins,
+            };
         }
         reads
     }
@@ -280,7 +295,11 @@ impl Reads {
             }
             match &c.kind {
                 NodeKind::SymbolInstance { .. } => self.symbols = true,
-                NodeKind::Image(_) | NodeKind::PlacedDocument(_) => self.images = true,
+                NodeKind::Image(_) => self.images = true,
+                NodeKind::PlacedDocument(_) => {
+                    self.images = true;
+                    self.placed_documents = true;
+                }
                 NodeKind::Text(t) => {
                     self.text = true;
                     self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
