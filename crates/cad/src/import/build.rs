@@ -25,7 +25,7 @@ const PT_PER_MM: f64 = 72.0 / 25.4;
 /// The stroke weight of lineweight 0 (CAD apps draw it one device pixel wide), in points.
 const THINNEST: f64 = 0.25;
 /// The most objects an import makes.
-const MAX_NODES: usize = 2_000_000;
+const MAX_NODES: usize = if cfg!(test) { 100_000 } else { 2_000_000 };
 /// The most block work an import does, whatever it produces: one per insert copy drawn, and one
 /// per item of the block looked at for it (art on hidden layers too).
 const MAX_VISITS: usize = if cfg!(test) { 1_000_000 } else { 20_000_000 };
@@ -833,10 +833,6 @@ impl<'d, 'a> Build<'d, 'a> {
         for cell in &ins.cells {
             let node = match &symbol {
                 Some(name) => {
-                    if self.nodes >= MAX_NODES {
-                        self.warn(TOO_MANY);
-                        break;
-                    }
                     let xf = map * *cell * self.symbol_map.inverse();
                     // Its image clips where this instance places them: inside another symbol, their
                     // box joins that symbol's; else, when it may leave the canvas, this placement
@@ -848,32 +844,43 @@ impl<'d, 'a> Build<'d, 'a> {
                     // An empty symbol is drawn again (or its taken art put back) unless this placement
                     // draws the art anyway; the art drawn again may reach further.
                     if self.empty.contains(name) && (self.in_symbol > 0 || !leaves(reach)) {
-                        let back = taken.take().is_some_and(|art| self.restore(name, art));
-                        if !back && self.symbol(&ins.block, &child, depth, true).is_none() {
-                            continue;
-                        }
                         if self.nodes >= MAX_NODES {
                             self.warn(TOO_MANY);
                             break;
                         }
+                        let back = taken.take().is_some_and(|art| self.restore(name, art));
+                        if !back && self.symbol(&ins.block, &child, depth, true).is_none() {
+                            continue;
+                        }
                         reach = reach_of(self);
                     }
-                    if let Some(b) = reach
-                        && self.in_symbol > 0
-                    {
-                        self.clip_reach = Some(self.clip_reach.map_or(b, |r| r.union(b)));
-                    } else if leaves(reach) {
+                    // Joins the enclosing symbol's box once the instance is kept.
+                    let inside = reach.filter(|_| self.in_symbol > 0);
+                    if inside.is_none() && leaves(reach) {
                         // This placement draws the art instead of the symbol. The art of a symbol
                         // no instance places yet is taken out, so that it isn't kept and charged
                         // as well; an instance in a later cell puts it back.
                         if taken.is_none() {
                             taken = self.take_unused(name);
                         }
+                        if self.nodes >= MAX_NODES {
+                            self.warn(TOO_MANY);
+                            break;
+                        }
                         parts.extend(self.art(&ins.block, map * *cell * unbase, &child, depth));
                         continue;
                     }
+                    // Checked here, after the art drawn in its place: that art gets back the
+                    // share of an unused symbol.
+                    if self.nodes >= MAX_NODES {
+                        self.warn(TOO_MANY);
+                        break;
+                    }
                     if !self.charge_text(name.len()) {
                         break;
+                    }
+                    if let Some(b) = inside {
+                        self.clip_reach = Some(self.clip_reach.map_or(b, |r| r.union(b)));
                     }
                     *self.uses.entry(name.clone()).or_default() += 1;
                     self.nodes += 1;

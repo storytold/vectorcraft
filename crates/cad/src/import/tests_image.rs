@@ -477,6 +477,83 @@ fn clip_paths_count_against_the_path_point_limit() {
     assert!(r.warnings.iter().any(|w| w.contains("path points")), "{:?}", r.warnings);
 }
 
+#[test]
+fn an_insert_drawn_as_art_gets_back_its_unused_symbol_s_objects_at_the_object_limit() {
+    // Block B holds a line and an image whose clip reaches out of range where B's insert places
+    // it: 4 objects as a symbol. 99,996 lines before it leave exactly room for that symbol under
+    // the tests' limit of 100,000 objects, so its insert draws B's art in the room the unused
+    // symbol gives back.
+    let mut blocks = vec![(0, "BLOCK"), (2, "*U1"), (70, "1"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+    blocks.extend([(0, "ENDBLK"), (0, "BLOCK"), (2, "B"), (70, "0"), (10, "0"), (20, "0")]);
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "50"), (11, "5"), (21, "50")]);
+    let reaching = [(280, "1"), (71, "2"), (91, "3"), (14, "-0.5"), (24, "-0.5"), (14, "2000010"), (24, "-0.5"), (14, "-0.5"), (24, "9.5")];
+    blocks.extend(image("1F", Some(("30", "10")), &reaching));
+    blocks.push((0, "ENDBLK"));
+    // An insert makes at most 10,000 copies: nine of 100 × 100 and one of 84 × 119.
+    let mut entities = vec![];
+    for (cols, rows) in std::iter::repeat_n(("100", "100"), 9).chain([("84", "119")]) {
+        entities.extend([(0, "INSERT"), (2, "*U1"), (10, "0"), (20, "0"), (70, cols), (71, rows), (44, "1"), (45, "1")]);
+    }
+    entities.extend([(0, "INSERT"), (8, "Photos"), (2, "B"), (10, "0"), (20, "0")]);
+    let r = import(&with_blocks(&blocks, &entities, &def("1F", "scan.png")), &points()).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("clip boundaries reach out of range")), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("objects: the rest")), "{:?}", r.warnings);
+    let lines = nodes(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })).count();
+    assert_eq!(lines, 99_997, "the lines and B's line");
+    assert!(r.document.symbols.is_empty());
+}
+
+#[test]
+fn copies_drawn_as_art_past_the_object_limit_stop_without_looking_at_the_block() {
+    // Block B: 200 lines and an image whose clip reaches out of range unless its copy sits left of
+    // the origin. 99,796 lines, B's symbol and the first copy's instance fill the tests' limit of
+    // 100,000 objects; the next 9,999 copies would each look at B's 201 items, past the tests'
+    // block-work limit of 1,000,000.
+    let mut blocks = vec![(0, "BLOCK"), (2, "*U1"), (70, "1"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+    blocks.extend([(0, "ENDBLK"), (0, "BLOCK"), (2, "B"), (70, "0"), (10, "0"), (20, "0")]);
+    for _ in 0..200 {
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "50"), (11, "5"), (21, "50")]);
+    }
+    let reaching = [(280, "1"), (71, "2"), (91, "3"), (14, "-0.5"), (24, "-0.5"), (14, "2000010"), (24, "-0.5"), (14, "-0.5"), (24, "9.5")];
+    blocks.extend(image("1F", Some(("30", "10")), &reaching));
+    blocks.push((0, "ENDBLK"));
+    let mut entities = vec![];
+    for (cols, rows) in std::iter::repeat_n(("100", "100"), 9).chain([("79", "124")]) {
+        entities.extend([(0, "INSERT"), (2, "*U1"), (10, "0"), (20, "0"), (70, cols), (71, rows), (44, "1"), (45, "1")]);
+    }
+    entities.extend([(0, "INSERT"), (8, "Photos"), (2, "B"), (10, "-35"), (20, "0"), (70, "10000"), (44, "10")]);
+    let r = import(&with_blocks(&blocks, &entities, &def("1F", "scan.png")), &points()).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("objects: the rest")), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
+#[test]
+fn copies_of_a_symbol_taken_out_at_the_object_limit_are_not_drawn_again() {
+    // Block B: an image whose clip reaches out of range only for the first copy, and 200 lines.
+    // 99,800 lines and the first copy, drawn as art in the room its unused symbol gives back,
+    // fill the tests' limit of 100,000 objects; each of the next 9,999 copies would draw the
+    // symbol again from B's 201 items, past the tests' block-work limit of 1,000,000.
+    let mut blocks = vec![(0, "BLOCK"), (2, "*U1"), (70, "1"), (10, "0"), (20, "0")];
+    blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+    blocks.extend([(0, "ENDBLK"), (0, "BLOCK"), (2, "B"), (70, "0"), (10, "0"), (20, "0")]);
+    let reaching = [(280, "1"), (71, "2"), (91, "3"), (14, "-0.5"), (24, "-0.5"), (14, "2000010"), (24, "-0.5"), (14, "-0.5"), (24, "9.5")];
+    blocks.extend(image("1F", Some(("30", "10")), &reaching));
+    for _ in 0..200 {
+        blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "50"), (11, "5"), (21, "50")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    let mut entities = vec![];
+    for (cols, rows) in std::iter::repeat_n(("100", "100"), 9).chain([("98", "100")]) {
+        entities.extend([(0, "INSERT"), (2, "*U1"), (10, "0"), (20, "0"), (70, cols), (71, rows), (44, "1"), (45, "1")]);
+    }
+    entities.extend([(0, "INSERT"), (8, "Photos"), (2, "B"), (10, "-25"), (20, "0"), (70, "10000"), (44, "-10")]);
+    let r = import(&with_blocks(&blocks, &entities, &def("1F", "scan.png")), &points()).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("objects: the rest")), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
 /// A document with a 4 × 2 pixel image, 5 pt pixels, its top-left corner at (10, 20).
 fn image_doc() -> Document {
     let png = craft_image_codecs::encode(
