@@ -32,6 +32,8 @@ struct Entry {
 #[derive(Default)]
 pub struct PlaceTool {
     entries: Vec<Entry>,
+    /// How many files the last load held, before any was placed or discarded.
+    total: usize,
     current: usize,
     /// The tool to return to when the last file is placed or discarded.
     prev: Option<String>,
@@ -67,6 +69,7 @@ impl PlaceTool {
         }
         if self.entries.is_empty() {
             self.current = 0;
+            self.total = 0;
             return vec![Action::SwitchTool(self.prev.clone().unwrap_or_else(|| "selection".into()))];
         }
         self.current %= self.entries.len();
@@ -153,11 +156,13 @@ impl Tool for PlaceTool {
         Cursor::Crosshair
     }
 
-    /// `{count, current, sourceIndex, name, width, height, names}`: what the cursor holds (no file data).
+    /// `{count, total, current, sourceIndex, name, width, height, names}`: what the cursor holds (no file data);
+    /// `total` is how many files the load held.
     fn options(&self) -> Value {
         let e = self.entry();
         json!({
             "count": self.entries.len(),
+            "total": self.total,
             "current": self.current,
             "sourceIndex": e.map(|e| e.source_index),
             "name": e.map(|e| &e.name),
@@ -187,6 +192,7 @@ impl Tool for PlaceTool {
                         })
                     })
                     .collect();
+                self.total = entries.len();
                 self.entries = entries;
                 self.current = 0;
                 self.drag = None;
@@ -233,6 +239,7 @@ impl Tool for PlaceTool {
     /// Switching tools discards what the cursor holds.
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.entries.clear();
+        self.total = 0;
         self.drag = None;
         vec![]
     }
@@ -397,6 +404,30 @@ mod tests {
         assert_eq!(t.options()["names"], json!(["f1.png", "f2.png"]));
         t.key(&c, ToolKey::Escape, Mods::default());
         assert_eq!(t.key(&c, ToolKey::Escape, Mods::default()), vec![Action::SwitchTool("pen".into())]);
+    }
+
+    #[test]
+    fn the_total_is_the_size_of_the_load_until_the_cursor_empties() {
+        let (d, _) = doc_with_rect();
+        let (s, p) = (Default::default(), paint());
+        let c = cx(&d, &s, &p);
+        let counts = |t: &PlaceTool| (t.options()["count"].clone(), t.options()["total"].clone());
+        let mut t = loaded(3);
+        assert_eq!(counts(&t), (json!(3), json!(3)));
+        t.pointer(&c, &ev(PointerKind::Down, 0.0, 0.0));
+        t.pointer(&c, &ev(PointerKind::Up, 0.0, 0.0));
+        assert_eq!(counts(&t), (json!(2), json!(3)), "a placed file leaves the total");
+        t.key(&c, ToolKey::Escape, Mods::default());
+        assert_eq!(counts(&t), (json!(1), json!(3)), "a discarded file leaves the total");
+        // A new load replaces the total, and an empty cursor has none.
+        let mut t = loaded(3);
+        t.set_option("queue", &json!({"entries": [{"params": {"path": "g.png"}, "name": "g.png", "width": 4.0, "height": 2.0}]}));
+        assert_eq!(counts(&t), (json!(1), json!(1)));
+        t.key(&c, ToolKey::Escape, Mods::default());
+        assert_eq!(counts(&t), (json!(0), json!(0)));
+        let mut t = loaded(2);
+        t.deactivate(&c);
+        assert_eq!(counts(&t), (json!(0), json!(0)));
     }
 
     #[test]

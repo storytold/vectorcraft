@@ -5435,6 +5435,27 @@ fn the_task_bar_removes_a_selected_images_background() {
     assert_eq!((px.get_pixel(0, 0).0[3], px.get_pixel(10, 10).0[3]), (0, 255), "the white background is cleared, the red dot kept");
 }
 
+/// For one selected image the Contextual Task Bar offers Concept to Vector, which opens its panel;
+/// a rectangle gets no such item.
+#[test]
+fn the_task_bar_opens_concept_to_vector_for_a_selected_image() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let raw = (0..20 * 20).flat_map(|i| if i % 20 < 10 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+    let img = craft_image_codecs::Image::from_raw(20, 20, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let data = vectorcraft_format::base64_encode(&png);
+    app.run("file.place", json!({"name": "half.png", "dataBase64": data, "link": false, "at": [200, 150]})).unwrap();
+    app.select_tool("selection");
+    let actions = task_bar_actions(&mut app);
+    assert!(actions.contains(&"Concept to Vector"), "{actions:?}");
+    click(&mut app, "Concept to Vector");
+    assert!(crate::panel_docking::showing(&app.ui, crate::panels::concept_vector::ID), "{}", app.ui.status);
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    let actions = task_bar_actions(&mut app);
+    assert!(!actions.is_empty() && !actions.contains(&"Concept to Vector"), "{actions:?}");
+}
+
 /// A selected group's Contextual Task Bar offers Ungroup and Isolate. While an opacity mask is
 /// edited, when Enter Isolation Mode is off, a group in the mask art gets Ungroup without Isolate.
 #[test]
@@ -7037,6 +7058,33 @@ fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
         app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
     }
     assert!(asks() > before, "once the view is still, the tool gives the cursor again");
+}
+
+/// Artboards made with no spacing touch, and the canvas paints every artboard's drop shadow before any artboard's
+/// paper, so the lower artboard's shadow does not darken the upper one along the shared edge.
+#[test]
+fn touching_artboards_cast_no_shadow_on_each_other() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200, "artboards": 2, "artboardLayout": {"layout": "column", "spacing": 0}})).unwrap();
+    let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|ab| ab.rect).collect();
+    assert_eq!(boards[0].y1, boards[1].y0, "the artboards touch");
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    let _ = shapes(&mut app, &ctx);
+    let view = app.view_mut().unwrap();
+    (view.zoom, view.center) = (1.0, Point::new(100.0, 200.0));
+    let all = shapes(&mut app, &ctx);
+    let papers: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s, Shape::Mesh(m) if m.texture_id == egui::TextureId::default() && m.vertices.first().is_some_and(|v| v.color == Color32::WHITE)))
+        .map(|(at, _)| at)
+        .collect();
+    let shadows: Vec<usize> = all.iter().enumerate().filter(|(_, s)| matches!(s, Shape::Rect(r) if r.blur_width > 0.0)).map(|(at, _)| at).collect();
+    assert_eq!((papers.len(), shadows.len()), (2, 2), "each artboard paints its paper and casts a shadow");
+    assert!(shadows.iter().all(|s| papers.iter().all(|p| s < p)), "every shadow lies under both papers: shadows {shadows:?}, papers {papers:?}");
 }
 
 #[test]

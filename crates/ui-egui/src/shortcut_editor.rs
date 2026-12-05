@@ -534,6 +534,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.colorGuideOptions", "Window › Color Guide"),
     ("ui.colorPicker", "Color"),
     ("ui.colorRgbPercent", "Window › Color"),
+    ("ui.conceptVector.", "Window › Concept to Vector"),
     ("ui.corners", "Window › Transform"),
     ("ui.dialogReset", "Dialogs"),
     ("ui.dxfOptionsDialog", "File"),
@@ -1703,29 +1704,49 @@ fn export_text(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     let shown = format.unwrap_or(TextFormat::Text);
     if !crate::io::is_web(app) {
-        let offered: Vec<TextFormat> = format.map_or_else(|| TextFormat::ALL.to_vec(), |f| vec![f]);
-        let request = offered.iter().fold(PickRequest::save(SHORTCUT_SETS).file_name(shown.file_name()), |r, f| f.filter(r));
-        let (km, set) = (keymap.clone(), name.clone());
-        let asked = file_asks::ask(app, request, Owner::Free, move |app, picked| {
-            let Picked::Saved { path, file_type } = picked else { return Err("cancelled".into()) };
-            let answer = path.to_string_lossy().into_owned();
-            let typed = file_type.and_then(|i| offered.get(i)).copied();
-            let picked = format.unwrap_or_else(|| TextFormat::picked(&answer, typed.map(TextFormat::extension)));
-            // The format that `format` names, or that the dialog reports as the type picked, gives
-            // the name its extension. A file already at a path changed that way, which the dialog
-            // did not check, is replaced only after asking.
-            let path = if format.is_some() || typed.is_some() { TextFormat::with_extension(&answer, picked) } else { answer.clone() };
-            if path != answer && std::path::Path::new(&path).exists() {
-                let to = path.clone();
-                return Ok(file_asks::ask_replace(app, &path, &answer, move |app| write_text_file(app, &km, &set, picked, page, Some(to))));
-            }
-            write_text_file(app, &km, &set, picked, page, Some(path))
-        });
+        let asked = ask_text_file(app, format, (shown.file_name(), None), keymap.clone(), name.clone(), page);
         if !asked.is_null() {
             return Ok(asked);
         }
     }
     write_text_file(app, &keymap, &name, shown, page, None)
+}
+
+/// Export Text's save panel, suggesting `file` in `folder` (the last folder used when `None`) and
+/// offering the file type `format` names, or every one. The answer is written as [`export_text`]
+/// says; an answer in the document portal that would be written under another name opens the panel
+/// again with that name in the answer's folder, for the picked format.
+fn ask_text_file(
+    app: &mut VectorcraftApp,
+    format: Option<TextFormat>,
+    (file, folder): (String, Option<std::path::PathBuf>),
+    km: Keymap,
+    set: String,
+    page: PageSize,
+) -> Value {
+    let offered: Vec<TextFormat> = format.map_or_else(|| TextFormat::ALL.to_vec(), |f| vec![f]);
+    let mut request = offered.iter().fold(PickRequest::save(SHORTCUT_SETS).file_name(file), |r, f| f.filter(r));
+    if let Some(folder) = folder {
+        request = request.directory(folder);
+    }
+    file_asks::ask(app, request, Owner::Free, move |app, picked| {
+        let Picked::Saved { path, file_type } = picked else { return Err("cancelled".into()) };
+        let answer = path.to_string_lossy().into_owned();
+        let typed = file_type.and_then(|i| offered.get(i)).copied();
+        let picked = format.unwrap_or_else(|| TextFormat::picked(&answer, typed.map(TextFormat::extension)));
+        // The format that `format` names, or that the dialog reports as the type picked, gives
+        // the name its extension. A file already at a path changed that way, which the dialog
+        // did not check, is replaced only after asking.
+        let path = if format.is_some() || typed.is_some() { TextFormat::with_extension(&answer, picked) } else { answer.clone() };
+        if let Some(again) = crate::io::save::portal_ask_again(app, &answer, &path) {
+            return Ok(ask_text_file(app, Some(picked), again, km, set, page));
+        }
+        if path != answer && std::path::Path::new(&path).exists() {
+            let to = path.clone();
+            return Ok(file_asks::ask_replace(app, &path, &answer, move |app| write_text_file(app, &km, &set, picked, page, Some(to))));
+        }
+        write_text_file(app, &km, &set, picked, page, Some(path))
+    })
 }
 
 /// Writes Export Text's file to `path`; with none, downloads it, or returns it.
@@ -3061,6 +3082,7 @@ mod tests {
         assert_eq!(group("ui.recolorDialog").as_deref(), Some("Edit › Edit Colors"));
         assert_eq!(group("ui.rename").as_deref(), Some("Window › Layers"));
         assert_eq!(group("ui.justification").as_deref(), Some("Window › Paragraph"));
+        assert_eq!(group("ui.conceptVector.cancel").as_deref(), Some("Window › Concept to Vector"));
         assert_eq!(group("addon.pathtools.cornerRemove").as_deref(), Some("Object › Plug-ins › Path Precision Tools"));
     }
 }
