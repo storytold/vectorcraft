@@ -3414,7 +3414,8 @@ through `$`:
   without art releases its mask in the same undo step. `groupItems.add()` makes an empty group on top of the
   layer's or group's contents, or of the current layer's for the document's collection, and `compoundPathItems.add()`
   makes an empty compound path in the same place
-  (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItems/). A path that `move` or `duplicate` puts into a
+  (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItems/). In a Shaper group, `groupItems.add()`,
+  `compoundPathItems.add()` and `clipped = true` throw and change nothing. A path that `move` or `duplicate` puts into a
   compound path becomes one of its paths and gives up its own paint, as Make Compound Path leaves its paths. The
   compound path becomes pixel-aligned when the path was, or when the compound path it leaves was. A path moved
   into an already pixel-aligned compound path is snapped to the pixel grid. An empty
@@ -3445,6 +3446,8 @@ through `$`:
   since the source image stays at the bottom, and index 1 puts it directly above the source image), as one undo step
   named Group, and
   gives `{id}`. With `compound: true` it adds an empty compound path instead, as one undo step named Compound Path.
+  A Shaper group is refused as `parent` and changes nothing, since its contents are made from the source art it holds
+  at the bottom.
   An omitted key takes its default (`parent`: the current layer; `index`: on top; `compound`: false).
   Explicit `null` is refused for `parent`, `index` and `compound`.
   The selection stays as it is. `node.move` also puts a path into a shown, unlocked compound path (its layer and
@@ -3705,11 +3708,14 @@ through `$`:
   `viewVector` does not trace again: it runs `imageTrace.setView`. The `PluginItem`, `TracingObject`
   and `TracingOptions` follow the new object, and a run traces again at most 10,000 times. Tracing again throws
   `Cannot retrace a tracing containing added artwork`, with nothing changed, when the tracing holds an object its trace
-  did not make, whether this run, an earlier run or a command added it, and `releaseTracing()` throws
+  did not make, whether this run, an earlier run or a command added it (any opacity mask on the tracing or on an object
+  the trace made counts, whether or not the trace made its art; the source image's own mask does not, since both keep
+  the image whole), and `releaseTracing()` throws
   `Cannot release a tracing containing added artwork` in the same case. When no object was added, both throw
   `Cannot edit page item <id>`, with nothing changed, when an object the trace made is locked. `imageTrace.make` records the objects it made in
   the tracing's `trace` settings as `made`, ranges of ids `[[first, last], ...]`, and a copy of the tracing records
-  their copies. A tracing saved without `made` is checked only for objects added in the same run. `threshold` takes a whole
+  their copies. A tracing saved without `made` is checked only for objects added in the same run, but an opacity
+  mask counts with or without `made`, even one it held before the run. `threshold` takes a whole
   number from 0 to 255, `maxColors` from 2 to 256 and `minArea` (the Noise setting, in pixels) from 0 to the largest
   image the tracer reads; `fills` and `strokes` cannot both be `false`; `palette` is `""` (automatic), `"Limited"`,
   `"Full Tone"` or `"Document Library"`; `viewRaster` and `viewVector` take only the pairs that match an Image Trace
@@ -5402,7 +5408,8 @@ paints behind the clipped art and its stroke over it, not clipped, on screen and
 `layer.clippingMask.toggle {id?}` is the Layers panel's clipping mask button: the top object of the layer `id` (default:
 the one highlighted layer or group row, else the one selected group, else the current layer) becomes its clipping path (unpainted, moved to the bottom of the layer,
 so art added later is clipped too); called again it releases the mask. It returns `{clip}`, and the Layers panel
-underlines clipping-path names.
+underlines clipping-path names. Making a mask in a Shaper group is refused and changes nothing, since the group's
+source art stays at its bottom.
 
 ## Object selection
 
@@ -11953,6 +11960,9 @@ When placed editable art names a font family it does not define as a composite f
 composite font of that name, the placed type gets a free name such as "Name 2" so it keeps the font it was laid out in.
 A placed live dimension's label options take the same new name, so a redrawn label keeps that font; a document
 composite font with the same name and the same definition is reused, and the dimension keeps its own spelling of it.
+A composite font of the placed file that is named like an installed font, or whose own name or part values are out of
+range, does not come in: the file's type was laid out without it, and keeps that font. Two definitions of one name
+that both come in still refuse the placement.
 A DCS file (Desktop Color Separation, version 1.0 or 2.0: an EPS file whose header names one EPS program per printing
 plate, <http://www.telegraphics.net/doc/DCS.txt>) is placed only from its `path` with link, as one linked image
 ([Import DCS files](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-other-file-types/import-dcs-files.html)).
@@ -12847,7 +12857,11 @@ from the bottom-left corner of the first artboard (or `artboard`), in drawing un
 width profiles, arrowheads, dashes offset into their pattern) as filled outlines; `"editability"` keeps type as text
 and every stroke a line. `alterPaths` writes as filled outlines those strokes (with `"editability"` too), strokes
 wider than the widest lineweight (2.11 mm), and every stroke in R13 and R14, which have no lineweights; it keeps other
-strokes as lines. `outlineText` outlines type, `selectedOnly` writes only the
+strokes as lines. `outlineText` outlines type. `groupBlocks: true` (Always Export Group as Block Reference; default
+`false`, and `dxfPreset` does not set it) writes each group as a block definition holding its contents, placed by one
+INSERT on its layer at the origin, unscaled; a group inside it becomes a block placed inside that block, and a group
+that writes nothing writes no block. Block names come from the group names (`Group` for an unnamed one), made unique
+with `_2`, `_3`…. `selectedOnly` writes only the
 selected objects in their layers (every export takes it), and `useArtboards: true` writes one drawing per chosen
 artboard holding the art over it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
 software that the call does not give: version `2000` (the oldest version that has both lightweight polylines and lineweights), `unit:
@@ -17924,6 +17938,30 @@ opacity of the groups they were in. From the selection, locked and hidden groups
 apart the locked and hidden groups the ids name and the groups inside the groups and layers they name (a named layer
 stays a layer), but not groups on a locked artboard; an object of a hidden group becomes hidden, and an object of a
 locked group becomes locked. Locked and hidden objects stay locked or hidden and are left out of the selection.
+
+`addon.cleanup.releaseAll {scope?, ids?, groups?, clipGroups?, compoundPaths?}` (Object › Plug-ins › Artwork Cleanup ›
+Release All Containers…) takes apart every container at every level of nesting as one undo step, so that only the
+objects they held are left. `scope` is `"selection"` or `"document"`; by default it is the selection, or the document
+while nothing is selected. `ids` names the objects, groups and layers to release in instead of `scope`; giving both is
+an error. Duplicate IDs are an error. A null `ids` counts as left out: `scope` applies, and without `scope` the command uses the selection, or the document while nothing is selected; a null `scope`, `groups`, `clipGroups` or `compoundPaths` is an error.
+`groups` ungroups groups, `clipGroups` ungroups clipping groups and makes layers stop clipping unless
+their clipping path or clipped artwork overlaps a locked artboard (released clipping paths stay as plain paths), and
+`compoundPaths` turns compound paths, and paths of several subpaths, into one path per subpath. Each is true by default,
+and at least one must be true.
+Layers stay. Objects keep the opacity of
+the groups and compound paths they were in, and the paths of a compound path take its paint. Objects with live effects
+on their appearance or fill and stroke rows, groups with fill or stroke rows of their own, objects with an opacity mask, compound shapes, Live Paint groups, graphs,
+dimensions, flares, Objects on Path, generated art, Shaper Groups,
+Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole,
+including directly selected or named descendants. The entire clipping mask subtree of a clipping group or layer that
+stays is left as it is, including directly selected or named descendants. From the selection or the document, locked and hidden objects
+and objects on a locked artboard stay whole. With `ids`, the locked and hidden containers it names, or that are in what
+it names, are taken apart too and their objects become locked or hidden as the containers were, but containers on a
+locked artboard stay whole. The selection keeps what it held, with each object taken apart replaced by the objects
+left in its place, and locked and hidden objects left out. With nothing to release, the document, the selection and the
+undo history stay as they are. It replies `{scope ("selection", "document" or "ids"), ids, groups, clipGroups,
+compoundPaths}`, the last three counting what it released. The dialog previews on the canvas and turns OK off when no
+kind is ticked, or when Selection is chosen with nothing selected.
 
 `addon.cleanup.rejoin {gap?, ids?}` welds the selected open paths whose ends lie within `gap` (0 to 6 pt, 0.1 by
 default) back into paths. Each end joins one other end: where several are in reach, the one the path turns least to go
