@@ -3,7 +3,7 @@
 //! In a gate leg that saves the dependency cache, craft-common-actions' `rust-cache` action names a
 //! file in `CRAFT_CACHE_UNITS`, and its `cache-trim` action deletes every build unit of the target
 //! directory that the file does not name before the entry is saved. Cargo prints a JSON message for
-//! every unit a build compiled or found fresh. The builds of `cargo xtask ci warm` append those
+//! every unit a build compiled or found fresh. The builds of `cargo xtask ci archive` append those
 //! messages to the file, so the saved entry holds this build and no older builds of updated
 //! dependencies. Without `CRAFT_CACHE_UNITS` the commands run as they always have.
 
