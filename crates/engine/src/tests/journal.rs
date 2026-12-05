@@ -829,6 +829,190 @@ fn canceling_undo_groups_in_two_documents_drops_the_edits_of_both_from_the_journ
     assert_eq!(ids.last(), Some(&"edit.undoGroup.end"));
 }
 
+/// Exit Symbol Editing Mode with nothing changed takes back the entering step, which puts back an older snapshot, so
+/// it advances `rollbacks`; leaving after an edit adds a step and leaves it as it is.
+#[test]
+fn leaving_symbol_editing_advances_rollbacks_only_when_taking_back_the_entering_step() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    for edited in [false, true] {
+        let rollbacks = s.doc().unwrap().rollbacks;
+        s.execute("symbol.edit", &json!({})).unwrap();
+        if edited {
+            s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        }
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+        if edited {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "leaving after an edit keeps the rollback count");
+        } else {
+            assert!(s.doc().unwrap().rollbacks > rollbacks, "taking back the entering step advances the rollback count");
+        }
+    }
+}
+
+/// Discard Empty Type advances `rollbacks` when it takes back the step that made the empty text, which frees the
+/// text's node ID; when it removes the text as a new step instead, it leaves the count as it is.
+#[test]
+fn discard_empty_type_advances_rollbacks_only_when_taking_back_the_step_that_made_the_text() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 10, "y": 40, "text": ""})).unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.execute("text.discardEmpty", &json!({"id": made["id"]})).unwrap();
+    assert!(s.doc().unwrap().rollbacks > rollbacks, "taking back the step that made the text advances the rollback count");
+    let kept = s.execute("text.create", &json!({"x": 10, "y": 80, "text": ""})).unwrap();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.execute("text.discardEmpty", &json!({"id": kept["id"]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(NodeId(kept["id"].as_u64().unwrap())).is_none(), "the empty text is removed");
+    assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "removing the text as a new step keeps the rollback count");
+}
+
+/// A command that panics after changing a document advances that document's `rollbacks` when the document is put
+/// back; one that panics before changing it leaves the count as it is.
+#[test]
+fn a_panicking_command_advances_rollbacks_only_when_it_changed_the_document() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = NodeId(s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap()["id"].as_u64().unwrap());
+    for changed in [false, true] {
+        let rollbacks = s.doc().unwrap().rollbacks;
+        let r = s.run_guarded("test.panic", |s| {
+            if changed {
+                let st = s.doc_mut()?;
+                std::sync::Arc::make_mut(&mut st.doc).remove(a)?;
+            }
+            s.run_nested(|_| panic!("boom"))
+        });
+        assert!(matches!(r, Err(EngineError::Internal { .. })), "the panic is returned as an internal error");
+        if changed {
+            assert!(s.doc().unwrap().rollbacks > rollbacks, "putting back the changed document advances the rollback count");
+        } else {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "a panic before any change keeps the rollback count");
+        }
+    }
+}
+
+/// Canceling an interaction whose preview changed the document advances `rollbacks`; canceling one that changed
+/// nothing leaves it as it is.
+#[test]
+fn interaction_cancellation_advances_rollbacks_only_when_restoring() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for previewed in [true, false] {
+        let rollbacks = s.doc().unwrap().rollbacks;
+        s.begin_interaction("Rectangle").unwrap();
+        if previewed {
+            s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+        }
+        s.cancel_interaction().unwrap();
+        if previewed {
+            assert!(s.doc().unwrap().rollbacks > rollbacks, "a canceled preview advances the rollback count");
+        } else {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "a cancel with no preview keeps the rollback count");
+        }
+    }
+}
+
+/// A preview advances `rollbacks` when it discards earlier art and frees its node IDs, whether it
+/// succeeds or fails. A failed preview also advances it when it discards an earlier document change
+/// without freeing IDs. A successful preview that draws the earlier art again also advances the count.
+#[test]
+fn a_preview_that_discards_earlier_art_and_frees_its_ids_advances_rollbacks() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    assert!(s.preview("unknown.command", &json!({})).is_err(), "an unknown preview command returns an error");
+    assert!(s.doc().unwrap().rollbacks > rollbacks, "a failed preview after a drawn preview advances the rollback count");
+    s.cancel_interaction().unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.begin_interaction("Rectangle").unwrap();
+    assert!(s.preview("unknown.command", &json!({})).is_err(), "an unknown preview command returns an error");
+    assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "a failed preview with nothing previewed keeps the rollback count");
+    s.cancel_interaction().unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    s.preview("shape.rectangle", &rect_step(30)["params"]).unwrap();
+    assert_eq!(s.doc().unwrap().rollbacks, rollbacks + 1, "a preview that replaces earlier drawn art advances the rollback count");
+    s.cancel_interaction().unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    let starting_doc = s.doc().unwrap().doc.clone();
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    s.preview("select.set", &json!({"ids": []})).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &starting_doc), "a selection-only preview leaves the starting document Arc");
+    assert_eq!(
+        s.doc().unwrap().rollbacks,
+        rollbacks + 1,
+        "a preview that leaves the starting document after a drawn preview advances the rollback count"
+    );
+    s.cancel_interaction().unwrap();
+    let kept = s.execute("shape.rectangle", &rect_step(5)["params"]).unwrap()["id"].clone();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    let starting_doc = s.doc().unwrap().doc.clone();
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    let steps = json!({"commands": [
+        {"command": "select.set", "params": {"ids": [kept]}},
+        {"command": "object.move", "params": {"dx": 5, "dy": 0}}
+    ]});
+    s.preview("command.batch", &steps).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &starting_doc), "the move changes the document");
+    assert_eq!(s.doc().unwrap().rollbacks, rollbacks + 1, "a preview that moves art instead of drawing it advances the rollback count");
+    s.cancel_interaction().unwrap();
+}
+
+/// A command run during a tool interaction sets the preview aside and can reuse the node IDs the
+/// preview allocated, so it advances `rollbacks`; with no IDs allocated by the preview it does not.
+#[test]
+fn a_command_outside_a_tool_interaction_advances_rollbacks_only_when_the_preview_allocated_ids() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.begin_interaction("Rectangle").unwrap();
+    // A tool interaction routes the command through outside_interaction.
+    s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+    let preview_id = s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap()["id"].clone();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    let command_id = s.execute("shape.rectangle", &rect_step(30)["params"]).unwrap()["id"].clone();
+    assert_eq!(command_id, preview_id, "a command outside a tool interaction reuses the rectangle preview's node ID");
+    assert_eq!(s.doc().unwrap().rollbacks, rollbacks + 1, "setting aside a preview that allocated IDs advances the rollback count");
+    s.cancel_interaction().unwrap();
+
+    for previewed in [true, false] {
+        s.begin_interaction("Rectangle").unwrap();
+        s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+        if previewed {
+            s.preview("select.none", &json!({})).unwrap();
+        }
+        let rollbacks = s.doc().unwrap().rollbacks;
+        s.execute("shape.rectangle", &rect_step(50)["params"]).unwrap();
+        assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "a command with no preview IDs keeps the rollback count, previewed: {previewed}");
+        s.cancel_interaction().unwrap();
+    }
+}
+
+/// A preview that activates another document advances rollbacks in the document whose art it discards.
+#[test]
+fn a_preview_that_activates_another_document_advances_only_the_source_rollbacks() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let source_rollbacks = s.documents()[0].rollbacks;
+    let destination_rollbacks = s.documents()[1].rollbacks;
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    s.preview("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!(s.active_index(), Some(1), "the activation preview makes the destination document active");
+    assert!(s.documents()[0].rollbacks > source_rollbacks, "discarding the rectangle preview advances the source document's rollback count");
+    assert_eq!(s.documents()[1].rollbacks, destination_rollbacks, "the activation preview keeps the destination document's rollback count unchanged");
+}
+
 /// A cancel drops only the canceled groups' own entries from the journal: an edit made in another
 /// document while a group was open stays in that document and in the journal.
 #[test]
