@@ -208,8 +208,9 @@ fn settle_lost_location_scrub(app: &mut VectorcraftApp, stops: &[GradientStop]) 
         return false;
     }
     let at = scrub_at(s, stops);
-    // A stop back at the starting stop's location and index means the move was rolled back before a later edit.
-    if at.is_none() && stops.get(s.from).map(|stop| stop.offset) == s.began.get(s.from).map(|stop| stop.offset) {
+    // The unchanged starting stop back at its starting index means the move was rolled back before a later edit.
+    // Any other missing stop clears the selection rather than leave another stop selected.
+    if at.is_none() && stops.get(s.from) == s.began.get(s.from) {
         return false;
     }
     select_stop(app, at);
@@ -291,11 +292,15 @@ fn end_lost_location_scrub_now(app: &mut VectorcraftApp) -> bool {
 }
 
 /// The index in `stops` of the stop the gesture moves: `at` while the whole list equals the recorded list,
-/// otherwise the only stop equal to the recorded stop. No match or multiple matches returns `None`.
+/// otherwise the only stop equal to the recorded stop. No match, multiple matches, or a recorded list that held
+/// more than one stop equal to the recorded stop returns `None`.
 fn scrub_at(s: &LocationScrub, stops: &[GradientStop]) -> Option<usize> {
     let matches = |stop: &GradientStop| *stop == s.stop;
     if stops == s.stops {
         return Some(s.at);
+    }
+    if s.stops.iter().filter(|stop| matches(stop)).count() > 1 {
+        return None;
     }
     let mut found = stops.iter().enumerate().filter(|(_, stop)| matches(stop)).map(|(i, _)| i);
     let at = found.next()?;
@@ -1046,7 +1051,10 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
         let can_select_scrub_stop = location_scrub_may_select(app);
         // A gesture that joined another edit's preview writes into it but leaves it open for its owner.
         let joined = gesture.is_some() && scrub_of(app).is_some_and(|s| s.interaction.is_some() && !s.opened);
-        apply_event(app, event, &EditPath::Preview, &mut |app: &mut VectorcraftApp, value: &Option<f64>, phase| {
+        // Its Cancel does not end the preview, which belongs to the edit that opened it; the gesture's writes stay in
+        // that preview until its owner commits or cancels it.
+        let joined_cancel = joined && matches!(event, EditEvent::Cancel { .. });
+        let mut apply = |app: &mut VectorcraftApp, value: &Option<f64>, phase: Live| {
             let phase = if joined { Live::Dragging } else { phase };
             if gesture == Some(None) {
                 if matches!(event, EditEvent::Commit { .. } | EditEvent::Set { .. }) {
@@ -1095,17 +1103,24 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
                     });
                 }
             }
-        });
+        };
+        if !joined_cancel {
+            apply_event(app, event, &EditPath::Preview, &mut apply);
+        } else if gesture == Some(None) && app.session.selected_stop().is_some() {
+            select_stop(app, None);
+            app.ui.gradient_panel.location_lost |= app.session.selected_stop().is_none();
+        }
         if let EditEvent::Cancel { reason, .. } = event
             && was_in_interaction
             && gesture.is_some()
+            && !joined_cancel
             && can_select_scrub_stop
             && (reason.document_moved() || *reason == CancelReason::Removed)
         {
             select_location_scrub_stop(app);
         }
         // A joined preview's owner can still commit or cancel it, so tracking stays to settle the selection then.
-        let keeps_tracking = joined && gesture.flatten().is_some() && matches!(event, EditEvent::Commit { .. } | EditEvent::Set { .. });
+        let keeps_tracking = joined && gesture.flatten().is_some() && !matches!(event, EditEvent::Update { .. });
         if matches!(event, EditEvent::Commit { .. } | EditEvent::Cancel { .. } | EditEvent::Set { .. }) && !keeps_tracking {
             app.ui.gradient_panel.location_scrub = None;
         }
