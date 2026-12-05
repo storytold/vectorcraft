@@ -12840,7 +12840,11 @@ from the bottom-left corner of the first artboard (or `artboard`), in drawing un
 width profiles, arrowheads, dashes offset into their pattern) as filled outlines; `"editability"` keeps type as text
 and every stroke a line. `alterPaths` writes as filled outlines those strokes (with `"editability"` too), strokes
 wider than the widest lineweight (2.11 mm), and every stroke in R13 and R14, which have no lineweights; it keeps other
-strokes as lines. `outlineText` outlines type, `selectedOnly` writes only the
+strokes as lines. `outlineText` outlines type. `groupBlocks: true` (Always Export Group as Block Reference; default
+`false`, and `dxfPreset` does not set it) writes each group as a block definition holding its contents, placed by one
+INSERT on its layer at the origin, unscaled; a group inside it becomes a block placed inside that block, and a group
+that writes nothing writes no block. Block names come from the group names (`Group` for an unnamed one), made unique
+with `_2`, `_3`…. `selectedOnly` writes only the
 selected objects in their layers (every export takes it), and `useArtboards: true` writes one drawing per chosen
 artboard holding the art over it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
 software that the call does not give: version `2000` (the oldest version that has both lightweight polylines and lineweights), `unit:

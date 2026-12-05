@@ -8,6 +8,8 @@ use vectorcraft_geom::{Affine, ParamCurve, PathData, Point, Rect, Shape, shapes}
 
 use crate::*;
 
+mod blocks;
+
 type Pairs = Vec<(i32, String)>;
 
 /// The `(code, value)` pairs of a DXF file.
