@@ -80,6 +80,27 @@ impl Interp {
         })?;
         instance(self, proto, fs)
     }
+
+    /// The [`crate::Data`] for `id` when it is a `File` the `File` class made (its prototype is
+    /// `File.prototype` and it holds its path in its [`Class::FsEntry`]), as [`file_ref_path`] reads
+    /// it, or a `Folder` the `Folder` class made, as [`folder_ref`] gives one; `None` for any other
+    /// object, one made with `Object.create(File.prototype)` or `Object.create(Folder.prototype)`
+    /// included.
+    pub(crate) fn file_ref_of(&self, id: ObjId) -> JsResult<Option<crate::Data>> {
+        let Some(c) = &self.files else { return Ok(None) };
+        let o = self.object(id)?;
+        let key = if o.proto == Some(c.file_proto) {
+            crate::FILE_REF_KEY
+        } else if o.proto == Some(c.folder_proto) {
+            FOLDER_REF_KEY
+        } else {
+            return Ok(None);
+        };
+        Ok(match &o.class {
+            Class::FsEntry(s, _) => Some(crate::Data::Object(vec![(key.to_string(), crate::Data::String(s.to_rust_string()))])),
+            _ => None,
+        })
+    }
 }
 
 /// The path of `o` when the `File` or `Folder` class made it.
@@ -1499,7 +1520,7 @@ mod tests {
         let source = "var f = new ReturnedFile(); f.own = 'kept'; var d = new Folder('x'); d.own = 'folder';
             f instanceof ReturnedFile && Object.getPrototypeOf(f) === ReturnedFile.prototype &&
             Object.keys(f).join() === 'own' && JSON.stringify(f) === '{\"own\":\"kept\"}' &&
-            JSON.stringify(f.copy(f)) === '{\"own\":\"kept\"}' && JSON.stringify(f.copy(d)) === '{\"own\":\"folder\"}'";
+            JSON.stringify(f.copy(f)) === '{\"own\":\"kept\"}' && f.copy(d) instanceof Folder && f.copy(d).fsName === d.fsName";
         assert_eq!(r.run(source).unwrap(), JsValue::Bool(true));
     }
 

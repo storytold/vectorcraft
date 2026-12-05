@@ -3414,8 +3414,17 @@ const ENUMS: &[(&str, &[&str])] = &[
 /// holds.
 pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(), RunError> {
     text::install_enums(realm)?;
-    for (name, members) in
-        ENUMS.iter().chain(save_open::ENUMS).chain(print::ENUMS).chain(raster_capture::ENUMS).chain(images::ENUMS).chain(tracing::ENUMS)
+    // An enumeration the save or rasterize options also define (`SVGFontType`, `AntiAliasingMethod`) is defined once,
+    // with every member.
+    let screens = save_open::screens::ENUMS.iter().filter(|(n, _)| !save_open::ENUMS.iter().chain(raster_capture::ENUMS).any(|(m, _)| m == n));
+    for (name, members) in ENUMS
+        .iter()
+        .chain(save_open::ENUMS)
+        .chain(screens)
+        .chain(print::ENUMS)
+        .chain(raster_capture::ENUMS)
+        .chain(images::ENUMS)
+        .chain(tracing::ENUMS)
     {
         let mut items: Vec<_> = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         let aliases = save_open::ALIASES.iter().filter(|(e, _, _)| e == name);
