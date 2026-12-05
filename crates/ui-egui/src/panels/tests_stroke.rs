@@ -179,6 +179,7 @@ fn adding_an_identical_new_art_stroke_drops_an_unfinished_weight() {
     finish_typing(&mut p);
     let app = p.app();
     assert_eq!(app.session.new_art_stroke().width, 5.0);
+    assert_eq!(app.session.new_art().items.iter().filter(|item| !item.is_fill()).count(), 2, "new art keeps both strokes");
     assert!(app.session.new_art().items.iter().all(|item| match item {
         vectorcraft_doc::AppearanceItem::Stroke(stroke) => stroke.width != 8.0,
         _ => true,
@@ -203,6 +204,8 @@ fn changing_a_later_character_stroke_drops_an_unfinished_weight() {
     p.key(Key::Enter, Modifiers::NONE);
     let app = p.app();
     let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "Stroke");
+    assert!(!t.runs.is_empty(), "the text keeps its runs");
     assert!(t.runs.iter().all(|run| run.style.stroke_width == 1.0), "each character takes the fresh weight");
 }
 
@@ -225,6 +228,8 @@ fn a_collapsed_type_caret_drops_an_unfinished_weight_when_other_characters_chang
     p.key(Key::Enter, Modifiers::NONE);
     let app = p.app();
     let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "Stroke");
+    assert!(!t.runs.is_empty(), "the text keeps its runs");
     assert!(t.runs.iter().all(|run| run.style.stroke_width != 4.0), "the unfinished expression reaches no character");
     assert!(t.runs.iter().all(|run| run.style.stroke_width == 1.0), "the fresh weight edits the whole frame");
 }
@@ -362,6 +367,7 @@ fn replacing_text_with_the_same_byte_length_drops_an_unfinished_weight() {
     let app = p.app();
     let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("type") };
     assert_eq!(t.plain_text(), "Weight");
+    assert!(!t.runs.is_empty(), "the replacement text has runs");
     assert!(t.runs.iter().all(|run| run.style.stroke_width == 5.0), "the replacement text takes only the fresh value");
 }
 
@@ -851,6 +857,11 @@ fn an_unfinished_weight_is_dropped_when_the_whole_story_is_selected() {
         let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("type") };
         t.runs.iter().map(|r| r.style.stroke_width).collect::<Vec<_>>()
     };
+    let text_len = |id: u64| {
+        let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("type") };
+        vectorcraft_text::edit::runs_len(&t.runs)
+    };
+    assert!(text_len(a) > 0 && text_len(b) > 0, "both frames hold characters");
     assert!(widths(a).iter().chain(&widths(b)).all(|w| *w == 5.0), "the story takes 5 pt, not 3+5: {:?} {:?}", widths(a), widths(b));
 }
 
