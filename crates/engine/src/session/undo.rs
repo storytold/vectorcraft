@@ -123,6 +123,7 @@ impl Session {
                 st.sync_new_art();
                 cmd::globaledit::follow_history(st);
                 st.drop_stale_variables_highlight();
+                st.history_restores += 1;
                 st.revision += 1;
                 // The journal drops only the canceled groups' own entries and keeps the ones made in other documents meanwhile.
                 journal.extend(g.journal);
@@ -280,6 +281,9 @@ impl Session {
         st.drop_stale_variables_highlight();
         deselect_hidden(&menu, &st.doc, &mut st.selection);
         st.history.recost_last(&st.doc);
+        if !Arc::ptr_eq(&undone, &st.doc) {
+            st.history_restores += 1;
+        }
         st.revision += 1;
         if colors_changed {
             self.paint = scope.paint;

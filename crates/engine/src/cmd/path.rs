@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchors",
             [],
             None,
-            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints)} move direct-selected anchors (whole paths if fully selected); with rounded Live Corners, each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target; refused while an object of a symbol instance's art is selected",
+            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints)} move direct-selected anchors (whole paths if fully selected); with Live Corners that store a radius (rounded, or straightened by an earlier move), each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target, and a straightened corner that bends again rounds again; refused while an object of a symbol instance's art is selected",
             has_selection,
             move_anchors
         ),
@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchor Point",
             [],
             None,
-            "{id, subpath?, anchor, x, y} move one anchor to (x, y), its handles with it; with rounded Live Corners, the uncut corner moves by the delta from the drawn anchor to (x, y) and is recut at its radius, so the drawn anchor can finish away from (x, y)",
+            "{id, subpath?, anchor, x, y} move one anchor to (x, y), its handles with it; with Live Corners that store a radius (rounded, or straightened by an earlier move), the uncut corner moves by the delta from the drawn anchor to (x, y) and is recut at its radius, so the drawn anchor can finish away from (x, y), and a straightened corner that bends again rounds again",
             has_doc,
             move_anchor
         ),
@@ -266,6 +266,22 @@ fn snap_undoes(s: &Session, ids: impl IntoIterator<Item = NodeId>, apply: impl F
         let (Some(NodeKind::Path { path, live, .. }), Some(anchors)) = (st.doc.node(id).map(|n| &n.kind), st.selection.anchors.get(&id)) else {
             continue;
         };
+        // Relative radii of corners the edit bent and the snap straightened again are converted
+        // twice, and can come back off by rounding: an outline back where it was, with the same
+        // kinds and those radii, counts as no change.
+        if let Some(vectorcraft_doc::LiveShape::Path { base, radii, kinds, radii_relative: true }) = live.as_deref() {
+            if let Some(NodeKind::Path { path: after_path, live: after, .. }) = doc.node_mut(id).map(|n| &mut n.kind)
+                && let Some(vectorcraft_doc::LiveShape::Path { base: b, radii: r, kinds: k, radii_relative: true }) = after.as_deref()
+                && b == base
+                && k == kinds
+                && r.len() == radii.len()
+                && r.iter().zip(radii).all(|(x, y)| (x - y).abs() <= 1e-12 * x.abs().max(y.abs()).max(1.0))
+            {
+                after.clone_from(live);
+                after_path.clone_from(path);
+            }
+            continue;
+        }
         // A live path keeps its variant through an anchor edit, so only a rectangle or polygon
         // needs the comparison below.
         if !matches!(live.as_deref(), Some(vectorcraft_doc::LiveShape::Rectangle { .. } | vectorcraft_doc::LiveShape::Polygon { .. })) {
@@ -1073,45 +1089,82 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
             None => path.subpaths.iter().map(|sp| want.is_none_or(|ccw| (sp.signed_area() < 0.0) != ccw)).collect(),
         }
     };
-    let changed = super::overprint::edit_counted(s, "Reverse Path Direction", |d| {
-        // A compound path's own strokes run along its members' subpaths in order, so they turn
-        // with them, read before any member turns.
-        let compounds: BTreeSet<NodeId> = ids.iter().map(|id| compound_or_self(d, *id)).filter(|c| ids.binary_search(c).is_err()).collect();
-        for c in compounds {
-            let Some(NodeKind::Compound { children, .. }) = d.node(c).map(|n| &n.kind) else { continue };
-            let flip: Vec<bool> = children
-                .iter()
-                .filter_map(|m| m.path_data().map(|pd| if ids.binary_search(&m.id).is_ok() { flip_of(pd) } else { vec![false; pd.subpaths.len()] }))
-                .flatten()
-                .collect();
-            if flip.contains(&true)
-                && let Some(n) = d.node_mut(c)
-            {
-                vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
+    let mut d = (*s.doc()?.doc).clone();
+    // A compound path's own strokes run along its members' subpaths in order, so they turn
+    // with them, read before any member turns.
+    let compounds: BTreeSet<NodeId> = ids.iter().map(|id| compound_or_self(&d, *id)).filter(|c| ids.binary_search(c).is_err()).collect();
+    for c in compounds {
+        let Some(NodeKind::Compound { children, .. }) = d.node(c).map(|n| &n.kind) else { continue };
+        let flip: Vec<bool> = children
+            .iter()
+            .filter_map(|m| m.path_data().map(|pd| if ids.binary_search(&m.id).is_ok() { flip_of(pd) } else { vec![false; pd.subpaths.len()] }))
+            .flatten()
+            .collect();
+        if flip.contains(&true)
+            && let Some(n) = d.node_mut(c)
+        {
+            vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
+        }
+    }
+    let mut turned = Vec::new();
+    for id in &ids {
+        let path = path_mut(&mut d, *id)?;
+        let flip = flip_of(path);
+        if !flip.contains(&true) {
+            continue;
+        }
+        // The stroke's width profile and pen recordings turn with the path, read before it turns.
+        if let Some(n) = d.node_mut(*id) {
+            vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
+        }
+        let path = path_mut(&mut d, *id)?;
+        for (sp, f) in path.subpaths.iter_mut().zip(&flip) {
+            if *f {
+                sp.reverse();
             }
         }
-        let mut changed = 0;
-        for id in &ids {
-            let path = path_mut(d, *id)?;
-            let flip = flip_of(path);
-            if !flip.contains(&true) {
-                continue;
-            }
-            // The stroke's width profile and pen recordings turn with the path, read before it turns.
-            if let Some(n) = d.node_mut(*id) {
-                vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
-            }
-            let path = path_mut(d, *id)?;
-            for (sp, f) in path.subpaths.iter_mut().zip(flip) {
-                if f {
-                    sp.reverse();
+        turned.push((*id, flip));
+    }
+    if !turned.is_empty() {
+        s.edit("Reverse Path Direction", |doc, sel| {
+            *doc = d;
+            for (id, flip) in &turned {
+                if let Some(path) = doc.node(*id).and_then(Node::path_data) {
+                    reverse_selected_anchors(sel, *id, path, flip);
                 }
             }
-            changed += 1;
-        }
-        Ok(changed)
-    })?;
-    Ok(json!({ "changed": changed }))
+            Ok(())
+        })?;
+    }
+    Ok(json!({ "changed": turned.len() }))
+}
+
+/// Point the selected anchors, selected segments and key anchor of `sel` on path `id` at the same
+/// points after the subpaths of `path` marked in `flip` were reversed ([`SubPath::reverse`]). In a
+/// reversed subpath of `n` anchors, anchor `i` becomes anchor `n - 1 - i` and segment `j` becomes
+/// segment `n - 2 - j`; a closed subpath's closing segment (`n - 1`) stays its closing segment.
+fn reverse_selected_anchors(sel: &mut Selection, id: NodeId, path: &PathData, flip: &[bool]) {
+    let reversed = |si: usize| path.subpaths.get(si).filter(|_| flip.get(si) == Some(&true)).map(|sp| (sp.anchors.len(), sp.closed));
+    let anchor = |(si, ai): AnchorRef| match reversed(si) {
+        Some((n, _)) if ai < n => (si, n - 1 - ai),
+        _ => (si, ai),
+    };
+    let segment = |(si, j): SegmentRef| match reversed(si) {
+        Some((n, true)) if j < n => (si, (2 * n - 2 - j) % n),
+        Some((n, false)) if j < n.saturating_sub(1) => (si, n - 2 - j),
+        _ => (si, j),
+    };
+    if let Some(set) = sel.anchors.get_mut(&id) {
+        *set = set.iter().map(|r| anchor(*r)).collect();
+    }
+    if let Some(set) = sel.segments.get_mut(&id) {
+        *set = set.iter().map(|r| segment(*r)).collect();
+    }
+    if let Some((key, r)) = sel.key_anchor
+        && key == id
+    {
+        sel.key_anchor = Some((id, anchor(r)));
+    }
 }
 
 /// First and last anchor points of a subpath.
@@ -2393,8 +2446,9 @@ fn stretch_weights(anchors: &Anchors, closed: bool, roles: &[Stretch]) -> Vec<[f
     shares
 }
 
-/// After an anchor is added at `(si, added)` of path `id`, number the direct-selected anchors and
-/// selected segments after it on that subpath one higher, so the selection keeps the same points.
+/// After an anchor is added at `(si, added)` of path `id`, number the direct-selected anchors,
+/// selected segments and key anchor after it on that subpath one higher, so the selection keeps
+/// the same points.
 /// A selected segment that the new anchor splits stays selected as its two halves, and the new
 /// anchor joins its ends in the anchors that move with it.
 fn renumber_after_insert(sel: &mut Selection, id: NodeId, si: usize, added: usize) {
@@ -2402,6 +2456,14 @@ fn renumber_after_insert(sel: &mut Selection, id: NodeId, si: usize, added: usiz
         // A selected anchor index can name no anchor (`select.anchors` takes any index), so the
         // renumbering saturates instead of overflowing.
         *set = set.iter().map(|&(s, a)| if s == si && a >= added { (s, a.saturating_add(1)) } else { (s, a) }).collect();
+    }
+    // The key anchor moves along with the anchors after the new one.
+    if let Some((key, (s, a))) = sel.key_anchor
+        && key == id
+        && s == si
+        && a >= added
+    {
+        sel.key_anchor = Some((id, (s, a.saturating_add(1))));
     }
     let split = added.checked_sub(1);
     if sel.segments.get(&id).is_some_and(|set| split.is_some_and(|g| set.contains(&(si, g)))) {

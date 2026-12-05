@@ -352,6 +352,7 @@ impl RasterOptions {
             interlaced: self.interlaced.unwrap_or(false),
             quality: self.quality()?.unwrap_or(90).min(100),
             webp_lossless: self.lossless.unwrap_or(true),
+            webp_embed_icc: embed_icc,
             jpeg: JpegOptions {
                 color_model,
                 method: parse(self.method.as_deref(), jpeg::Method::from_id, "method", "baseline, optimized or progressive")?,
@@ -388,7 +389,10 @@ impl RasterOptions {
                 top_down: self.flip_rows.unwrap_or(false),
                 gray: color_model == jpeg::ColorModel::Gray,
             },
-            tga: tga::TgaOptions { depth: self.depth.unwrap_or(24) },
+            tga: {
+                let gray = color_model == jpeg::ColorModel::Gray;
+                tga::TgaOptions { depth: self.depth.unwrap_or_else(|| tga::TgaOptions::default_depth(gray)), gray }
+            },
             psd: psd::PsdOptions {
                 color_model,
                 layers: self.layers.unwrap_or(true),
@@ -412,12 +416,12 @@ fn bmp_layout(s: &str) -> Option<bool> {
 }
 
 /// Refuse options `format` can't write together: BMP and Targa depths and layouts, and colour
-/// models (BMP is RGB or grey, Targa RGB).
+/// models (BMP and Targa are RGB or grey).
 fn check_options(format: RasterFormat, o: &RasterExportOptions) -> Result<()> {
     let model = o.jpeg.color_model;
     let r = match format {
         RasterFormat::Bmp if model == jpeg::ColorModel::Cmyk => Err("BMP files are RGB or grayscale: colorModel rgb or gray".to_string()),
-        RasterFormat::Tga if model != jpeg::ColorModel::Rgb => Err("Targa files are RGB: colorModel rgb".to_string()),
+        RasterFormat::Tga if model == jpeg::ColorModel::Cmyk => Err("Targa files are RGB or grayscale: colorModel rgb or gray".to_string()),
         RasterFormat::Psd if o.psd.preserve_text && !o.psd.layers => Err("preserveText writes type layers: it needs layers: true".to_string()),
         RasterFormat::Bmp => o.bmp.check(),
         RasterFormat::Tga => o.tga.check(),
