@@ -608,3 +608,89 @@ fn node_lookups_copy_no_index_path() {
     agree(&d, &ids[..200], "after remove_many");
     agree(&d, &nested, "nested");
 }
+
+/// Copies of one document that each add the same object, as the previews of a drag do from the document at the press,
+/// find that object where a walk finds it. The first copy walks the tree once for it and the later copies do not walk,
+/// and [`Document::node`] finds it without copying an index path.
+/// A copy that adds the object elsewhere, adds an object below it, groups it or deletes it, and the document they
+/// were copied from, still find what a walk finds. A copy that adds it twice finds one node with its id, and
+/// [`Document::nodes_in_order`] finds both.
+#[test]
+fn copies_that_add_an_object_find_it_without_walking_again() {
+    let (mut base, ids) = squares(2_000);
+    let layer = base.layers[0].id;
+    let added = base.alloc_id();
+    let new = || Node::path(added, shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)), Appearance::default_art());
+    base.drop_lookup_cache();
+    base.node(layer);
+    let walks = tree_walks();
+    let mut node_copies = 0;
+    for copy in 0..20 {
+        let mut d = base.clone();
+        d.insert(Some(layer), usize::MAX, new()).unwrap();
+        let copies = path_copies();
+        assert!(d.node(added).is_some_and(|n| n.id == added), "copy {copy}");
+        node_copies += path_copies() - copies;
+        assert_eq!(d.index_path(added), Some(vec![0, ids.len()]), "copy {copy}");
+        assert_eq!(d.index_paths([added, ids[5]]).get(&added), Some(&vec![0, ids.len()]), "copy {copy}");
+        assert_eq!(d.ancestry(added), Some(vec![layer, added]), "copy {copy}");
+    }
+    assert_eq!(tree_walks() - walks, 1, "walks of the tree for 20 copies");
+    assert_eq!(node_copies, 0, "index paths copied by node for 20 copies");
+
+    // A copy that adds the object twice: lookups give one node with its id, and nodes_in_order,
+    // which reads only the table's paths, gives both.
+    let mut d = base.clone();
+    d.insert(Some(layer), usize::MAX, new()).unwrap();
+    d.insert(Some(layer), 3, new()).unwrap();
+    agree_except(&d, &[added, ids[3], ids[0]], Some(added), "added twice");
+    assert_eq!(d.nodes_in_order([ids[7], added]).iter().map(|n| n.id).collect::<Vec<_>>(), [added, ids[7], added], "added twice");
+    let gone = d.index_path(added).unwrap();
+    assert_eq!(d.remove(added).unwrap().id, added);
+    assert_eq!(d.walk_index_path(added).filter(|p| *p != gone).map(|_| ()), Some(()), "the other one stays");
+    assert_eq!(d.layers[0].children().unwrap().len(), ids.len() + 1, "removed one node");
+
+    // The object lower in the layer, with another object below it, and the next copy back at the top.
+    let mut d = base.clone();
+    d.insert(Some(layer), 10, new()).unwrap();
+    agree(&d, &[added, ids[9], ids[10]], "added at 10");
+    let below = square(&mut d);
+    let below = d.insert(Some(layer), 0, below).unwrap();
+    agree(&d, &[added, below, ids[9]], "an object below it");
+    let mut d = base.clone();
+    d.insert(Some(layer), usize::MAX, new()).unwrap();
+    agree(&d, &[added], "back at the top");
+
+    // Grouped with the object below it, then deleted.
+    let gid = d.alloc_id();
+    let members = vec![d.remove(ids[ids.len() - 1]).unwrap(), d.remove(added).unwrap()];
+    d.insert(Some(layer), usize::MAX, Node::group(gid, members)).unwrap();
+    assert_eq!(d.index_path(added), Some(vec![0, ids.len() - 1, 1]));
+    agree(&d, &[added, gid, ids[ids.len() - 1]], "grouped");
+    d.remove(gid).unwrap();
+    assert!(d.node(added).is_none() && d.index_path(added).is_none(), "deleted with its group");
+    agree(&d, &[added, gid], "deleted");
+
+    // The document the copies came from has no such object, and a copy that adds it again finds it.
+    assert!(base.node(added).is_none() && base.index_path(added).is_none() && base.index_paths([added]).is_empty());
+    let mut d = base.clone();
+    d.insert(Some(layer), usize::MAX, new()).unwrap();
+    agree(&d, &[added, ids[0]], "added again");
+}
+
+/// Repeated ordered lookups of an added object rebuild the table and then use its cached path.
+#[test]
+fn ordered_lookups_of_an_added_object_stop_walking() {
+    let (mut d, _) = squares(2_000);
+    let layer = d.layers[0].id;
+    d.drop_lookup_cache();
+    d.node(layer);
+    let new = square(&mut d);
+    let added = d.insert(Some(layer), usize::MAX, new).unwrap();
+    assert!(d.node(added).is_some_and(|n| n.id == added));
+    let walks = tree_walks();
+    for lookup in 0..20 {
+        assert_eq!(d.nodes_in_order([added]).iter().map(|n| n.id).collect::<Vec<_>>(), [added], "lookup {lookup}");
+    }
+    assert!(tree_walks() - walks <= 5, "walks of the tree for 20 ordered lookups");
+}

@@ -55,12 +55,21 @@ pub(crate) struct PaletteWindow {
     /// field shows it until no change of that field waits, even while the palette's field holds the
     /// same text, since a run before the change may set the field to another one.
     pending: BTreeMap<u64, String>,
+    queued_texts: Vec<u64>,
     open: bool,
 }
 
 impl PaletteWindow {
     fn new(palette: ScriptPalette) -> Self {
-        PaletteWindow { palette, drafts: BTreeMap::new(), draft_scopes: BTreeMap::new(), given: Vec::new(), pending: BTreeMap::new(), open: true }
+        PaletteWindow {
+            palette,
+            drafts: BTreeMap::new(),
+            draft_scopes: BTreeMap::new(),
+            given: Vec::new(),
+            pending: BTreeMap::new(),
+            queued_texts: Vec::new(),
+            open: true,
+        }
     }
 
     /// The palette as the session has it now. A typed text whose field the palette no longer has is
@@ -68,6 +77,7 @@ impl PaletteWindow {
     /// [`vectorcraft_engine::Session::script_palette_changes_waiting`]).
     fn sync(&mut self, palette: ScriptPalette, waiting: &[(u64, u64)]) {
         self.palette = palette;
+        self.queued_texts = waiting.iter().filter(|(id, _)| *id == self.palette.id).map(|(_, field)| *field).collect();
         script_window::keep_fields(&self.palette.dialog, &mut self.drafts);
         let (nodes, palette, given) = (&self.palette.dialog.nodes, self.palette.id, !self.given.is_empty());
         self.pending.retain(|id, _| (given || waiting.contains(&(palette, *id))) && nodes.iter().any(|n| n.id == *id));
@@ -76,7 +86,7 @@ impl PaletteWindow {
     /// Draws the palette's controls in `ui` and takes what the person did, as its body does.
     #[cfg(test)]
     pub(crate) fn paint(&mut self, ui: &mut Ui) {
-        let pass = script_window::controls(ui, &shown_dialog(&self.palette.dialog, &self.pending), &self.drafts, true);
+        let pass = script_window::controls(ui, &shown_dialog(&self.palette.dialog, &self.pending), &self.drafts, true, &self.queued_texts);
         self.take_pass(pass.drafts.into_iter().collect(), pass.events);
     }
 
@@ -105,8 +115,12 @@ impl PaletteWindow {
     /// the focus.
     #[cfg(test)]
     pub(crate) fn commit_text(&mut self, i: usize, text: &str) {
-        if let Some(n) = self.palette.dialog.nodes.get(i) {
-            self.take_pass(vec![(n.id, None)], vec![UiEvent::Change(i, UiValue::Text(text.to_string()))]);
+        let committed = shown_dialog(&self.palette.dialog, &self.pending)
+            .nodes
+            .get(i)
+            .map(|n| (n.id, script_window::text_change(i, n, text.to_string(), self.queued_texts.contains(&n.id))));
+        if let Some((id, event)) = committed {
+            self.take_pass(vec![(id, None)], event.into_iter().collect());
         }
     }
 
@@ -219,7 +233,7 @@ impl StackDialog for PaletteWindow {
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
         let heading = script_window::heading(&self.palette.dialog);
-        let PaletteWindow { palette, drafts, pending, open, .. } = self;
+        let PaletteWindow { palette, drafts, pending, queued_texts, open, .. } = self;
         let dialog = shown_dialog(&palette.dialog, pending);
         let drafts_now = &*drafts;
         // The body can run twice in a pass (measure, then paint), so the last run's report is
@@ -228,7 +242,7 @@ impl StackDialog for PaletteWindow {
             .modeless()
             .initial_focus(Initial::Keep)
             .opened(Bind::bound(open))
-            .show(ui, |ui, _| script_window::controls(ui, &dialog, drafts_now, true));
+            .show(ui, |ui, _| script_window::controls(ui, &dialog, drafts_now, true, queued_texts));
         let pass = shown.inner.unwrap_or_default();
         let mut events = pass.events;
         // The close box gives the script the close; the palette stays open until the script closes
@@ -316,7 +330,7 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 _ => true,
             });
             let before = at_pass.clone();
-            let (batch, refused) = drafted(app, &p.dialog, &mut at_pass, &mut events, &scope, &pass_scope, &at_scopes);
+            let (batch, refused) = drafted(app, p, &mut at_pass, &mut events, &scope, &pass_scope, &at_scopes);
             // A refused text keeps every later click and close out of line too.
             change_refused |= refused;
             // A text the click or close took leaves its field unless a later one was typed there.
@@ -358,13 +372,14 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// events with their scopes, and whether a text was refused.
 fn drafted(
     app: &mut VectorcraftApp,
-    w: &ScriptUiDialog,
+    p: &ScriptPalette,
     drafts: &mut BTreeMap<u64, String>,
     events: &mut Vec<UiEvent>,
     scope: &ScopeHandle,
     pass_scope: &ScopeHandle,
     draft_scopes: &BTreeMap<u64, ScopeHandle>,
 ) -> (Vec<(ScopeHandle, UiEvent)>, bool) {
+    let w = &p.dialog;
     let mut refused = false;
     if let Some(e) = script_window::keep_refused(w, drafts, events) {
         app.status(e);
@@ -375,7 +390,10 @@ fn drafted(
     if events.iter().any(closing) {
         changes.extend(events.iter().filter(|e| !closing(e)).cloned());
         let existing = changes.len();
-        match script_window::commit_texts(w, drafts, &mut changes) {
+        // A draft that matches its field's text still goes in line when a change of that field
+        // waits, so the click reads the draft and not the waiting change.
+        let queued: Vec<u64> = app.session.script_palette_changes_waiting().into_iter().filter(|(id, _)| *id == p.id).map(|(_, e)| e).collect();
+        match script_window::commit_texts_over(w, drafts, &mut changes, &queued) {
             Ok(()) => {
                 drop(changes.drain(..existing));
             }
@@ -465,10 +483,38 @@ pub(crate) fn with_palette<R>(app: &VectorcraftApp, id: u64, f: impl FnOnce(&mut
 }
 
 /// Whether a waiting palette event's run can start now ([`vectorcraft_engine::Session::script_palette_can_start`]):
-/// it also waits while the last run's print jobs wait to be approved or canceled, and asks for no
-/// frame meanwhile.
+/// it also waits while the last run's print jobs wait to be approved or canceled, and after a start
+/// that failed until the person's next input or a change of the edit state ([`clear_failed_start`]),
+/// and asks for no frame meanwhile.
 pub(crate) fn can_start(app: &VectorcraftApp) -> bool {
-    app.session.script_palette_can_start() && !crate::script_runs::waiting_for_print(app)
+    app.ui.palette_start_failed.is_none_or(|at| at != edit_state(app))
+        && app.session.script_palette_can_start()
+        && !crate::script_runs::waiting_for_print(app)
+}
+
+/// What a failed start may depend on: the documents, whether each has changes, an open drag or
+/// undo group, the active one, and the palette events in line.
+fn edit_state(app: &VectorcraftApp) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    for d in app.session.documents() {
+        (d.uid, d.is_dirty(), d.interaction.is_some(), d.undo_group.is_some()).hash(&mut h);
+    }
+    app.session.active().map(|d| d.uid).hash(&mut h);
+    app.session.script_copy_first.hash(&mut h);
+    app.session.prefs.recovery_off_for_complex.hash(&mut h);
+    app.session.prefs.recovery_folder.hash(&mut h);
+    app.session.script_palette_events_waiting().hash(&mut h);
+    app.session.script_palette_last_ticket().hash(&mut h);
+    h.finish()
+}
+
+/// Lets a waiting palette event whose start failed try again once the frame carries input, which
+/// may have changed the edit that kept it from starting.
+pub(crate) fn clear_failed_start(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if app.ui.palette_start_failed.is_some() && ctx.input(|i| !i.events.is_empty()) {
+        app.ui.palette_start_failed = None;
+    }
 }
 
 /// Starts the run of the oldest waiting palette event when no run is going. → whether one started.
@@ -485,6 +531,7 @@ pub(crate) fn start_next(app: &mut VectorcraftApp) -> bool {
         None => false,
         Some(Ok(_)) => true,
         Some(Err(e)) => {
+            app.ui.palette_start_failed = Some(edit_state(app));
             app.status(e.to_string());
             false
         }
