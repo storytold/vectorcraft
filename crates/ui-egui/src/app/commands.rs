@@ -15,6 +15,30 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
     }
 }
 
+/// The step an action records for command `id` with `params`: the PNG export's format is the engine
+/// command's own, so the step carries it, and the recording check measures the step as journaled.
+fn recorded_step(id: &str, params: &Value) -> Value {
+    let mut step = params.clone();
+    if id == "file.export.png"
+        && let Some(o) = step.as_object_mut()
+    {
+        o.insert("format".into(), serde_json::json!("png"));
+    }
+    step
+}
+
+/// The engine command that a save or an export the app writes itself stands for, which an action
+/// records as ([`vectorcraft_engine::Session::journal_performed`]). `file.save` runs `document.save`,
+/// and `file.export.png` runs `document.export` as PNG.
+fn written_command(id: &str) -> Option<&'static str> {
+    match id {
+        "file.save" => Some("document.save"),
+        "file.export.png" => Some("document.export"),
+        "document.exportSelection" => Some("document.exportSelection"),
+        _ => fileio::SaveMode::of(id).map(fileio::SaveMode::command),
+    }
+}
+
 fn substitute_style_description(font: &Value) -> Option<String> {
     if font["status"] != "substitute" {
         return None;
@@ -153,6 +177,20 @@ impl VectorcraftApp {
         }
     }
 
+    /// Journals a save or an export the app wrote, as `engine`, with its `step`. A save whose panel
+    /// is still open is journaled when its write completes, with the path the panel picked.
+    fn journal_written(&mut self, engine: &'static str, step: Value, r: &Result<Value, String>) {
+        match r {
+            Ok(v) if v.get("pending").is_some() => {
+                if let Some(uid) = self.session.active().map(|d| d.uid) {
+                    self.ui.recorded_pending_save = Some((uid, engine, step));
+                }
+            }
+            Ok(_) => self.session.journal_performed(engine, &step),
+            Err(_) => {}
+        }
+    }
+
     /// [`Self::run`]'s work.
     fn run_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_count = self.run_count.wrapping_add(1);
@@ -169,7 +207,24 @@ impl VectorcraftApp {
             io::remember_active_artboard(self);
         }
         let artboards = self.artboard_tool_state();
+        // A save or an export the app writes itself never reaches the engine's journal, so an
+        // action records it here: the check a recorded command gets, then the journal entry.
+        let written = written_command(id);
+        let step = recorded_step(id, &params);
+        if let Some(engine) = written
+            && let Err(e) = panels::actions::before_recorded_command(self, engine, &step)
+        {
+            self.ui.status = e.clone();
+            return Err(e);
+        }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
+            let r = match written {
+                Some(engine) => {
+                    self.journal_written(engine, step, &r);
+                    panels::actions::after_recorded_command(self, r)
+                }
+                None => r,
+            };
             self.ui.recording_base = None;
             self.follow_artboard_tool(artboards);
             return r;
