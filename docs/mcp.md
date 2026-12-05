@@ -9158,6 +9158,9 @@ right]`) and `current`, the selected stroke's profile (`"custom"` when it isn't 
 `stroke.widthProfile.add {name?}` saves the selected stroke's variable width (default name "Width Profile N"),
 `stroke.widthProfile.delete {name?}` removes a saved one (default: the selected stroke's; built-ins can't be deleted)
 and `stroke.widthProfile.reset` removes every saved one. `stroke.set {profile}` takes a built-in id or a saved name.
+In the app, the footer of the Profile drop-down (in the Stroke panel, the Control bar and the Properties panel) runs
+the same three commands: Add to Profiles asks for a name first, Delete Profile removes the selected stroke's saved
+profile, and Reset Profiles asks for confirmation. Right-clicking a saved profile's row offers Delete Profile for it.
 
 ```json
 {"name":"run_command","arguments":{"command":"stroke.widthProfile.add","params":{"name":"Ribbon"}}}
