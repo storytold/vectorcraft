@@ -899,6 +899,14 @@ pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMo
     Some(picked.unwrap_or((n.opacity, n.blend)))
 }
 
+/// The stored opacity as a percent for a number field's step grid.
+fn opacity_percent(opacity: f32) -> f64 {
+    let percent = f64::from(opacity) * 100.0;
+    let whole = percent.round();
+    // Recover a whole percent when it would store as the exact same f32. Keep real fractions.
+    if (whole / 100.0) as f32 == opacity { whole } else { percent }
+}
+
 /// The objects a selection field edits, as a field's edit target: the document with how many times File › Revert and
 /// Undo or Redo replaced its content (after which a node id can name another object), the selected objects (or the
 /// object targeted in the Layers panel) in id order, and the selected symbol part. A field with an unfinished value
