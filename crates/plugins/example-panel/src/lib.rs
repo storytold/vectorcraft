@@ -1,27 +1,37 @@
 //! CSV Rows: an example VectorCraft panel plug-in (plug-in ABI v1, see `docs/plugins.md`).
 //!
-//! Its panel loads a CSV file picked with its file field into the document's data sets
-//! (`dataset.import`), places a text frame bound to a variable for each of the file's columns
-//! (`text.create`, `variable.bind`), and steps the document through the rows (`dataset.next`,
-//! `dataset.prev`), one undo step per click. The document keeps the rows and which one is applied;
-//! the plug-in keeps only the file's name and its columns in the `state` the host keeps for it, so
-//! an undo never leaves the panel telling of a row the document no longer shows. Only `serde_json`
-//! is used: no imports, no WASI.
+//! Its panel reads a CSV file picked with its file field. Place Text makes a text variable and a
+//! text frame bound to it for each of the file's columns, and a data set for each of its rows
+//! (`variable.define`, `text.create`, `variable.bind`, `dataset.new`, `dataset.select`); Previous
+//! Row and Next Row step the document through the rows (`dataset.prev`, `dataset.next`). Each
+//! click is one undo step. Its manifest names those commands in `commandAllowlist`, and installing
+//! it asks for the `ui.panel` and `commands` permissions. The document keeps the variables, the rows
+//! and which one is applied; the plug-in keeps the file's name, columns and rows in the `state` the
+//! host keeps for it, and reads nothing of the document. So Place Text always makes new variables
+//! and data sets: in a document that already has one with the same name, the host refuses the
+//! click, runs none of its commands and shows why under the panel. A file with more columns or rows
+//! than one click can place is refused when it loads. Only `serde_json` is used: no imports, no WASI.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const MANIFEST: &str = r#"{
   "id": "org.vectorcraft.example.csv-rows",
   "name": "CSV Rows",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "kind": "panel",
+  "api": 2,
+  "permissions": ["ui.panel", "commands"],
+  "commandAllowlist": ["variable.define", "text.create", "variable.bind", "dataset.new", "dataset.select", "dataset.prev", "dataset.next"],
   "author": "VectorCraft contributors",
   "description": "Steps text bound to the columns of a CSV file through its rows; an example of a panel plug-in."
 }"#;
 
-/// Most columns Place Text makes a text frame for: two commands each, and an event runs at most
-/// 256.
+/// Most columns a file may have: Place Text runs three commands for each.
 const MAX_COLUMNS: usize = 32;
+
+/// Most rows a file may have: Place Text makes a data set for each. With [`MAX_COLUMNS`] and the
+/// select, a click runs at most 225 of the 256 commands an answer may hold.
+const MAX_ROWS: usize = 128;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn vc_abi_version() -> u32 {
@@ -69,16 +79,23 @@ fn answer(input: &Value) -> Result<Value, String> {
         (Some("file"), Some("csv")) => {
             let data = event["dataBase64"].as_str().unwrap_or_default();
             let bytes = base64_decode(data).ok_or("the file's bytes didn't decode")?;
-            // The host reads the rows, names them as Import Data Sets does, and keeps them in the
-            // document. When the import fails, the host keeps the state as it was.
-            commands.push(json!({"command": "dataset.import", "params": {"dataBase64": data}}));
-            state = json!({"file": event["name"], "columns": columns(&String::from_utf8_lossy(&bytes))});
+            let (columns, rows) = table(&csv_text(&bytes)?)?;
+            state = json!({"file": event["name"], "columns": columns, "rows": rows});
         }
         (Some("click"), Some("place")) => {
-            for (i, column) in columns_of(&state).iter().take(MAX_COLUMNS).enumerate() {
+            let columns = columns_of(&state);
+            for (i, column) in columns.iter().enumerate() {
+                commands.push(json!({"command": "variable.define", "params": {"name": column, "kind": "text"}}));
                 // The new text frame is selected, so the bind that follows acts on it.
                 commands.push(json!({"command": "text.create", "params": {"x": 72, "y": 96 + 36 * i, "text": column, "size": 24}}));
                 commands.push(json!({"command": "variable.bind", "params": {"variable": column}}));
+            }
+            let rows = state["rows"].as_array().cloned().unwrap_or_default();
+            for row in &rows {
+                commands.push(json!({"command": "dataset.new", "params": {"name": row["name"], "values": row["values"]}}));
+            }
+            if let Some(first) = rows.first() {
+                commands.push(json!({"command": "dataset.select", "params": {"name": first["name"]}}));
             }
         }
         (Some("click"), Some("previous")) => commands.push(json!({"command": "dataset.prev"})),
@@ -92,6 +109,9 @@ fn answer(input: &Value) -> Result<Value, String> {
 fn panel(state: &Value) -> Value {
     let columns = columns_of(state);
     let file = state["file"].as_str();
+    // The document, not the panel, knows whether the text is placed (an undo takes it away), so
+    // the buttons stay on and a click the document can't take says why under the panel.
+    let loaded = !columns.is_empty();
     let status = match file {
         Some(file) if columns.is_empty() => format!("{file}: no text columns"),
         Some(file) => format!("{file}: {}", columns.join(", ")),
@@ -100,11 +120,11 @@ fn panel(state: &Value) -> Value {
     json!({"items": [
         {"type": "file", "id": "csv", "label": "Load CSV…", "extensions": ["csv", "tsv", "txt"]},
         {"type": "text", "text": status},
-        {"type": "button", "id": "place", "label": "Place Text for Each Column", "enabled": !columns.is_empty()},
+        {"type": "button", "id": "place", "label": "Place Text for Each Column", "enabled": loaded},
         {"type": "separator"},
         {"type": "row", "items": [
-            {"type": "button", "id": "previous", "label": "◀ Previous Row", "enabled": file.is_some()},
-            {"type": "button", "id": "next", "label": "Next Row ▶", "enabled": file.is_some()},
+            {"type": "button", "id": "previous", "label": "◀ Previous Row", "enabled": loaded},
+            {"type": "button", "id": "next", "label": "Next Row ▶", "enabled": loaded},
         ]},
     ]})
 }
@@ -114,16 +134,96 @@ fn columns_of(state: &Value) -> Vec<String> {
     state["columns"].as_array().map(|c| c.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
 
-/// The text variables the header of CSV `text` names, roughly as Import Data Sets reads them: the
-/// cells of its first line that isn't blank, split at tabs when it has one and else at commas,
-/// unquoted and trimmed. Left out: a first cell `name` (it names the rows), empty cells, and
-/// cells starting with `#`, `@` or `%` (visibility, image and graph variables).
-fn columns(text: &str) -> Vec<String> {
+/// The file's text: UTF-16 with a byte-order mark, else UTF-8 with or without a byte-order mark,
+/// else Windows-1252. A file with a byte-order mark must be valid in its encoding.
+fn csv_text(bytes: &[u8]) -> Result<String, String> {
+    let utf16 = match bytes {
+        [0xFF, 0xFE, rest @ ..] => Some((rest, true)),
+        [0xFE, 0xFF, rest @ ..] => Some((rest, false)),
+        _ => None,
+    };
+    if let Some((bytes, le)) = utf16 {
+        let (units, odd) = bytes.as_chunks::<2>();
+        if !odd.is_empty() {
+            return Err("the file is not valid UTF-16".to_string());
+        }
+        let units = units.iter().map(|&c| if le { u16::from_le_bytes(c) } else { u16::from_be_bytes(c) });
+        return char::decode_utf16(units).collect::<Result<String, _>>().map_err(|_| "the file is not valid UTF-16".to_string());
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_string()),
+        Err(_) if bytes.starts_with(b"\xEF\xBB\xBF") => Err("the file is not valid UTF-8".to_string()),
+        Err(_) => {
+            const HIGH: [char; 32] = [
+                '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•',
+                '–', '\u{2014}', '˜', '™', 'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ',
+            ];
+            Ok(bytes
+                .iter()
+                .map(|&b| match b {
+                    0x80..=0x9F => HIGH[usize::from(b - 0x80)],
+                    _ => char::from(b),
+                })
+                .collect())
+        }
+    }
+}
+
+/// The text variables the header of CSV `text` names and its rows, roughly as Import Data Sets
+/// reads them: records that aren't blank, split at tabs when the first line has one and else at
+/// commas, unquoted (a quoted cell may hold line breaks) and trimmed. Left out of the columns: a
+/// first cell `name` (it names the rows), empty cells, and cells starting with `#`, `@` or `%`
+/// (visibility, image and graph variables). Each row is `{name, values}`: its first cell when the
+/// header's is `name`, else `Row <n>`, and its cell under each column. More than [`MAX_COLUMNS`]
+/// columns or [`MAX_ROWS`] rows is an error that says how many the file has.
+fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Some(line) = text.lines().find(|l| !l.trim().is_empty()) else { return Vec::new() };
-    let sep = if line.contains('\t') { '\t' } else { ',' };
-    let (mut cells, mut cell, mut quoted) = (Vec::new(), String::new(), false);
-    let mut chars = line.chars().peekable();
+    let Some(first) = text.lines().find(|l| !l.trim().is_empty()) else { return Ok((Vec::new(), Vec::new())) };
+    let sep = if first.contains('\t') { '\t' } else { ',' };
+    let mut lines = records(text, sep).into_iter();
+    let Some(header) = lines.next() else { return Ok((Vec::new(), Vec::new())) };
+    let named = header.first().is_some_and(|c| c.eq_ignore_ascii_case("name"));
+    let columns: Vec<(usize, String)> = header
+        .iter()
+        .enumerate()
+        .skip(usize::from(named))
+        .filter(|(_, c)| !c.is_empty() && !c.starts_with(['#', '@', '%']))
+        .map(|(i, c)| (i, c.clone()))
+        .collect();
+    if columns.len() > MAX_COLUMNS {
+        return Err(format!("the file has {} text columns; this panel places at most {MAX_COLUMNS}", columns.len()));
+    }
+    let lines: Vec<Vec<String>> = lines.collect();
+    if lines.len() > MAX_ROWS {
+        return Err(format!("the file has {} rows; this panel places at most {MAX_ROWS}", lines.len()));
+    }
+    let rows = lines
+        .into_iter()
+        .enumerate()
+        .map(|(n, cells)| {
+            let name = match cells.first() {
+                Some(first) if named && !first.is_empty() => first.clone(),
+                _ => format!("Row {}", n + 1),
+            };
+            let values: Map<String, Value> = columns.iter().map(|(i, c)| (c.clone(), json!(cells.get(*i).cloned().unwrap_or_default()))).collect();
+            json!({"name": name, "values": values})
+        })
+        .collect();
+    Ok((columns.into_iter().map(|(_, c)| c).collect(), rows))
+}
+
+/// The records of CSV `text`, each its cells: split at `sep` and at line breaks outside quotes,
+/// unquoted and trimmed. A record whose cells are all empty is left out.
+fn records(text: &str, sep: char) -> Vec<Vec<String>> {
+    let (mut records, mut cells, mut cell, mut quoted) = (Vec::new(), Vec::new(), String::new(), false);
+    let mut end = |cells: &mut Vec<String>, cell: &mut String| {
+        cells.push(std::mem::take(cell));
+        let record: Vec<String> = std::mem::take(cells).into_iter().map(|c| c.trim().to_string()).collect();
+        if record.iter().any(|c| !c.is_empty()) {
+            records.push(record);
+        }
+    };
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '"' if quoted && chars.peek() == Some(&'"') => {
@@ -132,12 +232,13 @@ fn columns(text: &str) -> Vec<String> {
             }
             '"' => quoted = !quoted,
             c if c == sep && !quoted => cells.push(std::mem::take(&mut cell)),
+            '\r' if !quoted && chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' if !quoted => end(&mut cells, &mut cell),
             c => cell.push(c),
         }
     }
-    cells.push(cell);
-    let named = cells.first().is_some_and(|c| c.trim().eq_ignore_ascii_case("name"));
-    cells.iter().skip(usize::from(named)).map(|c| c.trim().to_string()).filter(|c| !c.is_empty() && !c.starts_with(['#', '@', '%'])).collect()
+    end(&mut cells, &mut cell);
+    records
 }
 
 /// Standard base64 with padding, as the host encodes a file; `None` for anything else.
