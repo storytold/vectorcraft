@@ -31,6 +31,7 @@ pub(super) mod picks;
 mod place;
 mod plugin_runs;
 mod plugins;
+mod preview_canvas;
 mod printps;
 mod printtiling;
 mod quickpenbar;
