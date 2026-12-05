@@ -1,0 +1,516 @@
+//! Panel plug-ins' panels (`"kind": "panel"`, docs/plugins.md › Panels): each installed panel
+//! plug-in has a panel of its own, `plugin:<plug-in id>` ([`panel_id`]), that floats, tabs, docks
+//! and closes as any panel of the shared docking system. Window › Plug-ins lists them as the Window
+//! menu lists the other panels: an item shows its panel, checked while it shows, or hides it
+//! (`window.panel {panel, toggle: true}`). `window.pluginPanel {id}` shows one and leaves it be when
+//! it shows.
+//!
+//! The panel draws what the plug-in answered last (`plugin.panelEvent`): its `items`, top to
+//! bottom ([`Fields::item`]), with the framework's components. An item of a type this host doesn't
+//! know is left out. Closed or hidden, the panel forgets that answer ([`tidy`]). Drawn for the first
+//! time since it opened, the panel asks the plug-in what it shows (an `open` event); a button
+//! clicked, a checkbox or dropdown changed, a field's text or number committed and a file picked
+//! with a file field ([`pick_file`]) are events too, sent with the values of all the panel's fields,
+//! and the answer is drawn from then on. A plug-in that asks for selection events (`panelEvents`)
+//! is also sent one when the selection changed while its panel shows ([`selection_event`]). A
+//! failed event leaves the panel as it was and says why under it. Plug-in text is shown as it is,
+//! never translated.
+
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+
+use craft::behavior::Mixed;
+use craft::host::{PickKind, PickRequest, Picked};
+use craft::theme::variant::Tone;
+use craft::ui::buttons::Button;
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, Entry, Props as _, Scroll, Show as _, ShowContainer as _};
+use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::form::Field;
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::notices::Notice;
+use craft::ui::pickers::Select;
+use craft::ui::sections::Section;
+use craft::ui::style::TypeRole;
+use craft::ui::text::{NumberField, TextField};
+use egui::Ui;
+use serde_json::{Map, Value, json};
+use vectorcraft_plugins::panel::MAX_FILE;
+use vectorcraft_plugins::{Kind, PanelEvent, Plugin, registry};
+
+use crate::VectorcraftApp;
+use crate::file_asks::{self, Owner};
+use crate::i18n::LangExt as _;
+use crate::menus::{Node, named, placeholder};
+use crate::state::UiState;
+
+/// What every plug-in panel's id starts with.
+pub const PREFIX: &str = "plugin:";
+
+/// Window › Plug-ins while no panel plug-in is installed.
+pub const NO_PANELS: &str = "No panel plug-ins installed";
+
+/// Most items one panel draws, rows' and groups' included.
+const MAX_ITEMS: usize = 500;
+
+/// How deep rows and groups nest.
+const MAX_DEPTH: usize = 6;
+
+/// The shortest time between two selection events to one panel, in seconds.
+const SELECTION_INTERVAL: f64 = 0.25;
+
+/// What a plug-in's panel shows.
+#[derive(Clone, Debug, Default)]
+pub struct PluginPanel {
+    /// The `panel` the plug-in answered last (`null` until it answered).
+    pub panel: Value,
+    /// The fields' values, by field id: as the plug-in last gave them, then as they were set.
+    pub values: Map<String, Value>,
+    /// Whether each group is open, by its id (its label when it has none), once it was folded or
+    /// unfolded; a group not in it is as its item's `open` says.
+    pub groups: BTreeMap<String, bool>,
+    /// Why the last event failed.
+    pub error: Option<String>,
+    /// The selection the plug-in was given with its last event ([`selection_key`]).
+    pub seen: Option<u64>,
+    /// When it was last sent a selection event (egui's input time, in seconds).
+    pub selection_at: Option<f64>,
+    /// The installation of the plug-in that answered ([`Plugin::serial`]).
+    pub serial: u64,
+}
+
+/// The id of plug-in `plugin`'s panel (`plugin:org.example.shapes`).
+pub fn panel_id(plugin: &str) -> String {
+    format!("{PREFIX}{plugin}")
+}
+
+/// The plug-in id of plug-in panel `panel`.
+pub(crate) fn parse(panel: &str) -> Option<&str> {
+    let id = panel.strip_prefix(PREFIX)?;
+    let valid = !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    valid.then_some(id)
+}
+
+/// The installed panel plug-in `id`.
+fn installed(id: &str) -> Option<Arc<Plugin>> {
+    registry::get(id).filter(|p| p.manifest().kind == Kind::Panel)
+}
+
+/// The plug-in's name as a menu or tab shows it: in the UI language from its translations.
+fn name(p: &Plugin) -> String {
+    p.manifest().shown_name(crate::i18n::current().code()).trim_end_matches('…').to_string()
+}
+
+/// Plug-in panel `panel`'s tab label: its plug-in's name, else its id once the plug-in is gone.
+pub(crate) fn tab_label(panel: &str) -> Option<String> {
+    let id = parse(panel)?;
+    Some(installed(id).map_or_else(|| id.to_string(), |p| name(&p)))
+}
+
+/// Window › Plug-ins: the installed panel plug-ins, each an item that shows or hides its panel as
+/// the Window menu's other panel items do, or a disabled row while none is installed.
+pub fn window_menu() -> Vec<Node> {
+    let items: Vec<Node> = registry::list()
+        .iter()
+        .filter(|p| p.manifest().kind == Kind::Panel)
+        .map(|p| named(name(p), "window.panel", json!({ "panel": panel_id(p.id()), "toggle": true })))
+        .collect();
+    if items.is_empty() { vec![placeholder(NO_PANELS)] } else { items }
+}
+
+/// The open plug-in panels.
+fn open_panels(ui: &UiState) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for p in crate::panel_docking::layout_of(ui).panels() {
+        if p.starts_with(PREFIX) && !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+/// `window.pluginPanel {id}`: show panel plug-in `id`'s panel as `window.panel` does (floating the
+/// first time, else where it was, with its group when they were hidden together), and leave it be
+/// when it shows. → `{open: id, panel}`
+pub(crate) fn open_command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let id = p.get("id").and_then(Value::as_str).ok_or("missing `id`: a panel plug-in (see plugin.list)")?;
+    let plugin = registry::get(id).ok_or_else(|| format!("no plug-in `{id}` (see plugin.list)"))?;
+    if plugin.manifest().kind != Kind::Panel {
+        return Err(format!("`{id}` is a {}, not a panel", plugin.manifest().kind.name()));
+    }
+    let panel = panel_id(id);
+    crate::panel_docking::reveal_panel(app, &panel)?;
+    Ok(json!({ "open": id, "panel": panel }))
+}
+
+/// Float plug-in panel `panel`.
+pub(crate) fn float(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
+    app.run("window.panel.float", json!({ "panel": panel }))
+}
+
+/// Per frame, before the panels are drawn: close the panels of plug-ins that are gone, and forget
+/// what each panel that isn't open (closed, or hidden with its group) showed, so that opened again,
+/// however it is, it asks its plug-in afresh. A panel behind another tab is open and remembers. A
+/// panel whose plug-in was installed again since it answered forgets too, and asks the new one.
+/// While plug-ins still load in the background (at launch), a panel whose plug-in isn't installed
+/// yet stays open: the workspace restores it before its plug-in loads.
+pub fn tidy(app: &mut VectorcraftApp) {
+    let loading = app.session.plugins_loading();
+    tidy_with(app, loading);
+}
+
+/// [`tidy`], with `loading` whether plug-ins still load in the background.
+pub(super) fn tidy_with(app: &mut VectorcraftApp, loading: bool) {
+    for panel in open_panels(&app.ui) {
+        let gone = parse(&panel).is_none_or(|id| !loading && installed(id).is_none());
+        if gone && let Err(e) = app.run("window.panel.close", json!({ "panel": panel })) {
+            app.status(e);
+        }
+    }
+    let open = open_panels(&app.ui);
+    app.ui.plugin_panels.retain(|id, view| open.contains(&panel_id(id)) && installed(id).is_some_and(|p| p.serial() == view.serial));
+}
+
+/// Sends `event` to panel plug-in `id` with its fields' values, and keeps the answer, or why it
+/// failed. The plug-in was given the selection as it was before the commands it answered with ran,
+/// which it is then sent a selection event for, when it asks for them and they changed it.
+fn send(app: &mut VectorcraftApp, id: &str, event: Value) {
+    let values = app.ui.plugin_panels.get(id).map_or_else(|| json!({}), |p| Value::Object(p.values.clone()));
+    let seen = selection_key(app);
+    let serial = installed(id).map_or(0, |p| p.serial());
+    let r = app.run("plugin.panelEvent", json!({ "id": id, "event": event, "values": values }));
+    let view = app.ui.plugin_panels.entry(id.to_string()).or_default();
+    // Also when it failed: the same selection isn't sent again and again.
+    view.seen = Some(seen);
+    view.serial = serial;
+    match r {
+        Ok(v) => {
+            view.panel = v.get("panel").cloned().unwrap_or(Value::Null);
+            let before = std::mem::take(&mut view.values);
+            given_values(&view.panel, &before, &mut view.values, 0);
+            view.error = None;
+        }
+        Err(e) => view.error = Some(e),
+    }
+}
+
+/// Sends the events of one pass of panel plug-in `id` (a field's edit committed as a button is
+/// clicked) in the order they happened, each with the values as the answer before it left them
+/// ([`send`]). One that fails stops the rest: the panel then says why.
+pub(super) fn send_all(app: &mut VectorcraftApp, id: &str, events: Vec<Value>) {
+    for event in events {
+        send(app, id, event);
+        if app.ui.plugin_panels.get(id).is_none_or(|v| v.error.is_some()) {
+            break;
+        }
+    }
+}
+
+/// What a selection event tells apart: the active document and the objects selected in it, in
+/// order (not their anchors, nor edits to them).
+fn selection_key(app: &VectorcraftApp) -> u64 {
+    let mut h = DefaultHasher::new();
+    match app.session.active() {
+        Some(d) => (d.uid, &d.selection.objects).hash(&mut h),
+        None => 0u8.hash(&mut h),
+    }
+    h.finish()
+}
+
+/// Panel plug-in `id`, which asks for selection events, while its panel shows: sent one when the
+/// selection changed since its last event ([`selection_key`]). Not while a drag or typing goes on
+/// (once it ends), and at most every [`SELECTION_INTERVAL`] seconds: a change within that is sent
+/// once it has passed, a frame being asked for then.
+fn selection_event(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) {
+    if app.session.in_interaction() {
+        return;
+    }
+    let Some(view) = app.ui.plugin_panels.get(id) else { return };
+    if view.seen == Some(selection_key(app)) {
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    if let Some(wait) = view.selection_at.map(|at| at + SELECTION_INTERVAL - now).filter(|w| *w > 0.0) {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        return;
+    }
+    if let Some(v) = app.ui.plugin_panels.get_mut(id) {
+        v.selection_at = Some(now);
+    }
+    send(app, id, json!({ "type": "selection" }));
+}
+
+/// Takes into `values` the values of the fields of `panel` (an answer, or a row or group in it,
+/// folded or not): the value the answer gives a field, else the one it had in `before`. A field the
+/// answer no longer has keeps no value.
+fn given_values(panel: &Value, before: &Map<String, Value>, values: &mut Map<String, Value>, depth: usize) {
+    let Some(items) = panel.get("items").and_then(Value::as_array) else { return };
+    for item in items.iter().take(MAX_ITEMS) {
+        if let Some(id) = item.get("id").and_then(Value::as_str)
+            && let Some(v) = item.get("value").or_else(|| before.get(id))
+        {
+            values.insert(id.to_string(), v.clone());
+        }
+        if depth < MAX_DEPTH {
+            given_values(item, before, values, depth + 1);
+        }
+    }
+}
+
+/// Plug-in panel `panel`'s contents (the dock or its floating group draws its tab).
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
+    let Some(id) = parse(panel).map(str::to_string) else { return };
+    let Some(plugin) = installed(&id) else {
+        Text::new(tl!("This plug-in is no longer installed.")).shade(Shade::Muted).show(ui);
+        return;
+    };
+    if !app.ui.plugin_panels.contains_key(&id) {
+        send(app, &id, json!({ "type": "open" }));
+    }
+    let Some(view) = app.ui.plugin_panels.get(&id).cloned() else { return };
+    let (mut values, mut groups) = (view.values, view.groups);
+    let mut events = Vec::new();
+    let mut pick = None;
+    let mut budget = MAX_ITEMS;
+    let can_pick = file_asks::can(app, PickKind::Open);
+    // Items taller than the panel scroll, the error under them included.
+    Stack::new().id_salt((panel, "scroll")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
+        if let Some(items) = view.panel.get("items").and_then(Value::as_array) {
+            let mut f =
+                Fields { panel: &id, values: &mut values, groups: &mut groups, events: &mut events, pick: &mut pick, can_pick, budget: &mut budget };
+            f.items(ui, items, 0);
+        }
+        if let Some(e) = &view.error {
+            Notice::new(Tone::Bad, e.clone()).show(ui);
+        }
+    });
+    if let Some(v) = app.ui.plugin_panels.get_mut(&id) {
+        (v.values, v.groups) = (values, groups);
+    }
+    send_all(app, &id, events);
+    if let Some((target, extensions)) = pick {
+        pick_file(app, &id, target, extensions);
+    }
+    if plugin.manifest().panel_events.contains(&PanelEvent::Selection) {
+        selection_event(app, ui.ctx(), &id);
+    }
+}
+
+/// File field `target` of panel plug-in `id` clicked: an open dialog for files with `extensions`
+/// (any file without them), and the file picked sent as a `file` event with its name and bytes,
+/// never its folder. A file that can't be read, or is larger than a panel takes, sends nothing and
+/// is said under the panel. A file picked after the plug-in was installed again sends nothing.
+fn pick_file(app: &mut VectorcraftApp, id: &str, target: String, extensions: Vec<String>) {
+    let id = id.to_string();
+    let exts: Vec<&str> = extensions.iter().map(String::as_str).collect();
+    let mut request = PickRequest::open("plugin-panel");
+    if !exts.is_empty() {
+        request = request.filter(exts.join(", ").to_uppercase(), &exts);
+    }
+    let owner = if app.session.active().is_some() { Owner::Document } else { Owner::Free };
+    // A file picked for this installation of the plug-in never goes to one installed in its place
+    // while the dialog was open.
+    let serial = installed(&id).map(|p| p.serial());
+    let asker = id.clone();
+    let current = move |_: &VectorcraftApp| installed(&asker).map(|p| p.serial()) == serial;
+    file_asks::ask_while(app, request, owner, current, move |app, picked| {
+        match read_picked(app, picked)? {
+            Ok((name, bytes)) => {
+                let event = json!({ "type": "file", "target": target, "name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes) });
+                send(app, &id, event);
+            }
+            Err(e) => app.ui.plugin_panels.entry(id).or_default().error = Some(e),
+        }
+        Ok(Value::Null)
+    });
+}
+
+// The message below names the size.
+const _: () = assert!(MAX_FILE == 4 << 20);
+
+/// The name, without its folder, and the bytes of the file `picked` for a panel: as the browser
+/// read it, or read from its path, at most [`MAX_FILE`] bytes. `Err` when the pick was cancelled;
+/// `Ok(Err)` says why a file can't be sent.
+fn read_picked(app: &VectorcraftApp, picked: Picked) -> Result<Result<(String, Vec<u8>), String>, String> {
+    let (name, bytes) = match picked {
+        Picked::Failed(error) => return Ok(Err(error)),
+        Picked::Cancelled => return Err("cancelled".to_string()),
+        Picked::Contents(files) => files.into_iter().next().ok_or("cancelled")?,
+        picked => {
+            let path = picked.first_path().ok_or("cancelled")?;
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let path = path.to_string_lossy();
+            let read = match (&app.services.read_head, &app.services.read) {
+                (Some(read), _) => read(&path, MAX_FILE + 1),
+                (None, Some(read)) => read(&path),
+                _ => Err("no file reader".to_string()),
+            };
+            match read {
+                Ok(bytes) => (name, bytes),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+    };
+    let name = std::path::Path::new(&name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if bytes.len() > MAX_FILE {
+        return Ok(Err(tl!("The file is larger than 4 MiB, the most a plug-in panel is given.").to_string()));
+    }
+    Ok(Ok((name, bytes)))
+}
+
+/// The file extensions a file field's `extensions` list: lower-case letters and digits, 1-16 of
+/// them each, at most 16 extensions; others are left out.
+fn extensions(it: &Value) -> Vec<String> {
+    let valid = |e: &&str| (1..=16).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let list = it.get("extensions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    list.iter().filter_map(Value::as_str).filter(valid).take(16).map(str::to_string).collect()
+}
+
+/// What drawing a panel's items collects: the values set, the groups folded, and the events to
+/// send, in order.
+struct Fields<'a> {
+    panel: &'a str,
+    values: &'a mut Map<String, Value>,
+    groups: &'a mut BTreeMap<String, bool>,
+    events: &'a mut Vec<Value>,
+    /// The file field clicked: its id and the extensions it takes.
+    pick: &'a mut Option<(String, Vec<String>)>,
+    /// Whether file fields can show an open dialog here.
+    can_pick: bool,
+    /// How many more items may be drawn.
+    budget: &'a mut usize,
+}
+
+impl Fields<'_> {
+    fn items(&mut self, ui: &mut Ui, items: &[Value], depth: usize) {
+        for it in items {
+            if *self.budget == 0 {
+                return;
+            }
+            *self.budget -= 1;
+            self.item(ui, it, depth);
+        }
+    }
+
+    /// One item: `text`, `heading`, `separator`, `button`, `file` (a button that opens a file
+    /// dialog for its `extensions`; off where the app can show none), `string` (a text field,
+    /// `multiline` for several lines), `number` and `int` (`min`, `max`, `step`, `unit`), `bool` (a
+    /// checkbox), `choice` (a dropdown of `options`), `row` (its `items` side by side) or `group`
+    /// (its `items` under a `label` that folds, `open` at first unless it says `false`). A control
+    /// is named by its `label`, else by its `id`.
+    fn item(&mut self, ui: &mut Ui, it: &Value, depth: usize) {
+        let s = |k: &str| it.get(k).and_then(Value::as_str).unwrap_or_default();
+        let id = s("id");
+        let label = if s("label").is_empty() { id.to_string() } else { s("label").to_string() };
+        let key = (self.panel.to_string(), id.to_string());
+        let enabled = it.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        match s("type") {
+            "text" => {
+                Text::new(s("text").to_string()).show(ui);
+            }
+            "heading" => {
+                Text::new(s("text").to_string()).role(TypeRole::BodyStrong).show(ui);
+            }
+            "separator" => {
+                Divider::horizontal().show(ui);
+            }
+            "button" if !id.is_empty() => {
+                if Button::new(label).id_salt(key).enabled(enabled).show(ui).clicked() {
+                    self.events.push(json!({ "type": "click", "target": id }));
+                }
+            }
+            "file" if !id.is_empty() => {
+                if Button::new(label).id_salt(key).enabled(enabled && self.can_pick).show(ui).clicked() {
+                    *self.pick = Some((id.to_string(), extensions(it)));
+                }
+            }
+            "string" if !id.is_empty() => {
+                let lines = if it.get("multiline").and_then(Value::as_bool).unwrap_or(false) { 4 } else { 1 };
+                let now = self.values.get(id).and_then(Value::as_str).unwrap_or_default().to_string();
+                let mut typed = None;
+                Field::new(label.clone()).id_salt(key.clone()).show(ui, |ui, _| {
+                    typed = TextField::new(label.clone(), Bind::given(now.clone()))
+                        .lines(lines)
+                        .id_salt(key.clone())
+                        .show(ui)
+                        .events
+                        .committed()
+                        .cloned();
+                });
+                if let Some(text) = typed.filter(|t| *t != now) {
+                    self.set(id, json!(text));
+                }
+            }
+            kind @ ("number" | "int") if !id.is_empty() => {
+                let int = kind == "int";
+                let num = |k: &str| it.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
+                let (min, max) = (num("min").unwrap_or(-1e9), num("max").unwrap_or(1e9));
+                // An `int` takes the whole numbers within its bounds; with none there, it sends nothing.
+                let (min, max) = if int { (min.ceil(), max.floor()) } else { (min, max.max(min)) };
+                let fits = min <= max;
+                let max = max.max(min);
+                let now = self.values.get(id).and_then(Value::as_f64).unwrap_or(0.0);
+                let (step, unit) = (num("step").filter(|s| *s > 0.0), s("unit"));
+                let mut typed = None;
+                Field::new(label.clone()).id_salt(key.clone()).show(ui, |ui, _| {
+                    let mut field = NumberField::new(label.clone(), Bind::given(Some(now))).range(min..=max).id_salt(key.clone());
+                    if let Some(step) = step {
+                        field = field.step(step);
+                    }
+                    if !unit.is_empty() {
+                        field = field.unit(unit.to_string());
+                    }
+                    if int {
+                        field = field.commit_decimals(0);
+                    }
+                    typed = field.show(ui).edit.events.committed().copied().flatten();
+                });
+                let typed = typed.filter(|_| fits).map(|v| (if int { v.round() } else { v }).clamp(min, max));
+                if let Some(v) = typed.filter(|v| *v != now) {
+                    self.set(id, if int { json!(v as i64) } else { json!(v) });
+                }
+            }
+            "bool" if !id.is_empty() => {
+                let on = self.values.get(id).and_then(Value::as_bool).unwrap_or(false);
+                if let Some(now) = Checkbox::new(Bind::given(on)).label(label).id_salt(key).show(ui).value().copied().filter(|now| *now != on) {
+                    self.set(id, json!(now));
+                }
+            }
+            "choice" if !id.is_empty() => {
+                let options: Vec<&str> =
+                    it.get("options").and_then(Value::as_array).map(|o| o.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                let entries: Vec<Entry<usize>> = options.iter().enumerate().map(|(i, o)| Entry::new(i, o.to_string())).collect();
+                let now = self.values.get(id).and_then(Value::as_str).and_then(|v| options.iter().position(|o| *o == v));
+                let mut picked = None;
+                Field::new(label.clone()).id_salt(key.clone()).show(ui, |ui, _| {
+                    let value = now.map_or(Mixed::Mixed, Mixed::Same);
+                    picked = Select::new(label.clone(), Bind::given(value), &entries).id_salt(key.clone()).show(ui).events.committed().copied();
+                });
+                if let Some(o) = picked.filter(|i| Some(*i) != now).and_then(|i| options.get(i)) {
+                    self.set(id, json!(o));
+                }
+            }
+            "row" if depth < MAX_DEPTH => {
+                let items = it.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+                Row::new().wrap(true).show(ui, |ui, _| self.items(ui, &items, depth + 1));
+            }
+            "group" if depth < MAX_DEPTH => {
+                let items = it.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+                let group = if id.is_empty() { label.clone() } else { id.to_string() };
+                let mut open = self.groups.get(&group).copied().unwrap_or_else(|| it.get("open").and_then(Value::as_bool).unwrap_or(true));
+                Section::new(label).id_salt((self.panel.to_string(), "group", group.clone())).open(Bind::bound(&mut open)).show(ui, |ui, _| {
+                    self.items(ui, &items, depth + 1);
+                });
+                self.groups.insert(group, open);
+            }
+            _ => {}
+        }
+    }
+
+    /// Field `id` was set to `value`: an event to send.
+    fn set(&mut self, id: &str, value: Value) {
+        self.values.insert(id.to_string(), value.clone());
+        self.events.push(json!({ "type": "change", "target": id, "value": value }));
+    }
+}

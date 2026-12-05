@@ -3504,7 +3504,7 @@ fn a_module_without_permissions_ends_the_grant_kept_in_the_store() {
     assert!(vectorcraft_plugins::registry::get(other).is_some());
 
     // So does an entry this version can't read, and a grant held only by the process.
-    let future = json!({"id": id, "hash": "00", "permissions": ["doc.read", "ui.panel"]});
+    let future = json!({"id": id, "hash": "00", "permissions": ["doc.read", "ui.tool"]});
     std::fs::write(&grants, crate::store::signed_grants_file(&folder.0, &json!([future, other_entry]).to_string())).unwrap();
     vectorcraft_plugins::registry::remove(id);
     vectorcraft_plugins::registry::grant(GrantToken::after_engine_approval(Grant {
@@ -5743,7 +5743,7 @@ fn grants_this_version_cant_read_are_kept() {
     let kept_wasm = asking(kept, r#"["doc.read"]"#, &empty);
     let added_wasm = asking(added, r#"["doc.read"]"#, &empty);
     let later_wasm = asking(later, r#"["doc.read"]"#, &empty);
-    let future = json!({"id": later, "hash": "00", "permissions": ["doc.read", "ui.panel"]});
+    let future = json!({"id": later, "hash": "00", "permissions": ["doc.read", "ui.tool"]});
     let invalid = json!({"id": "bad id/", "hash": "00", "permissions": ["doc.read"]});
     let grant = json!({"id": kept, "hash": vectorcraft_plugins::permissions::sha256_hex(&kept_wasm), "permissions": ["doc.read"]});
     let grants = folder.0.join("grants.json");
@@ -5782,7 +5782,7 @@ fn grants_this_version_cant_read_are_kept() {
     // The file stays within the 1 MiB it is read up to: compact when pretty-printing would pass it,
     // and left as it is when even compact would.
     let cap = 1 << 20;
-    let many: Vec<Value> = (0..14_000).map(|i| json!({"id": format!("x.{i}"), "hash": "00", "permissions": ["ui.panel"]})).collect();
+    let many: Vec<Value> = (0..14_000).map(|i| json!({"id": format!("x.{i}"), "hash": "00", "permissions": ["ui.tool"]})).collect();
     let compact = crate::store::signed_grants_file(&folder.0, &serde_json::to_string(&many).unwrap());
     assert!(compact.len() < cap && serde_json::to_vec_pretty(&many).unwrap().len() > cap);
     std::fs::write(&grants, &compact).unwrap();
@@ -5795,7 +5795,7 @@ fn grants_this_version_cant_read_are_kept() {
     run(&mut s, "plugin.remove", json!({"id": added}));
     let full = crate::store::signed_grants_file(
         &folder.0,
-        &json!([{"id": "x.full", "hash": "0".repeat(cap - 250), "permissions": ["ui.panel"]}]).to_string(),
+        &json!([{"id": "x.full", "hash": "0".repeat(cap - 250), "permissions": ["ui.tool"]}]).to_string(),
     );
     assert!(full.len() < cap);
     std::fs::write(&grants, &full).unwrap();
@@ -8188,6 +8188,34 @@ fn a_calling_run_made_away_from_the_session_is_one_undo_step() {
     assert!(s.doc().unwrap().doc.node(a).is_some());
     assert_eq!(s.doc().unwrap().selection.objects, vec![a], "undo brings back the selection the run started from");
     run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// While a run made away from the session holds the documents, a panel's answer with commands is
+/// refused before it touches the run's undo step, which stays one step.
+#[test]
+fn a_panel_event_waits_for_a_calling_run_made_away_from_the_session() {
+    use cmd::plugin::FilterRun;
+    let (id, panel) = ("test.engine.callsawaypanel", "test.engine.callsawaypanel.panel");
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    let manifest = tpl::panel(panel, r#"["shape.rectangle"]"#, "[]");
+    let answer = r#"{"panel":{},"commands":[{"command":"shape.rectangle","params":{"x":0,"y":0,"width":5,"height":5}}]}"#;
+    let wasm = wat::parse_str(tpl::returning(&manifest, answer)).unwrap();
+    let grant: Value = serde_json::from_str(tpl::PANEL_PERMISSIONS).unwrap();
+    run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+    let (a, b) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let before = s.doc().unwrap().history.undo.len();
+    let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
+    let click = json!({"id": panel, "event": {"type": "click", "target": "add"}});
+    assert!(matches!(s.execute("plugin.panelEvent", &click), Err(EngineError::PluginBusy)));
+    let output = run_job_away(&mut s, &job);
+    s.hand_in_plugin_calls(output);
+    run(&mut s, "plugin.run", json!({"id": id}));
+    assert!(s.doc().unwrap().doc.node(a).is_none() && s.doc().unwrap().doc.node(b).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 1, "the run is still one undo step");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+    run(&mut s, "plugin.remove", json!({"id": panel}));
 }
 
 /// A run made away from the session that ends without an output changes nothing: what its calls

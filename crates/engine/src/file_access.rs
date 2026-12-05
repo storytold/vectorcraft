@@ -1490,6 +1490,27 @@ mod tests {
     }
 
     #[test]
+    fn no_roots_refuse_every_path() {
+        let (base, roots) = folders("no-roots");
+        let file = s(base.join("in/a.svg"));
+        let none = AutomationRoots::none();
+        assert_eq!(none.describe(), "read none; write none");
+        confine(Some(&none), || {
+            assert!(check_read(&file).unwrap_err().contains("read authority is absent"));
+            assert!(check_write(&s(base.join("out/x.png"))).unwrap_err().contains("write authority is absent"));
+            assert_eq!(unconfined(|| check_read(&file)), Ok(()), "the app's own folders");
+        });
+        // Inside roots in force, a path in them is refused too.
+        confine(Some(&roots), || {
+            assert_eq!(check_read(&file), Ok(()));
+            assert!(confine(Some(&none), || check_read(&file)).is_err());
+            assert_eq!(check_read(&file), Ok(()), "restored after the inner scope");
+        });
+        assert_eq!(check_read(&file), Ok(()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn links_are_followed_before_comparing() {
         let (base, roots) = folders("links");
         #[cfg(unix)]

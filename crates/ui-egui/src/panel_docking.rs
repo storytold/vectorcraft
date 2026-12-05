@@ -112,10 +112,15 @@ fn is_rail(id: &str) -> bool {
     id == crate::toolbar::TOOLS || id.starts_with("toolbar:") || id.starts_with("strip:")
 }
 
-/// Does the app know panel `id`: the canvas, a Window-menu panel, a tool rail or a library panel?
-/// Rail and library keys are made at run time, so they are known by their form.
+/// Does the app know panel `id`: the canvas, a Window-menu panel, a tool rail, a library panel or a
+/// plug-in panel? Rail, library and plug-in keys are made at run time, so they are known by their
+/// form.
 pub(crate) fn registered(id: &str) -> bool {
-    id == CANVAS || is_rail(id) || crate::panels::library_panel::parse(id).is_some() || normalize(id) == Some(id)
+    id == CANVAS
+        || is_rail(id)
+        || crate::panels::library_panel::parse(id).is_some()
+        || crate::panels::plugin_panel::parse(id).is_some()
+        || normalize(id) == Some(id)
 }
 
 /// The registered id `raw` names: a Window-menu panel by its id or English name in any case, or a
@@ -477,6 +482,9 @@ fn place_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
     let hidden = app.ui.dock_workspace.hidden().iter().any(|(p, _)| p == panel);
     if !layout.contains(&id) && !hidden && crate::panels::library_panel::parse(panel).is_some() {
         return crate::panels::library_panel::float(app, panel);
+    }
+    if !layout.contains(&id) && !hidden && crate::panels::plugin_panel::parse(panel).is_some() {
+        return crate::panels::plugin_panel::float(app, panel);
     }
     let value = if hidden { restore_hidden_group(app, panel)? } else { shared_command(app, "window.panel.activate", &json!({"panel": panel}))? };
     Ok(match floating_window(layout_of(&app.ui), panel) {
@@ -1179,7 +1187,7 @@ pub(crate) struct Specs {
     lang: &'static str,
     /// Each toolbar made with New Toolbar: its id and name.
     toolbars: Vec<(u32, String)>,
-    /// Each library panel of the layout: its id and tab text.
+    /// Each library or plug-in panel of the layout: its id and tab text.
     libraries: Vec<(String, String)>,
     /// Each tool rail of the layout: its id and the grid its column steps in ([`crate::toolbar::dock_grid`]).
     #[plain_data(assume = "a dock grid is plain numbers")]
@@ -1192,7 +1200,11 @@ impl Specs {
         let libraries = layout_of(&app.ui)
             .panels()
             .into_iter()
-            .filter_map(|panel| crate::panels::library_panel::tab_label(app, panel).map(|label| (panel.clone(), label)))
+            .filter_map(|panel| {
+                crate::panels::library_panel::tab_label(app, panel)
+                    .or_else(|| crate::panels::plugin_panel::tab_label(panel))
+                    .map(|label| (panel.clone(), label))
+            })
             .collect();
         let grids = layout_of(&app.ui)
             .panels()
@@ -1242,7 +1254,10 @@ impl PanelSpecs<String> for Specs {
             Some((_, grid)) => spec.grid(*grid),
             None => spec.limits(SizeLimits::at_least(egui::vec2(PANEL_MIN_WIDTH, 0.0))),
         };
-        let icon = crate::state::rail_panel(panel).map(|p| p.2).or_else(|| crate::panels::library_panel::parse(panel).map(|_| "library"));
+        let icon = crate::state::rail_panel(panel)
+            .map(|p| p.2)
+            .or_else(|| crate::panels::library_panel::parse(panel).map(|_| "library"))
+            .or_else(|| crate::panels::plugin_panel::parse(panel).map(|_| "layout-grid"));
         match icon {
             Some(icon) => spec.icon(IconSpec::svg(IconId::new(icon))),
             None => spec,

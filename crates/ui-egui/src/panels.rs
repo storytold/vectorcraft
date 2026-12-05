@@ -39,6 +39,7 @@ pub mod opentype;
 pub mod paragraph;
 pub mod pathfinder;
 pub mod pattern_options;
+pub mod plugin_panel;
 pub mod preflight;
 pub mod properties;
 pub mod retype;
@@ -625,6 +626,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         crate::addons::pen::ID => crate::addons::pen::show(app, ui),
         crate::addons::units::ID => crate::addons::units::show(app, ui),
         id if library_panel::parse(id).is_some() => library_panel::show(app, ui, id),
+        id if plugin_panel::parse(id).is_some() => plugin_panel::show(app, ui, id),
         _ => {
             Text::new(tl!("This panel is on the roadmap (see the parity plan).")).shade(Shade::Muted).show(ui);
         }
@@ -1575,6 +1577,8 @@ mod tests_menu_names;
 mod tests_panel_rows;
 #[cfg(test)]
 mod tests_panel_spacing;
+#[cfg(test)]
+mod tests_plugin_panel;
 #[cfg(test)]
 mod tests_script_console;
 #[cfg(test)]
