@@ -593,8 +593,8 @@ impl Renderer {
     }
 
     /// The inputs a raster of `n`'s content, which reads `reads`, is drawn with in frame `f`: the
-    /// color settings, the edge smoothing, the hidden objects, whether dashed strokes draw as solid
-    /// lines, the document's raster effects resolution (which a Rasterize or De-Interlace anywhere
+    /// color settings, the edge smoothing, the hidden objects, whether guides and template layers
+    /// are left out, whether dashed strokes draw as solid lines, the document's raster effects resolution (which a Rasterize or De-Interlace anywhere
     /// in the content follows), the knockout `n` inherits and, while `n` holds the isolated group,
     /// isolation mode; the pattern definitions, symbols and
     /// brush library it reads; for images and placed documents their pixels and files, the
@@ -610,8 +610,8 @@ impl Renderer {
         let doc = self.doc_inputs(f.doc);
         let mut h = DefaultHasher::new();
         (doc.cms, f.opts.anti_alias.threshold(), self.knockout, f.doc.raster_effects_ppi.to_bits()).hash(&mut h);
-        // Cached effects on containers can include paths made into guides.
-        f.opts.hide_guides.hash(&mut h);
+        // Cached effects on containers can include paths made into guides and template layers.
+        (f.opts.hide_guides, f.opts.hide_templates, f.opts.skip_templates).hash(&mut h);
         // Cached effects can include dashed strokes drawn as solid lines.
         f.opts.solid_dashes.hash(&mut h);
         f.hidden_inputs.hash(&mut h);
