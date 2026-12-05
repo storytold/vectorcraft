@@ -636,17 +636,18 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     true
 }
 
-fn command_params(app: &mut VectorcraftApp, st: &mut TraceUi) -> Value {
-    // A group the active document does not have traces with All, as the panel shows.
-    if !st.params["colorGroup"].is_null() && color_group(app, &st.params).is_none() {
-        st.params["colorGroup"] = Value::Null;
-    }
+fn command_params(app: &mut VectorcraftApp, st: &TraceUi) -> Value {
     // The settings are complete, so with a preset that no longer exists (a deleted saved one) they
     // are traced over Default, and the object shows Custom.
     let list = presets(app);
     let known = find_preset(&list.presets, &st.preset).map(|p| p.0.as_str());
     let preset = known.filter(|_| st.preset != "Custom").unwrap_or("Default");
-    json!({ "preset": preset, "params": st.params, "view": st.view.id() })
+    let mut command = json!({ "preset": preset, "params": st.params, "view": st.view.id() });
+    // Use All in a document without the group. Keep the panel choice for drawings that have it.
+    if !st.params["colorGroup"].is_null() && color_group(app, &st.params).is_none() {
+        command["params"]["colorGroup"] = Value::Null;
+    }
+    command
 }
 
 fn trace(app: &mut VectorcraftApp, st: &mut TraceUi) {
@@ -906,7 +907,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if !ui.is_sizing_pass() {
         // The web build traces synchronously. Automatic preview there needs a worker first.
-        let params = (preview && t.is_image && !trace_clicked && !cfg!(target_arch = "wasm32")).then(|| command_params(app, &mut st));
+        let params = (preview && t.is_image && !trace_clicked && !cfg!(target_arch = "wasm32")).then(|| command_params(app, &st));
         preview::update(app, ui.ctx(), params);
     }
     app.ui.image_trace_panel.shown = st;

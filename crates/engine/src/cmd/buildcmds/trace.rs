@@ -1053,7 +1053,11 @@ impl TraceRun {
     /// Does it still apply: would the command trace the same object, image, pixels and settings
     /// now, in the document it was prepared in, with no File › Revert since?
     pub fn current(&self, s: &Session) -> bool {
-        prepare(s, self.command, &self.params).is_ok_and(|now| now.inputs == self.prepared.inputs)
+        self.matching_prepared(s).is_some()
+    }
+
+    fn matching_prepared(&self, s: &Session) -> Option<Prepared> {
+        prepare(s, self.command, &self.params).ok().filter(|now| now.inputs == self.prepared.inputs)
     }
 
     /// Has File › Revert replaced the content of the document it was prepared in since then? False
@@ -1073,11 +1077,14 @@ impl TraceRun {
     /// The drawing as it would appear with this trace in place. The returned document is for
     /// rendering only; the session and the traced result remain available for the actual edit.
     pub fn preview_document(&self, s: &Session, traced: &Traced) -> Result<Document> {
-        if self.command != "imageTrace.make" || traced.inputs != self.prepared.inputs || !self.current(s) {
-            return Err(EngineError::Other("The Image Trace preview no longer matches the drawing".into()));
+        let mismatch = || EngineError::Other("The Image Trace preview no longer matches the drawing".into());
+        if self.command != "imageTrace.make" || traced.inputs != self.prepared.inputs {
+            return Err(mismatch());
         }
+        // Equivalent 8-bit trace colors can still have different placement paints.
+        let prepared = self.matching_prepared(s).ok_or_else(mismatch)?;
         let mut doc = s.doc()?.doc.as_ref().clone();
-        place_trace(&mut doc, &self.prepared, traced, false, false)?;
+        place_trace(&mut doc, &prepared, traced, false, false)?;
         Ok(doc)
     }
 

@@ -8864,6 +8864,34 @@ fn an_image_trace_preview_only_changes_its_render_document() {
     assert!(run.preview_document(&s, &traced).is_err());
 }
 
+#[test]
+fn image_trace_preview_uses_current_paint_for_equivalent_trace_colors() {
+    let mut s = session();
+    let img = image_doc(&mut s);
+    s.execute("swatch.newGroup", &json!({"name": "Inks"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Gray Ink", "color": {"gray": 0.5}, "group": "Inks"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Paper White", "color": "#ffffff", "group": "Inks"})).unwrap();
+    let p = json!({"id": img.0, "params": {"mode": "color", "palette": "documentLibrary", "colorGroup": "Inks", "colors": 2}});
+    let run = cmd::TraceRun::prepare(&s, "imageTrace.make", &p).unwrap();
+    let traced = run.run(&|_, _| true).unwrap();
+    let traces = cmd::TraceRun::traces_on_this_thread();
+
+    let updated = Color::gray(0.499);
+    assert_eq!(Color::gray(0.5).to_rgba8(1.0), updated.to_rgba8(1.0));
+    s.execute("swatch.edit", &json!({"name": "Gray Ink", "color": {"gray": 0.499}})).unwrap();
+    assert!(run.current(&s), "the original geometry still applies");
+    let preview = run.preview_document(&s, &traced).unwrap();
+    assert!(matches!(node(&s, img).kind, NodeKind::Image(_)));
+
+    traced.hand_in(&mut s);
+    let committed = s.execute(run.command(), run.params()).unwrap();
+    let group = NodeId(committed["id"].as_u64().unwrap());
+    let actual = node(&s, group);
+    assert!(traced_paths(&actual).iter().any(|path| path.appearance.fill_paint().color() == Some(updated)));
+    assert_eq!(preview.node(group), Some(&actual));
+    assert_eq!(cmd::TraceRun::traces_on_this_thread(), traces, "preview and commit both reused the original geometry");
+}
+
 /// A trace made in one document applies only there: in another document with the same image,
 /// object and settings, the run no longer applies, and both trace commands drop the trace handed
 /// in and trace that document's own image, as one undo step.

@@ -1013,6 +1013,52 @@ fn a_color_group_the_active_document_lacks_is_all() {
 }
 
 #[test]
+fn plain_image_preview_keeps_the_palette_group_when_switching_drawings() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    let image = image::RgbaImage::from_fn(20, 20, |x, _| image::Rgba(if x < 10 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    place_png(&mut app, "first.png", image.clone());
+    app.run("swatch.newGroup", json!({"name": "Brand", "colors": ["#000000", "#ffffff"]})).unwrap();
+    let first = app.session.active_index().unwrap();
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    place_png(&mut app, "second.png", image);
+    let second = app.session.active_index().unwrap();
+    assert_ne!(first, second);
+    assert!(app.session.set_active(first));
+    open_settings(&mut app);
+    app.ui.image_trace_preview = true;
+    app.trace_runs.off_the_ui_thread = false;
+    let mut panel = panel_over(app);
+    choose(&mut panel, "6 Colors");
+    panel.click("Palette:");
+    panel.click("Document Library");
+    panel.click("Colors:");
+    panel.click("Brand");
+
+    let check = |panel: &mut Panel, label| {
+        panel.frame();
+        panel.advance(0.25);
+        panel.frame();
+        assert_eq!(panel.value("Colors:").as_deref(), Some(label));
+        let app = panel.app();
+        assert!(preview::picture(&app).is_some(), "the selected image has a render-only preview");
+        assert!(matches!(first_selected(&app).unwrap().kind, NodeKind::Image(_)));
+    };
+    check(&mut panel, "Brand");
+    assert!(panel.app().session.set_active(second));
+    check(&mut panel, "All");
+    assert!(panel.app().session.set_active(first));
+    check(&mut panel, "Brand");
+
+    assert!(panel.app().session.set_active(second));
+    check(&mut panel, "All");
+    panel.click("Trace");
+    let app = panel.app();
+    assert_eq!(param(&app, "colorGroup"), Some(Value::Null));
+    assert_eq!(param(&app, "palette"), Some(json!("documentLibrary")));
+}
+
+#[test]
 fn create_strokes_traces_again_and_keeps_one_kind_on() {
     let mut panel = panel_over(traced_app());
     let create = |panel: &Panel| {
