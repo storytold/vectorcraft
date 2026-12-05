@@ -641,7 +641,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
         return Ok(r);
     }
-    if app.opening.pending.iter().any(|p| same(&p.path)) {
+    if app.opening.pending.iter().any(|p| same(&p.path)) || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(&same)) {
         return Ok(Value::Null);
     }
     // A shortcut set is read by Import Shortcut Set, up to its reader's cap.
@@ -672,6 +672,10 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     check_import_size(path, false)?;
     let bytes = read(app, path)?;
     if background && opens_as(path).is_none() {
+        // A DWG drawing is converted off the UI thread too, before its import options open.
+        if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, Some(path.to_string()), None) {
+            return Ok(Value::Null);
+        }
         // A PDF with several pages or a password, a DXF drawing, or a PSD file with several layers
         // or with slices asks first, as at once.
         if crate::dialogs::import_pdf::offer(app, path, &bytes, Some(path.to_string()), None)

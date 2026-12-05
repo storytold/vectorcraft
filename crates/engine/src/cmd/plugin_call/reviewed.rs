@@ -4,6 +4,7 @@
 
 /// Commands a plug-in may call when its manifest lists them, in order.
 pub(super) const ALLOWED: &[&str] = &[
+    "addon.arrange.artboardGuides",
     "addon.arrange.grid",
     "addon.arrange.groupOverlapping",
     "addon.arrange.groupRows",

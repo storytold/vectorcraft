@@ -477,7 +477,10 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
         Ok(catalog) => {
             // While a text field has the keys no shortcut runs, as in production; the text-editing chords still edit it,
             // and the Type tool's commands run while it types.
-            let catalog = catalog.typing_rule(TypingRule::AllWait);
+            // The document canvas also defaults to Cmd+0, but its Fit on Screen stops at actual size.
+            // Leave that chord to VectorCraft's Fit Artboard in Window.
+            let fit_on_screen = CommandRef::from(craft::ui::canvas::ViewCommands::FitOnScreen);
+            let catalog = catalog.typing_rule(TypingRule::AllWait).replace_defaults(fit_on_screen.id, Vec::new());
             let catalog = linked_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys));
             let catalog = UNROUTED.iter().fold(catalog, |catalog, id| catalog.replace_defaults(id.as_str(), Vec::new()));
             Some(type_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys)))
