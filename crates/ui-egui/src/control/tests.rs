@@ -790,6 +790,67 @@ fn a_held_confirm_hides_a_library_hidden_when_it_was_sent() {
     assert!(app.held_confirms.is_empty(), "no confirm waits");
 }
 
+/// Once the app accepts a dialog's held OK, the dialog closes at the next pass. Until then `ui.inspect` does not list
+/// it, and a `ui.dialog.confirm` or `ui.dialog.cancel` of it, as `"top"` or by id, is refused instead of answering it
+/// again, and Reset does not reach it: the adjustment applies once. While no other hosted dialog is open, a `"top"` set
+/// with an answer finds no dialog, and a `"top"` request reaches the Simplify and Smooth sliders and Preferences.
+#[test]
+fn an_accepted_held_ok_leaves_its_dialog_out_of_automation() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let rect = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    let dialog = craft::ui::dialog::dialog_id(crate::dialogs::color_balance::KIND);
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "r", json!(20))).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    let request = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let (req, _) = ControlRequest::new(method, params);
+        let Reply::Done(r) = handle(app, &ctx, &req) else { panic!("expected immediate reply") };
+        r
+    };
+    // The pass's dialog pump answers the held OK after the shell has run the dialogs, and the confirm replies in that
+    // pass; the dialog closes at the next pass. One egui pass per frame keeps the frame from running that next pass.
+    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    assert_eq!(reply.try_recv().ok().map(|r| r["ok"].clone()), Some(json!(true)), "the confirm replies once the app accepts it");
+    let accepted = app.dialogs().unwrap().with(|h| h.held_state(dialog));
+    assert_eq!(accepted, Some(craft::ui::dialog::HeldOk::Accepted), "the app accepted the held OK");
+
+    let r = request(&mut app, "ui.inspect", json!({}));
+    let listed: Vec<Value> = r["result"]["dialogs"].as_array().unwrap().iter().map(|d| d["key"].clone()).collect();
+    assert!(!listed.contains(&json!(crate::dialogs::color_balance::KIND)), "the accepted dialog is not listed: {listed:?}");
+    for (method, named) in [("ui.dialog.confirm", json!("top")), ("ui.dialog.cancel", json!("top")), ("ui.dialog.cancel", json!(dialog.value()))] {
+        let r = request(&mut app, method, json!({"dialog": named}));
+        assert_eq!(r["ok"], false, "{method} {named}: {r}");
+    }
+    let reset = app.run("ui.dialogReset", json!({}));
+    assert!(reset.is_err(), "Reset does not reach the accepted dialog: {reset:?}");
+    // A set with an answer as `"top"` finds no open dialog instead of naming the accepted one.
+    let r = request(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "r", "value": 5, "action": "confirm"}));
+    assert_eq!(r["error"], json!("no hosted dialog is open"), "{r}");
+    // With no other hosted dialog open, `"top"` names the Simplify or Smooth slider.
+    for kind in [crate::dialogs::simplify_slider::StripKind::Simplify, crate::dialogs::simplify_slider::StripKind::Smooth] {
+        crate::dialogs::simplify_slider::open(&mut app, kind);
+        let r = request(&mut app, "ui.dialog.cancel", json!({"dialog": "top"}));
+        assert_eq!(r["ok"], true, "{kind:?}: {r}");
+        assert!(app.object_dialogs.strip.is_none(), "{kind:?}: the slider closed");
+    }
+    // With no other hosted dialog open, `"top"` names Preferences.
+    crate::prefs_dialog::open(&mut app, None);
+    let r = request(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "__search", "value": "grid"}));
+    assert_eq!(r["ok"], true, "{r}");
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    assert!(app.dialogs().unwrap().with(|h| h.stack().is_empty()), "the dialog closed with the accepted answer");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "the adjustment applies once");
+    let node = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(rect)).unwrap().clone();
+    assert_eq!(node.appearance.fill_paint().color().unwrap().to_hex(), "#b38080");
+}
+
 /// #1004: `ui.render` (the MCP `screenshot` of a connected app) renders the artboard asked
 /// for, at the scale asked for; the first without one.
 #[test]
