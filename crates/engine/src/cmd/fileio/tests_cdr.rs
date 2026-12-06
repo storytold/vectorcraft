@@ -637,6 +637,7 @@ fn a_1_bit_bitmap_shows_its_outline_color_on_a_clear_ground() {
     assert_eq!(shown, [false, true, false, true, false, false]);
     assert!(px.pixels().all(|p| p[3] == 0 || p[3] == 255));
     let ink: Vec<[u8; 3]> = px.pixels().filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2]]).collect();
+    assert_eq!(ink.len(), 2);
     assert!(ink.iter().all(|c| *c == ink[0] && *c != [255; 3] && *c != [0; 3]), "{ink:?}");
 }
 
@@ -681,6 +682,20 @@ fn a_bitmap_past_the_document_range_is_left_out() {
     let (doc, warnings) = super::cdr::import(&bitmap_drawing(vec![synth::bmp(v, 1, &gray, None)], vec![far])).unwrap();
     assert!(images(&doc).is_empty());
     assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{warnings:?}");
+}
+
+/// A container whose only bitmap is left out opens as a plain shape, and the warnings say that
+/// PowerClip contents were left out.
+#[test]
+fn a_container_whose_bitmap_is_left_out_is_named_in_the_warnings() {
+    let v = V(1300);
+    let gray = bitmap(5, 8, vec![0; 3], vec![0; 3]);
+    let far = synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), Some([1e9, 0.0, 0.0, 1e9, 0.0, 0.0]));
+    let clipped = synth::clpt(vec![(0x77, vec![far])]);
+    let container = synth::object(v, 1, &[(30, v.rect(40.0, 40.0, 0.0)), synth::container(0x77)], None);
+    let (doc, warnings) = super::cdr::import(&bitmap_drawing(vec![synth::bmp(v, 1, &gray, None), clipped], vec![container])).unwrap();
+    assert!(images(&doc).is_empty());
+    assert!(warnings.iter().any(|w| w.contains("PowerClip frames whose contents were left out opened empty")), "{warnings:?}");
 }
 
 /// An object with a lens or transparency opens opaque, and the warnings say so.

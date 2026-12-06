@@ -44,6 +44,8 @@ pub(super) struct Builder {
     spot_index: HashMap<String, usize>,
     /// The bitmaps already stored in the document.
     pub(super) bitmaps: super::bitmaps::Stored,
+    /// A bitmap was left out because it lay past the document's range or could not be stored.
+    pub(super) bitmaps_left_out: bool,
 }
 
 impl Builder {
@@ -62,6 +64,7 @@ impl Builder {
             spots: Vec::new(),
             spot_index: HashMap::new(),
             bitmaps: HashMap::new(),
+            bitmaps_left_out: false,
         }
     }
 

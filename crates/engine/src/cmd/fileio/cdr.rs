@@ -112,9 +112,10 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    let (doc, mut warnings) = build(&d, note, PAGES_CUT);
-    // Objects the reader or the mapping left out, or content past the reader's limits.
-    let left_out = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) || d.warnings.contains(&Warning::TooDeep);
+    let (doc, mut warnings, bitmaps_left_out) = build(&d, note, PAGES_CUT);
+    // Objects the reader or the mapping left out, bitmaps the mapping could not place or store,
+    // or content past the reader's limits.
+    let left_out = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) || bitmaps_left_out || d.warnings.contains(&Warning::TooDeep);
     if d.version >= FRAMES_FROM && left_out {
         warnings.push(EMPTY_FRAMES.to_string());
     }
@@ -130,11 +131,13 @@ pub(super) fn is_cmx(bytes: &[u8]) -> bool {
 /// and outlines, mapped as a `.cdr` drawing's are.
 pub(super) fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let d = craft_cdr::read_cmx(bytes, Limits::default()).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
-    Ok(build(&d, cmx_note, CMX_PAGES_CUT))
+    let (doc, warnings, _) = build(&d, cmx_note, CMX_PAGES_CUT);
+    Ok((doc, warnings))
 }
 
-/// The document of `d`, and one warning for each kind of content left out or changed.
-fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str) -> (Document, Vec<String>) {
+/// The document of `d`, one warning for each kind of content left out or changed, and whether a
+/// bitmap was left out.
+fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str) -> (Document, Vec<String>, bool) {
     let mut b = shapes::Builder::new();
     let mut doc = b.document(d);
     let mut warnings: Vec<String> = Vec::new();
@@ -147,7 +150,7 @@ fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str) ->
         warnings.push(pages_cut.to_string());
     }
     doc.limit_depth_noting(&mut warnings);
-    (doc, warnings)
+    (doc, warnings, b.bitmaps_left_out)
 }
 
 /// Where each page lies in the document: its artboard, and the map from its own space (points
