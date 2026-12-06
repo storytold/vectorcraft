@@ -75,7 +75,12 @@ fn swatch_defaults_menu_saves_all_rows_and_restores_factory_after_preferences_ro
     let mut h = Panel::new(app, draw_panel);
     select_rows(&mut h.app(), &["Visible Blue"]);
     h.frame();
-    let shown = swatches::shown_keys(&swatches::groups(&h.app(), swatches::Kind::All, "Visible"));
+    let shown = {
+        let app = h.app();
+        let d = &app.session.active().unwrap().doc;
+        let index = swatches::SwatchIndex::new(d);
+        swatches::shown_keys(&swatches::groups(&app, &index, swatches::Kind::All, "Visible"))
+    };
     assert!(shown.contains(&SwatchKey::Swatch("Visible Blue".into())));
     assert!(!shown.contains(&SwatchKey::Swatch("Hidden Ink".into())), "Find hides a swatch that must still be saved");
     assert_eq!(swatches::selected(&h.app()), ["Visible Blue"]);
