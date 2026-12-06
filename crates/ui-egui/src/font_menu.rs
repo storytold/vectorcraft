@@ -416,7 +416,9 @@ fn font_command(app: &VectorcraftApp, family: &str, style: Option<&str>) -> (&'s
         p["story"] = json!(true);
         return ("text.setRangeStyle", p);
     }
-    match crate::panels::character::text_editing(app) {
+    // The range in the text the command edits: a preview runs on the document the interaction began
+    // with, not on the one an earlier preview reflowed.
+    match crate::panels::character::text_editing_for_preview(app) {
         Some((id, a, b)) => {
             p["id"] = json!(id.0);
             if b > a {

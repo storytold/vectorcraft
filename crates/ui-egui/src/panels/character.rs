@@ -662,9 +662,24 @@ pub(crate) fn range_style(app: &mut VectorcraftApp, p: Value) {
 
 /// The text object the Type tool is editing and its selection (clamped to the text).
 pub(crate) fn text_editing(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
+    editing_in(app, &app.session.active()?.doc)
+}
+
+/// [`text_editing`] clamped to the text a live preview edits: the document of the interaction in
+/// progress, which each preview starts from again (`Session::preview`), else the document. A preview
+/// reflows a threaded story, so a frame can hold fewer characters while it shows. During typing the
+/// document is the one read, since a preview keeps the typing before it starts.
+pub(crate) fn text_editing_for_preview(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
+    let st = app.session.active()?;
+    let doc = st.interaction.as_ref().filter(|it| it.label != "Typing").map_or(&st.doc, |it| &it.doc);
+    editing_in(app, doc)
+}
+
+/// The text object the Type tool is editing and its selection, clamped to that object's text in `doc`.
+fn editing_in(app: &VectorcraftApp, doc: &vectorcraft_doc::Document) -> Option<(NodeId, usize, usize)> {
     let o = app.session.tool_options();
     let id = NodeId(o.get("editing")?.as_u64()?);
-    let len = match &app.session.active()?.doc.node(id)?.kind {
+    let len = match &doc.node(id)?.kind {
         NodeKind::Text(t) => vectorcraft_text::edit::runs_len(&t.runs),
         _ => return None,
     };

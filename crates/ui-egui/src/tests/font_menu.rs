@@ -325,6 +325,134 @@ fn menus_that_only_pick_a_font_leave_the_document_alone() {
     assert_eq!(steps(&panel.app()), before);
 }
 
+/// A document with a story in Source Sans 3 threaded from area type `a` (`width` points wide) into a second
+/// frame, the Type tool editing `a`; the two frames' ids.
+fn threaded_story(app: &mut VectorcraftApp, width: u32) -> (u64, u64) {
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    let text = "Words that fill more than the frame holds. ".repeat(10);
+    let area = json!({"x": 20, "y": 20, "text": text, "font": "Source Sans 3", "size": 12, "area": {"width": width, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "at": [300, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    (a, b)
+}
+
+/// The text frame `id` holds now.
+fn frame_text(app: &VectorcraftApp, id: u64) -> String {
+    match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => t.plain_text(),
+        _ => panic!("not type"),
+    }
+}
+
+/// The family of each byte of the story threaded through `frames`, in reading order.
+fn story_families(app: &VectorcraftApp, frames: &[u64]) -> Vec<String> {
+    let doc = &app.session.active().unwrap().doc;
+    let mut families = Vec::new();
+    for id in frames {
+        let NodeKind::Text(t) = &doc.node(vectorcraft_doc::NodeId(*id)).unwrap().kind else { panic!("not type") };
+        for run in &t.runs {
+            families.extend(std::iter::repeat_n(run.style.font_family.clone(), run.text.len()));
+        }
+    }
+    families
+}
+
+/// The indexes of `families` that are not `family`.
+fn not_in(families: &[String], family: &str) -> Vec<usize> {
+    families.iter().enumerate().filter(|(_, f)| *f != family).map(|(i, _)| i).collect()
+}
+
+/// A preview of a family over a Type tool range that reaches the end of a frame that threads on edits the whole
+/// range, though the preview before it set wider type and the frame holds fewer characters while it shows.
+#[test]
+fn a_second_font_preview_edits_the_whole_range_at_a_threaded_frames_end() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, b) = threaded_story(&mut app, 150);
+    let len = frame_text(&app, a).len();
+    let start = len / 2;
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": start, "caret": len}));
+    apply_preview(&mut app, owner(), Preview::Shows("JetBrains Mono".into()), None);
+    assert!(frame_text(&app, a).len() < len, "the wider preview moves type on to the next frame");
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
+    let families = story_families(&app, &[a, b]);
+    assert_eq!(not_in(&families[start..len], "Source Serif 4"), Vec::<usize>::new(), "the second preview edits the whole selected range");
+    assert_eq!(not_in(&families[..start], "Source Sans 3"), Vec::<usize>::new(), "the characters before the range keep their family");
+    assert_eq!(not_in(&families[len..], "Source Sans 3"), Vec::<usize>::new(), "the characters after the range keep their family");
+    apply_preview(&mut app, owner(), Preview::Ended, None);
+    assert_eq!(not_in(&story_families(&app, &[a, b]), "Source Sans 3"), Vec::<usize>::new(), "the preview leaves nothing behind");
+}
+
+/// When a preview moves the whole selected range of a frame on to the next frame, the next preview still edits that
+/// range only, not every character of the frame.
+#[test]
+fn a_second_font_preview_edits_a_range_the_first_moved_out_of_its_frame() {
+    // The width at which the frame's last word, set wider, no longer fits its line and moves on.
+    let found = (150..=260).find_map(|width| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let (a, b) = threaded_story(&mut app, width);
+        let text = frame_text(&app, a);
+        let start = text.trim_end().rfind(' ').map_or(0, |i| i + 1);
+        app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": start, "caret": text.len()}));
+        apply_preview(&mut app, owner(), Preview::Shows("JetBrains Mono".into()), None);
+        (frame_text(&app, a).len() <= start).then_some((app, a, b, start, text.len()))
+    });
+    let (mut app, a, b, start, len) = found.unwrap_or_else(|| panic!("no frame width moves the last word on to the next frame"));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
+    let families = story_families(&app, &[a, b]);
+    assert_eq!(not_in(&families[..start], "Source Sans 3"), Vec::<usize>::new(), "the frame's other characters keep their family");
+    assert_eq!(not_in(&families[start..len], "Source Serif 4"), Vec::<usize>::new(), "the second preview edits the selected range");
+}
+
+/// A wheel run over the family field that ends on wider type over a range at the end of a frame that threads on
+/// commits that family to the whole range.
+#[test]
+fn a_wheel_run_over_a_threaded_frames_end_commits_the_whole_range() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, b) = threaded_story(&mut app, 150);
+    let len = frame_text(&app, a).len();
+    let start = len / 2;
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": start, "caret": len}));
+    let gesture = GestureId::new(1);
+    apply_family(&mut app, EditEvent::begin(gesture, Mixed::Same("Source Sans 3".into()), "Font Family".into(), None), None);
+    apply_family(&mut app, EditEvent::update(gesture, "Source Serif 4".to_string()), None);
+    apply_family(&mut app, EditEvent::update(gesture, "JetBrains Mono".to_string()), None);
+    assert!(frame_text(&app, a).len() < len, "the wider notch moves type on to the next frame");
+    apply_family(&mut app, EditEvent::commit(gesture, Mixed::Same("Source Sans 3".into()), "JetBrains Mono".to_string()), None);
+    assert!(!app.session.in_interaction());
+    let families = story_families(&app, &[a, b]);
+    assert_eq!(not_in(&families[start..len], "JetBrains Mono"), Vec::<usize>::new(), "the run commits to the whole selected range");
+    assert_eq!(not_in(&families[..start], "Source Sans 3"), Vec::<usize>::new(), "the characters before the range keep their family");
+}
+
+/// A wheel run over the family field while typing is in progress previews and sets the family on the whole
+/// selected range, the characters just typed included.
+#[test]
+fn a_wheel_run_during_typing_reaches_the_typed_characters() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Ab", "font": "Source Sans 3"})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.select_tool("type");
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    // The keymap builds in the first pass.
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
+    assert_eq!(app.session.tool_options()["typing"], json!(true), "the typing is in progress");
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
+    let gesture = GestureId::new(1);
+    apply_family(&mut app, EditEvent::begin(gesture, Mixed::Same("Source Sans 3".into()), "Font Family".into(), None), None);
+    apply_family(&mut app, EditEvent::update(gesture, "JetBrains Mono".to_string()), None);
+    assert_eq!(frame_text(&app, id), "AbCd");
+    assert_eq!(not_in(&story_families(&app, &[id]), "JetBrains Mono"), Vec::<usize>::new(), "the notch previews on every selected character");
+    apply_family(&mut app, EditEvent::commit(gesture, Mixed::Same("Source Sans 3".into()), "JetBrains Mono".to_string()), None);
+    assert_eq!(not_in(&story_families(&app, &[id]), "JetBrains Mono"), Vec::<usize>::new(), "the run commits to every selected character");
+}
+
 /// Show samples on white is a Type preference, off by default, saved with the other preferences
 /// and passed to the font menus.
 #[test]
