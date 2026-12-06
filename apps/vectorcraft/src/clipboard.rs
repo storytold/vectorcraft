@@ -1950,6 +1950,15 @@ mod portable {
         /// (reading one costs as much as pasting it): the paste keys take it, the menu item waits
         /// for text or copied files.
         fn has(&mut self, mimes: &[&str]) -> bool {
+            /// On X11, whether the owner offers SVG, PDF or PNG, by its list of types.
+            #[cfg(target_os = "linux")]
+            fn offered(mimes: &[&'static str]) -> bool {
+                mimes.iter().any(|m| matches!(*m, SVG | PDF | BITMAP)) && Offered::read(TYPES_PROBE_WAIT).is_some_and(|o| o.has(mimes, true))
+            }
+            #[cfg(not(target_os = "linux"))]
+            fn offered(_: &[&'static str]) -> bool {
+                false
+            }
             let mimes = engine_mimes(mimes);
             #[cfg(target_os = "macos")]
             if super::mac::has(&mimes) {
@@ -1960,14 +1969,7 @@ mod portable {
             if let Backend::Wayland(wl) = cb {
                 return wl.has(&mimes);
             }
-            if arboard_has(&mimes, cb, Backend::get_text, Backend::file_list) {
-                return true;
-            }
-            #[cfg(target_os = "linux")]
-            if mimes.iter().any(|m| matches!(*m, SVG | PDF | BITMAP)) {
-                return Offered::read(TYPES_PROBE_WAIT).is_some_and(|o| o.has(&mimes, true));
-            }
-            false
+            arboard_has(&mimes, cb, Backend::get_text, Backend::file_list) || offered(&mimes)
         }
 
         /// Whether arboard's clipboard still holds the Copy made here, by its text or its bitmap's
@@ -2028,19 +2030,26 @@ mod portable {
             assert!(ours_of(&[flavour(SVG, b"<svg/>"), flavour(PNG, b"not a png")]).is_none());
         }
 
+        /// The X server lock of [`super::super::x11::display`], or `None` in a Wayland session, where
+        /// arboard and the copy use the compositor's clipboard.
+        #[cfg(target_os = "linux")]
+        fn x11_session() -> Option<std::sync::MutexGuard<'static, ()>> {
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                eprintln!("skipped: a Wayland session");
+                return None;
+            }
+            super::super::x11::display()
+        }
+
         /// A Copy of art on X11 offers its SVG, PDF and PNG together, and a paste reads another app's
         /// PDF. It needs an X server in `DISPLAY` and no Wayland session, and returns early without
         /// one (the build host and CI have none; run it under `Xvfb`).
         #[cfg(target_os = "linux")]
         #[test]
         fn on_x11_a_copy_offers_every_format_and_a_paste_reads_another_apps_pdf() {
-            use super::super::x11::{Owner, Reader, display};
-            // arboard and the copy use the compositor's clipboard in a Wayland session.
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                eprintln!("skipped: a Wayland session");
-                return;
-            }
-            let Some(_selection) = display() else { return };
+            use super::super::x11::{Owner, Reader};
+            // Skipped without an X server or in a Wayland session (the build host and CI have no X server).
+            let Some(_selection) = x11_session() else { return };
             const WAIT: Duration = Duration::from_secs(5);
             let mut png = vec![];
             image::RgbaImage::new(3, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap_or_else(|e| panic!("{e}"));

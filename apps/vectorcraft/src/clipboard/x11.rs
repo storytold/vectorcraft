@@ -715,6 +715,7 @@ mod tests {
 
     #[test]
     fn another_app_reads_every_format_of_the_copy() {
+        // Skipped without an X server in DISPLAY (the build host and CI have none).
         let Some(_selection) = display() else { return };
         let pdf = b"%PDF-1.7 the page".repeat(40);
         let owner = Owner::take_with(
@@ -746,6 +747,7 @@ mod tests {
 
     #[test]
     fn a_transfer_in_pieces_finishes_after_the_next_copy_takes_the_clipboard() {
+        // Skipped without an X server in DISPLAY (the build host and CI have none).
         let Some(_selection) = display() else { return };
         let pdf = b"%PDF-1.7 the page".repeat(40);
         let first = Owner::take_with(types(&[("application/pdf", &pdf)]), Some(64)).unwrap_or_else(|e| panic!("the owner did not start: {e}"));
