@@ -1,6 +1,6 @@
 # VectorCraft MCP server
 
-> **Last updated:** 2026-12-06 · **Change:** the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default; a Control Port saved before reads as on) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
+> **Last updated:** 2026-12-06 · **Change:** the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
 >
 > Tech Circuit update (2026-11-14): three original procedural brushes; ten built-in brush libraries (G5).
 
@@ -23,8 +23,8 @@ Logs go to stderr; stdout carries only protocol messages.
 The person lets agents use VectorCraft in *Edit › Preferences › AI Integrations*: **Let AI agents use this
 window** on (off by default; saved as `connectAgents`) and **Allow Agent Control** on (the default; off refuses
 agents in every case). **Control Port** is the port the window listens on (0, the default, picks a free one).
-Agent settings saved before `connectAgents` existed read it as on when they hold a Control Port from 1 to
-65535; a saved `connectAgents` wins. The window follows a change at once, without a restart. Only the person
+Settings saved before `connectAgents` existed read it as off. The window follows a change at once, without a
+restart, also one saved from another VectorCraft window. Only the person
 changes these settings: a click, key or `prefs.agents` request from an agent or a `--control` client changes
 none of them. With the suite's `AI-MCP` flag, the ArtCraft Launcher's
 *Settings › AI agents* switch decides instead, the same for every Craft app, and the page shows the folders and
@@ -58,8 +58,8 @@ whose port has no listener. For plain `mcp`, the tool returns any error reported
 launch, or authentication.
 
 With the `AI-MCP` flag, Preferences › AI Integrations shows the switch's state, the port agents connect on,
-Control Port (0: any free port), the two folders and the closed-app choice. Without the flag it shows Connect
-Agents, Allow Agent Control and Control Port under a line saying how they let agents in; the folders and the closed-app
+Control Port (0: any free port), the two folders and the closed-app choice. Without the flag it shows *Let AI
+agents use this window*, Allow Agent Control and Control Port under a line saying how they let agents in; the folders and the closed-app
 choice keep their saved values (by default the folder above, and opening VectorCraft). The same settings are
 the UI command `prefs.agents {connectAgents?, allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}`, which agents' own requests and `--control` clients can read but not change: an agent can't grant or keep its own access. Once input injected through
 the control channel has reached the open Preferences window, OK and Apply in that window put the agent

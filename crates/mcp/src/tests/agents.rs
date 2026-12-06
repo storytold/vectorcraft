@@ -128,16 +128,16 @@ fn without_the_flag_connect_agents_decides_what_plain_mcp_does() {
         craft::automation::agents::agents_allowed(false, true, connect_agents)
     }
     let dir = TempFolder::new("agents-connect");
-    let backend = |connect_agents: fn(&Path) -> bool| {
+    let backend = |read_agents: fn(&Path) -> (AgentSettings, bool)| {
         let mut cfg = LiveConfig::new(dir.to_path_buf(), settings_error);
         cfg.allowed = no_flag;
-        cfg.connect_agents = connect_agents;
+        cfg.read_agents = Some(read_agents);
         cfg.default_folder = Some(dir.file("Agents"));
         LiveBackend::new(cfg)
     };
-    let mut off = backend(|_| false);
+    let mut off = backend(|dir| (settings_error(dir), false));
     assert!(off.call("document.inspect", json!({})).is_ok(), "off: headless, the closed-app choice doesn't apply");
-    let mut on = backend(|_| true);
+    let mut on = backend(|dir| (settings_error(dir), true));
     let r = on.call("document.inspect", json!({}));
     assert!(r.as_ref().is_err_and(|e| e.contains("isn't running")), "{r:?}");
 }

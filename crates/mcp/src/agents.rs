@@ -41,7 +41,7 @@ pub const APP_EXE: &str = "vectorcraft";
 /// The method the `agent_folders` tool calls: the folders this session's file commands may use.
 pub const FOLDERS_METHOD: &str = "agent.folders";
 /// What a tool that needs the window says in a session without one.
-pub const NEEDS_WINDOW: &str = "needs the open VectorCraft window: open VectorCraft, let agents use it (Preferences › AI Integrations) and run `vectorcraft-cli mcp` without --headless or automation roots";
+pub const NEEDS_WINDOW: &str = "needs the open VectorCraft window: open VectorCraft, let agents use it (Let AI agents use this window in Preferences › AI Integrations, or with the suite's AI-MCP flag the ArtCraft Launcher's Settings › AI agents switch) and run `vectorcraft-cli mcp` without --headless or automation roots";
 
 /// Whether the person lets agents use VectorCraft now: with the suite's `AI-MCP` flag, the
 /// launcher's switch; without it, VectorCraft's own consent, “Let AI agents use this window” in Preferences › AI
@@ -245,9 +245,10 @@ pub struct LiveConfig {
     /// Starts the app; `None` when this install can't.
     pub launch: Option<shared::LaunchFn>,
     pub launch_timeout: Duration,
-    /// Reads “Let AI agents use this window” saved in the settings folder, VectorCraft's own consent without the
-    /// `AI-MCP` flag; none saved is off.
-    pub connect_agents: fn(&Path) -> bool,
+    /// Reads the agent settings and “Let AI agents use this window” (VectorCraft's own consent
+    /// without the `AI-MCP` flag) saved in the settings folder, both from one read, so a save in
+    /// between can't mix them; `None` reads the settings with `read_settings` and the consent as off.
+    pub read_agents: Option<fn(&Path) -> (AgentSettings, bool)>,
     /// Whether agents may use the app now, given “Let AI agents use this window” ([`allowed_now`]); tests replace it.
     pub allowed: fn(bool) -> bool,
     /// The default agent folder for an empty folder setting; tests replace it.
@@ -268,7 +269,7 @@ impl LiveConfig {
             write_root: None,
             launch: None,
             launch_timeout: shared::LAUNCH_TIMEOUT,
-            connect_agents: |_| false,
+            read_agents: None,
             allowed: allowed_now,
             default_folder: craft::control::agents::default_folder(APP_NAME),
             headless: Box::new(|roots| Headless::with_document().with_automation_roots(roots)),
@@ -296,7 +297,7 @@ impl LiveBackend {
             write_root,
             launch,
             launch_timeout,
-            connect_agents,
+            read_agents,
             allowed,
             default_folder,
             headless,
@@ -306,7 +307,11 @@ impl LiveBackend {
         let agents_in = Arc::new(AtomicBool::new(false));
         let decided = Arc::clone(&agents_in);
         let consent = move |dir: &Path| {
-            let consent = Consent::new(allowed(connect_agents(dir)), read_settings(dir));
+            let (settings, connect_agents) = match read_agents {
+                Some(read) => read(dir),
+                None => (read_settings(dir), false),
+            };
+            let consent = Consent::new(allowed(connect_agents), settings);
             decided.store(consent.allowed && consent.settings.allow_agent_control, Ordering::SeqCst);
             consent
         };
@@ -367,7 +372,7 @@ impl Backend for LiveBackend {
     }
 
     fn describe(&self) -> String {
-        "the open VectorCraft window while AI agents may use it (ArtCraft Launcher › Settings › AI agents), otherwise a session without a window"
+        "the open VectorCraft window while AI agents may use it (Let AI agents use this window in Preferences › AI Integrations, or with the AI-MCP flag ArtCraft Launcher › Settings › AI agents), otherwise a session without a window"
             .into()
     }
 }

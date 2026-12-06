@@ -11,16 +11,21 @@ use serde_json::Value;
 
 /// The file in the settings folder: `{"controlPort", "readRoot", "writeRoot", "whenAppClosed",
 /// "allowAgentControl"}`, the framework's `AgentSettings`, and VectorCraft's `"connectAgents"`
-/// ([`read_connect_agents`]).
+/// ([`read_agents`]).
 pub const SETTINGS_FILE: &str = "agents.json";
 
 /// The largest settings file read; the settings are a few short strings.
 const MAX_SETTINGS_FILE: u64 = 64 * 1024;
 
-/// The agent settings saved in `dir`; the defaults when nothing is saved or the file can't be read,
-/// so neither the app nor the CLI fails over them. One bad value resets only itself.
-pub fn read_settings(dir: &Path) -> AgentSettings {
-    let Some(saved) = read_saved(dir) else { return AgentSettings::default() };
+/// The agent settings saved in `dir` and “Let AI agents use this window” (`connectAgents`), both
+/// from one read of the file, so a save from another window between two reads can't mix them. The
+/// defaults when nothing is saved or the file can't be read, so neither the app nor the CLI fails
+/// over them; one bad value resets only itself. “Let AI agents use this window” is off unless it is
+/// saved as true: off by default, for a file from before the setting and for a value that isn't
+/// true or false.
+pub fn read_agents(dir: &Path) -> (AgentSettings, bool) {
+    let Some(saved) = read_saved(dir) else { return (AgentSettings::default(), false) };
+    let connect_agents = saved.get(CONNECT_AGENTS).and_then(Value::as_bool).unwrap_or(false);
     let mut settings = AgentSettings::default();
     for (key, value) in saved {
         let Ok(Value::Object(mut one)) = serde_json::to_value(&settings) else { continue };
@@ -31,22 +36,11 @@ pub fn read_settings(dir: &Path) -> AgentSettings {
             }
         }
     }
-    settings
+    (settings, connect_agents)
 }
 
 /// The key of “Let AI agents use this window”: without the suite's `AI-MCP` flag, agents may use the open window.
 const CONNECT_AGENTS: &str = "connectAgents";
-
-/// “Let AI agents use this window” saved in `dir`: off by default and for a value that isn't true or false. A file
-/// from before the setting with a usable Control Port (1 to 65535) reads as on, as PhotoCraft
-/// migrates it; a saved value wins.
-pub fn read_connect_agents(dir: &Path) -> bool {
-    let Some(saved) = read_saved(dir) else { return false };
-    match saved.get(CONNECT_AGENTS) {
-        Some(value) => value.as_bool().unwrap_or(false),
-        None => saved.get("controlPort").and_then(Value::as_u64).is_some_and(|port| (1..=65535).contains(&port)),
-    }
-}
 
 /// The saved JSON object in `dir`; `None` when there is none or it can't be read.
 fn read_saved(dir: &Path) -> Option<serde_json::Map<String, Value>> {
@@ -88,35 +82,33 @@ mod tests {
     #[test]
     fn saved_settings_read_back_and_bad_values_reset_alone() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_settings(dir.path()), AgentSettings::default());
+        assert_eq!(read_agents(dir.path()), (AgentSettings::default(), false));
         let mut settings = AgentSettings::default();
         settings.read_root = "/in".into();
         settings.when_app_closed = WhenAppClosed::Headless;
         write_settings(dir.path(), &settings, true).unwrap();
-        assert_eq!(read_settings(dir.path()), settings);
-        assert!(read_connect_agents(dir.path()));
+        assert_eq!(read_agents(dir.path()), (settings, true));
         std::fs::write(dir.path().join(SETTINGS_FILE), "not json").unwrap();
-        assert_eq!(read_settings(dir.path()), AgentSettings::default());
+        assert_eq!(read_agents(dir.path()), (AgentSettings::default(), false));
         std::fs::write(dir.path().join(SETTINGS_FILE), r#"{"whenAppClosed": "error", "readRoot": 5, "unknown": true}"#).unwrap();
-        let read = read_settings(dir.path());
+        let (read, _) = read_agents(dir.path());
         assert_eq!(read.when_app_closed, WhenAppClosed::Error);
         assert_eq!(read.read_root, "");
     }
 
-    // “Let AI agents use this window” is off by default; a file from before it with a usable Control Port reads as
-    // on, and a saved value wins over the port.
+    // “Let AI agents use this window” is on only when saved as true: a file from before the setting
+    // reads as off, whatever Control Port it saved.
     #[test]
-    fn connect_agents_is_off_by_default_and_migrates_a_saved_control_port() {
+    fn connect_agents_is_on_only_when_saved_as_true() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!read_connect_agents(dir.path()));
         let file = dir.path().join(SETTINGS_FILE);
-        std::fs::write(&file, r#"{"controlPort": 0}"#).unwrap();
-        assert!(!read_connect_agents(dir.path()));
-        std::fs::write(&file, r#"{"controlPort": 7979}"#).unwrap();
-        assert!(read_connect_agents(dir.path()));
-        std::fs::write(&file, r#"{"controlPort": 70000}"#).unwrap();
-        assert!(!read_connect_agents(dir.path()), "not a usable port");
-        std::fs::write(&file, r#"{"controlPort": 7979, "connectAgents": false}"#).unwrap();
-        assert!(!read_connect_agents(dir.path()), "a saved choice wins");
+        for (text, on) in [
+            (r#"{"controlPort": 7979}"#, false),
+            (r#"{"controlPort": 7979, "connectAgents": "yes"}"#, false),
+            (r#"{"controlPort": 0, "connectAgents": true}"#, true),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(read_agents(dir.path()).1, on, "{text}");
+        }
     }
 }

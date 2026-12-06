@@ -306,8 +306,8 @@ fn with_stores(mut h: Headless) -> Headless {
 /// overrides the saved one), the desktop app beside this CLI to start, and headless sessions with
 /// the user's stores, or confined to the agent folders without them.
 fn live_config(dir: std::path::PathBuf, when_closed: Option<WhenAppClosed>) -> LiveConfig {
-    let mut cfg = LiveConfig::new(dir, agent_settings::read_settings);
-    cfg.connect_agents = agent_settings::read_connect_agents;
+    let mut cfg = LiveConfig::new(dir, |dir| agent_settings::read_agents(dir).0);
+    cfg.read_agents = Some(agent_settings::read_agents);
     cfg.when_closed = when_closed;
     cfg.launch = std::env::current_exe().ok().and_then(|cli| craft::automation::agents::launcher(&cli, vectorcraft_mcp::agents::APP_EXE));
     cfg.headless = Box::new(|roots| match roots {
