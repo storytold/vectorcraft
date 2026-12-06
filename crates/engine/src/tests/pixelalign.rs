@@ -147,6 +147,29 @@ fn set_bounds_gives_a_pixel_aligned_path_the_nearest_whole_size() {
     assert!((width(&s, id) - 5.669_291).abs() < 1e-9, "{}", width(&s, id));
 }
 
+/// With `typeAreas`, `object.setBounds` of a pixel-aligned path and area type reshapes the type
+/// area, keeping the type's size, and the selection comes within half a point of the width asked
+/// for, with and without Use Preview Bounds.
+#[test]
+fn set_bounds_with_type_areas_reshapes_area_type_beside_a_pixel_aligned_path() {
+    for preview in [false, true] {
+        for asked in [20.03, 28.43, 31.67] {
+            let mut s = new_doc();
+            let area = json!({"x": 15, "y": 20, "size": 12, "area": {"width": 8, "height": 20}, "text": "WWWWWWW"});
+            let t = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+            let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
+            s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+            s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+            s.execute("select.set", &json!({"ids": [id, t]})).unwrap();
+            s.execute("object.setBounds", &json!({"width": asked, "reference": 2, "typeAreas": true})).unwrap();
+            let w = s.transform_box(&[NodeId(id), NodeId(t)]).unwrap().rect.width();
+            assert!((w - asked).abs() <= 0.5 + 1e-9, "preview {preview}, {asked}: {w}");
+            let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(t)).unwrap().kind else { panic!("not type") };
+            assert_eq!(text.xf.as_coeffs()[..4], [1.0, 0.0, 0.0, 1.0], "preview {preview}, {asked}: the type keeps its size");
+        }
+    }
+}
+
 /// Art moved with its artboard stays on the pixel grid.
 #[test]
 fn it_stays_aligned_when_its_artboard_moves() {

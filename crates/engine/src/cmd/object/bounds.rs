@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::spans::Spans;
-use super::transform::{TRANSFORM_SWITCHES, about, apply_transform, scaling_options, transform_node, transforms_objects};
+use super::transform::{TRANSFORM_SWITCHES, about, apply_transform, resize_type_area, scaling_options, transform_node, transforms_objects};
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bool_or, check_numbers, check_switches,
     effects, f64_or, json, selected_roots_to_transform, snaps_after_edit,
@@ -105,14 +105,18 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
 }
 
 /// The box of objects `ids` as `object.setBounds` measures it, square to `frame`, after `xf` and
-/// the snap to the pixel grid that follows it ([`transform_node`]).
+/// the snap to the pixel grid that follows it ([`transform_node`]). With `typeAreas`, area type
+/// is measured with its frame reshaped, as [`apply_transform`] applies it ([`resize_type_area`]).
 fn snapped_box(s: &Session, p: &Value, d: &Document, ids: &[NodeId], xf: Affine, frame: &OrientedBox) -> Option<Rect> {
     let symbols = d.symbol_boxes();
     let to_local = frame.to_doc().inverse();
     let sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
+    let areas = bool_or(p, "typeAreas", false);
     ids.iter().filter_map(|id| d.node(*id)).fold(None, |acc, n| {
         let mut n = n.clone();
-        transform_node(&mut n, xf, sc, true);
+        if !(areas && resize_type_area(&mut n, xf)) {
+            transform_node(&mut n, xf, sc, true);
+        }
         vectorcraft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, &n, to_local, s.bounds_measure()))
     })
 }
