@@ -9011,6 +9011,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-effects",
  "vectorcraft-geom 0.25.1",
+ "vectorcraft-pathops 0.25.1",
  "vectorcraft-text",
 ]
 
