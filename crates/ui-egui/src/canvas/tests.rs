@@ -7434,3 +7434,34 @@ fn the_worker_s_frame_reaches_its_texture_image_in_the_buffer_it_was_rendered_in
     assert_eq!(empty.pixels.len(), 6, "the empty image has one pixel per position of its size");
     assert!(empty.size == [3, 2] && empty.pixels.iter().all(|c| *c == Color32::TRANSPARENT), "a raster of the wrong length is not shown");
 }
+
+/// While a 3D and Materials panel control's drag previews a change, the canvas draws rendered 3D
+/// effects at Low quality, and its frames leave the drag running, so the drag stays one undo step;
+/// the frame after the release draws them at the quality they hold.
+#[test]
+fn a_3d_panel_drag_draws_rendered_3d_at_draft_quality() {
+    use crate::panels::{Live, three_d};
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.canvas.worker_started = true; // render on this thread
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"render": {"mode": "rendered", "quality": "high"}}})).unwrap();
+    let undo_len = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
+    let drawn = |app: &mut VectorcraftApp| {
+        shapes(app, &ctx);
+        let (key, (_, opts)) = (app.canvas.key.clone().unwrap(), app.canvas.shown.clone().unwrap());
+        assert_eq!(key.revision, app.session.active().unwrap().revision, "the edit is drawn");
+        (key.three_d_draft, opts.three_d_draft)
+    };
+    assert_eq!(drawn(&mut app), (false, false), "before the drag");
+    let history = undo_len(&app);
+    for depth in [80.0, 120.0] {
+        three_d::send(&mut app, serde_json::Map::from_iter([("depth".to_string(), json!(depth))]), Live::Dragging);
+        assert_eq!(drawn(&mut app), (true, true), "while the drag previews depth {depth}");
+        assert!(app.session.in_interaction(), "the frame leaves the drag at depth {depth} running");
+    }
+    three_d::send(&mut app, serde_json::Map::new(), Live::Released);
+    assert_eq!(drawn(&mut app), (false, false), "after the release");
+    assert_eq!(undo_len(&app), history + 1, "the drag is one undo step");
+}
