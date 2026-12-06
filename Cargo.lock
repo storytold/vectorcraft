@@ -8800,6 +8800,7 @@ name = "vectorcraft-cad"
 version = "0.25.1"
 dependencies = [
  "acadrust",
+ "craft-docpath",
  "craft-dwg",
  "craft-dxf",
  "craft-image-codecs",
