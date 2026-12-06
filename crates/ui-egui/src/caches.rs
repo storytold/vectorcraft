@@ -123,9 +123,6 @@ pub struct CanvasCache {
     /// The uid of the document a tab rest showed while art carried off the canvas waits over it: only its canvas takes
     /// the art, so a target closed or left by other means carries nothing (`canvas::drops`).
     pub carry_target: Option<u64>,
-    /// The tool host ended the tool's press with a `Removed` cancel in this pass: the canvas was hidden for a pass, as
-    /// when art carried off it rests on another document's tab and comes back (`tool_adapter::resume_carry`).
-    pub removed_press: bool,
     /// The last drag the tool was sent and the screen point it was at: when the view scrolls under the held
     /// pointer, the drag goes on at that point in the scrolled view.
     pub last_drag: Option<(egui::Pos2, vectorcraft_tools::PointerEvent)>,

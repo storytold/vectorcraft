@@ -785,6 +785,46 @@ fn fonts_the_platform_lists_outside_the_font_folders_are_cataloged() {
     assert_eq!(dirs.iter().filter(|d| **d == file).count(), 1, "{dirs:?}");
 }
 
+/// With a complete platform lister the catalog does not compare the fonts the Windows registry
+/// lists, so the database does: a font registered from a folder no scan has read is a change, and
+/// the scan that follows catalogs it and notes it.
+#[test]
+fn a_font_registered_since_the_scan_is_a_change_with_a_complete_lister() {
+    use crate::fontdb::REGISTERED_IN_TESTS;
+    REGISTERED_IN_TESTS.set(Some(Vec::new()));
+    let db = FontDb::for_complete_lister_scan_test();
+    assert!(!db.installed_fonts_changed(), "nothing to compare with before the first scan");
+    db.load_system_fonts();
+    assert!(!db.installed_fonts_changed());
+    let registered = std::env::temp_dir().join(format!("vc-sysfonts-{}-registered", std::process::id())).join("Registered.ttf");
+    std::fs::create_dir_all(registered.parent().unwrap()).unwrap();
+    std::fs::write(&registered, renamed_to("SourceSans3-Regular.ttf", "Registry Sans")).unwrap();
+    REGISTERED_IN_TESTS.set(Some(vec![registered.clone()]));
+    assert!(db.installed_fonts_changed(), "a font registered since the scan");
+    db.load_system_fonts();
+    assert_eq!(db.styles("Registry Sans"), ["Regular"], "the scan reads the font the registry lists");
+    assert!(!db.installed_fonts_changed(), "the scan noted the registered font");
+    REGISTERED_IN_TESTS.set(None);
+    let _ = std::fs::remove_dir_all(registered.parent().unwrap());
+}
+
+/// Each look of the font watch (`FontDb::watch`) uses the database's check, so a font registered
+/// from a folder no scan has read rescans while the catalog's own check sees no change.
+#[test]
+fn the_font_watch_rescans_for_a_font_registered_since_the_scan() {
+    use crate::fontdb::REGISTERED_IN_TESTS;
+    REGISTERED_IN_TESTS.set(Some(Vec::new()));
+    let db = FontDb::for_complete_lister_scan_test();
+    db.load_system_fonts();
+    assert!(!db.rescan_if_installed_fonts_changed(), "nothing changed since the scan");
+    let registered = std::env::temp_dir().join(format!("vc-sysfonts-{}-watched", std::process::id())).join("Registered.ttf");
+    REGISTERED_IN_TESTS.set(Some(vec![registered]));
+    assert!(!db.catalog().installed_fonts_changed(), "the catalog's own check leaves the registry out");
+    assert!(db.rescan_if_installed_fonts_changed(), "a font registered since the scan");
+    assert!(!db.installed_fonts_changed(), "the watch's rescan noted the registered font");
+    REGISTERED_IN_TESTS.set(None);
+}
+
 #[test]
 fn a_resource_fork_gives_up_its_font_files() {
     let (regular, bold) = (renamed("SourceSans3-Regular.ttf"), renamed("SourceSans3-Bold.ttf"));

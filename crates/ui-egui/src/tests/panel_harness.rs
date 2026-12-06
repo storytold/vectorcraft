@@ -307,6 +307,27 @@ impl Panel {
         self.after();
     }
 
+    /// Whether the control named `name` offers a screen reader its context menu (AccessKit `ShowContextMenu`).
+    pub(crate) fn offers_context_menu(&mut self, name: &str) -> bool {
+        let target = self.find(name);
+        let id = egui::accesskit::NodeId(target.node.raw());
+        let tree = self.fixture.tree();
+        tree.update().nodes.iter().any(|(node, n)| *node == id && n.supports_action(egui::accesskit::Action::ShowContextMenu))
+    }
+
+    /// A screen reader's `ShowContextMenu` on the control named `name`.
+    pub(crate) fn show_context_menu(&mut self, name: &str) {
+        let target = self.find(name);
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::ShowContextMenu,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: egui::accesskit::NodeId(target.node.raw()),
+            data: None,
+        };
+        self.frame_with(vec![Event::AccessKitActionRequest(request)]);
+        self.after();
+    }
+
     /// Turns the wheel by `dy` points over `at`.
     pub(crate) fn scroll_at(&mut self, at: Pos2, dy: f32) {
         self.frame_with(vec![Event::PointerMoved(at)]);
@@ -383,6 +404,11 @@ impl Panel {
     /// Lets `seconds` pass.
     pub(crate) fn advance(&mut self, seconds: f64) {
         self.fixture.advance(seconds);
+    }
+
+    /// How many nodes the latest frame shows named `name`.
+    pub(crate) fn count_named(&self, name: &str) -> usize {
+        self.names().iter().filter(|n| *n == name).count()
     }
 
     /// Whether the latest frame shows a control named `name`.

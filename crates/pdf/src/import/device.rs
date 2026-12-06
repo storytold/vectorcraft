@@ -224,7 +224,8 @@ impl<'a> Device<'a> for Builder<'_> {
                 }
                 let scale = mean_scale(transform);
                 let overprint = self.glyph_overprint(stroke.is_some());
-                if self.type_type3_glyph(t3, transform * glyph_transform, scale, Some(paint), stroke.as_ref(), overprint) {
+                // Draw the glyph's artwork below when empty ActualText suppresses live text.
+                if !self.actual.textless() && self.type_type3_glyph(t3, transform * glyph_transform, scale, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
                 self.flush_glyphs();

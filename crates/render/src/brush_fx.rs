@@ -63,6 +63,9 @@ pub(crate) struct BrushCache {
     lib: HashMap<String, Arc<Brush>>,
     /// Whether brush art or an opacity mask there has a visible plug-in effect.
     plugins: bool,
+    /// Whether brush art or an opacity mask there holds a placed document, whose art can have
+    /// plug-in effects.
+    placed: bool,
     /// The names and art of the document's patterns and symbols ([`definitions`]) when the library
     /// was last validated, the art held weakly as the pattern tiles hold theirs.
     definitions: Vec<(String, Weak<Node>)>,
@@ -81,6 +84,7 @@ impl Default for BrushCache {
             checked: (0, 0),
             lib: HashMap::new(),
             plugins: false,
+            placed: false,
             definitions: Vec::new(),
             entries: FrameCache::new(lru::BRUSH_BUDGET, 512),
             #[cfg(test)]
@@ -117,6 +121,7 @@ impl BrushCache {
             self.lib.entry(b.name.clone()).or_insert_with(|| Arc::new(b));
         }
         self.plugins = self.lib.values().any(|b| b.art().into_iter().any(crate::holds_plugin_effect));
+        self.placed = self.lib.values().any(|b| b.art().into_iter().any(crate::holds_placed_document));
     }
 
     /// [`Self::key`] for the brush library `doc` holds (checked once a frame, `stamp`).
@@ -128,6 +133,11 @@ impl BrushCache {
     /// Whether brush art has a visible plug-in effect, valid after [`Self::library_key`] for the frame.
     pub(crate) fn has_plugins(&self) -> bool {
         self.plugins
+    }
+
+    /// Whether brush art holds a placed document, valid after [`Self::library_key`] for the frame.
+    pub(crate) fn has_placed_documents(&self) -> bool {
+        self.placed
     }
 
     /// [`Self::library_key`] checked now, between frames: `doc` may be the document of the last
