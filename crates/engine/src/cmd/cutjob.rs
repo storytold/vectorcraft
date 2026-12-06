@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Registration Marks",
             ["Object", "Cutting"],
             None,
-            "{system?: \"silhouette\"|\"silhouette-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on the locked top-level marks layer this command made, or on a new layer named Registration Marks above the others when there is none (another layer of that name is left alone and cut as art); the marks already on the marks layer are replaced, and the layer is shown, printed and not a template, as one undo step, and identical marks make no step. While that layer is visible and holds marks, cut.preview and cut.export cut the art where it lies on the marks' artboard (the one they were put around while it still holds them), measured from the first mark, never cut the marks, and refuse the layout keys and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner, width: mm between the marks across, length: mm between the marks down, changed}",
+            "{system?: \"silhouette\"|\"silhouette-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on the locked top-level marks layer this command made, or on a new layer named Registration Marks above the others when there is none (another layer of that name is left alone and cut as art); the marks already on the marks layer are replaced, and the layer is shown, printed and not a template, as one undo step, and identical marks make no step. While that layer is visible and holds marks, cut.preview and cut.export cut the art where it lies on the marks' artboard (the one they were put around while it still holds them), measured from the first mark, never cut the marks, and refuse the layout keys and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it; a marks layer moved inside another layer, or a second one such as a duplicate, is an error in this command and the cut commands → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner, width: mm between the marks across, length: mm between the marks down, changed}",
             has_doc,
             add_marks
         ),
@@ -65,15 +65,40 @@ pub fn specs() -> Vec<CommandSpec> {
 /// [`MARKS_LAYER`] without it is ordinary art.
 pub(crate) const MARKS_KEY: &str = "vectorcraft-registration-marks";
 
-/// The id of the artboard `layer` holds registration marks for, when `layer` is the marks layer.
-fn marks_artboard(layer: &Node) -> Option<u32> {
-    let attrs = layer.extras().attrs.as_deref()?;
-    attrs.data.iter().find(|(k, _)| k == MARKS_KEY).and_then(|(_, v)| v.parse().ok())
+/// The value of [`MARKS_KEY`] on `node`, when it is a layer that carries the key.
+fn marks_value(node: &Node) -> Option<&str> {
+    if !matches!(node.kind, NodeKind::Layer { .. }) {
+        return None;
+    }
+    let attrs = node.extras().attrs.as_deref()?;
+    attrs.data.iter().find(|(k, _)| k == MARKS_KEY).map(|(_, v)| v.as_str())
 }
 
-/// The topmost top-level layer that `cut.marks` made ([`MARKS_KEY`]).
-fn marks_layer(d: &Document) -> Option<NodeId> {
-    d.layers.iter().rev().find(|l| matches!(l.kind, NodeKind::Layer { .. }) && marks_artboard(l).is_some()).map(|l| l.id)
+/// The id of the artboard `layer` holds registration marks for, when `layer` is the marks layer
+/// and the key's value is an artboard id.
+fn marks_artboard(layer: &Node) -> Option<u32> {
+    marks_value(layer)?.parse().ok()
+}
+
+/// The layer that `cut.marks` made: the layer that carries [`MARKS_KEY`], whatever its value. An
+/// error when such a layer lies inside another layer, or when more than one carries the key (a
+/// duplicated marks layer), since the cut could not tell which marks to follow and to leave uncut.
+fn marks_layer(d: &Document, cmd: &str) -> Result<Option<NodeId>> {
+    let (mut found, mut count, mut nested) = (None, 0usize, false);
+    d.walk(|n| {
+        if marks_value(n).is_some() {
+            count += 1;
+            nested |= !d.layers.iter().any(|l| l.id == n.id);
+            found = Some(n.id);
+        }
+    });
+    if nested {
+        return Err(bad(cmd, "the Registration Marks layer is inside another layer: move it back to the top level"));
+    }
+    if count > 1 {
+        return Err(bad(cmd, "the document has more than one Registration Marks layer made by Add Registration Marks: delete the extra ones"));
+    }
+    Ok(found)
 }
 
 /// The index of the view's active artboard: when the document no longer has it, the artboard the
@@ -142,9 +167,10 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let origin = board.origin();
     let d = &s.doc()?.doc;
+    let existing = marks_layer(d, C)?;
     // The same marks for the same artboard already on a locked, shown and printed layer without
     // clipping or altered appearance: nothing to do.
-    if let Some(layer) = marks_layer(d).and_then(|id| d.node(id)).filter(|l| {
+    if let Some(layer) = existing.and_then(|id| d.node(id)).filter(|l| {
         l.locked
             && l.visible
             && marks_artboard(l) == Some(board_id)
@@ -163,7 +189,7 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let (layer, ids) = s.edit("Add Registration Marks", |d, _| {
-        let layer = marks_layer(d).unwrap_or_else(|| d.add_layer(Some(MARKS_LAYER)));
+        let layer = existing.unwrap_or_else(|| d.add_layer(Some(MARKS_LAYER)));
         let nodes: Vec<Arc<Node>> = wanted.marks().iter().map(|m| Arc::new(mark_node(d.alloc_id(), origin, m))).collect();
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         let Some(n) = d.node_mut(layer) else { return Err(bad(C, "the registration marks layer is gone")) };
@@ -207,11 +233,11 @@ fn has_effects(appearance: &Appearance) -> bool {
         })
 }
 
-/// The registration marks the document's marks layer holds, with the page they lie on, when the
-/// layer is visible and holds any. An error when it holds anything but 3 or 4 marks on one
-/// artboard.
-fn print_and_cut(d: &Document, cmd: &str) -> Result<Option<PrintAndCut>> {
-    let Some(layer) = marks_layer(d).filter(|&id| d.is_visible(id)).and_then(|id| d.node(id)) else { return Ok(None) };
+/// The registration marks the document's marks layer `marks` ([`marks_layer`]) holds, with the
+/// page they lie on, when the layer is visible and holds any. An error when it holds anything but
+/// 3 or 4 marks on one artboard.
+fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Option<PrintAndCut>> {
+    let Some(layer) = marks.filter(|&id| d.is_visible(id)).and_then(|id| d.node(id)) else { return Ok(None) };
     let children = layer.children().map(Vec::as_slice).unwrap_or_default();
     if children.is_empty() {
         return Ok(None);
@@ -485,14 +511,14 @@ fn planned(s: &Session, p: &Value, cmd: &str) -> Result<(Plan, f64)> {
     let doc = &s.doc()?.doc;
     // The registration marks are printed, never cut: nothing on the marks layer is. Another layer
     // with the same name is ordinary art.
-    let marks = marks_layer(doc);
+    let marks = marks_layer(doc, cmd)?;
     let on_marks_layer = |id: NodeId| marks.is_some() && doc.layer_of(id) == marks;
     let mut seen = HashSet::new();
     ids.retain(|&id| seen.insert(id) && !on_marks_layer(id));
     if ids.is_empty() {
         return Err(bad(cmd, "nothing to cut: select paths or give `ids`"));
     }
-    options.print_and_cut = print_and_cut(doc, cmd)?;
+    options.print_and_cut = print_and_cut(doc, marks, cmd)?;
     // An object inside a hidden group or layer is hidden too.
     let nodes: Vec<&Node> = ids.iter().filter(|&&id| doc.is_visible(id)).filter_map(|&id| doc.node(id)).collect();
     let mut plan = vectorcraft_cut::plan(&nodes, &options).map_err(|e| bad(cmd, e.to_string()))?;

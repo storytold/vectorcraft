@@ -609,6 +609,50 @@ fn a_layer_the_user_named_registration_marks_keeps_its_art_and_is_cut() {
 }
 
 #[test]
+fn a_marks_layer_whose_key_holds_other_text_is_still_the_marks_layer() {
+    let mut s = session();
+    let (r, marks) = marked_page(&mut s);
+    let layer = marks["layer"].as_u64().unwrap();
+    s.execute("layer.setProps", &json!({"id": layer, "locked": false})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [layer], "data": {"vectorcraft-registration-marks": "sheet"}})).unwrap();
+    // The marks are still left out of the cut, and the registration still follows them.
+    let mut ids = ids_of(&marks);
+    ids.push(r);
+    let out = s.execute("cut.preview", &json!({ "ids": ids })).unwrap();
+    assert_eq!((out["pathCount"].as_u64(), &out["registration"]["system"]), (Some(1), &json!("silhouette")), "{out}");
+    // Add Registration Marks repairs that layer rather than adding another.
+    let again = s.execute("cut.marks", &json!({})).unwrap();
+    assert_eq!(again["layer"], marks["layer"]);
+    let marks_layers = s.doc().unwrap().doc.layers.iter().filter(|l| l.name.as_deref() == Some("Registration Marks")).count();
+    assert_eq!(marks_layers, 1);
+}
+
+#[test]
+fn a_duplicated_or_nested_marks_layer_is_refused() {
+    let mut s = session();
+    let (r, marks) = marked_page(&mut s);
+    let layer = marks["layer"].as_u64().unwrap();
+    let art_layer = s.doc().unwrap().doc.layer_of(NodeId(r)).unwrap().0;
+    let refused = |s: &mut Session, wanted: &str| {
+        for (cmd, p) in
+            [("cut.preview", json!({"ids": [r]})), ("cut.export", json!({"ids": [r], "language": "silhouette"})), ("cut.marks", json!({}))]
+        {
+            let err = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(err.contains(wanted), "{cmd}: {err}");
+        }
+    };
+    // A copy of the marks layer: the cut cannot tell which marks to follow.
+    s.execute("layer.duplicate", &json!({"id": layer})).unwrap();
+    refused(&mut s, "more than one Registration Marks layer");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.execute("cut.preview", &json!({"ids": [r]})).unwrap()["registration"]["system"], "silhouette");
+    // The marks layer moved inside the art's layer.
+    s.execute("layer.move", &json!({"ids": [layer], "target": art_layer, "place": "inside"})).unwrap();
+    assert_ne!(s.doc().unwrap().doc.layer_of(NodeId(layer)), Some(NodeId(layer)));
+    refused(&mut s, "move it back to the top level");
+}
+
+#[test]
 fn marks_put_around_an_artboard_are_measured_from_it_while_another_lies_inside() {
     let mut s = session();
     // Artboard 1 lies 5 mm inside artboard 0 (800 x 600 pt) on every side.

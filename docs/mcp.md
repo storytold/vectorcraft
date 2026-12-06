@@ -13991,7 +13991,10 @@ page, so that the cut lands on the print. They go around the artboard `artboard`
 `margin` mm in from each of its edges (default 10, from 0.25 to 100), on the locked top-level marks layer that
 `cut.marks` made, or on a new layer named Registration Marks above the other layers when there is none. The marks
 layer carries the data key `vectorcraft-registration-marks` with the artboard's id; another layer that only has the
-name is ordinary art, which `cut.marks` leaves alone and the cut commands cut. The marks are filled or stroked in [Registration], so they
+name is ordinary art, which `cut.marks` leaves alone and the cut commands cut. A layer with the key is the marks layer
+whatever the key's value. When a layer with the key lies inside another layer, or more than one layer has it (for
+example after Duplicate Layer), `cut.marks`, `cut.preview` and `cut.export` return an error that says to move the
+layer back to the top level or delete the extra ones. The marks are filled or stroked in [Registration], so they
 print on every plate. `system` picks the marks:
 
 - `"silhouette"` (the default): a 5 mm filled square at the top-left corner, and corner marks with 20 mm arms at the
@@ -14025,8 +14028,10 @@ that is not centered. `cut.marks` clears the layer's clipping when it writes the
 full opacity in the Normal blending mode without an enabled opacity mask or effects. The marks where they lie, with
 the corners' strokes, and the art must also fit `mediaWidth` and `mediaLength` when they are given. The art is cut where it
 lies on that artboard, not laid out, so the layout keys (`origin`, `position`, `scale`, `rotation`, the mirrors, `copies`,
-`columns`, `spacing`) are refused. The toolpaths and `bounds` are measured from the first mark, as the machine
-measures once it has found the marks, and art that reaches outside the marks is refused. Nothing on the
+`columns`, `spacing`) are refused. The program `cut.export` writes measures the toolpaths from the first mark, as the
+machine measures once it has found the marks, and `bounds` is in millimeters from the first mark too. The `paths` and
+`travel` of `cut.preview` stay in document points and lie over the art, so they need no offset for the mark. Art
+that reaches outside the marks is refused. Nothing on the
 marks layer is ever cut. `cut.preview` adds `registration`: `{system, origin, width, length}`, or null
 without marks.
 
