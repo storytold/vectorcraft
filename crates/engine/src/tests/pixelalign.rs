@@ -169,6 +169,17 @@ fn set_bounds_rounds_only_the_sides_given() {
     s.execute("object.setBounds", &json!({"width": null, "height": 5.669_291, "proportional": true})).unwrap();
     let r = s.transform_box(&[NodeId(id)]).unwrap().rect;
     assert!((r.height() - 6.0).abs() < 1e-9 && (r.width() - 40.0).abs() < 1e-9, "{r:?}");
+    // A height not given does not count toward how near a size is: 5.49 pt snaps to 6 × 2 pt, and the
+    // retry's 4.5 × 2.5 pt is further from the width given, so the 6 pt width stays.
+    let mut s = new_doc();
+    let a = path(&mut s, "M1.5 0.5 L3.5 0.5 L3.5 2.5 L1.5 2.5 Z", 1.0);
+    let b = path(&mut s, "M0 0 L3 0 L3 2 L0 2 Z", 2.0);
+    s.execute("object.setPixelAligned", &json!({"ids": [a, b]})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 5.49, "x": 2.49, "reference": 4, "strokes": true})).unwrap();
+    let r = s.transform_box(&[NodeId(a), NodeId(b)]).unwrap().rect;
+    assert!((r.width() - 6.0).abs() < 1e-9, "{r:?}");
 }
 
 /// A width and height given to `object.setBounds` in the proportion of a pixel-aligned path (as

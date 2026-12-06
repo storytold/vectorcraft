@@ -10610,7 +10610,7 @@ It returns `{ids}`, the objects whose property changed. While the property is on
 - When the snap would leave a width or height given to `object.setBounds` (the Transform fields) more than half a
   point off, `object.setBounds` tries the whole size nearest it and keeps that result only when its snapped size is
   nearer the size given. 2 mm (5.67 pt) on a rectangle whose sides both snap gives 6 pt. A side not given is not
-  rounded on its own: it keeps its size, or with `proportional` it follows the rounded side given (3 × 20 pt given a
+  rounded on its own and does not count toward how near a size is: it keeps its size, or with `proportional` it follows the rounded side given (3 × 20 pt given a
   width of 5.67 pt becomes 6 × 40 pt). A width and height given in the proportion the objects have keep that
   proportion when one of them is rounded. A side without a horizontal or vertical segment at its edge keeps the size
   given.

@@ -96,7 +96,7 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     };
     let mut size = [whole("width", w, b.width()), whole("height", h, b.height())];
     // With `proportional`, the side given leads ([`wanted_size`]): the other keeps its proportion to it,
-    // and only the side given counts toward how near a size is. A width and height given in the
+    // and only that side counts toward how near a size is. A width and height given in the
     // proportion the objects have (Replace with Top Object's proportional fit, Sort Objects by area)
     // keep that proportion too, led by the side the snap leaves further off.
     let (fw, fh) = (frame.rect.width(), frame.rect.height());
@@ -114,7 +114,9 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     } else {
         None
     };
-    let mut counts = [1.0, 1.0];
+    // Only the sides given count toward how near a size is.
+    let weight = |key: &str| if given(p, key) { 1.0 } else { 0.0 };
+    let mut counts = [weight("width"), weight("height")];
     match lead {
         Some(0) if w > 0.0 => (size[1], counts) = (h * size[0] / w, [1.0, 0.0]),
         Some(1) if h > 0.0 => (size[0], counts) = (w * size[1] / h, [0.0, 1.0]),
