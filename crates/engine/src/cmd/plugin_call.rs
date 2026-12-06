@@ -119,6 +119,7 @@ const FILE_KEYS: &[&str] = &[
     "destinationFolder",
     "sourceFolder",
     "diffPath",
+    "xrefPaths",
     "fontsFolder",
     "pluginsFolder",
     "recoveryFolder",
@@ -849,6 +850,8 @@ mod tests {
         assert!(names_file("effect.setParams", &texture));
         assert!(names_file("effect.apply", &json!({"params": {"layers": [{"name": "a"}, {"folder": "/tmp"}]}})));
         assert!(names_file("select.all", &json!([[[{"file": "file:///etc/hosts"}]]])));
+        // The drawings given for a DXF's external references are files.
+        assert!(names_file("document.open", &json!({"name": "a.dxf", "dataBase64": "", "dxf": {"xrefPaths": {"Plan": "/tmp/plan.dxf"}}})));
         // A web link and an export's grouping name no file.
         assert!(!names_file("attributes.set", &json!({"url": "https://example.com/a"})));
         assert!(!names_file("object.move", &json!({"opts": {"folders": "rows", "alignToPath": "baseline"}})));

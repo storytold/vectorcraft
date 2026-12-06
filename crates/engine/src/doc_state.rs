@@ -1,7 +1,7 @@
 use super::error::{EngineError, Result};
 use super::history::{History, HistoryEntry};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
-use super::{Arc, Document, NodeId, NodeKind, Selection, Value, cmd, file_access};
+use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 
 /// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,6 +40,9 @@ impl WindowView {
         vectorcraft_geom::Rect::new(self.center.x - x, self.center.y - y, self.center.x + x, self.center.y + y)
     }
 }
+
+/// How many canceled interactions [`DocState::was_canceled`] remembers.
+const CANCELED_INTERACTIONS_KEPT: usize = 32;
 
 /// Per-document editing state.
 #[derive(Clone, Debug)]
@@ -124,6 +127,11 @@ pub struct DocState {
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
+    /// `Weak`s to the selection snapshots of canceled interactions ([`crate::Session::cancel_interaction`]) that
+    /// something else held a `Weak` to, also when their previews changed only the tool's paints and left the document
+    /// in place, each with the new-art fill and stroke the interaction began with. [`DocState::was_canceled`] tells
+    /// whether an interaction is among them. A commit adds nothing. It is not saved.
+    canceled_interactions: Vec<(std::sync::Weak<Selection>, Paint, Paint)>,
     /// Advances when a canceled interaction, Exit Symbol Editing Mode taking
     /// back the entering step, Discard Empty Type taking back the step that made the text, or a command
     /// that panicked puts back an older document snapshot. A canceled plug-in run advances it
@@ -569,6 +577,7 @@ impl DocState {
             activated: 0,
             reverts: 0,
             history_restores: 0,
+            canceled_interactions: Vec::new(),
             rollbacks: 0,
             opened_as_tab: true,
             mask_view: None,
@@ -823,9 +832,28 @@ impl DocState {
         self.history.clear_redo();
         self.history.trim();
     }
+    /// Whether the interaction whose selection snapshot `selection` points to was canceled. Only an interaction
+    /// whose snapshot something held a `Weak` to when a later interaction was canceled is still known.
+    pub fn was_canceled(&self, selection: &std::sync::Weak<Selection>) -> bool {
+        self.canceled_paints(selection).is_some()
+    }
+    /// The new-art fill and stroke the canceled interaction whose selection snapshot `selection` points to began
+    /// with, or `None` when that interaction is not known to be canceled ([`DocState::was_canceled`]).
+    pub fn canceled_paints(&self, selection: &std::sync::Weak<Selection>) -> Option<(&Paint, &Paint)> {
+        self.canceled_interactions.iter().find(|(s, ..)| s.as_ptr() == selection.as_ptr()).map(|(_, fill, stroke)| (fill, stroke))
+    }
     /// End the interaction in progress, undoing what it changed.
     pub(crate) fn undo_interaction(&mut self) {
         if let Some(it) = self.interaction.take() {
+            // Only a snapshot something holds a `Weak` to can be asked about. The record keeps a `Weak` too, so the
+            // selection still moves back without a copy. Once the selection moves out, a `Weak` cannot tell whether
+            // anything else still holds one, so only the most recent records are kept.
+            if Arc::weak_count(&it.selection) > 0 {
+                if self.canceled_interactions.len() >= CANCELED_INTERACTIONS_KEPT {
+                    self.canceled_interactions.remove(0);
+                }
+                self.canceled_interactions.push((Arc::downgrade(&it.selection), it.paint.fill.clone(), it.paint.stroke.clone()));
+            }
             if !Arc::ptr_eq(&self.doc, &it.doc) {
                 self.rollbacks += 1;
             }

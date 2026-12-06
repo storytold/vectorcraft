@@ -3375,6 +3375,39 @@ fn type_on_a_hidden_layer_comes_from_the_text_document() {
     assert!(!r.warnings.iter().any(|w| w.contains("couldn't be read")), "{:?}", r.warnings);
 }
 
+#[test]
+fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
+    let stories = [("Styled\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Plain\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
+    let mut doc = text_document(&stories)
+        .replacen(
+            "/0 << /1 ",
+            r"/0 << /6 << /0 [ << /0 << /0 (Normal) /5 << /4 3 /9 false >> >> >>
+         << /0 << /0 (\376\377\000H\000e\000a\000d\000i\000n\000g) /5 << /2 8 >> /6 0 >> >> ] >> /1 ",
+            1,
+        )
+        .replacen("/5 << /0 0 >> /6 0", "/5 << /0 0 /2 19 >> /6 1", 1);
+    // Keep ASCII85's end marker on one line after inserting the style definitions.
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &(text_object(0) + &text_object(1)));
+    let art = native_with_text(&layers, &doc);
+    let result = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&result.document), ["Back", "Spare"], "{:?}", result.warnings);
+    let catalog = &result.document.para_styles;
+    let heading = catalog.iter().find(|style| style.name == "Heading").expect("the named sheet is in the document catalog");
+    assert_eq!(heading.attrs["left_indent"], serde_json::json!(8.0));
+    assert_eq!(heading.attrs["space_before"], serde_json::json!(3.0));
+    assert_eq!(heading.attrs["hyphenate"], serde_json::json!(false));
+    let texts = text_of(&result.document.layers[1]);
+    assert_eq!(texts.len(), 2);
+    assert_eq!(texts[0].para.style_name.as_deref(), Some("Heading"));
+    assert_eq!(texts[0].para.left_indent, 19.0);
+    assert_eq!(texts[0].para.space_before, 3.0);
+    assert!(!texts[0].para.hyphenate);
+    assert!(texts[1].para.style_name.is_none(), "source Normal keeps normal paragraph identity");
+}
+
 /// A run that sets no colour of its own takes its character style's (here `[Normal Character
 /// Style]`, black), not the text document's base attributes (here white, which hid the type).
 /// A style takes what it doesn't set from the style it is based on, and a run's own setting wins.
