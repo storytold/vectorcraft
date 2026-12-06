@@ -495,6 +495,58 @@ fn the_canvas_stays_open_under_the_picker() {
     assert_eq!(app.session.doc().unwrap().selection, selected, "the click under the picker leaves the selection");
 }
 
+/// The Color Picker samples the screen while it is open, so its modal layer must not dim the window: a
+/// scrim would be captured with the pixels the person clicks and the picked colour would read too dark.
+/// The picker's dialog carries no scrim of its own (`Backdrop::None` in `ColorPickerDialog::show`); this
+/// checks none of the app's layers puts one back while the picker is open.
+#[test]
+fn the_picker_leaves_the_window_undimmed_for_screen_sampling() {
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::rgba_color;
+    use egui::RawInput;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    let mut time = 0.0;
+    let mut draw = |app: &mut VectorcraftApp| {
+        time += 0.25;
+        crate::testing::app_frame(app, &ctx, RawInput { time: Some(time), screen_rect: Some(screen), ..Default::default() })
+    };
+    for _ in 0..3 {
+        let _ = draw(&mut app);
+    }
+    app.run("ui.colorPicker", json!({})).unwrap();
+    for _ in 0..3 {
+        let _ = draw(&mut app);
+    }
+
+    // The fill a modal cover would paint, read from the same theme the app shows.
+    let mut scrim = egui::Color32::TRANSPARENT;
+    let mut theme = crate::testing::ui_context().run_ui(Default::default(), |ui| scrim = rgba_color(Env::of(ui).tokens.tokens().color.surface.scrim));
+    theme.textures_delta.clear();
+    let out = draw(&mut app);
+    let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
+    let scrims: Vec<egui::Rect> = shapes
+        .iter()
+        .filter_map(|shape| if let egui::Shape::Rect(rect) = shape { Some(rect) } else { None })
+        .filter(|rect| rect.fill.a() > 0 && rect.fill.to_opaque() == scrim.to_opaque())
+        .map(|rect| rect.rect)
+        .collect();
+    let on_canvas = app.canvas_view().unwrap().rect.left_top() + egui::vec2(20.0, 20.0);
+    let on_panel = screen.right_top() + egui::vec2(-40.0, screen.height() * 0.5);
+    assert!(
+        !scrims.iter().any(|rect| rect.contains(on_canvas)),
+        "a scrim over the canvas would darken the pixels the eyedropper samples: {scrims:?}"
+    );
+    assert!(
+        !scrims.iter().any(|rect| rect.contains(on_panel)),
+        "a scrim over the panels would darken the pixels the eyedropper samples: {scrims:?}"
+    );
+}
+
 #[test]
 fn a_script_picker_shows_cmyk_in_the_scripts_document_profile() {
     // The front document keeps the working CMYK profile; the script's document is assigned another.

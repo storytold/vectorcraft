@@ -1,9 +1,10 @@
 //! The user's interface choices (brightness, accent, colour scheme) and how they select the root theme.
 
-use craft::theme::{AppSizes, ModeChoice, Rgba, ThemeId};
+use craft::theme::{AppSizes, ColorToken, ModeChoice, Pins, Rgba, ThemeDef, ThemeId, builtins};
 use egui::{FontFamily, FontId};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, LazyLock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use vectorcraft_engine::Prefs;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +201,32 @@ const SIZES: &[u8] = br#"{
         "typography.caption.line_height": 15
     }
 }"#;
+
+/// The root theme with `surface.scrim` pinned transparent in every pin layer, cached per theme id so the token cache
+/// keeps one definition across frames. A Color Picker samples the screen while it is open: a modal scrim is painted
+/// into the pixels the eyedropper captures, so every picked colour would read too dark. Only the scrim paint goes
+/// away — modal layers still block input, and every other token stays as the theme defines it.
+pub fn without_scrim(id: &ThemeId) -> Option<Arc<ThemeDef>> {
+    static CACHE: LazyLock<Mutex<BTreeMap<ThemeId, Arc<ThemeDef>>>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+    if let Some(def) = CACHE.lock().ok()?.get(id) {
+        return Some(def.clone());
+    }
+    let mut def = builtins().iter().find(|def| &def.id == id)?.clone();
+    let clear = |pins: &mut Pins| {
+        pins.colors.insert(ColorToken::SurfaceScrim, Rgba::TRANSPARENT);
+    };
+    for pins in [&mut def.pins.light, &mut def.pins.dark, &mut def.high_contrast.light, &mut def.high_contrast.dark] {
+        clear(pins);
+    }
+    for app in def.apps.values_mut() {
+        for pins in [&mut app.pins.light, &mut app.pins.dark, &mut app.high_contrast.light, &mut app.high_contrast.dark] {
+            clear(pins);
+        }
+    }
+    let def = Arc::new(def);
+    CACHE.lock().ok()?.insert(id.clone(), def.clone());
+    Some(def)
+}
 
 /// The app's sizes ([`SIZES`]) as one shared value: the token cache tells a change of sizes by its pointer, so a
 /// new value each frame would resolve the tokens again each frame.
