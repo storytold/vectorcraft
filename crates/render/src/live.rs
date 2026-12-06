@@ -107,7 +107,8 @@ pub fn expand_live(n: &Node) -> Vec<Node> {
 /// whose own fills or strokes follow them ([`hash_resources`]), the font
 /// generation ([`vectorcraft_text::FontDb::generation`]) when it shows type or a placed file, the
 /// plug-in revision ([`crate::effects::plugin_revision`]) and `names` (the hash of the document's
-/// swatch and pattern names, [`DocInputs`]) when it shows an object with a plug-in effect, since a
+/// swatch and pattern names, [`DocInputs`]) when it shows an object with a plug-in effect or a
+/// placed file (whose art is not walked and can have plug-in effects), since a
 /// plug-in that paints its pieces ([`crate::effects::has_painted_plugin_effect`]) draws them only
 /// while the swatches and patterns they name are in the document, and the color settings (`cms`,
 /// their address). Art is hashed by the addresses of its `Arc`s, which copies of the document
@@ -123,7 +124,7 @@ fn resources_key(symbols: &SymbolBoxes, cms: usize, names: u64, n: &Node) -> (u6
 }
 
 /// What [`hash_resources`] found in a node: the hash of what it walked, whether it found type or
-/// a placed file, and whether it found an object with a visible plug-in effect.
+/// a placed file, and whether it found an object with a visible plug-in effect or a placed file.
 #[derive(Clone, Copy)]
 struct Walked {
     hash: u64,
@@ -135,7 +136,7 @@ impl Walked {
     /// The [`resources_key`] of the node walked: the walk's hash, the layout inputs (fonts and
     /// hyphenation exceptions, [`vectorcraft_text::layout_inputs`]) when it found type or a placed
     /// file, the plug-in revision and the hash of the document's swatch and pattern
-    /// names (`names`) when it found a plug-in effect, the color settings `cms` and the document's
+    /// names (`names`) when it found a plug-in effect or a placed file, the color settings `cms` and the document's
     /// raster resolution `raster_ppi`. Whether a plug-in paints its pieces depends on the plug-ins
     /// installed, so the names count for every plug-in effect.
     fn key(self, cms: usize, names: u64, raster_ppi: u64) -> u64 {
@@ -167,7 +168,7 @@ struct Shown {
     /// ([`crate::effects::follows_image_pixels`]): the document's pixels for it can change while
     /// the walk's symbols and patterns stay the same.
     pixels: bool,
-    /// Whether an object with a visible plug-in effect was found.
+    /// Whether an object with a visible plug-in effect, or a placed file, was found.
     plugins: bool,
     /// Weak references to the reads of the placed files found.
     reads: Vec<Weak<ReadDocument>>,
@@ -182,7 +183,8 @@ struct Shown {
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
 /// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
 /// and each symbol's art once ([`first_seen`]). `shown` records the type, placed files, reads,
-/// such images and plug-in effects found. Symbols are found by name in `symbols`.
+/// such images and plug-in effects found, counting a placed file as one that can hold plug-in
+/// effects. Symbols are found by name in `symbols`.
 fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown, h: &mut DefaultHasher) {
     let doc = symbols.document();
     let mut todo = vec![];
@@ -219,7 +221,9 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                     // The art is the crossed box instead in some Outline frames.
                     vectorcraft_doc::placed_document::crossed().hash(h);
                     shown.reads.extend(read.as_ref().map(Arc::downgrade));
+                    // Its art, which is not walked, can hold type and plug-in effects.
                     shown.text = true;
+                    shown.plugins = true;
                     shown.placed = true;
                 }
                 NodeKind::Text(_) => shown.text = true,

@@ -250,8 +250,8 @@ pub struct VectorcraftApp {
     pub(crate) original_editor: original_editor::Draft,
     /// The screen colour picker: the pick in progress and where its colour goes.
     pub(crate) screen_pick: craft::color_ui::ui::ScreenPick,
-    /// The font catalog's watch for fonts installed or removed while the app runs.
-    pub(crate) font_watch: Option<craft::font_catalog::Watch>,
+    /// The font database's watch for fonts installed or removed while the app runs.
+    pub(crate) font_watch: Option<vectorcraft_text::FontWatch>,
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,

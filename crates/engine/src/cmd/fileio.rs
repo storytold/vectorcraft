@@ -247,13 +247,14 @@ mod tests_svgimport;
 #[cfg(test)]
 mod tests_eps;
 
-// The CGM reader waits on craft-libs#5410 (the `cgm` feature).
-#[cfg(all(test, feature = "cgm"))]
+#[cfg(test)]
 mod tests_cgm;
 #[cfg(test)]
 mod tests_dwgimport;
 #[cfg(test)]
 mod tests_dxfimport;
+#[cfg(test)]
+mod tests_dxfxref;
 #[cfg(test)]
 mod tests_hpgl;
 #[cfg(test)]
