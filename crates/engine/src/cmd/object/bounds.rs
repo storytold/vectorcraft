@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::pixelgrid::{in_aligned_compound, keep_compound_aligned_at};
+use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at, refresh as refresh_pixel_aligned};
 use super::spans::Spans;
 use super::transform::{TRANSFORM_SWITCHES, about, apply_transform, resize_type_area, scaling_options, transform_node, transforms_objects};
 use super::{
@@ -77,11 +77,10 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
         return Ok(first);
     }
     let d = &s.doc()?.doc;
-    let no_symbols = HashMap::new();
+    let symbols = aligned_symbols(d);
     let paths = d.index_paths(ids.iter().copied());
     // A path of a pixel-aligned compound path snaps with the compound path ([`keep_compound_aligned_at`]).
-    let snaps =
-        |id: &NodeId| d.node(*id).is_some_and(|n| snaps_after_edit(n, &no_symbols)) || paths.get(id).is_some_and(|q| in_aligned_compound(d, q));
+    let snaps = |id: &NodeId| d.node(*id).is_some_and(|n| snaps_after_edit(n, &symbols)) || paths.get(id).is_some_and(|q| in_aligned_compound(d, q));
     if !transforms_objects(p) || !ids.iter().any(snaps) {
         return Ok(first);
     }
@@ -90,7 +89,7 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     let snapped = |xf: Affine| snapped_box(s, p, d, ids, &paths, xf, &frame);
     let Some(b) = snapped(*xf) else { return Ok(first) };
     // A side that the snap leaves within half a point of the size asked for is as near as whole sizes go.
-    // A side not given keeps its size.
+    // A side not given is not rounded.
     let whole = |key: &str, size: f64, got: f64| {
         if given(p, key) && size > 0.0 && (got - size).abs() > 0.5 + 1e-9 { size.round().max(1.0) } else { size }
     };
@@ -136,8 +135,8 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
 /// The box of objects `ids`, found at `paths` in `d`'s tree, as `object.setBounds` measures it,
 /// square to `frame`, after `xf` and the snap to the pixel grid that follows it ([`transform_node`]),
 /// the snap of a pixel-aligned compound path whose path is among them included
-/// ([`keep_compound_aligned_at`]). With `typeAreas`, area type is measured with its frame reshaped,
-/// as [`apply_transform`] applies it ([`resize_type_area`]).
+/// ([`keep_compound_aligned_at`]), and the snap of pixel-aligned symbols' instances. With `typeAreas`,
+/// area type is measured with its frame reshaped, as [`apply_transform`] applies it ([`resize_type_area`]).
 fn snapped_box(
     s: &Session,
     p: &Value,
@@ -163,6 +162,9 @@ fn snapped_box(
     for q in &at {
         keep_compound_aligned_at(&mut after, q, sc);
     }
+    // The pass that follows every edit ([`Session::edit`]): instances of pixel-aligned symbols that the
+    // transform leaves at their symbol's natural size go to whole points.
+    refresh_pixel_aligned(d, &mut after);
     at.iter()
         .filter_map(|q| after.node_at(q))
         .fold(None, |acc, n| vectorcraft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, n, to_local, s.bounds_measure())))

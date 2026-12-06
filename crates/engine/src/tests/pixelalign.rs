@@ -245,6 +245,34 @@ fn set_bounds_gives_a_path_of_an_aligned_compound_path_the_nearest_whole_size() 
     assert!(whole(&compound_points(&s, c)), "{:?}", compound_points(&s, c));
 }
 
+/// `object.setBounds` measures a size it may round after the snap of a pixel-aligned symbol's
+/// instance that the scale leaves at its natural size. A 3 pt aligned path beside a 0.34 pt instance
+/// at 1/1.9 of its natural width, asked for 5.7 pt: the scale by 1.9 leaves the path 5 pt wide and
+/// the instance at its natural size, centered at x = 14.52. The instance then moves to x = 15, so
+/// the result is 5.67 pt wide, not the 6 pt a retry gives when that snap is left out of the measure.
+#[test]
+fn set_bounds_measures_the_snap_of_a_pixel_aligned_symbol_instance() {
+    let mut s = new_doc();
+    s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 0.34, "height": 0.34})).unwrap();
+    let inst = s.execute("symbol.new", &json!({"name": "Dot", "alignToPixelGrid": true})).unwrap()["id"].as_u64().unwrap();
+    let [na, _, _, nd, e, f] = instance_xf(&s, inst).as_coeffs();
+    let pts = placed_points(&s, inst);
+    let (left, top) = pts.iter().fold((f64::INFINITY, f64::INFINITY), |(x, y), p| (x.min(p.0), y.min(p.1)));
+    // The instance's position is the center of its art.
+    assert!((left + 0.17 - e).abs() < 1e-9, "{left} {e}");
+    // Its center at x = 12 + 2.52/1.9, at 1/1.9 of its natural width, inside the path's box.
+    let wanted = vectorcraft_geom::Affine::new([na / 1.9, 0.0, 0.0, nd, 12.0 + 2.52 / 1.9, f + 25.0 - top]);
+    s.execute("select.set", &json!({"ids": [inst]})).unwrap();
+    s.execute("object.transform", &json!({"matrix": (wanted * instance_xf(&s, inst).inverse()).as_coeffs()})).unwrap();
+    let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
+    s.execute("object.setPixelAligned", &json!({"ids": [id]})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [id, inst]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 5.7, "reference": 4, "strokes": false})).unwrap();
+    let w = s.transform_box(&[NodeId(id), NodeId(inst)]).unwrap().rect.width();
+    assert!((w - 5.67).abs() < 1e-6, "{w} {:?} {:?}", points(&s, id), placed_points(&s, inst));
+}
+
 /// Art moved with its artboard stays on the pixel grid.
 #[test]
 fn it_stays_aligned_when_its_artboard_moves() {
