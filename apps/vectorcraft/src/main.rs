@@ -1044,8 +1044,7 @@ fn main() -> std::process::ExitCode {
                         });
                     }
                     app.graphics_adapter = Some(summary);
-                    let (loss, ctx) = (graphics_loss.clone(), cc.egui_ctx.clone());
-                    rs.device.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));
+                    app::watch_device_loss(rs, graphics_loss.clone(), cc.egui_ctx.clone());
                 }
                 // Metal listed no adapter that could show the window, so the app started again on
                 // the OpenGL renderer (#11042).

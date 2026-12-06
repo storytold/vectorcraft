@@ -1,4 +1,4 @@
-#[cfg(feature = "wgpu")]
+#[cfg(all(target_os = "macos", feature = "accessibility", feature = "wgpu"))]
 use super::gpu;
 use super::nightly_session;
 use super::prefs::{flush, save_tick};
@@ -10,6 +10,8 @@ use super::{mac_window, open_documents};
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{WindowDialogs, embed};
 use vectorcraft_ui_egui::dialogs::safe_mode;
+#[cfg(feature = "wgpu")]
+use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::hang_beacon::{self, BEACON, FrameTime, Stage};
 
 impl eframe::App for App {
@@ -122,7 +124,7 @@ impl App {
         // Plug-ins still loading end before the launch marker does (the macOS exit below skips
         // dropping the app).
         self.app.session.cancel_plugin_loads();
-        end_before_teardown(self.frames, self.graphics_loss.happened());
+        end_before_teardown(self.frames);
     }
 }
 
@@ -217,58 +219,60 @@ impl App {
 /// its own class, which AppKit's Touch Bar support was observing it under, and AppKit aborts the
 /// app as it quits on Macs with a Touch Bar. On a normal quit, only the launch marker is needed
 /// after the window, so it is ended here as `main` ends it after the window on other platforms.
-/// On every platform, the process also ends here when the window's graphics device was lost
-/// (`device_lost`, #6374). A frame the lost device could not present stays acquired, and releasing
-/// the window's surface as eframe tears it down then panics in wgpu (gfx-rs/wgpu#9277).
 /// Not while the window is still starting up (`frames` below [`gpu::STARTUP_FRAMES`]): a graphics
 /// failure then starts the app again on another adapter (#651).
-fn end_before_teardown(frames: u64, device_lost: bool) {
-    if !ends_before_teardown(frames, device_lost) {
-        return;
+#[allow(unused_variables)]
+fn end_before_teardown(frames: u64) {
+    #[cfg(all(target_os = "macos", feature = "accessibility", feature = "wgpu"))]
+    if frames >= gpu::STARTUP_FRAMES {
+        safe_mode::end_launch();
+        log::info!("quitting");
+        log::logger().flush();
+        std::process::exit(0);
     }
-    if device_lost {
-        log::info!("the graphics device was lost: quitting before the window's graphics are torn down");
-    }
-    // `main` does these after the window, which this exit skips.
-    #[cfg(not(target_os = "macos"))]
-    single_instance::resign();
-    safe_mode::end_launch();
-    log::info!("quitting");
-    log::logger().flush();
-    std::process::exit(0);
 }
 
-/// Whether [`end_before_teardown`] ends the process: after the window's start-up, on macOS with
-/// accessibility, or once the graphics device was lost.
+/// Report a loss of the window's graphics device to `loss`. The callback goes through `rs`, so
+/// egui-wgpu also knows of the loss and keeps the lost device's surfaces when the window closes,
+/// where releasing them panics in wgpu's Vulkan backend (gfx-rs/wgpu#9277, #6374).
 #[cfg(feature = "wgpu")]
-fn ends_before_teardown(frames: u64, device_lost: bool) -> bool {
-    frames >= gpu::STARTUP_FRAMES && (device_lost || cfg!(all(target_os = "macos", feature = "accessibility")))
-}
-
-/// Without wgpu there is no device-lost report, and the window is torn down as usual.
-#[cfg(not(feature = "wgpu"))]
-fn ends_before_teardown(_frames: u64, _device_lost: bool) -> bool {
-    false
+pub(crate) fn watch_device_loss(rs: &eframe::egui_wgpu::RenderState, loss: GraphicsLoss, ctx: egui::Context) {
+    rs.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));
 }
 
 #[cfg(all(test, feature = "wgpu"))]
 mod tests {
-    use vectorcraft_ui_egui::graphics::GraphicsLoss;
+    use eframe::egui_wgpu::{RenderState, RendererOptions, WgpuConfiguration, WgpuSetupCreateNew};
+    use eframe::wgpu;
 
     use super::*;
 
-    /// A device lost while the app runs ends the process before eframe releases the window's
-    /// surface, on every platform; before the window has started, the start-up restart takes over.
+    /// A render state on wgpu's noop backend, which needs no graphics hardware.
+    fn noop_render_state() -> Result<RenderState, String> {
+        let instance_descriptor = wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions { noop: wgpu::NoopBackendOptions::enabled(), ..Default::default() },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        };
+        let config = WgpuConfiguration {
+            wgpu_setup: WgpuSetupCreateNew { instance_descriptor, ..WgpuSetupCreateNew::without_display_handle() }.into(),
+            ..Default::default()
+        };
+        let instance = pollster::block_on(config.wgpu_setup.new_instance());
+        pollster::block_on(RenderState::create(&config, &instance, None, RendererOptions::default())).map_err(|e| e.to_string())
+    }
+
+    /// A lost device reaches the app's report and egui-wgpu's own flag, which keeps the window's
+    /// surfaces from being released as it closes.
     #[test]
-    fn a_lost_graphics_device_ends_the_process_before_teardown() {
-        let always = cfg!(all(target_os = "macos", feature = "accessibility"));
-        let (loss, ctx) = (GraphicsLoss::default(), egui::Context::default());
-        assert_eq!(ends_before_teardown(gpu::STARTUP_FRAMES, loss.happened()), always, "no loss: the usual teardown");
-        let (l, c) = (loss.clone(), ctx.clone());
-        std::thread::spawn(move || l.report(&c, "Unknown: Device is lost")).join().unwrap();
-        assert!(loss.take().is_some(), "a frame handles the report");
-        assert!(ends_before_teardown(gpu::STARTUP_FRAMES, loss.happened()), "after a loss the window is not torn down");
-        assert!(!ends_before_teardown(gpu::STARTUP_FRAMES - 1, loss.happened()), "during start-up the adapter restart runs");
+    fn a_lost_graphics_device_is_known_to_the_app_and_the_painter() {
+        let (rs, loss) = (noop_render_state().unwrap(), GraphicsLoss::default());
+        watch_device_loss(&rs, loss.clone(), egui::Context::default());
+        assert!(!rs.is_device_lost() && loss.take().is_none(), "nothing lost yet");
+        rs.device.destroy();
+        let _ = rs.device.poll(wgpu::PollType::Poll);
+        assert!(loss.take().is_some(), "the app hears of the loss");
+        assert!(rs.is_device_lost(), "egui-wgpu hears of the loss");
     }
 }
 
