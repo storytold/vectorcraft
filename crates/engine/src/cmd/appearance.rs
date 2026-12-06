@@ -2317,7 +2317,9 @@ impl Picked {
         if let Some(cs) = character {
             *st = CharStyle {
                 fill: std::mem::take(&mut st.fill),
+                fill_opacity: st.fill_opacity,
                 stroke: std::mem::take(&mut st.stroke),
+                stroke_opacity: st.stroke_opacity,
                 stroke_width: st.stroke_width,
                 overprint_fill: st.overprint_fill,
                 overprint_stroke: st.overprint_stroke,
@@ -2467,7 +2469,7 @@ fn run_attrs(st: &mut CharStyle, from: &Appearance, a: &AppearanceAttrs) {
     let mut ap = st.basic_appearance();
     focal_attrs(&mut ap, from, a);
     let (Some(f), Some(k)) = (ap.fill(), ap.stroke()) else { return };
-    (st.fill, st.overprint_fill, st.overprint_stroke) = (f.paint.clone(), f.overprint, k.overprint);
+    (st.fill, st.fill_opacity, st.overprint_fill, st.overprint_stroke) = (f.paint.clone(), f.opacity, f.overprint, k.overprint);
     let width = if a.stroke.color { ap.stroke_width() } else { k.width };
     st.set_stroke_layer(&StrokeLayer { width, ..k.clone() });
     if !st.stroke.is_none() {
