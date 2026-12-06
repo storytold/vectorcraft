@@ -193,7 +193,6 @@ debug = "line-tables-only"
 lto = "thin"
 # Give LLVM room to compile in parallel without dropping ThinLTO.
 codegen-units = 16
-strip = "debuginfo"
 
 [patch.crates-io]
 hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "77ade517ecb2a6ad86feb2f9983a098ad5738fc6" }
