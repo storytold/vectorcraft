@@ -231,11 +231,14 @@ pub(crate) struct Reads {
     /// progressive previews are on. Symbol and brush art can hold placed documents. Pattern tiles
     /// draw with progressive previews off.
     pub(super) placed_documents: bool,
+    /// Placed document nodes in the content or its opacity masks: the installed plug-ins that
+    /// effects in the placed art draw with.
+    pub(super) holds_placed_documents: bool,
     /// Brushed strokes, symbol art and pattern art: the brush library. Brush art can hold
     /// anything, so content that uses a brushed stroke reads everything else too.
     pub(super) brushes: bool,
-    /// Type: the fonts, whether overprinting shows ([`crate::proof::overprints`]) and the
-    /// substitution highlights.
+    /// Type and placed documents, whose art can hold type: the fonts, whether overprinting shows
+    /// ([`crate::proof::overprints`]) and the substitution highlights.
     pub(super) text: bool,
     /// Plug-in effects on its objects: the plug-ins installed. Those in the symbol and pattern art
     /// it shows are found with the document's inputs ([`DocInputs`]). Those in brush art are found
@@ -263,6 +266,7 @@ impl Reads {
                 symbols: true,
                 images: true,
                 placed_documents: reads.placed_documents,
+                holds_placed_documents: reads.holds_placed_documents,
                 brushes: true,
                 text: true,
                 plugins: reads.plugins,
@@ -277,14 +281,22 @@ impl Reads {
     }
 
     /// Can installing or removing a plug-in change what the content draws? It can when an object in
-    /// it has a plug-in effect, and when it shows symbol or pattern art.
+    /// it has a plug-in effect, when it holds a placed document, and when it shows symbol or pattern
+    /// art.
     pub(crate) fn plugins_can_change(self) -> bool {
-        self.plugins || self.symbols || self.patterns
+        self.plugins || self.holds_placed_documents || self.symbols || self.patterns
     }
 
     /// Does the content show symbol or pattern art?
     pub(crate) fn shows_definitions(self) -> bool {
         self.symbols || self.patterns
+    }
+
+    /// What content that reads `self` and shows pattern art reads: the patterns, symbols, images,
+    /// brushes and type that art can hold, with progressive bitmap readiness, placed documents and
+    /// the plug-ins as `self` reads them.
+    pub(super) fn with_definitions(self) -> Self {
+        Self { patterns: true, symbols: true, images: true, brushes: true, text: true, ..self }
     }
 
     fn add(&mut self, n: &Node) {
@@ -298,7 +310,10 @@ impl Reads {
             match &c.kind {
                 NodeKind::SymbolInstance { .. } => self.symbols = true,
                 NodeKind::Image(_) => self.images = true,
+                // A placed document's art can hold type, drawn with the frame's type options.
                 NodeKind::PlacedDocument(_) => {
+                    self.holds_placed_documents = true;
+                    self.text = true;
                     self.images = true;
                     self.placed_documents = true;
                 }
@@ -369,6 +384,9 @@ pub(crate) struct DocInputs {
     /// Whether an object in a pattern's or a symbol's art, or in an opacity mask there, has a
     /// visible plug-in effect.
     pub(super) plugins: bool,
+    /// Whether a pattern's or a symbol's art, or an opacity mask there, holds a placed document,
+    /// whose art can have plug-in effects.
+    pub(super) placed_documents: bool,
     /// Weak references to the values whose addresses the hashes hold: a weak reference keeps the
     /// allocation, not the value, so no other value gets one of those addresses while these
     /// inputs are kept.

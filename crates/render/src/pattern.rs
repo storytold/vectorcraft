@@ -118,8 +118,8 @@ impl Default for PatternCache {
 
 impl PatternCache {
     /// When a plug-in has been installed or removed since the last check, drop the tiles whose art
-    /// can draw differently with it: art with a plug-in effect, and art that shows symbols or
-    /// patterns ([`crate::fx::Reads::plugins_can_change`]).
+    /// can draw differently with it: art with a plug-in effect, art that holds a placed document,
+    /// and art that shows symbols or patterns ([`crate::fx::Reads::plugins_can_change`]).
     fn check_plugins(&mut self) {
         let revision = crate::effects::plugin_revision();
         if revision == self.plugin_revision {

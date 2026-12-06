@@ -1,6 +1,6 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
 //! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform fills and
-//! outlines, their hidden and locked states, fill rules and uniform transparency that
+//! outlines, bitmaps, their hidden and locked states, fill rules and uniform transparency that
 //! `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the
@@ -18,9 +18,10 @@ use vectorcraft_doc::{Artboard, ColorMode, Document, Guide, LayerColor, Node, No
 use super::load::err;
 use crate::Result;
 
+mod bitmaps;
 mod shapes;
 
-const UNSUPPORTED_OBJECTS: &str = "CDR text, bitmaps, blends, contours, brush strokes and other objects VectorCraft doesn't read yet were left out";
+const UNSUPPORTED_OBJECTS: &str = "CDR text, blends, contours, brush strokes and other objects VectorCraft doesn't read yet were left out";
 const UNSUPPORTED_FILLS: &str = "CDR fountain, pattern, texture and PostScript fills were left out";
 const UNKNOWN_COLORS: &str = "colors in CDR color models VectorCraft doesn't read were opened as black";
 const SPOT_LOOKS: &str = "CDR library colors that the drawing stores only by number were opened as black spot colors";
@@ -38,6 +39,7 @@ const EMPTY_FRAMES: &str = "CDR PowerClip frames whose contents were left out op
 /// store their objects' styles inline, and the reader opens none of them as frames.
 const FRAMES_FROM: u16 = 400;
 const PAGES_CUT: &str = "CDR pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard";
+const BITMAPS_CUT: &str = "CDR bitmaps past the import limits, placed outside the document's range or too large to store, were left out";
 
 const CMX_UNSUPPORTED_OBJECTS: &str =
     "CMX text, images, rectangles, ellipses, clipping paths and other objects VectorCraft doesn't read yet were left out";
@@ -47,6 +49,7 @@ const CMX_SPOT_LOOKS: &str = "CMX library colors that the file stores only by nu
 const CMX_ARROWHEADS: &str = "CMX outline arrowheads were left out";
 const CMX_LENSES: &str = "CMX lenses were not applied";
 const CMX_PAGES_CUT: &str = "CMX pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard";
+const CMX_BITMAPS_CUT: &str = "CMX bitmaps past the import limits, placed outside the document's range or too large to store, were left out";
 
 /// What reading a drawing left out or changed, for each kind the reader reports.
 fn note(w: Warning) -> &'static str {
@@ -111,9 +114,10 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    let (doc, mut warnings) = build(&d, note, PAGES_CUT);
-    // Objects the reader or the mapping left out (bitmaps are read but not placed), or content past the reader's limits.
-    let left_out = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) || d.warnings.contains(&Warning::TooDeep);
+    let (doc, mut warnings, frames_emptied) = build(&d, note, PAGES_CUT, BITMAPS_CUT);
+    // Objects the reader or the mapping left out, a container left clipping nothing because the
+    // mapping could not place or store its bitmaps, or content past the reader's limits.
+    let left_out = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) || frames_emptied || d.warnings.contains(&Warning::TooDeep);
     if d.version >= FRAMES_FROM && left_out {
         warnings.push(EMPTY_FRAMES.to_string());
     }
@@ -129,11 +133,13 @@ pub(super) fn is_cmx(bytes: &[u8]) -> bool {
 /// and outlines, mapped as a `.cdr` drawing's are.
 pub(super) fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let d = craft_cdr::read_cmx(bytes, Limits::default()).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
-    Ok(build(&d, cmx_note, CMX_PAGES_CUT))
+    let (doc, warnings, _) = build(&d, cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT);
+    Ok((doc, warnings))
 }
 
-/// The document of `d`, and one warning for each kind of content left out or changed.
-fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str) -> (Document, Vec<String>) {
+/// The document of `d`, one warning for each kind of content left out or changed, and whether a
+/// container was left clipping nothing because its bitmaps were left out.
+fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bitmaps_cut: &str) -> (Document, Vec<String>, bool) {
     let mut b = shapes::Builder::new();
     let mut doc = b.document(d);
     let mut warnings: Vec<String> = Vec::new();
@@ -145,8 +151,11 @@ fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str) ->
     if b.pages_cut {
         warnings.push(pages_cut.to_string());
     }
+    if b.bitmaps_left_out > 0 {
+        warnings.push(bitmaps_cut.to_string());
+    }
     doc.limit_depth_noting(&mut warnings);
-    (doc, warnings)
+    (doc, warnings, b.frames_emptied)
 }
 
 /// Where each page lies in the document: its artboard, and the map from its own space (points
@@ -425,8 +434,10 @@ fn copy_cost(objects: &[cd::Object]) -> usize {
         match o {
             cd::Object::Group { objects: kids, .. } => stack.extend(kids),
             cd::Object::Shape(s) => n = n.saturating_add(shape_cost(s)),
-            // A bitmap or text is not placed, so it takes nothing past the object itself.
-            cd::Object::Image(_) | cd::Object::Text(_) => {}
+            // A bitmap takes one image object; its copies share one stored image.
+            cd::Object::Image(_) => {}
+            // Text is not placed, so it takes nothing past the object itself.
+            cd::Object::Text(_) => {}
             cd::Object::Clip { container, objects } => {
                 // A container whose outline is behind its fill is built twice, as that outline
                 // and as the clipping path, inside a group of their own.
