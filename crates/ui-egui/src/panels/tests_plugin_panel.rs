@@ -493,6 +493,66 @@ fn a_panel_that_asks_is_sent_a_selection_event_when_the_selection_changes() {
     assert_eq!(events(&mut quiet), 0);
 }
 
+const TYPING: &str = "test.ui.typing";
+
+fn draw_typing(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    plugin_panel::show(app, ui, &plugin_panel::panel_id(TYPING));
+}
+
+/// A selection event waits while a field is being typed in, and is sent once the edit ends.
+#[test]
+fn a_selection_event_waits_while_a_field_is_typed_in() {
+    let mut app = app_with_rect();
+    let asks = tpl::panel(TYPING, ALLOWLIST, r#"["selection"]"#);
+    put(&mut app, tpl::returning(&asks, r#"{"panel":{"items":[{"type":"string","id":"name","label":"Name"}]}}"#));
+    app.run("window.pluginPanel", json!({"id": TYPING})).unwrap();
+    let mut panel = Panel::new(app, draw_typing);
+    panel.click_role("Name", craft::ui::contract::Role::TEXT_INPUT);
+    panel.type_text("Draft");
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.advance(1.0);
+    assert_eq!(events(&mut panel), 0, "sent while the field is typed in");
+    // Enter commits the text: the change event is sent with the new selection, so no selection
+    // event follows it.
+    let before = panel.app().run_count;
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    panel.frame();
+    panel.frame();
+    assert_eq!(panel.app().run_count - before, 1, "the change alone");
+    assert_eq!(panel.app().ui.plugin_panels[TYPING].values["name"], json!("Draft"));
+    // Once the field lets go of the keyboard (a click elsewhere), a selection change is sent.
+    panel.ctx().memory_mut(egui::Memory::stop_text_input);
+    panel.app().run("select.all", json!({})).unwrap();
+    panel.advance(1.0);
+    assert_eq!(events(&mut panel), 1, "sent once no field is typed in");
+}
+
+const RETYPED: &str = "test.ui.retyped";
+
+/// A value a field can't show, kept from an earlier answer or given by this one, is not sent: the
+/// field has the value it shows.
+#[test]
+fn a_value_a_field_cannot_show_is_not_sent() {
+    let mut app = app_with_rect();
+    let values = |app: &VectorcraftApp| Value::Object(app.ui.plugin_panels[RETYPED].values.clone());
+    let first = json!([
+        {"type": "string", "id": "flag", "label": "Flag", "value": "Leaf"},
+        {"type": "choice", "id": "shape", "label": "Shape", "options": ["Square", "Circle"], "value": "Circle"},
+        {"type": "int", "id": "count", "label": "Count", "value": "three"},
+    ]);
+    install(&mut app, RETYPED, &json!({"panel": {"items": first}}));
+    plugin_panel::send_all(&mut app, RETYPED, vec![json!({"type": "open"})]);
+    assert_eq!(values(&app), json!({"flag": "Leaf", "shape": "Circle", "count": 0}));
+    let retyped = json!([
+        {"type": "bool", "id": "flag", "label": "Flag"},
+        {"type": "choice", "id": "shape", "label": "Shape", "options": ["Square"]},
+        {"type": "int", "id": "count", "label": "Count"},
+    ]);
+    install(&mut app, RETYPED, &json!({"panel": {"items": retyped}}));
+    plugin_panel::send_all(&mut app, RETYPED, vec![json!({"type": "click", "target": "go"})]);
+    assert_eq!(values(&app), json!({"flag": false, "count": 0}));
+}
+
 const SHOWN: &str = "test.ui.shown";
 
 fn draw_shown(app: &mut VectorcraftApp, ui: &mut egui::Ui) {

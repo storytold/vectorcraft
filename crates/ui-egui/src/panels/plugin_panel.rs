@@ -235,7 +235,9 @@ fn selection_key(app: &VectorcraftApp) -> u64 {
 /// (once it ends), and at most every [`SELECTION_INTERVAL`] seconds: a change within that is sent
 /// once it has passed, a frame being asked for then.
 fn selection_event(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) {
-    if app.session.in_interaction() {
+    // Typing in a field, the panel's own included: its answer could replace the field before the
+    // edit commits.
+    if app.session.in_interaction() || ctx.text_edit_focused() {
         return;
     }
     let Some(view) = app.ui.plugin_panels.get(id) else { return };
@@ -257,19 +259,34 @@ fn selection_event(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) {
 
 /// Takes into `values` the values of the fields of `panel` (an answer, or a row or group in it,
 /// folded or not): the value the answer gives a field, else the one it had in `before`, else the
-/// value the field shows without one ([`shown_default`]). A field the answer no longer has keeps no
-/// value.
+/// value the field shows without one ([`shown_default`]). A value the field can't show ([`shows`]:
+/// another type, a choice it doesn't offer) is passed over. A field the answer no longer has keeps
+/// no value.
 fn given_values(panel: &Value, before: &Map<String, Value>, values: &mut Map<String, Value>, depth: usize) {
     let Some(items) = panel.get("items").and_then(Value::as_array) else { return };
     for item in items.iter().take(MAX_ITEMS) {
+        let shown = |v: &&Value| shows(item, v);
         if let Some(id) = item.get("id").and_then(Value::as_str)
-            && let Some(v) = item.get("value").or_else(|| before.get(id)).cloned().or_else(|| shown_default(item))
+            && let Some(v) = item.get("value").filter(shown).or_else(|| before.get(id).filter(shown)).cloned().or_else(|| shown_default(item))
         {
             values.insert(id.to_string(), v);
         }
         if depth < MAX_DEPTH {
             given_values(item, before, values, depth + 1);
         }
+    }
+}
+
+/// Whether field `item` can show value `v`: a boolean for a `bool`, text for a `string`, a number
+/// for a `number` or `int`, and one of its options for a `choice`. Any value for an item of another
+/// type.
+fn shows(item: &Value, v: &Value) -> bool {
+    match item.get("type").and_then(Value::as_str) {
+        Some("bool") => v.is_boolean(),
+        Some("string") => v.is_string(),
+        Some("number" | "int") => v.as_f64().is_some_and(f64::is_finite),
+        Some("choice") => item.get("options").and_then(Value::as_array).is_some_and(|o| v.is_string() && o.contains(v)),
+        _ => true,
     }
 }
 

@@ -8469,3 +8469,30 @@ fn mutating_queries_are_refused_while_a_run_holds_the_documents() {
     assert_eq!(s.prefs.marquee_selection, "enclosed");
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
+
+/// A panel's answer whose commands fail puts back what they changed in the session outside the
+/// documents (here the options new envelopes get), as a filter's run does; one that succeeds keeps it.
+#[test]
+fn a_failing_panel_answer_puts_back_the_session_state_its_commands_changed() {
+    let id = "test.engine.panel.session";
+    let mut s = session();
+    let answer = |commands: Value| {
+        let manifest = tpl::panel(id, r#"["object.envelope.options","shape.rectangle"]"#, "[]");
+        let wasm = wat::parse_str(tpl::returning(&manifest, &json!({"panel": {}, "commands": commands}).to_string())).unwrap();
+        let grant: Value = serde_json::from_str(tpl::PANEL_PERMISSIONS).unwrap();
+        json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})
+    };
+    let options = json!({"command": "object.envelope.options", "params": {"fidelity": 80}});
+    let bad = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": "wide", "height": 20}});
+    let click = json!({"id": id, "event": {"type": "click", "target": "go"}});
+    let fidelity = |s: &Session| s.envelope_defaults.map(|(_, f)| f);
+    let before = fidelity(&s);
+    assert_ne!(before, Some(80.0));
+    run(&mut s, "plugin.install", answer(json!([options, bad])));
+    assert!(s.execute("plugin.panelEvent", &click).is_err());
+    assert_eq!(fidelity(&s), before, "the failed answer's options were kept");
+    run(&mut s, "plugin.install", answer(json!([options])));
+    run(&mut s, "plugin.panelEvent", click);
+    assert_eq!(fidelity(&s), Some(80.0));
+    vectorcraft_plugins::registry::remove(id);
+}

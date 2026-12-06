@@ -262,14 +262,15 @@ fn separator(text: &str) -> char {
 }
 
 /// The records of CSV `text`, each its cells: split at `sep` and at line breaks outside quotes,
-/// unquoted and trimmed. A record whose cells are all empty is left out. A quoted cell still open
-/// at the end of the text is an error.
+/// unquoted and trimmed. A blank record is left out, by the rule [`separator`] uses: one of white
+/// space and commas outside quotes alone. A quoted cell still open at the end of the text is an
+/// error.
 fn records(text: &str, sep: char) -> Result<Vec<Vec<String>>, String> {
-    let (mut records, mut cells, mut cell, mut quoted) = (Vec::new(), Vec::new(), String::new(), false);
-    let mut end = |cells: &mut Vec<String>, cell: &mut String| {
+    let (mut records, mut cells, mut cell, mut quoted, mut seen) = (Vec::new(), Vec::new(), String::new(), false, false);
+    let mut end = |cells: &mut Vec<String>, cell: &mut String, seen: &mut bool| {
         cells.push(std::mem::take(cell));
         let record: Vec<String> = std::mem::take(cells).into_iter().map(|c| c.trim().to_string()).collect();
-        if record.iter().any(|c| !c.is_empty()) {
+        if std::mem::take(seen) {
             records.push(record);
         }
     };
@@ -279,18 +280,22 @@ fn records(text: &str, sep: char) -> Result<Vec<Vec<String>>, String> {
             '"' if quoted && chars.peek() == Some(&'"') => {
                 chars.next();
                 cell.push('"');
+                seen = true;
             }
             '"' => quoted = !quoted,
             c if c == sep && !quoted => cells.push(std::mem::take(&mut cell)),
             '\r' if !quoted && chars.peek() == Some(&'\n') => {}
-            '\n' | '\r' if !quoted => end(&mut cells, &mut cell),
-            c => cell.push(c),
+            '\n' | '\r' if !quoted => end(&mut cells, &mut cell, &mut seen),
+            c => {
+                seen |= !c.is_whitespace() && (quoted || c != ',');
+                cell.push(c);
+            }
         }
     }
     if quoted {
         return Err("the file has a quoted cell that isn't closed".to_string());
     }
-    end(&mut cells, &mut cell);
+    end(&mut cells, &mut cell, &mut seen);
     Ok(records)
 }
 
@@ -359,6 +364,11 @@ mod tests {
         assert_eq!(rows[0]["values"], json!({"A": "1", "B": "2"}));
         let (columns, _) = table(" \t \nA\tB\n1\t2\n").unwrap();
         assert_eq!(columns, ["A", "B"], "a tab-separated file after a blank record");
+        let (columns, rows) = table(",,\nA\tB\n1\t2\n").unwrap();
+        assert_eq!(columns, ["A", "B"], "a record of commas alone is no header");
+        assert_eq!(rows[0]["values"], json!({"A": "1", "B": "2"}));
+        let (columns, _) = table("\",\"\tB\n1\t2\n").unwrap();
+        assert_eq!(columns, [",", "B"], "a quoted comma is a header's content");
     }
 
     #[test]

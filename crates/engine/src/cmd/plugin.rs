@@ -736,7 +736,16 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
         if let (Some(n), Some(o)) = (artboard, batch.as_object_mut()) {
             o.insert("artboard".into(), json!(n));
         }
-        s.execute("command.batch", &batch)?.get("results").cloned().unwrap_or(Value::Array(vec![]))
+        // The batch rolls the documents back when a command fails; what the commands changed in the
+        // session outside them (paint defaults, a command's options for its next run) goes back too.
+        let saved = super::plugin_call::Saved::of(s);
+        match s.execute("command.batch", &batch) {
+            Ok(r) => r.get("results").cloned().unwrap_or(Value::Array(vec![])),
+            Err(e) => {
+                saved.restore(s);
+                return Err(e);
+            }
+        }
     };
     match answer.state {
         Some(Value::Null) => {

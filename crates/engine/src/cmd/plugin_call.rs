@@ -681,8 +681,9 @@ impl Transaction {
 /// The session state outside the documents that a command a plug-in may call changes: the paint
 /// defaults and the colors it remembers, the drawing mode, the clipboard, the undo group, the
 /// preferences and menu checks, the selected gradient stop, mesh point and Appearance item, and the
-/// options a command keeps for its next run. [`transaction`] puts it back when a run fails.
-struct Saved {
+/// options a command keeps for its next run. [`transaction`] puts it back when a run fails, and so
+/// does `plugin.panelEvent` when the commands a panel answered with fail.
+pub(crate) struct Saved {
     paint: crate::PaintDefaults,
     fill_active: bool,
     draw_mode: crate::DrawMode,
@@ -708,7 +709,7 @@ struct Saved {
 }
 
 impl Saved {
-    fn of(s: &Session) -> Saved {
+    pub(crate) fn of(s: &Session) -> Saved {
         Saved {
             paint: s.paint.clone(),
             fill_active: s.fill_active,
@@ -735,7 +736,7 @@ impl Saved {
         }
     }
 
-    fn restore(self, s: &mut Session) {
+    pub(crate) fn restore(self, s: &mut Session) {
         s.paint = self.paint;
         s.fill_active = self.fill_active;
         s.draw_mode = self.draw_mode;
