@@ -68,6 +68,8 @@ pub(crate) struct Runtime {
     specs: Tracked<Specs>,
     /// The tool rails of the layout, which Shift+Tab keeps shown, kept up to date by [`refresh_specs`].
     rails: Tracked<BTreeSet<PanelKey>>,
+    /// The panels kept when Home hides the floating Tools palette.
+    home_panels: Option<Tracked<BTreeSet<PanelKey>>>,
     /// What each tool rail of the layout reads across passes, by its panel.
     pub(crate) rail_models: HashMap<String, crate::toolbar::RailModel>,
     /// A panel just floated out of a tool rail, whose window takes over the held press on the next
@@ -1375,9 +1377,24 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, keeps_tools: boo
     // The specs and rails leave the app for the pass, which lends the app to the panel bodies.
     let specs = std::mem::take(&mut app.dock_rt.specs);
     let rails = std::mem::take(&mut app.dock_rt.rails);
-    // The rails are what Shift+Tab keeps; while the panels show, the area hides none.
+    // Home leaves a floating Tools palette out of the frame without changing its saved placement.
+    // Shift+Tab can still restrict the other visible panels to rails.
+    let mut home_panels = app.dock_rt.home_panels.take();
     let hide = if presenting {
         HidePanels::All
+    } else if crate::menus::home_showing(app) && floating_window(workspace.layout(), "tools").is_some() {
+        let kept = workspace
+            .layout()
+            .panels()
+            .into_iter()
+            .filter(|panel| panel.as_str() != "tools" && (!keeps_tools || is_rail(panel)))
+            .map(PanelKey::of)
+            .collect();
+        let home_panels = home_panels.get_or_insert_with(Tracked::default);
+        if **home_panels != kept {
+            home_panels.edit(|panels| *panels = kept);
+        }
+        HidePanels::Except(home_panels)
     } else if keeps_tools {
         HidePanels::Except(&rails)
     } else {
@@ -1408,6 +1425,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, keeps_tools: boo
     };
     app.dock_rt.specs = specs;
     app.dock_rt.rails = rails;
+    app.dock_rt.home_panels = home_panels;
     // A workspace a command switched to or changed in this pass (`Workspace::replace`) stays; the
     // pass's edits were to the one it replaced.
     if app.ui.dock_workspace.revision() == revision {

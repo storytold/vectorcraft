@@ -149,16 +149,20 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let mut h = Self::with_app(app);
+        h.frames(3);
+        h
+    }
+
+    fn with_app(app: VectorcraftApp) -> Self {
         let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, time: 0.0 }));
         let shared = host.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| Host::render(&shared, ctx, viewport));
         let ctx = crate::testing::ui_context();
         ctx.set_embed_viewports(false);
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        let mut h = Self { app, ctx, host };
-        h.frames(3);
-        h
+        Self { app, ctx, host }
     }
 
     fn frame(&mut self, events: Vec<Event>) {
@@ -286,6 +290,76 @@ fn a_group_float_of_a_tab_group_resizes_its_native_window() {
     assert_eq!(floating_window(layout_of(&h.app.ui), "swatches").unwrap().id, id);
     assert_eq!(h.viewport("color"), viewport);
     assert_eq!(h.host.borrow().windows[&viewport].rect, Rect::from_min_size(before.min, vec2(400.0, before.height())));
+}
+
+#[test]
+fn home_hides_floating_tools_and_restores_their_placement() {
+    let mut h = Harness::new();
+    let tools = h.float("tools");
+    let swatches = h.float("swatches");
+    let placement = floating_window(layout_of(&h.app.ui), "tools").unwrap().rect;
+    let before = h.host.borrow().windows[&tools].rect;
+
+    h.app.run("app.home", json!({})).unwrap();
+    let home = h.main_frame(vec![]);
+    assert!(!home.viewport_output.contains_key(&tools));
+    assert!(home.viewport_output.contains_key(&swatches));
+    assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
+    let saved = toml::to_string(&crate::settings::from_app(&h.app)).unwrap();
+    h.host.borrow_mut().windows.remove(&tools);
+
+    h.app.run("file.new", json!({})).unwrap();
+    let editor = h.main_frame(vec![]);
+    assert!(editor.viewport_output.contains_key(&tools));
+    assert_eq!(h.host.borrow().windows[&tools].rect, before);
+
+    h.app.run("file.close", json!({})).unwrap();
+    h.app.run("file.close", json!({})).unwrap();
+    assert!(h.app.session.documents().is_empty());
+    assert!(!h.main_frame(vec![]).viewport_output.contains_key(&tools));
+    h.app.session.prefs.show_home_screen = false;
+    assert!(h.main_frame(vec![]).viewport_output.contains_key(&tools));
+
+    let settings: crate::settings::AppSettings = toml::from_str(&saved).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.ui = settings.ui.sanitized();
+    crate::prefs_dialog::restore(&mut app);
+    let mut restarted = Harness::with_app(app);
+    restarted.frame(vec![]);
+    assert!(crate::menus::home_showing(&restarted.app));
+    assert!(window_viewport(&restarted.app, "tools").is_none());
+    assert_eq!(floating_window(layout_of(&restarted.app.ui), "tools").unwrap().rect, placement);
+}
+
+#[test]
+fn closing_one_document_on_home_shows_floating_tools_on_the_next_frame() {
+    let mut h = Harness::new();
+    let remaining = h.app.session.active().unwrap().uid;
+    let tools = h.float("tools");
+    let swatches = h.float("swatches");
+    let placement = floating_window(layout_of(&h.app.ui), "tools").unwrap().rect;
+    let before = h.host.borrow().windows[&tools].rect;
+
+    h.app.run("file.new", json!({})).unwrap();
+    let home_key = crate::menus::home_key(&h.app);
+    assert_eq!(home_key.1, 2);
+    h.app.run("app.home", json!({})).unwrap();
+    let home = h.main_frame(vec![]);
+    assert!(!home.viewport_output.contains_key(&tools));
+    assert!(home.viewport_output.contains_key(&swatches));
+    assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
+    h.host.borrow_mut().windows.remove(&tools);
+
+    h.app.run("file.close", json!({})).unwrap();
+    assert_eq!(crate::menus::home_key(&h.app), (Some(remaining), 1));
+    assert_eq!(h.app.ui.home, Some(home_key));
+    // The canvas clears the stale key after docking. A layout retry could hide a missed first pass.
+    h.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let editor = h.main_frame(vec![]);
+    assert!(editor.viewport_output.contains_key(&tools));
+    assert!(editor.viewport_output.contains_key(&swatches));
+    assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
+    assert_eq!(h.host.borrow().windows[&tools].rect, before);
 }
 
 /// `window.toolbar.float` with x, y moves the OS window a toolbar made with New Toolbar already has.
