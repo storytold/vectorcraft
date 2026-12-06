@@ -14017,8 +14017,20 @@ of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
 changes. Choosing a machine loads the tool settings and media size last used with it. Export Cut File (OK) asks where
 to save and runs `cut.export`; a refused setting keeps the dialog open. Dry Run (`ui.cutDryRun`) shows the program as
-text in the dialog. Send is disabled. OK and Dry Run remember the settings in the preferences, the tool settings and
-media size under the machine.
+text in the dialog. OK, Dry Run and Send remember the settings in the preferences, the tool settings and media size
+under the machine.
+
+Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
+it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
+`first`, or one of the USB cutters with vendor id 0B4D connected when the dialog opened), `serial` (`serialPort` and
+`baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
+(`devicePath`: a file, written over, or a device file). The job goes out in the background while the dialog shows its
+progress, and the port is closed once the job is sent, which is when some machines start it. A Silhouette machine is
+asked for its status until it reports ready, and a job with registration marks waits for the machine to find them
+before the cut is sent; a file cannot answer, so it takes no such job. Send becomes Cancel Send while a job goes out;
+canceling, or closing the dialog, stops sending, and the machine may still cut what it received. The dialog reports
+the bytes sent or why the send stopped. Send is a button only: no command sends a job, so automation can preview,
+dry-run and export a cut job but not run a machine.
 
 ## TIFF, BMP and Targa export
 

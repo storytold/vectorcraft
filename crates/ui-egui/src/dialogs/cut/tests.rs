@@ -174,6 +174,132 @@ fn the_cut_order_is_listed_as_text_by_start_point() {
     assert!(text.ends_with(" 3 more paths follow."), "{text}");
 }
 
+/// Cut opened over a 72 pt square in a fixture, so that footer buttons can be clicked.
+fn clickable() -> (std::rc::Rc<std::cell::RefCell<VectorcraftApp>>, craft::ui::testing::Fixture) {
+    use craft::ui::testing::Fixture;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let app = Rc::new(RefCell::new(app()));
+    let shown = Rc::clone(&app);
+    let mut fixture = Fixture::new(move |ui| {
+        let mut app = shown.borrow_mut();
+        let dialogs = app.dialogs().unwrap();
+        dialogs.with(|host| host.run(ui));
+        pump(&mut app, ui.ctx());
+    });
+    fixture.room(egui::vec2(1000.0, 1200.0));
+    let ctx = fixture.ctx().clone();
+    {
+        let mut app = app.borrow_mut();
+        app.ui_ctx = Some(ctx);
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+        crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    }
+    fixture.settle();
+    (app, fixture)
+}
+
+/// Clicks the footer button labeled `label`.
+fn click(fixture: &mut craft::ui::testing::Fixture, label: &str) {
+    let at = fixture.by_label(label).unwrap_or_else(|| panic!("the {label} button")).center();
+    let button = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    fixture.frame(vec![egui::Event::PointerMoved(at)]).frame(vec![button(true)]).frame(vec![button(false)]);
+}
+
+#[test]
+fn send_writes_the_exported_program_to_a_network_cutter_and_reports_it() {
+    use std::io::Read as _;
+
+    let (app, mut fixture) = clickable();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ctx = fixture.ctx().clone();
+    let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+    set("machine", json!("generic-gpgl"));
+    set("connection", json!("network"));
+    set("address", json!(listener.local_addr().unwrap().to_string()));
+    fixture.settle();
+    let expected = {
+        let mut app = app.borrow_mut();
+        let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
+        let p = params(&catalog, &fields(&app));
+        let exported = app.run("cut.export", p).unwrap();
+        vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap()
+    };
+    click(&mut fixture, "Send");
+    {
+        let app = app.borrow();
+        let started = app.cut_dialog.as_ref().unwrap().sending.is_some() || fields(&app).get(SENT).is_some();
+        assert!(started, "Send started a send");
+    }
+    let (mut cutter, _) = listener.accept().unwrap();
+    let mut got = Vec::new();
+    // The read ends once the port is closed, which is what runs the job on some machines.
+    cutter.read_to_end(&mut got).unwrap();
+    assert_eq!(got, expected);
+    wait_for_send(&mut app.borrow_mut());
+    fixture.settle();
+    let f = fields(&app.borrow());
+    assert!(f.get(SENDING).is_none());
+    assert_eq!(f.get(SENT), Some(&FieldValue::Json(json!({"ok": true, "bytes": expected.len(), "warnings": []}))));
+    assert!(fixture.by_label("Send").is_some(), "the button is Send again once the job is sent");
+    // The connection is remembered with the other settings.
+    assert_eq!(app.borrow().ui.cut["connection"], "network");
+}
+
+#[test]
+fn send_reports_a_missing_value_or_a_connection_that_fails() {
+    let (app, mut fixture) = clickable();
+    let ctx = fixture.ctx().clone();
+    let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+    let sent = |app: &VectorcraftApp| match fields(app).get(SENT) {
+        Some(FieldValue::Json(v)) => v.clone(),
+        other => panic!("{other:?}"),
+    };
+    set("connection", json!("file"));
+    fixture.settle();
+    click(&mut fixture, "Send");
+    fixture.settle();
+    let missing = sent(&app.borrow());
+    assert_eq!(missing["ok"], false);
+    assert!(missing["message"].as_str().is_some_and(|m| m.contains("file or device")), "{missing}");
+    assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
+    // A port nothing listens on refuses the connection.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    set("connection", json!("network"));
+    set("address", json!(address));
+    fixture.settle();
+    click(&mut fixture, "Send");
+    wait_for_send(&mut app.borrow_mut());
+    fixture.settle();
+    let refused = sent(&app.borrow());
+    assert_eq!(refused["ok"], false);
+    assert!(refused["message"].as_str().is_some_and(|m| m.contains("could not open the connection")), "{refused}");
+    // The file the document was read from, when reading it left things out, is not written over.
+    let dir = vectorcraft_testkit::TempDir::new("cut-send-lossy-source");
+    let source = dir.join("art.eps");
+    std::fs::write(&source, b"%!PS").unwrap();
+    {
+        let mut app = app.borrow_mut();
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(source.to_string_lossy().into_owned());
+        st.import_losses = vec!["hidden text".into()];
+    }
+    set("connection", json!("file"));
+    set("devicePath", json!(source.to_string_lossy()));
+    fixture.settle();
+    click(&mut fixture, "Send");
+    fixture.settle();
+    let lossy = sent(&app.borrow());
+    assert_eq!(lossy["ok"], false);
+    assert!(lossy["message"].as_str().is_some_and(|m| m.contains("read from")), "{lossy}");
+    assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
+    assert_eq!(std::fs::read(&source).unwrap(), b"%!PS");
+}
+
 #[test]
 fn a_dry_run_refusal_stays_when_the_preview_is_made_again_in_the_same_frame() {
     use craft::ui::testing::Fixture;

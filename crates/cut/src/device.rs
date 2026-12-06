@@ -1,0 +1,286 @@
+//! The ports a cut job is sent through (the `device` feature, desktop only): a USB cutter of the
+//! Graphtec and Silhouette vendor id, a serial port, a raw network socket (port 9100 by default),
+//! or a file such as a printer device.
+//!
+//! A stopgap, as [`crate::send`] is: the craft-libs pin bump that brings the shared machine layer
+//! (<https://github.com/storytold/stencilcraft/issues/216>) replaces this module.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _};
+use std::ops::RangeInclusive;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use nusb::MaybeFuture as _;
+use nusb::descriptors::TransferType;
+use nusb::io::{EndpointRead, EndpointWrite};
+use nusb::transfer::{Bulk, Direction, In, Out};
+
+use crate::send::Port;
+
+/// The USB vendor id of Graphtec, whose cutters Silhouette's are built on.
+pub const USB_VENDOR: u16 = 0x0B4D;
+/// The network port when an address gives none: the raw printing port.
+pub const NETWORK_PORT: u16 = 9100;
+/// The serial speeds taken, bits per second.
+pub const BAUDS: RangeInclusive<u32> = 300..=921_600;
+/// How long a read waits for a reply.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a write may take before it fails.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long connecting to a network address may take.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The USB transfer size.
+const USB_BUFFER: usize = 4096;
+
+/// Where a cut job is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Connection {
+    /// A USB cutter: the one at `location` (`bus-address`, as [`usb_cutters`] lists it), or the
+    /// first one found.
+    Usb { location: Option<String> },
+    /// A serial port at `baud` bits per second.
+    Serial { path: String, baud: u32 },
+    /// A raw socket at `host` or `host:port`.
+    Network { address: String },
+    /// A file, written over, or a device file.
+    File { path: PathBuf },
+}
+
+/// A connection found on this computer, with a name to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub connection: Connection,
+    pub name: String,
+}
+
+impl Connection {
+    /// Opens the port.
+    pub fn open(&self) -> io::Result<Box<dyn Port + Send>> {
+        match self {
+            Self::Usb { location } => Ok(Box::new(UsbPort::open(location.as_deref())?)),
+            Self::Serial { path, baud } => {
+                check_baud(*baud)?;
+                let port = serialport::new(path, *baud).timeout(READ_TIMEOUT).open().map_err(io::Error::from)?;
+                Ok(Box::new(SerialPort { port: Some(port) }))
+            }
+            Self::Network { address } => {
+                let stream = connect(&socket_addresses(address)?)?;
+                stream.set_read_timeout(Some(READ_TIMEOUT))?;
+                stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+                Ok(Box::new(NetworkPort { stream: Some(stream) }))
+            }
+            Self::File { path } => {
+                if path.as_os_str().is_empty() {
+                    return Err(invalid("no file was given"));
+                }
+                // A device file is opened as it is; a regular file is written over, from the first
+                // write on, so that a job refused before then leaves it as it was.
+                let regular = std::fs::metadata(path).map_or(true, |m| m.is_file());
+                let file = OpenOptions::new().write(true).create(regular).open(path)?;
+                Ok(Box::new(FilePort { file: Some(file), write_over: regular }))
+            }
+        }
+    }
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
+}
+
+fn check_baud(baud: u32) -> io::Result<()> {
+    if BAUDS.contains(&baud) { Ok(()) } else { Err(invalid("the serial speed must be from 300 to 921,600 bits per second")) }
+}
+
+/// The socket addresses `host` or `host:port` resolves to, with [`NETWORK_PORT`] when no port is
+/// given.
+pub fn socket_addresses(address: &str) -> io::Result<Vec<SocketAddr>> {
+    let address = address.trim();
+    if address.is_empty() {
+        return Err(invalid("no network address was given"));
+    }
+    let resolve = |a: &str| a.to_socket_addrs().map(Iterator::collect::<Vec<_>>).unwrap_or_default();
+    // An IPv6 address without brackets holds colons but no port.
+    let bare = !address.contains(':') || (address.matches(':').count() > 1 && !address.starts_with('['));
+    let found = if bare { resolve(&format!("{}:{NETWORK_PORT}", bracketed(address))) } else { resolve(address) };
+    if found.is_empty() { Err(invalid("the network address is not a host or a host:port")) } else { Ok(found) }
+}
+
+/// A connection to the first of `addresses` that takes one, or the last one's error.
+fn connect(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+    let mut last = invalid("the network address is not a host or a host:port");
+    for address in addresses {
+        match TcpStream::connect_timeout(address, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn bracketed(host: &str) -> String {
+    if host.contains(':') { format!("[{host}]") } else { host.to_string() }
+}
+
+/// The USB cutters connected, of [`USB_VENDOR`].
+pub fn usb_cutters() -> io::Result<Vec<Found>> {
+    let devices = nusb::list_devices().wait().map_err(io::Error::from)?;
+    Ok(devices
+        .filter(|d| d.vendor_id() == USB_VENDOR)
+        .map(|d| {
+            let location = location(&d);
+            let product = d.product_string().map_or_else(|| format!("{:04x}:{:04x}", d.vendor_id(), d.product_id()), str::to_string);
+            Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location) } }
+        })
+        .collect())
+}
+
+/// The serial ports on this computer, at `baud`.
+pub fn serial_ports(baud: u32) -> io::Result<Vec<Found>> {
+    let ports = serialport::available_ports().map_err(io::Error::from)?;
+    Ok(ports.into_iter().map(|p| Found { name: p.port_name.clone(), connection: Connection::Serial { path: p.port_name, baud } }).collect())
+}
+
+fn location(d: &nusb::DeviceInfo) -> String {
+    format!("{}-{}", d.bus_id(), d.device_address())
+}
+
+/// Bulk out and in on interface 0 of a USB cutter.
+struct UsbPort {
+    pipes: Option<(EndpointWrite<Bulk>, EndpointRead<Bulk>)>,
+}
+
+impl UsbPort {
+    fn open(at: Option<&str>) -> io::Result<Self> {
+        let info = nusb::list_devices()
+            .wait()
+            .map_err(io::Error::from)?
+            .filter(|d| d.vendor_id() == USB_VENDOR)
+            .find(|d| at.is_none_or(|l| location(d) == l))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?;
+        let device = info.open().wait().map_err(io::Error::from)?;
+        // The system may have bound a printer driver to the interface.
+        let interface = device.detach_and_claim_interface(0).wait().map_err(io::Error::from)?;
+        let (mut out, mut inward) = (None, None);
+        for ep in interface.descriptor().into_iter().flat_map(|d| d.endpoints().collect::<Vec<_>>()) {
+            if ep.transfer_type() != TransferType::Bulk {
+                continue;
+            }
+            match ep.direction() {
+                Direction::Out => out = out.or(Some(ep.address())),
+                Direction::In => inward = inward.or(Some(ep.address())),
+            }
+        }
+        let (Some(out), Some(inward)) = (out, inward) else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "the USB device has no bulk endpoints to send a job through"));
+        };
+        let writer = interface.endpoint::<Bulk, Out>(out).map_err(io::Error::from)?.writer(USB_BUFFER).with_write_timeout(WRITE_TIMEOUT);
+        let reader = interface.endpoint::<Bulk, In>(inward).map_err(io::Error::from)?.reader(USB_BUFFER).with_read_timeout(READ_TIMEOUT);
+        Ok(Self { pipes: Some((writer, reader)) })
+    }
+
+    fn pipes(&mut self) -> io::Result<&mut (EndpointWrite<Bulk>, EndpointRead<Bulk>)> {
+        self.pipes.as_mut().ok_or_else(closed)
+    }
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "the connection is closed")
+}
+
+/// A read that timed out reads nothing.
+fn timed_out_is_empty(read: io::Result<usize>) -> io::Result<usize> {
+    match read {
+        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => Ok(0),
+        other => other,
+    }
+}
+
+impl Port for UsbPort {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let (writer, _) = self.pipes()?;
+        writer.write_all(bytes)?;
+        writer.flush()
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let (_, reader) = self.pipes()?;
+        timed_out_is_empty(reader.read(buf))
+    }
+    fn close(&mut self) -> io::Result<()> {
+        let Some((mut writer, reader)) = self.pipes.take() else { return Ok(()) };
+        let flushed = writer.flush();
+        drop((writer, reader));
+        flushed
+    }
+}
+
+struct SerialPort {
+    port: Option<Box<dyn serialport::SerialPort>>,
+}
+
+impl Port for SerialPort {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let port = self.port.as_mut().ok_or_else(closed)?;
+        port.write_all(bytes)?;
+        port.flush()
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let port = self.port.as_mut().ok_or_else(closed)?;
+        timed_out_is_empty(port.read(buf))
+    }
+    fn close(&mut self) -> io::Result<()> {
+        let Some(mut port) = self.port.take() else { return Ok(()) };
+        port.flush()
+    }
+}
+
+struct NetworkPort {
+    stream: Option<TcpStream>,
+}
+
+impl Port for NetworkPort {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stream.as_mut().ok_or_else(closed)?.write_all(bytes)
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let stream = self.stream.as_mut().ok_or_else(closed)?;
+        timed_out_is_empty(stream.read(buf))
+    }
+    fn close(&mut self) -> io::Result<()> {
+        let Some(stream) = self.stream.take() else { return Ok(()) };
+        match stream.shutdown(Shutdown::Both) {
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            other => other,
+        }
+    }
+}
+
+struct FilePort {
+    file: Option<File>,
+    /// A regular file not yet emptied: the first write empties it.
+    write_over: bool,
+}
+
+impl Port for FilePort {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let file = self.file.as_mut().ok_or_else(closed)?;
+        if std::mem::take(&mut self.write_over) {
+            file.set_len(0)?;
+        }
+        file.write_all(bytes)
+    }
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Ok(0)
+    }
+    fn answers(&self) -> bool {
+        false
+    }
+    fn close(&mut self) -> io::Result<()> {
+        let Some(mut file) = self.file.take() else { return Ok(()) };
+        file.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests;

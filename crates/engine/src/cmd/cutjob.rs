@@ -1,12 +1,13 @@
 //! Cutter output: `cut.preview`, `cut.dryRun` and `cut.export` lay the selected paths out on a
 //! cutter's media ([`vectorcraft_cut`]), and give the toolpaths with their length and time, the
 //! program as text, or the program in a cutter language; `cut.machines` lists the machines a job
-//! can be set up for. None of them changes the document or talks to a device.
+//! can be set up for. None of them changes the document or talks to a device. [`program`] gives the
+//! Cut dialog the program it sends.
 
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
-use vectorcraft_cut::{Language, Layout, Limits, MACHINES, Machine, Options, Origin, Plan, Tool, Tooling};
+use vectorcraft_cut::{Language, Layout, Limits, MACHINES, Machine, Options, Origin, Plan, Program, Tool, Tooling};
 use vectorcraft_doc::Node;
 
 use super::{
@@ -189,6 +190,27 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None => out["dataBase64"] = json!(vectorcraft_format::base64_encode(&bytes)),
     }
     Ok(out)
+}
+
+/// The program `cut.export` writes for `p` (the keys of cut.preview), and its plan with the
+/// encoding's warnings added: what the Cut dialog's Send sends. Not a command, so automation can
+/// preview and export a cut job but not send one to a machine. When the job goes to `file`, an
+/// error if that is the file the document was read from and reading it left things out.
+pub fn program(s: &Session, p: &Value, file: Option<&str>) -> Result<(Plan, Program)> {
+    const C: &str = "cut.export";
+    if let Some(losses) = file.and_then(|file| super::fileio::overwrite_losses(s.doc().ok()?, file, &json!({}))) {
+        let what = super::fileio::losses_summary(losses);
+        return Err(bad(
+            C,
+            format!(
+                "this is the file the document was read from, and reading it left things out ({what}): sending the job there would lose them for good. Choose another file"
+            ),
+        ));
+    }
+    let (mut plan, _) = planned(s, p, C)?;
+    let (program, warnings) = vectorcraft_cut::program(&plan).map_err(|e| bad(C, e.to_string()))?;
+    add_warnings(&mut plan, warnings);
+    Ok((plan, program))
 }
 
 /// Adds the encoding's warnings that the plan does not already have.

@@ -130,6 +130,30 @@ fn export_over_the_file_a_lossy_import_came_from_needs_acknowledge_loss() {
 }
 
 #[test]
+fn the_program_to_send_refuses_the_lossy_source_and_keeps_the_encoding_warnings() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 3000, "height": 600})).unwrap();
+    // 2,400 pt is about 847 mm: past the 32,767 units older HP-GL devices read.
+    let l = line(&mut s, &[(10.0, 10.0), (2410.0, 10.0)]);
+    let p = json!({"ids": [l], "language": "hpgl", "mediaWidth": 1000, "mediaLength": 1000});
+    let previewed = s.execute("cut.preview", &p).unwrap();
+    let past = |w: &Value| w.as_str().is_some_and(|w| w.contains("32,767"));
+    assert!(!previewed["warnings"].as_array().unwrap().iter().any(past), "{previewed}");
+    let (plan, program) = crate::cmd::cutjob::program(&s, &p, None).unwrap();
+    assert!(plan.warnings.iter().any(|w| w.contains("32,767")), "{:?}", plan.warnings);
+    let exported = s.execute("cut.export", &p).unwrap();
+    assert_eq!(program.to_stream(), vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap());
+    let dir = vectorcraft_testkit::TempDir::new("cut-send-lossy");
+    let source = dir.join("art.eps");
+    std::fs::write(&source, b"%!PS").unwrap();
+    s.doc_mut().unwrap().imported_from = Some(source.to_string_lossy().into_owned());
+    s.doc_mut().unwrap().import_losses = vec!["hidden text".into()];
+    let e = crate::cmd::cutjob::program(&s, &p, Some(&source.to_string_lossy())).unwrap_err().to_string();
+    assert!(e.contains("read from"), "{e}");
+    assert!(crate::cmd::cutjob::program(&s, &p, Some(&dir.join("cut.plt").to_string_lossy())).is_ok());
+}
+
+#[test]
 fn gpgl_previews_and_times_its_closing_move_below_the_cut() {
     let mut s = session();
     // 25.4 mm right, then 25.4 mm down: GP-GL then moves 25.4 mm left to park below the cut.

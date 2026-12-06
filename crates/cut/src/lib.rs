@@ -22,14 +22,19 @@
 //! the toolpaths over the art. [`program`] gives the program in the plan's cutter language, and
 //! [`encode`] its bytes.
 //!
-//! Nothing here reads or writes files or talks to a device.
+//! [`send`] sends a program to a connected cutter through a [`send::Port`]; `device` (the
+//! `device` feature, desktop only) opens the USB, serial, network and file ports. Nothing else here
+//! reads or writes files or talks to a device.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod collect;
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+pub mod device;
 mod layout;
 mod machines;
 mod order;
+pub mod send;
 
 #[cfg(test)]
 mod tests;
@@ -41,7 +46,7 @@ pub use order::order;
 
 use std::ops::RangeInclusive;
 
-use craft_plotter::Program;
+pub use craft_plotter::Program;
 use craft_plotter::gpgl::silhouette::{self, Generation};
 use kurbo::Affine;
 use vectorcraft_doc::Node;
