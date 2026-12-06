@@ -120,7 +120,7 @@ fn with_the_switch_off_nothing_listens() {
 }
 
 // Without the suite's `AI-MCP` flag the launcher's switch means nothing, and VectorCraft's own
-// consent lets agents in: Connect Agents starts the link (on any free port for Control Port 0) and
+// consent lets agents in: “Let AI agents use this window” starts the link (on any free port for Control Port 0) and
 // publishes it for plain `vectorcraft-cli mcp`; Allow Agent Control off stops it again.
 #[test]
 fn without_the_flag_connect_agents_lets_agents_into_the_window() {
@@ -133,7 +133,7 @@ fn without_the_flag_connect_agents_lets_agents_into_the_window() {
     assert_eq!(r["settings"]["connectAgents"], true);
     assert_eq!(saved.lock().unwrap().len(), 1);
     super::sync(&mut app, &ctx);
-    let port = app.agents.as_ref().and_then(|a| a.status().port).expect("Connect Agents starts the link");
+    let port = app.agents.as_ref().and_then(|a| a.status().port).expect("Let AI agents use this window starts the link");
     assert!(app.channel.is_some());
     let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
     assert_eq!(connection.port, port);

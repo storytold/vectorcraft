@@ -118,31 +118,28 @@ fn plain_mcp_reaches_the_window_while_agents_are_allowed() {
     assert_eq!(folders["write_folder"], folders["read_folder"]);
 }
 
-// Without the `AI-MCP` flag, VectorCraft's own consent decides: Connect Agents saved in the settings
-// folder sends plain `mcp` to the window it published, and with it off calls stay headless.
+// Without the `AI-MCP` flag, VectorCraft's own consent decides, read from the settings folder on each
+// call: with it off and the app closed, plain `mcp` runs headless as before; with it on, the
+// closed-app choice applies (an error asking to open VectorCraft here). The open window is found
+// through its connection file either way: the app only publishes one while agents may use it.
 #[test]
-fn without_the_flag_connect_agents_lets_plain_mcp_reach_the_window() {
+fn without_the_flag_connect_agents_decides_what_plain_mcp_does() {
     fn no_flag(connect_agents: bool) -> bool {
         craft::automation::agents::agents_allowed(false, true, connect_agents)
     }
     let dir = TempFolder::new("agents-connect");
-    let (port, served) = fake_window(TOKEN);
-    publish(&dir, port);
     let backend = |connect_agents: fn(&Path) -> bool| {
-        let mut cfg = LiveConfig::new(dir.to_path_buf(), settings_headless);
+        let mut cfg = LiveConfig::new(dir.to_path_buf(), settings_error);
         cfg.allowed = no_flag;
         cfg.connect_agents = connect_agents;
         cfg.default_folder = Some(dir.file("Agents"));
         LiveBackend::new(cfg)
     };
     let mut off = backend(|_| false);
-    let r = off.call("document.inspect", json!({})).unwrap();
-    assert_ne!(r["window"], true, "{r}");
-    assert_eq!(served.load(Ordering::SeqCst), 0, "off keeps agents out of the window");
+    assert!(off.call("document.inspect", json!({})).is_ok(), "off: headless, the closed-app choice doesn't apply");
     let mut on = backend(|_| true);
-    let r = on.call("document.inspect", json!({})).unwrap();
-    assert_eq!(r["window"], true, "{r}");
-    assert!(served.load(Ordering::SeqCst) >= 1);
+    let r = on.call("document.inspect", json!({}));
+    assert!(r.as_ref().is_err_and(|e| e.contains("isn't running")), "{r:?}");
 }
 
 // `agent_folders` shows the folders the window enforces, not the saved ones: none here, as when a

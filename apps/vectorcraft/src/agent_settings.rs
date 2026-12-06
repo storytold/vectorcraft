@@ -34,10 +34,10 @@ pub fn read_settings(dir: &Path) -> AgentSettings {
     settings
 }
 
-/// The key of Connect Agents: without the suite's `AI-MCP` flag, agents may use the open window.
+/// The key of “Let AI agents use this window”: without the suite's `AI-MCP` flag, agents may use the open window.
 const CONNECT_AGENTS: &str = "connectAgents";
 
-/// Connect Agents saved in `dir`: off by default and for a value that isn't true or false. A file
+/// “Let AI agents use this window” saved in `dir`: off by default and for a value that isn't true or false. A file
 /// from before the setting with a usable Control Port (1 to 65535) reads as on, as PhotoCraft
 /// migrates it; a saved value wins.
 pub fn read_connect_agents(dir: &Path) -> bool {
@@ -61,7 +61,7 @@ fn read_saved(dir: &Path) -> Option<serde_json::Map<String, Value>> {
     }
 }
 
-/// Saves `settings` and Connect Agents (`connect_agents`) in `dir` (created when missing), replacing the file in one step, so a
+/// Saves `settings` and “Let AI agents use this window” (`connect_agents`) in `dir` (created when missing), replacing the file in one step, so a
 /// `vectorcraft-cli mcp` reading it at the same time sees the old or the new settings, never half.
 // The desktop writes the settings; `vectorcraft-cli` includes this file and only reads them.
 #[allow(dead_code)]
@@ -103,7 +103,7 @@ mod tests {
         assert_eq!(read.read_root, "");
     }
 
-    // Connect Agents is off by default; a file from before it with a usable Control Port reads as
+    // “Let AI agents use this window” is off by default; a file from before it with a usable Control Port reads as
     // on, and a saved value wins over the port.
     #[test]
     fn connect_agents_is_off_by_default_and_migrates_a_saved_control_port() {

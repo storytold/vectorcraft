@@ -1,6 +1,6 @@
 # VectorCraft MCP server
 
-> **Last updated:** 2026-12-06 · **Change:** the open window takes agents again without the suite's `AI-MCP` flag: Connect Agents in Preferences › AI Integrations (off by default; a Control Port saved before reads as on) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
+> **Last updated:** 2026-12-06 · **Change:** the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default; a Control Port saved before reads as on) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
 >
 > Tech Circuit update (2026-11-14): three original procedural brushes; ten built-in brush libraries (G5).
 
@@ -12,7 +12,7 @@ It has three ways to run:
 
 | Mode | How | What works |
 |---|---|---|
-| **Open window** | `vectorcraft-cli mcp` while agents may use VectorCraft: *Connect Agents* and *Allow Agent Control* on in *Edit › Preferences › AI Integrations* (see [Agents in the open window](#agents-in-the-open-window)); `--automation-read-root` or `--automation-write-root` make it headless instead | Everything. Each tool call goes to the open VectorCraft window, so you watch the app change live. |
+| **Open window** | `vectorcraft-cli mcp` while agents may use VectorCraft: *Let AI agents use this window* and *Allow Agent Control* on in *Edit › Preferences › AI Integrations* (see [Agents in the open window](#agents-in-the-open-window)); `--automation-read-root` or `--automation-write-root` make it headless instead | Everything. Each tool call goes to the open VectorCraft window, so you watch the app change live. |
 | **Headless** | `vectorcraft-cli mcp --headless` or with automation roots, or plain `mcp` while agents may not use the open window | An in-process engine session with a CPU renderer. Everything except the UI-only tools (`inspect_ui` or `ui_inspect`, `type_text`, `answer_dialog`, `open_panel`, `screenshot {window:true}` or `ui_screenshot`). |
 | **Remote** (deprecated) | `vectorcraft-cli mcp --connect 127.0.0.1:7979` (the app must run with `vectorcraft --control 7979` and `VECTORCRAFT_CONTROL_TOKEN`) | Everything, over the [control protocol](control-protocol.md). `--connect` prints a deprecation line and goes away in a later release. |
 
@@ -20,11 +20,13 @@ Logs go to stderr; stdout carries only protocol messages.
 
 ## Agents in the open window
 
-The person lets agents use VectorCraft in *Edit › Preferences › AI Integrations*: **Connect Agents** on (off
-by default) and **Allow Agent Control** on (the default). **Control Port** is the port the window listens on
-(0, the default, picks a free one). Agent settings saved before Connect Agents existed with a Control Port from
-1 to 65535 read as Connect Agents on; a saved Connect Agents wins. The window follows a change at once,
-without a restart. With the suite's `AI-MCP` flag, the ArtCraft Launcher's
+The person lets agents use VectorCraft in *Edit › Preferences › AI Integrations*: **Let AI agents use this
+window** on (off by default; saved as `connectAgents`) and **Allow Agent Control** on (the default; off refuses
+agents in every case). **Control Port** is the port the window listens on (0, the default, picks a free one).
+Agent settings saved before `connectAgents` existed read it as on when they hold a Control Port from 1 to
+65535; a saved `connectAgents` wins. The window follows a change at once, without a restart. Only the person
+changes these settings: a click, key or `prefs.agents` request from an agent or a `--control` client changes
+none of them. With the suite's `AI-MCP` flag, the ArtCraft Launcher's
 *Settings › AI agents* switch decides instead, the same for every Craft app, and the page shows the folders and
 the closed-app choice as well. VectorCraft writes no MCP client configuration of its own.
 
@@ -34,7 +36,7 @@ While agents may use VectorCraft, the open window serves its control channel on 
 call and authenticates with the challenge handshake (the window proves it holds the token first; the token
 itself never crosses the wire). So no port or token goes into a client's configuration, the app may be
 opened after the MCP session started, and it may quit or restart while the session goes on. When agents may
-no longer use it (Connect Agents or Allow Agent Control off, or the launcher's switch off with the flag),
+no longer use it (*Let AI agents use this window* or Allow Agent Control off, or the launcher's switch off with the flag),
 the window stops listening and removes the file.
 
 Every file an agent's request opens or saves in the window stays inside the agent folders: those set in
@@ -111,7 +113,7 @@ command, with the arguments below. Nothing else needs to run first. There are tw
 
 ### The open window
 
-1. In VectorCraft, open *Edit › Preferences › AI Integrations*, turn on **Connect Agents**, keep **Allow
+1. In VectorCraft, open *Edit › Preferences › AI Integrations*, turn on **Let AI agents use this window**, keep **Allow
    Agent Control** on and click OK. The window starts serving agents at once, on a free port (or the Control
    Port you set).
 2. Register plain `mcp`, with no folders and no `--headless`:

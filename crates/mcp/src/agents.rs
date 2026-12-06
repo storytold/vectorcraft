@@ -44,7 +44,7 @@ pub const FOLDERS_METHOD: &str = "agent.folders";
 pub const NEEDS_WINDOW: &str = "needs the open VectorCraft window: open VectorCraft, let agents use it (Preferences › AI Integrations) and run `vectorcraft-cli mcp` without --headless or automation roots";
 
 /// Whether the person lets agents use VectorCraft now: with the suite's `AI-MCP` flag, the
-/// launcher's switch; without it, VectorCraft's own consent, Connect Agents in Preferences › AI
+/// launcher's switch; without it, VectorCraft's own consent, “Let AI agents use this window” in Preferences › AI
 /// Integrations (`connect_agents`, as the window reads it). Allow Agent Control off still refuses
 /// them either way.
 pub fn allowed_now(connect_agents: bool) -> bool {
@@ -245,10 +245,10 @@ pub struct LiveConfig {
     /// Starts the app; `None` when this install can't.
     pub launch: Option<shared::LaunchFn>,
     pub launch_timeout: Duration,
-    /// Reads Connect Agents saved in the settings folder, VectorCraft's own consent without the
+    /// Reads “Let AI agents use this window” saved in the settings folder, VectorCraft's own consent without the
     /// `AI-MCP` flag; none saved is off.
     pub connect_agents: fn(&Path) -> bool,
-    /// Whether agents may use the app now, given Connect Agents ([`allowed_now`]); tests replace it.
+    /// Whether agents may use the app now, given “Let AI agents use this window” ([`allowed_now`]); tests replace it.
     pub allowed: fn(bool) -> bool,
     /// The default agent folder for an empty folder setting; tests replace it.
     pub default_folder: Option<PathBuf>,
