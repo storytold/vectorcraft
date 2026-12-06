@@ -114,6 +114,225 @@ fn cmyk_psd_place_keeps_the_native_ink_samples() {
     assert_eq!(blob.cmyk().unwrap().data, [64, 128, 192, 32, 0, 255, 128, 255]);
 }
 
+/// Synthetic RGB PSD with two spot inks and a saved selection between them.
+fn spot_psd(blue: [u8; 2]) -> Vec<u8> {
+    let resources = spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue");
+    psd(1, 6, (2, 1), 8, 3, &[], &resources, &[], &raw(&[&[255; 2], &[255; 2], &[255; 2], &[0, 64], &[255, 0], &blue]))
+}
+
+fn spot_resources(names: &[u8]) -> Vec<u8> {
+    let mut display = 1u32.to_be_bytes().to_vec();
+    for (rgb, kind) in [([65535u16, 65535, 65535], 2), ([65535, 0, 0], 1), ([0, 0, 65535], 2)] {
+        display.extend([0, 0]);
+        display.extend(rgb.into_iter().flat_map(u16::to_be_bytes));
+        display.extend([0, 0, 0, 100, kind]);
+    }
+    [resource(1077, b"", &display), resource(1006, b"", names)].concat()
+}
+
+#[test]
+fn psd_spot_plate_samples_survive_open_place_relink_and_update() {
+    use vectorcraft_pdf::{PrintOptions, PrintSettings, plan, print_inks};
+    let dir = vectorcraft_testkit::TempDir::new("psd-spot-links");
+    let input = write_file(&dir, "spot.psd", &spot_psd([127, 255]));
+    let replacement = write_file(&dir, "replacement.psd", &spot_psd([64, 0]));
+    let mut s = Session::new();
+    let check = |s: &Session, blue: [u8; 2]| {
+        let d = &s.doc().unwrap().doc;
+        let settings: PrintSettings = serde_json::from_value(json!({"output":{"mode":"separations"}})).unwrap();
+        let names = print_inks(d, &settings).0.into_iter().map(|i| i.name).collect::<Vec<_>>();
+        let output = plan(d, &PrintOptions { settings, ..Default::default() }).unwrap();
+        assert_eq!(output.plates.len(), 6, "one print plate per process or spot ink");
+        for (plate, name) in output.plates.iter().zip(names) {
+            let expected = match name.as_str() {
+                "TestUnderbase" => [255, 191],
+                "TestBlue" => blue,
+                "Cyan" | "Magenta" | "Yellow" | "Black" => [0, 0],
+                _ => panic!("unexpected print ink {name}"),
+            };
+            let mut samples = Vec::new();
+            plate.visit_images(|_, im| samples.push(plate.image_blob(im).unwrap().coverage().unwrap().2));
+            assert_eq!(samples, [expected], "{name}");
+        }
+    };
+    s.execute("document.open", &json!({"path":input})).unwrap();
+    check(&s, [128, 0]);
+    let check_pdf = |s: &mut Session, overprint: &str| {
+        let pdf = exported(s, json!({"format":"pdf","preserveEditing":false,"advanced":{"overprint":overprint}}));
+        let roundtrip = vectorcraft_pdf::import(&pdf).unwrap();
+        let mut images = Vec::new();
+        let mut base = None;
+        roundtrip.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                let blob = roundtrip.image_blob(im).unwrap();
+                let Some(paint) = n.extras().colorize.as_deref() else {
+                    assert!(base.replace(blob.cmyk().unwrap().data).is_none(), "one opaque process image");
+                    return;
+                };
+                let vectorcraft_color::Paint::Solid { swatch: Some(ink), .. } = paint else {
+                    panic!("an image colored by a named spot ink");
+                };
+                assert!(n.colorize_overprints(), "{ink} overprints");
+                images.push((ink.clone(), blob.coverage().unwrap().2));
+            }
+        });
+        images.sort();
+        assert_eq!(images, [("TestBlue".to_string(), vec![128, 0]), ("TestUnderbase".to_string(), vec![255, 191])]);
+        assert_eq!(base.unwrap(), [0; 8]);
+    };
+    check_pdf(&mut s, "preserve");
+    check_pdf(&mut s, "discard");
+    s.execute("file.new", &json!({"width":2, "height":1})).unwrap();
+    let placed = s.execute("file.place", &json!({"path":input, "link":true})).unwrap();
+    assert_eq!(placed["linked"], true);
+    let id = placed["ids"][0].as_u64().unwrap();
+    check(&s, [128, 0]);
+    check_pdf(&mut s, "preserve");
+    s.execute("links.relink", &json!({"ids":[id], "path":replacement})).unwrap();
+    check(&s, [191, 255]);
+    std::fs::write(&replacement, spot_psd([0, 255])).unwrap();
+    s.execute("links.update", &json!({"ids":[id]})).unwrap();
+    check(&s, [255, 0]);
+}
+
+#[test]
+fn psd_spot_names_remain_distinct_from_process_and_default_swatches() {
+    for (names, expected) in [
+        (b"\x05White\x09Selection\x03Red".as_slice(), ["White", "Red"]),
+        (b"\x04Cyan\x09Selection\x09Cyan Spot".as_slice(), ["Cyan Spot 2", "Cyan Spot"]),
+        (b"\x0e[Registration]\x09Selection\x01X".as_slice(), ["[Registration] Spot", "X"]),
+        (b"\x06[None]\x09Selection\x01X".as_slice(), ["[None] Spot", "X"]),
+        (b"\0\x09Selection\x0cSpot Color 1".as_slice(), ["Spot Color 1 2", "Spot Color 1"]),
+    ] {
+        let f = psd(1, 6, (1, 1), 8, 3, &[], &spot_resources(names), &[], &raw(&[&[255], &[255], &[255], &[0], &[255], &[64]]));
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name":"spots.psd", "dataBase64":vectorcraft_format::base64_encode(&f)})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert!(doc.swatch("[None]").unwrap().paint.is_none());
+        for name in expected {
+            assert!(doc.swatch(name).is_some_and(|swatch| swatch.spot), "{name}");
+        }
+    }
+}
+
+#[test]
+fn short_psd_packbits_spot_row_leaves_out_spots_with_a_warning() {
+    // Valid two-sample rows up to the final spot; its literal packet claims two samples.
+    let data = [0, 1, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 1, 127];
+    let bytes = psd(1, 6, (2, 1), 8, 3, &[], &spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue"), &[], &data);
+    let dir = vectorcraft_testkit::TempDir::new("psd-short-spot-row");
+    let input = write_file(&dir, "short-row.psd", &bytes);
+    let mut s = Session::new();
+    for (command, params) in [("document.open", json!({"path":input})), ("file.place", json!({"path":input, "link":true}))] {
+        let result = s.execute(command, &params).unwrap();
+        assert!(result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("PSD spot channels were left out")), "{result}");
+        assert!(!s.doc().unwrap().doc.swatches_iter().any(|swatch| swatch.name == "TestBlue" && swatch.spot));
+    }
+}
+
+#[test]
+fn placing_a_flat_spot_psd_with_layers_enabled_has_no_merge_warning() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":30, "height":30})).unwrap();
+    let p = json!({"name":"spots.psd", "dataBase64":vectorcraft_format::base64_encode(&spot_psd([127, 255])), "layers":true});
+    let r = s.execute("file.place", &p).unwrap();
+    assert_eq!(r["warnings"], json!([]));
+    assert!(s.doc().unwrap().doc.swatch("TestBlue").is_some_and(|s| s.spot));
+}
+
+#[test]
+fn cmyk_psd_with_spots_keeps_its_profile_and_honors_output_conversion() {
+    // A version 2 output profile with a single copyright tag and consistent lengths.
+    let mut profile = vec![0; 156];
+    profile[0..4].copy_from_slice(&156u32.to_be_bytes());
+    profile[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
+    profile[12..24].copy_from_slice(b"prtrCMYKLab ");
+    profile[36..40].copy_from_slice(b"acsp");
+    profile[128..144].copy_from_slice(b"\0\0\0\x01cprt\0\0\0\x90\0\0\0\x0c");
+    profile[144..156].copy_from_slice(b"text\0\0\0\0VC\0\0");
+    let resources = [spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue"), resource(1039, b"", &profile)].concat();
+    let make = |ink: u8| psd(1, 7, (1, 1), 8, 4, &[], &resources, &[], &raw(&[&[255 - ink], &[127], &[255], &[255], &[0], &[255], &[64]]));
+    let dir = vectorcraft_testkit::TempDir::new("psd-profile-with-spots");
+    let first = write_file(&dir, "first.psd", &make(64));
+    let second = write_file(&dir, "second.psd", &make(96));
+    let mut s = Session::new();
+    let check = |s: &mut Session, ink| {
+        let mut profiles = Vec::new();
+        let doc = &s.doc().unwrap().doc;
+        doc.visit_images(|_, im| profiles.push(doc.image_blob(im).unwrap().cmyk_icc_profile().unwrap()));
+        assert!(profiles == [profile.clone()], "the blob keeps the PSD's source profile");
+        for output in [json!({"profiles":"taggedSource"}), json!({"conversion":"destination","destination":vectorcraft_color::cms::SRGB})] {
+            let pdf = exported(s, json!({"format":"pdf","preserveEditing":false,"output":output}));
+            let doc = vectorcraft_pdf::import(&pdf).unwrap();
+            assert!(doc.swatch("TestBlue").is_some_and(|s| s.spot));
+            let mut base = None;
+            doc.visit_images(|n, im| {
+                if n.extras().colorize.is_none() {
+                    assert!(base.replace(doc.image_blob(im).unwrap()).is_none());
+                }
+            });
+            let base = base.unwrap();
+            if output["profiles"] == "taggedSource" {
+                assert!(base.cmyk_icc_profile().as_deref() == Some(profile.as_slice()), "the base image is tagged with the PSD's profile");
+                assert_eq!(base.cmyk().unwrap().data, [ink, 128, 0, 0]);
+            } else {
+                assert!(!base.is_cmyk());
+            }
+        }
+    };
+    s.execute("document.open", &json!({"path":first})).unwrap();
+    check(&mut s, 64);
+    s.execute("file.new", &json!({"width":10, "height":10, "colorMode":"cmyk"})).unwrap();
+    let r = s.execute("file.place", &json!({"path":first,"link":true})).unwrap();
+    check(&mut s, 64);
+    s.execute("links.relink", &json!({"ids":r["ids"],"path":second})).unwrap();
+    check(&mut s, 96);
+}
+
+#[test]
+fn a_psd_spot_using_a_process_swatch_converts_to_the_output_profile_once() {
+    // One spot on paper white, and a control with the equivalent inks in its process channels.
+    let inks = [51, 179, 204, 26];
+    let [c, m, y, k] = inks.map(|v| 255 - v);
+    let control = psd(1, 4, (1, 1), 8, 4, &[], &[], &[], &raw(&[&[c], &[m], &[y], &[k]]));
+    let resources = spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue");
+    let spots = psd(1, 6, (1, 1), 8, 3, &[], &resources, &[], &raw(&[&[255], &[255], &[255], &[255], &[255], &[0]]));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":10,"height":10,"colorMode":"cmyk"})).unwrap();
+    let [c, m, y, k] = inks.map(|v| f32::from(v) / 255.0);
+    s.execute("swatch.new", &json!({"name":"TestBlue","color":{"mode":"cmyk","c":c,"m":m,"y":y,"k":k}})).unwrap();
+    s.execute("file.place", &json!({"name":"control.psd","dataBase64":vectorcraft_format::base64_encode(&control),"at":[0,0]})).unwrap();
+    s.execute("file.place", &json!({"name":"spots.psd","dataBase64":vectorcraft_format::base64_encode(&spots),"at":[2,0]})).unwrap();
+    let pdf = exported(
+        &mut s,
+        json!({"format":"pdf","preserveEditing":false,"output":{"conversion":"destination","destination":vectorcraft_color::cms::FOGRA52_CMYK}}),
+    );
+    let doc = vectorcraft_pdf::import(&pdf).unwrap();
+    let mut process = Vec::new();
+    doc.visit_images(|n, im| {
+        if n.extras().colorize.is_none() {
+            process.push(doc.image_blob(im).unwrap().cmyk().unwrap().data);
+        }
+    });
+    assert_eq!(process.len(), 2);
+    assert_eq!(process[0], process[1], "the same source CMYK gives the same destination inks");
+    assert_ne!(process[0], inks);
+}
+
+#[test]
+fn psd_spot_channels_warn_when_only_the_composite_can_be_opened() {
+    let mut bytes = spot_psd([127, 255]);
+    // The two complete spot records remain, but the record length no longer matches the file.
+    let name = bytes.windows(b"TestBlue".len()).position(|s| s == b"TestBlue").unwrap();
+    bytes[name - 1] = 255;
+    let mut s = Session::new();
+    for command in ["document.open", "file.place"] {
+        let result = s.execute(command, &json!({"name":"damaged.psd", "dataBase64":vectorcraft_format::base64_encode(&bytes)})).unwrap();
+        let warnings = result["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("PSD spot channels were left out")), "{result}");
+    }
+}
+
 #[test]
 fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
     let bytes = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));

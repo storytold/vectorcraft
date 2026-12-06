@@ -26,6 +26,7 @@ const MARK: &str = "VectorCraft plate ";
 
 /// How the composite's ImageDescription starts when plates were read from files of their own.
 const FILES_MARK: &str = "VectorCraft plate files";
+const PSD_MARK: &str = "VectorCraft PSD spot channels";
 
 /// A plate file of its own that a separated image was read from, as it was then: a change to it
 /// changes the image as a change to the DCS file does.
@@ -258,6 +259,22 @@ impl ImageBlob {
     /// [`Self::separated_tiff`], noting `clip` too, the clipping path its file draws it through, in
     /// its pixel space ([`Self::separated_clip`]).
     pub fn separated_tiff_clipped(s: &Separated, ppi: Option<(f64, f64)>, files: &[PlateFile], clip: Option<&PathData>) -> Option<Self> {
+        Self::write_separated_tiff(s, ppi, files, clip, false, None)
+    }
+
+    /// A separated image read from a PSD, which can be embedded and whose clip uses even-odd fill.
+    pub fn psd_separated_tiff(s: &Separated, ppi: Option<(f64, f64)>, clip: Option<&PathData>, icc: Option<&[u8]>) -> Option<Self> {
+        Self::write_separated_tiff(s, ppi, &[], clip, true, icc)
+    }
+
+    fn write_separated_tiff(
+        s: &Separated,
+        ppi: Option<(f64, f64)>,
+        files: &[PlateFile],
+        clip: Option<&PathData>,
+        psd: bool,
+        icc: Option<&[u8]>,
+    ) -> Option<Self> {
         use tiff::encoder::{Compression, Rational, TiffEncoder, colortype, compression::DeflateLevel};
         use tiff::tags::{ResolutionUnit, Tag};
         let ppi = ppi.filter(|(x, y)| [x, y].iter().all(|v| v.is_finite() && **v > 0.0));
@@ -266,6 +283,9 @@ impl ImageBlob {
         let mut out = Cursor::new(Vec::new());
         let mut enc = TiffEncoder::new(&mut out).ok()?.with_compression(Compression::Deflate(DeflateLevel::Balanced));
         let mut img = enc.new_image::<colortype::CMYK8>(s.width, s.height).ok()?;
+        if let Some(icc) = icc {
+            img.encoder().write_tag(Tag::IccProfile, icc).ok()?;
+        }
         if let Some((x, y)) = ppi {
             img.encoder().write_tag(Tag::XResolution, r(x)).ok()?;
             img.encoder().write_tag(Tag::YResolution, r(y)).ok()?;
@@ -273,7 +293,10 @@ impl ImageBlob {
         }
         // One line for the plate files, one for the clipping path.
         let lines: Vec<String> =
-            [(!files.is_empty()).then(|| files_description(files)), clip.and_then(clip_description)].into_iter().flatten().collect();
+            [(!files.is_empty()).then(|| files_description(files)), clip.and_then(clip_description), psd.then(|| PSD_MARK.to_string())]
+                .into_iter()
+                .flatten()
+                .collect();
         if !lines.is_empty() {
             img.encoder().write_tag(Tag::ImageDescription, lines.join("\n").as_str()).ok()?;
         }
@@ -286,6 +309,14 @@ impl ImageBlob {
             img.write_data(&inverted).ok()?;
         }
         Some(Self::new("image/tiff", out.into_inner()))
+    }
+
+    /// Whether the image stores named spot channels read from a PSD or PSB file.
+    pub fn is_psd_separated(&self) -> bool {
+        self.mime == "image/tiff"
+            && crate::cmyk::tiff(&self.bytes)
+                .and_then(|(_, mut d)| d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok())
+                .is_some_and(|s| s.lines().any(|line| line == PSD_MARK))
     }
 
     /// Does the image hold plates ([`ImageBlob::separated_tiff`]), at most [`MAX_PLATES`] of them?

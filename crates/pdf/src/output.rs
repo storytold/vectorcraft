@@ -371,8 +371,13 @@ impl ColorOut {
     pub(crate) fn cmyk(&self, c: &Color, intent: Intent) -> [f32; 4] {
         match &self.dest {
             Some(d) if d.model == Model::Cmyk => d.cms.to_cmyk(&d.convert(&self.source, c, intent), intent),
-            _ => self.source.to_cmyk(c, intent),
+            _ => self.source_cmyk(c, intent),
         }
+    }
+
+    /// Ink values in the document's CMYK space, before any Output conversion.
+    pub(crate) fn source_cmyk(&self, c: &Color, intent: Intent) -> [f32; 4] {
+        self.source.to_cmyk(c, intent)
     }
 
     /// How colour images' pixels are converted; `None` when they are written as they are.
