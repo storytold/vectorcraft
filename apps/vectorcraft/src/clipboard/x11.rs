@@ -644,10 +644,14 @@ impl Reader {
 static SELECTION: Mutex<()> = Mutex::new(());
 
 /// The lock on [`SELECTION`] when an X server is reachable through `DISPLAY`; the tests that need one
-/// return early without it (the build host and CI have none; run them under `Xvfb`).
+/// return early without it (the build host and CI have none; run them under `Xvfb`). The first call
+/// opens a connection that stays open while the tests run: an X server resets itself, its atoms
+/// included, when its last client disconnects, which made connections between two tests fail.
 #[cfg(test)]
 pub(super) fn display() -> Option<std::sync::MutexGuard<'static, ()>> {
-    if std::env::var_os("DISPLAY").is_none() || RustConnection::connect(None).is_err() {
+    static OPEN: std::sync::OnceLock<Option<RustConnection>> = std::sync::OnceLock::new();
+    let open = OPEN.get_or_init(|| std::env::var_os("DISPLAY").and_then(|_| RustConnection::connect(None).ok()).map(|(conn, _)| conn));
+    if open.is_none() {
         eprintln!("skipped: no X server in DISPLAY");
         return None;
     }
