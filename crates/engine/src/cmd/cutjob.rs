@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_cut::marks::{self, Mark};
 use vectorcraft_cut::{Generation, Language, Layout, Limits, MM_PER_PT, MarkSystem, Marks, Options, Origin, Plan, PrintAndCut};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineCap, Node, NodeId, NodeKind, StrokeAlign};
@@ -131,8 +131,15 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let origin = board.origin();
     let d = &s.doc()?.doc;
-    // The same marks already on a locked layer without clipping: nothing to do.
-    if let Some(layer) = marks_layer(d).and_then(|id| d.node(id)).filter(|l| l.locked && matches!(l.kind, NodeKind::Layer { clip: false, .. })) {
+    // The same marks already on a locked layer without clipping or altered appearance: nothing to do.
+    if let Some(layer) = marks_layer(d).and_then(|id| d.node(id)).filter(|l| {
+        l.locked
+            && matches!(l.kind, NodeKind::Layer { clip: false, .. })
+            && l.opacity == 1.0
+            && l.blend == BlendMode::Normal
+            && l.extras().mask.as_ref().is_none_or(|m| m.disabled)
+            && !has_effects(&l.appearance)
+    }) {
         // Every part of each mark but its id: a mark altered in any way is put back.
         let current = layer.children().map(|c| c.iter().map(|n| Node { id: NodeId(0), ..(**n).clone() }).collect::<Vec<_>>());
         let new: Vec<_> = wanted.marks().iter().map(|m| mark_node(NodeId(0), origin, m)).collect();
@@ -148,6 +155,18 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(n) = d.node_mut(layer) else { return Err(bad(C, "the registration marks layer is gone")) };
         n.locked = true;
         n.set_clips(false);
+        n.opacity = 1.0;
+        n.blend = BlendMode::Normal;
+        if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            m.disabled = true;
+        }
+        n.appearance.effects.clear();
+        for item in &mut n.appearance.items {
+            match item {
+                AppearanceItem::Fill(f) => f.effects.clear(),
+                AppearanceItem::Stroke(s) => s.effects.clear(),
+            }
+        }
         if let Some(children) = n.children_mut() {
             *children = nodes;
         }
@@ -187,6 +206,9 @@ fn print_and_cut(d: &Document, cmd: &str) -> Result<Option<PrintAndCut>> {
     if layer.opacity != 1.0 {
         return Err(bad(cmd, "the Registration Marks layer must be at full opacity"));
     }
+    if layer.blend != BlendMode::Normal {
+        return Err(bad(cmd, "the Registration Marks layer must use the Normal blending mode"));
+    }
     if layer.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
         return Err(bad(cmd, "the Registration Marks layer has an opacity mask, which changes the printed marks"));
     }
@@ -202,6 +224,9 @@ fn print_and_cut(d: &Document, cmd: &str) -> Result<Option<PrintAndCut>> {
                 }
                 if child.opacity != 1.0 {
                     return Err(bad(cmd, "a registration mark must be painted with a solid color at full opacity"));
+                }
+                if child.blend != BlendMode::Normal {
+                    return Err(bad(cmd, "a registration mark must use the Normal blending mode"));
                 }
                 if child.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
                     return Err(bad(cmd, "a registration mark has an opacity mask, which changes the printed mark"));
@@ -233,6 +258,14 @@ fn print_and_cut(d: &Document, cmd: &str) -> Result<Option<PrintAndCut>> {
                     }) {
                         return Err(bad(cmd, "a registration mark must be painted with a solid color at full opacity"));
                     }
+                    if child
+                        .appearance
+                        .items
+                        .iter()
+                        .any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && f.blend != BlendMode::Normal))
+                    {
+                        return Err(bad(cmd, "a registration mark's fill must use the Normal blending mode"));
+                    }
                     if child.appearance.has_drawn_stroke() {
                         return Err(bad(cmd, "a registration square has a visible stroke, which changes its printed size"));
                     }
@@ -257,6 +290,9 @@ fn print_and_cut(d: &Document, cmd: &str) -> Result<Option<PrintAndCut>> {
                     }
                     if child.appearance.painted_strokes().any(|s| !matches!(s.paint, Paint::Solid { .. }) || s.opacity != 1.0) {
                         return Err(bad(cmd, "a registration mark must be painted with a solid color at full opacity"));
+                    }
+                    if child.appearance.painted_strokes().any(|s| s.blend != BlendMode::Normal) {
+                        return Err(bad(cmd, "a registration mark's stroke must use the Normal blending mode"));
                     }
                     if child.appearance.painted_strokes().any(|s| s.start_arrow.is_some() || s.end_arrow.is_some()) {
                         return Err(bad(cmd, "a registration corner has a stroke with arrowheads, which change its printed shape"));

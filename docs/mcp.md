@@ -14004,14 +14004,15 @@ it, and deleting the marks or hiding the layer turns it off. The layer must hold
 open corners, each painted (the square filled with axis-aligned 5 mm sides, the corners drawn with three
 handle-free corner anchors forming two axis-aligned 20 mm arms pointing inward and a solid 0.5 mm stroke with no
 dashes, width profile or brush, within 0.01 mm), without effects, not a guide, with each painted fill of the square
-and painted stroke of a corner a solid color at full opacity, the mark and layer at full opacity and neither with
-an enabled opacity mask. The top-right mark must stay level with the first mark, the bottom-left mark under it,
-and a fourth mark at the corner they make, which is where the machine searches for them. Anything else is an
-error, and so is a layer that does not print (Print off, or a template layer), a clipping layer, a square with a
-drawn stroke, or a corner with a drawn fill, arrowheads, caps other than butt or a stroke that is not centered.
-`cut.marks` clears the layer's clipping when it writes the marks. The marks, with the corners' strokes, and the
-art must also fit `mediaWidth` and `mediaLength` when they are given. The art is cut where it lies on that
-artboard, not laid out, so the layout keys (`origin`, `position`, `scale`, `rotation`, the mirrors, `copies`,
+and painted stroke of a corner a solid color at full opacity, the mark and layer at full opacity, all in the Normal
+blending mode, and neither with an enabled opacity mask. The top-right mark must stay level with the first mark,
+the bottom-left mark under it, and a fourth mark at the corner they make, which is where the machine searches for
+them. Anything else is an error, and so is a layer that does not print (Print off, or a template layer), a clipping
+layer, a square with a drawn stroke, or a corner with a drawn fill, arrowheads, caps other than butt or a stroke
+that is not centered. `cut.marks` clears the layer's clipping when it writes the marks, and puts the layer back at
+full opacity in the Normal blending mode without an enabled opacity mask or effects. The marks, with the corners'
+strokes, and the art must also fit `mediaWidth` and `mediaLength` when they are given. The art is cut where it
+lies on that artboard, not laid out, so the layout keys (`origin`, `position`, `scale`, `rotation`, the mirrors, `copies`,
 `columns`, `spacing`) are refused. The toolpaths and `bounds` are measured from the first mark, as the machine
 measures once it has found the marks, and art that reaches outside the marks is refused. Nothing on the
 Registration Marks layer is ever cut. `cut.preview` adds `registration`: `{system, origin, width, length}`, or null

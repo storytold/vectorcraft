@@ -370,6 +370,10 @@ fn registration_marks_that_have_no_printed_appearance_are_refused() {
         ("object.setProps", 3, json!({"opacity": 0.5}), "layer must be at full opacity"),
         ("object.setProps", 0, json!({"opacity": 50}), "a registration mark must be painted with a solid color at full opacity"),
         ("object.setProps", 3, json!({"opacity": 50}), "layer must be at full opacity"),
+        ("object.setProps", 0, json!({"blend": "screen"}), "a registration mark must use the Normal blending mode"),
+        ("object.setProps", 3, json!({"blend": "screen"}), "the Registration Marks layer must use the Normal blending mode"),
+        ("transparency.set", 0, json!({"item": 0, "blend": "screen"}), "a registration mark's fill must use the Normal blending mode"),
+        ("transparency.set", 1, json!({"item": 1, "blend": "screen"}), "a registration mark's stroke must use the Normal blending mode"),
         ("paint.setFill", 0, json!({"none": true}), "no visible fill"),
         ("paint.setFill", 0, json!({"opacity": 0}), "no visible fill"),
         ("paint.setFill", 0, json!({"opacity": 50}), "a registration mark must be painted with a solid color at full opacity"),
@@ -462,6 +466,31 @@ fn altered_mark_rendering_is_restored_on_a_locked_layer() {
         assert_eq!(again["changed"], false);
         assert_eq!(undo_len(&s), before + 1);
     }
+}
+
+#[test]
+fn altered_layer_rendering_is_restored_in_one_step() {
+    let mut s = session();
+    let (r, marks) = marked_page(&mut s);
+    let layer = NodeId(marks["layer"].as_u64().unwrap());
+    s.execute("layer.setProps", &json!({"id": layer.0, "locked": false})).unwrap();
+    s.execute("object.setProps", &json!({"id": layer.0, "opacity": 50, "blend": "screen"})).unwrap();
+    s.execute("layer.setProps", &json!({"id": layer.0, "locked": true})).unwrap();
+    let before = undo_len(&s);
+    let repaired = s.execute("cut.marks", &json!({})).unwrap();
+    assert_eq!(repaired["changed"], true);
+    assert_eq!(undo_len(&s), before + 1);
+    let restored = s.doc().unwrap().doc.node(layer).unwrap();
+    assert_eq!(restored.opacity, 1.0);
+    assert_eq!(restored.blend, vectorcraft_color::BlendMode::Normal);
+    assert!(s.execute("cut.preview", &json!({"ids": [r]})).is_ok());
+    let again = s.execute("cut.marks", &json!({})).unwrap();
+    assert_eq!(again["changed"], false);
+    assert_eq!(undo_len(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let undone = s.doc().unwrap().doc.node(layer).unwrap();
+    assert_eq!(undone.opacity, 0.5);
+    assert_eq!(undone.blend, vectorcraft_color::BlendMode::Screen);
 }
 
 #[test]
