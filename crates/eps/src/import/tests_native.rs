@@ -3408,6 +3408,109 @@ fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
     assert!(texts[1].para.style_name.is_none(), "source Normal keeps normal paragraph identity");
 }
 
+/// The file of [`editing_data_keeps_named_paragraph_styles_and_local_overrides`] with one point type
+/// story per `(scale, text)` in `stories`, each story's frame matrix scaled by its scale and its
+/// paragraph linked to Heading (left indent 8, space before 3) with no local attributes. The
+/// document's catalog and the text objects it keeps, in order.
+fn heading_type_at_scales(stories: &[(f64, &str)]) -> (Vec<vectorcraft_doc::TextStyleDef>, Vec<vectorcraft_doc::TextObject>) {
+    let scales: Vec<f64> = stories.iter().map(|(s, _)| *s).collect();
+    let stories: Vec<Story<'_>> =
+        stories.iter().enumerate().map(|(i, (_, text))| (*text, 0, (8200.0, 8180.0 - 20.0 * i as f64), (0.0, 0.0), 0.0)).collect();
+    let mut doc = text_document(&stories).replacen(
+        "/0 << /1 ",
+        r"/0 << /6 << /0 [ << /0 << /0 (Normal) /5 << /4 3 >> >> >>
+         << /0 << /0 (\376\377\000H\000e\000a\000d\000i\000n\000g) /5 << /2 8 >> /6 0 >> >> ] >> /1 ",
+        1,
+    );
+    // Each replacement takes the next frame, story and paragraph still as `text_document` writes
+    // them: frame `i` gets scale `scales[i]`, and story `i` flows through frame `i`.
+    for (i, s) in scales.iter().enumerate() {
+        doc = doc
+            .replacen("/2 [ 1 0 0 1 ", &format!("/2 [ {s:?} 0 0 {s:?} "), 1)
+            .replacen("/1 << /0 [ << /0 0 >> ] /2 [", &format!("/1 << /0 [ << /0 {i} >> ]  /2 ["), 1)
+            .replacen("/5 << /0 0 >> /6 0", "/5 << /0 0 >> /6 1", 1);
+    }
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let objects: String = (0..scales.len()).map(|i| text_object(i as u32)).collect();
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
+    let result = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&result.document.layers[1]).into_iter().cloned().collect();
+    (result.document.para_styles.iter().cloned().collect(), texts)
+}
+
+/// Type stored with a frame matrix that scales it takes that scale on its paragraphs' indents and
+/// spacing, and the paragraph style it links is defined at the same scale: the linked paragraph
+/// matches its style (no overrides), so applying the style with overrides cleared keeps its
+/// spacing. Type stored at scale 1 keeps the definition at scale 1 (#11046).
+#[test]
+fn paragraph_styles_are_defined_at_the_scale_of_the_type_that_links_them() {
+    let heading =
+        |catalog: &[vectorcraft_doc::TextStyleDef]| catalog.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog").attrs.clone();
+    let styled = "Styled\r";
+    let (catalog, texts) = heading_type_at_scales(&[(2.0, styled)]);
+    assert_eq!(texts.len(), 1);
+    let para = &texts[0].para;
+    assert_eq!(para.style_name.as_deref(), Some("Heading"));
+    assert_eq!((para.left_indent, para.space_before), (16.0, 6.0));
+    assert_eq!(heading(&catalog), para.style_attrs(), "the linked paragraph has no overrides");
+
+    let (catalog, texts) = heading_type_at_scales(&[(1.0, styled)]);
+    assert_eq!((texts[0].para.left_indent, texts[0].para.space_before), (8.0, 3.0));
+    assert_eq!(heading(&catalog), texts[0].para.style_attrs());
+
+    // Type at several scales: the style takes the scale most of it has; a tie goes to scale 1.
+    let (catalog, texts) = heading_type_at_scales(&[(1.0, styled), (0.5, styled), (0.5, styled)]);
+    assert_eq!(texts.len(), 3);
+    assert_eq!(heading(&catalog), texts[1].para.style_attrs());
+    assert_eq!(heading(&catalog)["left_indent"], serde_json::json!(4.0));
+    let (catalog, texts) = heading_type_at_scales(&[(0.5, styled), (1.0, styled)]);
+    assert_eq!(heading(&catalog), texts[1].para.style_attrs());
+    assert_eq!(heading(&catalog)["left_indent"], serde_json::json!(8.0));
+
+    // Blank point type makes no text object, so its scale doesn't count.
+    let (catalog, texts) = heading_type_at_scales(&[(1.0, styled), (2.0, "  \r"), (2.0, "  \r")]);
+    assert_eq!(texts.len(), 1);
+    assert_eq!(heading(&catalog), texts[0].para.style_attrs());
+}
+
+/// Threaded area type holds its story's paragraphs in its first frame: the frames after it, empty,
+/// hold no Heading paragraph, so their scale doesn't count for Heading.
+#[test]
+fn empty_threaded_frames_do_not_set_the_scale_of_the_styles_they_do_not_hold() {
+    let frame =
+        |x: f64, matrix: &str| format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 {matrix} >> >> >>", canvas_rect(x, 60.0, x + 20.0, 80.0));
+    // Twice the size, about the frame's own corner on the canvas.
+    let twice = |x: f64| {
+        let (cx, cy) = canvas(x, 80.0);
+        format!("/2 [ 2 0 0 2 {} {} ]", -cx, -cy)
+    };
+    let frames = [frame(10.0, ""), frame(40.0, &twice(40.0)), frame(70.0, &twice(70.0))];
+    // "Normal text\r" (12 characters) in Normal, then "Heading\r" (8) linked to Heading.
+    let story = "<< /0 << /0 (Normal text\\rHeading\\r) /5 << /0 [ << /0 << /0 << /0 () /5 << /0 0 >> /6 0 >> >> /1 12 >> \
+                 << /0 << /0 << /0 () /5 << /0 0 >> /6 1 >> >> /1 8 >> ] >> \
+                 /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << /1 10.0 >> >> >> /1 20 >> ] >> >> /1 << /0 [ << /0 0 >> << /0 1 >> << /0 2 >> ] >> >>";
+    let mut doc = document_of(&frames, &[story.to_string()]).replacen(
+        "/0 << /1 ",
+        r"/0 << /6 << /0 [ << /0 << /0 (Normal) /5 << /4 3 >> >> >>
+         << /0 << /0 (\376\377\000H\000e\000a\000d\000i\000n\000g) /5 << /2 8 >> /6 0 >> >> ] >> /1 ",
+        1,
+    );
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let objects = frame_object(0, 0) + &frame_object(0, 1) + &frame_object(0, 2);
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    assert_eq!(texts.len(), 3, "{:?}", r.warnings);
+    let heading_para = texts[0].para_at(1);
+    assert_eq!(heading_para.style_name.as_deref(), Some("Heading"));
+    let heading = r.document.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
+    assert_eq!(heading.attrs, heading_para.style_attrs(), "the linked paragraph has no overrides");
+}
+
 /// A run that sets no colour of its own takes its character style's (here `[Normal Character
 /// Style]`, black), not the text document's base attributes (here white, which hid the type).
 /// A style takes what it doesn't set from the style it is based on, and a run's own setting wins.

@@ -662,7 +662,17 @@ pub(super) fn build_weighing(
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }
     if let Some(texts) = texts {
-        doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc)).into();
+        // The text objects made from the text document that the document still holds, with the
+        // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
+        // paragraph style.
+        let story_of: std::collections::HashMap<u32, &Story> =
+            infos.iter().zip(&stories).filter_map(|(i, s)| Some((i.story?, s.as_deref()?))).collect();
+        let kept = made.iter().filter_map(|(story, frame, id)| {
+            let NodeKind::Text(t) = &doc.node(*id)?.kind else { return None };
+            Some((story_of.get(story)?.own_scale(*frame)?, &**t))
+        });
+        let own_scales = crate::import::ate::linked_own_scales(kept);
+        doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
     }
     Ok((doc, notes))
 }
