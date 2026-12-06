@@ -266,6 +266,14 @@ impl FontDb {
         Settled::Refused(refusal)
     }
 
+    /// Forgets which faces of the host's indexes were added, for type to ask again for any it no
+    /// longer draws: a face whose bytes arrived while an installed file had the same face added
+    /// nothing of its own, and goes when that file does ([`FontDb::load_system_fonts`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn forget_host_faces_loaded(&self) {
+        self.host().faces.retain(|_, (state, _)| *state != State::Loaded);
+    }
+
     /// Type set in `family` and `style` is drawn in `drawn` (`None` when the database has no face):
     /// when that isn't the face named, and a host's index lists the family and a file for the style,
     /// that face is asked for, once ([`FontDb::style_face`], the one place type takes its face). A

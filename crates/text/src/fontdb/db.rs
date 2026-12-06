@@ -404,6 +404,8 @@ impl FontDb {
         if !dropped.is_empty() {
             log::debug!("dropped {} font faces whose files are no longer installed", dropped.len());
             self.outlines.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _), _| !dropped.contains(id));
+            // A face of a host's index that arrived while an installed file drew it may be gone.
+            self.forget_host_faces_loaded();
         }
         // A font installed since may cover the characters no font did: they are looked for again.
         {

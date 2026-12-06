@@ -374,3 +374,27 @@ fn a_composite_font_of_a_host_family_s_name_asks_for_nothing() {
     draw(&db, "Comp Fam 0001", "Regular");
     assert!(take(&db).is_empty());
 }
+
+/// A face whose bytes arrived while an installed file drew it is asked for again once the file is
+/// removed and the fonts rescanned: the face the database drew in went with the file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_face_an_installed_file_drew_is_asked_for_again_once_the_file_goes() {
+    let dir = std::env::temp_dir().join(format!("vc-host-fonts-{}-installed", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let (index, regular, _) = two_styles("Disk Fam 0001");
+    db.set_host_indexes(vec![("page".into(), index)]).unwrap();
+    draw(&db, "Disk Fam 0001", "Regular");
+    let req = take(&db).remove(0);
+    let path = dir.join("Regular.ttf");
+    std::fs::write(&path, &regular).unwrap();
+    db.load_system_fonts();
+    assert!(draw(&db, "Disk Fam 0001", "Regular").is_some_and(|f| f.family == "Disk Fam 0001"), "the installed file draws it");
+    assert_eq!(db.settle(&req, Ok(regular)), Settled::Added(0), "nothing of its own");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    db.load_system_fonts();
+    draw(&db, "Disk Fam 0001", "Regular");
+    assert_eq!(take(&db).len(), 1, "asked for again");
+}
