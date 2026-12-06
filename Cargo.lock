@@ -1676,7 +1676,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=bccf5694d9164ba1044ff5
 [[package]]
 name = "craft-geom"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=c7008e7c756da46299cfc27e5bc9910425405f97#c7008e7c756da46299cfc27e5bc9910425405f97"
+source = "git+https://github.com/storytold/craft-libs?rev=bccf5694d9164ba1044ff5f12438bc65e8398f14#bccf5694d9164ba1044ff5f12438bc65e8398f14"
 dependencies = [
  "kurbo 0.13.1",
  "serde",
@@ -2150,7 +2150,7 @@ dependencies = [
 [[package]]
 name = "craft-testkit"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=c7008e7c756da46299cfc27e5bc9910425405f97#c7008e7c756da46299cfc27e5bc9910425405f97"
+source = "git+https://github.com/storytold/craft-libs?rev=bccf5694d9164ba1044ff5f12438bc65e8398f14#bccf5694d9164ba1044ff5f12438bc65e8398f14"
 dependencies = [
  "craft-geom",
  "kurbo 0.13.1",
