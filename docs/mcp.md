@@ -7646,10 +7646,14 @@ mode applies to its solid, and for a later geometry effect that reshapes paths b
 painted below 100% opacity or in a blending mode other than Normal draws its own image in that opacity and blending
 mode. An object or group whose solids are all opaque in Normal blending draws one image with its shadows. When any
 solid is see-through or blended, each solid draws an image of its own, in the order of the fills and strokes, lit and
-shadowed as in the one image, and with `shadow` on the shadow plane draws first, in an image for each run of solids in
-the same opacity and blending mode. An effect on one fill or stroke with `shadow` on always draws the shadow plane in
-images of its own, behind every fill and stroke of the object unless the background is white. A solid at 0% opacity draws nothing, casts no shadow,
-and is left out of the image's mesh budget, size and choice between one image and several. The images share the
+shadowed as in the one image, and with `shadow` and `shade` on, a light above 0% intensity, and the bounds of the
+solids' shadows (widened by the shadow's blur plus 5% of the solids' largest size, VectorCraft's own value) falling on the plane, the shadow plane draws first, in an image for each run of solids in the same
+opacity and blending mode. With `shade` off, every light at 0% intensity, or those bounds missing the plane, no shadow
+plane is drawn. A plane image counts toward the 16-image limit even when no shadow shows in it. An effect on one
+fill or stroke under the same conditions draws the shadow plane in images of its own, behind every fill and stroke of
+the object unless the background is white. A solid at 0% opacity draws nothing, casts no shadow, and is left out of
+the image's mesh budget and choice between one image and several. Its mesh points do not set the image's extent, but
+its shape still counts in the shared bounds the effect's projection uses, so it can change the image's size. The images share the
 16,777,216-pixel limit and the renderer's work limit, past 16 images (VectorCraft's own value) the shaded faces are
 drawn, and with `background: "white"` one white rectangle goes behind them all. On one fill or stroke, the rectangle
 stays at that paint's position, followed by the plane images and solids' images. Extrude & Bevel and Inflate check the
