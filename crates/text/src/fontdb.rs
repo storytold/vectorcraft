@@ -46,12 +46,13 @@ use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
 pub use composite::{CompositeCoverage, LentCompositeFonts};
 use craft::font_catalog::Catalog;
+pub use db::FontWatch;
 pub use dirs::{
     PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
     set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
 };
 #[cfg(test)]
-pub(crate) use dirs::{sfnt_of, uses_font_service};
+pub(crate) use dirs::{REGISTERED_IN_TESTS, sfnt_of, uses_font_service};
 use face::Instances;
 pub(crate) use face::PathAlignHeights;
 pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};
@@ -103,6 +104,9 @@ pub struct FontDb {
     /// never depends on what ran before them. It also holds the bundled faces, added when the
     /// database is made and read from the binary in place.
     catalog: Arc<Catalog>,
+    /// The registry's fonts as the catalog's last scan saw them, when the catalog does not compare
+    /// them itself ([`FontDb::installed_fonts_changed`]).
+    registered: Option<Arc<dirs::RegisteredFonts>>,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
     pub(super) file_faces: RwLock<FileFaces>,

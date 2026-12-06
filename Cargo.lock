@@ -9304,6 +9304,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-geom 0.25.1",
  "vello_cpu",
+ "windows-registry",
  "write-fonts",
 ]
 
