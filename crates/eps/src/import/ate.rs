@@ -3207,7 +3207,7 @@ mod tests {
         let lines = |t: &TextObject| vectorcraft_text::layout(db, t).lines.len();
         let one_frame = |ys: &[f64]| {
             let mut s = story(text, ys, &Para::default());
-            s.frames = vec![FrameKind::Area(vec![], AreaFrame::default())];
+            s.frames = vec![FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX)];
             s
         };
         let s = one_frame(&[0.0, 15.6, 31.2]);
