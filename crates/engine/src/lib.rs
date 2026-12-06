@@ -36,7 +36,7 @@ pub use cmd::create::constrain_click;
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
 pub use cmd::flare::flare_settings;
 pub use cmd::gradient::{GradientEditPaints, StopOwner};
-pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject};
+pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
 pub use cmd::params::{check_keys, check_params};
 pub use cmd::pathops::{HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, auto_simplify_level, can_outline_stroke};
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects};
@@ -108,6 +108,8 @@ pub struct Session {
     /// ([`Session::painting_tool`]); None for a stop of the selection's paint. A pick armed for
     /// such a stop samples only into a stop selected on that gradient, and otherwise ends.
     pub(crate) stop_pick: Option<cmd::gradient::StopOwner>,
+    /// The point and document revision the Eyedropper was armed for.
+    freeform_point_pick: Option<tooling::FreeformPointPick>,
     /// Pointer and key input that came while the tool computed an edit on another thread, each with
     /// its number and view, made in order once the edit is applied.
     held_input: std::collections::VecDeque<(u64, tooling::HeldInput, ViewInfo)>,

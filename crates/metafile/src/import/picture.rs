@@ -1088,7 +1088,11 @@ fn retracked(t: &TextObject, laid: &vectorcraft_text::TextLayout, dx: &[f64]) ->
 
 /// Read an EMF or WMF file.
 pub(crate) fn import(bytes: &[u8]) -> Result<Imported, String> {
-    let kind = crate::sniff(bytes).ok_or("not an EMF or WMF file")?;
+    let wire_kind = craft_metafile::sniff(bytes).ok_or("not an EMF or WMF file")?;
+    let kind = match wire_kind {
+        craft_metafile::Kind::Emf => Kind::Emf,
+        craft_metafile::Kind::Wmf => Kind::Wmf,
+    };
     let pic = craft_metafile::parse(bytes).map_err(|e| match e {
         craft_metafile::Error::NotMetafile | craft_metafile::Error::NotPict => "not an EMF or WMF file".to_string(),
         craft_metafile::Error::BadHeader => format!("the {} header is damaged", kind.id().to_uppercase()),
@@ -1096,10 +1100,6 @@ pub(crate) fn import(bytes: &[u8]) -> Result<Imported, String> {
     })?;
     let k = unit(bytes);
     let mut m = Mapper::new(f64::from(pic.width), f64::from(pic.height), k);
-    let wire_kind = match kind {
-        Kind::Emf => craft_metafile::Kind::Emf,
-        Kind::Wmf => craft_metafile::Kind::Wmf,
-    };
     if craft_metafile::ends_early(bytes, wire_kind) {
         m.warn(ENDS_EARLY);
     }

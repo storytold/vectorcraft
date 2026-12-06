@@ -28,6 +28,7 @@ use vello_cpu::{Pixmap, RenderContext};
 
 use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
+use crate::renderer::FramePixels;
 use crate::{Frame, RenderOptions, Rendered, Renderer};
 
 /// Largest super-tile raster side (pixels).
@@ -170,15 +171,21 @@ pub(crate) fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
 
 /// Rasterize `region` (pattern space) of the infinite tiling into a `w`×`h` pixmap, colours as
 /// `ink` paints them.
-fn rasterize(
+fn rasterize(r: &mut Renderer, doc: &Document, def: &PatternDef, region: Rect, size: (u16, u16), ink: Ink, images: (bool, bool)) -> (Pixmap, bool) {
+    rasterize_as(r, doc, def, (region, size), ink, images, |r, ctx| r.finish(ctx, r.raster))
+}
+
+/// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
+/// `finish`.
+fn rasterize_as<T>(
     r: &mut Renderer,
     doc: &Document,
     def: &PatternDef,
-    region: Rect,
-    size: (u16, u16),
+    (region, size): (Rect, (u16, u16)),
     ink: Ink,
     (mark_undecoded_images, smooth_images): (bool, bool),
-) -> (Pixmap, bool) {
+    finish: impl FnOnce(&mut Renderer, &mut RenderContext) -> T,
+) -> (T, bool) {
     let (w, h) = (size.0.max(1), size.1.max(1));
     let mut ctx = crate::single_threaded_context(w, h);
     let view = Affine::scale_non_uniform(w as f64 / region.width().max(1e-9), h as f64 / region.height().max(1e-9))
@@ -194,6 +201,7 @@ fn rasterize(
     // A tile drawn for a proof that preserves the colors' numbers shows its images through that
     // proof too.
     let plates = crate::proof::ink_plate_lut(ink, doc);
+    let hidden_inputs = Frame::hidden_inputs(&opts);
     for o in def.offsets_covering(region) {
         let v = view * def.instance_xf(o);
         let frame = Frame {
@@ -205,6 +213,7 @@ fn rasterize(
             visible: v.inverse().transform_rect_bbox(px_rect),
             px: 1.0 / v.determinant().abs().sqrt().max(1e-12),
             opts: &opts,
+            hidden_inputs,
             ink,
             output: v,
             plates: plates.as_deref(),
@@ -213,7 +222,7 @@ fn rasterize(
             r.draw_arc(&mut ctx, &frame, a);
         }
     }
-    (r.finish(&mut ctx, r.raster), r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out)
+    (finish(r, &mut ctx), r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out)
 }
 
 /// Run `f` with the shared off-screen renderer (None when nested too deep: a pattern whose art
@@ -334,13 +343,23 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
 
 /// A swatch thumbnail of pattern `name`: the tiling around the tile, fitted into `size`².
 pub fn render_pattern_swatch(doc: &Document, name: &str, size: u32) -> Option<Rendered> {
+    pattern_swatch(doc, name, size)
+}
+
+/// [`render_pattern_swatch`] with the pixels in words of four bytes, as
+/// [`Renderer::render_words`] returns them.
+pub fn render_pattern_swatch_words(doc: &Document, name: &str, size: u32) -> Option<Rendered<Vec<u32>>> {
+    pattern_swatch(doc, name, size)
+}
+
+fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Option<Rendered<P>> {
     let def = doc.pattern(name)?;
     let (w, h) = (def.width(), def.height());
     let side = w.max(h);
     let region = Rect::from_center_size((w / 2.0, h / 2.0), (side, side));
     let px = size.clamp(1, 1024) as u16;
-    let (pm, _) = with_tile_renderer(|r| rasterize(r, doc, def, region, (px, px), Ink::Display, (false, true)))?;
-    Some(Rendered { width: px as u32, height: px as u32, pixels: crate::group::into_bytes(pm) })
+    let (pixels, _) = with_tile_renderer(|r| rasterize_as(r, doc, def, (region, (px, px)), Ink::Display, (false, true), P::finish))?;
+    Some(Rendered { width: px as u32, height: px as u32, pixels })
 }
 
 impl Renderer {

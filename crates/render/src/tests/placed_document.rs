@@ -575,6 +575,128 @@ fn on_screen_a_placed_document_shows_a_placeholder_then_its_bitmap() {
     }
 }
 
+/// A group with a whole-object effect drawn while its placed document showed a placeholder
+/// filters its content again with the bitmap after a pan by whole pixels.
+#[test]
+fn a_ready_placed_bitmap_filters_the_whole_object_raster_again_after_a_pan() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    let key = "whole-object-preview-1";
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"blue whole-object preview".to_vec()));
+    let white = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((280.0, 170.0)) * Affine::scale(0.5));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(placed)]);
+    group.appearance.effects =
+        vec![vectorcraft_doc::Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 1, "quality": "draft"}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-290.0, -175.0));
+    let gate = shut_gate();
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let image = &r.pixel_fx.values().next().unwrap().image;
+    assert!(
+        image.width() > 1280 && image.height() > 800 && f64::from(image.width()) < 200.0 * 64.0,
+        "the group keeps a lower-resolution whole-object effect raster"
+    );
+    let placeholder = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    drop(gate);
+    settle();
+    let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(fresh != placeholder, "the ready placed bitmap changes the effect's pixels");
+    let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(pixels == fresh, "a ready placed bitmap filters the content again after a whole-pixel pan");
+}
+
+/// A group with a whole-object effect that holds a placed document's placeholder filters its
+/// content again when Overprint Preview turns on and the view pans by whole pixels before the
+/// bitmap is ready.
+#[test]
+fn overprint_preview_filters_the_whole_object_raster_again_after_a_pan() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    let key = "whole-object-overprint-preview-1";
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"blue whole-object overprint preview".to_vec()));
+    let white = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((280.0, 170.0)) * Affine::scale(0.5));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(placed)]);
+    group.appearance.effects =
+        vec![vectorcraft_doc::Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 1, "quality": "draft"}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-290.0, -175.0));
+    let gate = shut_gate();
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let placeholder = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    let opts = RenderOptions { overprint_preview: true, ..opts };
+    let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(fresh != placeholder, "Overprint Preview draws the placed art before its bitmap is ready");
+    let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(pixels == fresh, "Overprint Preview filters the content again after a whole-pixel pan");
+    drop(gate);
+    settle();
+}
+
+/// A group with a whole-object effect that holds only an ordinary image keeps its raster after a
+/// placed document's bitmap in another document is ready and the view pans by whole pixels.
+#[test]
+fn an_ordinary_image_keeps_its_whole_object_raster_when_a_placed_bitmap_elsewhere_is_ready() {
+    let _serial = serial();
+    let elsewhere = doc("ordinary-image-unrelated-preview-1");
+    let mut d = Document::new(100.0, 100.0);
+    let raw = [0u8, 0, 255, 255].repeat(40 * 20);
+    let blue = craft_image_codecs::Image::from_raw(40, 20, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let png = craft_image_codecs::encode(&blue, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let key = "whole-object-ordinary-image-1";
+    d.images.insert(key.into(), ImageBlob::new("image/png", png.to_vec()));
+    let image = vectorcraft_doc::ImageObject {
+        key: key.into(),
+        width: 40,
+        height: 20,
+        xf: Affine::translate((10.0, 10.0)) * Affine::scale(2.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(image)]);
+    group.appearance.effects =
+        vec![vectorcraft_doc::Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 1, "quality": "draft"}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, ..Default::default() };
+    let gate = shut_gate();
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    let kept = r.pixel_fx.values().next().unwrap().image.clone();
+    let _ = r.render(&d, 100, 100, Affine::translate((8.0, 0.0)), &opts);
+    assert!(Arc::ptr_eq(&kept, &r.pixel_fx.values().next().unwrap().image), "a whole-pixel pan keeps the ordinary image's effect raster");
+    let generation = placed_document::generation();
+    render(&elsewhere, true);
+    assert!(placed_document::pending_for("ordinary-image-unrelated-preview-1"), "the unrelated placed bitmap waits for the gate");
+    drop(gate);
+    settle();
+    assert!(placed_document::generation() > generation, "the unrelated placed bitmap becomes ready");
+    let _ = r.render(&d, 100, 100, Affine::translate((16.0, 0.0)), &opts);
+    assert!(
+        Arc::ptr_eq(&kept, &r.pixel_fx.values().next().unwrap().image),
+        "an unrelated ready placed bitmap preserves the ordinary image's effect raster after a whole-pixel pan"
+    );
+}
+
 #[test]
 fn a_bitmap_that_panics_while_made_on_the_drawing_thread_stops_being_pending() {
     let _serial = serial();

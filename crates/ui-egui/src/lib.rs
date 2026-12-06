@@ -56,6 +56,7 @@ pub mod icon_data;
 pub mod icons;
 pub mod io;
 pub mod keymap;
+pub mod language_packs;
 pub mod layout_migration;
 pub mod menus;
 pub mod opening;
@@ -249,8 +250,8 @@ pub struct VectorcraftApp {
     pub(crate) original_editor: original_editor::Draft,
     /// The screen colour picker: the pick in progress and where its colour goes.
     pub(crate) screen_pick: craft::color_ui::ui::ScreenPick,
-    /// The font catalog's watch for fonts installed or removed while the app runs.
-    pub(crate) font_watch: Option<craft::font_catalog::Watch>,
+    /// The font database's watch for fonts installed or removed while the app runs.
+    pub(crate) font_watch: Option<vectorcraft_text::FontWatch>,
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -270,6 +271,9 @@ pub struct VectorcraftApp {
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
     pub retype_runs: retype_runs::RetypeRuns,
+    /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) language_packs: language_packs::Runtime,
     /// Data Recovery's timer and startup question ([`recovery`]).
     pub recovery: recovery::Timer,
     /// The Close, Close All or Quit in progress, which asks about each unsaved document in turn.

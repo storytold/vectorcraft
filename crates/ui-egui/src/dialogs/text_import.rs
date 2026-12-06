@@ -1,7 +1,9 @@
 //! Text Import Options: placing a text file asks how to read it (platform and character set) and
 //! what to clean up (line breaks inside paragraphs, blank lines between them, runs of spaces). OK
 //! places it as area type (`file.place` with `text`) and remembers the options: the next text file
-//! starts from them, and is placed with them when Show Import Options is off.
+//! starts from them, and is placed with them when Show Import Options is off. Opening a text file
+//! (File › Open, Open Recent, a drop) asks the same: OK opens it as a new document of its text
+//! (`document.open` with `text`) and remembers the options.
 //!
 //! Fields: `platform` (`windows` | `mac`), `characterSet` (one of [`CHARACTER_SETS`]),
 //! `removeLineReturns`, `removeParagraphReturns`, `replaceSpaces` (on or off) and `spaces` (how
@@ -45,7 +47,11 @@ const SPACES: std::ops::RangeInclusive<i64> = 2..=100;
 
 /// Is the file `p` names (`path` or `name`) a text file?
 pub fn is_text(p: &Value) -> bool {
-    let name = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).unwrap_or_default();
+    is_text_name(p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).unwrap_or_default())
+}
+
+/// Is the file named `name` a text file, by its extension?
+fn is_text_name(name: &str) -> bool {
     vectorcraft_engine::cmd::fileio::TEXT_EXTS.contains(&vectorcraft_engine::cmd::fileio::extension(name).as_str())
 }
 
@@ -104,6 +110,60 @@ pub fn open(app: &mut VectorcraftApp, params: &Value) -> Value {
         confirm(app, &params, result)
     });
     json!({ "dialog": KIND })
+}
+
+/// A text file File › Open asks about: its name, bytes, path and `document.open` params.
+#[derive(Clone, Debug)]
+pub struct TextOpen {
+    name: String,
+    bytes: Vec<u8>,
+    path: Option<String>,
+    params: Value,
+}
+
+/// File › Open of the file `name` holding `bytes` (read from `path`) with `document.open`'s params
+/// `p` asks how to read it first (true) when it is a text file that opens as text (not a PDF or
+/// Affinity file named `.txt`) and `p` gives no `text` options and names no importer: OK opens it as a new document with the options and remembers them for the
+/// next text file, and an error keeps the dialog open. The dialog starts from the options
+/// confirmed last. While any dialog is open, the file waits its turn ([`open_next`]).
+pub fn offer_open(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> bool {
+    if !is_text_name(name)
+        || !vectorcraft_engine::cmd::place::opens_as_text(name, bytes)
+        || p.get("text").is_some()
+        || p.get("importer").is_some_and(|v| !v.is_null())
+        || app.ui_ctx.is_none()
+    {
+        return false;
+    }
+    let file = TextOpen { name: name.to_string(), bytes: bytes.to_vec(), path, params: p.clone() };
+    if app.any_dialog_open() || !app.ui.text_opens.is_empty() {
+        app.ui.text_opens.push(file);
+        return true;
+    }
+    ask_open(app, file)
+}
+
+/// Asks about the next text file File › Open waits to open, once no dialog is open.
+pub(crate) fn open_next(app: &mut VectorcraftApp) {
+    if app.ui.text_opens.is_empty() || app.any_dialog_open() {
+        return;
+    }
+    let file = app.ui.text_opens.remove(0);
+    ask_open(app, file);
+}
+
+/// Text Import Options for the text file `file` File › Open opens.
+fn ask_open(app: &mut VectorcraftApp, file: TextOpen) -> bool {
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    let dialog = HostedParamDialog::new(&ctx, KIND, starting_fields(app), build).held_ok();
+    open_held(app, dialog, move |app, result| {
+        let mut p = file.params.clone();
+        p["text"] = options(&result.fields);
+        crate::io::open_document(app, &file.name, &file.bytes, file.path.clone(), &p)?;
+        app.ui.text_import = p["text"].clone();
+        Ok(())
+    })
+    .is_some()
 }
 
 /// The `text` options a text file is placed with when Show Import Options is off: those confirmed
@@ -408,5 +468,64 @@ mod tests {
         let objects = |i: usize| app.session.documents()[i].doc.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum::<usize>();
         assert_eq!((objects(0), objects(1)), (1, 0), "placed in the document it was dropped on");
         assert_eq!(app.session.active_index(), Some(0));
+    }
+
+    /// File › Open of a text file asks for its import options, starting from the ones confirmed
+    /// last, and opens nothing until OK: OK opens a new document of its text read with them and
+    /// remembers them, and Cancel opens nothing. Text files opened together are asked about one at
+    /// a time. An RTF file opens without asking.
+    #[test]
+    fn opening_a_text_file_asks_for_the_import_options_then_opens_a_document() {
+        let mut app = host::app();
+        app.ui.text_import = json!({"characterSet": "shiftJis", "platform": "windows"});
+        let text = [b"\x93\xFA\x96\x7B\r\n".as_slice(), b"one\r\n\r\ntwo"].concat();
+        assert_eq!(crate::io::open_bytes(&mut app, "notes.txt", &text, None).unwrap(), Value::Null);
+        assert!(app.session.documents().is_empty(), "nothing opens before OK");
+        assert_eq!(host::fields(&app, KIND)["characterSet"], "shiftJis");
+        host::set(&app, KIND, "removeParagraphReturns", json!(true));
+        host::confirm(&mut app, KIND).unwrap();
+        assert!(!host::is_open(&app, KIND));
+        assert_eq!(app.session.documents().len(), 1);
+        assert_eq!(placed_text(&app).as_deref(), Some("日本\none\ntwo"), "decoded as Shift JIS, the blank line dropped");
+        assert_eq!(app.ui.text_import["removeParagraphReturns"], true, "remembered for the next file");
+        assert_eq!(app.session.doc().unwrap().title(), "notes.txt");
+
+        // Two text files opened together are asked about in turn: Cancel on the first opens
+        // nothing, and the second is asked about next.
+        crate::io::open_bytes(&mut app, "other.txt", b"three", None).unwrap();
+        crate::io::open_bytes(&mut app, "last.txt", b"four", None).unwrap();
+        assert!(host::is_open(&app, KIND));
+        host::cancel(&app, KIND);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(app.session.documents().len(), 1, "Cancel opens nothing");
+        host::confirm(&mut app, KIND).unwrap();
+        assert_eq!((app.session.documents().len(), placed_text(&app).as_deref()), (2, Some("four")));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(!host::is_open(&app, KIND), "no file is left to ask about");
+
+        let rtf = br"{\rtf1 Rich {\b words}}";
+        crate::io::open_bytes(&mut app, "rich.rtf", rtf, None).unwrap();
+        assert!(!host::is_open(&app, KIND));
+        assert_eq!((app.session.documents().len(), placed_text(&app).as_deref()), (3, Some("Rich words")));
+    }
+
+    /// A text file opened while another dialog is open waits for that dialog to close before
+    /// Text Import Options asks about it.
+    #[test]
+    fn a_text_file_opened_under_another_dialog_waits_for_it_to_close() {
+        let mut app = host::app();
+        let other = crate::dialogs::circle_options::open(&mut app);
+        let other = other["dialog"].as_str().expect("dialog kind").to_string();
+        assert!(host::is_open(&app, &other));
+        crate::io::open_bytes(&mut app, "notes.txt", b"words", None).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(!host::is_open(&app, KIND), "Text Import Options waits while another dialog is open");
+        host::cancel(&app, &other);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(host::is_open(&app, KIND), "asked once the other dialog closes");
+        host::confirm(&mut app, KIND).unwrap();
+        assert_eq!(placed_text(&app).as_deref(), Some("words"));
     }
 }

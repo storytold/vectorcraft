@@ -1507,7 +1507,7 @@ fn saved_for_older_apps_placed_documents_in_brush_art_become_their_art() {
         n
     };
     let prefix = vectorcraft_doc::placed_document::RESOURCE_PREFIX;
-    let older = vectorcraft_format::VERSION - 1;
+    let older = vectorcraft_format::PLACED_SINCE - 1;
     let old =
         vectorcraft_format::load(&decode(&s.execute("document.serialize", &json!({"format": "vectorcraft", "version": older})).unwrap())).unwrap();
     assert_eq!(placed_in_brushes(&old), 0, "{}", old.unknown[vectorcraft_brush::DOC_KEY]);
@@ -1519,6 +1519,8 @@ fn saved_for_older_apps_placed_documents_in_brush_art_become_their_art() {
     let current = vectorcraft_format::load(&decode(&s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap())).unwrap();
     assert_eq!(placed_in_brushes(&current), 2, "the current version keeps them placed");
     assert!(current.symbols.iter().all(|s| !s.name.starts_with(prefix)));
+    let v4 = vectorcraft_format::load(&decode(&s.execute("document.serialize", &json!({"format": "vectorcraft", "version": 4})).unwrap())).unwrap();
+    assert_eq!(placed_in_brushes(&v4), 2, "version 4 keeps them placed too");
     // With a precision, the preview shows the brushes' art as the file holds it, rounded.
     let file = decode(&s.execute("file.saveCopy", &json!({"version": older, "precision": 0, "preview": true})).unwrap());
     let saved = vectorcraft_format::load(&file).unwrap();

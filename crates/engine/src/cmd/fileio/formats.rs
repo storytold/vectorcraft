@@ -575,19 +575,38 @@ pub const FORMATS: &[Format] = &[
     // `.cmx` exchange files with 32-bit coordinates, read and written by `craft-cdr`: a page for
     // each chosen artboard, with the art's fills and strokes in their colors.
     Format { id: "cmx", label: "CMX", extensions: &["cmx"], mime: "image/x-cmx", read: true, write: true, raster: false, options: cmx::OPTIONS },
-    // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images.
-    reader("pict", "PICT", &["pct", "pic", "pict"], "image/x-pict", false),
+    // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images,
+    // and written by `vectorcraft_metafile::export` as version 2 pictures (`.pct`).
+    Format {
+        id: "pict",
+        label: "PICT",
+        extensions: &["pct", "pic", "pict"],
+        mime: "image/x-pict",
+        read: true,
+        write: true,
+        raster: false,
+        options: metafile::OPTIONS,
+    },
     // Binary Computer Graphics Metafiles, read by `vectorcraft_metafile::import_cgm` into paths,
-    // type and images. Behind the `cgm` feature until craft-libs#5410 merges.
-    #[cfg(feature = "cgm")]
+    // type and images.
     reader("cgm", "CGM", &["cgm"], "image/cgm", false),
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
     // DWG drawings, converted to DXF by craft-dwg (`vectorcraft_cad::dwg`) and read by the DXF
     // reader with the DXF import options; `.dws` drawing standards files are DWG drawings too.
-    // Exports don't write them.
-    reader("dwg", "DWG", &["dwg", "dws"], "image/vnd.dwg", false),
+    // Exports write the DXF writer's drawing, converted by craft-dwg, as versions 2000 to 2018,
+    // to `.dwg` only: exporting to `dws` answers with the read-only hint.
+    Format {
+        id: "dwg",
+        label: "DWG",
+        extensions: &["dwg", "dws"],
+        mime: "image/vnd.dwg",
+        read: true,
+        write: true,
+        raster: false,
+        options: dxf::DWG_OPTIONS,
+    },
     // `.dwt` drawing templates, DWG drawings read as `dwg` is; a template opens as a new untitled
     // document. Exports don't write them.
     reader("dwt", "DWG Template", &["dwt"], "image/vnd.dwg", false),
@@ -644,7 +663,6 @@ pub const OPEN_EXTS: &[&str] = &[
     "pct",
     "pic",
     "pict",
-    #[cfg(feature = "cgm")]
     "cgm",
     "plt",
     "hpgl",
@@ -671,12 +689,11 @@ pub const OPEN_EXTS: &[&str] = &[
 /// names of PNG, BMP and JPEG files (File › Open and Place still read them all). On Linux the desktop
 /// entry's EPS and JPEG types (shared-mime-info's) also cover `.epsf` and `.jpe`, so file managers
 /// offer VectorCraft for them.
-/// The packaging declares no type for HP-GL plot files, PICT pictures, layered raster `.pcraft`
-/// documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either. CGM files are added here
-/// when the `cgm` feature is turned on (craft-libs#5410).
+/// The packaging declares no type for HP-GL plot files, PICT pictures, CGM files, layered raster
+/// `.pcraft` documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either.
 pub const UNASSOCIATED_EXTS: &[&str] = &[
     "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "jpe", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx", "jp2", "j2k", "j2c",
-    "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "pcraft", "dwg", "dws", "dwt",
+    "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "cgm", "pcraft", "dwg", "dws", "dwt",
 ];
 
 /// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
@@ -704,8 +721,17 @@ pub const DOCX_EXTS: &[&str] = &["docx"];
 /// Word 97-2003 documents: File → Place sets them as area type with their formatting.
 pub const DOC_EXTS: &[&str] = &["doc"];
 
-/// The Place dialog's Word filter: Word documents and Word 97-2003 documents.
+/// The Open and Place dialogs' Word filter: Word documents and Word 97-2003 documents.
 const WORD_EXTS: &[&str] = &["docx", "doc"];
+
+/// Text, RTF and Word files: File › Open makes a new document of their text, set as File › Place
+/// sets it ([`TEXT_EXTS`], [`RTF_EXTS`], [`DOCX_EXTS`] and [`DOC_EXTS`]).
+pub const TEXT_DOCUMENT_EXTS: &[&str] = &["txt", "rtf", "docx", "doc"];
+
+/// The Open and Place dialogs' filters of text, RTF and Word files, after the document formats.
+fn text_document_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    [("Text", TEXT_EXTS), ("RTF", RTF_EXTS), ("Word", WORD_EXTS)].into_iter()
+}
 
 /// Every extension File → Place reads: [`OPEN_EXTS`], [`TEXT_EXTS`], [`RTF_EXTS`],
 /// [`DOCX_EXTS`] and [`DOC_EXTS`].
@@ -754,7 +780,6 @@ pub const PLACE_EXTS: &[&str] = &[
     "pct",
     "pic",
     "pict",
-    #[cfg(feature = "cgm")]
     "cgm",
     "plt",
     "hpgl",
@@ -905,15 +930,20 @@ pub fn opens_as_other(ext: &str) -> bool {
 /// File › Open's extensions and filters for the installed importer plug-ins.
 type ImporterPart = (&'static [&'static str], Vec<(&'static str, &'static [&'static str])>);
 
-/// File › Open's part for the installed importer plug-ins: the extensions of "All readable files"
-/// ([`OPEN_EXTS`], then the importers' extensions in plug-in id order) and one filter per importer
+/// File › Open's part for the installed importer plug-ins ([`importer_open_part`]): the
+/// extensions [`open_extensions`] gives, those of "All readable files", and the importers' filters.
+type ImporterOpenPart = (&'static [&'static str], &'static [&'static str], Vec<(&'static str, &'static [&'static str])>);
+
+/// File › Open's part for the installed importer plug-ins: the extensions of the documents it reads
+/// ([`OPEN_EXTS`], then the importers' extensions in plug-in id order), those of "All readable
+/// files" (the same, with [`TEXT_DOCUMENT_EXTS`] after [`OPEN_EXTS`]), and one filter per importer
 /// that has extensions left, under its name. An importer's extensions leave out those a built-in
-/// format reads, which File › Open reads with that format, and those File › Open opens as something
-/// else ([`opens_as_other`]). Made once for each set of installed plug-ins, so it lives as long as
-/// the dialogs that hold it.
-fn importer_open_part() -> ImporterPart {
+/// format reads, which File › Open reads with that format, those of text, RTF and Word files, which
+/// File › Open reads as text, and those File › Open opens as something else ([`opens_as_other`]).
+/// Made once for each set of installed plug-ins, so it lives as long as the dialogs that hold it.
+fn importer_open_part() -> ImporterOpenPart {
     use vectorcraft_plugins::registry;
-    static MADE: std::sync::Mutex<Option<(u64, ImporterPart)>> = std::sync::Mutex::new(None);
+    static MADE: std::sync::Mutex<Option<(u64, ImporterOpenPart)>> = std::sync::Mutex::new(None);
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let revision = registry::revision();
     if let Some((r, part)) = made.as_ref()
@@ -924,7 +954,8 @@ fn importer_open_part() -> ImporterPart {
     let mut exts: Vec<&'static str> = open_exts().to_vec();
     let mut filters = Vec::new();
     for f in importer_formats() {
-        let own: Vec<&'static str> = f.extensions.iter().copied().filter(|e| readable_format(e).is_none() && !opens_as_other(e)).collect();
+        let own: Vec<&'static str> =
+            f.extensions.iter().copied().filter(|e| readable_format(e).is_none() && !TEXT_DOCUMENT_EXTS.contains(e) && !opens_as_other(e)).collect();
         if own.is_empty() {
             continue;
         }
@@ -936,27 +967,31 @@ fn importer_open_part() -> ImporterPart {
         let own: &'static [&'static str] = if own.len() == f.extensions.len() { f.extensions } else { Box::leak(own.into_boxed_slice()) };
         filters.push((f.label, own));
     }
+    let all: Vec<&'static str> = open_exts().iter().chain(TEXT_DOCUMENT_EXTS).chain(&exts[open_exts().len()..]).copied().collect();
     let exts: &'static [&'static str] = if exts.len() == open_exts().len() { open_exts() } else { Box::leak(exts.into_boxed_slice()) };
-    let part = (exts, filters);
+    let part = (exts, &*Box::leak(all.into_boxed_slice()), filters);
     *made = Some((revision, part.clone()));
     part
 }
 
 /// Every extension File › Open reads as a document: [`OPEN_EXTS`], then the extensions the
 /// installed importer plug-ins list that no built-in format reads and that File › Open doesn't open
-/// as something else ([`opens_as_other`]), in plug-in id order.
+/// as something else ([`opens_as_other`]), in plug-in id order. Text, RTF and Word files
+/// ([`TEXT_DOCUMENT_EXTS`]), which File › Open makes a document of, are not among them.
 pub fn open_extensions() -> &'static [&'static str] {
     importer_open_part().0
 }
 
-/// File › Open's filters: "All readable files" first, then one per readable format, then one per
-/// importer plug-in (under its name, with the extensions [`open_extensions`] takes from it), then
-/// swatch and graphic style libraries (which open in their library panels), Libraries panel
-/// libraries, flattener, PDF, print, perspective grid and export presets and composite fonts
-/// (imported), shortcut sets, scripts (checked without running them) and plug-ins (installed).
+/// File › Open's filters: "All readable files" first ([`open_extensions`] with
+/// [`TEXT_DOCUMENT_EXTS`]), then one per readable format, then text, RTF and Word (`.docx` and
+/// `.doc`), then one per importer plug-in (under its name, with the extensions [`open_extensions`]
+/// takes from it), then swatch and graphic style libraries (which open in their library panels),
+/// Libraries panel libraries, flattener, PDF, print, perspective grid and export presets and
+/// composite fonts (imported), shortcut sets, scripts (checked without running them) and plug-ins
+/// (installed).
 pub fn open_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    let (all, importers) = importer_open_part();
-    std::iter::once(("All readable files", all)).chain(format_filters()).chain(importers).chain(other_open_filters())
+    let (_, all, importers) = importer_open_part();
+    std::iter::once(("All readable files", all)).chain(format_filters()).chain(text_document_filters()).chain(importers).chain(other_open_filters())
 }
 
 /// [`open_filters`] without the importer plug-ins: "All readable files" lists [`OPEN_EXTS`]. For
@@ -1001,9 +1036,7 @@ pub fn library_open_filters(
 pub fn place_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     std::iter::once(("All placeable files", place_exts()))
         .chain(format_filters().filter(|(_, exts)| exts.iter().all(|ext| PLACE_EXTS.contains(ext))))
-        .chain(std::iter::once(("Text", TEXT_EXTS)))
-        .chain(std::iter::once(("RTF", RTF_EXTS)))
-        .chain(std::iter::once(("Word", WORD_EXTS)))
+        .chain(text_document_filters())
 }
 
 /// File › Place's part for the installed importer plug-ins whose manifests set `place`: the
@@ -1180,6 +1213,12 @@ pub fn format_for_name(name: &str) -> Option<&'static Format> {
 pub fn writable_format(format_param: Option<&str>, path: Option<&str>) -> std::result::Result<&'static Format, String> {
     // Formats that can't be written say what to use instead.
     let unknown = |what: String, key: &str| unsupported(key).map_or(what, |u| u.hint.to_string());
+    // A read-only kind of file read under a written format's id (`.dws` is read as `dwg`), named by
+    // the format or by the path the file would be written to.
+    let path_ext = path.map(extension).filter(|e| !e.is_empty());
+    if let Some(hint) = format_param.into_iter().chain(path_ext.as_deref()).find_map(super::dxf::read_only_hint) {
+        return Err(hint.to_string());
+    }
     let f = match (format_param, path.map(extension).filter(|e| !e.is_empty())) {
         (Some(f), _) => format(f).ok_or_else(|| unknown(format!("unknown format `{f}` (see document.formats)"), f))?,
         (None, Some(e)) => format(&e).ok_or_else(|| unknown(format!("unknown extension `.{e}`: pass `format` (see document.formats)"), &e))?,
