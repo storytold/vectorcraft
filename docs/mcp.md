@@ -1621,7 +1621,7 @@ Export As PDF continues in the Save PDF dialog with Use Artboards on or off; wit
 Artboards section and the page is the bounds of the visible art. `document.exportSelection` run in the app with no
 params or `{}` (a shortcut, or an automation call) opens the save panel, and the picked format's options dialog
 follows as after Export As: Save PDF without its Artboards section, SVG Options without its artboards, the raster
-options, EPS Options, DXF Options without Export Selected Art Only, Text Export Options with Selection Only on, or an
+options, EPS Options, DXF Options and DWG Options without Export Selected Art Only, Text Export Options with Selection Only on, or an
 exporter plug-in's parameters. Other formats are written at once. OK writes the selection alone, cropped to it, as
 `document.exportSelection` writes it, with the chosen options. While a dialog is open the call returns `null`, and
 OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text Export Options: `{path}`). Any
