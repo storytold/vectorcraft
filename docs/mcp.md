@@ -13965,7 +13965,7 @@ past the machine's is refused. `tool` is one of `blade`, `ratchet`, `autoblade`,
 only in the Silhouette ones: given in another language, or for a
 machine that takes its speed or force from its panel, each is refused, and a step outside the machine's range (1 to
 255 without a machine) is refused too. Left out, `toolSpeed` and `toolForce` are set on the machine's panel; a
-Silhouette job without `bladeOffset` writes a blade offset of 0.9 mm.
+Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm.
 
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the media's origin to the first path and from the end of each path to the start of the next, both in
