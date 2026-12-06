@@ -33,9 +33,9 @@
 //! The document has a version of its own (`document.version`, [`vectorcraft_doc::FORMAT_VERSION`]),
 //! which readers do not check. A version 2 document's Twist effects turn clockwise for a positive
 //! angle. A version 1 document's Twist angles are negated when it opens, unless the file is of
-//! [`VERSION`] and its `generator` is VectorCraft 0.21.0 or later, which turned them clockwise
-//! already; [`save_with`] writes a version 1 document with them negated back for an older file
-//! version ([`vectorcraft_doc::twist`]).
+//! [`PLACED_SINCE`] or later and its `generator` is VectorCraft 0.21.0 or later, which turned them
+//! clockwise already; [`save_with`] writes a version 1 document with them negated back for a file
+//! version older than [`PLACED_SINCE`] ([`vectorcraft_doc::twist`]).
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -64,10 +64,15 @@ use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
 pub use craft_vectorcraft_format::{
-    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INLINE_MAX, LEGACY_EXTENSION, MIN_VERSION, PREVIEW_MAX, VERSION, is_compressed, json_part,
-    sniff,
+    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION, PREVIEW_MAX, VERSION,
+    is_compressed, json_part, sniff,
 };
 use stream::Out;
+
+/// The first version whose files keep placed documents, Color Halftone's Max Radius in pixels and
+/// Twist angles as they are. A save for an older version writes placed documents as the art they
+/// show, the radius in points and Twist angles negated back, as apps of those versions read them.
+pub const PLACED_SINCE: u32 = 4;
 
 /// Most bytes the JSON of a compressed file may unpack to (a guard against decompression bombs,
 /// as are [`MAX_BLOB`] and [`MAX_BLOBS`]). A compressed save refuses a document past any of them,
@@ -252,7 +257,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     // resources. Otherwise resources only exporting adds are never saved. The images and placed
     // documents in the stored brushes' art count as those in the layers do.
     let linked = with_brush_art(&mut d, |d| {
-        if version < VERSION {
+        if version < PLACED_SINCE {
             placed_as_groups(d);
         } else {
             d.drop_placed_resources();
@@ -268,15 +273,15 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if version < 3 {
         d.store_legacy_color_profiles();
     }
-    // Apps before this one's version take Color Halftone's Max Radius in points (#3260), and
-    // predate 0.21.0, turning Twist the other way. The radii first: their conversion runs only on
-    // a document of version 3 or later, and the Twist one then marks it version 1.
-    if version < VERSION {
+    // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
+    // 0.21.0, turning Twist the other way. The radii first: their conversion runs only on a
+    // document of version 3 or later, and the Twist one then marks it version 1.
+    if version < PLACED_SINCE {
         d.halftone_radii_to_points();
         d.store_legacy_twist_angles();
     }
     // Older apps don't know live stars: they get the outline a star draws as a plain path.
-    if version < VERSION {
+    if version < LIVE_STAR_SINCE {
         d.live_stars_to_paths();
     }
     let v1 = if version == 1 {
@@ -309,7 +314,7 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
 
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
 /// of the art it shows, with the resources that art uses, as a save for a version older than
-/// [`VERSION`] writes it. Without a placed document, the resources only exporting adds are dropped
+/// [`PLACED_SINCE`] writes it. Without a placed document, the resources only exporting adds are dropped
 /// ([`Document::drop_placed_resources`]).
 pub fn placed_as_groups(d: &mut Document) {
     with_brush_art(d, |d| {
@@ -576,7 +581,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // version): its Twist angles turned the other way. The app that wrote it is read from the JSON
     // before the data after it is taken; the walk's depth is bounded by the JSON reader's nesting
     // limit.
-    let current_file = f.version >= VERSION;
+    let current_file = f.version >= PLACED_SINCE;
     f.document.migrate_twist_angles(|| current_file && vectorcraft_doc::twist::written_clockwise(generator(file.json()).as_deref()));
     // The bytes after the JSON, read in one pass: the images' first, then the profiles'.
     let entries: Vec<[u64; 2]> = f.images.values().chain(f.profiles.values()).filter_map(|i| i.blob).collect();
@@ -1128,7 +1133,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 20);
+        // Four for each version, and two compressed for each version from 3.
+        assert_eq!(checked, 4 * (VERSION - MIN_VERSION + 1) + 2 * (VERSION - COMPRESSED_SINCE + 1));
     }
 
     /// Files are read through the crate's `Contents` with the messages VectorCraft gave before,
@@ -1148,7 +1154,10 @@ mod tests {
         let doc = v["document"].to_string();
         let file = |format: &str, version: u32| format!(r#"{{"format":"{format}","version":{version},"document":{doc}}}"#);
         assert_eq!(message(&file("svg", 4)).as_deref(), Some("not a VectorCraft file: format is `svg`"));
-        assert_eq!(message(&file("vectorcraft", 9)).as_deref(), Some("file version 9 is newer than this VectorCraft supports (4)"));
+        assert_eq!(
+            message(&file("vectorcraft", 9)).as_deref(),
+            Some(format!("file version 9 is newer than this VectorCraft supports ({VERSION})").as_str())
+        );
         // A document that does not read is reported first, as before.
         assert!(
             message(r#"{"format":"vectorcraft","version":9,"document":7}"#).is_some_and(|m| m.starts_with("not a VectorCraft file: invalid type"))
@@ -1188,15 +1197,16 @@ mod tests {
             let old = load(&save(&d, false)).unwrap();
             assert_eq!(old.version, vectorcraft_doc::FORMAT_VERSION);
             assert!((radius(&old) - 8.0 * ppi / 72.0).abs() < 1e-9, "8 pt at {ppi} ppi: {}", radius(&old));
-            // Saved for an older app, in every older version: the radius in points, which opens
-            // here in pixels again.
+            // Saved for an older app, in every version before 4: the radius in points, which opens
+            // here in pixels again. Version 4 and later keep it in pixels.
             let px = radius(&old);
-            for version in MIN_VERSION..VERSION {
+            for version in MIN_VERSION..=VERSION {
                 let bytes = save_with(&old, &SaveOptions { version, ..SaveOptions::default() }).unwrap();
                 let json = String::from_utf8(unpack::Unpacked::new(&bytes).unwrap().json().to_vec()).unwrap();
                 let at = json.find("\"maxRadius\":").unwrap() + "\"maxRadius\":".len();
                 let saved: f64 = json[at..].split([',', '}']).next().unwrap().trim().parse().unwrap();
-                assert!((saved - 8.0).abs() < 1e-9, "{ppi} ppi, version {version} holds 8 pt: {saved}");
+                let want = if version < 4 { 8.0 } else { px };
+                assert!((saved - want).abs() < 1e-9, "{ppi} ppi, version {version} holds {want}: {saved}");
                 let back = load(&bytes).unwrap();
                 assert!((radius(&back) - px).abs() < 1e-9, "{ppi} ppi, version {version}: {}", radius(&back));
             }
@@ -1410,15 +1420,20 @@ mod tests {
         let again = load(&save(&old, false)).unwrap();
         assert_eq!((again.version, angle(&again)), (now, Some(-30.0)), "saved again, it is the current version");
         // Saved for an older file version (apps before 0.21.0): version 1 with the angle negated
-        // back, whatever the generator, and it reopens as it was.
-        for version in MIN_VERSION..VERSION {
+        // back, whatever the generator, and it reopens as it was. Version 4 and later keep it.
+        for version in MIN_VERSION..=VERSION {
             let bytes = save_with(&d, &SaveOptions { version, ..SaveOptions::default() }).unwrap();
             let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(v["document"]["version"], 1, "file version {version}");
-            assert!(String::from_utf8_lossy(&bytes).contains(r#""angle":-30.0"#), "file version {version}");
+            let (document, saved) = if version < 4 { (1, r#""angle":-30.0"#) } else { (now, r#""angle":30.0"#) };
+            assert_eq!(v["document"]["version"], document, "file version {version}");
+            assert!(String::from_utf8_lossy(&bytes).contains(saved), "file version {version}");
             let back = load(&bytes).unwrap();
             assert_eq!((back.version, angle(&back)), (now, Some(30.0)), "file version {version}");
         }
+        // A version 4 file from 0.21.0 or later turned its version 1 document's angles already.
+        let mut v4: serde_json::Value = serde_json::from_slice(&current).unwrap();
+        (v4["version"], v4["document"]["version"], v4["generator"]) = (4.into(), 1.into(), "VectorCraft 0.25.2".into());
+        assert_eq!(angle(&load(&serde_json::to_vec(&v4).unwrap()).unwrap()), Some(30.0));
     }
 
     #[test]
