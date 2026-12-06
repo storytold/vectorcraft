@@ -439,6 +439,15 @@ impl Session {
             .collect()
     }
 
+    /// Journal command `id` with `params` for a save or an export that the app wrote itself, not
+    /// through [`Session::execute`], so an action recorded around it repeats it. The undo history
+    /// is not touched: a save makes no undo step.
+    pub fn journal_performed(&mut self, id: &str, params: &Value) {
+        if self.depth == 0 && find_command(id).is_some_and(|c| c.journal) {
+            self.journal.push((id.to_string(), params.clone()));
+        }
+    }
+
     /// `params` with the noted values added (see [`Session::note_journal`]).
     pub(super) fn noted(&mut self, params: &Value) -> Value {
         let mut note = std::mem::take(&mut self.journal_note);
