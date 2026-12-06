@@ -2655,6 +2655,43 @@ fn a_canceled_location_gesture_puts_the_color_panel_and_the_gradient_tool_back_o
     assert_eq!(stop_shown_elsewhere(&mut app), back, "after the cancel");
 }
 
+/// A canvas press commits the Location preview and samples into the stop shown on hover. Settling the
+/// Location gesture keeps that selection and adds no undo step.
+#[test]
+fn an_eyedropper_canvas_press_samples_into_the_stop_shown_by_a_location_preview() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    let target: Vec<_> = app.session.doc().unwrap().selection.objects.iter().map(|id| id.0).collect();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("select.set", json!({"ids": target})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    stop_eyedropper(&mut app);
+
+    crate::tests::taskbar::on_canvas(&mut app, |rig| {
+        rig.fx.settle();
+        apply_location(&mut rig.app(), &location_gesture(40.0, &[80.0]), true);
+        assert_eq!(rig.app().session.shown_stop(), Some(2), "hover shows the moved stop");
+        assert_eq!(rig.app().session.selected_stop(), Some(1), "the preview keeps the starting selection");
+        assert_eq!(hexes(&rig.app())[2], "#808080");
+        assert!(rig.app().session.active().unwrap().interaction.as_ref().unwrap().keep_on_switch);
+        let at = rig.app().canvas_view().unwrap().to_screen(vectorcraft_geom::Point::new(30.0, 30.0));
+        rig.fx.frame(vec![egui::Event::PointerMoved(at)]);
+        rig.fx.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        assert!(rig.app().canvas.committed_preview, "the canvas press commits the field preview");
+        assert_eq!(rig.app().session.selected_stop(), Some(2), "the press keeps the moved stop selected");
+        assert_eq!(hexes(&rig.app()), ["#ffffff", "#404040", "#ff0000", "#000000"], "only the moved stop takes the sample");
+        let undo = rig.app().session.doc().unwrap().history.undo.len();
+        assert!(!end_lost_location_scrub(&mut rig.app()));
+        let mut end = EditEvents::new();
+        end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+        apply_location(&mut rig.app(), &end, true);
+        assert!(rig.app().ui.gradient_panel.location_scrub.is_none(), "the settled gesture clears its tracking");
+        assert_eq!(rig.app().session.selected_stop(), Some(2), "settling keeps the sampled stop selected");
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo, "settling adds no undo step");
+        rig.fx.release_at(at);
+    });
+}
+
 /// A swatch applied to the selected stop while a Location gesture's preview has moved it past its neighbor recolors
 /// the moved stop, not the neighbor now at its old index.
 #[test]
