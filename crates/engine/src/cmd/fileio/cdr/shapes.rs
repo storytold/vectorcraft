@@ -86,6 +86,8 @@ impl Builder {
                 }
                 // A bitmap's colors become its pixels, so they add no swatch.
                 cd::Object::Image(_) => {}
+                // Text is not placed, so its colors add no swatch.
+                cd::Object::Text(_) => {}
                 cd::Object::Group { objects: kids, .. } => stack.extend(kids),
                 cd::Object::Clip { container, objects } => {
                     for c in container.fill.iter().chain(container.outline.iter().map(|o| &o.color)) {
@@ -136,6 +138,8 @@ impl Builder {
             match o {
                 cd::Object::Shape(s) => out.extend(self.shape(s, to_doc, false).map(|n| with_flags(n, s.flags))),
                 cd::Object::Image(img) => out.extend(self.image(img, to_doc).map(|n| with_flags(n, img.flags))),
+                // Text is left out, and the warnings name it with the other objects not read.
+                cd::Object::Text(_) => self.note(Warning::UnsupportedObjects),
                 cd::Object::Group { objects: kids, flags } => {
                     let children = self.objects_at(kids, to_doc, depth + 1);
                     if !children.is_empty() {
@@ -469,6 +473,7 @@ mod tests {
                 master: vec![],
                 guides: vec![],
                 warnings: vec![],
+                left_out: Default::default(),
             };
             let doc = Builder::new().document(&d);
             let swatch = doc.swatches.iter().find(|s| s.name == "Red ink").unwrap();
@@ -511,6 +516,7 @@ mod tests {
             master: vec![],
             guides: vec![],
             warnings: vec![],
+            left_out: Default::default(),
         };
         assert!(Document::new(612.0, 792.0).swatches.iter().any(|s| s.name == "Black" && !s.spot));
         let doc = Builder::new().document(&d);
@@ -552,6 +558,7 @@ mod tests {
             master: vec![master],
             guides: vec![],
             warnings: vec![],
+            left_out: Default::default(),
         };
         let mut b = Builder::new();
         b.copies_left = 1000;
@@ -588,6 +595,7 @@ mod tests {
             master: vec![master],
             guides: vec![],
             warnings: vec![],
+            left_out: Default::default(),
         };
         let mut b = Builder::new();
         b.copies_left = 1000;
@@ -661,6 +669,7 @@ mod tests {
                 master: vec![],
                 guides: vec![cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle: 90.0, hidden }],
                 warnings: vec![],
+                left_out: Default::default(),
             };
             let doc = Builder::new().document(&d);
             doc.layers
@@ -688,6 +697,7 @@ mod tests {
             master: vec![],
             guides: vec![cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle: 45.0, hidden: false }],
             warnings: vec![],
+            left_out: Default::default(),
         };
         let mut b = Builder::new();
         let doc = b.document(&d);
@@ -761,6 +771,7 @@ mod tests {
             master: vec![],
             guides: vec![],
             warnings: vec![],
+            left_out: Default::default(),
         };
         let doc = Builder::new().document(&drawing(vec![vec![layer(cd::Flags::default(), objects)]]));
         let kids = doc.layers[0].children().unwrap();

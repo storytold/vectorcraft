@@ -199,7 +199,9 @@ or point selected, it paints the inactive Fill or Stroke.
 
 Freeform gradients: double-clicking a point with the Gradient tool opens the same `gradientStop` popover on the selected
 point (`paint.freeform.selectPoint`); its fields are `color` (hex), `opacity` and `spread` (percentages), applied by
-`ui.dialog.confirm` through `paint.freeform.setPoint`. `ui.key` Escape ends the line Lines mode is drawing.
+`ui.dialog.confirm` through `paint.freeform.setPoint`. Its eyedropper chooses the Eyedropper tool and sets the
+`freeformPoint` option to the tool to return to. The next click on art samples its color into the same point if it
+is still current. Escape cancels a pick and switches back. When drawing a line, `ui.key` Escape ends that line.
 
 Tool options: double-clicking a tool button runs `tool.options {tool}`. For `gradient` it opens the Gradient panel;
 for `eyedropper` it opens Eyedropper Options, an `eyedropperOptions` dialog (fields `sampleSize` 1/3/5, `pickUp` and
@@ -991,9 +993,10 @@ artboard. OK is disabled with none checked. Save As to an EPS file opens the sam
 a pick writes the option's value (`"tiffColor"`, `"preserve"`, a built-in preset's id such as `"medium"` or a saved
 preset's name, the level as a number), and a value none of them names shows as it is.
 
-EMF and WMF: Export As… lists both formats (`file.exportAs {format: "emf"}` or `"wmf"`); they have no options
-dialog, so `ui.dialog.confirm` asks for the path and writes the file (one per artboard with Use Artboards). Open and
-Place read `.emf` and `.wmf`; a paste of `image/emf` from a system clipboard service runs `clipboard.importEmf`.
+EMF, WMF and PICT: Export As… lists the three formats (`file.exportAs {format: "emf"}`, `"wmf"` or `"pict"`); they
+have no options dialog, so `ui.dialog.confirm` asks for the path and writes the file (one per artboard with Use
+Artboards). Open and Place read `.emf`, `.wmf`, `.pct`, `.pic` and `.pict`; a paste of `image/emf` from a system clipboard service runs
+`clipboard.importEmf`.
 
 HP-GL Options: Export As… with the HP-GL format (`file.exportAs {format: "hpgl"}`, then the save dialog), or
 `ui.hpglOptionsDialog {path?, …HP-GL options}` for agents, opens the `hpglOptions` dialog. Its fields are

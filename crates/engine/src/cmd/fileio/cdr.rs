@@ -431,6 +431,8 @@ fn copy_cost(objects: &[cd::Object]) -> usize {
             cd::Object::Shape(s) => n = n.saturating_add(shape_cost(s)),
             // A bitmap takes one image object; its copies share one stored image.
             cd::Object::Image(_) => {}
+            // Text is not placed, so it takes nothing past the object itself.
+            cd::Object::Text(_) => {}
             cd::Object::Clip { container, objects } => {
                 // A container whose outline is behind its fill is built twice, as that outline
                 // and as the clipping path, inside a group of their own.
