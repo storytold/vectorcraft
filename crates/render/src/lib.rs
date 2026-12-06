@@ -310,9 +310,9 @@ use frame::{
 use frame::{OFFSCREEN_PIXELS, Slices};
 pub use geometry::region_pixels;
 pub use node_checks::draws_plugin_effects;
-use node_checks::holds_plugin_effect;
 #[cfg(test)]
 use node_checks::painted_items;
+use node_checks::{holds_placed_document, holds_plugin_effect};
 pub use options::{AntiAlias, ISOLATION_DIM, MAX_RASTER_PIXELS, MAX_RASTER_SIDE, RenderOptions, Rendered, raster_size, supersample_factor};
 pub(crate) use paint::blend_mode;
 use paint::fill_rule;
