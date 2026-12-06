@@ -633,6 +633,7 @@ pub(crate) fn check_write_real(real: &Path) -> Result<(), String> {
 
 /// Whether a write here is checked: roots are in force, a script's command runs, or a write guard
 /// is in force ([`with_write_guard`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn writes_checked() -> bool {
     current().is_some() || in_script_command() || WRITE_GUARD.with(|g| g.borrow().is_some())
 }
