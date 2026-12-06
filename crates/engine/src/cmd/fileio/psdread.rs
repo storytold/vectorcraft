@@ -558,7 +558,9 @@ fn cmyk_profile<'a>(h: &Header<'a>) -> Option<&'a [u8]> {
 
 /// The names and display colors of the named printing channels. DisplayInfo (1077, or legacy
 /// 1007) distinguishes spot inks (kind 2) from saved selections. Names use resource 1045 (UTF-16)
-/// or 1006 (Pascal strings). Only the merged image holds these samples, after its color channels.
+/// or 1006 (a series of Pascal strings, without the padding of the enclosing resource block).
+/// Both resources list saved alpha and spot names. Only the merged image holds these samples,
+/// after its color channels.
 fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> {
     use craft_psd::channel_resources::{DisplayInfo, display_info};
     let colors = h.mode.colors();
@@ -689,6 +691,9 @@ pub(super) fn decode_spots(bytes: &[u8], max_alloc: u64) -> Result<Option<SpotIm
     let mut planes = raw.chunks_exact(pixels as usize);
     let cms = cms::active();
     let intent = cms::Intent::RelativeColorimetric;
+    let same_profile = icc.is_some_and(|profile| cms.has_cmyk_icc(profile));
+    let embedded = icc.filter(|_| !same_profile).and_then(|profile| cms.with_embedded_cmyk(profile));
+    let mut equivalents = Vec::new();
     let mut inks = PROCESS_PLATES.map(|name| InkPlate { name: name.into(), cmyk: [0.0; 4], data: vec![0; pixels as usize] });
     match h.mode {
         Mode::Cmyk => {
@@ -728,10 +733,25 @@ pub(super) fn decode_spots(bytes: &[u8], max_alloc: u64) -> Result<Option<SpotIm
     let mut inks = inks.into_iter().filter(|p| p.data.iter().any(|&v| v != 0)).collect::<Vec<_>>();
     for (index, name, color) in spots {
         let data = planes.get(index).ok_or(TRUNCATED)?.iter().map(|&sample| 255 - sample).collect();
-        inks.push(InkPlate { name, cmyk: cms.to_cmyk(&color, intent), data });
+        let cmyk = if let Some(space) = &embedded {
+            let own = match color {
+                Color::Cmyk { .. } => space.to_cmyk(&color, intent),
+                _ => cms.inks_in(space, &color, intent),
+            };
+            equivalents.push((name.clone(), own));
+            // The swatch is defined in the document's space.
+            if matches!(color, Color::Cmyk { .. }) { space.inks_in(&cms, &color, intent) } else { cms.to_cmyk(&color, intent) }
+        } else {
+            let own = cms.to_cmyk(&color, intent);
+            if same_profile {
+                equivalents.push((name.clone(), own));
+            }
+            own
+        };
+        inks.push(InkPlate { name, cmyk, data });
     }
     let plates = Separated::new(h.width, h.height, inks).ok_or("the PSD spot plates can't be kept")?;
-    Ok(Some(SpotImage { plates, icc }))
+    Ok(Some(SpotImage { plates: plates.with_psd_equivalents(equivalents), icc }))
 }
 
 /// A Photoshop document's merged image as straight RGBA. CMYK converts through `cmyk` (ink

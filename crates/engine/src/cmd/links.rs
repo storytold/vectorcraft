@@ -2813,7 +2813,7 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
             None => Some(b),
         });
         match &n.kind {
-            NodeKind::Image(im) if d.images.get(&im.key).is_some_and(ImageBlob::is_separated) => {
+            NodeKind::Image(im) if d.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) => {
                 if let Some(b) = shown {
                     images.push((n.id, b, held || own));
                     // A transparent DCS image is an object with its own transparency for the

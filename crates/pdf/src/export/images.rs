@@ -179,29 +179,50 @@ impl Exporter<'_> {
         let out = &self.out;
         let doc = self.doc;
         let intent = self.intent;
-        let base = self.images.entry(key).or_insert_with(|| {
-            let own = |ink: &str| colors.iter().any(|(plate, _)| plate.name == ink);
-            let equivalent = |p: &vectorcraft_doc::separated::InkPlate| {
-                // These samples are mixed before conversion, so the swatch is in source CMYK too.
-                doc.swatch(&p.name).and_then(|w| w.paint.color()).map_or(p.cmyk, |color| out.source_cmyk(&color, intent))
-            };
-            let mut samples = vec![0; width as usize * height as usize * 4];
-            for (index, process) in Process::ALL.into_iter().enumerate() {
-                let channel = separated.coverage_as(process.name(), &own, &equivalent);
-                for (pixel, amount) in samples.as_chunks_mut::<4>().0.iter_mut().zip(channel) {
-                    pixel[index] = amount;
+        let mut invalid_profile = false;
+        let base = self
+            .images
+            .entry(key)
+            .or_insert_with(|| {
+                let own = |ink: &str| colors.iter().any(|(plate, _)| plate.name == ink);
+                let icc = blob.cmyk_icc_profile();
+                let differs = icc.as_deref().filter(|icc| !out.source().has_cmyk_icc(icc));
+                let embedded = differs.and_then(|icc| out.source().with_embedded_cmyk(icc));
+                invalid_profile = differs.is_some() && embedded.is_none() && (converts || out.converts_cmyk_pixels());
+                let equivalent = |p: &vectorcraft_doc::separated::InkPlate| {
+                    let swatch = doc.swatch(&p.name).and_then(|w| w.paint.color());
+                    if let Some(space) = embedded.as_ref().filter(|_| separated.has_psd_equivalents()) {
+                        swatch
+                            .map_or_else(|| separated.psd_equivalent(&p.name).unwrap_or(p.cmyk), |color| out.source().inks_in(space, &color, intent))
+                    } else {
+                        swatch.map_or(separated.psd_equivalent(&p.name).unwrap_or(p.cmyk), |color| out.source_cmyk(&color, intent))
+                    }
+                };
+                let mut samples = vec![0; width as usize * height as usize * 4];
+                for (index, process) in Process::ALL.into_iter().enumerate() {
+                    let channel = separated.coverage_as(process.name(), &own, &equivalent);
+                    for (pixel, amount) in samples.as_chunks_mut::<4>().0.iter_mut().zip(channel) {
+                        pixel[index] = amount;
+                    }
                 }
-            }
-            // Profile conversion can change the ink endpoints without changing their hard edges.
-            let interpolate = interpolate && !crate::images::bilevel_coverage(&samples);
-            let (samples, space) = match out.cmyk_pixels() {
-                Some(convert) => convert.convert(&samples),
-                None => (samples, ImageColorspace::Cmyk),
-            };
-            let icc = out.cmyk_image_icc(blob);
-            crate::images::lossless(samples, None, space, width, height, interpolate, icc.as_deref())
-        });
-        let Some(base) = base.clone() else {
+                // Profile conversion can change the ink endpoints without changing their hard edges.
+                let interpolate = interpolate && !crate::images::bilevel_coverage(&samples);
+                // Existing documents kept fallback values in the document's CMYK space.
+                let source = embedded.as_ref().filter(|_| separated.has_psd_equivalents());
+                let convert = source.zip(differs).and_then(|(source, icc)| out.psd_cmyk_pixels(source, icc));
+                let transform = if source.is_some() { convert.as_ref() } else { out.cmyk_pixels() };
+                let (samples, space) = match transform {
+                    Some(convert) => convert.convert(&samples),
+                    None => (samples, ImageColorspace::Cmyk),
+                };
+                let tag = if transform.is_none() { out.cmyk_image_icc(blob) } else { None };
+                crate::images::lossless(samples, None, space, width, height, interpolate, tag.as_deref())
+            })
+            .clone();
+        if invalid_profile {
+            self.warn("the PSD's embedded CMYK profile could not be used for color conversion");
+        }
+        let Some(base) = base else {
             self.warn("the PSD spot plates could not be exported");
             return false;
         };

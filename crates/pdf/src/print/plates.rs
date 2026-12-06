@@ -323,17 +323,25 @@ impl<'a> Separator<'a> {
         // that ink as a spot ink, else as its process equivalent.
         let spots: BTreeSet<String> = plates(self.doc).into_iter().filter(|p| p.spot && !self.converts(&p.name)).map(|p| p.name).collect();
         let own = |name: &str| spots.contains(name);
-        // A spot plate printing as process prints as the document's swatch of its ink does, when
-        // there is one; else as the process equivalent its file gives.
-        let equivalent = |p: &vectorcraft_doc::separated::InkPlate| match self.doc.swatch(&p.name).and_then(|w| Some((w.paint.color()?, w.spot))) {
-            Some((c, spot)) => {
-                let c = self.doc.linked_color(c, spot);
-                cms::PROCESS_PLATES.map(|q| self.ink(q, &c, None))
-            }
-            None => p.cmyk,
-        };
+        let (document_cms, _) = crate::output::document_cms(self.doc);
         for blob in d.images.values_mut() {
             if let Some(s) = blob.separated() {
+                let embedded = s
+                    .has_psd_equivalents()
+                    .then(|| blob.cmyk_icc_profile())
+                    .flatten()
+                    .filter(|icc| !document_cms.has_cmyk_icc(icc))
+                    .and_then(|icc| document_cms.with_embedded_cmyk(&icc));
+                // A converted spot joins the image's process samples in the same color space.
+                let equivalent = |p: &vectorcraft_doc::separated::InkPlate| {
+                    let swatch = self.doc.swatch(&p.name).and_then(|w| Some(self.doc.linked_color(w.paint.color()?, w.spot)));
+                    match (&embedded, swatch) {
+                        (Some(space), Some(color)) => document_cms.inks_in(space, &color, self.set.color.intent),
+                        (Some(_), None) => s.psd_equivalent(&p.name).unwrap_or(p.cmyk),
+                        (None, Some(color)) => cms::PROCESS_PLATES.map(|q| self.ink(q, &color, None)),
+                        (None, None) => s.psd_equivalent(&p.name).unwrap_or(p.cmyk),
+                    }
+                };
                 if let Some(gray) = s.plate_png(plate, &own, &equivalent) {
                     *blob = gray;
                 }

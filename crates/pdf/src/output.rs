@@ -497,6 +497,38 @@ impl ColorOut {
         }
     }
 
+    /// The document context used for swatches and untagged CMYK pixels.
+    pub(crate) fn source(&self) -> &Cms {
+        &self.source
+    }
+
+    /// The mixed PSD samples use the image profile before the requested output conversion.
+    pub(crate) fn psd_cmyk_pixels(&self, source: &Cms, icc: &[u8]) -> Option<CmykPixels> {
+        let d = self.dest.as_ref()?;
+        let cmyk = d.model == Model::Cmyk;
+        if cmyk && (!d.destination || d.cms.has_cmyk_icc(icc)) {
+            return None;
+        }
+        let rgb_destination = (!cmyk).then(|| d.cms.with_embedded_cmyk(icc)).flatten();
+        let lut = CmykLut::build(|inks @ [c, m, y, k]| {
+            if let Some(space) = &rgb_destination {
+                let rgb = space.cmyk_to_rgb(inks, self.intent);
+                let [r, g, b] = if self.srgb_note.is_some() { space.rgb_to_srgb(rgb) } else { rgb };
+                [r, g, b, 0.0]
+            } else if cmyk {
+                source.inks_in(&d.cms, &Color::cmyk(c, m, y, k), self.intent)
+            } else {
+                let [r, g, b] = d.cms.srgb_to_rgb(source.cmyk_to_srgb(inks, self.intent == Intent::AbsoluteColorimetric));
+                [r, g, b, 0.0]
+            }
+        });
+        Some(CmykPixels { lut, cmyk })
+    }
+
+    pub(crate) fn converts_cmyk_pixels(&self) -> bool {
+        self.dest.as_ref().is_some_and(|d| !(d.keep && d.model == Model::Cmyk))
+    }
+
     /// How CMYK images' ink amounts are converted; `None` when they keep their numbers (no
     /// conversion, or to a CMYK destination that keeps them).
     pub(crate) fn cmyk_pixels(&self) -> Option<&CmykPixels> {

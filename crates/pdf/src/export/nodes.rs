@@ -409,8 +409,13 @@ impl Exporter<'_> {
         // A distorted image's art, when its masked image needs the size its pieces share.
         let mut expanded = None;
         let alpha = match (&n.kind, mask) {
-            // The mask's image shares the pixel grid only when it has the same corners (or none).
-            (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => self.node_masked_image(n, im, m, &mut expanded),
+            // Bake a same-grid mask into the pixels only when there are no PSD plates to keep.
+            // A separated PSD needs the mask around its entire group of process and spot images.
+            (NodeKind::Image(im), Some(m))
+                if n.image_quad() == m.art.image_quad() && !self.doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_psd_separated) =>
+            {
+                self.node_masked_image(n, im, m, &mut expanded)
+            }
             _ => None,
         };
         if let Some(m) = mask

@@ -27,6 +27,7 @@ const MARK: &str = "VectorCraft plate ";
 /// How the composite's ImageDescription starts when plates were read from files of their own.
 const FILES_MARK: &str = "VectorCraft plate files";
 const PSD_MARK: &str = "VectorCraft PSD spot channels";
+const PSD_INK_MARK: &str = "VectorCraft PSD spot equivalents";
 
 /// A plate file of its own that a separated image was read from, as it was then: a change to it
 /// changes the image as a change to the DCS file does.
@@ -79,6 +80,8 @@ pub struct Separated {
     pub width: u32,
     pub height: u32,
     pub plates: Vec<InkPlate>,
+    /// Spot equivalents in the PSD's embedded CMYK profile, when it could be used.
+    psd_equivalents: Vec<(String, [f32; 4])>,
 }
 
 impl Separated {
@@ -108,7 +111,7 @@ impl Separated {
         if !plates.iter().all(|p| names.insert(p.name.as_str())) {
             return None;
         }
-        Some(Self { width, height, plates })
+        Some(Self { width, height, plates, psd_equivalents: vec![] })
     }
 
     /// May an image of `width` × `height` pixels hold `plates` plates? Not when it is empty, has
@@ -124,16 +127,37 @@ impl Separated {
         self.plates.iter().filter(|p| p.spot())
     }
 
+    /// Keep the PSD's profile-specific fallback equivalents alongside the display swatches.
+    pub fn with_psd_equivalents(mut self, equivalents: Vec<(String, [f32; 4])>) -> Self {
+        for (name, inks) in equivalents {
+            if inks.iter().all(|v| (0.0..=1.0).contains(v)) && self.spots().any(|p| p.name == name) && self.psd_equivalent(&name).is_none() {
+                self.psd_equivalents.push((name, inks));
+            }
+        }
+        self
+    }
+
+    /// Whether the importer recorded the equivalents in the image's embedded CMYK space.
+    pub fn has_psd_equivalents(&self) -> bool {
+        !self.psd_equivalents.is_empty()
+    }
+
+    /// The fallback process inks in the embedded PSD profile, when recorded by the importer.
+    pub fn psd_equivalent(&self, name: &str) -> Option<[f32; 4]> {
+        self.psd_equivalents.iter().find(|(n, _)| n == name).map(|(_, v)| *v)
+    }
+
     /// The plates mixed into process inks: each plate's ink amount times its equivalent, the
     /// plates over one another as inks print (`1 − (1 − a)(1 − b)` for each process ink).
     pub fn composite(&self) -> Inks {
         let n = self.data_len();
         let mut data = vec![0u8; n * 4];
+        let equivalents = self.plates.iter().map(|p| self.psd_equivalent(&p.name).unwrap_or(p.cmyk)).collect::<Vec<_>>();
         for (i, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let mut clear = [1.0f32; 4];
-            for p in &self.plates {
+            for (p, inks) in self.plates.iter().zip(&equivalents) {
                 let t = f32::from(p.data[i]) / 255.0;
-                for (c, e) in clear.iter_mut().zip(p.cmyk) {
+                for (c, e) in clear.iter_mut().zip(inks) {
                     *c *= 1.0 - t * e;
                 }
             }
@@ -196,14 +220,20 @@ impl Separated {
 /// A plate's ImageDescription: the mark, its equivalent and its name in hexadecimal (TIFF text is
 /// ASCII).
 fn description(p: &InkPlate) -> String {
-    let [c, m, y, k] = p.cmyk;
-    format!("{MARK}{c} {m} {y} {k} {}", hex(&p.name))
+    format!("{MARK}{}", ink_description(&p.name, p.cmyk))
+}
+
+fn ink_description(name: &str, [c, m, y, k]: [f32; 4]) -> String {
+    format!("{c} {m} {y} {k} {}", hex(name))
 }
 
 /// A plate's name and equivalent from its ImageDescription; `None` when it isn't one.
 fn parse_description(s: &str) -> Option<(String, [f32; 4])> {
-    let rest = s.strip_prefix(MARK)?;
-    let mut words = rest.split(' ');
+    parse_ink(s.strip_prefix(MARK)?)
+}
+
+fn parse_ink(s: &str) -> Option<(String, [f32; 4])> {
+    let mut words = s.split(' ');
     let mut cmyk = [0.0f32; 4];
     for v in &mut cmyk {
         *v = words.next()?.parse().ok().filter(|v: &f32| v.is_finite())?;
@@ -296,6 +326,7 @@ impl ImageBlob {
             [(!files.is_empty()).then(|| files_description(files)), clip.and_then(clip_description), psd.then(|| PSD_MARK.to_string())]
                 .into_iter()
                 .flatten()
+                .chain(s.psd_equivalents.iter().map(|(name, inks)| format!("{PSD_INK_MARK} {}", ink_description(name, *inks))))
                 .collect();
         if !lines.is_empty() {
             img.encoder().write_tag(Tag::ImageDescription, lines.join("\n").as_str()).ok()?;
@@ -402,6 +433,9 @@ impl ImageBlob {
 fn read_plates(bytes: &[u8]) -> Option<Separated> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
+    let description = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).unwrap_or_default();
+    let equivalents =
+        description.lines().filter_map(|line| parse_ink(line.strip_prefix(PSD_INK_MARK)?.strip_prefix(' ')?)).take(MAX_PLATES).collect();
     let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
     let mut plates = vec![];
     // Every plate is read: a file with more than [`MAX_PLATES`] is refused ([`Separated::fits`]),
@@ -423,7 +457,7 @@ fn read_plates(bytes: &[u8]) -> Option<Separated> {
         let data = crate::cmyk::read_samples(&mut d, n, 1)?.into_iter().map(|v| 255 - v).collect();
         plates.push(InkPlate { name, cmyk, data });
     }
-    Separated::new(w, h, plates)
+    Some(Separated::new(w, h, plates)?.with_psd_equivalents(equivalents))
 }
 
 #[cfg(test)]
