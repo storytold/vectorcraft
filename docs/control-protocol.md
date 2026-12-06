@@ -199,7 +199,9 @@ or point selected, it paints the inactive Fill or Stroke.
 
 Freeform gradients: double-clicking a point with the Gradient tool opens the same `gradientStop` popover on the selected
 point (`paint.freeform.selectPoint`); its fields are `color` (hex), `opacity` and `spread` (percentages), applied by
-`ui.dialog.confirm` through `paint.freeform.setPoint`. `ui.key` Escape ends the line Lines mode is drawing.
+`ui.dialog.confirm` through `paint.freeform.setPoint`. Its eyedropper chooses the Eyedropper tool and sets the
+`freeformPoint` option to the tool to return to. The next click on art samples its color into the same point if it
+is still current. Escape cancels a pick and switches back. When drawing a line, `ui.key` Escape ends that line.
 
 Tool options: double-clicking a tool button runs `tool.options {tool}`. For `gradient` it opens the Gradient panel;
 for `eyedropper` it opens Eyedropper Options, an `eyedropperOptions` dialog (fields `sampleSize` 1/3/5, `pickUp` and
@@ -293,8 +295,9 @@ Swatch Strip panel (`window.panel {panel: "swatchStrip"}`): a None chip, then th
 swatches outside any color group, then each group's; gradient and pattern swatches are left out), in a row of chips
 that wraps to the panel's room and scrolls when they do not fit. `window.panel.dock {panel: "swatchStrip", anchor:
 "canvas", placement: {"Edge": "Bottom"}}` docks it along the window's bottom edge, where the chips run across in one
-line. A click on a chip runs `paint.setFill {swatch}` (`{none: true}` for None) and a right-click or an Alt-click
-runs `paint.setStroke`, both with `focus: false`, so the active proxy stays as it was.
+line. A click on a chip runs `paint.setFill {swatch}` (`{none: true}` for None) and a right-click, an Alt-click,
+Shift+F10 (or the Menu key off macOS) on the focused chip, or a screen reader's context menu action runs `paint.setStroke`, both
+with `focus: false`, so the active proxy stays as it was.
 
 Color Themes panel (`window.panel {panel: "colorThemes"}`): its Create tab makes a theme on a harmony wheel and its
 My Themes tab lists the saved themes; every action runs a command (`colorTheme.save`, `colorTheme.delete`,

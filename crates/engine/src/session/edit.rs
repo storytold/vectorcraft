@@ -252,8 +252,64 @@ impl Session {
 
     fn select_unwatched(&mut self, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
         self.active_appearance_item = None;
+        let uid = self.doc()?.uid;
+        self.select_document_unwatched(uid, f)
+    }
+
+    /// Change the selection in an open document without switching the active document.
+    pub fn select_in_document(&mut self, uid: u64, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
+        if self.active().is_some_and(|st| st.uid == uid) {
+            return self.select(f);
+        }
+        self.select_document_unwatched(uid, f)
+    }
+
+    /// Give document `uid` back a selection it had, new art included, through the selection
+    /// filters as they are now: guides locked since, hidden or locked slices and art on a locked
+    /// artboard that is not new art are left out. In the active document, outside a command and an
+    /// interaction, the journal records the selection that comes back, with the current layer kept,
+    /// in the open undo groups too, and the paints for new art load from it as `select.set` loads
+    /// them (with New Art Has Basic Appearance on, a symbol part or an Objects on Path member does
+    /// not load its paints, as `symbol.instance.selectPart` and
+    /// `object.objectsOnPath.selectMember` do not), so a recorded action replays as it ran.
+    pub fn restore_selection(&mut self, uid: u64, selection: Selection) -> Result<()> {
+        let active = self.active().is_some_and(|st| st.uid == uid && st.interaction.is_none()) && self.depth == 0;
+        let st = self.document_mut(uid).ok_or(EngineError::NoDocument)?;
+        let (made, layer) = (st.selection.clone(), st.active_layer);
+        st.selection_record = None;
+        st.selection = selection;
+        self.select_in_document(uid, |_, _| {})?;
+        if !active {
+            return Ok(());
+        }
+        let Some(st) = self.document_mut(uid) else { return Ok(()) };
+        if st.selection == made {
+            return Ok(());
+        }
+        let steps = selection_steps(&st.selection, &made, &st.doc, layer, &st.highlighted_rows());
+        // Only the selection commands load paints on replay: a symbol part comes back through
+        // `symbol.instance.selectPart` and an Objects on Path member through
+        // `object.objectsOnPath.selectMember`, which load none.
+        let loads = steps.iter().any(|(id, _)| id.starts_with("select.") || id == "layer.target");
+        let (from, grouped) = (self.journal.len(), self.undo_group_docs());
+        for step in steps {
+            self.journal.push(step);
+        }
+        self.journal_in_undo_groups(Some(uid), &grouped, from);
+        // As `Session::execute` does after a selection command, which starts without the marker
+        // of a defaults-only paint that ran before it.
+        self.defaults_only_ran = None;
+        self.inherit_new_art();
+        if loads {
+            self.load_selection_paints();
+        }
+        Ok(())
+    }
+
+    /// Apply the selection filters and update the editing state of document `uid`.
+    fn select_document_unwatched(&mut self, uid: u64, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
         let menu = self.menu.clone();
-        let st = self.doc_mut()?;
+        let st = self.document_mut(uid).ok_or(EngineError::NoDocument)?;
         let before = st.selection.objects.clone();
         let new_art = st.selection.new_art.clone();
         let record = if st.selection_record().is_some() { st.selection_record.take() } else { None };
@@ -294,6 +350,7 @@ impl Session {
             st.layer_rows.clear();
         }
         st.revision += 1;
+        st.selections = st.selections.wrapping_add(1);
         // Puppet Warp pins belong to the art they were placed on: another selection starts afresh.
         if st.doc.puppet.as_ref().is_some_and(|p| p.ids != st.selection.objects) {
             cmd::distortcmds::drop_puppet_pins(st);
