@@ -208,6 +208,9 @@ opt-level = 1
 [profile.dev.package.vectorcraft-eps]
 opt-level = 1
 
+[profile.dev.package.vectorcraft-engine]
+opt-level = 1
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
