@@ -161,6 +161,25 @@ fn rename_renames_a_saved_profile_in_place_and_refuses_bad_names() {
     assert_eq!(rename(&mut s, json!({"name": "Éclair", "to": "éclair"})).unwrap()["name"], "éclair");
 }
 
+/// Older preferences can hold two saved profiles whose names differ only in case. A case-only rename of one of
+/// them to the other's name is refused, so the two names stay apart and the order keeps both entries.
+#[test]
+fn rename_refuses_a_case_change_onto_another_saved_profile() {
+    let (mut s, _) = session_with_line();
+    let saved = |name: &str, w: f64| vectorcraft_doc::SavedProfile {
+        name: name.into(),
+        profile: WidthProfile { points: vec![(0.0, w, w), (1.0, 1.0, 1.0)] },
+    };
+    s.prefs.width_profiles = vec![saved("Éclair", 0.2), saved("éclair", 0.4)];
+    s.prefs.width_profile_order = vec!["éclair".into(), "Éclair".into()];
+    for to in ["éclair", "ÉCLAIR"] {
+        let e = s.execute("stroke.widthProfile.rename", &json!({"name": "Éclair", "to": to})).unwrap_err().to_string();
+        assert!(e.contains("already called"), "{to}: {e}");
+    }
+    assert_eq!(s.prefs.width_profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Éclair", "éclair"]);
+    assert_eq!(s.prefs.width_profile_order, ["éclair", "Éclair"]);
+}
+
 #[test]
 fn saved_profiles_round_trip_with_the_preferences() {
     let (mut s, id) = session_with_line();

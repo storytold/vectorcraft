@@ -859,8 +859,11 @@ fn profile_rename(s: &mut Session, p: &Value) -> Result<Value> {
     if to == name {
         return Err(bad(C, format!("{name} already has that name")));
     }
-    // A change of case alone keeps the profile's own name, which `profile_name_taken` counts as taken.
-    if !same_profile_name(to, name) && s.profile_name_taken(to) {
+    // Every listed profile but the renamed one counts, so a change of case alone is allowed unless another profile
+    // (one saved before names were compared without case) already has the name in some case.
+    let taken = WidthProfile::PRESETS.iter().any(|b| same_profile_name(b.id, to) || same_profile_name(b.label, to))
+        || s.prefs.width_profiles.iter().enumerate().any(|(j, sp)| j != i && same_profile_name(&sp.name, to));
+    if taken {
         return Err(bad(C, format!("a profile is already called {to}")));
     }
     s.prefs.width_profiles[i].name = to.to_string();
