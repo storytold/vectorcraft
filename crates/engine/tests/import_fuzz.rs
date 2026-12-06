@@ -1,5 +1,5 @@
 //! Untrusted files never crash the app: garbage, truncated, mutated and hostile SVG, PDF, DXF and HP-GL input,
-//! mutated raster images (Photoshop documents and JPEG XL images among them) placed with File Ã¢â€ â€™ Place, Photoshop documents' slices (damaged or cut short) opened and placed, and swatch (`.vcswatches`, `.gpl`, `.ase`), graphic style (`.vcstyles`), flattener preset
+//! mutated raster images (Photoshop documents and JPEG XL images among them) placed with File → Place, Photoshop documents' slices (damaged or cut short) opened and placed, and swatch (`.vcswatches`, `.gpl`, `.ase`), graphic style (`.vcstyles`), flattener preset
 //! (`.vcflattener`) and export preset (`.vcexportpresets`) libraries, shortcut sets and action sets other apps save as text (`.kys`, `.aia`), and native files (compressed, damaged, saved for older versions),
 //! must load as an error or as a document that then renders and exports, without a panic; nor may
 //! bitmaps, PDF and text pasted from other apps, nor EMF and WMF pictures (damaged files, records
@@ -18,7 +18,8 @@
 //! generated script text and mutated scripts).
 //!
 //! `PROPTEST_CASES=20000 cargo test -p vectorcraft-engine --test import_fuzz` runs a deeper search.
-// Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md Ã¢â‚¬Âº Robustness).
+// Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -484,7 +485,7 @@ proptest! {
 
 // ---------- layered raster .pcraft documents ----------
 
-/// A `.pcraft` manifest of a 40 Ãƒâ€” 30 canvas with two visible raster layers, one under a layer mask,
+/// A `.pcraft` manifest of a 40 × 30 canvas with two visible raster layers, one under a layer mask,
 /// that can be combined, and a hidden one.
 fn pcraft_manifest() -> String {
     let surface = |mode: &str, pixel: &str| {
@@ -510,7 +511,7 @@ fn pcraft_manifest() -> String {
     )
 }
 
-/// A `.pcraft` bundle of `manifest` with a 4 Ãƒâ€” 3 preview.
+/// A `.pcraft` bundle of `manifest` with a 4 × 3 preview.
 fn pcraft_bundle(manifest: &[u8]) -> Vec<u8> {
     let mut preview = vec![];
     image::RgbaImage::new(4, 3).write_to(&mut std::io::Cursor::new(&mut preview), image::ImageFormat::Png).unwrap();
@@ -571,7 +572,10 @@ proptest! {
 
 // ---------- Affinity documents with every feature the reader maps ----------
 
-use crate::affinity_docs;
+#[path = "support/affinity_docs.rs"]
+mod affinity_docs;
+#[path = "../../affinity/tests/support/text_fixture.rs"]
+mod text_fixture;
 
 /// One sample document: its object stream and, for embedded content, the embedded document's.
 struct AffinitySample {
@@ -2282,7 +2286,7 @@ proptest! {
     }
 }
 
-/// A 4 Ãƒâ€” 2 pixel RGB PSD file whose clipping path resource (2999) names its saved path "P"
+/// A 4 × 2 pixel RGB PSD file whose clipping path resource (2999) names its saved path "P"
 /// (resource 2000): a closed subpath of a linked and two unlinked knots, an open subpath, and the
 /// initial fill record saying the fill starts with all pixels.
 fn clipped_psd() -> Vec<u8> {
@@ -2414,7 +2418,7 @@ fn psd_bounds([l, t, r, b]: [i32; 4]) -> Vec<u8> {
 }
 
 /// The slices of the samples: origin (0: generated automatically, 1: follows a layer, 2: made by
-/// the user), name, and left, top, right and bottom on the 12 Ãƒâ€” 10 px canvas. Two come in; the
+/// the user), name, and left, top, right and bottom on the 12 × 10 px canvas. Two come in; the
 /// automatic one between them is left out.
 const PSD_SLICES: [(u32, &str, [i32; 4]); 3] = [(2, "a", [1, 2, 5, 6]), (0, "auto", [0, 0, 12, 1]), (1, "b", [6, 3, 11, 9])];
 
@@ -2509,7 +2513,7 @@ fn psd_slice_samples() -> Vec<SliceSample> {
     vec![psd_slices_v6(), psd_slices_descriptor(7), psd_slices_descriptor(8)]
 }
 
-/// A flat 12 Ãƒâ€” 10 px RGB PSD file whose one image resource is 1050 holding `data`, and where
+/// A flat 12 × 10 px RGB PSD file whose one image resource is 1050 holding `data`, and where
 /// `data` lies in it.
 fn sliced_psd(data: &[u8]) -> (Vec<u8>, std::ops::Range<usize>) {
     // The signature, version 1, reserved bytes, 3 channels, 10 rows, 12 columns, 8 bits, RGB, and
@@ -2623,7 +2627,7 @@ proptest! {
 
 /// 1-bit TIFFs compressed with CCITT Group 3: modified Huffman (Compression 2) in three strips, T.4
 /// (Compression 3) with two-dimensional rows, fill bits, six EOLs at the end and each byte's lowest
-/// bit first, and T.4 two-dimensional rows in 16 Ãƒâ€” 16 tiles.
+/// bit first, and T.4 two-dimensional rows in 16 × 16 tiles.
 fn group3_samples() -> Vec<Vec<u8>> {
     let rows: Vec<Vec<bool>> = (0..6).map(|y| (0..40).map(|x| (x * (y + 1) / 3 + y) % 4 < 2).collect()).collect();
     let tiff = |compression, t4_options, fill_order, rows_per_strip, tile| {
@@ -2754,7 +2758,7 @@ proptest! {
     }
 }
 
-/// PCX files of each layout, 3 Ãƒâ€” 2 pixels at 150 dpi: 1 bit in two colors, 1 bit in four planes,
+/// PCX files of each layout, 3 × 2 pixels at 150 dpi: 1 bit in two colors, 1 bit in four planes,
 /// 2 bits with CGA palette settings, 4 bits with the header palette, 8 bits with the 256-color palette after the image data,
 /// and 24 bits in three planes, with runs that cross a scan line.
 fn pcx_samples() -> Vec<(&'static str, Vec<u8>)> {
@@ -2808,8 +2812,8 @@ proptest! {
     }
 }
 
-/// Pixar picture files, 3 Ãƒâ€” 2 pixels: RGBA dumped in 8 bits, RGB dumped in 12 bits, RGBA encoded
-/// with every packet kind and a block end, and gray in 2 Ãƒâ€” 1 tiles with a null tile.
+/// Pixar picture files, 3 × 2 pixels: RGBA dumped in 8 bits, RGB dumped in 12 bits, RGBA encoded
+/// with every packet kind and a block end, and gray in 2 × 1 tiles with a null tile.
 fn pxr_samples() -> Vec<(&'static str, Vec<u8>)> {
     let pxr = |tile: (u16, u16), format: u16, storage: u16, tiles: &[Option<Vec<u8>>]| {
         let mut f = vec![0x80, 0xe8, 0, 0];
@@ -3062,7 +3066,7 @@ proptest! {
     // ASCII with control characters and line breaks, a mark and multi-byte characters (characters
     // no font has would send every layout to the slow font fallback).
     #[test]
-    fn pasted_text_never_panics(text in r"[\x00-\x7f\u{300}\u{feff}\u{fffd}ÃƒÂ©Ã¢â€šÂ¬]{0,200}") {
+    fn pasted_text_never_panics(text in r"[\x00-\x7f\u{300}\u{feff}\u{fffd}é€]{0,200}") {
         paste_from_elsewhere("clipboard.importText", json!({ "text": text }))?;
     }
 }
@@ -3282,7 +3286,7 @@ proptest! {
 
     /// Hostile PostScript programs: operators in any order with any operands, opened and placed;
     /// as files in the legacy Illustrator format too (the creator line is what turns on its
-    /// documented `u` Ã¢â‚¬Â¦ `U` groups), the groups unbalanced, deep and among clips; in a layer, which
+    /// documented `u` … `U` groups), the groups unbalanced, deep and among clips; in a layer, which
     /// the editing data reader reads from the program too, or after a setup without a layer, which
     /// it reads with the art on one layer.
     #[test]
@@ -3359,7 +3363,7 @@ proptest! {
     }
 
     /// TIFF-predicted Flate data (Predictor 2) at every depth the filter accepts, with any bytes, 1 to 5
-    /// colors and 1 to 39 columns, read by images of up to 23 Ãƒâ€” 7 pixels at 1, 2, 4, 8, 12 or 16 bits:
+    /// colors and 1 to 39 columns, read by images of up to 23 × 7 pixels at 1, 2, 4, 8, 12 or 16 bits:
     /// read as an image, or as an error.
     #[test]
     fn eps_tiff_predicted_images_never_panic(
@@ -3485,9 +3489,9 @@ fn the_type42_fixture_draws_its_glyphs() {
     assert!(!kinds.contains(&"Text") && kinds.iter().filter(|k| **k == "Path").count() >= 3, "{kinds:?}");
 }
 
-/// An EPS with two 8 Ãƒâ€” 3 CCITT fax images that the PostScript interpreter reads, coded by hand from
+/// An EPS with two 8 × 3 CCITT fax images that the PostScript interpreter reads, coded by hand from
 /// ITU-T T.4 and T.6: two rows of white 2, black 4, white 2 over a black row. The first is Group 4
-/// (horizontal, vertical 0 and vertical Ã‚Â±2 modes, then EOFB), the second Group 3 one-dimensional
+/// (horizontal, vertical 0 and vertical ±2 modes, then EOFB), the second Group 3 one-dimensional
 /// with an EOL before each row and six at the end, drawn as an image mask.
 fn ccitt_images_eps() -> String {
     "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\ngsave 40 30 scale \
@@ -3925,7 +3929,7 @@ fn metafile_samples() -> &'static [Vec<u8>] {
     })
 }
 
-/// An EMF of a 100 Ãƒâ€” 100 mm frame on a device of 10 pixels a millimetre holding `records`.
+/// An EMF of a 100 × 100 mm frame on a device of 10 pixels a millimetre holding `records`.
 fn emf_of(records: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let mut b: Vec<u8> = vec![];
     let mut head = vec![0u8; 108];
@@ -3947,7 +3951,7 @@ fn emf_of(records: &[(u32, Vec<u8>)]) -> Vec<u8> {
     b
 }
 
-/// A placeable WMF of a 1 Ãƒâ€” 1 inch box holding `records`.
+/// A placeable WMF of a 1 × 1 inch box holding `records`.
 fn wmf_of(records: &[(u16, Vec<u8>)]) -> Vec<u8> {
     let mut b: Vec<u8> = vec![0xD7, 0xCD, 0xC6, 0x9A, 0, 0, 0, 0, 0, 0, 0xA0, 0x05, 0xA0, 0x05, 0xA0, 0x05, 0, 0, 0, 0];
     let sum = b.as_chunks::<2>().0.iter().fold(0u16, |a, w| a ^ u16::from_le_bytes(*w));
@@ -4061,7 +4065,7 @@ fn be16(v: &[i16]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_be_bytes()).collect()
 }
 
-/// A version 2 PICT file of a 200 Ãƒâ€” 100 pt frame holding `ops`, each padded to an even length.
+/// A version 2 PICT file of a 200 × 100 pt frame holding `ops`, each padded to an even length.
 fn pict_of(ops: &[(u16, Vec<u8>)]) -> Vec<u8> {
     let mut b = vec![0; 512];
     b.extend(be16(&[0, 0, 0, 100, 200]));
@@ -4481,11 +4485,11 @@ fn editing_text() -> String {
         "0 0 0 0 0 0 0 ([Registration]) 0.1 1 Xz".into(),
         "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p".into(),
         square(60),
-        // A 2 Ãƒâ€” 1 CMYK image with an alpha channel, its samples in hex.
+        // A 2 × 1 CMYK image with an alpha channel, its samples in hex.
         "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceCMYK XN\n[ 4 0 0 4 10 30 ] 2 1 0 Xh\n[ 4 0 0 4 10 30 ] 0 0 2 1 2 1 8 4 1 0 0 0 4 4 0 0\n\
          %%BeginData: 18\rXI\nff000000000000ff80ff\n%%EndData\nXH\n%AI5_EndRaster\nN"
             .into(),
-        // A 9 Ãƒâ€” 2 1-bit image mask (ImageMask 1) colorized by the global fill before it, in hex.
+        // A 9 × 2 1-bit image mask (ImageMask 1) colorized by the global fill before it, in hex.
         "0 0 0 1 (Black global) 0.4 0 Xk\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceGray XN\n[ 4 0 0 4 10 30 ] 9 2 0 Xh\n\
          [ 4 0 0 4 10 30 ] 0 0 9 2 9 2 1 1 0 0 0 1 4 4 0 0\n%%BeginData: 8\rXI\n6080ff00\n%%EndData\nXH\n%AI5_EndRaster\nN"
             .into(),
@@ -4505,9 +4509,9 @@ fn editing_text() -> String {
 /// The range of [`ai_written_meshes_never_panic`]'s cuts and edits: past the end of [`meshes_text`].
 const MESHES_FUZZ_CHARS: usize = 24_000;
 
-/// The editing data VectorCraft writes for a document with two gradient meshes: 2 Ãƒâ€” 3 patches whose
-/// rows of points are RGB, CMYK and gray, at half opacity and named; a 1 Ãƒâ€” 1 mesh with a point at
-/// 40% opacity; and an instance of a symbol whose art is a 2 Ãƒâ€” 1 mesh.
+/// The editing data VectorCraft writes for a document with two gradient meshes: 2 × 3 patches whose
+/// rows of points are RGB, CMYK and gray, at half opacity and named; a 1 × 1 mesh with a point at
+/// 40% opacity; and an instance of a symbol whose art is a 2 × 1 mesh.
 fn meshes_text() -> &'static str {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
@@ -5028,7 +5032,7 @@ fn the_shown_stories_fixture_opens_with_its_layers() {
 /// with those names, read in that encoding, from its layers.
 #[test]
 fn the_editing_fixture_reads_names_in_a_legacy_encoding() {
-    // Ã«Â Ë†Ã¬ÂÂ´Ã¬â€“Â´ 1, then Ã«Â¹Â¨ÃªÂ°â€¢.
+    // 레이어 1, then 빨강.
     let text = editing_text()
         .replace("(One) Ln", r"(\267\271\300\314\276\356 1) Ln")
         .replace("(Dots)", r"(\273\241\260\255)")
@@ -5036,9 +5040,9 @@ fn the_editing_fixture_reads_names_in_a_legacy_encoding() {
     let bytes = editing_eps(&text);
     let r = vectorcraft_eps::import_names(&bytes, true, true, vectorcraft_eps::NameEncoding::Korean).unwrap();
     let names: Vec<_> = r.document.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect();
-    assert_eq!(names, ["Ã«Â Ë†Ã¬ÂÂ´Ã¬â€“Â´ 1", "Two"], "{:?}", r.warnings);
-    assert!(r.document.pattern("Ã«Â¹Â¨ÃªÂ°â€¢").is_some(), "{:?}", r.warnings);
-    assert!(r.document.swatch("Ã«Â¹Â¨ÃªÂ°â€¢ global").is_some_and(|s| s.global), "{:?}", r.warnings);
+    assert_eq!(names, ["레이어 1", "Two"], "{:?}", r.warnings);
+    assert!(r.document.pattern("빨강").is_some(), "{:?}", r.warnings);
+    assert!(r.document.swatch("빨강 global").is_some_and(|s| s.global), "{:?}", r.warnings);
 }
 
 proptest! {
@@ -5988,7 +5992,7 @@ fn the_written_blends_fuzz_data_opens_live() {
 const STYLES_FUZZ_CHARS: usize = 64_000;
 
 /// The editing data VectorCraft writes for a document with a drop shadow on a path, a gradient fill
-/// and a width profile on others, a stroked even-odd path with an opacity mask, Pathfinder Ã¢â‚¬Âº Add on
+/// and a width profile on others, a stroked even-odd path with an opacity mask, Pathfinder › Add on
 /// a group and a graphic style of its own with effects on one of its fills.
 fn styles_text() -> &'static str {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -6470,7 +6474,7 @@ proptest! {
         survive("mutated PostScript-form .ai", || vectorcraft_engine::cmd::fileio::load("x.ai", text.as_bytes()).ok().map(|l| l.doc))?;
     }
 
-    /// Multi-layer masks (`Mb` <path> `W n` `Md` Ã¢â‚¬Â¦ `MB`) over any number of layers, with tokens
+    /// Multi-layer masks (`Mb` <path> `W n` `Md` … `MB`) over any number of layers, with tokens
     /// dropped or put anywhere (the mask operators, layer ends, groups, clipping paths) and the
     /// data cut short.
     #[test]
@@ -6568,7 +6572,7 @@ proptest! {
     }
 }
 
-/// A pattern's definition in the version 7 form (Ã‚Â§3.4): a layer whose `_ &` fills the tile's box,
+/// A pattern's definition in the version 7 form (§3.4): a layer whose `_ &` fills the tile's box,
 /// and one whose tile string has CR-separated lines, comments and escapes.
 const LEGACY_PATTERN: &str = "%AI3_BeginPattern: (P)\n(P) 0 0 10 10 [\n%AI3_Tile\n(0 O 0 R 0 0 0 0.5 k) @ _ &\n\
     (0 O 1 R 0 0 0 1 \\(Ink\\) 0 X) @ (\r%AI6_BeginPatternLayer\r1 w u\r0 5 m\\r10 5 L\rS\rU\r%AI6_EndPatternLayer\r) &\n] E\n%AI3_EndPattern\n";
@@ -6602,7 +6606,7 @@ proptest! {
     }
 }
 
-/// Area type in the version 7 form (Ã‚Â§15.5.3) whose story flows through two linked areas: a small
+/// Area type in the version 7 form (§15.5.3) whose story flows through two linked areas: a small
 /// one, and one a quarter turn round, each area's characters after its `TP`.
 const LINKED_AREAS: &str = "1 To\n1 0 0 1 120 90 0 Tp\n120 60 m\n120 90 L\n180 90 L\n180 60 L\n120 60 L\nn\nTP\n0 Tr\n0 g\n/_Helvetica 9 Tf\n\
     (one two three four five six seven eight nine ten ) Tx\n0 1 -1 0 190 10 0 Tp\n130 10 m\n130 55 L\n190 55 L\n190 10 L\n130 10 L\nn\nTP\n\
@@ -6705,7 +6709,7 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "*U",
             "q",
             "Q",
-            // Several clipping paths in one clipping group or layer clip to their intersection (AI7 spec Ã‚Â§5.6.2), each
+            // Several clipping paths in one clipping group or layer clip to their intersection (AI7 spec §5.6.2), each
             // nesting a clipping group.
             "0 0 m 9 0 L 9 9 L h W n 1 1 m 8 1 L 8 8 L h W f",
             "q 0 0 m 9 0 L 9 9 L h W n 1 1 m 8 1 L 8 8 L h W n 0 0 m 5 5 L 0 5 L f Q",
@@ -6736,14 +6740,14 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "O",
             "R",
             "XR",
-            // A path's note and Show Center (version 7 Ã‚Â§5.3.1, Ã‚Â§12).
+            // A path's note and Show Center (version 7 §5.3.1, §12).
             "Ap",
             "1 Ap",
             "\n%AI3_Note: a (note) \n",
             "\n%AI3_Note:\n",
             "\n%AI5_NoteMore:more\n",
             "\n%%Note:old\n",
-            // Object tags (version 7 Ã‚Â§7).
+            // Object tags (version 7 §7).
             "XT",
             "/AdobeURL (https://example.com) XT",
             "/tag () XT",
@@ -6787,7 +6791,7 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "[ 1 0 0 1 0 0 ] 0 0 2 2 2 2 8 3 1 0 1 0",
             "[ 1 0 0 1 0 0 ] 0 0 3 2 3 2 1 4 1 0 1 0",
             "[ 1 0 0 1 0 0 ] 0 0 99999 99999 99999 99999 1 1 0 0 0 0",
-            // A linked image in the version 7 form (Ã‚Â§8.2, Ã‚Â§8.3): `(path) modified XG`, then `XF`.
+            // A linked image in the version 7 form (§8.2, §8.3): `(path) modified XG`, then `XF`.
             "XG",
             "(a.tif) 0 XG",
             "XF",
@@ -6829,7 +6833,7 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "\n%AI3_BeginPattern: (Dots)\n(Dots) 0 0 6 6\n",
             "\n%AI3_EndPattern\n",
             "To",
-            // Legacy type (version 7 Ã‚Â§15): text objects, their paths, attributes and strings.
+            // Legacy type (version 7 §15): text objects, their paths, attributes and strings.
             "0 To",
             "1 To",
             "2 To",
@@ -6945,7 +6949,7 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "\n%AI28_EndPlacedRelativePath\n",
             "`",
             "~",
-            // The version 7 form (Ã‚Â§16): an 11-value `` ` `` with no `%AI5_BeginPlace`, its file
+            // The version 7 form (§16): an 11-value `` ` `` with no `%AI5_BeginPlace`, its file
             // linked or included whole, a nested document and counted data in that.
             "[1 0 0 1 10 20] 10 20 50 50 (a.eps) `",
             "[0 0 0 0 0 0] 0 0 0 0 (a.eps) `",
@@ -7143,7 +7147,7 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
 
 /// Text wrap in editing data: an object's dictionary with the wrap options in any order, missing,
 /// repeated or of the wrong type, with numbers that aren't finite, nested dictionaries and the kept
-/// outline's art; and wraparound groups (`*w` Ã¢â‚¬Â¦ `*W`), unmatched or nested.
+/// outline's art; and wraparound groups (`*w` … `*W`), unmatched or nested.
 fn arb_ai_wrap_entry() -> impl Strategy<Value = String> {
     let value = prop_oneof![
         arb_num(),
@@ -7252,7 +7256,7 @@ proptest! {
         survive("hostile editing data in an EPS of its art's box", || vectorcraft_engine::cmd::fileio::load("x.eps", &boxed).ok().map(|l| l.doc))?;
     }
 
-    /// A group with an Effect Ã¢â‚¬Âº Pathfinder style whose dictionary is hostile: any `Command`, keys of
+    /// A group with an Effect › Pathfinder style whose dictionary is hostile: any `Command`, keys of
     /// any type and value (missing, repeated, unknown, not finite), shown or hidden, the style cut
     /// short anywhere; in editing data, an EPS and a `.ai`. The dictionary may also start with every
     /// option at the value read and any `Mix`. A `Command` other than 0 to 11 never becomes a live
@@ -8339,7 +8343,7 @@ fn a_stream_past_the_cap_is_named() {
         (
             "an image",
             pdf(page("4 0 R", ""), vec![plain("q 10 0 0 10 0 0 cm /Im Do Q"), packed_as_is(image, &spaces)]),
-            "an image of 10 Ãƒâ€” 10 px in it (object 5) would decode to more than 256 MB",
+            "an image of 10 × 10 px in it (object 5) would decode to more than 256 MB",
         ),
         (
             "a page's content",
@@ -8394,7 +8398,7 @@ fn pages_sharing_a_contents_array_name_its_stream() {
         (pdf(packed_as_is("", &spaces), packed(image, "\0\0\0")), "a page's content in it (object 4) would decode to more than 256 MB"),
         (
             pdf(plain("q 10 0 0 10 0 0 cm /Im Do Q"), packed_as_is(image, &spaces)),
-            "an image of 10 Ãƒâ€” 10 px in it (object 8) would decode to more than 256 MB",
+            "an image of 10 × 10 px in it (object 8) would decode to more than 256 MB",
         ),
     ];
     on_a_small_stack(move || {
@@ -9042,7 +9046,7 @@ proptest! {
 }
 
 /// A graph in `.ai` editing data whose records read whole (version 7 specification, appendix A), of
-/// a table `rows` Ãƒâ€” `cols` (its label row and column included): a series group tagged by its
+/// a table `rows` × `cols` (its label row and column included): a series group tagged by its
 /// column, and the axes on the plot's edges.
 fn live_graph_text(rows: &str, cols: &str) -> String {
     format!(
