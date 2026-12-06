@@ -380,9 +380,10 @@ pub(crate) fn dialog_set(app: &mut VectorcraftApp, params: &Value) -> Option<Res
     let saved = app.session.prefs.flattener_presets.clone();
     let open = app.save_pdf.as_mut()?;
     let id = open.id;
-    let (top, name) =
-        dialogs.with(|host| (host.open_dialogs().last().map(|d| d.id), host.get_by_id::<HostedPdfExport>(id).map(super::flatten::preset_name)));
-    let named = (params["dialog"] == "top" && top == Some(id)) || params["dialog"] == id.value();
+    let (target, name) = dialogs.with(|host| {
+        (craft::automation::dialogs::dialog_id(host, params).ok(), host.get_by_id::<HostedPdfExport>(id).map(super::flatten::preset_name))
+    });
+    let named = target == Some(id);
     let (true, Some(name), Some(job)) = (named, name, open.job.as_mut()) else { return None };
     let custom = job.flattener.as_ref().and_then(|f| serde_json::to_value(f).ok());
     let set = FlattenOptions::for_export(Some(&name), custom.as_ref(), &saved).and_then(|now| {
@@ -402,9 +403,7 @@ pub(crate) fn dialog_set(app: &mut VectorcraftApp, params: &Value) -> Option<Res
 /// value that isn't an object is refused there. The fields are set in order, all or none, as the framework sets a
 /// `fields` list. `None` for a request that sets no settings object on that dialog.
 pub(crate) fn set_settings_objects(host: &mut DialogHost, ctx: &egui::Context, id: DialogId, params: &Value) -> Option<Result<(), String>> {
-    let named = (params["dialog"] == "top" && host.open_dialogs().last().map(|d| d.id) == Some(id))
-        || params["dialog"] == id.value()
-        || params["dialog"].as_str() == Some(id.value().to_string().as_str());
+    let named = craft::automation::dialogs::dialog_id(host, params).ok() == Some(id);
     let known = params.as_object()?.keys().all(|k| matches!(k.as_str(), "dialog" | "field" | "value" | "fields"));
     if !named || !known {
         return None;
