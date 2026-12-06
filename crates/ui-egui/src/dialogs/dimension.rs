@@ -79,6 +79,7 @@ fn arrow_choices() -> Vec<ArrowChoice> {
         .chain(heads.map(|h| ArrowChoice { style: ArrowStyle::Filled, name: h.label(), head: Some(h) }))
         .collect()
 }
+const ARROW_POSITIONS: Choices = &[("inside", "Inside"), ("outside", "Outside"), ("auto", "Auto")];
 const POSITIONS: Choices = &[("away", "Away from the Line"), ("between", "Between Line and Object")];
 const ALIGNMENTS: Choices = &[("left", "Left"), ("center", "Center"), ("right", "Right")];
 const SCALES: [&str; 11] = ["1:1", "1:2", "1:5", "1:10", "1:20", "1:50", "1:100", "1:200", "2:1", "5:1", "10:1"];
@@ -415,6 +416,7 @@ fn dialog_rows(
             arrow_style_row(ui, o, e);
             number_row(ui, o, e, ARROW_SCALE);
         });
+        e.set |= choose(ui, "Arrow Position", ARROW_POSITIONS, &mut o.arrow_position);
     });
     GroupBox::new(tl!("Extension Lines"), None).show(ui, |ui, _| {
         line_row(ui, o, e, Line::Extension, true);
@@ -706,6 +708,7 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         precision_row(ui, &mut next, e);
         line_row(ui, &mut next, e, Line::Dimension, false);
         arrow_style_row(ui, &mut next, e);
+        e.set |= choose(ui, "Arrow Position", ARROW_POSITIONS, &mut next.arrow_position);
         crate::panels::section(tl!("Extension Lines")).show(ui, |ui, _| line_row(ui, &mut next, e, Line::Extension, false));
         crate::panels::section(tl!("Dimension Text")).show(ui, |ui, _| text_rows(ui, &mut next, e, false));
     });
