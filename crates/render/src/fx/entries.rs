@@ -383,6 +383,9 @@ pub(crate) struct DocInputs {
     /// Whether an object in a pattern's or a symbol's art, or in an opacity mask there, has a
     /// visible plug-in effect.
     pub(super) plugins: bool,
+    /// Whether a pattern's or a symbol's art, or an opacity mask there, holds a placed document,
+    /// whose art can have plug-in effects.
+    pub(super) placed_documents: bool,
     /// Weak references to the values whose addresses the hashes hold: a weak reference keeps the
     /// allocation, not the value, so no other value gets one of those addresses while these
     /// inputs are kept.

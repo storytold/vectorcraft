@@ -613,9 +613,9 @@ impl Renderer {
     /// image store holds); for content that holds placed documents, shows symbol art or uses
     /// brushed strokes, whether placed documents draw from background bitmaps
     /// ([`crate::placed_document::progressive_bitmaps`]) and, when progressive previews are on,
-    /// how many bitmaps are ready ([`crate::placed_document::generation`]); for placed document
-    /// nodes in the content or its opacity masks, the installed plug-ins that effects in the placed
-    /// art draw with; for type and placed documents the fonts and the hyphenation exceptions,
+    /// how many bitmaps are ready ([`crate::placed_document::generation`]); for placed documents in
+    /// the content or its opacity masks, in the symbol and pattern art it shows and in the brush art
+    /// it uses, the installed plug-ins that effects in the placed art draw with; for type and placed documents the fonts and the hyphenation exceptions,
     /// whether overprinting shows ([`crate::proof::overprints`]) and Document Setup's substitution
     /// highlights; and the plug-ins installed, with the names of the document's swatches and
     /// patterns and its pattern definitions (a plug-in's painted pieces can name them), when an
@@ -672,13 +672,18 @@ impl Renderer {
                 crate::placed_document::generation().hash(&mut h);
             }
         }
-        // A placed document too large to keep as a bitmap draws its art exactly, with progressive
-        // previews on too.
-        if hashed.holds_placed_documents {
-            effects::plugin_revision().hash(&mut h);
+        let library = hashed.brushes.then(|| library.unwrap_or_else(|| self.brushes.library_key(f.doc, self.stamp)));
+        if let Some(key) = library {
+            key.hash(&mut h);
         }
-        if hashed.brushes {
-            library.unwrap_or_else(|| self.brushes.library_key(f.doc, self.stamp)).hash(&mut h);
+        // A placed document too large to keep as a bitmap draws its art exactly, with progressive
+        // previews on too. Placed documents can be in the content, in the symbol and pattern art it
+        // shows and in the brush art it uses.
+        if hashed.holds_placed_documents
+            || (doc.placed_documents && hashed.shows_definitions())
+            || (library.is_some() && self.brushes.has_placed_documents())
+        {
+            effects::plugin_revision().hash(&mut h);
         }
         if hashed.text {
             let o = f.opts;
@@ -729,6 +734,7 @@ impl Renderer {
                 let art = doc_art().map(Arc::downgrade).collect();
                 let pixels = doc.images.values().flat_map(|b| std::iter::once(&b.bytes).chain(&b.proxy)).map(Arc::downgrade).collect();
                 let plugins = doc_art().any(|a| crate::holds_plugin_effect(a));
+                let placed_documents = doc_art().any(|a| crate::holds_placed_document(a));
                 Arc::new(DocInputs {
                     patterns,
                     symbols,
@@ -737,6 +743,7 @@ impl Renderer {
                     cms: found.4,
                     raster_ppi,
                     plugins,
+                    placed_documents,
                     _held: (art, pixels, Arc::downgrade(&cms)),
                 })
             }
