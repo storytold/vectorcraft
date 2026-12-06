@@ -86,7 +86,11 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     }
     let native = opts.native.as_deref().filter(|_| set.preserve_editing);
     if let Some(native) = native {
-        w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, set.compression.compress_text, now.map(date_time)));
+        let compress = crate::editing::compress_attachment(set.compression.compress_text, native.len())?;
+        w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, compress, now.map(date_time)));
+        if set.compression.compress_text && !compress {
+            settings.push("the editing attachment was stored without compression because it exceeds the PDF reader’s stream limit".into());
+        }
     } else if set.preserve_editing {
         settings.push("Preserve editing needs the native document, which wasn't given: the PDF reopens as plain artwork".into());
     }
