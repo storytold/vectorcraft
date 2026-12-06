@@ -368,6 +368,8 @@ fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
             let _ = x.c.id()?;
             Ok(Rec::None)
         }
+        // Marker records. In MX the following holder references this marker at
+        // the current cursor position. Consuming any bytes here shifts that holder.
         "ContentFill" | "CharacterFill" => Ok(Rec::None),
         "PSFill" => {
             let color = x.c.id()?;
@@ -1500,5 +1502,16 @@ mod tests {
         let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
         assert!(matches!(read_one(&mut ctx, "PathTextLineInfo"), Ok(Rec::None)));
         assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
+    }
+    #[test]
+    fn mx_fill_markers_leave_their_holders_and_next_record_aligned() {
+        let types = ["CharacterFill", "AttributeHolder", "ContentFill", "AttributeHolder", "AttributeHolder"].map(std::rc::Rc::<str>::from);
+        let mut cursor = Cur::new(&[0, 0, 0, 1, 0, 0, 0, 3, 0, 2, 0, 4]);
+        let records = parse(&mut cursor, &types, 11, &Limits::default()).unwrap();
+        assert!(matches!(
+            records.as_slice(),
+            [Rec::None, Rec::Holder { parent: 0, value: 1 }, Rec::None, Rec::Holder { parent: 0, value: 3 }, Rec::Holder { parent: 2, value: 4 }]
+        ));
+        assert_eq!(cursor.remaining(), 0);
     }
 }

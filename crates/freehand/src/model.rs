@@ -153,8 +153,8 @@ fn build(raw: &RawFile, limits: &Limits) -> Result<Document, Error> {
     Ok(Document { pages, layers, warnings })
 }
 
-fn find_str(raw: &RawFile, text: &str) -> u32 {
-    raw.recs.iter().position(|r| matches!(r, Rec::Str(s) if s == text)).and_then(|i| u32::try_from(i + 1).ok()).unwrap_or(0)
+fn stroke_width(width: f64) -> f64 {
+    if width.is_finite() { width.max(0.0) } else { 1.0 }
 }
 
 struct Builder<'a> {
@@ -168,9 +168,6 @@ struct Builder<'a> {
     /// Cubic segments still allowed. Starts at `Limits::max_geometry`.
     geometry: usize,
     notes: BTreeMap<String, usize>,
-    fill_name: u32,
-    stroke_name: u32,
-    contents_name: u32,
     styles: HashMap<u32, (u32, u32, u32)>,
     text_styles: HashMap<u32, (&'a str, f64, Rgba)>,
     stack: Vec<u32>,
@@ -193,9 +190,6 @@ impl<'a> Builder<'a> {
             // record is charged again each time its geometry is built.
             geometry: limits.max_geometry,
             notes: BTreeMap::new(),
-            fill_name: find_str(raw, "fill"),
-            stroke_name: find_str(raw, "stroke"),
-            contents_name: find_str(raw, "contents"),
             styles: HashMap::new(),
             text_styles: HashMap::new(),
             stack: Vec::new(),
@@ -797,12 +791,14 @@ impl<'a> Builder<'a> {
 
     fn scan_pairs(&self, pairs: &[(u32, u32)], picked: &mut StylePick) {
         for (name, value) in pairs {
-            if *name == self.fill_name {
-                picked.fill = Some(*value);
-            } else if *name == self.stroke_name {
-                picked.stroke = Some(*value);
-            } else if *name == self.contents_name && *value != 0 {
-                picked.contents = Some(*value);
+            if self.raw.name(*name) != "MName" {
+                continue;
+            }
+            match self.raw.text(*name) {
+                "fill" => picked.fill = Some(*value),
+                "stroke" => picked.stroke = Some(*value),
+                "contents" if *value != 0 => picked.contents = Some(*value),
+                _ => {}
             }
         }
     }
@@ -926,7 +922,7 @@ impl<'a> Builder<'a> {
             if let Some(Rec::Fill(FillRec::Custom { color, width })) = self.raw.get(id) {
                 self.note("procedure paints were drawn as a solid colour");
                 let color = self.rgba(*color, 0)?;
-                return Some(Stroke { color, width: width.unwrap_or(1.0), dash: Vec::new() });
+                return Some(Stroke { color, width: stroke_width(width.unwrap_or(1.0)), dash: Vec::new() });
             }
             return None;
         };
@@ -945,7 +941,7 @@ impl<'a> Builder<'a> {
             self.note("PostScript paints were drawn as a solid colour");
         }
         let color = self.rgba(stroke.color, 0)?;
-        let width = if stroke.width.is_finite() { stroke.width.max(0.0) } else { 1.0 };
+        let width = stroke_width(stroke.width);
         let dash = match self.raw.get(stroke.dashes) {
             Some(Rec::Dashes(v)) if v.len() >= 2 && v.iter().all(|n| n.is_finite() && *n >= 0.0) => v.clone(),
             _ => Vec::new(),
@@ -1431,5 +1427,46 @@ mod tests {
         assert!(matches!(group.as_slice(), [Item::ClipGroup { clip, children }] if clip == &mask && children == &[art]));
         let empty = builder.clip(vec![Item::Path(mask)]);
         assert!(matches!(empty.as_slice(), [Item::ClipGroup { children, .. }] if children.is_empty()));
+    }
+    #[test]
+    fn style_keys_follow_referenced_names_even_when_text_matches() {
+        let file = RawFile {
+            version: 11,
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            names: ["TextBlok", "MName", "MName", "MName", "MName", "PropLst"].map(Into::into).to_vec(),
+            recs: vec![
+                Rec::Str("fill".into()),
+                Rec::Str("fill".into()),
+                Rec::Str("fill".into()),
+                Rec::Str("stroke".into()),
+                Rec::Str("contents".into()),
+                Rec::Pairs { parent: 0, pairs: vec![(3, 7), (4, 8), (5, 9), (1, 10), (0, 11)] },
+            ],
+        };
+        assert_eq!(Builder::new(&file, &Limits::default()).styles(6).unwrap(), (7, 8, 9));
+    }
+
+    #[test]
+    fn custom_strokes_use_the_same_width_rules_as_basic_strokes() {
+        for width in [-2.0, 3.0, f64::NAN] {
+            let file = RawFile {
+                version: 11,
+                block_id: 0,
+                props_id: 0,
+                fallback: None,
+                names: vec![],
+                recs: vec![
+                    Rec::Color(ColorRec::Rgb(0., 0., 0.)),
+                    Rec::Fill(FillRec::Custom { color: 1, width: Some(width) }),
+                    Rec::Stroke(StrokeRec { color: 1, dashes: 0, width, arrows: false, patterned: false, postscript: false }),
+                ],
+            };
+            let mut builder = Builder::new(&file, &Limits::default());
+            let custom = builder.stroke_of(2).unwrap();
+            assert!(custom.width.is_finite() && custom.width >= 0.0);
+            assert_eq!(custom, builder.stroke_of(3).unwrap());
+        }
     }
 }

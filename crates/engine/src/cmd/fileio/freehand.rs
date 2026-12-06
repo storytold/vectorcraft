@@ -39,6 +39,7 @@ impl Builder {
 
     fn document(&mut self, drawn: &fh::Document) {
         let pages = if drawn.pages.is_empty() { vec![fh::Page { x: 0.0, y: 0.0, width: 612.0, height: 792.0 }] } else { drawn.pages.clone() };
+        // The allocator advances the document high-water mark on every call, even during collect.
         self.doc.artboards = pages
             .iter()
             .enumerate()
@@ -253,4 +254,20 @@ fn path_data(path: &FhPath) -> PathData {
         }
     }
     PathData::from_bezpath(&bp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imported_artboards_and_the_next_new_board_have_distinct_ids() {
+        let page = fh::Page { x: 0.0, y: 0.0, width: 100.0, height: 80.0 };
+        let drawing = fh::Document { pages: vec![page; 4], layers: vec![], warnings: vec![] };
+        let mut builder = Builder { doc: Document::new(100.0, 80.0), warnings: vec![], layer: 0 };
+        builder.document(&drawing);
+        let mut ids: std::collections::HashSet<_> = builder.doc.artboards.iter().map(|board| board.id).collect();
+        assert_eq!(ids.len(), drawing.pages.len());
+        assert!(ids.insert(builder.doc.next_artboard_id()));
+    }
 }
