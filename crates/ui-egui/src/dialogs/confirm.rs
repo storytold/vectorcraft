@@ -85,9 +85,45 @@ pub(crate) use wrapped_dialog;
 /// A confirmation: its tag is an [`Asked`].
 pub(crate) struct Question(StandardPrompt);
 
-/// The tag of a confirmation ([`ask`]): the command OK runs, and the access it runs under.
+/// What an approved confirmation runs. Raster Options carries its accepted resolution
+/// through the retry without exposing that intent as a command option.
+#[derive(Clone)]
+pub(crate) enum Followup {
+    Command(String),
+    RasterExport(f64),
+}
+
+impl From<&str> for Followup {
+    fn from(command: &str) -> Self {
+        Self::Command(command.to_string())
+    }
+}
+
+impl Followup {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Command(command) => command,
+            Self::RasterExport(_) => "file.exportAs",
+        }
+    }
+
+    pub(crate) fn run(self, app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
+        match self {
+            Self::Command(command) => app.run(&command, params),
+            Self::RasterExport(ppi) => crate::io::export_remembering_resolution(
+                app,
+                params["format"].as_str(),
+                params["path"].as_str().map(str::to_string),
+                &params,
+                Some(ppi),
+            ),
+        }
+    }
+}
+
+/// The tag of a confirmation ([`ask`]): what OK runs, and the access it runs under.
 struct Asked {
-    command: String,
+    command: Followup,
     params: Value,
     /// The document that must still be active for a document-specific confirmation.
     document: Option<DocumentOwner>,
@@ -125,7 +161,7 @@ pub(crate) struct ReplaceFiles {
     /// The files an earlier OK allowed.
     pub(crate) allowed: Vec<String>,
     /// The command OK runs again on that document.
-    pub(crate) command: String,
+    pub(crate) command: Followup,
     /// Its params.
     pub(crate) params: Value,
     /// The automation roots in force when asked: the command runs again under them.
@@ -141,7 +177,7 @@ pub fn ask(app: &mut VectorcraftApp, message: &str, detail: &str, command: &str,
 }
 
 /// Ask about the active document. OK is valid only while that document is active.
-pub(crate) fn ask_in_document(app: &mut VectorcraftApp, message: &str, detail: &str, command: &str, params: Value) {
+pub(crate) fn ask_in_document(app: &mut VectorcraftApp, message: &str, detail: &str, command: impl Into<Followup>, params: Value) {
     if let Some(document) = app.session.active().map(|st| DocumentOwner { uid: st.uid, reverts: None }) {
         ask_for(app, Some(document), message, detail, command, params);
     }
@@ -154,7 +190,7 @@ pub(crate) fn ask_in_document_contents(app: &mut VectorcraftApp, message: &str, 
     }
 }
 
-fn ask_for(app: &mut VectorcraftApp, document: Option<DocumentOwner>, message: &str, detail: &str, command: &str, params: Value) {
+fn ask_for(app: &mut VectorcraftApp, document: Option<DocumentOwner>, message: &str, detail: &str, command: impl Into<Followup>, params: Value) {
     let Some(dialogs) = app.dialogs() else {
         app.status(format!("{message} (no window to ask in)"));
         return;
@@ -163,7 +199,7 @@ fn ask_for(app: &mut VectorcraftApp, document: Option<DocumentOwner>, message: &
     if !detail.is_empty() {
         prompt = prompt.paragraph(detail.to_string());
     }
-    let asked = Asked { command: command.to_string(), params, document, scope: ScopeHandle::capture(), automated: app.automation_asked() };
+    let asked = Asked { command: command.into(), params, document, scope: ScopeHandle::capture(), automated: app.automation_asked() };
     let prompt = prompt.button(PromptChoice::Proceed, tl!("OK")).button(PromptChoice::Cancel, tl!("Cancel")).tag(asked);
     dialogs.with(|host| host.open(Question(prompt)));
 }
@@ -213,7 +249,14 @@ fn open_or_wait<D: StackDialog>(host: &mut DialogHost, dialog: D) {
 /// document `doc` (its uid) writes, which the save panel did not ask about (a file per artboard, a
 /// linked image). OK runs `command` with `params` again on that document, now replacing those
 /// files and `allowed` (those an earlier OK allowed); Cancel writes nothing.
-pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], command: &str, params: Value) {
+pub(crate) fn ask_replace_files(
+    app: &mut VectorcraftApp,
+    doc: u64,
+    files: &[String],
+    allowed: &[String],
+    command: impl Into<Followup>,
+    params: Value,
+) {
     let Some(dialogs) = app.dialogs() else {
         return;
     };
@@ -223,7 +266,7 @@ pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[Str
         doc,
         files: files.to_vec(),
         allowed: allowed.to_vec(),
-        command: command.to_string(),
+        command: command.into(),
         params,
         scope: ScopeHandle::capture(),
         automated: app.automation_asked(),
@@ -299,7 +342,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
         });
         if let Some(reason) = refusal {
             app.status(reason);
-        } else if let Err(e) = scope.run(|| crate::file_asks::as_automated(app, automated, |app| app.run(&command, params))) {
+        } else if let Err(e) = scope.run(|| crate::file_asks::as_automated(app, automated, |app| command.run(app, params))) {
             app.status(e);
         }
     }
@@ -331,7 +374,7 @@ pub(crate) fn open_question(app: &VectorcraftApp) -> Option<(String, String, Str
     app.dialogs()?.with(|host| {
         let prompt = &host.get::<Question>()?.0;
         let asked = prompt.tag_as::<Asked>()?;
-        Some((prompt.shown_message(&app.host), prompt.shown_paragraphs(&app.host).join("\n"), asked.command.clone()))
+        Some((prompt.shown_message(&app.host), prompt.shown_paragraphs(&app.host).join("\n"), asked.command.name().to_string()))
     })
 }
 
