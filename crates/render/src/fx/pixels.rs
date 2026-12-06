@@ -615,8 +615,8 @@ impl Renderer {
     /// ([`crate::placed_document::progressive_bitmaps`]) and, when progressive previews are on,
     /// how many bitmaps are ready ([`crate::placed_document::generation`]); for placed documents in
     /// the content or its opacity masks, in the symbol and pattern art it shows and in the brush art
-    /// it uses, the installed plug-ins that effects in the placed art draw with; for type and placed documents the fonts and the hyphenation exceptions,
-    /// whether overprinting shows ([`crate::proof::overprints`]) and Document Setup's substitution
+    /// it uses, the installed plug-ins that effects in the placed art draw with; for type and
+    /// placed documents the fonts and the hyphenation exceptions, whether overprinting shows ([`crate::proof::overprints`]) and Document Setup's substitution
     /// highlights; and the plug-ins installed, with the names of the document's swatches and
     /// patterns and its pattern definitions (a plug-in's painted pieces can name them), when an
     /// object in the content has a plug-in effect, when it uses brushed strokes and an object in the

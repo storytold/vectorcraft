@@ -281,9 +281,10 @@ impl Reads {
     }
 
     /// Can installing or removing a plug-in change what the content draws? It can when an object in
-    /// it has a plug-in effect, and when it shows symbol or pattern art.
+    /// it has a plug-in effect, when it holds a placed document, and when it shows symbol or pattern
+    /// art.
     pub(crate) fn plugins_can_change(self) -> bool {
-        self.plugins || self.symbols || self.patterns
+        self.plugins || self.holds_placed_documents || self.symbols || self.patterns
     }
 
     /// Does the content show symbol or pattern art?
