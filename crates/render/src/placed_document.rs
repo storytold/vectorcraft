@@ -65,11 +65,14 @@ type Images = (bool, bool);
 /// composite fonts lent on the thread drawing the frame: the file's own are lent while it draws)
 /// when it draws type ([`reads_outside`]). Both are taken before the art is drawn. A bitmap whose
 /// inputs have changed since, also while it was drawn, is made again, and shown until the new one
-/// is ready.
+/// is ready. A bitmap scaled from the file's saved preview reads neither and counts as up to date,
+/// and records whether it stands in for a file that could not be read ([`Bitmaps::keep_drawn`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Inputs {
     plugins: Option<u64>,
     fonts: Option<u64>,
+    /// Scaled from the preview because the file could not be read.
+    unread: bool,
 }
 
 impl Inputs {
@@ -238,6 +241,19 @@ impl Bitmaps {
             .filter(|((k, _, m), _)| k == key && *m == mark)
             .min_by(|a, b| (a.1.step / step).log2().abs().total_cmp(&(b.1.step / step).log2().abs()))
             .map(|(_, b)| (b.pm.clone(), b.step))
+    }
+
+    /// Keep bitmap `k`, drawn from its file, when the file can't be read to make it again: it
+    /// records the plug-in revision and layout inputs read before the attempt where it recorded
+    /// them before, so changes during the attempt still make it out of date. Return its updated
+    /// inputs, or `None` when there is no such bitmap, or it was itself scaled from the preview.
+    fn keep_drawn(&mut self, k: &BitmapKey, (plugins, fonts): (u64, u64)) -> Option<Inputs> {
+        let b = self.map.get_mut(k).filter(|b| !b.inputs.unread)?;
+        self.clock += 1;
+        b.inputs.plugins = b.inputs.plugins.map(|_| plugins);
+        b.inputs.fonts = b.inputs.fonts.map(|_| fonts);
+        b.used = self.clock;
+        Some(b.inputs)
     }
 
     /// Keep `pm`, drawn with `inputs`, as bitmap `k` (in place of an older one), and past `budget`
@@ -444,13 +460,15 @@ fn render_inside_marked(
 fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, images: Images) -> Option<(Pixmap, Inputs)> {
     let (w, h) = (pixels(object.width * step), pixels(object.height * step));
     let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
-    let full = match blob.is_proxy() {
-        true if step <= preview_density(object, &blob.bytes) * 1.01 => None,
-        true => vectorcraft_doc::placed_document::full_bytes(object, blob),
-        false => Some(blob.bytes.clone()),
+    let (full, wanted_file) = match blob.is_proxy() {
+        true if step <= preview_density(object, &blob.bytes) * 1.01 => (None, false),
+        true => (vectorcraft_doc::placed_document::full_bytes(object, blob), true),
+        false => (Some(blob.bytes.clone()), true),
     };
     let read = full.and_then(|bytes| vectorcraft_doc::placed_document::read(object, &bytes));
-    let Some(e) = read else { return crate::paint::decode_pixmap_fit(&preview?, w, h).map(|pm| (pm, Inputs::default())) };
+    let Some(e) = read else {
+        return crate::paint::decode_pixmap_fit(&preview?, w, h).map(|pm| (pm, Inputs { unread: wanted_file, ..Inputs::default() }));
+    };
     let (draws_plugins, draws_type) = reads_outside(&e);
     let plugins = draws_plugins.then(crate::effects::plugin_revision);
     let fonts = draws_type.then(vectorcraft_text::shared_layout_inputs);
@@ -463,7 +481,7 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts }))
+    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, unread: false }))
 }
 
 /// Whether the art read for a file (`e`) draws a plug-in effect and whether it draws type: in its
@@ -484,14 +502,22 @@ fn pixels(v: f64) -> u16 {
 
 /// Make `job`'s bitmap and keep it (or remember that it was not kept), or remember that it can't
 /// be made. The generation changes before the job stops being pending, so a screen that sees
-/// nothing pending sees the change. A bitmap asked for again while it was being made, and out
-/// of date when it is done, is made again before it stops being pending, up to four makes in all.
+/// nothing pending sees the change. When the file can't be read and the bitmap drawn from it
+/// before stays ([`Bitmaps::keep_drawn`]), its inputs are updated without changing the generation,
+/// even when the saved preview is missing or cannot be decoded. The key is not marked as failed.
+/// A bitmap asked for again while it is being made, and out of date when it is done (using the
+/// kept bitmap's updated inputs when it stays), is made again before it stops being pending, up
+/// to four makes in all.
 fn run(r: &mut Renderer, mut job: Job) {
     let scope = job.scope.take();
     let mut body = || {
         for attempt in 0..4 {
-            let inputs = match make(r, &job.object, &job.blob, job.step, job.key.2) {
-                Some(made_bitmap) => {
+            let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs());
+            let bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
+            let kept = bitmap.as_ref().filter(|(_, inputs)| inputs.unread).and_then(|_| lock(&BITMAPS).keep_drawn(&job.key, inputs_before));
+            let inputs = match (bitmap, kept) {
+                (_, Some(inputs)) => Some(inputs),
+                (Some(made_bitmap), None) => {
                     let inputs = made_bitmap.1;
                     if !lock(&BITMAPS).insert(job.key.clone(), made_bitmap, job.step, job.keep, (BUDGET, MAX_BYTES)) {
                         lock(&UNKEPT).insert(job.key.clone());
@@ -499,9 +525,12 @@ fn run(r: &mut Renderer, mut job: Job) {
                     made(&job.key.0);
                     Some(inputs)
                 }
-                None => {
-                    lock(&FAILED).insert(job.key.clone());
-                    None
+                (None, None) => {
+                    let kept = lock(&BITMAPS).keep_drawn(&job.key, inputs_before);
+                    if kept.is_none() {
+                        lock(&FAILED).insert(job.key.clone());
+                    }
+                    kept
                 }
             };
             let mut pending = lock(&PENDING);
@@ -810,5 +839,41 @@ mod tests {
         assert_eq!(b.nearest("a", 2.0, (true, true)).map(|n| n.1), Some(4.0));
         assert!(b.nearest("b", 2.0, (false, true)).is_none());
         assert!(b.nearest("a", 2.0, (false, false)).is_none(), "smoothed bitmaps don't stand in for hard-edged ones");
+    }
+
+    /// A bitmap drawn from the file whose fonts changed stays when the file cannot be read, and
+    /// is not asked for again until the fonts change again. A preview used on purpose replaces it,
+    /// and one drawn from the file replaces a bitmap scaled from the preview.
+    #[test]
+    fn an_unread_file_keeps_its_bitmap_but_a_preview_used_on_purpose_replaces_it() {
+        let mut b = Bitmaps::default();
+        let limits = (BUDGET, MAX_BYTES);
+        let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, true));
+        assert!(b.keep_drawn(&k, (7, 9)).is_none(), "there is no bitmap to keep");
+        let then = 8;
+        let out_of_date = Inputs { fonts: Some(then), ..Inputs::default() };
+        assert!(b.insert(k.clone(), (Pixmap::new(10, 10), out_of_date), 1.0, 0, limits));
+        let unread = Inputs { unread: true, ..Inputs::default() };
+        let kept = b.keep_drawn(&k, (7, 9)).expect("the bitmap drawn from the file stays");
+        assert_eq!(kept.fonts, Some(9), "the font inputs read before the attempt are stored");
+        assert_eq!(kept.plugins, None);
+        assert!(!kept.unread);
+        let (pm, inputs) = b.get(&k).expect("kept");
+        assert_eq!((pm.width(), pm.height()), (10, 10), "the bitmap drawn from the file stays");
+        assert_eq!(inputs, kept, "the updated inputs are stored");
+        assert_eq!(b.bytes, 400);
+        b.map.clear();
+        b.bytes = 0;
+        assert!(b.insert(k.clone(), (Pixmap::new(4, 4), unread), 1.0, 0, limits));
+        assert!(b.keep_drawn(&k, (7, 9)).is_none(), "the bitmap itself is unread");
+        assert!(b.insert(k.clone(), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
+        assert_eq!(b.get(&k).map(|(pm, _)| pm.width()), Some(10), "drawn from the file in place of the preview");
+        assert_eq!(b.bytes, 400);
+        assert!(b.insert(k.clone(), (Pixmap::new(10, 10), out_of_date), 1.0, 0, limits));
+        let preview = Inputs { unread: false, ..Inputs::default() };
+        assert!(b.insert(k.clone(), (Pixmap::new(4, 4), preview), 1.0, 0, limits));
+        let (pm, inputs) = b.get(&k).expect("kept");
+        assert_eq!((pm.width(), inputs), (4, preview), "a preview used on purpose replaces the bitmap drawn from the file");
+        assert_eq!(b.bytes, 64);
     }
 }

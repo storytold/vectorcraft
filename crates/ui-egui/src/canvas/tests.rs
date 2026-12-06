@@ -6758,9 +6758,9 @@ fn a_plug_in_change_in_a_placed_document() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Adding a missing font redraws the whole canvas in the next frame and changes the placed type's
-/// pixels once its replacement bitmap arrives. This test runs in its own process because fonts are
-/// shared by the whole process.
+/// Adding a missing font redraws the whole canvas in the next frame, makes the placed document's
+/// bitmap again, and changes the placed type's pixels once that bitmap arrives. This test runs in
+/// its own process because fonts are shared by the whole process.
 #[test]
 fn a_font_change_draws_a_document_showing_a_placed_document_again() {
     if !crate::testing::in_own_process("canvas::tests::a_font_change_draws_a_document_showing_a_placed_document_again") {
@@ -6830,7 +6830,11 @@ fn a_font_change_with_a_placed_document() {
     assert!(apply(&app, delta, &mut picture).1, "the first frame renders all of it");
     settle(&mut app, &mut picture);
     let before_pixels = picture.as_ref().expect("the canvas has a picture").pixels.clone();
+    // The canvas picture holds the art over transparent pixels: the type is its opaque pixels.
+    let inked = |pixels: &[egui::Color32]| pixels.iter().filter(|p| p.a() >= 128).count();
+    let ink_before = inked(&before_pixels);
     let before = app.canvas.key.as_ref().expect("a frame was rendered").fonts;
+    let made = vectorcraft_render::placed_document::generation();
     // Inter's outlines, which differ from the substitute's.
     let font = vectorcraft_text::test_fonts::named_copy(true, ("Placedredraw Sans", "Regular", "Version 1.000", "PlacedredrawSans-Regular"));
     assert_eq!(vectorcraft_text::FontDb::global().add_font(font.expect("the test font builds")), 1, "the font is new");
@@ -6839,7 +6843,15 @@ fn a_font_change_with_a_placed_document() {
     let after = app.canvas.key.as_ref().expect("a frame was rendered").fonts;
     assert_ne!(after, before, "drawn again once a font was added");
     settle(&mut app, &mut picture);
-    assert!(picture.as_ref().expect("the canvas has a picture").pixels != before_pixels, "the placed type draws in the font that was added");
+    assert!(vectorcraft_render::placed_document::generation() > made, "the placed document's bitmap is made again");
+    // The glyphs of "Card" at 30 pt cover thousands of pixels; a frame drawn without the new
+    // bitmap differs from the one before in a few dozen at most.
+    let changed = picture.as_ref().expect("the canvas has a picture").pixels.iter().zip(&before_pixels).filter(|(a, b)| a != b).count();
+    assert!(changed > 1000, "the placed type draws in the font that was added: {changed} pixels changed");
+    // The two faces draw "Card" with ink of a similar area.
+    let ink_after = inked(&picture.as_ref().expect("the canvas has a picture").pixels);
+    assert!(ink_before > 300, "the substitute draws the type: {ink_before} inked pixels");
+    assert!(ink_after * 2 >= ink_before, "the replacement keeps the type: {ink_after} inked pixels after, {ink_before} before");
     std::fs::remove_dir_all(&dir).ok();
 }
 

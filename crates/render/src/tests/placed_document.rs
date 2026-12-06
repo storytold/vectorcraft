@@ -1132,6 +1132,123 @@ fn a_placed_bitmap_is_made_again_when_a_plugin_its_file_uses_is_installed_or_rem
     assert!(near(&removed, [0, 0, 0]), "removing the plug-in makes the bitmap again without it: {removed:?}");
 }
 
+/// On screen, a placed bitmap drawn from its file stays when a plug-in its file uses changes and
+/// the file can no longer be read: it is not replaced by the saved preview, and it is not asked
+/// for again while nothing else changes.
+#[test]
+fn a_placed_bitmap_stays_when_its_file_cant_be_read_to_make_it_again() {
+    use vectorcraft_plugins::wat as tpl;
+
+    let _serial = serial();
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    const KEY: &str = "unread-bitmap-1";
+    let mut d = doc_with(KEY, b"plugin unread");
+    let shown = |d: &Document| {
+        render(d, true);
+        settle();
+        render(d, true).pixel(40, 40)[..3].to_vec()
+    };
+    let near = |got: &[u8], want: [u8; 3]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 24);
+    let drawn = shown(&d);
+    assert!(near(&drawn, [0, 0, 0]), "drawn from the file: {drawn:?}");
+    // The file now can't be read; its saved preview is green.
+    let raw = [0u8, 200, 0, 255].repeat(16);
+    let green = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let png = craft_image_codecs::encode(&green, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let mut blob = ImageBlob::new("application/json", b"bad plugin".to_vec());
+    blob.proxy = Some(Arc::new(png.to_vec()));
+    d.images.insert(KEY.into(), blob);
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), "{\"objects\": []}")).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let generation = placed_document::generation();
+    let after = shown(&d);
+    let made_again = placed_document::generation();
+    let scheduled = placed_document::scheduled(KEY);
+    let again = shown(&d);
+    let removed = vectorcraft_plugins::registry::remove(PLACED_PLUGIN);
+    assert!(removed, "the plug-in was installed");
+    assert!(near(&after, [0, 0, 0]), "the bitmap drawn from the file stays: {after:?}");
+    assert_eq!(made_again, generation, "keeping the bitmap is not a new one");
+    assert!(near(&again, [0, 0, 0]), "{again:?}");
+    assert_eq!(placed_document::scheduled(KEY), scheduled, "the kept bitmap is not asked for again");
+}
+
+/// A bitmap drawn from its file stays when neither the file nor a saved preview can be read.
+#[test]
+fn a_placed_bitmap_stays_when_its_file_cant_be_read_and_has_no_preview() {
+    use vectorcraft_plugins::wat as tpl;
+
+    let _serial = serial();
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    const KEY: &str = "unread-bitmap-no-preview-1";
+    let mut d = doc_with(KEY, b"plugin unread without preview");
+    let shown = |d: &Document| {
+        render(d, true);
+        settle();
+        render(d, true).pixel(40, 40)[..3].to_vec()
+    };
+    let black = |got: &[u8]| got.iter().all(|&c| c <= 24);
+    let drawn = shown(&d);
+    assert!(black(&drawn), "drawn from the file: {drawn:?}");
+    d.images.insert(KEY.into(), ImageBlob::new("application/json", b"bad plugin without preview".to_vec()));
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), "{\"objects\": []}")).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let generation = placed_document::generation();
+    let after = shown(&d);
+    let made_again = placed_document::generation();
+    let scheduled = placed_document::scheduled(KEY);
+    let again = shown(&d);
+    let final_generation = placed_document::generation();
+    let removed = vectorcraft_plugins::registry::remove(PLACED_PLUGIN);
+    assert!(removed, "the plug-in was installed");
+    assert!(black(&after), "the bitmap drawn from the file stays: {after:?}");
+    assert_eq!(made_again, generation, "keeping the bitmap is not a new one");
+    assert!(black(&again), "{again:?}");
+    assert_eq!(final_generation, generation, "the further frame keeps the same bitmap");
+    assert_eq!(placed_document::scheduled(KEY), scheduled, "the kept bitmap is not asked for again");
+    d.images.insert(KEY.into(), ImageBlob::new("application/json", b"plugin readable again".to_vec()));
+    let recovered = shown(&d);
+    assert!(black(&recovered), "the readable file draws again: {recovered:?}");
+    assert!(placed_document::generation() > generation, "removing the plug-in refreshes the readable file instead of leaving it failed");
+}
+
+/// On screen, a saved preview with enough pixels for the zoom replaces the bitmap drawn from the
+/// file when a plug-in the file uses changes.
+#[test]
+fn a_preview_used_on_purpose_replaces_the_bitmap_drawn_from_the_file() {
+    use vectorcraft_plugins::wat as tpl;
+
+    let _serial = serial();
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    const KEY: &str = "plugin-preview-on-purpose-1";
+    let mut d = doc_with(KEY, b"plugin preview on purpose");
+    let shown = |d: &Document| {
+        render(d, true);
+        settle();
+        render(d, true).pixel(40, 40)[..3].to_vec()
+    };
+    let near = |got: &[u8], want: [u8; 3]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 24);
+    let drawn = shown(&d);
+    assert!(near(&drawn, [0, 0, 0]), "drawn from the file: {drawn:?}");
+    // The 80 by 40 pixel preview covers the 40 by 20 point box at the on-screen scale of 2.
+    let raw = [0u8, 200, 0, 255].repeat(80 * 40);
+    let green =
+        craft_image_codecs::Image::from_raw(80, 40, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let png = craft_image_codecs::encode(&green, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let mut blob = ImageBlob::new("image/png", png.to_vec());
+    blob.proxy = Some(blob.bytes.clone());
+    d.images.insert(KEY.into(), blob);
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), "{\"objects\": []}")).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let generation = placed_document::generation();
+    let after = shown(&d);
+    let made_again = placed_document::generation();
+    let removed = vectorcraft_plugins::registry::remove(PLACED_PLUGIN);
+    assert!(removed, "the plug-in was installed");
+    assert!(near(&after, [0, 200, 0]), "a preview used on purpose replaces the bitmap drawn from the file");
+    assert!(made_again > generation, "the preview makes a new bitmap");
+}
+
 /// On screen, a placed document whose file shows type in a missing font shows a bitmap made again
 /// once that font arrives.
 #[test]
