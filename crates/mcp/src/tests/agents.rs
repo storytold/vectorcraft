@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::TempFolder;
 use crate::Backend;
-use crate::agents::{FOLDERS_METHOD, LiveBackend, LiveConfig};
+use crate::agents::{FOLDERS_METHOD, LiveBackend, LiveConfig, ReadAgents};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -128,7 +128,7 @@ fn without_the_flag_connect_agents_decides_what_plain_mcp_does() {
         craft::automation::agents::agents_allowed(false, true, connect_agents)
     }
     let dir = TempFolder::new("agents-connect");
-    let backend = |read_agents: fn(&Path) -> (AgentSettings, bool)| {
+    let backend = |read_agents: ReadAgents| {
         let mut cfg = LiveConfig::new(dir.to_path_buf(), settings_error);
         cfg.allowed = no_flag;
         cfg.read_agents = Some(read_agents);

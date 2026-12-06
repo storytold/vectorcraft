@@ -231,6 +231,9 @@ type SharedHeadless = Rc<RefCell<Headless>>;
 /// Makes each new headless session (the CLI attaches the user's stores) from its automation roots.
 pub type HeadlessMaker = Box<dyn Fn(Option<Arc<AutomationRoots>>) -> Headless + Send + Sync>;
 
+/// Reads the agent settings and “Let AI agents use this window” saved in a settings folder, both from one read.
+pub type ReadAgents = fn(&Path) -> (AgentSettings, bool);
+
 /// What plain `vectorcraft-cli mcp` needs to find the window.
 pub struct LiveConfig {
     /// The app's settings folder: connection file, token file and agent settings.
@@ -248,7 +251,7 @@ pub struct LiveConfig {
     /// Reads the agent settings and “Let AI agents use this window” (VectorCraft's own consent
     /// without the `AI-MCP` flag) saved in the settings folder, both from one read, so a save in
     /// between can't mix them; `None` reads the settings with `read_settings` and the consent as off.
-    pub read_agents: Option<fn(&Path) -> (AgentSettings, bool)>,
+    pub read_agents: Option<ReadAgents>,
     /// Whether agents may use the app now, given “Let AI agents use this window” ([`allowed_now`]); tests replace it.
     pub allowed: fn(bool) -> bool,
     /// The default agent folder for an empty folder setting; tests replace it.
