@@ -1956,6 +1956,37 @@ fn a_pattern_fill_of_too_many_tiles_is_written_gray() {
     assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
 }
 
+/// A pattern fill written as its tiles whose art lies far from its tile (as images in the tiles of
+/// some .ai files come in) is written as the tiles whose art or tile reaches the shape, not as
+/// every position between the tile and the art.
+#[test]
+fn a_pattern_fill_of_art_far_from_its_tile_writes_only_the_tiles_it_shows() {
+    let program_for = |at: f64| {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        // A 3 × 2 image scaled to the tile's width.
+        let dot = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::translate((at, at)) * Affine::scale(10.0 / 3.0), None);
+        // Not a grid, so the fill is written as its tiles.
+        let def = vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 10.0, 10.0),
+            tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+            ..vectorcraft_doc::PatternDef::new("Far", vec![Arc::new(dot)])
+        };
+        doc.patterns.push(def);
+        let filled = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(50.0, 50.0, 100.0, 100.0)),
+            Appearance::basic(Paint::Pattern { pattern: "Far".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        doc.insert(Some(layer), usize::MAX, filled).unwrap();
+        export_ai_editing(&doc, &opts()).unwrap().program
+    };
+    let (near, far) = (program_for(0.0), program_for(-2000.0));
+    let images = |p: &[u8]| p.windows(16).filter(|w| *w == b"%AI5_BeginRaster").count();
+    assert!(images(&near) > 0 && images(&far) > 0, "{} images vs {}", images(&far), images(&near));
+    assert!(images(&far) <= 2 * images(&near), "{} images vs {}", images(&far), images(&near));
+}
+
 /// An artboard's center mark, cross hairs and video safe areas are written as the bits of its
 /// `DisplayMark` and read back.
 #[test]
