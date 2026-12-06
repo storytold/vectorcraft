@@ -13700,8 +13700,10 @@ draws nothing VectorCraft reads opens empty with a warning. A file that holds no
 
 `document.export` (and `export`) with format `pict`, or a path ending in `.pct`, `.pic` or `.pict`, writes a QuickDraw
 version 2 picture of the first artboard (or `artboard`): 512 bytes of application data, then the picture. Export As
-offers it as PICT with the `.pct` extension. `useArtboards: true` writes one file per chosen artboard (`{stem}-{artboard}.pct`), `false` the bounds of the
-visible art. The picture's frame is the artboard in points, at most 32,767 points on a side (a larger artboard is
+offers it as PICT with the `.pct` extension. `useArtboards: true` writes one file per chosen artboard. With a `path`, one
+chosen artboard goes to the path as given, and several go beside it as `{stem}-{artboard}{ext}`, keeping the path's extension
+(`.pct`, `.pic` or `.pict`). `false` writes the bounds of the visible art. The picture's frame is the artboard, or with
+`useArtboards: false` the visible art's bounds, in points, at most 32,767 points on a side (a larger frame is
 refused). The drawing uses the extended version 2 header at up to 16 device units a point (1,152 dpi), as many as keep
 the frame within 16-bit coordinates. The writer follows the opcodes and data layouts of Apple's
 [Opcodes in Pictures](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-461.html) and
@@ -13711,8 +13713,9 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
   several figures is one polygon that runs back along the line between its figures, and a non-zero fill is first
   resolved into figures that don't overlap. Art is cut to the frame. A fill too complex to resolve or cut is written
   as it is, filled even-odd. Oversized fills first have their curves flattened more coarsely, with a warning.
-  A fill of more than 8,189 points is written as several polygons, and a single outline of
-  more than 8,187 points keeps that many points, evenly spaced. Each of these adds a warning.
+  Each figure counts two points more than its outline holds. A fill of several figures that still counts more than
+  8,189 points after that is written as several polygons; a figure of more than 8,187 points keeps that many points,
+  evenly spaced, so a fill of one such figure stays one polygon. Each of these adds a warning.
 - Strokes are their filled outlines, with their caps, joins, miter limit and dashes; a stroke thinner than a device unit
   is written one unit wide.
 - Images are `DirectBitsRect` pixel maps of 24-bit color in tiles of at most 1,024 pixels on a side, each row packed

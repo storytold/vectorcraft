@@ -993,7 +993,7 @@ preset's name, the level as a number), and a value none of them names shows as i
 
 EMF, WMF and PICT: Export As… lists the three formats (`file.exportAs {format: "emf"}`, `"wmf"` or `"pict"`); they
 have no options dialog, so `ui.dialog.confirm` asks for the path and writes the file (one per artboard with Use
-Artboards). Open and Place read `.emf` and `.wmf`; a paste of `image/emf` from a system clipboard service runs
+Artboards). Open and Place read `.emf`, `.wmf`, `.pct`, `.pic` and `.pict`; a paste of `image/emf` from a system clipboard service runs
 `clipboard.importEmf`.
 
 HP-GL Options: Export As… with the HP-GL format (`file.exportAs {format: "hpgl"}`, then the save dialog), or
