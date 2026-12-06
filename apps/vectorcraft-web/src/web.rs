@@ -362,8 +362,9 @@ fn notice(lines: &[&str]) {
     for line in lines {
         if let Ok(p) = document.create_element("p") {
             p.set_text_content(Some(i18n::message(i18n::system_lang(), line).as_str()));
-            // Best effort: the log has the message too.
-            el.append_child(&p).ok();
+            if let Err(e) = el.append_child(&p) {
+                log::error!("couldn't show a message line: {e:?}");
+            }
         }
     }
 }
