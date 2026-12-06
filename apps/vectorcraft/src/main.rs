@@ -880,6 +880,9 @@ fn main() -> std::process::ExitCode {
     // Files opened from Finder and the Dock arrive as events, not arguments.
     #[cfg(target_os = "macos")]
     open_documents::install();
+    // Those an earlier start was asked to open before it started this one on another renderer.
+    #[cfg(all(target_os = "macos", feature = "wgpu"))]
+    open_documents::queue(gpu::take_open_handoff());
     #[cfg(feature = "wgpu")]
     let created = startup.clone();
     // For the hang report (`hang_watch`).
