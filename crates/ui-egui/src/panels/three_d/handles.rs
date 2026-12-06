@@ -267,8 +267,11 @@ impl Component for GraphicHandles<'_> {
 /// the view as anywhere else.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     let Some((frame, list, handles)) = graphic_handles(app) else {
-        // Nothing to grab: a grab in progress ends with what it previewed.
-        send(app, Map::new(), Live::Released);
+        // Nothing to grab: a grab in progress ends with what it previewed. A drag of one of the
+        // panel's controls goes on.
+        if std::mem::take(&mut app.three_d.grabbing) {
+            send(app, Map::new(), Live::Released);
+        }
         return;
     };
     let view_gesture = ui.input(|i| i.key_down(egui::Key::Space)) || matches!(app.session.tool_id(), "hand" | "zoom" | "rotateView");
@@ -290,9 +293,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
                 changed.insert(GRAPHICS.into(), Value::Array(list.iter().map(MappedGraphic::to_value).collect()));
             }
             // A release with no move commits what was previewed, or nothing: a click records no step.
+            app.three_d.grabbing = phase == Live::Dragging;
             send(app, changed, phase);
         }
-        Some(HandleEdit::End) => send(app, Map::new(), Live::Released),
+        Some(HandleEdit::End) => {
+            app.three_d.grabbing = false;
+            send(app, Map::new(), Live::Released);
+        }
         None => {}
     }
 }

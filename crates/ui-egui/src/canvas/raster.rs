@@ -477,6 +477,7 @@ pub(super) fn cache_key(
         rich_black: app.session.prefs.black_on_screen == "rich",
         // A tool's drag on the canvas, during an interaction (not a dialog's preview).
         dragging: app.session.in_interaction() && in_gesture(app, ctx),
+        three_d_draft: crate::panels::three_d::drafting(app) && app.session.active().is_some_and(|active| active.uid == st.uid),
         trace_source: app.ui.trace_hold_source.clone(),
         // Preferences › Performance › Use Monitor Profile for Canvas.
         display: app.display_profile.key(app.session.prefs.monitor_profile_display),
@@ -709,6 +710,9 @@ pub(super) fn frame_options(
         // During a tool's drag, raster effects without a cached raster to draw render at a
         // lower resolution (#2558); the frame after the drag renders them as a still frame does.
         dragging: key.dragging,
+        // While a 3D and Materials panel control is dragged in this document, rendered 3D effects draw at Low
+        // quality; the frame after the drag draws them at the quality each holds.
+        three_d_draft: key.three_d_draft,
         rich_black: key.rich_black,
         ..opts
     }

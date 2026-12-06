@@ -14,7 +14,7 @@ use craft::ui::testing::Fixture;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::Session;
 
-use super::{Target, apply, changed_settings, handles, send, set_type, show, target};
+use super::{Target, apply, changed_settings, drafting, handles, send, set_type, show, target};
 use crate::dialogs::form;
 use crate::panels::Live;
 use crate::tests_labels::painted_text;
@@ -283,6 +283,40 @@ fn a_drag_previews_and_records_one_undo_step_when_released() {
     // Nothing changed and no drag: nothing runs.
     send(&mut app, Map::new(), Live::Released);
     assert_eq!(undo_len(&app), history + 1);
+}
+
+/// The canvas draws rendered 3D effects at draft quality only while a drag previews a change: not
+/// before the value moves, nor once it is back where it began, released, canceled or its control went away.
+#[test]
+fn a_drag_drafts_rendered_3d_only_while_it_previews_a_change() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    assert!(!drafting(&app), "no drag");
+    let before = begin(&mut app, GESTURE);
+    assert!(!drafting(&app), "a drag that changed nothing yet");
+    update(&mut app, GESTURE, &[("depth", json!(80.0))]);
+    assert!(drafting(&app), "a drag previewing a change");
+    update(&mut app, GESTURE, &[("depth", json!(50.0))]);
+    assert!(!drafting(&app), "a drag back where it began");
+    update(&mut app, GESTURE, &[("depth", json!(90.0))]);
+    assert!(drafting(&app), "a drag previewing a change again");
+    commit(&mut app, GESTURE, before);
+    assert!(!drafting(&app), "a released drag");
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(70.0))]);
+    assert!(drafting(&app), "a second drag");
+    pass(&mut app, &before, EditEvent::cancel(GESTURE, CancelReason::Escape, None));
+    assert!(!drafting(&app), "a canceled drag");
+    assert_eq!(effect(&app).1["depth"], 90.0, "the cancel restores the value");
+    // The panel closing or showing another page during a drag removes the control: the drag ends with what it
+    // previewed, as one undo step.
+    begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(60.0))]);
+    assert!(drafting(&app), "a third drag");
+    let history = undo_len(&app);
+    super::end_removed(&mut app, &[GESTURE]);
+    assert!(!drafting(&app) && !app.session.in_interaction(), "a drag whose control went away");
+    assert_eq!((effect(&app).1["depth"].as_f64(), undo_len(&app)), (Some(60.0), history + 1), "the removed drag keeps its value as one step");
 }
 
 /// A bevel shape highlighted with the arrow keys leaves the effect as it was, Escape closes the list with nothing
@@ -947,6 +981,23 @@ fn grabs(app: &Rc<RefCell<VectorcraftApp>>, fixture: &mut Fixture, from: egui::P
         fixture.idle(1);
     }
     moved
+}
+
+/// A held drag of a graphic's handle previews the move without drafting rendered 3D effects, and its release records
+/// one undo step.
+#[test]
+fn a_graphic_handle_drag_does_not_draft_rendered_3d() {
+    let (mut app, _) = materials_app();
+    app.run("threeD.mapGraphic", json!({"symbol": "Graphic"})).unwrap();
+    let (app, mut fixture) = handles_fixture(app);
+    let history = undo_len(&app.borrow());
+    let (from, by) = (screen_at(150.0, 150.0), egui::vec2(12.0, 0.0));
+    fixture.drag_hold_at(from, by).settle();
+    assert!(app.borrow().session.in_interaction(), "the held drag previews the move");
+    assert!(!drafting(&app.borrow()), "a handle drag draws at the quality each effect holds");
+    fixture.release_at(from + by).settle();
+    assert!(!app.borrow().session.in_interaction());
+    assert_eq!(undo_len(&app.borrow()), history + 1, "the release records one undo step");
 }
 
 #[test]
