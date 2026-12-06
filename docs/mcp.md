@@ -13945,7 +13945,8 @@ came in. Both cases add a warning.
 `mediaWidth`, `mediaLength` (mm, from 1 to 100,000), `maxPasses` and `maxOvercut` give a machine's limits. A job
 whose toolpaths, overcut included, reach past the media's width or length, or left of or above its top-left corner,
 is refused, and so is one with more passes or a larger overcut than the machine takes. A limit left out is not
-checked. Every value is checked: one of the wrong type or out of range is an error, and nothing is written.
+checked. A job whose toolpaths, each pass and the overcut counted, would hold more than 2,000,000 points is refused
+before they are made. Every value is checked: one of the wrong type or out of range is an error, and nothing is written.
 
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the media's origin to the first path and from the end of each path to the start of the next, both in
@@ -13967,7 +13968,8 @@ followed by ETX, then a move below the cut, as the
 describes; the cutter's panel must be set to 0.1 mm steps). An HP-GL job with a coordinate outside -32,768 to 32,767
 units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. A job
 with a coordinate that, rounded to the language's units, falls outside `mediaWidth` or `mediaLength` is refused. Without
-`path` the bytes come back as `dataBase64`. The reply also gives `language`, `bytes`, `pathCount`, `cutLength`, `seconds` and `warnings`. The defaults,
+`path` the bytes come back as `dataBase64`. A `path` that names the file the document was read from, when reading it
+left things out, is refused unless `acknowledgeLoss` is true, as `document.export` does. The reply also gives `language`, `bytes`, `pathCount`, `cutLength`, `seconds` and `warnings`. The defaults,
 ranges, layout and order rules above are VectorCraft's own.
 
 ```json
@@ -13979,8 +13981,10 @@ ranges, layout and order rules above are VectorCraft's own.
 
 `cut.marks` (Object › Cutting › Add Registration Marks) adds the marks a cutter's optical sensor finds on a printed
 page, so that the cut lands on the print. They go around the artboard `artboard` (default the active one),
-`margin` mm in from each of its edges (default 10, from 0.25 to 100), on a locked top-level layer named Registration
-Marks, made above the other layers when there is none. The marks are filled or stroked in [Registration], so they
+`margin` mm in from each of its edges (default 10, from 0.25 to 100), on the locked top-level marks layer that
+`cut.marks` made, or on a new layer named Registration Marks above the other layers when there is none. The marks
+layer carries the data key `vectorcraft-registration-marks` with the artboard's id; another layer that only has the
+name is ordinary art, which `cut.marks` leaves alone and the cut commands cut. The marks are filled or stroked in [Registration], so they
 print on every plate. `system` picks the marks:
 
 - `"silhouette"` (the default): a 5 mm filled square at the top-left corner, and corner marks with 20 mm arms at the
@@ -13992,15 +13996,16 @@ print on every plate. `system` picks the marks:
 The shapes follow the published layout of these marks in the
 [inkscape-silhouette mark renderer](https://github.com/fablabnbg/inkscape-silhouette/blob/898057aa52e5c032f76c3fdfdbc26997138cc12a/render_silhouette_regmarks.py),
 and the arm length and stroke are the ones the program announces to the machine. Running `cut.marks` again replaces
-the marks on that layer as one undo step; the same marks again make no step. An artboard too small to keep the
+the marks on that layer and shows the layer, turns Print on and turns Template off, as one undo step; the same marks
+again on a shown, printed layer make no step. An artboard too small to keep the
 marks 41 mm apart on each side with the margin is an error. The reply gives `layer`, `ids`, `system`, `origin` (the
 first mark's top-left corner, mm from the artboard's top-left corner), `width` and `length` (mm from that corner to
 the corners of the top-right and bottom-left marks) and `changed`.
 
-While the Registration Marks layer is visible and holds marks, `cut.preview` and `cut.export` make a print-and-cut
+While the marks layer is visible and holds marks, `cut.preview` and `cut.export` make a print-and-cut
 job. They read the marks from where they lie, so moving a mark (unlock the layer first) moves the registration with
 it, and deleting the marks or hiding the layer turns it off. The layer must hold visible paths on one artboard
-(the smallest, when artboards nest): three, the top-left one a closed square and the others open corners, or four
+(the artboard the marks were put around while it holds them; else the smallest that does, when artboards nest): three, the top-left one a closed square and the others open corners, or four
 open corners, each painted (the square filled with axis-aligned 5 mm sides, the corners drawn with three
 handle-free corner anchors forming two axis-aligned 20 mm arms pointing inward and a solid 0.5 mm stroke with no
 dashes, width profile or brush, within 0.01 mm), without effects, not a guide, with each painted fill of the square
@@ -14010,19 +14015,19 @@ the bottom-left mark under it, and a fourth mark at the corner they make, which 
 them. Anything else is an error, and so is a layer that does not print (Print off, or a template layer), a clipping
 layer, a square with a drawn stroke, or a corner with a drawn fill, arrowheads, caps other than butt or a stroke
 that is not centered. `cut.marks` clears the layer's clipping when it writes the marks, and puts the layer back at
-full opacity in the Normal blending mode without an enabled opacity mask or effects. The marks, with the corners'
-strokes, and the art must also fit `mediaWidth` and `mediaLength` when they are given. The art is cut where it
+full opacity in the Normal blending mode without an enabled opacity mask or effects. The marks where they lie, with
+the corners' strokes, and the art must also fit `mediaWidth` and `mediaLength` when they are given. The art is cut where it
 lies on that artboard, not laid out, so the layout keys (`origin`, `position`, `scale`, `rotation`, the mirrors, `copies`,
 `columns`, `spacing`) are refused. The toolpaths and `bounds` are measured from the first mark, as the machine
 measures once it has found the marks, and art that reaches outside the marks is refused. Nothing on the
-Registration Marks layer is ever cut. `cut.preview` adds `registration`: `{system, origin, width, length}`, or null
+marks layer is ever cut. `cut.preview` adds `registration`: `{system, origin, width, length}`, or null
 without marks.
 
 A print-and-cut job exports only as `language: "silhouette"`: HP-GL and plain GP-GL have no command that makes the
 machine search for the marks. The `"silhouette"` language writes the GP-GL dialect of Silhouette cutters through
 craft-plotter, in 0.05 mm steps, for the machine generation `generation` (`"legacy"`, `"cameo3"` or `"cameo4"`, the
 default; refused with another language). Without `mediaWidth` and `mediaLength`, the cutting region the program
-announces reaches the cut and the marks on the page. With marks, the setup is followed by the mark settings and the
+announces reaches the cut and the marks on the page, rounded out to the next 0.05 mm step. With marks, the setup is followed by the mark settings and the
 search
 (`TB123` for three marks, `TB124` for four, with the marks' span and the first mark's position, as the
 [inkscape-silhouette driver](https://github.com/fablabnbg/inkscape-silhouette/blob/898057aa52e5c032f76c3fdfdbc26997138cc12a/silhouette/Graphtec.py)

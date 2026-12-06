@@ -75,6 +75,12 @@ pub enum Error {
     /// The objects hold more points than a job may.
     #[error("the paths hold more than {} points once flattened", craft_plotter::MAX_POINTS)]
     TooManyPoints,
+    /// The toolpaths, with every pass and the overcut, hold more points than a job may.
+    #[error(
+        "the toolpaths hold more than {} points with every pass and the overcut counted: use fewer passes or copies, or a larger tolerance",
+        craft_plotter::MAX_POINTS
+    )]
+    TooManyToolpathPoints,
     /// The laid-out job does not fit the machine's limits; the message says how.
     #[error("{0}")]
     PastLimits(String),
@@ -267,6 +273,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     let (paths, partly) = order(placed.paths);
     warnings.extend(partly.map(str::to_string));
     let path_count = paths.len();
+    check_toolpath_points(&paths, options)?;
     let job = craft_plotter::Job {
         operations: vec![craft_plotter::Operation {
             holder: 1,
@@ -336,6 +343,19 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     })
 }
 
+/// An error when the toolpaths craft-plotter would make of `paths`, each pass and the overcut
+/// counted, hold more than [`craft_plotter::MAX_POINTS`] points. Checked before they are made.
+fn check_toolpath_points(paths: &[craft_plotter::Path], options: &Options) -> Result<(), Error> {
+    let mut per_pass = 0usize;
+    for path in paths.iter().filter(|p| p.len() >= 2) {
+        per_pass += if options.overcut_mm > 0.0 { craft_plotter::overcut_path(path, options.overcut_mm).len() } else { path.len() };
+        if per_pass.saturating_mul(usize::from(options.passes.max(1))) > craft_plotter::MAX_POINTS {
+            return Err(Error::TooManyToolpathPoints);
+        }
+    }
+    Ok(())
+}
+
 /// `paths` (document points) where they lie on the page of `page`, mm: the print-and-cut layout.
 fn on_page(paths: &[Vec<kurbo::Point>], page: &PrintAndCut) -> Result<layout::Placed, Error> {
     let points: usize = paths.iter().map(Vec::len).sum();
@@ -386,7 +406,7 @@ pub fn encode(plan: &Plan, language: Language) -> Result<Encoded, Error> {
 /// the setup, and [`Encoded::wait_at_byte`] says where. An error when a coordinate, rounded to
 /// 0.05 mm, falls outside the media.
 pub fn encode_silhouette(plan: &Plan, generation: Generation) -> Result<Encoded, Error> {
-    use craft_plotter::gpgl::silhouette::{Setup, encode};
+    use craft_plotter::gpgl::silhouette::{SU_PER_MM, Setup, encode};
     check_rounded(plan, Language::Silhouette)?;
     let (right, down) = match plan.marks {
         Some(m) => {
@@ -395,10 +415,13 @@ pub fn encode_silhouette(plan: &Plan, generation: Generation) -> Result<Encoded,
         }
         None => (plan.bounds_mm[2].max(0.0), plan.bounds_mm[3].max(0.0)),
     };
+    // An extent taken from the cut and the marks is rounded out to the next 0.05 mm step, so the
+    // region the encoder announces reaches all of it. A media size given is announced as it is.
+    let out = |mm: f64| ((mm * SU_PER_MM - EDGE_SLACK_MM).ceil() / SU_PER_MM).max(0.0);
     let setup = Setup {
         generation,
-        area_down_mm: plan.media_length_mm.unwrap_or(down),
-        area_right_mm: plan.media_width_mm.unwrap_or(right),
+        area_down_mm: plan.media_length_mm.unwrap_or_else(|| out(down)),
+        area_right_mm: plan.media_width_mm.unwrap_or_else(|| out(right)),
         ..Setup::default()
     };
     let program = encode(&setup, &plan.job)?;

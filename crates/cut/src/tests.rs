@@ -233,11 +233,14 @@ fn past_the_work_limit_paths_keep_their_order_and_inner_paths_still_come_first()
         })
         .collect();
     paths.push(vec![(10.0, 10.0), (35.0, 10.0), (35.0, 35.0), (10.0, 35.0), (10.0, 10.0)]);
+    // A ring around the far square, painted before it: both still wait when the picks run out.
+    paths.insert(0, vec![(4007.0, 10.0), (4030.0, 10.0), (4030.0, 35.0), (4007.0, 35.0), (4007.0, 10.0)]);
     let (ordered, warning) = order(paths.clone());
     assert_eq!(warning, Some(order::UNSORTED));
     assert_eq!(ordered.len(), paths.len());
     let at = |start: (f64, f64)| ordered.iter().position(|p| p[0] == start).unwrap();
     assert!(at((20.0, 20.0)) < at((10.0, 10.0)), "the square inside the ring is cut before it");
+    assert!(at((4010.0, 20.0)) < at((4007.0, 10.0)), "past the picks, the far square is cut before the ring painted first");
     // The nearest-first picks start at the near end of the row and run out before the far end;
     // from there the rest keep paint order, right to left.
     let far = at((20.0 + 399.0 * 10.0, 20.0));
@@ -585,4 +588,61 @@ fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
     assert!(export(&across(1.06), width(1.06), Language::Silhouette).is_ok());
     assert!(matches!(export(&along(1.08), length(1.08), Language::Silhouette), Err(Error::PastLimits(_))));
     assert!(export(&along(1.06), length(1.06), Language::Silhouette).is_ok());
+}
+
+#[test]
+fn toolpaths_past_the_point_limit_with_passes_and_overcut_are_refused_before_they_are_made() {
+    // 100,000 points in a zigzag: every corner is sharp, so an overcut adds two points at each.
+    let zigzag: Vec<(f64, f64)> = (0..100_000).map(|i| (f64::from(i) * 0.1, f64::from(i % 2))).collect();
+    let line = poly(1, &zigzag, false);
+    // 5 mm in from the media's corner, so the overcut past the top corners stays on the media.
+    let layout = Layout { position_mm: (5.0, 5.0), ..Layout::default() };
+    let with = |passes: u8, overcut_mm: f64| plan(&[&line], &Options { passes, overcut_mm, layout: layout.clone(), ..Options::default() });
+    // Ten passes of the plain path hold a million points: a job with several passes is still taken.
+    let ten = with(10, 0.0).unwrap();
+    assert_eq!(ten.toolpaths.iter().map(Vec::len).sum::<usize>(), 1_000_000);
+    // With the overcut each pass holds about 300,000 points: ten of them pass the limit.
+    assert_eq!(with(10, 0.5), Err(Error::TooManyToolpathPoints));
+    assert!(with(6, 0.5).is_ok());
+}
+
+#[test]
+fn the_silhouette_region_taken_from_the_marks_is_rounded_out_to_reach_them() {
+    // On A4 with a 10.03 mm margin, the top-right corner's stroke reaches 200.22 mm across.
+    let marks = Marks::on_page(MarkSystem::Silhouette, A4.0, A4.1, 10.03).unwrap();
+    let options = Options { print_and_cut: Some(PrintAndCut { page_origin_pt: (0.0, 0.0), marks }), ..Options::default() };
+    let sq = square(1, pt(50.0), pt(60.0), pt(10.0));
+    let plan = plan(&[&sq], &options).unwrap();
+    let bytes = encode(&plan, Language::Silhouette).unwrap().bytes;
+    let program = String::from_utf8_lossy(&bytes);
+    let area = program.split('\x03').find_map(|c| c.strip_prefix('Z')).unwrap();
+    let (down, right) = area.split_once(',').unwrap();
+    let (down, right) = (down.parse::<f64>().unwrap(), right.parse::<f64>().unwrap());
+    assert!(right * 0.05 >= marks.extent()[2] && down * 0.05 >= marks.extent()[3], "{area} for {:?}", marks.extent());
+    assert_eq!(right, 4005.0, "{area}");
+    // A media width given is announced as it is.
+    let given = Options { limits: Limits { media_width_mm: Some(201.0), ..Limits::default() }, ..options };
+    let bytes = encode(&super::plan(&[&sq], &given).unwrap(), Language::Silhouette).unwrap().bytes;
+    let program = String::from_utf8_lossy(&bytes);
+    let area = program.split('\x03').find_map(|c| c.strip_prefix('Z')).unwrap();
+    assert!(area.ends_with(",4020"), "{area}");
+}
+
+#[test]
+fn marks_read_back_a_rounding_error_short_of_the_least_span_are_taken() {
+    let placed = Marks::on_page(MarkSystem::Silhouette, 61.0, 61.0, 10.0).unwrap();
+    let short = |by: f64| {
+        let mut shapes = placed.marks();
+        for mark in &mut shapes[1..] {
+            if let marks::Mark::Corner(pts) = mark {
+                for p in pts.iter_mut() {
+                    p.0 -= by;
+                    p.1 -= by;
+                }
+            }
+        }
+        Marks::from_marks(&shapes)
+    };
+    assert!(short(1e-14).is_ok());
+    assert!(matches!(short(0.001), Err(Error::Invalid(_))));
 }

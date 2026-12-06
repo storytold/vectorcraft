@@ -3,9 +3,9 @@
 //! cutter language. Neither changes the document.
 //!
 //! `cut.marks` adds registration marks for print and cut on a locked top-level layer named
-//! [`MARKS_LAYER`]. While that layer is visible and holds marks, the cut commands read the marks
-//! from where they lie: the cut follows the printed page and the program searches for the marks.
-//! The layer's objects are never cut.
+//! [`MARKS_LAYER`] that carries [`MARKS_KEY`]. While that layer is visible and holds marks, the cut
+//! commands read the marks from where they lie: the cut follows the printed page and the program
+//! searches for the marks. The layer's objects are never cut.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use vectorcraft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, shape
 use super::panelcmds::artboard_at;
 use super::{CommandSpec, Result, Session, bad, checked_ids_or_selection, cmd, finite_numbers, has_doc, index_opt, number_or, switch_or, text_param};
 
-/// The top-level layer that holds the registration marks.
+/// The name of the top-level layer `cut.marks` makes for the registration marks.
 pub(crate) const MARKS_LAYER: &str = "Registration Marks";
 
 /// The time estimate's speed by default, mm per second.
@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Cut File",
             [],
             None,
-            "{path?: the file to write (without it the bytes come back as dataBase64), language?: \"hpgl\"|\"gpgl\"|\"silhouette\" (hpgl; with registration marks: silhouette, the only one with a mark search), generation?: \"legacy\"|\"cameo3\"|\"cameo4\" (cameo4; the Silhouette machine generation, silhouette only), …the layout and cutting keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program, refusing a job whose coordinates, rounded to the language's units, fall outside mediaWidth or mediaLength; changes nothing in the document. With registration marks the program searches for them before it cuts → {path?, dataBase64?, language, bytes, waitAtByte?: with registration marks, how many bytes go to the machine before it searches for them (a sender waits for the marks to be found before sending the rest), pathCount, cutLength: mm, seconds, warnings}",
+            "{path?: the file to write (without it the bytes come back as dataBase64), acknowledgeLoss?: false (true to write over the file the document was read from when reading it left things out; refused otherwise), language?: \"hpgl\"|\"gpgl\"|\"silhouette\" (hpgl; with registration marks: silhouette, the only one with a mark search), generation?: \"legacy\"|\"cameo3\"|\"cameo4\" (cameo4; the Silhouette machine generation, silhouette only), …the layout and cutting keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program, refusing a job whose coordinates, rounded to the language's units, fall outside mediaWidth or mediaLength; changes nothing in the document. With registration marks the program searches for them before it cuts → {path?, dataBase64?, language, bytes, waitAtByte?: with registration marks, how many bytes go to the machine before it searches for them (a sender waits for the marks to be found before sending the rest), pathCount, cutLength: mm, seconds, warnings}",
             has_doc,
             export
         ),
@@ -53,16 +53,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Registration Marks",
             ["Object", "Cutting"],
             None,
-            "{system?: \"silhouette\"|\"silhouette-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on a locked top-level layer named Registration Marks, made above the others when there is none; the marks already on it are replaced, as one undo step, and identical marks make no step. While that layer is visible and holds marks, cut.preview and cut.export cut the art where it lies on the marks' artboard, measured from the first mark, never cut the marks, and refuse the layout keys and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner, width: mm between the marks across, length: mm between the marks down, changed}",
+            "{system?: \"silhouette\"|\"silhouette-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on the locked top-level marks layer this command made, or on a new layer named Registration Marks above the others when there is none (another layer of that name is left alone and cut as art); the marks already on the marks layer are replaced, and the layer is shown, printed and not a template, as one undo step, and identical marks make no step. While that layer is visible and holds marks, cut.preview and cut.export cut the art where it lies on the marks' artboard (the one they were put around while it still holds them), measured from the first mark, never cut the marks, and refuse the layout keys and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner, width: mm between the marks across, length: mm between the marks down, changed}",
             has_doc,
             add_marks
         ),
     ]
 }
 
-/// The topmost top-level layer named [`MARKS_LAYER`].
+/// The data key ([`vectorcraft_doc::ObjectAttributes::data`]) that marks the layer `cut.marks`
+/// made, its value the id of the artboard the marks were put around. A layer the user named
+/// [`MARKS_LAYER`] without it is ordinary art.
+pub(crate) const MARKS_KEY: &str = "vectorcraft-registration-marks";
+
+/// The id of the artboard `layer` holds registration marks for, when `layer` is the marks layer.
+fn marks_artboard(layer: &Node) -> Option<u32> {
+    let attrs = layer.extras().attrs.as_deref()?;
+    attrs.data.iter().find(|(k, _)| k == MARKS_KEY).and_then(|(_, v)| v.parse().ok())
+}
+
+/// The topmost top-level layer that `cut.marks` made ([`MARKS_KEY`]).
 fn marks_layer(d: &Document) -> Option<NodeId> {
-    d.layers.iter().rev().find(|l| matches!(l.kind, NodeKind::Layer { .. }) && l.name.as_deref() == Some(MARKS_LAYER)).map(|l| l.id)
+    d.layers.iter().rev().find(|l| matches!(l.kind, NodeKind::Layer { .. }) && marks_artboard(l).is_some()).map(|l| l.id)
 }
 
 /// The index of the view's active artboard: when the document no longer has it, the artboard the
@@ -113,7 +124,7 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given = artboard_at(&st.doc, p, "artboard", C)?;
     let index = given.unwrap_or_else(|| active_artboard(st));
-    let Some(board) = st.doc.artboards.get(index).map(|a| a.rect) else { return Err(bad(C, "no such artboard")) };
+    let Some((board, board_id)) = st.doc.artboards.get(index).map(|a| (a.rect, a.id)) else { return Err(bad(C, "no such artboard")) };
     let wanted = Marks::on_page(system, board.width() * MM_PER_PT, board.height() * MM_PER_PT, margin).map_err(|e| bad(C, e.to_string()))?;
     if given.is_none() {
         s.note_journal("artboard", json!(index));
@@ -131,10 +142,13 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let origin = board.origin();
     let d = &s.doc()?.doc;
-    // The same marks already on a locked layer without clipping or altered appearance: nothing to do.
+    // The same marks for the same artboard already on a locked, shown and printed layer without
+    // clipping or altered appearance: nothing to do.
     if let Some(layer) = marks_layer(d).and_then(|id| d.node(id)).filter(|l| {
         l.locked
-            && matches!(l.kind, NodeKind::Layer { clip: false, .. })
+            && l.visible
+            && marks_artboard(l) == Some(board_id)
+            && matches!(l.kind, NodeKind::Layer { clip: false, printable: true, template: false, .. })
             && l.opacity == 1.0
             && l.blend == BlendMode::Normal
             && l.extras().mask.as_ref().is_none_or(|m| m.disabled)
@@ -154,6 +168,15 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         let Some(n) = d.node_mut(layer) else { return Err(bad(C, "the registration marks layer is gone")) };
         n.locked = true;
+        n.visible = true;
+        if let NodeKind::Layer { printable, template, .. } = &mut n.kind {
+            *printable = true;
+            *template = false;
+        }
+        n.edit_attrs(|a| match a.data.iter_mut().find(|(k, _)| k == MARKS_KEY) {
+            Some((_, v)) => *v = board_id.to_string(),
+            None => a.data.push((MARKS_KEY.to_string(), board_id.to_string())),
+        });
         n.set_clips(false);
         n.opacity = 1.0;
         n.blend = BlendMode::Normal;
@@ -348,8 +371,10 @@ fn print_and_cut(d: &Document, cmd: &str) -> Result<Option<PrintAndCut>> {
         let r = r.inflate(1e-6, 1e-6);
         r.contains(Point::new(all.x0, all.y0)) && r.contains(Point::new(all.x1, all.y1))
     };
-    // Of nested artboards that hold the marks, the smallest is the page they were put on.
-    let Some(page) = d.artboards.iter().map(|a| a.rect).filter(on).min_by(|a, b| a.area().total_cmp(&b.area())) else {
+    // The page is the artboard the marks were put around while it still holds them; else, of
+    // nested artboards that hold the marks, the smallest.
+    let chosen = marks_artboard(layer).and_then(|id| d.artboards.iter().find(|a| a.id == id)).map(|a| a.rect).filter(on);
+    let Some(page) = chosen.or_else(|| d.artboards.iter().map(|a| a.rect).filter(on).min_by(|a, b| a.area().total_cmp(&b.area()))) else {
         return Err(bad(cmd, "the registration marks do not lie on one artboard: move them onto the artboard that is printed"));
     };
     let mm = |(x, y): (f64, f64)| ((x - page.x0) * MM_PER_PT, (y - page.y0) * MM_PER_PT);
@@ -411,6 +436,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if path.is_some_and(str::is_empty) {
         return Err(bad(C, "`path` is empty"));
     }
+    if let Some(path) = path {
+        // Writing over the file the document was read from would lose what reading it left out.
+        super::fileio::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
+    }
     let (mut plan, speed) = planned(s, p, C)?;
     let encoded = match language {
         Language::Silhouette => vectorcraft_cut::encode_silhouette(&plan, generation),
@@ -454,8 +483,10 @@ fn planned(s: &Session, p: &Value, cmd: &str) -> Result<(Plan, f64)> {
     }
     let mut ids = checked_ids_or_selection(s, p, cmd)?;
     let doc = &s.doc()?.doc;
-    // The registration marks are printed, never cut: nothing on a layer of that name is.
-    let on_marks_layer = |id: NodeId| doc.layer_of(id).and_then(|l| doc.node(l)).is_some_and(|l| l.name.as_deref() == Some(MARKS_LAYER));
+    // The registration marks are printed, never cut: nothing on the marks layer is. Another layer
+    // with the same name is ordinary art.
+    let marks = marks_layer(doc);
+    let on_marks_layer = |id: NodeId| marks.is_some() && doc.layer_of(id) == marks;
     let mut seen = HashSet::new();
     ids.retain(|&id| seen.insert(id) && !on_marks_layer(id));
     if ids.is_empty() {

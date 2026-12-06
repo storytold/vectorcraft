@@ -299,7 +299,10 @@ fn the_exported_program_searches_for_the_marks_before_it_cuts() {
     let data = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
     let at = out["waitAtByte"].as_u64().unwrap() as usize;
     let (before, after) = data.split_at(at);
-    assert!(String::from_utf8_lossy(before).ends_with("\x03") && String::from_utf8_lossy(before).contains("TB123,"), "{out}");
+    let before_text = String::from_utf8_lossy(before);
+    // The last command before the wait is the mark search itself.
+    let last = before_text.strip_suffix('\x03').and_then(|t| t.rsplit('\x03').next());
+    assert!(last.is_some_and(|c| c.starts_with("TB123,")), "{last:?} in {out}");
     assert!(String::from_utf8_lossy(after).contains("D"), "{out}");
     // HP-GL and plain GP-GL have no mark search.
     assert!(s.execute("cut.export", &json!({"ids": [r]})).is_err());
@@ -539,4 +542,132 @@ fn a_hidden_mark_is_restored_and_a_marks_layer_that_does_not_print_is_refused() 
     assert!(s.execute("cut.preview", &json!({"ids": [r]})).is_err());
     s.execute("layer.setProps", &json!({"id": layer, "printable": true, "template": true})).unwrap();
     assert!(s.execute("cut.preview", &json!({"ids": [r]})).is_err());
+}
+
+fn layer_node(s: &Session, layer: u64) -> vectorcraft_doc::Node {
+    s.doc().unwrap().doc.node(NodeId(layer)).unwrap().clone()
+}
+
+#[test]
+fn add_registration_marks_shows_and_prints_its_layer_again_in_one_step() {
+    for props in [json!({"visible": false}), json!({"printable": false}), json!({"template": true})] {
+        let mut s = session();
+        let (r, marks) = marked_page(&mut s);
+        let layer = marks["layer"].as_u64().unwrap();
+        s.execute("layer.setProps", &{
+            let mut p = props.clone();
+            p["id"] = json!(layer);
+            p
+        })
+        .unwrap();
+        s.execute("layer.setProps", &json!({"id": layer, "locked": true})).unwrap();
+        let before = undo_len(&s);
+        let repaired = s.execute("cut.marks", &json!({})).unwrap();
+        assert_eq!(repaired["changed"], true, "{props}");
+        assert_eq!(undo_len(&s), before + 1, "{props}");
+        let n = layer_node(&s, layer);
+        assert!(n.visible && matches!(n.kind, NodeKind::Layer { printable: true, template: false, .. }), "{props}");
+        let out = s.execute("cut.preview", &json!({"ids": [r]})).unwrap();
+        assert_eq!(out["registration"]["system"], "silhouette", "{props}");
+        assert_eq!(s.execute("cut.marks", &json!({})).unwrap()["changed"], false, "{props}");
+    }
+    // Hiding the layer afterward still turns the registration off, and a layer made nonprinting is refused.
+    let mut s = session();
+    let (r, marks) = marked_page(&mut s);
+    let layer = marks["layer"].as_u64().unwrap();
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    assert_eq!(s.execute("cut.preview", &json!({"ids": [r]})).unwrap()["registration"], Value::Null);
+    s.execute("layer.setProps", &json!({"id": layer, "visible": true, "printable": false})).unwrap();
+    assert!(s.execute("cut.preview", &json!({"ids": [r]})).is_err());
+}
+
+#[test]
+fn a_layer_the_user_named_registration_marks_keeps_its_art_and_is_cut() {
+    let mut s = session();
+    let user_layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("layer.setProps", &json!({"id": user_layer.0, "name": "Registration Marks"})).unwrap();
+    let r = id_of(&s.execute("shape.rectangle", &json!({"x": pt(50.0), "y": pt(60.0), "width": pt(10.0), "height": pt(10.0)})).unwrap());
+    assert_eq!(s.doc().unwrap().doc.layer_of(NodeId(r)), Some(user_layer));
+    let marks = s.execute("cut.marks", &json!({})).unwrap();
+    // The marks go on a layer of their own; the user's layer keeps the rectangle.
+    assert_ne!(marks["layer"].as_u64(), Some(user_layer.0));
+    assert_eq!(layer_node(&s, user_layer.0).children().unwrap().len(), 1);
+    assert!(s.doc().unwrap().doc.node(NodeId(r)).is_some());
+    // The rectangle is cut: only the marks layer is left out of the cut.
+    let out = s.execute("cut.preview", &json!({"ids": [r]})).unwrap();
+    assert_eq!((out["pathCount"].as_u64(), &out["registration"]["system"]), (Some(1), &json!("silhouette")), "{out}");
+    // Running it again replaces the marks on the same layer, not the user's.
+    let again = s.execute("cut.marks", &json!({"system": "silhouette-4"})).unwrap();
+    assert_eq!(again["layer"], marks["layer"]);
+    assert_eq!(layer_node(&s, user_layer.0).children().unwrap().len(), 1);
+}
+
+#[test]
+fn marks_put_around_an_artboard_are_measured_from_it_while_another_lies_inside() {
+    let mut s = session();
+    // Artboard 1 lies 5 mm inside artboard 0 (800 x 600 pt) on every side.
+    s.execute("artboard.new", &json!({"x": pt(5.0), "y": pt(5.0), "width": 800.0 - pt(10.0), "height": 600.0 - pt(10.0)})).unwrap();
+    let r = id_of(&s.execute("shape.rectangle", &json!({"x": pt(50.0), "y": pt(60.0), "width": 20, "height": 20})).unwrap());
+    s.execute("cut.marks", &json!({"artboard": 0})).unwrap();
+    let out = s.execute("cut.preview", &json!({"ids": [r]})).unwrap();
+    assert_eq!(out["registration"]["origin"], json!([10.0, 10.0]), "{out}");
+    // The outer sheet's top-right mark reaches 272.47 mm across with its stroke.
+    let reach = 800.0 * 25.4 / 72.0 - 10.0 + 0.25;
+    assert!(s.execute("cut.preview", &json!({"ids": [r], "mediaWidth": reach - 3.0})).is_err());
+    assert!(s.execute("cut.preview", &json!({"ids": [r], "mediaWidth": reach + 0.001})).is_ok());
+}
+
+#[test]
+fn the_media_is_checked_against_the_marks_where_they_lie() {
+    let mut s = session();
+    let r = id_of(&s.execute("shape.rectangle", &json!({"x": pt(50.0), "y": pt(60.0), "width": pt(10.0), "height": pt(10.0)})).unwrap());
+    let marks = s.execute("cut.marks", &json!({"system": "silhouette-4"})).unwrap();
+    let reach = 800.0 * 25.4 / 72.0 - 10.0 + 0.25;
+    let media = reach + 0.004;
+    assert!(s.execute("cut.preview", &json!({"ids": [r], "mediaWidth": media})).is_ok());
+    // The bottom-right mark moves 0.008 mm right: still in line, but its stroke passes the media.
+    s.execute("layer.setProps", &json!({"id": marks["layer"], "locked": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [ids_of(&marks)[3]]})).unwrap();
+    s.execute("object.move", &json!({"dx": pt(0.008), "dy": 0})).unwrap();
+    assert!(s.execute("cut.preview", &json!({"ids": [r]})).is_ok());
+    let error = s.execute("cut.preview", &json!({"ids": [r], "mediaWidth": media})).unwrap_err().to_string();
+    assert!(error.contains("past the media's width"), "{error}");
+}
+
+#[test]
+fn marks_at_the_least_span_on_a_moved_artboard_are_read_back() {
+    let mut s = session();
+    // 61 mm wide, 200 pt from the origin: the marks lie exactly 41 mm apart across.
+    s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 172.91338582677167, "height": 400})).unwrap();
+    let r = id_of(&s.execute("shape.rectangle", &json!({"x": 200.0 + pt(25.0), "y": pt(25.0), "width": pt(5.0), "height": pt(5.0)})).unwrap());
+    let marks = s.execute("cut.marks", &json!({"artboard": 1})).unwrap();
+    assert!((marks["width"].as_f64().unwrap() - 41.0).abs() < 1e-9, "{marks}");
+    let out = s.execute("cut.preview", &json!({"ids": [r]})).unwrap();
+    assert!((out["registration"]["width"].as_f64().unwrap() - 41.0).abs() < 1e-3, "{out}");
+    assert!(s.execute("cut.export", &json!({"ids": [r], "language": "silhouette"})).is_ok());
+    // A span really short of it is refused.
+    s.execute("artboard.new", &json!({"x": 400, "y": 0, "width": 172.0, "height": 400})).unwrap();
+    assert!(s.execute("cut.marks", &json!({"artboard": 2})).is_err());
+}
+
+#[test]
+fn export_does_not_write_over_the_file_an_import_left_things_out_of() {
+    let mut s = session();
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0)]);
+    let dir = vectorcraft_testkit::TempDir::new("cut-export-lossy");
+    let source = dir.join("art.cdr");
+    std::fs::write(&source, b"original").unwrap();
+    let source = source.to_string_lossy().to_string();
+    let st = s.doc_mut().unwrap();
+    st.imported_from = Some(source.clone());
+    st.import_losses.push("test import omitted artwork".into());
+    let error = s.execute("cut.export", &json!({"ids": [l], "path": source})).unwrap_err().to_string();
+    assert!(error.contains("acknowledgeLoss"), "{error}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    // Another file, the bytes in the reply, or an acknowledged loss are written.
+    let other = dir.join("art.plt");
+    assert!(s.execute("cut.export", &json!({"ids": [l], "path": other.to_string_lossy()})).is_ok());
+    assert!(s.execute("cut.export", &json!({"ids": [l]})).is_ok());
+    s.execute("cut.export", &json!({"ids": [l], "path": source, "acknowledgeLoss": true})).unwrap();
+    assert_ne!(std::fs::read(&source).unwrap(), b"original");
 }

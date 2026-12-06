@@ -22,6 +22,8 @@ pub const MARGIN_MM: RangeInclusive<f64> = (STROKE_MM / 2.0)..=100.0;
 pub const DEFAULT_MARGIN_MM: f64 = 10.0;
 /// How far apart the marks must lie on each axis, mm: room for two arms that do not touch.
 const MIN_SPAN_MM: f64 = 2.0 * ARM_MM + 1.0;
+/// How far short of [`MIN_SPAN_MM`] a span may measure and still be taken, mm.
+const SPAN_SLACK_MM: f64 = 1e-6;
 
 /// A kind of registration marks a cutter can find.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,6 +93,8 @@ pub struct Marks {
     pub width_mm: f64,
     /// From the first mark's top edge to the corner of the bottom-left mark.
     pub length_mm: f64,
+    /// The printed extent of the marks as they lie, strokes included: `[x0, y0, x1, y1]`.
+    printed_mm: [f64; 4],
 }
 
 impl Marks {
@@ -100,7 +104,14 @@ impl Marks {
         if !MARGIN_MM.contains(&margin_mm) {
             return Err(Error::Invalid("the margin must be from 0.25 to 100 mm".into()));
         }
-        let marks = Self { system, origin_mm: (margin_mm, margin_mm), width_mm: width_mm - 2.0 * margin_mm, length_mm: length_mm - 2.0 * margin_mm };
+        let mut marks = Self {
+            system,
+            origin_mm: (margin_mm, margin_mm),
+            width_mm: width_mm - 2.0 * margin_mm,
+            length_mm: length_mm - 2.0 * margin_mm,
+            printed_mm: [0.0; 4],
+        };
+        marks.printed_mm = printed(&marks.marks());
         marks.check().map_err(|_| {
             Error::Invalid(format!(
                 "the page is too small for registration marks {margin_mm} mm in from its edges: they need {} mm between them on each side",
@@ -159,7 +170,13 @@ impl Marks {
             }
         }
         let first = boxes[nearest];
-        let marks = Self { system, origin_mm: (first[0], first[1]), width_mm: boxes[right][2] - first[0], length_mm: boxes[below][3] - first[1] };
+        let marks = Self {
+            system,
+            origin_mm: (first[0], first[1]),
+            width_mm: boxes[right][2] - first[0],
+            length_mm: boxes[below][3] - first[1],
+            printed_mm: printed(marks),
+        };
         marks.check()?;
         // The machine searches for the other marks in line with the first: the top-right mark at
         // its top edge, the bottom-left at its left edge, a fourth at the corner they make.
@@ -178,7 +195,10 @@ impl Marks {
 
     fn check(&self) -> Result<(), Error> {
         let spans = [self.origin_mm.0, self.origin_mm.1, self.width_mm, self.length_mm];
-        if spans.iter().all(|v| v.is_finite()) && self.width_mm >= MIN_SPAN_MM && self.length_mm >= MIN_SPAN_MM {
+        // Marks made at the smallest span and read back from document points can come back a
+        // rounding error short of it.
+        let least = MIN_SPAN_MM - SPAN_SLACK_MM;
+        if spans.iter().all(|v| v.is_finite()) && self.width_mm >= least && self.length_mm >= least {
             Ok(())
         } else {
             Err(Error::Invalid(format!("the registration marks lie too close together: they need {MIN_SPAN_MM} mm between them on each side")))
@@ -203,15 +223,24 @@ impl Marks {
         out
     }
 
-    /// The printed extent of the marks, including their strokes: `[x0, y0, x1, y1]`.
+    /// The printed extent of the marks, including their strokes: `[x0, y0, x1, y1]`. Marks read
+    /// with [`Marks::from_marks`] give the extent of the marks as they lie, which may differ from
+    /// [`Marks::marks`] by the 0.01 mm each mark may lie out of line.
     pub fn extent(&self) -> [f64; 4] {
-        self.marks().iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, mark| {
-            let [x0, y0, x1, y1] = mark.bounds();
-            let grow = if matches!(mark, Mark::Corner(_)) { STROKE_MM / 2.0 } else { 0.0 };
-            [b[0].min(x0 - grow), b[1].min(y0 - grow), b[2].max(x1 + grow), b[3].max(y1 + grow)]
-        })
+        self.printed_mm
     }
+}
 
+/// The printed extent of `marks`, the corners' strokes included: `[x0, y0, x1, y1]`.
+fn printed(marks: &[Mark]) -> [f64; 4] {
+    marks.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, mark| {
+        let [x0, y0, x1, y1] = mark.bounds();
+        let grow = if matches!(mark, Mark::Corner(_)) { STROKE_MM / 2.0 } else { 0.0 };
+        [b[0].min(x0 - grow), b[1].min(y0 - grow), b[2].max(x1 + grow), b[3].max(y1 + grow)]
+    })
+}
+
+impl Marks {
     /// The box the art to cut must lie in: between the marks, `[x0, y0, x1, y1]`.
     pub fn inside(&self) -> [f64; 4] {
         let (x0, y0) = self.origin_mm;
