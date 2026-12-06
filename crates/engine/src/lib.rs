@@ -275,6 +275,11 @@ pub struct Session {
     /// A filter's output that a run made in the background handed in for `plugin.run` to apply
     /// ([`cmd::plugin::FilterRun::hand_in`]); the next `plugin.run` takes it.
     plugin_output: Option<cmd::plugin::HandedIn>,
+    /// What each panel plug-in keeps between its events, by plug-in id (`plugin.panelEvent`): the
+    /// `state` it last returned, handed back with its next event, with the plug-in's
+    /// [`vectorcraft_plugins::registry::removed_at`] when it was given the state it answered: a
+    /// removal in any session since ends it. Not saved.
+    panel_states: std::collections::BTreeMap<String, (u64, serde_json::Value)>,
     /// The modules a load in another place checked, with the manifest it read
     /// ([`Session::hand_in_checked_plugin`]), the newest last.
     plugin_checked: Vec<cmd::plugin::Checked>,

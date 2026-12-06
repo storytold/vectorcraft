@@ -12,14 +12,15 @@ use crate::UiState;
 use crate::i18n::LangExt as _;
 
 /// Canonical panel id for `window.panel`: a dock tab's or an icon panel's id or display label,
-/// matched case-insensitively (`"Layers"`, `"swatches"`, `"Color Guide"`), or a library panel's id
-/// as it is (`library:swatches:pastels`).
+/// matched case-insensitively (`"Layers"`, `"swatches"`, `"Color Guide"`), or a library or plug-in
+/// panel's id as it is (`library:swatches:pastels`, `plugin:org.example.shapes`).
 pub(crate) fn normalize_panel(input: &str) -> Option<&str> {
     let name = input.trim();
     crate::state::all_panels()
         .find(|(id, label)| name.eq_ignore_ascii_case(id) || name.eq_ignore_ascii_case(label))
         .map(|(id, _)| id)
         .or_else(|| crate::panels::library_panel::parse(input).map(|_| input))
+        .or_else(|| crate::panels::plugin_panel::parse(input).map(|_| input))
 }
 
 /// The dock panel of the `toolbar` param: a toolbar made with New Toolbar, or the Tools panel.
@@ -1017,6 +1018,7 @@ fn run_ui_part8(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Ok(Value::Null)
         }
         "window.swatchLibrary" => crate::panels::swatches::open_library(app, p),
+        "window.pluginPanel" => crate::panels::plugin_panel::open_command(app, p),
         "window.swatchLibrary.other" => crate::panels::swatches::other_library(app, s("path")),
         "ui.saveSwatchLibrary" => {
             let names = p.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());

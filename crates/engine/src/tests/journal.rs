@@ -394,6 +394,30 @@ fn a_save_in_a_batch_records_its_date_and_replays_it() {
     assert_eq!(action[1].1["commands"][0], steps[0]);
 }
 
+/// A batch with `fileAccess: false` refuses a step that writes a file and rolls back, its journal
+/// entry keeps the flag (a replay and an action run as confined), and a value other than a bool is
+/// refused before any step runs.
+#[test]
+fn a_batch_without_file_access_writes_no_file_and_journals_it() {
+    let dir = vectorcraft_testkit::TempDir::new("journal-batch-nofiles");
+    let path = dir.join("a.vectorcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let rect = json!({"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 50, "height": 40}});
+    let save = json!({"command": "document.save", "params": {"path": path}});
+    let nodes = s.doc().unwrap().doc.node_count();
+    assert!(s.execute("command.batch", &json!({"commands": [rect, save], "fileAccess": false})).is_err());
+    assert!(!dir.join("a.vectorcraft").exists(), "no file is written");
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes, "the batch rolls back");
+    let e = s.execute("command.batch", &json!({"commands": [rect], "fileAccess": "no"})).unwrap_err();
+    assert!(e.to_string().contains("fileAccess"), "{e}");
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes, "a bad value runs no step");
+    s.execute("command.batch", &json!({"commands": [rect], "fileAccess": false})).unwrap();
+    let (id, p) = s.journal.last().unwrap().clone();
+    assert_eq!((id.as_str(), &p["fileAccess"]), ("command.batch", &json!(false)));
+    assert_eq!(s.journal_for_action(0).last().unwrap().1["fileAccess"], json!(false));
+}
+
 #[test]
 fn a_batch_step_records_what_it_took_from_the_preferences() {
     let mut s = Session::new();

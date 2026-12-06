@@ -176,10 +176,10 @@ pub(crate) fn open_link(url: &str) -> Result<(), String> {
     }
 }
 
-/// xdg-open with `url` as its only argument. xdg-open stops with "unexpected option" at any
-/// argument that starts with `-`, `--` included, which `craft::platform::open::open_external` puts
-/// before the URL, so a URL that starts with `-` is refused here instead. Remove this once
-/// craft-libs' `open_external` runs xdg-open without `--`.
+/// xdg-open with `url` as its only argument, as `craft::platform::open::open_external` runs it.
+/// xdg-open stops with "unexpected option" at any argument that starts with `-`, so a URL that
+/// starts with `-` is refused. [`open_link`] starts it with [`spawn_detached`], which reaps the
+/// process when it ends; `open_external` does not wait for the process it starts.
 #[cfg(not(any(target_os = "macos", windows)))]
 fn link_command(url: &str) -> Result<std::process::Command, String> {
     if url.starts_with('-') {

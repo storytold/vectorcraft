@@ -545,9 +545,9 @@ impl ProfileSelect {
             return;
         }
         // While a row's rename field is open, and in the passes that open and end it, the keys belong to the field. Opening
-        // it moves the lead to the row as an arrow key does, the Enter that ends it (with or without a new name) also
-        // reaches the list as an activation, and in the pass after a rename the lead moves from the old name to the new
-        // one; none of these picks a profile.
+        // it moves the lead to the row as an arrow key does, and in the pass after a rename the lead moves from the old
+        // name to the new one; neither picks a profile. The list itself activates no row with the Enter that ends a
+        // rename.
         let renaming = cx.memory::<PickerMemory>().renaming || events.iter().any(|event| matches!(event, CollectionEvent::Rename(_)));
         // A refused rename leaves the old name listed, and the lead has no new row to move to.
         let renamed = cx.memory::<PickerMemory>().renamed.take().filter(|(from, _)| self.option(from).is_none()).map(|(_, to)| to);
@@ -559,7 +559,6 @@ impl ProfileSelect {
                     cx.memory::<PickerMemory>().previewed = true;
                     cx.propose(key.clone());
                 }
-                CollectionEvent::Activate(ProfileRowKey::Profile(_)) if renaming => {}
                 CollectionEvent::Activate(ProfileRowKey::Profile(key))
                 | CollectionEvent::Item(ProfileRowKey::Profile(key), RowEvent::ThumbClicked { .. }) => {
                     cx.propose(key.clone());

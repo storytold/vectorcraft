@@ -154,8 +154,8 @@ fn hostile_modules_fail_within_their_budget() {
         ("manifest with a bad id", module(r#"{"id":"a b","name":"x","kind":"filter"}"#, "(i64.const 0)", ""), "plug-in manifest: invalid id \"a b\""),
         (
             "manifest of the wrong kind",
-            module(r#"{"id":"a","name":"x","kind":"panel"}"#, "(i64.const 0)", ""),
-            "plug-in manifest: manifest: unknown variant `panel`",
+            module(r#"{"id":"a","name":"x","kind":"brush"}"#, "(i64.const 0)", ""),
+            "plug-in manifest: manifest: unknown variant `brush`",
         ),
         ("start function loops", module(MANIFEST, "(i64.const 0)", "(func $spin (loop $l (br $l))) (start $spin)"), budget),
         (
@@ -668,7 +668,7 @@ fn hostile_manifest_sections_are_refused() {
         ("not JSON", with(br#"{"id":"test.plugin","#), "manifest"),
         ("empty", with(b""), "manifest"),
         ("a bad id", with(br#"{"id":"a b","name":"x","kind":"filter","abi":1}"#), "invalid id"),
-        ("an unknown kind", with(br#"{"id":"a","name":"x","kind":"panel","abi":1}"#), "manifest"),
+        ("an unknown kind", with(br#"{"id":"a","name":"x","kind":"brush","abi":1}"#), "manifest"),
     ] {
         match Plugin::load(&build(&src), Limits::default()) {
             Err(Error::Manifest(e)) => assert!(e.contains(says), "{name}: {e}"),
