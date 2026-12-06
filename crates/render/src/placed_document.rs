@@ -89,6 +89,16 @@ const MADE_KEPT: usize = 256;
 /// How many bitmaps of each file were asked for (tests).
 #[cfg(test)]
 static SCHEDULED: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+/// The files whose bitmaps [`schedule`] makes on the calling thread, as where no worker starts
+/// (tests).
+#[cfg(test)]
+static MADE_HERE: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Make the bitmaps of file `key` on the thread that schedules them (tests).
+#[cfg(test)]
+pub(crate) fn make_here_for(key: &str) {
+    lock(&MADE_HERE).insert(key.to_string());
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // The caches stay whole if a holder panicked (entries are only inserted and removed).
@@ -499,6 +509,9 @@ fn schedule(job: Job) {
     #[cfg(test)]
     {
         *lock(&SCHEDULED).entry(job.key.0.clone()).or_default() += 1;
+        if lock(&MADE_HERE).contains(&job.key.0) {
+            return run_here(job);
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     let job = match workers::submit(Box::new(job)) {
@@ -674,6 +687,11 @@ impl Renderer {
                 b.get(&(p.key.clone(), step.to_bits(), images)).or(nearest.map(|n| n.0))
             }
         };
+        // A draft of a file first read by the job just scheduled draws it exactly once that read
+        // finds that a draft can change its art ([`draft_changes`]).
+        if f.opts.three_d_draft && lock(&DRAFT_SENSITIVE).get(&p.key).copied().unwrap_or(false) {
+            return false;
+        }
         let rect = Rect::new(0.0, 0.0, p.width, p.height);
         match shown {
             Some(pm) => {

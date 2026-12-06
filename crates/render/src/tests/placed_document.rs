@@ -195,6 +195,35 @@ fn a_draft_draws_a_placed_documents_3d_at_low_quality() {
     assert!(r.render(&high_doc, 100, 100, Affine::IDENTITY, &opts(true, true)).pixels == low, "a draft draws Low");
 }
 
+/// A draft of a document opened with only a placed document's preview draws its rendered 3D at
+/// Low quality in the frame whose bitmap job first reads the file, not from that bitmap.
+#[test]
+fn a_draft_draws_low_quality_when_its_bitmap_first_reads_the_file() {
+    let _serial = serial();
+    fn read_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+        (p.key == "draft-3d-cold").then(|| b"extrude-high".to_vec())
+    }
+    vectorcraft_doc::placed_document::set_file_reader(read_again);
+    let opts = |progressive: bool, three_d_draft: bool| RenderOptions {
+        background: Some([255, 255, 255, 255]),
+        progressive_placed: progressive,
+        three_d_draft,
+        ..Default::default()
+    };
+    let low = Renderer::new().render(&doc_with("draft-3d-cold-low", b"extrude-low"), 100, 100, Affine::IDENTITY, &opts(false, false)).pixels;
+    let mut d = doc_with("draft-3d-cold", b"extrude-high");
+    let white = craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 4])
+        .expect("a 1×1 image");
+    let png = craft_image_codecs::encode(&white, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
+    let mut blob = ImageBlob::new("image/png", png.to_vec());
+    blob.proxy = Some(blob.bytes.clone());
+    d.images.insert("draft-3d-cold".into(), blob);
+    placed_document::make_here_for("draft-3d-cold");
+    let drawn = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts(true, true)).pixels;
+    assert_eq!(placed_document::scheduled("draft-3d-cold"), 1, "the frame asks for the bitmap");
+    assert!(drawn == low, "the draft draws Low");
+}
+
 #[test]
 fn a_placed_document_draws_exactly_with_its_own_art() {
     let d = doc("exact-1");
