@@ -19,7 +19,9 @@ use serde_json::json;
 use vectorcraft_geom::{Affine, Point};
 
 use super::BodyKind;
-use super::raster::{backdrop, cache_key, frame_options, frame_ppp, frame_view, pixel_region, placed_key, plugin_key, smooth_images, snapped_rect};
+use super::raster::{
+    backdrop, cache_key, font_key, frame_options, frame_ppp, frame_view, pixel_region, placed_key, plugin_key, smooth_images, snapped_rect,
+};
 use crate::doc_windows::Win;
 use crate::state::View;
 use crate::{CacheKey, VectorcraftApp};
@@ -148,7 +150,7 @@ impl PaneSource {
         let side = |l: f32| ((l * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX));
         let (pw, ph) = (side(space.width()), side(space.height()));
         let smooth_images = smooth_images(&app.session.prefs, pixel.is_some());
-        let plugins = plugin_key(&mut app.canvas.plugin_keys, &app.session, st);
+        let plugins = (plugin_key(&mut app.canvas.plugin_keys, &app.session, st), font_key(&mut app.canvas.font_keys, &app.session, st));
         let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
         let mut cache = cache_key(app, ctx, st, env.tokens.tokens(), cv, (pw, ph, ppp), (pixel, smooth_images, plugins, placed));
         // The current document's drag and Image Trace hold are not this document's, and this view has
