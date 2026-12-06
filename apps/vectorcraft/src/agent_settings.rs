@@ -24,7 +24,14 @@ const MAX_SETTINGS_FILE: u64 = 64 * 1024;
 /// saved as true: off by default, for a file from before the setting and for a value that isn't
 /// true or false.
 pub fn read_agents(dir: &Path) -> (AgentSettings, bool) {
-    let Some(saved) = read_saved(dir) else { return (AgentSettings::default(), false) };
+    parse_agents(read_text(dir).as_deref())
+}
+
+/// [`read_agents`] of the file's text (`None`: no file, or one that can't be read).
+fn parse_agents(text: Option<&str>) -> (AgentSettings, bool) {
+    let Some(Value::Object(saved)) = text.and_then(|text| serde_json::from_str::<Value>(text).ok()) else {
+        return (AgentSettings::default(), false);
+    };
     let connect_agents = saved.get(CONNECT_AGENTS).and_then(Value::as_bool).unwrap_or(false);
     let mut settings = AgentSettings::default();
     for (key, value) in saved {
@@ -42,37 +49,48 @@ pub fn read_agents(dir: &Path) -> (AgentSettings, bool) {
 /// The key of “Let AI agents use this window”: without the suite's `AI-MCP` flag, agents may use the open window.
 const CONNECT_AGENTS: &str = "connectAgents";
 
-/// The saved JSON object in `dir`; `None` when there is none or it can't be read.
-fn read_saved(dir: &Path) -> Option<serde_json::Map<String, Value>> {
+/// The settings file's text in `dir`; `None` when there is none or it can't be read.
+fn read_text(dir: &Path) -> Option<String> {
     let file = std::fs::File::open(dir.join(SETTINGS_FILE)).ok()?;
     let mut text = String::new();
     if file.take(MAX_SETTINGS_FILE + 1).read_to_string(&mut text).is_err() || text.len() as u64 > MAX_SETTINGS_FILE {
         return None;
     }
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(saved)) => Some(saved),
-        _ => None,
-    }
+    Some(text)
 }
 
 /// The agent settings in `dir` now ([`read_agents`]), and a reader that reads them again only when
-/// the file changed since the last read (another window saved them), `None` otherwise. The file is
-/// stamped before it is read, so a save in between is read again on the next call.
+/// the file's text changed since the last read (another window saved them), `None` otherwise. The
+/// time stamp is taken before the text is read, so a save in between is read on the next call.
 // The desktop follows saves of other windows; `vectorcraft-cli` reads the file on every call.
 #[allow(dead_code)]
 pub fn read_and_follow(dir: &Path) -> ((AgentSettings, bool), impl Fn() -> Option<(AgentSettings, bool)> + use<>) {
-    // What tells one save from the next: the file's time stamp and its length. The length catches a
-    // second save within one tick of a file system with coarse time stamps (1 s or 2 s), as a
-    // revoke right after a grant.
-    fn stamp(dir: &Path) -> Option<(std::time::SystemTime, u64)> {
-        std::fs::metadata(dir.join(SETTINGS_FILE)).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
+    // A save shows as a new time stamp, so the text is read only then, not on every pass. On a file
+    // system with coarse time stamps (1 s or 2 s), a second save within the same tick keeps the
+    // stamp, also with the same length (a revoke that shortens a folder): while the file is younger
+    // than a few such ticks, its text is read and compared on every call too.
+    const COARSE_TICKS: std::time::Duration = std::time::Duration::from_secs(5);
+    fn modified(dir: &Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(dir.join(SETTINGS_FILE)).and_then(|m| m.modified()).ok()
     }
-    let read_at = std::cell::Cell::new(stamp(dir));
-    let now = read_agents(dir);
+    let seen = std::cell::RefCell::new((modified(dir), read_text(dir)));
+    let now = parse_agents(seen.borrow().1.as_deref());
     let dir = dir.to_path_buf();
     let reload = move || {
-        let now = stamp(&dir);
-        (now != read_at.replace(now)).then(|| read_agents(&dir))
+        let stamp = modified(&dir);
+        // A time stamp in the future counts as young.
+        let young = stamp.is_some_and(|at| !matches!(at.elapsed(), Ok(age) if age >= COARSE_TICKS));
+        let mut seen = seen.borrow_mut();
+        if stamp == seen.0 && !young {
+            return None;
+        }
+        seen.0 = stamp;
+        let text = read_text(&dir);
+        if text == seen.1 {
+            return None;
+        }
+        seen.1 = text;
+        Some(parse_agents(seen.1.as_deref()))
     };
     (now, reload)
 }
@@ -135,20 +153,27 @@ mod tests {
     }
 
     // A revoke saved by another window right after a grant is read on the next call, also when the
-    // file system gives both saves the same time stamp; a call with no save between reads nothing.
+    // file system gives both saves the same time stamp, with a longer file or one as long (the
+    // revoke shortens the read folder by the character `false` adds); a call with no save between
+    // reads nothing.
     #[test]
     fn a_revoke_saved_after_a_grant_is_read_again() {
-        let dir = tempfile::tempdir().unwrap();
-        write_settings(dir.path(), &AgentSettings::default(), true).unwrap();
-        let ((_, granted), reload) = read_and_follow(dir.path());
-        assert!(granted);
-        assert!(reload().is_none());
-        let file = dir.path().join(SETTINGS_FILE);
-        let granted_at = std::fs::metadata(&file).unwrap().modified().unwrap();
-        write_settings(dir.path(), &AgentSettings::default(), false).unwrap();
-        // As a file system with 1 s or 2 s time stamps would record it: within the grant's tick.
-        std::fs::File::options().write(true).open(&file).unwrap().set_modified(granted_at).unwrap();
-        assert!(matches!(reload(), Some((_, false))));
-        assert!(reload().is_none());
+        for revoked_root in ["/in/out", "/i"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(SETTINGS_FILE);
+            let mut settings = AgentSettings::default();
+            settings.read_root = "/in".into();
+            write_settings(dir.path(), &settings, true).unwrap();
+            let ((_, granted), reload) = read_and_follow(dir.path());
+            assert!(granted);
+            assert!(reload().is_none());
+            let granted_at = std::fs::metadata(&file).unwrap().modified().unwrap();
+            settings.read_root = revoked_root.into();
+            write_settings(dir.path(), &settings, false).unwrap();
+            // As a file system with 1 s or 2 s time stamps would record it: within the grant's tick.
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(granted_at).unwrap();
+            assert!(matches!(reload(), Some((_, false))), "{revoked_root}");
+            assert!(reload().is_none(), "{revoked_root}");
+        }
     }
 }
