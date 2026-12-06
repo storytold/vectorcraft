@@ -11401,7 +11401,8 @@ osManaged, readRequested}`, where `source` is `profile`, `srgbProfile` (a profil
 says whether a reading Refresh Monitor Profile asked for has not started yet.
 
 `lowLatencyDrawing` (Preferences › Performance › Low-Latency Drawing, off by default; desktop app) is read when the app
-starts. On, the window presents without vsync (wgpu's `AutoNoVsync`) and frames start at most 240 times a second.
+starts. On, the window presents without vsync (wgpu's `AutoNoVsync`, or vsync off on a Mac that draws with the OpenGL
+renderer) and frames start at most 240 times a second.
 `--present-mode` and `VECTORCRAFT_PRESENT_MODE` take precedence over it (see `docs/development.md` › Desktop graphics
 processor). A value that is not a boolean is an error.
 

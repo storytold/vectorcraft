@@ -341,7 +341,8 @@ pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarge
 
 /// What a character field edits, as its edit target: the document, how many times File › Revert,
 /// Undo or Redo and other rollbacks (`DocState::rollbacks`) replaced its content (after which a node
-/// id can name another object), and the text the changes go to ([`format_target`]): the range or story the Type tool has selected, else
+/// id can name another object), as [`crate::panels::SelectionTarget`] counts them, and the
+/// text the changes go to ([`format_target`]): the range or story the Type tool has selected, else
 /// the selected stories. With `caret` set, a caret keeps its offset, since the Character panel's
 /// Kerning field sets the pair at the caret ([`set_kerning`]). Without it, a caret and a range over
 /// the whole text both key as all of the text, which is what `text.setStyle` changes at a caret
