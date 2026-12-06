@@ -12,7 +12,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Pages (`VMpObj` on the document `pages` list), or the trailer page size when no page is stored | artboards, keeping their relative positions |
 | Layers, back to front. Visibility 3 is shown | layers. Any other visibility is hidden, and still holds its objects. The file has no documented lock bit, so layers are not locked |
 | Groups, including a group whose child list is empty, and their transforms | groups. Transforms are baked into absolute coordinates |
-| Clip groups whose first child is a path | clip groups |
+| Clip groups whose first child is a path or compound path | clip groups |
 | Composite paths | compound paths (even-odd when a child says so) |
 | Paths (cubic nodes, closed, even-odd) | paths |
 | Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |
@@ -139,7 +139,7 @@ Every size is checked before it is allocated (`Limits`): 64 MiB of input, 256 Mi
 2_000_000 cubic segments of built path geometry, strings of at most 1_048_576 bytes. The
 inflated stream is capped before it grows. A child list spends its length from the object
 budget before it is walked, including a zero id and an entry the cycle or depth check then
-skips. A compound path's children spend the same object budget and the same geometry budget
+skips. Graphic style attribute lists also spend their length before traversal. A compound path's children spend the same object budget and the same geometry budget
 as any other path, before their points are allocated. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
 already read.

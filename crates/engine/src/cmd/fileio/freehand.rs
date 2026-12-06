@@ -44,7 +44,7 @@ impl Builder {
             .enumerate()
             .filter(|(_, p)| p.width.is_finite() && p.height.is_finite() && p.width > 0.0 && p.height > 0.0)
             .map(|(i, p)| Artboard {
-                id: i as u32 + 1,
+                id: self.doc.next_artboard_id_above(None),
                 name: format!("Page {}", i + 1),
                 rect: Rect::new(p.x, p.y, p.x + p.width, p.y + p.height),
                 locked: false,

@@ -428,11 +428,11 @@ impl<'a> Builder<'a> {
     }
 
     fn clip(&mut self, mut kids: Vec<Item>) -> Vec<Item> {
-        if !matches!(kids.first(), Some(Item::Path(_))) {
+        if !matches!(kids.first(), Some(Item::Path(_) | Item::Compound(_))) {
             return vec![Item::Group(kids)];
         }
-        let Item::Path(clip) = kids.remove(0) else { return vec![Item::Group(kids)] };
-        if kids.is_empty() { vec![Item::Path(clip)] } else { vec![Item::ClipGroup { clip, children: kids }] }
+        let (Item::Path(clip) | Item::Compound(clip)) = kids.remove(0) else { return Vec::new() };
+        vec![Item::ClipGroup { clip, children: kids }]
     }
 
     fn compound(&mut self, style: u32, list: u32, matrix: Matrix) -> Result<Option<Item>, Error> {
@@ -697,7 +697,7 @@ impl<'a> Builder<'a> {
     }
 
     fn paint(&mut self, style: u32) -> Result<(Fill, Option<Stroke>, u32), Error> {
-        let (fill_id, stroke_id, contents) = self.styles(style);
+        let (fill_id, stroke_id, contents) = self.styles(style)?;
         if let Some(Rec::Fill(FillRec::Linear { stops, .. } | FillRec::Radial { stops, .. })) = self.raw.get(fill_id) {
             let count = match self.raw.get(*stops) {
                 Some(Rec::Stops(entries)) => entries.len().max(2),
@@ -713,12 +713,12 @@ impl<'a> Builder<'a> {
         Ok((self.fill_of(fill_id), self.stroke_of(stroke_id), contents))
     }
 
-    fn styles(&mut self, style: u32) -> (u32, u32, u32) {
+    fn styles(&mut self, style: u32) -> Result<(u32, u32, u32), Error> {
         if self.raw.get(style).is_none() {
-            return (0, 0, 0);
+            return Ok((0, 0, 0));
         }
         if let Some(&resolved) = self.styles.get(&style) {
-            return resolved;
+            return Ok(resolved);
         }
         let mut chain = Vec::new();
         let mut id = style;
@@ -734,24 +734,32 @@ impl<'a> Builder<'a> {
         // (two holders of one nested graphic) must not walk it again.
         let mut seen = HashSet::new();
         for id in chain {
-            self.apply_style_depth(id, &mut fill, &mut stroke, &mut contents, 0, &mut seen);
+            self.apply_style_depth(id, &mut fill, &mut stroke, &mut contents, 0, &mut seen)?;
         }
         let resolved = (fill, stroke, contents);
         self.styles.insert(style, resolved);
-        resolved
+        Ok(resolved)
     }
 
-    fn apply_style_depth(&mut self, id: u32, fill: &mut u32, stroke: &mut u32, contents: &mut u32, depth: u8, seen: &mut HashSet<u32>) {
+    fn apply_style_depth(
+        &mut self,
+        id: u32,
+        fill: &mut u32,
+        stroke: &mut u32,
+        contents: &mut u32,
+        depth: u8,
+        seen: &mut HashSet<u32>,
+    ) -> Result<(), Error> {
         if depth > 32 {
             self.note("cyclic or deeply nested objects were left out");
-            return;
+            return Ok(());
         }
         if !seen.insert(id) {
-            return;
+            return Ok(());
         }
         let picked = self.peek_style(id);
         if let Some(attrs) = picked.attrs {
-            self.attributes(attrs, fill, stroke, contents, depth, seen);
+            self.attributes(attrs, fill, stroke, contents, depth, seen)?;
         }
         if let Some(v) = picked.fill {
             *fill = v;
@@ -766,8 +774,9 @@ impl<'a> Builder<'a> {
         }
         if let Some(style) = picked.filter {
             self.note("filters on styles were left off");
-            self.apply_style_depth(style, fill, stroke, contents, depth + 1, seen);
+            self.apply_style_depth(style, fill, stroke, contents, depth + 1, seen)?;
         }
+        Ok(())
     }
 
     /// Fill, stroke and content-fill ids on one style record. Read while the record is borrowed,
@@ -798,22 +807,33 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn attributes(&mut self, list: u32, fill: &mut u32, stroke: &mut u32, contents: &mut u32, depth: u8, seen: &mut HashSet<u32>) {
+    fn attributes(
+        &mut self,
+        list: u32,
+        fill: &mut u32,
+        stroke: &mut u32,
+        contents: &mut u32,
+        depth: u8,
+        seen: &mut HashSet<u32>,
+    ) -> Result<(), Error> {
         if depth > 32 {
             self.note("cyclic or deeply nested objects were left out");
-            return;
+            return Ok(());
         }
-        for &id in self.list(list) {
+        let ids = self.list(list);
+        self.spend_work(ids.len())?;
+        for &id in ids {
             let Some(value) = holder_value(self.raw, id, 0) else { continue };
             match self.raw.get(value) {
                 Some(Rec::Fill(_)) => *fill = value,
                 Some(Rec::Stroke(_)) => *stroke = value,
                 Some(Rec::Graphic { .. } | Rec::Pairs { .. } | Rec::FilterStyle { .. }) => {
-                    self.apply_style_depth(value, fill, stroke, contents, depth + 1, seen);
+                    self.apply_style_depth(value, fill, stroke, contents, depth + 1, seen)?;
                 }
                 _ => {}
             }
         }
+        Ok(())
     }
 
     fn fill_of(&mut self, id: u32) -> Fill {
@@ -1378,5 +1398,38 @@ mod tests {
         let Some(Item::Text(t)) = builder.text_item(&column, matrix) else { panic!("text") };
         let corner = [t.x + t.axes[0] * t.width + t.axes[2] * t.height, t.y + t.axes[1] * t.width + t.axes[3] * t.height];
         assert_eq!(corner, apply(matrix, [90.0, -60.0]));
+    }
+    #[test]
+    fn shared_attributes_cost_work_once_per_uncached_style() {
+        let style = || Rec::Graphic { parent: 0, attrs: 1, pairs: vec![] };
+        let file = RawFile {
+            version: 11,
+            names: vec![],
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            recs: vec![Rec::List { ids: vec![0, 0] }, style(), style()],
+        };
+        let mut builder = Builder::new(&file, &Limits { max_items: 3, ..Limits::default() });
+        builder.styles(2).expect("first lookup fits");
+        builder.styles(2).expect("cached lookup fits");
+        assert!(builder.styles(3).is_err());
+    }
+
+    #[test]
+    fn compound_masks_preserve_their_holes_and_empty_masks_stay_unpainted() {
+        let file = RawFile { version: 11, names: vec![], block_id: 0, props_id: 0, fallback: None, recs: vec![] };
+        let mut builder = Builder::new(&file, &Limits::default());
+        let mask = Path {
+            subpaths: vec![rect_sub([0., 0., 10., 10.], 0., 0.).expect("outer"), rect_sub([2., 2., 8., 8.], 0., 0.).expect("inner")],
+            even_odd: true,
+            fill: Fill::None,
+            stroke: None,
+        };
+        let art = Item::Path(mask.clone());
+        let group = builder.clip(vec![Item::Compound(mask.clone()), art.clone()]);
+        assert!(matches!(group.as_slice(), [Item::ClipGroup { clip, children }] if clip == &mask && children == &[art]));
+        let empty = builder.clip(vec![Item::Path(mask)]);
+        assert!(matches!(empty.as_slice(), [Item::ClipGroup { children, .. }] if children.is_empty()));
     }
 }
