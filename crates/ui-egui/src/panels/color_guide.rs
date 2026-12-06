@@ -8,7 +8,8 @@
 //! applies it to the active proxy, without changing the base, and selects it; Shift- or
 //! Cmd/Ctrl-click adds cells to the selection that Save Colors as Swatches saves as swatches and
 //! Save Color Group to Swatches saves as one group (without a selection, the group holds the
-//! harmony colors). The framework drops the selection when the guide changes. A harmony color or
+//! harmony colors). A tile's context menu can save that tile as a swatch or save the selected
+//! cells as a group. The framework drops the selection when the guide changes. A harmony color or
 //! a cell dragged carries its color alone, as shown; the Swatches panel makes a swatch of it.
 //! When the base is a spot color, or a tint of one, chosen from the Swatches panel, the Color
 //! panel's tint slider or the base chip ([`SpotBase`]), the cells right of the center in the base
@@ -21,7 +22,7 @@
 use craft::behavior::IconId;
 use craft::color_ui::ui::{GuideCell, GuideCellAt, HarmonyCommand, HarmonyMenu, HarmonyMenuAction, HarmonyPanel, HarmonyPanelState, HarmonyPicked};
 use craft::theme::Srgba;
-use craft::ui::contract::{Bind, PopupKind, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::primitives::IconSpec;
@@ -632,10 +633,25 @@ fn picked(app: &VectorcraftApp) -> Vec<(usize, usize)> {
 fn save_selected(app: &mut VectorcraftApp, cells: &[(usize, usize)]) -> Result<(), String> {
     let g = guide(app);
     let colors = cell_entries(app, &g, cells);
+    save_swatches(app, colors)
+}
+
+fn save_swatches(app: &mut VectorcraftApp, colors: Vec<Value>) -> Result<(), String> {
     if !colors.is_empty() {
         app.run("swatch.new", json!({ "colors": colors, "keepModel": true }))?;
     }
     Ok(())
+}
+
+/// Save the tile the menu was opened on, using the guide's document colors and spot links.
+fn save_tile(app: &mut VectorcraftApp, at: GuideCellAt) -> Result<(), String> {
+    let g = guide(app);
+    let entry = match at {
+        GuideCellAt::Strip(index) => g.colors.get(index).map(color_json),
+        GuideCellAt::Grid { row, column, .. } => cell_entry(app, &g, row, column),
+        _ => None,
+    };
+    save_swatches(app, entry.into_iter().collect())
 }
 
 /// Save Color Group to Swatches: `cells` as one swatch group in the order given; with none, the
@@ -671,6 +687,11 @@ const LIMIT: usize = 0;
 const SAVE_GROUP: usize = 1;
 const SAVE_SELECTED: usize = 2;
 const EDIT: usize = 3;
+
+enum TileAction {
+    SaveColor(GuideCellAt),
+    SaveGroup,
+}
 
 /// The Limit to Library popup's rows: None, Document Swatches, then the colour libraries. → the
 /// key of the row that ran.
@@ -719,7 +740,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let can_save_group = crate::menus::enabled(app, "swatch.newGroup");
     let (tip, limited) = limit_tip(app);
     let shared: &VectorcraftApp = app;
-    let (mut cell, mut base_clicked, mut footer_picked, mut limit_picked) = (None, false, None, None);
+    let (mut cell, mut base_clicked, mut footer_picked, mut limit_picked, mut tile_action) = (None, false, None, None, None);
     let icon = |name: &'static str| IconSpec::svg(IconId::new(name));
     // A docked panel shows no header: its dock tab names it.
     let _shown = Panel::new(tl!("Color Guide").to_string())
@@ -741,6 +762,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             // The body can run more than once in a pass: each run starts from nothing chosen.
             let payload_tints = tints.clone();
             let mut panel = HarmonyPanel::new(Bind::bound(&mut state), Bind::bound(&mut model.picked), base)
+                .cell_menu()
                 .cell_color(|c: &GuideCell| match grid_spot(c.at) {
                     Some((0, column)) => tint_colors.iter().find(|(col, _)| *col == column).map_or(c.color, |(_, s)| *s),
                     _ => c.color,
@@ -751,6 +773,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
             let out = panel.show(ui);
             (cell, base_clicked) = (out.chosen, out.set_base);
+            tile_action = None;
+            if let Some((tile, response)) = out.context {
+                let has_selection = !model.picked.cells().is_empty();
+                let _ = Menu::context(tl!("Color Guide"), &response).show(ui, |ui, _| {
+                    if MenuItem::new(tl!("Add This Color to Swatches")).enabled(can_save_swatches).show(ui).ran {
+                        tile_action = Some(TileAction::SaveColor(tile.at));
+                    }
+                    if MenuItem::new(tl!("Save Color Group to Swatches")).enabled(has_selection && can_save_group).show(ui).ran {
+                        tile_action = Some(TileAction::SaveGroup);
+                    }
+                });
+            }
         });
     model.rule = state.rule;
     if state.options != app.ui.color_guide {
@@ -767,6 +801,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         set_limit(app, &json!({ "library": key })).ok();
     }
     let cells = picked(app);
+    match tile_action {
+        Some(TileAction::SaveColor(at)) => {
+            if let Err(error) = save_tile(app, at) {
+                app.status(error);
+            }
+        }
+        Some(TileAction::SaveGroup) if !cells.is_empty() => save_group(app, &cells),
+        _ => {}
+    }
     match footer_picked {
         Some(EDIT) => edit_or_apply(app),
         Some(SAVE_SELECTED) => {
@@ -988,6 +1031,120 @@ mod tests {
         let sw = &app.session.doc().unwrap().doc.swatches;
         let saved: Vec<Color> = sw[sw.len() - 2..].iter().filter_map(|w| w.paint.color()).collect();
         assert_eq!(saved, [g.grid[0][0], g.grid[0][6]]);
+    }
+
+    fn shown_guide(app: &VectorcraftApp) -> craft::color_ui::harmony::Guide {
+        craft::color_ui::harmony::Guide::new(srgba(&base_color(app)), app.ui.color_guide_panel.rule, &app.ui.color_guide)
+    }
+
+    #[test]
+    fn tile_menu_saves_the_clicked_harmony_strip_color() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        let mut app = app();
+        choose_base(&mut app, Color::rgb(0.2, 0.4, 0.8));
+        let color = guide_of(&app).colors[1];
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(360.0, 900.0)).frame();
+        let before = panel.app().session.active().unwrap().doc.swatches.len();
+
+        // The strip's options precede the grid, which repeats every harmony color in its center column.
+        panel.secondary_click_nth(Role::LIST_BOX_OPTION, 1);
+        panel.click_menu_item("Add This Color to Swatches");
+
+        let app = panel.app();
+        let swatches = &app.session.active().unwrap().doc.swatches;
+        assert_eq!(swatches.len(), before + 1);
+        assert_eq!(swatches.last().unwrap().paint.color(), Some(color));
+    }
+
+    #[test]
+    fn tile_menu_keeps_an_rgb_variation_rgb_in_a_cmyk_document() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        choose_base(&mut app, Color::rgb(0.2, 0.4, 0.8));
+        let guide = guide_of(&app);
+        let column = guide.centre() - 1;
+        let color = guide.grid[0][column];
+        let name = shown_guide(&app).grid[0][column].to_hex();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(360.0, 900.0)).frame();
+        let before = panel.app().session.active().unwrap().doc.swatches.len();
+
+        panel.secondary_click(&name);
+        panel.click_menu_item("Add This Color to Swatches");
+
+        let app = panel.app();
+        let swatches = &app.session.active().unwrap().doc.swatches;
+        assert_eq!(swatches.len(), before + 1);
+        let saved = swatches.last().unwrap().paint.color().unwrap();
+        assert!(matches!(saved, Color::Rgb { .. }));
+        assert_eq!(saved, color);
+    }
+
+    #[test]
+    fn tile_menu_saves_the_clicked_tint_and_groups_the_selected_cells() {
+        use crate::tests::panel_harness::Panel;
+
+        let app = spot_app(0.8);
+        let guide = guide_of(&app);
+        let center = guide.centre();
+        let shown = shown_guide(&app);
+        let first = guide.grid[0][center - 1];
+        let second = guide.grid[1][center - 1];
+        let (ink, tint) = cell_tint(&app, &guide, 0, center + 1).unwrap();
+        let clicked = tint_color(&app, &ink, tint).unwrap().to_hex();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(360.0, 900.0)).frame();
+        panel.click(&shown.grid[0][center - 1].to_hex());
+        panel.click_with(&shown.grid[1][center - 1].to_hex(), egui::Modifiers::COMMAND);
+        let before = panel.app().session.active().unwrap().doc.swatches.len();
+
+        panel.secondary_click(&clicked);
+        panel.click_menu_item("Add This Color to Swatches");
+        {
+            let app = panel.app();
+            let swatches = &app.session.active().unwrap().doc.swatches;
+            assert_eq!(swatches.len(), before + 1);
+            let (saved_ink, saved_tint) = swatches.last().unwrap().tint_of().unwrap();
+            assert_eq!(saved_ink, ink);
+            assert!((saved_tint - tint).abs() < 1e-4);
+        }
+
+        panel.secondary_click(&clicked);
+        panel.click_menu_item("Save Color Group to Swatches");
+        assert_eq!(last_group(&panel.app()).1, [first, second]);
+    }
+
+    #[test]
+    fn tile_menu_opens_by_keyboard_and_saves_cmyk_in_its_own_model() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = app();
+        choose_base(&mut app, Color::cmyk(0.12, 0.75, 0.3, 0.08));
+        let guide = guide_of(&app);
+        let color = guide.grid[0][guide.centre() - 1];
+        let name = shown_guide(&app).grid[0][guide.centre() - 1].to_hex();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(360.0, 900.0)).frame();
+        panel.secondary_click(&name);
+        assert!(panel.menu_item_enabled("Add This Color to Swatches"));
+        assert!(!panel.menu_item_enabled("Save Color Group to Swatches"));
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+
+        panel.click(&name);
+        panel.key(egui::Key::F10, egui::Modifiers::SHIFT);
+        panel.click_menu_item("Add This Color to Swatches");
+        let saved = panel.app().session.active().unwrap().doc.swatches.last().unwrap().paint.color().unwrap();
+        assert!(matches!(saved, Color::Cmyk { .. }));
+        assert_eq!(saved, color);
+
+        panel.secondary_click(&name);
+        panel.click_menu_item("Save Color Group to Swatches");
+        assert_eq!(last_group(&panel.app()).1, [color]);
     }
 
     /// The colors of the document's newest swatch group, and the group's name.
