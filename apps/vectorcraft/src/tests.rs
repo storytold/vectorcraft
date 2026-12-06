@@ -212,6 +212,19 @@ const LINUX_TYPES: &[(&str, &str)] = &[
     ("af", "application/x-affinity"),
     ("afdesign", "application/x-affinity"),
     ("afpub", "application/x-affinity"),
+    ("fh", "application/x-freehand"),
+    ("fh3", "application/x-freehand"),
+    ("fh4", "application/x-freehand"),
+    ("fh5", "application/x-freehand"),
+    ("fh7", "application/x-freehand"),
+    ("fh8", "application/x-freehand"),
+    ("fh9", "application/x-freehand"),
+    ("fh10", "application/x-freehand"),
+    ("fh11", "application/x-freehand"),
+    ("ft8", "application/x-freehand"),
+    ("ft9", "application/x-freehand"),
+    ("ft10", "application/x-freehand"),
+    ("ft11", "application/x-freehand"),
 ];
 
 /// The types in `LINUX_TYPES` that shared-mime-info defines. The MIME package declares every

@@ -2160,7 +2160,7 @@ const COMPLETE_MESSAGES: &[&str] = &[
 /// 3D solids, path operations).
 const MESSAGE_CRATES: &[&str] = &[
     "ui-egui", "engine", "doc", "format", "svg", "pdf", "eps", "text", "plugins", "metafile", "cad", "trace", "js", "effects", "color", "render",
-    "three-d", "pathops",
+    "three-d", "pathops", "freehand",
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.

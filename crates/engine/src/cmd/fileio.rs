@@ -38,6 +38,7 @@ pub mod dxfimport;
 mod encode;
 pub mod eps;
 mod export;
+mod freehand;
 pub(crate) mod imagemap;
 pub(crate) mod importer;
 pub mod jxlread;
@@ -198,6 +199,8 @@ mod tests_artboard_fill;
 mod tests_cdr;
 #[cfg(test)]
 mod tests_cmx;
+#[cfg(test)]
+mod tests_freehand;
 #[cfg(test)]
 mod tests_pdf;
 #[cfg(test)]
