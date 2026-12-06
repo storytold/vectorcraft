@@ -516,6 +516,7 @@ impl VectorcraftApp {
         }
         font_menu::end_previews(self, &out.ended_previews);
         edits::end_removed(self, &out.removed_gestures);
+        crate::panels::three_d::end_removed(self, &out.removed_gestures);
         dialogs::three_d::sync_graphics_source(self);
         let lang = self.ui_language();
         if self.host.lang() != lang {
@@ -831,6 +832,7 @@ impl VectorcraftApp {
         let step_held = crate::panels::actions::playback_held(self);
         let t0 = monotonic_ms();
         panels::library_panel::tidy(self);
+        panels::plugin_panel::tidy(self);
         let given = self.ui.screen_mode();
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).

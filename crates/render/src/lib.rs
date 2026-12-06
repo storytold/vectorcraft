@@ -174,6 +174,9 @@ pub struct Renderer {
     shape_of: usize,
     /// The art drawn for objects with effects that apply through it (see `fx::has_object_fx`).
     fx_arts: FrameCache<usize, FxArtEntry>,
+    /// Whether the art in `fx_arts` and `measured` was made with [`RenderOptions::three_d_draft`]:
+    /// the 3D effects' art there is let go when the option changes ([`Renderer::draft_three_d`]).
+    three_d_draft: bool,
     /// The art of objects with object effects made to measure them ([`Renderer::bounds_of`]) and
     /// not drawn yet, by the object's address, with the object and the key of what it read from
     /// outside the object when it was made (`None`: nothing): drawing one keeps it in `fx_arts`

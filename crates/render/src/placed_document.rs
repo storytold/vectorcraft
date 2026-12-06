@@ -117,6 +117,16 @@ const MADE_KEPT: usize = 256;
 /// How many bitmaps of each file were asked for (tests).
 #[cfg(test)]
 static SCHEDULED: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+/// The files whose bitmaps [`schedule`] makes on the calling thread, as where no worker starts
+/// (tests).
+#[cfg(test)]
+static MADE_HERE: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Make the bitmaps of file `key` on the thread that schedules them (tests).
+#[cfg(test)]
+pub(crate) fn make_here_for(key: &str) {
+    lock(&MADE_HERE).insert(key.to_string());
+}
 
 #[cfg(test)]
 thread_local! {
@@ -210,6 +220,12 @@ pub(crate) fn mark_unkept(key: &str, step: f64) {
             lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, smooth)));
         }
     }
+}
+
+/// Record that a draft can change the art of file `key`, as when a read of it found so.
+#[cfg(test)]
+pub(crate) fn mark_draft_sensitive(key: &str) {
+    lock(&DRAFT_SENSITIVE).insert(key.to_string(), true);
 }
 
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point, made here and now.
@@ -469,6 +485,7 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let Some(e) = read else {
         return crate::paint::decode_pixmap_fit(&preview?, w, h).map(|pm| (pm, Inputs { unread: wanted_file, ..Inputs::default() }));
     };
+    draft_sensitive(&object.key, &e);
     let (draws_plugins, draws_type) = reads_outside(&e);
     let plugins = draws_plugins.then(crate::effects::plugin_revision);
     let fonts = draws_type.then(vectorcraft_text::shared_layout_inputs);
@@ -605,6 +622,9 @@ fn schedule(job: Job) {
     #[cfg(test)]
     {
         *lock(&SCHEDULED).entry(job.key.0.clone()).or_default() += 1;
+        if lock(&MADE_HERE).contains(&job.key.0) {
+            return run_here(job);
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     let job = match workers::submit(Box::new(job)) {
@@ -662,6 +682,54 @@ pub(crate) fn progressive_bitmaps(f: &Frame) -> bool {
     f.opts.progressive_placed && f.ink == Ink::Display && !f.opts.outline && f.opts.proof.is_none() && !f.opts.overprint_preview
 }
 
+/// Whether frame `f` is a draft ([`crate::RenderOptions::three_d_draft`]) that can draw placed
+/// document `p` differently from its bitmaps, which are made at the 3D effects' own quality: `p`
+/// is then drawn exactly.
+fn draft_changes(f: &Frame, p: &PlacedDocument) -> bool {
+    if !f.opts.three_d_draft {
+        return false;
+    }
+    if let Some(&known) = lock(&DRAFT_SENSITIVE).get(&p.key) {
+        return known;
+    }
+    f.doc.images.get(&p.key).and_then(|blob| read_placed(p, blob)).is_some_and(|e| draft_sensitive(&p.key, &e))
+}
+
+/// Whether drafts can change placed documents' art, by key: found once, when a bitmap or a draft
+/// first reads a file, so that later drafts do not walk or read it again.
+static DRAFT_SENSITIVE: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
+
+/// Whether a draft can change the art `e` read for the file under `key`, kept for [`draft_changes`].
+fn draft_sensitive(key: &str, e: &vectorcraft_doc::placed_document::ReadDocument) -> bool {
+    let can = crate::pattern::draft_can_change(&e.doc, std::slice::from_ref(&e.art));
+    let mut known = lock(&DRAFT_SENSITIVE);
+    if known.len() >= 1024 {
+        known.clear();
+    }
+    known.insert(key.to_string(), can);
+    can
+}
+
+/// The files a draft could not read again, by key and linked path, shared by every renderer so
+/// that a draft drawn by several (a canvas worker, the UI thread, a sampler) tries each once. An
+/// entry is forgotten when a frame that is not a draft draws that placed file, or when the link
+/// changes; a frame that does not draw it leaves it in place. A draft adds at most one entry for
+/// each placed link it draws.
+static DRAFT_UNREAD: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(Default::default);
+
+/// The [`DRAFT_UNREAD`] entry of placed document `p`.
+fn unread_key(p: &PlacedDocument) -> (String, String) {
+    (p.key.clone(), p.link.path.clone())
+}
+
+/// Forget that a draft could not read `p`'s file, so that the next draft tries it again.
+fn forget_unread(p: &PlacedDocument) {
+    let mut unread = lock(&DRAFT_UNREAD);
+    if !unread.is_empty() {
+        unread.retain(|(key, _)| *key != p.key);
+    }
+}
+
 impl Renderer {
     /// Draw placed document `p` in frame `f`: from a cached bitmap on screen, else exactly; in
     /// Outline mode without Document Setup → Show Images in Outline Mode, its box crossed from
@@ -670,11 +738,26 @@ impl Renderer {
         if self.crosses_placed(f) {
             return self.draw_crossed_placed(ctx, f, p);
         }
-        if progressive_bitmaps(f) && depth() == 0 && self.draw_placed_bitmap(ctx, f, p) {
+        if !f.opts.three_d_draft && depth() == 0 {
+            forget_unread(p);
+        }
+        if progressive_bitmaps(f) && depth() == 0 && !draft_changes(f, p) && self.draw_placed_bitmap(ctx, f, p) {
             return;
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };
-        let Some(e) = read_placed(p, blob) else {
+        // A draft draws the file exactly, read again now when it is no longer kept read, rather
+        // than from its bitmap or its preview. A file that could not be read is tried once a draft.
+        let read_again = || {
+            if !f.opts.three_d_draft || depth() != 0 || lock(&DRAFT_UNREAD).contains(&unread_key(p)) {
+                return None;
+            }
+            let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob);
+            if bytes.is_none() {
+                lock(&DRAFT_UNREAD).insert(unread_key(p));
+            }
+            bytes.and_then(|b| vectorcraft_doc::placed_document::read(p, &b))
+        };
+        let Some(e) = read_placed(p, blob).or_else(read_again) else {
             // Only the preview: drawn scaled into the box.
             if blob.is_proxy()
                 && let Some(im) = p.preview_image(&blob.bytes)
@@ -719,7 +802,8 @@ impl Renderer {
 
     /// Draw `p` from its bitmap at this zoom step, or (while that is made, or when it can't be)
     /// another step's, or a placeholder. False when bitmaps don't suit (too large, or not kept
-    /// past [`MAX_BYTES`]).
+    /// past [`MAX_BYTES`]), and in a draft whose file a draft can change or whose answer is no
+    /// longer kept.
     fn draw_placed_bitmap(&mut self, ctx: &mut RenderContext, f: &Frame, p: &PlacedDocument) -> bool {
         let m = f.view * p.xf;
         let Some(step) = step(mean_scale(m)) else { return false };
@@ -759,6 +843,12 @@ impl Renderer {
                 made_now.or(found).or(nearest.map(|n| n.0))
             }
         };
+        // A draft of a file first read by the job just scheduled draws it exactly once that read
+        // finds that a draft can change its art ([`draft_changes`]), or when that answer is no
+        // longer kept.
+        if f.opts.three_d_draft && lock(&DRAFT_SENSITIVE).get(&p.key).copied().unwrap_or(true) {
+            return false;
+        }
         let rect = Rect::new(0.0, 0.0, p.width, p.height);
         match shown {
             Some(pm) => {
