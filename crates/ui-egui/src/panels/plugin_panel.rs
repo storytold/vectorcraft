@@ -131,17 +131,26 @@ fn open_panels(ui: &UiState) -> Vec<String> {
 }
 
 /// `window.pluginPanel {id}`: show panel plug-in `id`'s panel as `window.panel` does (floating the
-/// first time, else where it was, with its group when they were hidden together), and leave it be
-/// when it shows. → `{open: id, panel}`
+/// first time, else where it was, with its group when they were hidden together; refused in
+/// Presentation Mode), and leave it be when it shows. → `{open: id, panel}`
 pub(crate) fn open_command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let id = p.get("id").and_then(Value::as_str).ok_or("missing `id`: a panel plug-in (see plugin.list)")?;
-    let plugin = registry::get(id).ok_or_else(|| format!("no plug-in `{id}` (see plugin.list)"))?;
-    if plugin.manifest().kind != Kind::Panel {
-        return Err(format!("`{id}` is a {}, not a panel", plugin.manifest().kind.name()));
+    check_panel_plugin(id)?;
+    if app.ui.screen_mode >= 3 {
+        return Err("panels can't be shown in Presentation Mode".into());
     }
     let panel = panel_id(id);
     crate::panel_docking::reveal_panel(app, &panel)?;
     Ok(json!({ "open": id, "panel": panel }))
+}
+
+/// Why plug-in `id` has no panel to show: it isn't installed, or it is no panel plug-in.
+pub(crate) fn check_panel_plugin(id: &str) -> Result<(), String> {
+    let plugin = registry::get(id).ok_or_else(|| format!("no plug-in `{id}` (see plugin.list)"))?;
+    if plugin.manifest().kind != Kind::Panel {
+        return Err(format!("`{id}` is a {}, not a panel", plugin.manifest().kind.name()));
+    }
+    Ok(())
 }
 
 /// Float plug-in panel `panel`.
@@ -242,20 +251,65 @@ fn selection_event(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) {
 }
 
 /// Takes into `values` the values of the fields of `panel` (an answer, or a row or group in it,
-/// folded or not): the value the answer gives a field, else the one it had in `before`. A field the
-/// answer no longer has keeps no value.
+/// folded or not): the value the answer gives a field, else the one it had in `before`, else the
+/// value the field shows without one ([`shown_default`]). A field the answer no longer has keeps no
+/// value.
 fn given_values(panel: &Value, before: &Map<String, Value>, values: &mut Map<String, Value>, depth: usize) {
     let Some(items) = panel.get("items").and_then(Value::as_array) else { return };
     for item in items.iter().take(MAX_ITEMS) {
         if let Some(id) = item.get("id").and_then(Value::as_str)
-            && let Some(v) = item.get("value").or_else(|| before.get(id))
+            && let Some(v) = item.get("value").or_else(|| before.get(id)).cloned().or_else(|| shown_default(item))
         {
-            values.insert(id.to_string(), v.clone());
+            values.insert(id.to_string(), v);
         }
         if depth < MAX_DEPTH {
             given_values(item, before, values, depth + 1);
         }
     }
+}
+
+/// The value field `item` shows while it has none: unchecked for a `bool`, empty for a `string`,
+/// and 0 for a `number` or `int`, brought within its bounds ([`number_bounds`]). None for an `int`
+/// whose bounds hold no whole number, for a `choice` (which shows none picked), and for any other
+/// item.
+fn shown_default(item: &Value) -> Option<Value> {
+    if item.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return None;
+    }
+    match item.get("type").and_then(Value::as_str)? {
+        "bool" => Some(json!(false)),
+        "string" => Some(json!("")),
+        "number" => {
+            let b = number_bounds(item);
+            Some(json!(0.0_f64.clamp(b.min, b.max)))
+        }
+        "int" => {
+            let b = number_bounds(item);
+            b.fits.then(|| json!(0.0_f64.clamp(b.min, b.max) as i64))
+        }
+        _ => None,
+    }
+}
+
+/// The range a `number` or `int` field takes ([`number_bounds`]).
+struct NumberBounds {
+    min: f64,
+    /// At least `min`.
+    max: f64,
+    /// Whether the field takes any value: false for an `int` whose bounds hold no whole number.
+    fits: bool,
+}
+
+/// The bounds of `number` or `int` field `item`: its `min` and `max`, ±1e9 when one is missing.
+/// An `int` takes the whole numbers within them that an `i64` holds exactly.
+fn number_bounds(item: &Value) -> NumberBounds {
+    /// The largest whole number an `f64` holds exactly that is no larger than `i64::MAX`.
+    const LARGEST: f64 = (i64::MAX - 1023) as f64;
+    let num = |k: &str| item.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
+    let (min, max) = (num("min").unwrap_or(-1e9), num("max").unwrap_or(1e9));
+    let int = item.get("type").and_then(Value::as_str) == Some("int");
+    let (min, max) = if int { (min.ceil().max(i64::MIN as f64), max.floor().min(LARGEST)) } else { (min, max.max(min)) };
+    NumberBounds { min, max: max.max(min), fits: min <= max }
 }
 
 /// Plug-in panel `panel`'s contents (the dock or its floating group draws its tab).
@@ -277,8 +331,16 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     // Items taller than the panel scroll, the error under them included.
     Stack::new().id_salt((panel, "scroll")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
         if let Some(items) = view.panel.get("items").and_then(Value::as_array) {
-            let mut f =
-                Fields { panel: &id, values: &mut values, groups: &mut groups, events: &mut events, pick: &mut pick, can_pick, budget: &mut budget };
+            let mut f = Fields {
+                panel: &id,
+                serial: plugin.serial(),
+                values: &mut values,
+                groups: &mut groups,
+                events: &mut events,
+                pick: &mut pick,
+                can_pick,
+                budget: &mut budget,
+            };
             f.items(ui, items, 0);
         }
         if let Some(e) = &view.error {
@@ -371,6 +433,8 @@ fn extensions(it: &Value) -> Vec<String> {
 /// send, in order.
 struct Fields<'a> {
     panel: &'a str,
+    /// The installation of the plug-in drawn ([`Plugin::serial`]).
+    serial: u64,
     values: &'a mut Map<String, Value>,
     groups: &'a mut BTreeMap<String, bool>,
     events: &'a mut Vec<Value>,
@@ -403,7 +467,9 @@ impl Fields<'_> {
         let s = |k: &str| it.get(k).and_then(Value::as_str).unwrap_or_default();
         let id = s("id");
         let label = if s("label").is_empty() { id.to_string() } else { s("label").to_string() };
-        let key = (self.panel.to_string(), id.to_string());
+        // The installation is part of a control's identity, so a draft typed for one is never sent
+        // to a plug-in installed in its place.
+        let key = (self.panel.to_string(), self.serial, id.to_string());
         let enabled = it.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         match s("type") {
             "text" => {
@@ -445,11 +511,7 @@ impl Fields<'_> {
             kind @ ("number" | "int") if !id.is_empty() => {
                 let int = kind == "int";
                 let num = |k: &str| it.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
-                let (min, max) = (num("min").unwrap_or(-1e9), num("max").unwrap_or(1e9));
-                // An `int` takes the whole numbers within its bounds; with none there, it sends nothing.
-                let (min, max) = if int { (min.ceil(), max.floor()) } else { (min, max.max(min)) };
-                let fits = min <= max;
-                let max = max.max(min);
+                let NumberBounds { min, max, fits } = number_bounds(it);
                 let now = self.values.get(id).and_then(Value::as_f64).unwrap_or(0.0);
                 let (step, unit) = (num("step").filter(|s| *s > 0.0), s("unit"));
                 let mut typed = None;

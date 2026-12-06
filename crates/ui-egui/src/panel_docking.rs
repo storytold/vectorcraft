@@ -458,6 +458,11 @@ fn ui_dock(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
 fn show_panel(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
     let raw = params.get("panel").and_then(Value::as_str).unwrap_or_default();
     let panel = normalize(raw).ok_or_else(|| format!("unknown panel `{raw}`"))?;
+    // A plug-in panel shows only for an installed panel plug-in; closing one is left to
+    // `window.panel.close`, which also closes the panel of a plug-in that is gone.
+    if let Some(id) = crate::panels::plugin_panel::parse(panel) {
+        crate::panels::plugin_panel::check_panel_plugin(id)?;
+    }
     if app.ui.screen_mode >= 3 {
         return Err("panels can't be shown in Presentation Mode".into());
     }

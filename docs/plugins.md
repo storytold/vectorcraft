@@ -331,7 +331,8 @@ event and forgets it when the plug-in is removed. Undo and Redo leave the `state
 own.
 
 - **Permissions.** A panel's manifest always lists its [permissions](#permissions), and `ui.panel` among them, so
-  installing it always asks the user: the prompt shows the permissions and, for `commands`, every command it may run.
+  installing it in the desktop app asks the user, unless a grant is already recorded for this very module: the
+  prompt shows the permissions and, for `commands`, every command it may run.
   A panel may also list `doc.read`, `state`, `commands` (at `api` 2), `progress`, `settings`, `cache` and `events`.
 - **Commands.** A panel runs only the commands its `commandAllowlist` names, each by its exact id, and only those a
   plug-in may call at all ([command calls](#command-calls)): none that reads or writes a file or folder, changes the
@@ -347,9 +348,12 @@ own.
   panel items do (`window.panel {"panel": "plugin:<id>", "toggle": true}`): checked while the panel shows, an item
   hides it, else shows it, floating the first time, then where it was, with its group when they were hidden together.
   It docks, tabs and closes as any panel. `window.pluginPanel {id}` shows a panel and leaves it be when it shows.
+  Both refuse a plug-in that isn't an installed panel, and both refuse to show a panel in Presentation Mode.
 - **Events.** Closed or hidden, a panel forgets what it showed, and so does an open panel whose plug-in is installed
   again. Drawn for the first time since it opened or since then, it sends its plug-in an `open` event; a button clicked, a checkbox or dropdown changed, a text or number field committed and a
-  file picked with a file field are events too, sent with the values of all its fields. A number field sends its
+  file picked with a file field are events too, sent with the values of all its fields. A field the answer gives no
+  value has the value it shows: `false` for a `bool`, `""` for a `string`, and 0 within its bounds for a `number` or
+  `int`; a `choice` with none picked, and an `int` whose bounds hold no whole number, have none. A number field sends its
   value once a scrub or a run of wheel steps ends, not at each step.
 - **Files.** A file field hands the plug-in the file picked, never where it is: `{"type": "file", "target": "pick",
   "name": "data.csv", "dataBase64": "…"}`, the file's name without its folder and its bytes, at most 4 MiB. Cancelling
@@ -524,7 +528,7 @@ capability model proposed for PhotoCraft plug-ins
   and `effect.render`; `doc.read` and `export.write`; `import.read`; `doc.write`). An effect with commands may add `doc.write` and
   `state`, which only its commands use. A filter may list any of its three, and `commands` with a `commandAllowlist`.
   A panel always lists `permissions`, with `ui.panel`, and may add `doc.read`, `state` and `commands` with a
-  `commandAllowlist`, so installing a panel always asks.
+  `commandAllowlist`, so installing a panel asks as installing any plug-in that lists permissions does.
   Any kind may add `progress`, `settings`, `cache` and `events`, which no kind implies. An unknown name, a name listed
   twice, a name that doesn't apply to the kind, more than 16 names, `progress`, `settings`, `cache`, `commands` or
   `events` with an `api` below 2, or the name kept for a later plug-in API (`ui.tool`) is refused when the module is
@@ -1681,7 +1685,8 @@ the file's columns and a data set for each of its rows (`variable.define`, `text
 `dataset.next`), one undo step per click. Its manifest names those commands in `commandAllowlist`, so installing it
 asks for `ui.panel` and `commands` and lists them. It reads nothing of the document, so Place Text always makes new
 variables and data sets: in a document that already has one with the same name, the click runs nothing and the panel
-says why. A file with more than 32 text columns or 128 rows, or with a quoted cell that isn't closed, is refused when it loads. `crates/plugins/example-panel/build.sh` builds it, File › Open of the
+says why. A row the file leaves unnamed is named `Row <n>`, or `Row <n> (2)` and so on when another row has that
+name. A file with more than 32 text columns or 128 rows, with two rows it gives the same name, or with a quoted cell that isn't closed, is refused when it loads. `crates/plugins/example-panel/build.sh` builds it, File › Open of the
 `.wasm` installs it, and **Window › Plug-ins › CSV Rows** shows its panel. It is not a workspace member either.
 
 ## JavaScript filters

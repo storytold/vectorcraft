@@ -215,6 +215,50 @@ fn a_panel_keeps_its_state_between_events() {
     click(&mut s, "test.state").unwrap();
 }
 
+/// Removing a panel plug-in in one session ends what it kept in every session: installed again,
+/// it is given no state in a session that kept some. Replacing it without a removal keeps it.
+#[test]
+fn removing_a_panel_ends_its_state_in_every_session() {
+    let (mut kept, mut other) = (session(), session());
+    answering(&mut kept, "test.shared", &json!({"panel": {}, "state": {"count": 1}}));
+    click(&mut kept, "test.shared").unwrap();
+    expecting(&mut other, "test.shared", Given::Input, r#""state":{"count":1}"#);
+    click(&mut kept, "test.shared").unwrap();
+    other.execute("plugin.remove", &json!({"id": "test.shared"})).unwrap();
+    expecting(&mut other, "test.shared", Given::Input, r#""state":null"#);
+    click(&mut kept, "test.shared").unwrap();
+}
+
+/// A click while the Shape Builder merges on another thread gives the panel the merged art: the
+/// merge is applied before the panel reads the document, so the commands it answers with act on
+/// what it was given.
+#[test]
+fn a_panel_is_given_a_merge_computed_on_another_thread() {
+    use vectorcraft_engine::ViewInfo;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let v = ViewInfo::default();
+    let mut s = Session::new();
+    s.allow_plugin_grants_from_requests();
+    s.execute("file.new", &json!({"width": 600, "height": 200})).unwrap();
+    // 40 squares in a row, each overlapping the next: enough segments that the merge runs on
+    // another thread.
+    for k in 0..40 {
+        s.execute("shape.rectangle", &json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
+    }
+    s.execute("select.all", &json!({})).unwrap();
+    answering(&mut s, "test.merging", &json!({"panel": {}}));
+    s.select_tool("shapeBuilder", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 10.0), v).unwrap();
+    s.tool_poll(v, true).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 15.0, 10.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 15.0, 10.0), v).unwrap();
+    assert!(s.tool_editing() && s.tool_waiting(), "the merge is being computed");
+    assert_eq!(paths(&s), 40);
+    click(&mut s, "test.merging").unwrap();
+    assert!(!s.tool_editing(), "the merge was applied before the panel was given the document");
+    assert_eq!(paths(&s), 41, "the overlap and what is left of the two squares over it");
+}
+
 /// A command the panel's `commandAllowlist` doesn't name refuses them all before any runs, and the
 /// panel keeps what it kept. Commands a plug-in may never call, such as one that changes the
 /// preferences, can't be named in it: installing a panel that names one is refused.

@@ -10,7 +10,8 @@
 //! host keeps for it, and reads nothing of the document. So Place Text always makes new variables
 //! and data sets: in a document that already has one with the same name, the host refuses the
 //! click, runs none of its commands and shows why under the panel. A file with more columns or rows
-//! than one click can place is refused when it loads. Only `serde_json` is used: no imports, no WASI.
+//! than one click can place, or that gives two rows the same name, is refused when it loads. Only
+//! `serde_json` is used: no imports, no WASI.
 
 use serde_json::{Map, Value, json};
 
@@ -174,8 +175,9 @@ fn csv_text(bytes: &[u8]) -> Result<String, String> {
 /// quotes and else at commas, unquoted (a quoted cell may hold line breaks) and trimmed. Left out
 /// of the columns: a first cell `name` (it names the rows), empty cells, and cells starting with
 /// `#`, `@` or `%` (visibility, image and graph variables). Each row is `{name, values}`: its first
-/// cell when the header's is `name`, else `Row <n>`, and its cell under each column. More than
-/// [`MAX_COLUMNS`] columns or [`MAX_ROWS`] rows, or a quoted cell that isn't closed, is an error.
+/// cell when the header's is `name`, else `Row <n>` (`Row <n> (2)` and so on when another row has
+/// that name), and its cell under each column. More than [`MAX_COLUMNS`] columns or [`MAX_ROWS`]
+/// rows, two rows the file gives the same name, or a quoted cell that isn't closed, is an error.
 fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = records(text, separator(text))?.into_iter();
@@ -195,14 +197,29 @@ fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
     if lines.len() > MAX_ROWS {
         return Err(format!("the file has {} rows; this panel places at most {MAX_ROWS}", lines.len()));
     }
+    // The names the file gives are kept for their rows, so a row it leaves unnamed is given one no
+    // other row has: each becomes a data set, and data set names must differ.
+    let given = |cells: &Vec<String>| cells.first().filter(|first| named && !first.is_empty()).cloned();
+    let mut taken = std::collections::BTreeSet::new();
+    for name in lines.iter().filter_map(&given) {
+        if !taken.insert(name.clone()) {
+            return Err(format!("the file names more than one row \"{name}\""));
+        }
+    }
     let rows = lines
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(n, cells)| {
-            let name = match cells.first() {
-                Some(first) if named && !first.is_empty() => first.clone(),
-                _ => format!("Row {}", n + 1),
-            };
+            let name = given(cells).unwrap_or_else(|| {
+                let first = format!("Row {}", n + 1);
+                let (mut name, mut k) = (first.clone(), 2);
+                while taken.contains(&name) {
+                    name = format!("{first} ({k})");
+                    k += 1;
+                }
+                taken.insert(name.clone());
+                name
+            });
             let values: Map<String, Value> = columns.iter().map(|(i, c)| (c.clone(), json!(cells.get(*i).cloned().unwrap_or_default()))).collect();
             json!({"name": name, "values": values})
         })
@@ -211,19 +228,25 @@ fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
 }
 
 /// The separator of CSV `text`: a tab when its first record that isn't blank has one outside
-/// quotes, else a comma.
+/// quotes, else a comma. A record of white space and commas alone is blank.
 fn separator(text: &str) -> char {
-    let (mut quoted, mut seen) = (false, false);
+    let (mut quoted, mut tab, mut seen) = (false, false, false);
     for c in text.chars() {
         match c {
             '"' => quoted = !quoted,
-            '\t' if !quoted => return '\t',
-            '\n' | '\r' if !quoted && seen => break,
+            '\t' if !quoted => tab = true,
+            '\n' | '\r' if !quoted => {
+                if seen {
+                    break;
+                }
+                tab = false;
+            }
+            ',' if !quoted => {}
             c if !c.is_whitespace() => seen = true,
             _ => {}
         }
     }
-    ','
+    if tab && seen { '\t' } else { ',' }
 }
 
 /// The records of CSV `text`, each its cells: split at `sep` and at line breaks outside quotes,
@@ -315,6 +338,25 @@ mod tests {
         assert_eq!(columns, ["A", "B"], "a tab-separated file after blank lines");
         let (columns, _) = table("A,B\n1\t2\n").unwrap();
         assert_eq!(columns, ["A", "B"], "a tab in a later record");
+    }
+
+    #[test]
+    fn a_blank_first_record_does_not_choose_the_separator() {
+        let (columns, rows) = table("\t\nA,B\n1,2\n").unwrap();
+        assert_eq!(columns, ["A", "B"]);
+        assert_eq!(rows[0]["values"], json!({"A": "1", "B": "2"}));
+        let (columns, _) = table(" \t \nA\tB\n1\t2\n").unwrap();
+        assert_eq!(columns, ["A", "B"], "a tab-separated file after a blank record");
+    }
+
+    #[test]
+    fn rows_have_names_no_other_row_has() {
+        let (_, rows) = table("name,Title\nRow 2,A\n,B\n").unwrap();
+        let names: Vec<&Value> = rows.iter().map(|r| &r["name"]).collect();
+        assert_eq!(names, [&json!("Row 2"), &json!("Row 2 (2)")]);
+        let (_, rows) = table("name,Title\n,A\nRow 1,B\n").unwrap();
+        assert_eq!((&rows[0]["name"], &rows[1]["name"]), (&json!("Row 1 (2)"), &json!("Row 1")));
+        assert!(table("name,Title\nA,1\nA,2\n").unwrap_err().contains("more than one row \"A\""));
     }
 
     #[test]

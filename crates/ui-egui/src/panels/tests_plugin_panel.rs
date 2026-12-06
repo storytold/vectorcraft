@@ -237,7 +237,8 @@ fn a_failed_event_says_why_and_fields_keep_their_values() {
     }
     assert_eq!(panel.app().ui.plugin_panels[FIELDS].error, None);
     let values = Value::Object(panel.app().ui.plugin_panels[FIELDS].values.clone());
-    assert_eq!(values, json!({"name": "Leaf", "count": 3, "shape": "Circle", "note": "x"}));
+    // The checkbox the answer gives no value has the value it shows, unchecked.
+    assert_eq!(values, json!({"name": "Leaf", "count": 3, "shape": "Circle", "outline": false, "note": "x"}));
     panel.click("Outline");
     assert!(panel.shows("Outline on"), "the plug-in was not sent the checkbox's change");
     // Fields the answer gives no value keep theirs, the checkbox's as it was set and a field in a
@@ -464,4 +465,109 @@ fn a_panel_that_asks_is_sent_a_selection_event_when_the_selection_changes() {
     quiet.app().run("select.none", json!({})).unwrap();
     quiet.advance(1.0);
     assert_eq!(events(&mut quiet), 0);
+}
+
+/// Fields the answer gives no value have the value they show: an unchecked checkbox, an empty text
+/// field, 0 within a number field's bounds. A dropdown with none picked has none, and so does an
+/// `int` whose bounds hold no whole number.
+#[test]
+fn fields_without_a_value_have_the_value_they_show() {
+    let mut app = app_with_rect();
+    let items = json!([
+        {"type": "bool", "id": "outline", "label": "Outline"},
+        {"type": "string", "id": "title", "label": "Title"},
+        {"type": "number", "id": "size", "label": "Size", "min": 4.5, "max": 72},
+        {"type": "int", "id": "count", "label": "Count", "min": -9, "max": 9},
+        {"type": "int", "id": "none", "label": "None", "min": 1.2, "max": 1.8},
+        {"type": "choice", "id": "shape", "label": "Shape", "options": ["Square", "Circle"]},
+    ]);
+    install(&mut app, FIELDS, &json!({"panel": {"items": items}}));
+    app.run("window.pluginPanel", json!({"id": FIELDS})).unwrap();
+    let panel = Panel::new(app, draw_fields);
+    let values = Value::Object(panel.app().ui.plugin_panels[FIELDS].values.clone());
+    assert_eq!(values, json!({"outline": false, "title": "", "size": 4.5, "count": 0}));
+}
+
+/// An `int` field whose bounds lie beyond the whole numbers an `i64` holds sends nothing: no value
+/// out of its range.
+#[test]
+fn an_int_field_with_bounds_beyond_i64_sends_nothing() {
+    let mut app = app_with_rect();
+    let count = json!({"type": "int", "id": "count", "label": "Count", "min": 1e20, "max": 2e20});
+    install(&mut app, NUMBER, &json!({"panel": {"items": [count]}}));
+    app.run("window.pluginPanel", json!({"id": NUMBER})).unwrap();
+    let mut panel = Panel::new(app, draw_number);
+    panel.type_into("Count", "5");
+    assert_eq!(panel.app().ui.plugin_panels[NUMBER].values.get("count"), None);
+}
+
+const DRAFT: &str = "test.ui.draft";
+
+fn draw_draft(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    plugin_panel::tidy(app);
+    plugin_panel::show(app, ui, &plugin_panel::panel_id(DRAFT));
+}
+
+/// Text typed into a field and not yet committed is not sent to a plug-in installed in its
+/// plug-in's place: the new installation's field starts afresh.
+#[test]
+fn a_draft_is_not_sent_to_a_plug_in_installed_in_its_place() {
+    let mut app = app_with_rect();
+    // The plug-in answers "Got draft" only to the field's change to "Draft".
+    let field = json!({"type": "string", "id": "name", "label": "Name", "value": "Leaf"});
+    let got = json!({"panel": {"items": [field, {"type": "text", "text": "Got draft"}]}}).to_string();
+    // Each installation's other answer names it, so installing the next one changes the module.
+    let src = |install: &str| {
+        let plain = json!({"panel": {"items": [field, {"type": "text", "text": install}]}}).to_string();
+        tpl::when_given_else(&tpl::panel(DRAFT, ALLOWLIST, "[]"), tpl::Given::Input, r#""value":"Draft""#, &got, &plain)
+    };
+    put(&mut app, src("First"));
+    app.run("window.pluginPanel", json!({"id": DRAFT})).unwrap();
+    let mut panel = Panel::new(app, draw_draft);
+    // Committed with the same installation, the draft is sent.
+    panel.type_into("Name", "Draft");
+    assert!(panel.shows("Got draft"));
+
+    put(&mut panel.app(), src("Second"));
+    panel.frame();
+    assert!(panel.shows("Second") && !panel.shows("Got draft"), "the new installation was asked afresh");
+    panel.click_role("Name", craft::ui::contract::Role::TEXT_INPUT);
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text("Draft");
+    put(&mut panel.app(), src("Third"));
+    panel.frame();
+    assert!(panel.shows("Third"));
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    panel.frame();
+    assert!(!panel.shows("Got draft"), "the draft typed for the replaced installation was sent");
+}
+
+/// `window.panel` shows a plug-in panel only for an installed panel plug-in, and neither it nor
+/// `window.pluginPanel` shows one in Presentation Mode; `window.panel.close` still closes the
+/// panel of a plug-in that is gone.
+#[test]
+fn a_plug_in_panel_shows_only_for_a_panel_plug_in_outside_presentation_mode() {
+    let mut app = app_with_rect();
+    let filter = wat::parse_str(tpl::returning(&tpl::manifest("test.ui.filter", "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&filter)})).unwrap();
+    for (panel, why) in [("plugin:test.ui.filter", "not a panel"), ("plugin:test.ui.missing", "no plug-in")] {
+        let e = app.run("window.panel", json!({"panel": panel})).unwrap_err();
+        assert!(e.contains(why), "{panel}: {e}");
+        assert!(!open(&app, panel), "{panel}");
+    }
+
+    let id = "test.ui.presenting";
+    install(&mut app, id, &json!({"panel": {"items": []}}));
+    let panel = plugin_panel::panel_id(id);
+    app.ui.screen_mode = 3;
+    let e = app.run("window.pluginPanel", json!({"id": id})).unwrap_err();
+    assert!(e.contains("Presentation Mode"), "{e}");
+    assert!(app.run("window.panel", json!({"panel": panel})).is_err());
+    assert!(!open(&app, &panel));
+    app.ui.screen_mode = 0;
+
+    app.run("window.pluginPanel", json!({"id": id})).unwrap();
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+    app.run("window.panel.close", json!({"panel": panel})).unwrap();
+    assert!(!open(&app, &panel));
 }

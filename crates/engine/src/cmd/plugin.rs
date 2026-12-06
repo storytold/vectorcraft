@@ -682,14 +682,17 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v @ Value::Object(_)) => v.clone(),
         Some(_) => return Err(bad(C, "`values` must be an object of the panel's fields")),
     };
-    // The panel is given the document with an edit in progress committed, as a filter that calls
+    // The panel is given the document with the edit the active tool computes on another thread (a
+    // Shape Builder merge) applied and an edit in progress committed, as a filter that calls
     // commands is, so the commands it answers with act on what it was given. While a run holds
     // the documents, its edit stays open (its commands are refused below), and so does the edit
     // when the event is a `selection` one, whose answer runs no commands.
     if event != panel::Event::Selection && !s.plugin_calls_open() {
-        super::plugin_call::settle(s)?;
+        s.settle_for_plugin_run()?;
     }
-    let state = s.panel_states.get(&m.id).cloned().unwrap_or(Value::Null);
+    // What it kept ends when it was removed since, in this session or another one.
+    let removed = registry::removed_at(&m.id);
+    let state = s.panel_states.get(&m.id).filter(|(at, _)| *at == removed).map(|(_, v)| v.clone()).unwrap_or(Value::Null);
     let may = m.permissions();
     let (targets, document_data) = match s.active() {
         Some(st) => {
@@ -733,7 +736,7 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
             s.panel_states.remove(&m.id);
         }
         Some(state) => {
-            s.panel_states.insert(m.id.clone(), state);
+            s.panel_states.insert(m.id.clone(), (removed, state));
         }
         None => {}
     }
