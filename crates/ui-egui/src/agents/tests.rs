@@ -119,6 +119,30 @@ fn with_the_switch_off_nothing_listens() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+// Without the suite's `AI-MCP` flag the launcher's switch means nothing, and VectorCraft's own
+// consent lets agents in: a Control Port other than 0 starts the link on that port and publishes it
+// for plain `vectorcraft-cli mcp`; Allow Agent Control off stops it again.
+#[test]
+fn without_the_flag_a_control_port_lets_agents_into_the_window() {
+    let base = folders("no-flag");
+    let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(false, true));
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    super::sync(&mut app, &ctx);
+    assert_eq!(app.agents.as_ref().and_then(|a| a.status().port), None, "the launcher's switch needs the flag");
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    app.run("prefs.agents", json!({"controlPort": free})).unwrap();
+    super::sync(&mut app, &ctx);
+    assert_eq!(app.agents.as_ref().and_then(|a| a.status().port), Some(free));
+    assert!(app.channel.is_some());
+    let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
+    assert_eq!(connection.port, free);
+    app.run("prefs.agents", json!({"allowAgentControl": false})).unwrap();
+    super::sync(&mut app, &ctx);
+    assert!(app.channel.is_none());
+    assert_eq!(app.agents.as_ref().and_then(|a| a.status().port), None);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn agent_folders_reaches_the_window_with_unusable_saved_roots() {
     let base = folders("agent-folders-window");

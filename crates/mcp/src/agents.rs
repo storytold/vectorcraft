@@ -41,13 +41,20 @@ pub const APP_EXE: &str = "vectorcraft";
 /// The method the `agent_folders` tool calls: the folders this session's file commands may use.
 pub const FOLDERS_METHOD: &str = "agent.folders";
 /// What a tool that needs the window says in a session without one.
-pub const NEEDS_WINDOW: &str = "needs the open VectorCraft window: open VectorCraft with AI agents on (ArtCraft Launcher › Settings › AI agents) and run `vectorcraft-cli mcp` without --headless";
+pub const NEEDS_WINDOW: &str = "needs the open VectorCraft window: open VectorCraft, let agents use it (Preferences › AI Integrations) and run `vectorcraft-cli mcp` without --headless or automation roots";
 
-/// Whether the person lets agents use VectorCraft now: with the suite's `AI-MCP` flag, the
-/// launcher's switch. VectorCraft had no agent consent of its own before the switch, so without
-/// the flag agents get a session without a window.
-pub fn allowed_now() -> bool {
-    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), false)
+/// Whether the person lets agents use VectorCraft now, with the agent `settings` the app saved: with
+/// the suite's `AI-MCP` flag, the launcher's switch; without it, VectorCraft's own consent
+/// ([`connects_without_flag`]). Allow Agent Control off still refuses them either way.
+pub fn allowed_now(settings: &AgentSettings) -> bool {
+    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), connects_without_flag(settings))
+}
+
+/// VectorCraft's own consent, which counts only without the `AI-MCP` flag: a Control Port other than
+/// 0 in Preferences › AI Integrations. The window applies the same rule
+/// (`vectorcraft_ui_egui::agents::connects_without_flag`), so both agree.
+pub fn connects_without_flag(settings: &AgentSettings) -> bool {
+    settings.control_port != 0
 }
 
 /// The automation roots for `folders`: what a session with these folders may open and save. A kind
@@ -244,8 +251,8 @@ pub struct LiveConfig {
     /// Starts the app; `None` when this install can't.
     pub launch: Option<shared::LaunchFn>,
     pub launch_timeout: Duration,
-    /// Whether agents may use the app now ([`allowed_now`]); tests replace it.
-    pub allowed: fn() -> bool,
+    /// Whether agents may use the app now with the saved settings ([`allowed_now`]); tests replace it.
+    pub allowed: fn(&AgentSettings) -> bool,
     /// The default agent folder for an empty folder setting; tests replace it.
     pub default_folder: Option<PathBuf>,
     /// Makes each new headless session.
@@ -290,7 +297,8 @@ impl LiveBackend {
         let agents_in = Arc::new(AtomicBool::new(false));
         let decided = Arc::clone(&agents_in);
         let consent = move |dir: &Path| {
-            let consent = Consent::new(allowed(), read_settings(dir));
+            let settings = read_settings(dir);
+            let consent = Consent::new(allowed(&settings), settings);
             decided.store(consent.allowed && consent.settings.allow_agent_control, Ordering::SeqCst);
             consent
         };

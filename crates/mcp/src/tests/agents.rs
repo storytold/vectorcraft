@@ -95,7 +95,7 @@ fn settings_error(_: &Path) -> AgentSettings {
     s
 }
 
-fn live(dir: &Path, allowed: fn() -> bool, read_settings: fn(&Path) -> AgentSettings, default_folder: PathBuf) -> LiveBackend {
+fn live(dir: &Path, allowed: fn(&AgentSettings) -> bool, read_settings: fn(&Path) -> AgentSettings, default_folder: PathBuf) -> LiveBackend {
     let mut cfg = LiveConfig::new(dir.to_path_buf(), read_settings);
     cfg.allowed = allowed;
     cfg.default_folder = Some(default_folder);
@@ -107,7 +107,7 @@ fn plain_mcp_reaches_the_window_while_agents_are_allowed() {
     let dir = TempFolder::new("agents-window");
     let (port, served) = fake_window(TOKEN);
     publish(&dir, port);
-    let mut b = live(&dir, || true, settings_headless, dir.file("Agents"));
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
     assert!(b.has_ui());
     let r = b.call("document.inspect", json!({})).unwrap();
     assert_eq!(r["window"], true, "{r}");
@@ -118,6 +118,28 @@ fn plain_mcp_reaches_the_window_while_agents_are_allowed() {
     assert_eq!(folders["write_folder"], folders["read_folder"]);
 }
 
+// Without the `AI-MCP` flag, VectorCraft's own consent decides: a saved Control Port other than 0
+// sends plain `mcp` to the window it published, and with the port back at 0 calls stay headless.
+#[test]
+fn without_the_flag_a_saved_control_port_lets_plain_mcp_reach_the_window() {
+    fn port_set(_: &Path) -> AgentSettings {
+        let mut s = settings_headless(Path::new(""));
+        s.control_port = 7979;
+        s
+    }
+    let dir = TempFolder::new("agents-control-port");
+    let (port, served) = fake_window(TOKEN);
+    publish(&dir, port);
+    let mut off = live(&dir, crate::agents::connects_without_flag, settings_headless, dir.file("Agents"));
+    let r = off.call("document.inspect", json!({})).unwrap();
+    assert_ne!(r["window"], true, "{r}");
+    assert_eq!(served.load(Ordering::SeqCst), 0, "port 0 keeps agents out of the window");
+    let mut on = live(&dir, crate::agents::connects_without_flag, port_set, dir.file("Agents"));
+    let r = on.call("document.inspect", json!({})).unwrap();
+    assert_eq!(r["window"], true, "{r}");
+    assert!(served.load(Ordering::SeqCst) >= 1);
+}
+
 // `agent_folders` shows the folders the window enforces, not the saved ones: none here, as when a
 // saved folder can't be used and the window refuses every file.
 #[test]
@@ -125,7 +147,7 @@ fn the_window_reports_the_folders_it_enforces() {
     let dir = TempFolder::new("agents-window-enforced");
     let (port, served) = fake_window_with_folders(TOKEN, Some(json!({"read_folder": null, "write_folder": null})));
     publish(&dir, port);
-    let mut b = live(&dir, || true, settings_headless, dir.file("Agents"));
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
     let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
     assert_eq!(folders, json!({"read_folder": null, "write_folder": null}));
     assert!(served.load(Ordering::SeqCst) >= 1);
@@ -136,7 +158,7 @@ fn the_window_reports_the_folders_it_enforces() {
 #[test]
 fn with_agents_off_plain_mcp_runs_headless() {
     let dir = TempFolder::new("agents-off");
-    let mut b = live(&dir, || false, settings_error, dir.file("Agents"));
+    let mut b = live(&dir, |_| false, settings_error, dir.file("Agents"));
     assert!(!b.has_ui());
     let r = b.call("document.inspect", json!({}));
     assert!(r.as_ref().is_ok_and(|r| r["window"] != true), "{r:?}");
@@ -149,7 +171,7 @@ fn a_window_that_cannot_prove_the_token_gets_nothing() {
     let dir = TempFolder::new("agents-bad-token");
     let (port, served) = fake_window("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
     publish(&dir, port);
-    let mut b = live(&dir, || true, settings_headless, dir.file("Agents"));
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
     let e = b.call("document.inspect", json!({})).unwrap_err();
     assert!(e.contains("could not prove"), "{e}");
     assert_eq!(served.load(Ordering::SeqCst), 0);
@@ -161,7 +183,7 @@ fn a_ui_tool_reports_why_the_window_could_not_be_reached() {
     let dir = TempFolder::new("agents-ui-bad-token");
     let (port, served) = fake_window("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
     publish(&dir, port);
-    let mut b = live(&dir, || true, settings_headless, dir.file("Agents"));
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
     let r = crate::tools::call_tool(&mut b, "inspect_ui", &json!({}));
     assert!(r.is_error);
     let text = r.content[0]["text"].as_str().unwrap_or_default();
@@ -174,12 +196,12 @@ fn a_ui_tool_reports_why_the_window_could_not_be_reached() {
 fn a_connection_file_with_nothing_listening_follows_the_closed_app_choice() {
     let dir = TempFolder::new("agents-stale");
     publish(&dir, closed_port());
-    let mut b = live(&dir, || true, settings_error, dir.file("Agents"));
+    let mut b = live(&dir, |_| true, settings_error, dir.file("Agents"));
     let e = b.call("document.inspect", json!({})).unwrap_err();
     assert!(e.contains("isn't running"), "{e}");
 
     // Headless: a session without a window, confined to the agent folders.
-    let mut b = live(&dir, || true, settings_headless, dir.file("Agents"));
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("Agents"));
     assert!(!b.has_ui());
     let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
     assert_eq!(folders["read_folder"], json!(std::fs::canonicalize(dir.file("Agents")).map(shown).unwrap()));
@@ -195,7 +217,7 @@ fn a_connection_file_with_nothing_listening_follows_the_closed_app_choice() {
 fn a_headless_agent_session_without_usable_folders_reads_and_writes_nothing() {
     let dir = TempFolder::new("agents-no-folder");
     std::fs::write(dir.file("blocker"), b"").unwrap();
-    let mut b = live(&dir, || true, settings_headless, dir.file("blocker").join("Agents"));
+    let mut b = live(&dir, |_| true, settings_headless, dir.file("blocker").join("Agents"));
     assert!(!b.has_ui());
     let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
     assert_ne!(folders["unrestricted"], true, "{folders}");
@@ -214,7 +236,7 @@ fn a_headless_agent_session_without_usable_folders_reads_and_writes_nothing() {
         s.allow_agent_control = false;
         s
     }
-    let mut b = live(&dir, || true, control_off, dir.file("blocker").join("Agents"));
+    let mut b = live(&dir, |_| true, control_off, dir.file("blocker").join("Agents"));
     assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap()["unrestricted"], true);
 }
 

@@ -1,5 +1,8 @@
-//! Agents in the open window: while the ArtCraft Launcher's *Settings › AI agents* switch names
-//! VectorCraft, the window serves its control channel to agents on loopback.
+//! Agents in the open window: while the person lets agents use VectorCraft, the window serves its
+//! control channel to agents on loopback. Without the suite's `AI-MCP` flag that is VectorCraft's
+//! own consent in Preferences › AI Integrations (Allow Agent Control on and a Control Port other than
+//! 0, [`connects_without_flag`]); with the flag, the ArtCraft Launcher's *Settings › AI agents* switch
+//! naming VectorCraft.
 //!
 //! The switch, the control server, its token and the connection file `vectorcraft-cli mcp` finds
 //! the window by are the framework's (`craft::automation::agents::AgentSwitch` and `AgentLink`).
@@ -90,10 +93,11 @@ impl Agents {
         self.switch.mcp_flag()
     }
 
-    /// Whether the launcher's switch lets agents use VectorCraft now.
+    /// Whether agents may use VectorCraft now: with the `AI-MCP` flag the launcher's switch,
+    /// without it the saved Control Port ([`connects_without_flag`]). Allow Agent Control off still
+    /// refuses them either way.
     pub fn allowed(&self) -> bool {
-        // VectorCraft had no agent consent of its own before the switch.
-        self.switch.allows(false)
+        self.switch.allows(connects_without_flag(&self.settings))
     }
 
     /// Saves `settings`; the link applies them on the next pass.
@@ -102,6 +106,14 @@ impl Agents {
         self.settings = settings;
         Ok(())
     }
+}
+
+/// VectorCraft's own consent, which counts only without the suite's `AI-MCP` flag: a Control Port
+/// other than 0 in Preferences › AI Integrations lets agents into the open window on that port (the
+/// Control Port setting Craft apps had before the launcher's switch). `vectorcraft_mcp::agents::allowed_now`
+/// applies the same rule to the settings `vectorcraft-cli mcp` reads, so both agree.
+pub fn connects_without_flag(settings: &AgentSettings) -> bool {
+    settings.control_port != 0
 }
 
 /// What agent requests may open and save with `settings`: the agent folders (`default` for an empty
@@ -137,7 +149,7 @@ pub(crate) fn folders(roots: Option<&AutomationRoots>) -> Value {
     answer
 }
 
-/// Once per pass: brings the link in line with the launcher's switch and the saved settings. The
+/// Once per pass: brings the link in line with the agents' consent and the saved settings. The
 /// control server starts, moves or stops; while it runs, its requests are the app's control channel
 /// and run inside the agent folders ([`VectorcraftApp::run_control`]).
 pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
@@ -167,10 +179,10 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// The keys `prefs.agents` takes.
-const KEYS: [&str; 4] = ["controlPort", "readRoot", "writeRoot", "whenAppClosed"];
+const KEYS: [&str; 5] = ["allowAgentControl", "controlPort", "readRoot", "writeRoot", "whenAppClosed"];
 
 /// `prefs.agents`: the agent settings of Preferences › AI Integrations, the link's status and the
-/// launcher's switch. `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` changes and saves those
+/// launcher's switch. `{allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}` changes and saves those
 /// settings first. Agents can't change them: their requests run confined to the agent folders, and
 /// widening those is the person's choice. A control client started without automation roots can't
 /// change them either.
