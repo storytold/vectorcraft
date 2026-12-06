@@ -551,12 +551,15 @@ fn draw_held(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
 #[test]
 fn a_panel_opened_while_a_run_holds_the_documents_asks_once_it_ends() {
     let mut app = app_with_rect();
+    app.session.allow_plugin_grants_from_requests();
     let filter = "test.ui.held.filter";
     let grant = json!(["doc.read", "doc.write", "commands"]);
-    let manifest = format!(r#"{{"id":"{filter}","name":"Test {filter}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"]}}"#);
+    let manifest =
+        format!(r#"{{"id":"{filter}","name":"Test {filter}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"]}}"#);
     let wasm = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
-    install(&mut app, HELD, &json!({"panel": {"items": [{"type": "text", "text": "Ready"}]}}));
+    // Its answer runs a command, which is refused while the run holds the documents.
+    install(&mut app, HELD, &json!({"panel": {"items": [{"type": "text", "text": "Ready"}]}, "commands": [{"command": "select.all"}]}));
     app.run("window.pluginPanel", json!({"id": HELD})).unwrap();
     vectorcraft_engine::cmd::plugin::FilterRun::begin_calls(&mut app.session, "plugin.run", &json!({"id": filter})).unwrap();
     let mut panel = Panel::new(app, draw_held);
