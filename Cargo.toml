@@ -29,6 +29,8 @@ craft-cdr = { git = "https://github.com/storytold/craft-libs", rev = "8c21f05c9b
 # SVG parsing, limits, SVGZ and writer (craft-libs#778).
 craft-svg = { git = "https://github.com/storytold/craft-libs", rev = "8c21f05c9bf54844ec55480f9d24b0f37b742364", features = ["tree"] }
 craft-mime = { git = "https://github.com/storytold/craft-libs", rev = "8c21f05c9bf54844ec55480f9d24b0f37b742364" }
+# Digits typed in any script in numeric fields (`vectorcraft_doc::units`).
+craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "8c21f05c9bf54844ec55480f9d24b0f37b742364" }
 # EPS container, previews, ASCII85 and DSC comments (craft-libs#778).
 craft-eps = { git = "https://github.com/storytold/craft-libs", rev = "8c21f05c9bf54844ec55480f9d24b0f37b742364" }
 # DXF tags, reader and writer (craft-libs#778, #926, #927).
