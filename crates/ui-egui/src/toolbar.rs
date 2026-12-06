@@ -17,7 +17,7 @@ use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, Tran
 use craft::theme::ControlSize;
 use craft::ui::buttons::{ActiveLook, Button, IconButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, BodyCx, Entry, Gap, Props as _, Show as _, ShowContainer as _, Tracked};
+use craft::ui::contract::{Bind, BodyCx, Entry, Gap, Props as _, RowAlign, Show as _, ShowContainer as _, Tracked};
 use craft::ui::display::Divider;
 use craft::ui::docking::{DockGrid, GroupAt};
 use craft::ui::form::Field;
@@ -795,7 +795,7 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     let two = footer.columns > 1;
     let show = app.ui.toolbar_show;
     if show.fill_stroke {
-        crate::panels::proxy(app, ui);
+        Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| crate::panels::proxy(app, ui, true));
     }
     // Color (the last solid colour), Gradient (the last gradient) and None, as commands, in small chips.
     if show.coloring {
@@ -810,10 +810,20 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
         Row::new().gap(Gap::Tight).wrap(true).show(ui, |ui, _| {
             for (label, cmd, paint) in &chips {
                 let shown = Mixed::Same(well_paint(paint, &|_| None));
-                let out =
-                    PaintChip::new(*label, Bind::given(shown), fallback).popover(false).chip_size(PaintChipSize::Swatch).tooltip(*label).show(ui);
+                let out = PaintChip::new(*label, Bind::given(shown), fallback)
+                    .popover(false)
+                    .chip_size(PaintChipSize::Swatch)
+                    .enabled(true)
+                    .tooltip(*label)
+                    .show(ui);
                 if let Some(mods) = out.clicked {
                     clicked = Some((*cmd, mods.cmd));
+                }
+                // The None chip keeps the rail's white No Color square even while the paint is already None.
+                if *cmd == "paint.none" {
+                    let r = out.edit.response.rect.shrink(1.0);
+                    ui.painter().rect_filled(r, 0.0, egui::Color32::WHITE);
+                    ui.painter().line_segment([r.left_bottom(), r.right_top()], egui::Stroke::new(1.6, egui::Color32::from_rgb(0xe0, 0x20, 0x20)));
                 }
             }
         });

@@ -310,6 +310,71 @@ fn the_paint_and_drawing_mode_buttons_fit_the_toolbar_width() {
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind);
 }
 
+/// The rail's Fill/Stroke proxy is a tool-rail pair: the Swap and Default buttons stand under its wells, not over them.
+#[test]
+fn the_tool_rail_fill_and_stroke_buttons_stand_under_the_wells() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let nodes = settled(&mut app, &ctx, 0.0, 2000.0);
+    let fill = named_rect(&nodes, "Fill");
+    let stroke = named_rect(&nodes, "Stroke");
+    let swap = named_rect(&nodes, "Swap Fill and Stroke");
+    let default = named_rect(&nodes, "Default Fill and Stroke");
+    assert!(swap.top() >= fill.bottom() - 0.5, "Swap {swap:?} stands under the Fill well {fill:?}");
+    assert!(default.top() >= stroke.bottom() - 0.5, "Default {default:?} stands under the Stroke well {stroke:?}");
+}
+
+/// The rail's No Color well is the conventional white square with a red diagonal.
+#[test]
+fn the_tool_rail_no_color_well_is_white() {
+    let mut app = app_with(200, 200);
+    app.run("paint.setFill", json!({ "none": true })).unwrap();
+    let ctx = reader();
+    let nodes = settled(&mut app, &ctx, 0.0, 2000.0);
+    let fill = named_rect(&nodes, "Fill");
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 2000.0)));
+    let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(1.0), screen_rect, ..Default::default() });
+    let fills: Vec<egui::Color32> = crate::tests_labels::flat_painted_shapes(&out.shapes)
+        .into_iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(rect) if fill.contains_rect(rect.rect) => Some(rect.fill),
+            _ => None,
+        })
+        .collect();
+    assert!(fills.contains(&egui::Color32::WHITE), "the No Color well's fills are {fills:?}");
+    let red = crate::tests_labels::flat_painted_shapes(&out.shapes).into_iter().any(|shape| match shape {
+        egui::Shape::LineSegment { stroke, .. } => stroke.color == egui::Color32::from_rgb(0xe0, 0x20, 0x20),
+        egui::Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(egui::Color32::from_rgb(0xe0, 0x20, 0x20)),
+        _ => false,
+    });
+    assert!(red, "the No Color well has a red diagonal");
+}
+
+/// The rail's None command chip is the same white square with a red diagonal as the No Color well.
+#[test]
+fn the_tool_rail_none_chip_is_white() {
+    let mut app = app_with(200, 200);
+    app.run("paint.setFill", json!({ "none": true })).unwrap();
+    let ctx = reader();
+    let nodes = settled(&mut app, &ctx, 0.0, 2000.0);
+    let chip = named_rect(&nodes, "None (/)");
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 2000.0)));
+    let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(1.0), screen_rect, ..Default::default() });
+    let fills: Vec<egui::Color32> = crate::tests_labels::flat_painted_shapes(&out.shapes)
+        .into_iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(rect) if chip.contains_rect(rect.rect) => Some(rect.fill),
+            _ => None,
+        })
+        .collect();
+    assert!(fills.contains(&egui::Color32::WHITE), "the None chip's fills are {fills:?}");
+    let red = crate::tests_labels::flat_painted_shapes(&out.shapes).into_iter().any(|shape| match shape {
+        egui::Shape::LineSegment { stroke, .. } => stroke.color == egui::Color32::from_rgb(0xe0, 0x20, 0x20),
+        _ => false,
+    });
+    assert!(red, "the None chip has a red diagonal");
+}
+
 /// In one column the Color, Gradient and None chips share one line, and one rule across the rail parts the controls
 /// under the tools from the tools: it lies between the last tool and Fill and Stroke, and no second rule doubles it.
 #[test]

@@ -407,6 +407,11 @@ fn picked_mesh_points_are_the_color_the_panel_shows_and_edits() {
     assert_eq!(crate::panels::mixed_paints(&app, &ctx), (true, false), "picking recomputes it");
 }
 
+/// The Tools panel's Fill/Stroke proxy, a tool rail's.
+fn rail_proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
+    crate::panels::proxy(app, ui, true);
+}
+
 /// The panel's Fill and Stroke wells show a gradient and None as the Tools panel's proxy does,
 /// not as black.
 #[test]
@@ -420,7 +425,7 @@ fn the_wells_show_a_gradient_and_none_as_the_tools_proxy_does() {
         app
     };
     let color = Panel::new(painted(), show);
-    let tools = Panel::new(painted(), crate::panels::proxy);
+    let tools = Panel::new(painted(), rail_proxy);
     // The wells are unnamed parts of the pair, so they are found by the value each one reads as.
     let wells = tools.values();
     assert_eq!(wells.len(), 2, "the Tools proxy's two wells read as {wells:?}");

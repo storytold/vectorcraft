@@ -447,7 +447,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
         return;
     }
-    super::proxy(app, ui);
+    super::proxy(app, ui, false);
     // A recent colour paints the active proxy (Alt: the inactive one), as a swatch does, and becomes the Color Guide's
     // base color. The panel menu's Show Recent Colors hides the row.
     if app.ui.swatches_show_recent_colors

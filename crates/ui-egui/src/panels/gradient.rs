@@ -680,7 +680,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     if hidden {
         Row::new().show(ui, |ui, _| {
             fill_box(app, ui, &g, is_grad);
-            super::proxy(app, ui);
+            super::proxy(app, ui, false);
         });
     } else {
         // The type buttons go beside the thumbnail, level with its top, or under it in a narrow panel.
@@ -743,7 +743,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     spread_select(app, ui, &g, is_grad);
     // The proxy beside the angle and aspect ratio fields.
     Row::new().show(ui, |ui, _| {
-        super::proxy(app, ui);
+        super::proxy(app, ui, false);
         Stack::new().show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
                 angle_field(app, ui, &g, placed);
@@ -948,7 +948,7 @@ fn draw_row(app: &mut VectorcraftApp, ui: &mut Ui, mode: FreeformMode) {
         (FreeformMode::Lines, "spline", tl!("Lines: clicks add points joined by a line")),
     ]);
     Row::new().show(ui, |ui, _| {
-        super::proxy(app, ui);
+        super::proxy(app, ui, false);
         Text::new(tl!("Draw:")).shade(Shade::Muted).show(ui);
         let pick = Segmented::new(tl!("Draw"), Bind::given(mode), &modes).show(ui);
         if let Some(m) = pick.events.committed() {

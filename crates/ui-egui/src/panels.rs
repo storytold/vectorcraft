@@ -1034,8 +1034,9 @@ pub(crate) fn active_paint(app: &VectorcraftApp) -> Paint {
 
 /// The Fill/Stroke proxy: fill and stroke wells (the stroke a ring), the active one in front, with
 /// the Swap and Default buttons. Its clicks run commands ([`proxy_events`]); a paint dropped on a
-/// well that is not "?" paints that proxy.
-pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
+/// well that is not "?" paints that proxy. A tool rail's proxy (`rail`) draws larger wells that fill
+/// the rail, with its buttons under them.
+pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui, rail: bool) {
     let (fill, stroke) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
     let well = |label: &'static str, paint: &Paint, mixed: bool| {
@@ -1048,6 +1049,7 @@ pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
         .swap_button(tl!("Swap Fill and Stroke"))
         .default_button(tl!("Default Fill and Stroke"))
         .popover(false)
+        .rail(rail)
         .drags([Some(PanelDrag::paint(fill)), Some(PanelDrag::paint(stroke))])
         .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
         .show(ui);

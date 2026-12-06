@@ -2109,7 +2109,7 @@ fn show_rows(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cx: &Pi
     // The rect of the box's field or the wheel's square, which the contrast lines are drawn over.
     let mut field = None;
     Grid::new(&BESIDE).cells(CellAlign::Top).show(ui, |ui, _| {
-        super::proxy(app, ui);
+        super::proxy(app, ui, false);
         match set.view {
             View::Box => {
                 Row::new().fill_width().show(ui, |ui, _| (picked, field) = show_box(app, ui, cx, set));
