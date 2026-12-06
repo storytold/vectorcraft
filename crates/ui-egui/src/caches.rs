@@ -356,6 +356,9 @@ pub struct CacheKey {
     pub interacting: bool,
     /// A tool's drag on the canvas is in progress ([`vectorcraft_render::RenderOptions::dragging`]).
     pub dragging: bool,
+    /// A 3D and Materials panel control's drag is previewing a change
+    /// ([`vectorcraft_render::RenderOptions::three_d_draft`]).
+    pub three_d_draft: bool,
     pub zoom: f64,
     pub cx: f64,
     pub cy: f64,

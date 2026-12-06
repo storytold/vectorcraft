@@ -81,34 +81,51 @@ fn sources(
 }
 
 /// The codes of [`CATALOGS`] the interface offers. Browsers cannot use the native installed-font
-/// fallback, so on the web a language whose text would be missing-glyph boxes (one of
-/// [`NEEDS_FACE`] when `has_face` finds no face for its script, see [`has_script_face`]) is not
-/// offered, including when restoring a preference.
-fn offered_codes(web: bool, has_face: impl Fn(&str) -> bool) -> Vec<&'static str> {
-    CATALOGS
-        .iter()
-        .map(|(code, ..)| *code)
-        .filter(|code| !web || NEEDS_FACE.iter().all(|(needs, script)| needs != code || has_face(script)))
-        .collect()
+/// fallback, so on the web a language is offered only when every script its text is written in
+/// has a face ([`has_face_for`], with `faces` the script tags of each interface face), including
+/// when restoring a preference. Otherwise its text would be missing-glyph boxes.
+fn offered_codes(web: bool, faces: &[&[&str]]) -> Vec<&'static str> {
+    CATALOGS.iter().map(|(code, ..)| *code).filter(|code| !web || has_face_for(code, faces)).collect()
 }
 
-/// The languages the web offers only with a face for their script: (code, ISO 15924 script).
-const NEEDS_FACE: &[(&str, &str)] = &[("ar", "Arab"), ("gu", "Gujr")];
+/// Scripts the interface's own faces draw in every build: Latin, Cyrillic and Greek (the craft
+/// font stack's default app scripts).
+const APP_SCRIPTS: &[&str] = &["Latn", "Cyrl", "Grek"];
 
-/// Whether the interface has a face for `script` (ISO 15924, `Gujr`): an embedded craft-fonts
-/// face, or on the web a face the interface font stack serves (`SERVED_FONTS`, the `startup` and
-/// `demand` lines of `crates/text/web-fonts.txt`) and fetches when text in that script needs it.
-fn has_script_face(script: &str) -> bool {
+/// Whether the interface can draw every script craft-i18n lists for language `code`: each is one
+/// of [`APP_SCRIPTS`] or a script that one of `faces` (each face's script tags) is tagged with.
+fn has_face_for(code: &str, faces: &[&[&str]]) -> bool {
+    craft::i18n::scripts(code)
+        .iter()
+        .map(|s| s.code())
+        .all(|script| APP_SCRIPTS.contains(&script) || faces.iter().any(|tags| tags_cover(tags, script)))
+}
+
+/// Whether a face tagged `tags` draws `script`. A tag matches its script, with or without a `-`
+/// subtag (`Hant-HK`), and the CJK union tags also cover their parts (`Jpan`: Han and kana;
+/// `Kore`: Hangul and Han; `Hans` and `Hant`: Han).
+fn tags_cover(tags: &[&str], script: &str) -> bool {
+    tags.iter().any(|tag| {
+        let base = tag.split('-').next().unwrap_or(tag);
+        base == script
+            || match base {
+                "Jpan" => matches!(script, "Hani" | "Hira" | "Kana"),
+                "Kore" => matches!(script, "Hang" | "Hani"),
+                "Hans" | "Hant" => script == "Hani",
+                _ => false,
+            }
+    })
+}
+
+/// The script tags of the interface's faces: the embedded craft-fonts faces, and on the web the
+/// faces the interface font stack serves (`SERVED_FONTS`, the `startup` and `demand` lines of
+/// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts.
+fn interface_face_scripts() -> Vec<&'static [&'static str]> {
     #[cfg(target_arch = "wasm32")]
     let served = vectorcraft_text::SERVED_FONTS.iter().map(|f| f.scripts);
     #[cfg(not(target_arch = "wasm32"))]
     let served = std::iter::empty();
-    has_script_face_in(script, vectorcraft_text::CRAFT_FONTS, served)
-}
-
-/// [`has_script_face`] for the given embedded faces and the scripts of each served face.
-fn has_script_face_in<'a>(script: &str, embedded: &[vectorcraft_text::EmbeddedFace], mut served: impl Iterator<Item = &'a [&'a str]>) -> bool {
-    embedded.iter().any(|f| f.has_script(script)) || served.any(|scripts| scripts.contains(&script))
+    vectorcraft_text::CRAFT_FONTS.iter().map(|f| f.scripts).chain(served).collect()
 }
 
 /// The one catalog set of the process, built on first use. A catalog is unpacked on the first
@@ -116,7 +133,7 @@ fn has_script_face_in<'a>(script: &str, embedded: &[vectorcraft_text::EmbeddedFa
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let offered = offered_codes(cfg!(target_arch = "wasm32"), has_script_face);
+        let offered = offered_codes(cfg!(target_arch = "wasm32"), &interface_face_scripts());
         let (i18n, problems) = I18n::from_sources(sources(CATALOGS, unpack), &offered);
         for problem in problems {
             log::warn!("vectorcraft: interface language catalog: {problem}");

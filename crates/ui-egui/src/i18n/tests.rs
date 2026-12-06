@@ -228,37 +228,59 @@ fn messages_translate_in_every_complete_language() {
     assert_eq!(message(lang("de"), &saved(2)), "/out/art with notes.pdf mit 2 Hinweisen gespeichert: a note");
 }
 
-/// Gujarati has no face to show it on the web unless one is bundled, so the web does not offer
-/// it then; every other build offers it.
+/// On the web a language is offered only when a face draws each of its scripts: Latin, Cyrillic
+/// and Greek always, any other script only with a face tagged with it (the union tags `Jpan` and
+/// `Kore` count for their parts). Every other build offers every language.
 #[test]
-fn gujarati_web_selection_requires_a_bundled_interface_font() {
-    let codes = |web, font: bool| {
-        let (i18n, problems) = I18n::from_owned(unpacked(), &offered_codes(web, |_| font));
+fn web_offers_a_language_only_when_its_scripts_have_a_face() {
+    let codes = |web, faces: &[&[&str]]| {
+        let (i18n, problems) = I18n::from_owned(unpacked(), &offered_codes(web, faces));
         assert!(problems.is_empty(), "{problems:?}");
         i18n.languages().into_iter().map(|l| i18n.code(l).to_string()).collect::<Vec<_>>()
     };
-    let gu = "gu".to_string();
-    assert!(!codes(true, false).contains(&gu));
-    assert!(codes(true, true).contains(&gu));
-    assert!(codes(false, false).contains(&gu));
-    assert!(codes(true, false).contains(&"hi".to_string()));
+    let has = |list: &[String], code: &str| list.iter().any(|c| c == code);
+    let bare = codes(true, &[]);
+    for code in ["de", "ru", "el"] {
+        assert!(has(&bare, code), "{code}: drawn by the interface's own faces: {bare:?}");
+    }
+    for code in ["gu", "hi", "ja", "ko"] {
+        assert!(!has(&bare, code), "{code}: no face draws it: {bare:?}");
+    }
+    let gujarati = codes(true, &[&["Gujr"]]);
+    assert!(has(&gujarati, "gu") && !has(&gujarati, "hi"), "{gujarati:?}");
+    let japanese = codes(true, &[&["Jpan", "Latn"]]);
+    assert!(has(&japanese, "ja") && has(&japanese, "zh-hans") && !has(&japanese, "ko"), "Korean needs Hangul too: {japanese:?}");
+    assert!(has(&codes(true, &[&["Hang", "Kore"]]), "ko"));
+    let native = codes(false, &[]);
+    for code in ["gu", "hi", "ja"] {
+        assert!(has(&native, code), "{code}: the desktop falls back to installed fonts: {native:?}");
+    }
+    assert!(!has_face_for("lo", &[]));
+    assert!(!has_face_for("lo", &[&["Thai"]]), "a Thai face does not draw Lao");
+    assert!(has_face_for("lo", &[&["Laoo"]]));
 }
 
-/// The web build embeds no Gujarati face, but serves Noto Sans Gujarati on demand: the web's
-/// served faces are the `startup` and `demand` lines of `crates/text/web-fonts.txt`, so the web
-/// offers Gujarati. Checked where the craft-fonts checkout has the face.
+/// The web build embeds only its Japanese interface face and serves the rest (the `startup` and
+/// `demand` lines of `crates/text/web-fonts.txt`): with those, it offers every language the
+/// craft-fonts checkout has faces for, and it has a face for Gujarati and Lao where the checkout
+/// has one. An older checkout that lacks a face leaves that language out on the web only.
 #[test]
-fn web_offers_gujarati_with_the_served_gujarati_face() {
-    if !vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Gujr")) {
-        eprintln!("skipped: built without craft-fonts, or one without a Gujarati face");
+fn web_serves_a_face_for_every_offered_language() {
+    let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
+    if !has("Jpan") {
+        eprintln!("skipped: built without craft-fonts");
         return;
     }
-    let served = || vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts);
-    let web_embedded: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| !f.has_script("Gujr")).copied().collect();
-    let font = has_script_face_in("Gujr", &web_embedded, served());
-    assert!(font, "a served Gujarati face counts on the web");
-    assert!(offered_codes(true, |script| has_script_face_in(script, &web_embedded, served())).contains(&"gu"));
-    assert!(!has_script_face_in("Gujr", &web_embedded, std::iter::empty()), "without it, nothing draws Gujarati on the web");
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    web.push(&["Jpan"]);
+    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo")] {
+        if has(script) {
+            assert!(has_face_for(code, &web), "{code}: the checkout has a {script} face, but the web does not serve it");
+        }
+    }
+    let checkout: Vec<&[&str]> = vectorcraft_text::CRAFT_FONTS.iter().map(|f| f.scripts).collect();
+    let drawable: Vec<_> = offered_codes(false, &[]).into_iter().filter(|code| has_face_for(code, &checkout)).collect();
+    assert_eq!(offered_codes(true, &web), drawable);
 }
 
 /// A numbered built-in name shows its name before the number translated and the number as it
@@ -284,9 +306,9 @@ fn arabic_is_offered_and_a_saved_preference_restores_it() {
     assert_eq!(Lang::from_pref("ar"), ar);
     assert!(ar.complete_menus());
     assert_eq!(tr(ar, "Layers"), "الطبقات");
-    assert!(offered_codes(false, |_| false).contains(&"ar"));
-    assert!(!offered_codes(true, |script| script != "Arab").contains(&"ar"));
-    assert!(offered_codes(true, |script| script == "Arab").contains(&"ar"));
+    assert!(offered_codes(false, &[]).contains(&"ar"));
+    assert!(!offered_codes(true, &[&["Gujr", "Jpan", "Hang"]]).contains(&"ar"));
+    assert!(offered_codes(true, &[&["Arab"]]).contains(&"ar"));
 }
 
 /// The web build serves Noto Sans Arabic before the first frame (a `startup` line of
@@ -298,11 +320,11 @@ fn web_offers_arabic_with_the_served_arabic_face() {
         eprintln!("skipped: built without craft-fonts, or one without an Arabic face");
         return;
     }
-    let served = || vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts);
-    let web_embedded: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| !f.has_script("Arab")).copied().collect();
-    assert!(has_script_face_in("Arab", &web_embedded, served()), "a served Arabic face counts on the web");
-    assert!(offered_codes(true, |script| has_script_face_in(script, &web_embedded, served())).contains(&"ar"));
-    assert!(!has_script_face_in("Arab", &web_embedded, std::iter::empty()), "without it, nothing draws Arabic on the web");
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    web.push(&["Jpan"]);
+    assert!(has_face_for("ar", &web), "a served Arabic face counts on the web");
+    assert!(offered_codes(true, &web).contains(&"ar"));
+    assert!(!has_face_for("ar", &[&["Jpan"]]), "without it, nothing draws Arabic on the web");
 }
 
 #[test]
