@@ -95,7 +95,8 @@ impl Renderer {
     ) {
         let chain: Vec<&RasterFx> = rfx.iter().filter(content_changing).collect();
         // When the first draw of this content kept its raster, that raster is drawn.
-        if let Some(KeptImage::Raster(image, place, failed, image_left_out)) = content.kept.and_then(|k| k.image.borrow().clone()) {
+        if let Some(KeptImage::Raster(image, place, failed, image_left_out, showed_still)) = content.kept.and_then(|k| k.image.borrow().clone()) {
+            crate::pattern::note_still_in_draft(showed_still);
             crate::paint::add_decode_failures(failed);
             if image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
@@ -278,33 +279,13 @@ impl Renderer {
         let (before, decoded) = (self.stats.moved, crate::paint::decode_failures());
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
+        let stills = crate::pattern::stills_in_draft();
         // A Rasterize first in the chain draws the content on its image's own grid instead, unless
         // that image is too large: the content is drawn once.
         let mut rasterized = match chain.first() {
             Some(RasterFx::Rasterize(r)) => {
                 let rect = r.image(content.bounds.unwrap_or(content.reach), line);
-                let kept = content.kept.and_then(|k| match &*k.image.borrow() {
-                    Some(KeptImage::Grid(image, failed, image_left_out)) => {
-                        crate::paint::add_decode_failures(*failed);
-                        if *image_left_out {
-                            self.image_left_out = self.image_left_out.map(|_| true);
-                        }
-                        Some(image.clone())
-                    }
-                    _ => None,
-                });
-                let image = kept.or_else(|| {
-                    let failures = crate::paint::decode_failures();
-                    let outer_image_left_out = self.image_left_out.replace(false);
-                    let pattern_images_left_out = crate::pattern::images_left_out();
-                    let image = self.rasterize_image(f, r, rect, paint).map(std::rc::Rc::new);
-                    let left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
-                    self.image_left_out = outer_image_left_out.map(|outer| outer || left_out);
-                    if let (Some(k), Some(image)) = (content.kept, &image) {
-                        *k.image.borrow_mut() = Some(KeptImage::Grid(image.clone(), crate::paint::decode_failures() - failures, left_out));
-                    }
-                    image
-                });
+                let image = self.rasterize_kept_image(f, content, r, rect, paint);
                 image.map(|image| (image, rect))
             }
             _ => None,
@@ -395,8 +376,11 @@ impl Renderer {
         // through its copy resampled to the view's pixels ([`Self::draw_kept`]).
         let low = key.is_some() && in_view.is_none() && k < 1.0 && content.kept.is_none_or(|k| k.shared) && !drag_keep;
         let mut kept_low = None;
-        // A cancelled export drew part of the content: that raster isn't kept for later frames.
+        // A cancelled export drew part of the content, and a draft raster around a pattern tile
+        // kept at stored quality is not what later drafts draw: neither is kept for later frames.
+        let showed_still = crate::pattern::stills_in_draft() != stills;
         if !vectorcraft_doc::cancel::is_cancelled()
+            && !showed_still
             && let Some(((key, made), inputs)) = key.zip(made).zip(inputs)
         {
             let anchor = content.reach.origin();
@@ -432,11 +416,42 @@ impl Renderer {
         match content.kept.filter(|kept| !kept.shared && kept.image.borrow().is_none()) {
             Some(kept) => {
                 let place = f.view.inverse() * Affine::translate((x0, y0)) * Affine::scale(1.0 / k);
-                *kept.image.borrow_mut() = Some(KeptImage::Raster(image.clone(), place, failed, image_left_out));
+                *kept.image.borrow_mut() = Some(KeptImage::Raster(image.clone(), place, failed, image_left_out, showed_still));
                 if f.view == call { draw_scaled(ctx, image, (x0, y0), k) } else { draw_placed(ctx, image, call * place) }
             }
             None => self.draw_kept(ctx, f, kept_low, screen, (image, (x0, y0), k)),
         }
+    }
+
+    /// Draw or reuse the Rasterize image on its own grid for this draw's placements.
+    fn rasterize_kept_image(
+        &mut self,
+        f: &Frame,
+        content: &Content,
+        r: &effects::Rasterize,
+        rect: Rect,
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) -> Option<std::rc::Rc<(Vec<u8>, usize, usize)>> {
+        if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still)) = content.kept.and_then(|k| k.image.borrow().clone()) {
+            crate::paint::add_decode_failures(failed);
+            if image_left_out {
+                self.image_left_out = self.image_left_out.map(|_| true);
+            }
+            crate::pattern::note_still_in_draft(showed_still);
+            return Some(image);
+        }
+        let failures = crate::paint::decode_failures();
+        let outer_image_left_out = self.image_left_out.replace(false);
+        let pattern_images_left_out = crate::pattern::images_left_out();
+        let stills = crate::pattern::stills_in_draft();
+        let image = self.rasterize_image(f, r, rect, paint).map(std::rc::Rc::new);
+        let left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
+        self.image_left_out = outer_image_left_out.map(|outer| outer || left_out);
+        if let (Some(k), Some(image)) = (content.kept, image.as_ref()) {
+            let showed_still = crate::pattern::stills_in_draft() != stills;
+            *k.image.borrow_mut() = Some(KeptImage::Grid(image.clone(), crate::paint::decode_failures() - failures, left_out, showed_still));
+        }
+        image
     }
 
     /// Keep `entry` for `key` and trim the cache, deferring trimming for a whole raster at a lower
@@ -623,7 +638,9 @@ impl Renderer {
     /// document's brush art has one, and when it shows symbol or pattern art and an object in the
     /// document's symbol or pattern art has one. When those plug-ins count, an installed plug-in can
     /// return painted output and the document has patterns, the content also reads what pattern art
-    /// can hold ([`Reads::with_definitions`]).
+    /// can hold ([`Reads::with_definitions`]). It also reads whether 3D effects draw at Low quality
+    /// ([`crate::RenderOptions::three_d_draft`]) when it holds a 3D effect or a placed document,
+    /// uses brushed strokes, or shows symbol or pattern art.
     pub(crate) fn raster_inputs(&mut self, f: &Frame, n: &Node, reads: Reads) -> Inputs {
         let doc = self.doc_inputs(f.doc);
         // The frame's brush library is found before asking whether its art has a plug-in effect.
@@ -697,6 +714,9 @@ impl Renderer {
         }
         if plugins {
             (effects::plugin_revision(), doc.names, doc.patterns).hash(&mut h);
+        }
+        if reads.three_d {
+            self.three_d_draft.hash(&mut h);
         }
         Inputs { reads, key: h.finish(), _doc: doc }
     }

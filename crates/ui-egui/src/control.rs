@@ -1581,6 +1581,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     return Some(wrap(Err(reason)));
                 }
                 // The answer goes to the dialog the fields went to, even when setting them opens another over it.
+                // "top" is the top dialog automation reaches, which leaves out a dialog whose accepted OK closes it.
                 if answer.is_some()
                     && params["dialog"] == "top"
                     && let Some(top) = craft::automation::dialogs::open_ids(host).last()
