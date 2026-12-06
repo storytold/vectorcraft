@@ -1288,7 +1288,7 @@ fn surface_image(
                 }
                 None => lighting,
             };
-            if to.build == Build::Draw {
+            if matches!(to.build, Build::Draw | Build::Draft) {
                 return crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some);
             }
             image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image)))
