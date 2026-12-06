@@ -1,7 +1,9 @@
 name: Lockfile
 
 # Fails when .github/workflows/actions.lock is out of sync with the workflows, or when a locked pin
-# no longer verifies upstream, so a moved tag cannot slip a different commit into a run.
+# no longer verifies upstream, so a moved tag of an action listed there cannot slip a different commit
+# into a run. Reusable workflows called from other repositories (craft-common-actions@main) and the
+# actions they use are not locked by this file.
 # Docs: https://gh.io/actions-lockfile
 on:
   pull_request:

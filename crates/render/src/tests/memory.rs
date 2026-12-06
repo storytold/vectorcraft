@@ -10,6 +10,78 @@ use crate::blobs::blob_key;
 use crate::tests_fontchange::fonts_steady;
 use crate::*;
 
+#[test]
+fn geometry_from_measurement_only_frames_releases_old_node_versions() {
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.layers[0].id;
+    let id = doc.alloc_id();
+    let path = Node::path(
+        id,
+        vectorcraft_geom::shapes::rectangle(Rect::new(5.0, 10.0, 25.0, 30.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), 0, path).unwrap();
+    let oldest = Arc::downgrade(&doc.layers[0].children().unwrap()[0]);
+    let mut renderer = Renderer::new();
+    let opts = RenderOptions::default();
+    for _ in 0..12 {
+        let mut next = doc.clone();
+        next.node_mut(id).unwrap().transform(Affine::translate((1.0, 0.0)), false);
+        assert!(matches!(renderer.changed(&doc, &next, &opts), Changed::Area(_)));
+        renderer.finish_measurement_only();
+        doc = next;
+    }
+    assert!(oldest.upgrade().is_none(), "obsolete measured nodes must be released without a full draw");
+}
+
+/// The canvas finishes a measurement in every frame that waits for another renderer's frame, also
+/// when it measured nothing (a zoom or a pan). Those frames keep the paths this renderer drew, so
+/// its next frame, the next step of a pan, does not build them all again.
+#[test]
+fn finishing_without_a_measurement_keeps_the_drawn_paths() {
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.layers[0].id;
+    let id = doc.alloc_id();
+    let path = Node::path(
+        id,
+        vectorcraft_geom::shapes::rectangle(Rect::new(5.0, 10.0, 25.0, 30.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), 0, path).unwrap();
+    let drawn = Arc::as_ptr(&doc.layers[0].children().unwrap()[0]) as usize;
+    let mut renderer = Renderer::new();
+    renderer.render(&doc, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert!(renderer.geom.contains_key(&drawn), "the frame keeps the path it drew");
+    for _ in 0..8 {
+        renderer.finish_measurement_only();
+    }
+    assert!(renderer.geom.contains_key(&drawn), "frames that measured nothing keep the drawn path");
+}
+
+/// Comparing a document with itself measures nothing, so the frames that follow keep the paths
+/// this renderer drew.
+#[test]
+fn an_unchanged_document_keeps_the_drawn_paths() {
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.layers[0].id;
+    let id = doc.alloc_id();
+    let path = Node::path(
+        id,
+        vectorcraft_geom::shapes::rectangle(Rect::new(5.0, 10.0, 25.0, 30.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), 0, path).unwrap();
+    let drawn = Arc::as_ptr(&doc.layers[0].children().unwrap()[0]) as usize;
+    let mut renderer = Renderer::new();
+    let opts = RenderOptions::default();
+    renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+    for _ in 0..4 {
+        assert!(matches!(renderer.changed(&doc, &doc, &opts), Changed::Nothing));
+        renderer.finish_measurement_only();
+    }
+    assert!(renderer.geom.contains_key(&drawn), "frames that measured nothing keep the drawn path");
+}
+
 /// A `w`×`h` PNG whose pixels depend on `seed` (each test its own image: the store is shared by
 /// the tests running alongside).
 fn png(w: u32, h: u32, seed: u8) -> Vec<u8> {
@@ -18,7 +90,41 @@ fn png(w: u32, h: u32, seed: u8) -> Vec<u8> {
         image::Rgba([v ^ seed, v.wrapping_mul(3), seed, 255])
     });
     let mut out = vec![];
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = img.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| out.extend_from_slice(&__b))
+    }
+    .unwrap();
     out
 }
 
@@ -320,13 +426,13 @@ fn kept_glyphs(r: &mut Renderer, d: &Document) -> Vec<Option<Arc<TextGeom>>> {
         .collect()
 }
 
-/// `f`'s result from a run during which the fonts did not change: other tests add fonts, and the
-/// renderer lays all type out again when the fonts change.
+/// `f`'s result from a run during which the fonts and the hyphenation exceptions did not change:
+/// other tests change them, and the renderer lays all type out again when they change.
 fn fonts_unchanged<T>(mut f: impl FnMut() -> T) -> T {
     loop {
-        let fonts = vectorcraft_text::FontDb::global().generation();
+        let inputs = vectorcraft_text::layout_inputs();
         let t = f();
-        if vectorcraft_text::FontDb::global().generation() == fonts {
+        if vectorcraft_text::layout_inputs() == inputs {
             return t;
         }
     }
@@ -931,6 +1037,8 @@ fn brush_art_draws_edits_of_the_symbols_and_patterns_it_shows() {
         painted.transform(Affine::translate((0.0, 8.0)), true);
         let scatter = Node::group(d.alloc_id(), vec![Arc::new(instance), Arc::new(painted)]);
         let mut lib = vectorcraft_brush::library(&d);
+        // The default library has its own `Dots`, which a stroke would draw with first.
+        lib.retain(|b| b.name != "Dots");
         lib.push(Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art: scatter, spacing: (150.0, 150.0), ..Default::default() }) });
         vectorcraft_brush::store(&mut d, &lib);
         let mut ap = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
@@ -997,6 +1105,8 @@ fn brush_art_draws_renamed_symbols_and_patterns_it_shows() {
         painted.transform(Affine::translate((0.0, 8.0)), true);
         let scatter = Node::group(d.alloc_id(), vec![Arc::new(instance), Arc::new(painted)]);
         let mut lib = vectorcraft_brush::library(&d);
+        // The default library has its own `Dots`, which a stroke would draw with first.
+        lib.retain(|b| b.name != "Dots");
         lib.push(Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art: scatter, spacing: (150.0, 150.0), ..Default::default() }) });
         vectorcraft_brush::store(&mut d, &lib);
         let mut ap = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
@@ -1252,7 +1362,7 @@ fn art_with_live_objects_draws_pattern_layout_edits() {
     d.patterns.push(def);
     let band = vectorcraft_geom::shapes::rectangle(Rect::new(-80.0, -40.0, 80.0, 40.0));
     let filled = Node::path(d.alloc_id(), band, vectorcraft_doc::Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0));
-    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true };
+    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
     let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
     let envelope = Node::new(
         d.alloc_id(),
@@ -1398,7 +1508,7 @@ fn live_objects_in_symbol_art_draw_symbol_and_pattern_edits() {
 /// An envelope of `d` bending `content` with an arc warp (30%); with `patterns`, Distort
 /// Appearance and Distort Pattern Fills are on, and the tiles of its pattern fills bend with it.
 fn arc_envelope(d: &mut Document, content: Vec<Node>, patterns: bool) -> Node {
-    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true };
+    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
     let options = vectorcraft_doc::live::EnvelopeOptions { distort_appearance: patterns, distort_pattern_fills: patterns, ..Default::default() };
     let content = content.into_iter().map(Arc::new).collect();
     Node::new(
@@ -1663,6 +1773,16 @@ fn objects_with_plugin_effects_follow_the_plugins_installed() {
     plugin_change_draws_as_new(alone(20.0, vec![drop_shadow()]), ID, small.clone(), big.clone());
     let blur = effect("blur.gaussian", serde_json::json!({"radius": 1.0}));
     plugin_change_draws_as_new(alone(20.0, vec![blur]), ID, small.clone(), big.clone());
+    // A clip group whose clipping path, the square, has the plug-in effect: it clips a red
+    // rectangle over the whole view by the shape the plug-in draws.
+    let mut d = Document::new(200.0, 100.0);
+    let mut clip = square(&mut d, 20.0, 30.0, vec![]);
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let red = filled(&mut d, rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), vec![]);
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(red)], clip: true });
+    plugin_change_draws_as_new(with_art(d, vec![group]), ID, small.clone(), big.clone());
     // An instance of symbol `Shaped`, a group of the square around the origin.
     let mut d = Document::new(200.0, 100.0);
     let art = square(&mut d, -20.0, -20.0, vec![]);
@@ -1716,7 +1836,8 @@ fn installing_a_plugin_keeps_what_is_kept_for_other_objects() {
 }
 
 /// The art drawn for an object's effects follows the plug-ins installed: in the next frame, a group
-/// with a plug-in effect, the same group feathered (Feather clips to the art's outline), an
+/// with a plug-in effect, the same group feathered (Feather clips to the art's outline), a group
+/// with a Transform effect holding a square with a plug-in effect, an
 /// instance of symbol `S` ([`symbol_art`]) and type, each with a plug-in effect, are drawn as the
 /// plug-in installed again with another shape draws them.
 #[test]
@@ -1738,6 +1859,13 @@ fn effect_art_follows_the_plugins_installed() {
     plugin_change_draws_as_new(group(vec![]), ID, small.clone(), big.clone());
     let feather = effect("stylize.feather", serde_json::json!({"radius": 2.0}));
     plugin_change_draws_as_new(group(vec![feather]), ID, small.clone(), big.clone());
+    // A group with a Transform effect holding a square with the plug-in effect: the group's art
+    // holds what the plug-in draws for the square.
+    let mut d = Document::new(200.0, 100.0);
+    let square = filled(&mut d, rectangle(Rect::new(20.0, 30.0, 60.0, 70.0)), Paint::solid(Color::BLACK), vec![plugin()]);
+    let mut moved = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+    moved.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 10.0})));
+    plugin_change_draws_as_new(with_art(d, vec![moved]), ID, small.clone(), big.clone());
     let mut d = Document::new(200.0, 100.0);
     let art = symbol_art(&mut d);
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
@@ -1784,6 +1912,121 @@ fn live_objects_follow_the_plugins_installed() {
     let spec = vectorcraft_doc::live::BlendSpec { spacing: vectorcraft_doc::live::BlendSpacing::Steps(3), ..Default::default() };
     let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
     plugin_change_draws_as_new(with_art(d, vec![blend]), ID, small, big);
+}
+
+/// A placed document of `d` under file key `key`, placed by `xf`: a 40 × 20 artboard holding a
+/// black 20 × 20 square at its top left with live-effect plug-in `id` as its effect. The file's
+/// read is kept ([`vectorcraft_doc::placed_document::prime`]), so it is drawn without a loader.
+fn placed_with_plugin(d: &mut Document, key: &str, id: &str, xf: Affine) -> Node {
+    use vectorcraft_doc::{ImageBlob, LinkInfo, NodeId, PlacedDocument};
+    use vectorcraft_geom::shapes::rectangle;
+    let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+    let p = PlacedDocument {
+        link: LinkInfo::new("/art/card.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 20.0,
+        xf,
+        placement: Default::default(),
+    };
+    let mut inner = Document::new(40.0, 20.0);
+    inner.layers.clear();
+    let mut square = Node::path(
+        NodeId(1),
+        rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    square.appearance.effects.push(effect(&format!("plugin.{id}"), serde_json::json!({})));
+    let art = Node::group(NodeId(0), vec![Arc::new(square)]);
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (inner, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    d.images.insert(key.into(), blob);
+    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// The shapes the plug-in of the placed-document tests draws first and after it is installed
+/// again. The plug-in draws the same shape wherever its input is: the big triangle reaches over
+/// the whole view, for art evaluated in the view's coordinates as well as for art drawn in the
+/// placed document's.
+fn placed_plugin_shapes() -> (Option<vectorcraft_geom::PathData>, Option<vectorcraft_geom::PathData>) {
+    (Some(triangle(0.0, 0.0, 10.0)), Some(triangle(0.0, 0.0, 300.0)))
+}
+
+/// The 40 × 20 placed document's place in the view of the placed-document tests, from (60, 30) to
+/// (140, 70).
+fn placed_card() -> Affine {
+    Affine::translate((60.0, 30.0)) * Affine::scale(2.0)
+}
+
+/// An envelope that distorts the appearance of a placed document whose art has a plug-in effect is
+/// drawn in the next frame as the plug-in installed again with another shape draws it, and as it
+/// is without the plug-in after the plug-in is removed.
+#[test]
+fn an_envelope_around_a_placed_document_follows_the_plugins_installed() {
+    let _fonts = fonts_steady();
+    const ID: &str = "test.render.live-placed-envelope";
+    let (small, big) = placed_plugin_shapes();
+    let enveloped = |key: &str| {
+        let mut d = Document::new(200.0, 100.0);
+        let placed = placed_with_plugin(&mut d, key, ID, placed_card());
+        let envelope = arc_envelope(&mut d, vec![placed], true);
+        with_art(d, vec![envelope])
+    };
+    plugin_change_draws_as_new(enveloped("live-placed-envelope"), ID, small.clone(), big);
+    plugin_change_draws_as_new(enveloped("live-placed-envelope-removed"), ID, small, None);
+}
+
+/// An envelope that distorts the appearance of an instance of a symbol whose art is a placed
+/// document with a plug-in effect is drawn in the next frame as the plug-in installed again with
+/// another shape draws it.
+#[test]
+fn an_envelope_around_a_symbol_of_a_placed_document_follows_the_plugins_installed() {
+    let _fonts = fonts_steady();
+    const ID: &str = "test.render.live-placed-symbol";
+    let (small, big) = placed_plugin_shapes();
+    // Symbol `Card` is the placed document around the origin.
+    let mut d = Document::new(200.0, 100.0);
+    let art = placed_with_plugin(&mut d, "live-placed-symbol", ID, Affine::translate((-40.0, -20.0)) * Affine::scale(2.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((100.0, 50.0)) });
+    let envelope = arc_envelope(&mut d, vec![instance], true);
+    plugin_change_draws_as_new(with_art(d, vec![envelope]), ID, small, big);
+}
+
+/// An envelope that bends the tiles of a pattern whose art is a placed document with a plug-in
+/// effect is drawn in the next frame as the plug-in installed again with another shape draws it.
+#[test]
+fn an_envelope_around_a_pattern_of_a_placed_document_follows_the_plugins_installed() {
+    let _fonts = fonts_steady();
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_geom::shapes::rectangle;
+    const ID: &str = "test.render.live-placed-pattern";
+    let (small, big) = placed_plugin_shapes();
+    // Pattern `Cards` tiles the placed document 40 × 20 in a 50 × 30 tile; a band is filled with it.
+    let mut d = Document::new(200.0, 100.0);
+    let art = placed_with_plugin(&mut d, "live-placed-pattern", ID, Affine::IDENTITY);
+    let mut def = PatternDef::new("Cards", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 50.0, 30.0);
+    d.patterns.push(def);
+    let band = filled(&mut d, rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), pattern_paint("Cards"), vec![]);
+    let envelope = arc_envelope(&mut d, vec![band], true);
+    plugin_change_draws_as_new(with_art(d, vec![envelope]), ID, small, big);
+}
+
+/// The art drawn for a group with a Transform effect around a placed document whose art has a
+/// plug-in effect is drawn in the next frame as the plug-in installed again with another shape
+/// draws it.
+#[test]
+fn effect_art_around_a_placed_document_follows_the_plugins_installed() {
+    let _fonts = fonts_steady();
+    const ID: &str = "test.render.live-placed-moved";
+    let (small, big) = placed_plugin_shapes();
+    let mut d = Document::new(200.0, 100.0);
+    let placed = placed_with_plugin(&mut d, "live-placed-moved", ID, placed_card());
+    let mut moved = Node::group(d.alloc_id(), vec![Arc::new(placed)]);
+    moved.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 10.0})));
+    plugin_change_draws_as_new(with_art(d, vec![moved]), ID, small, big);
 }
 
 /// Pattern tiles and the rasters of raster effects follow the plug-ins installed when the art of a
@@ -2149,6 +2392,74 @@ fn rasters_follow_the_view_options() {
     draws_as_new(&mut d, &isolated, &on_white, unchanged);
 }
 
+/// Overprinting white characters over red in Overprint Preview: paper white knocks out while
+/// Discard White Overprint is on and vanishes into the red when it is turned off; a white spot ink
+/// overprints with it on. In Separations Preview paper white characters knock the plate out too.
+#[test]
+fn overprinting_white_characters_follow_discard_white_overprint() {
+    let _fonts = fonts_steady();
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let typed = || {
+        let mut d = Document::new(200.0, 100.0);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Opaque White".into(), paint: Paint::solid(white), global: true, spot: true });
+        let red =
+            filled(&mut d, vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), vec![]);
+        let style = CharStyle { size: 50.0, fill: Paint::solid(white), overprint_fill: true, ..Default::default() };
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(vectorcraft_geom::Point::new(10.0, 70.0), "Hamburg", style))));
+        with_art(d, vec![red, text])
+    };
+    let overprints = RenderOptions { overprint_preview: true, background: Some([255, 255, 255, 255]), ..Default::default() };
+    draws_as_new(&mut typed(), &overprints, &overprints, |d| d.setup.discard_white_overprint = false);
+    draws_as_new(&mut typed(), &overprints, &overprints, |d| {
+        let text = d.layers[0].children().unwrap()[1].id;
+        if let Some(NodeKind::Text(t)) = d.node_mut(text).map(|n| &mut n.kind) {
+            t.runs.iter_mut().for_each(|r| r.style.fill = Paint::Solid { color: white, swatch: Some("Opaque White".into()), tint: 1.0 });
+        }
+    });
+    // Knocking out shows the white of the characters; overprinting leaves only the red.
+    let whites = |d: &Document, opts: &RenderOptions| {
+        Renderer::new().render(d, 200, 100, Affine::IDENTITY, opts).pixels.chunks(4).filter(|p| p[0] > 250 && p[1] > 250 && p[2] > 250).count()
+    };
+    let mut d = typed();
+    assert!(whites(&d, &overprints) > 0, "paper white knocks out");
+    d.setup.discard_white_overprint = false;
+    assert_eq!(whites(&d, &overprints), 0, "with the option off it overprints");
+    let mut d = typed();
+    let text = d.layers[0].children().unwrap()[1].id;
+    if let Some(NodeKind::Text(t)) = d.node_mut(text).map(|n| &mut n.kind) {
+        t.runs.iter_mut().for_each(|r| r.style.fill = Paint::Solid { color: white, swatch: Some("Opaque White".into()), tint: 1.0 });
+    }
+    assert_eq!(whites(&d, &overprints), 0, "a white spot ink overprints");
+    // Separations Preview: paper white characters over cyan knock the Cyan plate out.
+    let mut d = Document::new(200.0, 100.0);
+    let cyan =
+        filled(&mut d, vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), vec![]);
+    let style = CharStyle { size: 50.0, fill: Paint::solid(white), overprint_fill: true, ..Default::default() };
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(vectorcraft_geom::Point::new(10.0, 70.0), "Hamburg", style))));
+    let mut d = with_art(d, vec![cyan, text]);
+    let seps = RenderOptions { background: Some([255, 255, 255, 255]), ..proof_views(&["Cyan"]).1 };
+    assert!(whites(&d, &seps) > 0, "paper white knocks the Cyan plate out");
+    d.setup.discard_white_overprint = false;
+    assert_eq!(whites(&d, &seps), 0, "with the option off the cyan shows through");
+    // Magenta characters over cyan, with only the Cyan plate shown: they put none of it down, so
+    // the cyan shows through them, as if they were not there.
+    let magenta = |with_text: bool| {
+        let mut d = Document::new(200.0, 100.0);
+        let cyan = filled(
+            &mut d,
+            vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)),
+            Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)),
+            vec![],
+        );
+        let style = CharStyle { size: 50.0, fill: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), overprint_fill: true, ..Default::default() };
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(vectorcraft_geom::Point::new(10.0, 70.0), "Hamburg", style))));
+        let d = with_art(d, if with_text { vec![cyan, text] } else { vec![cyan] });
+        Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &proof_views(&["Cyan"]).1).pixels
+    };
+    assert!(magenta(true) == magenta(false), "the characters leave the cyan plate as it is");
+}
+
 /// A document for the proof previews: a cyan square, a magenta circle over it whose black stroke
 /// overprints, a white square over the cyan one that overprints, a blurred rectangle in spot color
 /// `Spot`, and an instance of symbol `S`, a group holding a yellow square.
@@ -2217,8 +2528,8 @@ fn proof_previews_keep_their_art_between_frames() {
 
 /// With Overprint Preview or Separations Preview on, a renderer draws what a new renderer draws
 /// after a change to the art or to what the previews read: an object recolored, Discard White
-/// Overprint turned off, a symbol's art recolored (its instance shows the plates of the new art),
-/// the spot color redefined, a spot color in a color group redefined, the Spot Colors option set
+/// Overprint turned off, an overprinting white's swatch made a spot color, a symbol's art
+/// recolored (its instance shows the plates of the new art), the spot color redefined, a spot color in a color group redefined, the Spot Colors option set
 /// to CMYK values, a plate hidden, Simulate Paper Color, another proof profile, and one preview
 /// after the other.
 #[test]
@@ -2240,6 +2551,19 @@ fn proof_previews_draw_changes_as_a_new_renderer_does() {
     for opts in [&overprint, &separations] {
         draws_as_new(&mut proof_doc(), opts, opts, recolor_square);
         draws_as_new(&mut proof_doc(), opts, opts, |d| d.setup.discard_white_overprint = false);
+        // The overprinting white square's swatch becomes a spot color, a white ink.
+        let mut linked = proof_doc();
+        let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        linked.swatches.push(vectorcraft_color::Swatch { name: "White".into(), paint: Paint::solid(white), global: true, spot: false });
+        let square = linked.layers[0].children().unwrap()[2].id;
+        if let Some(f) = linked.node_mut(square).unwrap().appearance.fill_mut() {
+            f.paint = Paint::Solid { color: white, swatch: Some("White".into()), tint: 1.0 };
+        }
+        draws_as_new(&mut linked, opts, opts, |d| {
+            if let Some(s) = d.swatch_mut("White") {
+                s.spot = true;
+            }
+        });
     }
     draws_as_new(&mut proof_doc(), &separations, &separations, recolor_symbol);
     draws_as_new(&mut proof_doc(), &separations, &separations, |d| {
@@ -2294,8 +2618,8 @@ fn proof_previews_draw_changes_as_a_new_renderer_does() {
 }
 
 /// A thumbnail of an object under a filter that treats color channels apart (Color Halftone) is
-/// made again when the document's color mode changes: CMYK documents screen ink channels, RGB
-/// documents light ones.
+/// made again when the document's color mode changes. RGB documents screen three ink planes.
+/// CMYK documents screen four ink planes.
 #[test]
 fn filtered_thumbnails_follow_the_color_mode() {
     let _fonts = fonts_steady();
@@ -2303,9 +2627,9 @@ fn filtered_thumbnails_follow_the_color_mode() {
     let mut d = Document::new(200.0, 100.0);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let halftone = effect("pixelate.colorHalftone", serde_json::json!({"maxRadius": 4}));
-    let orange = filled(&mut d, rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), Paint::solid(Color::rgb(1.0, 0.5, 0.0)), vec![halftone]);
-    let id = orange.id;
-    let mut d = with_art(d, vec![orange]);
+    let gray = filled(&mut d, rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), Paint::solid(Color::rgb(0.5, 0.5, 0.5)), vec![halftone]);
+    let id = gray.id;
+    let mut d = with_art(d, vec![gray]);
     let mut r = Renderer::new();
     let before = r.render_thumbnail(&d, id, 128).unwrap().pixels;
     d.color_mode = vectorcraft_doc::ColorMode::Rgb;
@@ -2501,6 +2825,7 @@ fn a_reduced_cmyk_image_paints_its_own_inks() {
     let d = cmyk_doc_with("inks", blob, 8, 8);
     let on = RenderOptions { image_mips: true, ..Default::default() };
     let inks = Renderer::new().render_region_inks(&d, Rect::new(0.0, 0.0, 8.0, 8.0), 0.25, &on);
+    assert_eq!(inks.len(), 2 * 2 * 4, "2 × 2 pixels of four inks");
     for px in inks.as_chunks::<4>().0 {
         assert!(px.iter().zip(ink).all(|(a, b)| a.abs_diff(b) <= 1), "{px:?} vs {ink:?}");
     }
@@ -2514,7 +2839,41 @@ fn a_reduced_image_on_the_ink_planes_shows_its_average() {
     let _fonts = fonts_steady();
     let lines = image::RgbaImage::from_fn(64, 64, |x, _| image::Rgba(if x % 2 == 0 { [0, 0, 0, 255] } else { [255; 4] }));
     let mut bytes = vec![];
-    lines.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = lines.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| bytes.extend_from_slice(&__b))
+    }
+    .unwrap();
     let mut d = cmyk_doc_with("lines", ImageBlob::new("image/png", bytes), 64, 64);
     // Transparency beside the image: the document blends in CMYK, drawing on its ink planes.
     let shape = vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 0.0, 110.0, 10.0));
@@ -2538,7 +2897,41 @@ fn a_reduced_image_on_the_ink_planes_shows_its_average() {
 fn varied_png(w: u32, h: u32, seed: u8) -> Vec<u8> {
     let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 5 + y) as u8, (x / 3 + y * 7) as u8, (x ^ y) as u8 ^ seed, 255]));
     let mut out = vec![];
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = img.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| out.extend_from_slice(&__b))
+    }
+    .unwrap();
     out
 }
 
@@ -2576,6 +2969,7 @@ fn a_tiled_image_draws_what_the_whole_image_draws() {
     let plane = |ink| ink::ink_image(&key, &full, ink, d.images.get("seams"), false).1;
     let bytes = |pm: &Pixmap| pm.data().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect::<Vec<u8>>();
     let whole = ink::amounts(&bytes(&plane(Ink::Cmy)), &bytes(&plane(Ink::K)));
+    assert_eq!(drawn.len(), 300 * 40 * 4, "300 × 40 pixels of four inks");
     for (i, got) in drawn.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (x0 as usize + i % 300, i / 300);
         let want = &whole[(y * w as usize + x) * 4..][..4];

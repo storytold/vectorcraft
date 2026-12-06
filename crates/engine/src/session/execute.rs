@@ -1,9 +1,46 @@
 use super::{
-    CommandSpec, EngineError, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session, Value, cmd, find_command, given_ids, guard,
-    strip_replay_only, waits_for_tool_edit,
+    CommandSpec, DRAWS_SHAPE, EngineError, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session, TAKES_GUIDE_IDS, Value, cmd,
+    find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
 
+/// A command's result `r` with the warnings of the previews that settling an interaction applied
+/// before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
+/// own, so the status bar shows the command's own warning when there is one. A null result becomes
+/// an object holding them; any other result that isn't an object is returned as it is.
+fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {
+    if settled.is_empty() {
+        return r;
+    }
+    if r.is_null() {
+        r = Value::Object(serde_json::Map::new());
+    }
+    if let Value::Object(m) = &mut r {
+        let w = Value::String(settled.join("; "));
+        if m.get("warning").is_none_or(Value::is_null) {
+            m.insert("warning".into(), w.clone());
+        }
+        m.insert("previewWarning".into(), w);
+    }
+    r
+}
+
+/// What [`Session::execute`] compares to tell that a command changed the selection: the counts of
+/// what is selected and the first and last object, guide and slice, read in constant time.
+type SelectionSummary = ([usize; 5], [Option<NodeId>; 6], bool);
+
+fn selection_summary(s: &Selection) -> SelectionSummary {
+    let counts = [s.objects.len(), s.anchors.len(), s.segments.len(), s.guides.len(), s.slices.len()];
+    let ends = [s.objects.first(), s.objects.last(), s.guides.first(), s.guides.last(), s.slices.first(), s.slices.last()].map(|id| id.copied());
+    (counts, ends, s.symbol_part.is_some())
+}
+
 impl Session {
+    /// Run a command callback and keep warnings from every preview it settles or restores.
+    pub(crate) fn command_with_settled_warnings(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        let (r, settled) = self.collect_settled_warnings(f);
+        r.map(|v| with_settled_warnings(v, &settled))
+    }
+
     /// `spec`'s `enabled` with `ids` selected instead of the selection, which is then put back.
     fn enabled_with_selection(&mut self, spec: &CommandSpec, ids: Vec<NodeId>) -> std::result::Result<(), String> {
         let Some(d) = self.active_mut() else { return (spec.enabled)(self) };
@@ -38,13 +75,64 @@ impl Session {
 
     /// Execute a command by id. This is THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        // Plug-ins still loading on other threads ([`Session::load_plugins_in_background`]) are
+        // installed before a plug-in command, its own commands included, and before a command that
+        // may edit, as they would have been before the window showed; a step of a batch waits for
+        // the plug-ins an earlier step started loading.
+        if self.plugins_loading() && crate::waits_for_plugin_loads(id) {
+            self.finish_plugin_loads();
+        }
+        // A command, a step of a batch included, that leaves the active document with another
+        // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
+        // it wrote the selection. The selections are compared by a summary that takes constant time.
+        let before = self.active().map(|st| (st.uid, st.selections, selection_summary(&st.selection)));
+        let r = self.revealing(|s| s.execute_unwatched(id, params));
+        if let Some((uid, selections, summary)) = before
+            && let Some(st) = self.document_mut(uid)
+            && st.selections == selections
+            && selection_summary(&st.selection) != summary
+        {
+            st.selections = st.selections.wrapping_add(1);
+        }
+        r
+    }
+
+    /// Run `f`, a top-level entry that changes the active document's rows, current layer or
+    /// selection, then ask the Layers panel to reveal what it changed ([`DocState::request_reveal`]).
+    /// Nothing is asked inside a command, while an interaction is open or while a tool is busy: the
+    /// entry that ends them asks.
+    pub(super) fn revealing<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let before = (self.depth == 0 && !self.tool_busy()).then(|| self.active().map(crate::DocState::layers_view)).flatten();
+        let r = f(self);
+        if let Some(before) = before {
+            self.reveal_since(&before);
+        }
+        r
+    }
+
+    /// Ask the Layers panel of the active document to reveal what changed since `before`.
+    pub(super) fn reveal_since(&mut self, before: &crate::doc_state::LayersView) {
+        if let Some(st) = self.active_mut() {
+            st.request_reveal(before);
+        }
+    }
+
+    fn execute_unwatched(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
         // A clipboard import is a query that replaces the clipboard, which the end of a run sets too.
-        if self.depth == 0 && self.script_key.is_some() && (waits_for_tool_edit(id) || id.starts_with("clipboard.import")) {
+        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || id.starts_with("clipboard.import")) {
             return Err(EngineError::Busy);
         }
+        // A command-calling plug-in run blocks external document, selection and preference changes.
+        // Its completion command can still apply the output.
+        let find_selects = id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true);
+        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects))
+            || id.starts_with("clipboard.import");
+        if self.depth == 0 && self.plugin_calls_open() && !self.plugin_calls_end_with(id) && changes {
+            return Err(EngineError::PluginBusy);
+        }
         // A step of a batch a script runs is held to the same rule as the script's own commands.
-        if self.script_in_run && crate::script::refused_to_scripts(id) {
+        if self.script_in_run && crate::script::refused_to_scripts(id) && self.script_unfenced != Some(id) {
             return Err(EngineError::Other(crate::script::refused_text(id)));
         }
         // An edit the active tool is computing on another thread (a Shape Builder merge) is
@@ -54,8 +142,26 @@ impl Session {
             self.finish_tool_edit_later()?;
         }
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
-        let r = self.execute_spec(spec, id, params);
+        // A command from outside the tool, while the tool's drag is in progress, is a step of its
+        // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
+        // journaled (`Session::journal_query`), so it is one too.
+        let outside = (spec.journal || find_selects) && !self.previewing && !self.in_tool_actions;
+        // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
+        // before Undo) reports its warning in the command's result.
+        let r = if self.depth == 0 {
+            self.command_with_settled_warnings(|s| {
+                if outside { s.outside_interaction(id, params, |s| s.execute_spec(spec, id, params)) } else { s.execute_spec(spec, id, params) }
+            })
+        } else {
+            self.execute_spec(spec, id, params)
+        };
         self.reading = outer;
+        if self.script_in_run && self.depth > 0 && r.is_ok() {
+            crate::script::note_style_lists(self);
+        }
+        if self.depth == 0 {
+            self.plugin_events_after_command();
+        }
         r
     }
 
@@ -87,7 +193,7 @@ impl Session {
             if id == "effect.refreshDeferred" {
                 cmd::given_object_ids(params, id)?;
             } else {
-                cmd::given_objects(self, params, id)?;
+                cmd::given_nodes(self, params, id, TAKES_GUIDE_IDS.contains(&id))?;
             }
         }
         if SELECTS_GIVEN_IDS.contains(&id) {
@@ -106,7 +212,8 @@ impl Session {
         // whichever tool is chosen.
         let given = given_ids(spec.params, params);
         // The guide commands take ruler guides by index; an object command given one's id is refused.
-        if let (Some(ids), Some(st)) = (&given, self.active())
+        if !TAKES_GUIDE_IDS.contains(&id)
+            && let (Some(ids), Some(st)) = (&given, self.active())
             && let Some(guide) = ids.iter().find(|i| st.doc.node(**i).is_some_and(|n| n.is_ruler_guide()))
         {
             let value = guide.0;
@@ -132,6 +239,7 @@ impl Session {
             self.journal_note.clear();
             self.note_depth = 1;
             self.journal_query = false;
+            self.defaults_only_ran = None;
             self.batch_stash = None;
             self.batch_steps = None;
         }
@@ -144,7 +252,7 @@ impl Session {
                 params.get("ids").filter(|v| !v.is_null()).cloned().or_else(|| given.map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
             })
             .flatten();
-        let selected_before = select_first.as_ref().and(self.active()).map(|d| (d.uid, d.selection.clone(), d.active_layer));
+        let selected_before = select_first.as_ref().and(self.active()).map(|d| (d.uid, d.selection.clone(), d.active_layer, d.selections));
         // Only a selection command that changes the selection loads its paints for new art: other
         // commands, and clicking what is already selected, keep a sampled paint in the proxies.
         let selection_was = (id.starts_with("select.") || id == "layer.target").then(|| self.active().map(|d| d.selection.clone())).flatten();
@@ -154,11 +262,12 @@ impl Session {
             }
             let r = cmd::run_spec(s, spec, run_params);
             if r.is_err()
-                && let Some((uid, selection, layer)) = selected_before
+                && let Some((uid, selection, layer, selections)) = selected_before
                 && let Some(st) = s.docs.iter_mut().find(|d| d.uid == uid)
             {
                 st.selection = selection;
                 st.active_layer = layer;
+                st.selections = selections;
                 st.revision += 1;
             }
             r
@@ -168,6 +277,14 @@ impl Session {
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
+        // Colors are drawn and converted through the profiles of the document in front now, also
+        // after an undone or redone Assign Profile, a failed or panicked command's documents put
+        // back, and a batch step, before the next step converts through them.
+        self.sync_front_profiles();
+        if self.depth != 0 {
+            // The next batch step can measure/outline definitions this step adopted.
+            cmd::compositefonts::sync(self);
+        }
         if r.is_err() && self.depth == 0 {
             self.batch_paint_docs.clear();
             // A failed or panicked command's documents are put back: type is drawn in their
@@ -209,6 +326,7 @@ impl Session {
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         if journaled && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
             let p = self.noted(params);
+            self.note_shape_drawn(id, &p);
             self.journal.push((id.to_string(), p));
         }
         if self.depth == 0 {
@@ -229,8 +347,9 @@ impl Session {
     }
 
     /// Record `key: value` in the running top-level command's journal entry (or its interaction's
-    /// preview, or its step in a batch) unless its params give `key` (a null gives nothing): a value
-    /// it resolved from the preferences or the clock.
+    /// preview, or its step in a batch) unless its params give `key` (a null gives nothing, and a
+    /// noted `defaultsOnly` replaces the params' own): a value it resolved from the preferences or
+    /// the clock.
     pub fn note_journal(&mut self, key: &str, value: Value) {
         if self.depth == self.note_depth {
             self.journal_note.insert(key.to_string(), value);
@@ -280,6 +399,32 @@ impl Session {
         self.replaying
     }
 
+    /// Note that journal entry `id` with `params` drew a shape ([`DRAWS_SHAPE`], also on the active
+    /// perspective plane as `perspective.draw` naming one, and as a step of `command.batch`), unless
+    /// saved steps are playing or a script runs.
+    pub(crate) fn note_shape_drawn(&mut self, id: &str, params: &Value) {
+        let shape = |id: &str| DRAWS_SHAPE.contains(&id);
+        let draws = |id: &str, params: Option<&Value>| {
+            shape(id) || (id == "perspective.draw" && params.and_then(|p| p.get("command")).and_then(Value::as_str).is_some_and(shape))
+        };
+        let in_batch = || {
+            params.get("commands").and_then(Value::as_array).is_some_and(|steps| {
+                steps.iter().any(|step| step.get("command").and_then(Value::as_str).is_some_and(|c| draws(c, step.get("params"))))
+            })
+        };
+        if !self.replaying && !self.script_in_run && (draws(id, Some(params)) || (id == "command.batch" && in_batch())) {
+            self.shape_drawn = true;
+        }
+    }
+
+    /// Whether a shape was drawn since the last call: a drag of a shape tool that was committed, OK
+    /// in its dialog, or a [`DRAWS_SHAPE`] command (alone or as a batch step). Saved steps that play
+    /// ([`Session::replay`]) and a script's commands do not count. A frontend that shows the
+    /// Transform panel after a new shape asks this.
+    pub fn take_shape_drawn(&mut self) -> bool {
+        std::mem::take(&mut self.shape_drawn)
+    }
+
     /// The journal from entry `start` on, as an action records it: without the params that only
     /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now.
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
@@ -299,10 +444,21 @@ impl Session {
         let mut note = std::mem::take(&mut self.journal_note);
         match params {
             // The params' own values win, except a null: it reads as a key left out, so the
-            // noted value is the one the command resolved.
+            // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
+            // Live Paint Bucket kept the command to the defaults although the params gave `false`.
+            // An object noted for an object the params give (`effect.apply`'s `params`) is merged
+            // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
                 for (k, v) in m {
-                    if !v.is_null() || !note.contains_key(k) {
+                    if let (Some(Value::Object(resolved)), Value::Object(given)) = (note.get_mut(k), v) {
+                        for (gk, gv) in given {
+                            if !gv.is_null() || !resolved.contains_key(gk) {
+                                resolved.insert(gk.clone(), gv.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    if (!v.is_null() && k != "defaultsOnly") || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }
@@ -340,9 +496,13 @@ impl Session {
                 for (uid, doc, selection, interaction, history) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
+                    if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
+                        st.rollbacks += 1;
+                    }
                     st.doc = doc;
                     st.selection = selection;
                     st.interaction = interaction;
+                    st.effect_step = None;
                     if let Some(history) = history {
                         st.history = history;
                     }
@@ -362,5 +522,27 @@ impl Session {
             st.sync_new_art();
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::with_settled_warnings;
+
+    /// The command's own warning stays the one the status bar shows, and the settled preview's is
+    /// kept beside it; a null result holds the preview's; other results are left as they are.
+    #[test]
+    fn settled_warnings_join_the_result() {
+        let settled = ["a".to_string(), "b".to_string()];
+        assert_eq!(
+            with_settled_warnings(json!({"ran": 1, "warning": "own"}), &settled),
+            json!({"ran": 1, "warning": "own", "previewWarning": "a; b"})
+        );
+        assert_eq!(with_settled_warnings(json!({"warning": null}), &settled), json!({"warning": "a; b", "previewWarning": "a; b"}));
+        assert_eq!(with_settled_warnings(json!(null), &settled[..1]), json!({"warning": "a", "previewWarning": "a"}));
+        assert_eq!(with_settled_warnings(json!([1]), &settled), json!([1]));
+        assert_eq!(with_settled_warnings(json!({"ran": 1}), &[]), json!({"ran": 1}));
     }
 }

@@ -19,5 +19,11 @@ craft-affinity = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 # The tests build containers and decode previews.
-crc32fast = { workspace = true }
-image = { workspace = true }
+craft-image-codecs = { workspace = true }
+# tests/it's `import_limits`, `outline_limits` and `text` modules need `synth`, also when this crate
+# is tested without vectorcraft-engine (`cargo xtask ci shard`).
+vectorcraft-affinity = { path = ".", features = ["synth"] }
+
+# The files of other crates that this crate's tests compile or read, for CI's test selection.
+[package.metadata.craft]
+reads = ["xtask/affinity-corpus.sha256", "xtask/src/sha256.rs"]

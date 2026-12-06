@@ -45,7 +45,13 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Option<(
 /// `object.setBounds` measures them (Use Preview Bounds, `strokes`, `reference`, `proportional`),
 /// whatever anchors are direct-selected. The art keeps at least 1e-4 of its width and height.
 pub(crate) fn object_bounds_transform(s: &Session, p: &Value, id: NodeId) -> Result<Affine> {
-    match bounds_transform(s, p, vec![id], 1e-4, false)? {
+    object_bounds_transform_keeping(s, p, id, 1e-4)
+}
+
+/// [`object_bounds_transform`] with the art keeping at least `least` of its width and height
+/// (0: any scale the values ask for).
+pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId, least: f64) -> Result<Affine> {
+    match bounds_transform(s, p, vec![id], least, false)? {
         Bounds::Objects(_, xf) => Ok(xf),
         Bounds::Anchors(..) => Err(EngineError::Other("no bounds".into())),
     }
@@ -56,9 +62,10 @@ pub(crate) fn object_bounds_transform(s: &Session, p: &Value, id: NodeId) -> Res
 /// direct-selected anchors are what changes ([`Bounds::Anchors`]).
 fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchors: bool) -> Result<Bounds> {
     check_numbers(p, &["x", "y", "width", "height", "reference"], "object.setBounds")?;
+    let refi = reference_index(p)?;
     let st = s.doc()?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.setBounds")?;
-    check_switches(p, &["proportional"], "object.setBounds")?;
+    check_switches(p, &["proportional", "interpolate"], "object.setBounds")?;
     let how = s.bounds_measure();
     if anchors
         && transforms_objects(p)
@@ -90,7 +97,6 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     let margins = |b: Rect| [g.x0 - b.x0, g.y0 - b.y0, b.x1 - g.x1, b.y1 - g.y1];
     let (m, all) = (margins(vs), margins(v));
     let fixed = [all[0] - m[0], all[1] - m[1], all[2] - m[2], all[3] - m[3]];
-    let refi = p.get("reference").and_then(Value::as_u64).unwrap_or(4).min(8) as usize;
     let rp = vectorcraft_geom::reference_point(v, refi);
     let (w, h) = wanted_size(p, v);
     // The geometric scale that gives the visual size: margins grow by the strokes' scale `f`. It is
@@ -133,16 +139,16 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     // the objects differ, the members of groups and the objects in symbols' art included, and with
     // strokes that scale, when the sizes are out of proportion. The objects are then measured one
     // by one ([`Spans::measure`]), and the scales solved for. Objects with geometry effects,
-    // objects with a butt-capped stroke along a segment at a slant, whose margins change with the
-    // segment's direction, and type measured by its glyphs, are measured as drawn after each scale
-    // tried instead ([`refit_drawn`]).
+    // objects with a stroke that stops at the corners of a segment at a slant (butt caps, bevel and
+    // miter joins), whose margins change with the segment's direction, and type measured by its
+    // glyphs, are measured as drawn after each scale tried instead ([`refit_drawn`]).
     let to_local = frame.to_doc().inverse();
     let drawn = || {
         by_glyphs
             || ids
                 .iter()
                 .filter_map(|id| d.node(*id))
-                .any(|n| effects::preview::draws_geometry(&symbols, n) || n.has_slanted_butt_stroke(&symbols, to_local))
+                .any(|n| effects::preview::draws_geometry(&symbols, n) || n.has_slanted_stroke_corners(&symbols, to_local))
     };
     // Without Use Preview Bounds the box has no margins (`v`, `vs` and `g` are one box, glyph ink
     // included), so the scales above are exact and nothing is refitted.
@@ -163,7 +169,7 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
         // smaller than that reach. Strokes and effects that scale shrink the reach with the art, so
         // the search then starts from the size wanted over the size as drawn.
         let seed = |s: f64, size: f64, now: f64| if s <= 0.0 && size > 0.0 && now > 1e-9 { size / now } else { s };
-        refit_drawn(measure, refi, [w, h], (seed(sx, w, v.width()), seed(sy, h, v.height())), [g.width() > 1e-9, g.height() > 1e-9])
+        refit_drawn(measure, refi, [w, h], (seed(sx, w, v.width()), seed(sy, h, v.height())), [g.width() > 1e-9, g.height() > 1e-9], None)
     } else {
         Spans::measure(d, &ids, &frame, strokes).refit(rp, refi, [w, h], (sx, sy, new_rp))
     };
@@ -186,26 +192,31 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
 /// change with the y scale and the height with the x scale (a geometry effect can turn the art). A
 /// scale that `free` marks false stays as it is. The search stops when both sizes are within 1e-9
 /// of the sizes wanted (of the largest of 1 and those sizes), when no scale moves, when `measure`
-/// finds no box, or after 16 steps, and returns the scales that came nearest. `None` when `measure`
-/// finds no box for `start`.
-fn refit_drawn(
+/// finds no box, or after 16 steps. It returns the scales whose box met both stopping tolerances,
+/// and otherwise the scales whose box came nearest. `None` when `measure`
+/// finds no box for `start`. Each stopping tolerance in `tolerances`, when given, is capped at
+/// the default tolerance.
+pub(crate) fn refit_drawn(
     measure: impl Fn(f64, f64) -> Option<Rect>,
     refi: usize,
     size: [f64; 2],
     start: (f64, f64),
     free: [bool; 2],
+    tolerances: Option<[f64; 2]>,
 ) -> Option<(f64, f64, Point)> {
     let [w, h] = size;
     let tolerance = 1e-9 * w.max(h).max(1.0);
+    let tolerances = tolerances.unwrap_or([tolerance; 2]).map(|t| t.min(tolerance));
     let miss = |b: Rect| (b.width() - w).abs() + (b.height() - h).abs();
+    let met = |b: Rect| (b.width() - w).abs() <= tolerances[0] && (b.height() - h).abs() <= tolerances[1];
     let (mut sx, mut sy) = start;
     let mut b = measure(sx, sy)?;
     let mut best = (sx, sy, b);
     for _ in 0..16 {
-        let f = [b.width() - w, b.height() - h];
-        if f[0].abs() <= tolerance && f[1].abs() <= tolerance {
+        if met(b) {
             break;
         }
+        let f = [b.width() - w, b.height() - h];
         // How the width and the height change with the x scale (`a`) and the y scale (`c`).
         let change = |x: bool| -> Option<[f64; 2]> {
             let (on, s) = if x { (free[0], sx) } else { (free[1], sy) };
@@ -235,7 +246,8 @@ fn refit_drawn(
         }
         let Some(next) = measure(nx, ny) else { break };
         (sx, sy, b) = (nx, ny, next);
-        if miss(b) < miss(best.2) {
+        // A box that meets both tolerances wins over a nearer sum that misses one of them.
+        if met(b) || miss(b) < miss(best.2) {
             best = (sx, sy, b);
         }
     }
@@ -262,7 +274,7 @@ fn wanted_size(p: &Value, b: Rect) -> (f64, f64) {
 /// `b`, the box around the anchors (and the objects selected whole) square to the page, and only
 /// the anchors, their handles with them, and those objects move or scale.
 fn set_anchor_bounds(s: &mut Session, p: &Value, ids: Vec<NodeId>, b: Rect) -> Result<Value> {
-    let refi = p.get("reference").and_then(Value::as_u64).unwrap_or(4).min(8) as usize;
+    let refi = reference_index(p)?;
     let rp = vectorcraft_geom::reference_point(b, refi);
     let (w, h) = wanted_size(p, b);
     // A single anchor, or anchors in a line, have no size to scale on that side.
@@ -270,6 +282,14 @@ fn set_anchor_bounds(s: &mut Session, p: &Value, ids: Vec<NodeId>, b: Rect) -> R
     let scale = about(rp, Affine::scale_non_uniform(ratio(w, b.width()), ratio(h, b.height())));
     let to = Point::new(f64_or(p, "x", rp.x), f64_or(p, "y", rp.y));
     apply_transform(s, "Transform", ids, Affine::translate(to - rp) * scale, p, true)
+}
+
+fn reference_index(p: &Value) -> Result<usize> {
+    let reference = crate::cmd::number_or(p, "reference", 4.0, "object.setBounds")?;
+    if !reference.is_finite() || reference < 0.0 || reference.fract() != 0.0 {
+        return Err(crate::cmd::bad("object.setBounds", "`reference` must be a whole number"));
+    }
+    Ok(reference.min(8.0) as usize)
 }
 
 /// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it, with
@@ -282,4 +302,29 @@ fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Option<Rect
         let b = if frame.angle == 0.0 { n.visual_bounds_with(&symbols) } else { n.bounds_in(&symbols, to_local, true) };
         vectorcraft_geom::union_opt(acc, b)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rect, refit_drawn};
+
+    #[test]
+    fn refit_drawn_prefers_the_box_that_meets_both_tolerances() {
+        // The start box is 2e-6 too wide (outside the 1e-9 width tolerance). The step lands on the
+        // right width with the height 3e-6 too tall (inside the 1e-4 height tolerance), a larger
+        // summed miss than the start's.
+        let measure = |sx: f64, _sy: f64| {
+            let width = 0.05 * sx + 2e-6;
+            let height = if sx < 1.0 { 100_000.000_003 } else { 100_000.0 };
+            Some(Rect::new(0.0, 0.0, width, height))
+        };
+        let tolerances = [1e-9, 1e-4];
+        let Some((sx, _, _)) = refit_drawn(measure, 0, [0.05, 100_000.0], (1.0, 1.0), [true, false], Some(tolerances)) else {
+            panic!("refit_drawn found no box");
+        };
+        assert!(sx < 1.0, "the start scale came back: {sx}");
+        let Some(b) = measure(sx, 1.0) else { panic!("no box") };
+        assert!((b.width() - 0.05).abs() <= tolerances[0], "width {}", b.width());
+        assert!((b.height() - 100_000.0).abs() <= tolerances[1], "height {}", b.height());
+    }
 }

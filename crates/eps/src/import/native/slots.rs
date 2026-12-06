@@ -2,7 +2,7 @@ use super::build::MADE;
 use super::{AppearanceItem, Arc, BTreeSet, BlendMode, Document, Node, NodeId, NodeKind, PathData, Point, Rect, ai, slot_of};
 
 /// The notes that say the import left out something the file has (see [`is_loss`]).
-pub(super) const TEXT_LEFT_OUT: &str = "text objects on hidden layers or hidden objects couldn't be read, so they are left out";
+pub(super) const TEXT_LEFT_OUT: &str = "text objects whose type couldn't be read from the file's text document or its page are left out";
 
 /// The same for a file without a page to take shown type from.
 pub(super) const TYPE_LEFT_OUT: &str = "text objects of kinds VectorCraft doesn't read from the file's text document yet are left out";
@@ -49,6 +49,11 @@ pub(crate) const MAX_TEXT: usize = 16 << 20;
 /// Most pairs of a text object and a piece of the page's type compared, and of a glyph the page
 /// kept as outlines and a node of the page's type.
 pub(super) const MAX_PAIRS: usize = 4_000_000;
+
+/// Most pairs of a text object whose type is made and a piece of the page's type weighed only by
+/// where each lies (a box against a box, far cheaper than matching the page's type with a text
+/// object's words, which [`MAX_PAIRS`] limits).
+pub(super) const MAX_PLACE_PAIRS: usize = 4 * MAX_PAIRS;
 
 /// `names` for a note: the first few, and how many more.
 pub(super) fn few(names: BTreeSet<String>) -> String {
@@ -230,7 +235,8 @@ pub(super) enum Content {
     /// Text objects (with the strokes round them) of the page.
     Page(Vec<Arc<Node>>),
     /// A text object made from the file's text document, where it draws on the document (when it
-    /// shows), and whether the page has type where it is.
+    /// shows), and whether it is kept without being weighed against the page: the page has type
+    /// where it is, or it draws nothing (an empty frame of a blank story).
     Made(Box<Node>, Option<Rect>, bool),
     /// Nothing the file lets this read.
     Empty,
@@ -306,12 +312,6 @@ pub(super) fn fill_slots(
                         .iter()
                         .map(|p| {
                             let mut p = reid(doc, p);
-                            if !visible {
-                                Arc::make_mut(&mut p).visible = false;
-                            }
-                            if locked {
-                                Arc::make_mut(&mut p).locked = true;
-                            }
                             if let Some(name) = name.filter(|_| matches!(p.kind, NodeKind::Text(_))) {
                                 Arc::make_mut(&mut p).name = Some(name.clone());
                             }
@@ -320,6 +320,7 @@ pub(super) fn fill_slots(
                         .collect();
                     let mut text = vec![];
                     text_ids(&parts, &mut text);
+                    let mut wrapped = false;
                     // When the page draws each of them with no transparency, the slot's, or the slot's
                     // combined with that of the objects around it, the slot's takes its place: on the one
                     // part, or on a group of several when the slot has transparency. Otherwise every part
@@ -341,9 +342,12 @@ pub(super) fn fill_slots(
                             (p.opacity, p.blend, p.isolate, p.knockout, p.knockout_shape) = (state.0, state.1, state.2, state.3, shape);
                         } else if transparent {
                             let mut group = Node::group(doc.alloc_id(), std::mem::take(&mut parts));
+                            group.visible = visible;
+                            group.locked = locked;
                             (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) =
                                 (state.0, state.1, state.2, state.3, shape);
                             parts.push(Arc::new(group));
+                            wrapped = true;
                         }
                     }
                     // A wrap object stays one: the page's parts of it in a group, when there are several.
@@ -351,10 +355,23 @@ pub(super) fn fill_slots(
                         if parts.len() > 1 {
                             let mut group = Node::group(doc.alloc_id(), std::mem::take(&mut parts));
                             group.visible = visible;
+                            group.locked = locked;
                             parts.push(Arc::new(group));
+                            wrapped = true;
                         }
                         for p in &mut parts {
                             Arc::make_mut(p).extras_mut().wrap = wrap;
+                        }
+                    }
+                    if !wrapped {
+                        for p in &mut parts {
+                            let p = Arc::make_mut(p);
+                            if !visible {
+                                p.visible = false;
+                            }
+                            if locked {
+                                p.locked = true;
+                            }
                         }
                     }
                     // One text object with the slot's appearance and transparency keeps its graphic style.
@@ -609,9 +626,63 @@ pub(super) fn extent(parts: &[Arc<Node>]) -> Option<Rect> {
     parts.iter().filter_map(|n| n.visual_bounds()).reduce(|a, b| a.union(b))
 }
 
+/// Where a text object draws: its visual box, point type that has no layout laid out first, in
+/// the fonts the import has ([`vectorcraft_text::FontDb::global`]), so the box depends on which
+/// fonts are installed, as the opened document's does. Any point type without a layout is laid
+/// out, not only type made from the file's text document, which is the type that has none during
+/// the import (the page's own type is measured when it is read). Without a layout the box of point
+/// type is an estimate that runs right from its anchor
+/// ([`vectorcraft_doc::TextObject::estimate_bounds`]): beside where right-aligned type draws, over
+/// one half of centered type, across vertical type, and as wide as an average font would set it,
+/// which can be wider than the type is. The node keeps no layout: the document's type is measured
+/// when it opens. Any other object's box is its visual box.
+///
+/// `made_only` matches made type with the page's type by this box; `plan` doesn't match by it yet.
+/// The page comparison's type areas use it for every file's layers, those `plan` fills included.
+pub(super) fn drawn_box(node: &Node) -> Option<Rect> {
+    if let NodeKind::Text(t) = &node.kind
+        && matches!(t.kind, vectorcraft_doc::TextKind::Point)
+        && t.cached_bounds.is_none()
+    {
+        let mut laid = node.clone();
+        if let NodeKind::Text(t) = &mut laid.kind {
+            t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+        }
+        return laid.visual_bounds();
+    }
+    node.visual_bounds()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Made point type's box is where its alignment and orientation draw it: right-aligned type
+    /// before its anchor, centered type round it, vertical type down from it. Its node keeps no
+    /// layout.
+    #[test]
+    fn made_point_type_s_box_is_where_its_alignment_and_orientation_draw_it() {
+        use vectorcraft_doc::{CharStyle, Justify, TextObject};
+        let anchor = 300.0;
+        let boxed = |justify: Justify, vertical: bool| {
+            let mut t = TextObject::point(Point::new(anchor, 200.0), "Wide heading", CharStyle { size: 40.0, ..CharStyle::default() });
+            t.para.justify = justify;
+            for p in t.para_styles_mut() {
+                p.justify = justify;
+            }
+            t.vertical = vertical;
+            let node = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+            let b = drawn_box(&node).unwrap();
+            assert!(matches!(&node.kind, NodeKind::Text(t) if t.cached_bounds.is_none()));
+            b
+        };
+        let (left, right, centered, down) =
+            (boxed(Justify::Left, false), boxed(Justify::Right, false), boxed(Justify::Center, false), boxed(Justify::Left, true));
+        assert!(left.x0 > anchor - 20.0 && left.width() > 100.0, "{left:?}");
+        assert!(right.x1 < anchor + 20.0 && (right.width() - left.width()).abs() < 1.0, "{right:?}");
+        assert!((centered.center().x - anchor).abs() < 20.0 && (centered.width() - left.width()).abs() < 1.0, "{centered:?}");
+        assert!(down.height() > 2.0 * down.width() && down.height() > 100.0, "{down:?}");
+    }
 
     /// Past the limits, the slots of type that looks draw go, in groups too, and other slots stay.
     #[test]
@@ -695,5 +766,94 @@ mod tests {
         assert_eq!(nodes.len(), 2);
         let inner = nodes[0].children().unwrap()[0].id;
         assert_eq!(filled.get(&slot), Some(&Filled { text: vec![inner], objects: vec![nodes[0].id, nodes[1].id] }));
+    }
+
+    /// A transparent slot wrapper group inherits hidden state while its inner children retain
+    /// their original visibility (both visible and intrinsically hidden), so showing the group
+    /// reveals only the intrinsically visible artwork.
+    #[test]
+    fn transparent_slot_wrapper_group_showing_reveals_inner_art() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut slot = Node::group(doc.alloc_id(), vec![]);
+        slot.name = Some("\u{0}text0:0".into());
+        slot.visible = false;
+        slot.locked = true;
+        slot.opacity = 0.5; // see_through(n) == true -> transparent == true
+
+        let part = |doc: &mut Document, x: f64, visible: bool| {
+            let t = vectorcraft_doc::TextObject::point(Point::new(x, 50.0), "Part", Default::default());
+            let mut node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            node.visible = visible;
+            Arc::new(node)
+        };
+        // Page run contains both a visible child and an intrinsically hidden child:
+        let parts = vec![part(&mut doc, 10.0, true), part(&mut doc, 60.0, false)];
+        let mut nodes = vec![Arc::new(slot)];
+        let mut content = vec![Content::Page(parts)].into_iter();
+        let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
+        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled);
+
+        assert_eq!(nodes.len(), 1);
+        let group = &nodes[0];
+        assert!(!group.visible, "wrapper group must inherit hidden state (visible = false)");
+        assert!(group.locked, "wrapper group must inherit locked state");
+
+        let children = group.children().expect("must be a group of parts");
+        assert_eq!(children.len(), 2);
+        assert!(children[0].visible, "intrinsically visible child retains visible = true");
+        assert!(!children[0].locked, "inner child must not be locked");
+        assert!(!children[1].visible, "intrinsically hidden child retains visible = false");
+        assert!(!children[1].locked, "inner child must not be locked");
+
+        // Showing the group updates only the group node's visible field:
+        let mut shown = (**group).clone();
+        shown.visible = true;
+        assert!(shown.visible);
+        let shown_children = shown.children().unwrap();
+        assert!(shown_children[0].visible, "intrinsically visible child is visible when parent group is shown");
+        assert!(!shown_children[1].visible, "intrinsically hidden child remains hidden when parent group is shown");
+    }
+
+    /// A wrap slot wrapper group inherits hidden and locked states without overwriting children's
+    /// original visibility flags when a page run contains both visible and intrinsically hidden children.
+    #[test]
+    fn wrap_slot_wrapper_group_preserves_child_visibility_and_showing_reveals_art() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut slot = Node::group(doc.alloc_id(), vec![]);
+        slot.name = Some("\u{0}text0:0".into());
+        slot.visible = false;
+        slot.locked = true;
+        let wrap = vectorcraft_doc::TextWrap { offset: 3.0, invert: true };
+        slot.extras_mut().wrap = Some(wrap);
+
+        let part = |doc: &mut Document, x: f64, visible: bool| {
+            let t = vectorcraft_doc::TextObject::point(Point::new(x, 50.0), "Part", Default::default());
+            let mut node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            node.visible = visible;
+            Arc::new(node)
+        };
+        let parts = vec![part(&mut doc, 10.0, true), part(&mut doc, 60.0, false)];
+        let mut nodes = vec![Arc::new(slot)];
+        let mut content = vec![Content::Page(parts)].into_iter();
+        let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
+        fill_slots(&mut doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled);
+
+        assert_eq!(nodes.len(), 1);
+        let group = &nodes[0];
+        assert!(!group.visible, "wrap wrapper group must inherit hidden state");
+        assert!(group.locked, "wrap wrapper group must inherit locked state");
+
+        let children = group.children().expect("must be a group of parts");
+        assert_eq!(children.len(), 2);
+        assert!(children[0].visible, "intrinsically visible child retains visible = true");
+        assert!(!children[0].locked, "inner child must not be locked");
+        assert!(!children[1].visible, "intrinsically hidden child retains visible = false");
+        assert!(!children[1].locked, "inner child must not be locked");
+
+        let mut shown = (**group).clone();
+        shown.visible = true;
+        let shown_children = shown.children().unwrap();
+        assert!(shown_children[0].visible, "intrinsically visible child is visible when parent group is shown");
+        assert!(!shown_children[1].visible, "intrinsically hidden child remains hidden when parent group is shown");
     }
 }

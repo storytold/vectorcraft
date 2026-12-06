@@ -128,8 +128,8 @@ impl Document {
     }
 
     /// The roots of every tree of the document's art: the layers, symbol definitions, graph designs,
-    /// pattern swatches and the original of the pattern being edited. Opacity masks hang off nodes
-    /// in these trees.
+    /// pattern swatches, the original of the pattern being edited and [`Self::mounted_art`].
+    /// Opacity masks hang off nodes in these trees.
     pub fn art_roots(&self) -> impl Iterator<Item = &Arc<Node>> {
         self.layers
             .iter()
@@ -137,6 +137,7 @@ impl Document {
             .chain(self.graph_designs.iter().map(|g| &g.art))
             .chain(self.patterns.iter().flat_map(|p| p.art.iter()))
             .chain(self.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()).flat_map(|p| p.art.iter()))
+            .chain(self.mounted_art.iter().map(|(n, _)| n))
     }
 
     /// [`Self::art_roots`], to change.
@@ -147,6 +148,7 @@ impl Document {
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
             .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()))
+            .chain(self.mounted_art.iter_mut().map(|(n, _)| n))
     }
 
     /// Does `wants` hold for a node anywhere in the document's art ([`Self::art_roots`]) or its
@@ -236,6 +238,52 @@ impl Document {
         {
             round_json_paths(brushes, &round);
         }
+    }
+
+    /// Make every live star a plain path of the outline it draws, for a save that versions before
+    /// live stars read: in the art of the layers, symbols, graph designs, pattern swatches and the
+    /// pattern definition that pattern editing's Cancel puts back (opacity-mask art included), and
+    /// in the brush definitions.
+    pub fn live_stars_to_paths(&mut self) {
+        let is_star = |n: &Node| matches!(n.live_shape(), Some(LiveShape::Star { .. }));
+        let mut plain = |n: &mut Node| {
+            if let NodeKind::Path { live, .. } = &mut n.kind
+                && matches!(live.as_deref(), Some(LiveShape::Star { .. }))
+            {
+                *live = None;
+            }
+        };
+        let roots = self
+            .layers
+            .iter_mut()
+            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
+            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
+            .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
+            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
+        for root in roots {
+            edit_branches_where(root, &is_star, &mut plain);
+        }
+        if let Some(brushes) = self.unknown.get_mut("brushes") {
+            json_stars_to_paths(brushes);
+        }
+    }
+}
+
+/// Take `live` off every serialized path object (`type: "path"`) in `v` whose live shape is a
+/// star.
+fn json_stars_to_paths(v: &mut serde_json::Value) {
+    use serde_json::Value;
+    match v {
+        Value::Object(o) => {
+            if o.get("type").and_then(Value::as_str) == Some("path")
+                && o.get("live").and_then(|l| l.get("shape")).and_then(Value::as_str) == Some("star")
+            {
+                o.remove("live");
+            }
+            o.values_mut().for_each(json_stars_to_paths);
+        }
+        Value::Array(a) => a.iter_mut().for_each(json_stars_to_paths),
+        _ => {}
     }
 }
 

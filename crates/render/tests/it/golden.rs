@@ -49,7 +49,8 @@ fn linear_gradient_left_to_right() {
     assert_rgb(&img, 1, 50, [255, 0, 0], 12);
     assert_rgb(&img, 98, 50, [0, 0, 255], 12);
     let mid = img.over_white(50, 50);
-    assert!(mid[0].abs_diff(128) < 20 && mid[2].abs_diff(128) < 20 && mid[1] < 10, "mid {mid:?}");
+    // Pixel centre x = 50.5: red 255 · 0.495 = 126, blue 255 · 0.505 = 129.
+    assert!(mid[0].abs_diff(126) <= 2 && mid[2].abs_diff(129) <= 2 && mid[1] <= 2, "mid {mid:?}");
     // Red decreases monotonically along x; rows are identical (horizontal gradient).
     let reds: Vec<u8> = (0..100).step_by(5).map(|x| img.over_white(x, 50)[0]).collect();
     assert!(reds.windows(2).all(|w| w[1] <= w[0]), "{reds:?}");
@@ -300,7 +301,7 @@ fn arrowheads_add_ink_at_the_ends() {
     // Every arrowhead kind renders.
     for a in Arrowhead::ALL {
         let mut b = DocBuilder::new(100.0, 100.0);
-        b.path(line(), stroke_only(2.0, |s| s.end_arrow = Some(a)), |_| {});
+        b.path(line(), stroke_only(2.0, |s| s.end_arrow = Some(a.clone())), |_| {});
         assert!(render(&b.build()).ink() > plain.ink(), "{a:?}");
     }
 }
@@ -473,7 +474,7 @@ fn invisible_and_hidden_nodes_are_not_drawn() {
     let mut b = DocBuilder::new(100.0, 100.0);
     let id = b.rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK, |_| {});
     let d = b.build();
-    let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), hidden: vec![id], ..Default::default() };
+    let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), hidden: [id].into(), ..Default::default() };
     let r = vectorcraft_render::Renderer::new().render(&d, 100, 100, vectorcraft_geom::Affine::IDENTITY, &opts);
     assert_eq!(Image::from_rendered(&r).ink(), 0);
 }
