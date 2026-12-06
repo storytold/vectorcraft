@@ -215,6 +215,10 @@ impl super::Renderer {
 pub(crate) struct Frame<'a> {
     /// Drawing into a multithreaded context: vello filter layers must be rendered offscreen.
     pub(crate) mt: bool,
+    /// Drawing offscreen input, output other than an interactive screen view, or separate CMY and
+    /// K passes: a raster kept for pans is filtered again after a pan by part of a pixel. Only a
+    /// single-ink top-level screen frame draws kept rasters resampled at a fractional offset.
+    pub(crate) exact_pans: bool,
     /// Set the flag if the incomplete paint would need a full render.
     pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,

@@ -384,7 +384,7 @@ impl Renderer {
         let view = Affine::translate((-x0, -y0)) * output;
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
-        let frame = Frame { mt: false, view, visible, px, output: view, ..*f };
+        let frame = Frame { mt: false, exact_pans: true, view, visible, px, output: view, ..*f };
         let threshold = match t.anti_alias {
             TypeAntiAlias::None => AntiAlias::None.threshold(),
             // The frame's pixels are smaller than the output's in a supersampled export, whose art

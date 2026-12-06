@@ -148,7 +148,7 @@ impl Renderer {
                 // Art is culled against the raster's own area: members of a group outside the view cast their shadows in it.
                 let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
-                let crop = Frame { mt: false, view, visible, ink, ..*f };
+                let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
                 let before = self.stats.moved;
                 let decoded = crate::paint::decode_failures();
                 let outer_image_left_out = self.image_left_out.replace(false);
@@ -322,7 +322,7 @@ impl Renderer {
             RasterFx::DropShadow { darkness: Some(d), .. } => f.ink.darkened(*d),
             _ => f.ink,
         };
-        let crop = Frame { mt: false, view, visible, ink, ..*f };
+        let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
@@ -1135,6 +1135,7 @@ mod tests {
         let opts = RenderOptions::default();
         let frame = Frame {
             mt: false,
+            exact_pans: true,
             patch: None,
             doc: &doc,
             symbols: &symbols,

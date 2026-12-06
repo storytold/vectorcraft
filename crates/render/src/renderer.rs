@@ -162,13 +162,15 @@ impl Renderer {
     ) -> Rendered<P> {
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, width, height, view, opts, false, 1, patch)
+        self.render_as(doc, width, height, view, opts, false, false, 1, patch)
     }
 
     /// [`Self::render`], or with `inks` the ink amounts in the working CMYK space instead of
     /// screen colours (4 bytes a pixel, see [`Self::render_region_inks`]). `cell` is the side of a
     /// pixel of the output in pixels of this render: the supersampling factor while an export
-    /// draws its art at several times its size, else 1 ([`Frame::output`]).
+    /// draws its art at several times its size, else 1 ([`Frame::output`]). With `exact_pans` or
+    /// `inks`, no raster kept for pans draws resampled after a pan by part of a pixel
+    /// ([`Frame::exact_pans`]).
     #[allow(clippy::too_many_arguments)]
     fn render_as<P: FramePixels>(
         &mut self,
@@ -178,6 +180,7 @@ impl Renderer {
         view: Affine,
         opts: &RenderOptions,
         inks: bool,
+        exact_pans: bool,
         cell: u32,
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
@@ -187,7 +190,7 @@ impl Renderer {
             if let Some(k) = supersample_factor(w, h) {
                 let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
-                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, k, patch);
+                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, exact_pans, k, patch);
                 self.hairline = hairline;
                 let mut pixels = P::blank(w as usize * h as usize);
                 downsample(&big.pixels, big.width as usize, k as usize, pixels.bytes_mut());
@@ -228,6 +231,7 @@ impl Renderer {
         let hidden_inputs = Frame::hidden_inputs(opts);
         let frame = Frame {
             mt: threads > 0,
+            exact_pans: inks || exact_pans,
             patch,
             doc,
             symbols: &symbols,
@@ -261,9 +265,9 @@ impl Renderer {
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
             // are, images included).
             let planes = if proof::preserving(opts).is_some() { None } else { frame.plates };
-            let cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
+            let cmy: Vec<u8> = self.draw_frame(&Frame { exact_pans: true, ink: Ink::Cmy, plates: planes, ..frame }, w, h);
             let stats = self.stats;
-            let k: Vec<u8> = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
+            let k: Vec<u8> = self.draw_frame(&Frame { exact_pans: true, ink: Ink::K, plates: planes, ..frame }, w, h);
             self.stats = stats;
             let pixels = if inks {
                 ink::amounts(&cmy, &k)
@@ -480,7 +484,9 @@ impl Renderer {
     fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered<P> {
         let (w, h) = region_pixels(region, scale);
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
-        self.render_document(doc, w, h, view, opts, None)
+        let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+        let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
+        self.render_as(doc, w, h, view, opts, false, true, 1, None)
     }
 
     /// `region` of `doc` as ink amounts in the working CMYK space, 4 bytes a pixel (0 = no ink):
@@ -492,7 +498,7 @@ impl Renderer {
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as::<Vec<u8>>(doc, w, h, view, opts, true, 1, None).pixels
+        self.render_as::<Vec<u8>>(doc, w, h, view, opts, true, false, 1, None).pixels
     }
 
     /// Render a single node (thumbnails, previews) fitted into `size`×`size` pixels.
@@ -564,8 +570,21 @@ impl Renderer {
         let symbols = doc.symbol_boxes().quick();
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
         let hidden_inputs = Frame::hidden_inputs(opts);
-        let frame =
-            Frame { mt: false, patch: None, doc, symbols: &symbols, view, visible, px, opts, hidden_inputs, ink: Ink::Display, output, plates: None };
+        let frame = Frame {
+            mt: false,
+            exact_pans: true,
+            patch: None,
+            doc,
+            symbols: &symbols,
+            view,
+            visible,
+            px,
+            opts,
+            hidden_inputs,
+            ink: Ink::Display,
+            output,
+            plates: None,
+        };
         let raster = std::mem::replace(&mut self.raster, raster_settings(opts));
         let _crossed = self.cross_placed(&frame);
         self.begin_frame();

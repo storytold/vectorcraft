@@ -221,7 +221,8 @@ pub(crate) struct Reads {
     /// Pattern paints: the pattern definitions. Their art can hold anything, so content painted
     /// with a pattern reads everything else too.
     pub(super) patterns: bool,
-    /// Symbol instances, type with inline graphics, pattern art and brush art: the symbols' art.
+    /// Symbol instances, visible 3D effects with mapped art, type with inline graphics, pattern
+    /// art and brush art: the symbols' art.
     /// Symbol art can hold anything, so content that shows a symbol reads everything else too.
     pub(super) symbols: bool,
     /// Images, placed documents, symbol art, pattern art and brush art: their pixels and files,
@@ -237,6 +238,14 @@ pub(crate) struct Reads {
     /// Type: the fonts, whether overprinting shows ([`crate::proof::overprints`]) and the
     /// substitution highlights.
     pub(super) text: bool,
+    /// Visible gradient meshes, dithered gradient fills, diamond gradient paints, or visible
+    /// effects that depend on a document or image grid or render an image. Effects on descendants,
+    /// appearance items and opacity-mask art also count when they can produce hard boundaries
+    /// that resampling can soften. The root object's own effects are checked for hard boundaries
+    /// by the raster chain at its pixel size instead.
+    /// Checks use ids and merged parameters without building textures. Unknown ids count. This
+    /// reads nothing outside the content's own nodes; [`Self::plugins`] covers plug-in output.
+    pub(super) grid: bool,
     /// Plug-in effects on its objects: the plug-ins installed. Those in the symbol and pattern art
     /// it shows are found with the document's inputs ([`DocInputs`]). Those in brush art are found
     /// with the brush library ([`crate::brush_fx::BrushCache`]).
@@ -255,7 +264,7 @@ impl Reads {
     /// strokes. Pattern tiles draw with progressive previews off.
     pub(crate) fn of_all<'a>(nodes: impl Iterator<Item = &'a Node>) -> Self {
         let mut reads = Self::default();
-        nodes.for_each(|n| reads.add(n));
+        nodes.for_each(|n| reads.add(n, true, false));
         reads.placed_documents |= reads.symbols || reads.brushes;
         if reads.symbols || reads.patterns || reads.brushes {
             return Self {
@@ -265,15 +274,16 @@ impl Reads {
                 placed_documents: reads.placed_documents,
                 brushes: true,
                 text: true,
+                grid: reads.grid,
                 plugins: reads.plugins,
             };
         }
         reads
     }
 
-    /// Does the content read anything outside its own nodes?
+    /// Does the content read anything outside its own nodes? [`Self::grid`] is not a read.
     pub(crate) fn any(self) -> bool {
-        self != Self::default()
+        Self { grid: false, ..self } != Self::default()
     }
 
     /// Can installing or removing a plug-in change what the content draws? It can when an object in
@@ -287,15 +297,51 @@ impl Reads {
         self.symbols || self.patterns
     }
 
-    fn add(&mut self, n: &Node) {
+    /// Scans `n` and everything under it. The grid checks and mapped 3D symbols count only nodes
+    /// that are visible, or `n` itself when `mask` is set, since an opacity mask's art draws
+    /// whether or not its root is visible. With `root` set, `n`'s own hard effects are left to the
+    /// raster chain, which checks them at its pixel size.
+    fn add(&mut self, n: &Node, root: bool, mask: bool) {
+        use vectorcraft_color::{GradientKind, Paint};
+
         let pattern = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Pattern { .. });
+        // These paints can sample their raster grid without bilinear smoothing, regardless of
+        // whether the current scale makes their cells coarse enough to smooth.
+        let grid = |p: &Paint, fill: bool| {
+            matches!(p, Paint::Gradient(g) if !g.gradient.stops.is_empty()
+                && g.gradient.kind != GradientKind::Freeform
+                && (g.gradient.kind == GradientKind::Diamond || (fill && g.gradient.dither)))
+        };
         n.walk(&mut |c| {
+            let top = std::ptr::eq(c, n);
+            let drawn = c.visible || (mask && top);
             self.plugins |= effects::has_plugin_effect(c);
+            self.symbols |= drawn
+                && std::iter::once(&c.appearance.effects).chain(c.appearance.items.iter().map(AppearanceItem::effects)).flatten().any(|e| {
+                    e.visible
+                        && !effects::renders_wireframe(e)
+                        && ((effects::takes_graphics(&e.id) && !effects::mapped_graphics(&e.params).is_empty())
+                            || (effects::takes_map_art(&e.id) && !effects::surface_maps(&e.params).is_empty()))
+                });
+            self.grid |= drawn
+                && std::iter::once((&c.appearance.effects, !(root && top))).chain(c.appearance.items.iter().map(|item| (item.effects(), true))).any(
+                    |(fx, check_hard)| {
+                        fx.iter().any(|e| {
+                            e.visible
+                                && (super::raster::grid_dependent_id(&e.id)
+                                    || super::raster::vector_grid_dependent_id(&e.id)
+                                    || effects::renders_image(e)
+                                    || (check_hard && super::raster::hard_after_pan_effect(e)))
+                        })
+                    },
+                );
             for item in &c.appearance.items {
                 self.patterns |= pattern(item.paint());
+                self.grid |= drawn && item.visible() && grid(item.paint(), item.is_fill());
                 self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
             }
             match &c.kind {
+                NodeKind::Mesh(_) => self.grid |= drawn,
                 NodeKind::SymbolInstance { .. } => self.symbols = true,
                 NodeKind::Image(_) => self.images = true,
                 NodeKind::PlacedDocument(_) => {
@@ -306,11 +352,12 @@ impl Reads {
                     self.text = true;
                     self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
                     self.patterns |= t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke));
+                    self.grid |= drawn && t.runs.iter().any(|r| grid(&r.style.fill, true) || grid(&r.style.stroke, false));
                 }
                 _ => {}
             }
             if let Some(m) = c.extras().mask.as_deref() {
-                self.add(&m.art);
+                self.add(&m.art, false, true);
             }
         });
     }

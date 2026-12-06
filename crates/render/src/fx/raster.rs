@@ -1,5 +1,5 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
-use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Ink, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
+use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, Ink, PixelFx, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
     Filter::from_primitive(FilterPrimitive::DropShadowOnly {
@@ -63,11 +63,157 @@ pub(super) fn content_changing(fx: &&RasterFx) -> bool {
     matches!(fx, RasterFx::Feather { .. } | RasterFx::GaussianBlur { .. } | RasterFx::Pixel(_) | RasterFx::Rasterize(_))
 }
 
+/// Whether `fx` places cells, rows, dots, strokes or texture samples on a document or image grid
+/// that must be filtered again after a pan by part of a pixel. Smooth noise and filters of each
+/// raster pixel's neighborhood do not require that grid.
+pub(super) fn grid_dependent(fx: &&RasterFx) -> bool {
+    matches!(
+        fx,
+        RasterFx::Rasterize(_)
+            | RasterFx::Pixel(
+                PixelFx::ColoredPencil { .. }
+                    | PixelFx::Fresco { .. }
+                    | PixelFx::SmudgeStick { .. }
+                    | PixelFx::PaintDaubs { .. }
+                    | PixelFx::PaletteKnife { .. }
+                    | PixelFx::Underpainting { .. }
+                    | PixelFx::RoughPastels { .. }
+                    | PixelFx::AngledStrokes { .. }
+                    | PixelFx::Crosshatch { .. }
+                    | PixelFx::DarkStrokes { .. }
+                    | PixelFx::InkOutlines { .. }
+                    | PixelFx::SprayedStrokes { .. }
+                    | PixelFx::SumiE { .. }
+                    | PixelFx::DiffuseGlow { .. }
+                    | PixelFx::Glass { .. }
+                    | PixelFx::ConteCrayon { .. }
+                    | PixelFx::GraphicPen { .. }
+                    | PixelFx::HalftonePattern { .. }
+                    | PixelFx::Charcoal { .. }
+                    | PixelFx::Reticulation { .. }
+                    | PixelFx::ColorHalftone { .. }
+                    | PixelFx::Crystallize { .. }
+                    | PixelFx::Mezzotint { .. }
+                    | PixelFx::Pointillize { .. }
+                    | PixelFx::Craquelure { .. }
+                    | PixelFx::Grain { .. }
+                    | PixelFx::MosaicTiles { .. }
+                    | PixelFx::Patchwork { .. }
+                    | PixelFx::StainedGlass { .. }
+                    | PixelFx::Texturizer { .. }
+                    | PixelFx::DeInterlace { .. }
+                    | PixelFx::Svg(_)
+            )
+    )
+}
+
+/// Whether the effect with id `id` can give a [`RasterFx`] that [`grid_dependent`] names: false
+/// for the listed ids, for plug-in ids and for built-in effects that are not raster effects, and
+/// true for every other id, unknown ids included. It does not check visibility; plug-in output is
+/// checked with [`super::entries::Reads::plugins`].
+pub(super) fn grid_dependent_id(id: &str) -> bool {
+    match id {
+        "stylize.dropShadow"
+        | "stylize.innerGlow"
+        | "stylize.outerGlow"
+        | "stylize.feather"
+        | "blur.gaussian"
+        | "artistic.cutout"
+        | "artistic.dryBrush"
+        | "artistic.filmGrain"
+        | "artistic.neonGlow"
+        | "artistic.plasticWrap"
+        | "artistic.posterEdges"
+        | "artistic.sponge"
+        | "artistic.watercolor"
+        | "blur.radial"
+        | "blur.smart"
+        | "brushStrokes.accentedEdges"
+        | "brushStrokes.spatter"
+        | "distort.oceanRipple"
+        | "sharpen.unsharpMask"
+        | "sketch.basRelief"
+        | "sketch.chalkCharcoal"
+        | "sketch.chrome"
+        | "sketch.notePaper"
+        | "sketch.photocopy"
+        | "sketch.plaster"
+        | "sketch.stamp"
+        | "sketch.tornEdges"
+        | "sketch.waterPaper"
+        | "stylize.glowingEdges"
+        | "video.ntscColors" => false,
+        _ => !id.starts_with("plugin.") && (effects::is_raster(id) || effects::built_in_effect(id).is_none()),
+    }
+}
+
+/// Whether a non-raster effect lays out halftone cells or hatch rows in document space.
+/// These vector marks require fresh filtering after a pan by part of a pixel.
+pub(super) fn vector_grid_dependent_id(id: &str) -> bool {
+    matches!(id, effects::addons::halftone::HALFTONE | "stylize.scribble")
+}
+
 /// Is the content drawn with hard edges for `chain` into a raster of pixels `px` wide (document
 /// units): does it go first through a Rasterize with anti-aliasing off whose pixels are no
 /// smaller? (Smaller ones show as the share of each raster pixel they cover, as smooth edges do.)
 pub(super) fn hard_edged(chain: &[&RasterFx], px: f64) -> bool {
     matches!(chain.first(), Some(RasterFx::Rasterize(r)) if !r.anti_alias && r.cell(72.0) >= px)
+}
+
+/// Whether resampling after a fractional pan can soften hard edges in the input or filtered output.
+/// An Outer Glow is hard when its blur sigma at pixel size `px` is below 0.2 raster pixels.
+/// Glowing Edges counts as hard at every pixel size.
+pub(super) fn hard_after_pan(chain: &[&RasterFx], px: f64) -> bool {
+    hard_edged(chain, px) || chain.iter().any(|fx| hard_output(fx, Some(px)))
+}
+
+/// Whether `fx` produces flat colors, quantized bands, binary masks or thresholded ink with crisp
+/// boundaries. Smart Blur keeps or writes crisp edges in every mode. Watercolor uses Smart Blur
+/// to simplify detail while preserving crisp edges.
+/// Unsharp Mask skips differences below a positive threshold, creating a jump in the sharpening.
+/// Photocopy's narrow tonal ramp and Stamp's one-pixel ramp count as hard boundaries.
+/// An Outer Glow keeps its solid silhouette's hard boundary when its blur sigma is below the
+/// 0.2 raster pixel cutoff of [`effects::pixel::blur_plane`]. With no pixel size, every Outer Glow
+/// counts as hard because its raster scale is unknown. Glowing Edges draws a thin outline whose
+/// position depends on the sampling phase, so it counts as hard.
+/// The content scan calls this without a pixel size for descendants, appearance items and
+/// opacity-mask art. The root object's own effects use the raster chain's pixel size.
+fn hard_output(fx: &RasterFx, px: Option<f64>) -> bool {
+    match fx {
+        RasterFx::OuterGlow { blur, .. } => px.is_none_or(|px| blur / 2.0 / px < 0.2),
+        RasterFx::Pixel(
+            PixelFx::Cutout { .. }
+            | PixelFx::GlowingEdges { .. }
+            | PixelFx::PosterEdges { .. }
+            | PixelFx::Photocopy { .. }
+            | PixelFx::Stamp { .. }
+            | PixelFx::SmartBlur { .. }
+            | PixelFx::Watercolor { .. },
+        ) => true,
+        RasterFx::Pixel(PixelFx::UnsharpMask { threshold, .. }) => *threshold > 0.0,
+        RasterFx::Pixel(PixelFx::TornEdges { contrast, .. }) => contrast.clamp(0.0, 20.0) >= 18.0,
+        _ => false,
+    }
+}
+
+/// Whether the effect `e` gives an output [`hard_output`] names. Only the listed effects are built
+/// to check their merged parameters; none reads a texture. Every visible Glowing Edges counts as
+/// hard. Every visible Outer Glow counts as hard because the raster scale of descendants and
+/// appearance items is unknown.
+pub(super) fn hard_after_pan_effect(e: &vectorcraft_doc::Effect) -> bool {
+    matches!(
+        e.id.as_str(),
+        "stylize.outerGlow"
+            | "stylize.glowingEdges"
+            | "artistic.cutout"
+            | "artistic.posterEdges"
+            | "artistic.watercolor"
+            | "blur.smart"
+            | "sharpen.unsharpMask"
+            | "sketch.photocopy"
+            | "sketch.stamp"
+            | "sketch.tornEdges"
+    ) && effects::raster_effects(std::slice::from_ref(e)).iter().any(|fx| hard_output(fx, None))
 }
 
 /// How far (document units) from a pixel the content deciding it after `fx` lies, with the
@@ -103,18 +249,26 @@ pub(crate) struct PixelEntry {
     /// ([`Renderer::move_pixel_content`]). `None` for other rasters.
     pub(super) valid: Option<Rect>,
     /// For a raster of the content's whole reach made at a lower resolution than the view's, the
-    /// pans of the view and output it was made through, and the output's linear coefficients: it
-    /// draws when both grids pan by whole pixels ([`panned_exactly_whole`]), the output's linear
-    /// coefficients stay the same, its rounded origin matches a fresh render's floored origin,
-    /// its scale is bit-identical to a fresh render's, and its size matches a fresh render's.
-    /// `None` for other rasters.
+    /// pans of the view and output it was made through, and the output's linear coefficients. While
+    /// the output's linear coefficients stay the same, it draws on whole pixels when both grids pan
+    /// by whole pixels ([`panned_exactly_whole`]), its rounded origin matches a fresh render's
+    /// floored origin, its scale is bit-identical to a fresh render's, and its size matches a fresh
+    /// render's. After other pans it draws resampled at the pan's offset when the frame is a
+    /// top-level screen view (`exact_pans` off, `image_mips` on, `precise` and `skip_templates`
+    /// off), the output moved with the view ([`panned_together`]), the content is drawn with smooth
+    /// edges, no effect depends on a document or image grid ([`grid_dependent`]), renders an image
+    /// or gives hard boundaries ([`hard_after_pan`]), including effects on descendants, appearance
+    /// items and opacity-mask art, and it has no plug-in effects and reads
+    /// no type, images, placed documents, symbols, patterns or brush art. Type is drawn on the
+    /// output's pixels, and images can take their nearest pixels. `None` for other rasters.
     pub(super) pan: Option<(Vec2, Vec2, [u64; 4])>,
     /// For such a raster, its pixels resampled to the device pixels of the last frame that drew it,
-    /// the view and rect they were made for, and their top-left against the anchor's view position:
-    /// a frame they serve copies them ([`Renderer::draw_kept`]). Copies that alone exceed the cache
-    /// budget are not made. When the cache exceeds its budget, [`Renderer::trim_fx_rasters`]
-    /// goes through the frames least recently drawn first, and replaces a frame's whole rasters
-    /// with their view copies before it evicts that frame's entries.
+    /// the view, sampling phase and rect they were made for, and their top-left against the
+    /// anchor's view position: a frame they serve copies them ([`Renderer::draw_kept`]). Copies
+    /// that alone exceed the cache budget are not made. When the cache exceeds its budget,
+    /// [`Renderer::trim_fx_rasters`] goes through the frames least recently drawn first, and
+    /// replaces a frame's whole rasters with their view copies before it evicts that frame's
+    /// entries.
     pub(super) shown: Option<(ViewCrop, std::sync::Arc<vello_cpu::Pixmap>, (f64, f64))>,
     pub(super) made: Made,
     /// What the content read when the raster was made, with the channels the effects ran on and,
@@ -139,6 +293,63 @@ impl PixelEntry {
     pub(crate) fn bytes(&self) -> usize {
         raster_bytes(&self.image) + self.shown.as_ref().map_or(0, |(_, copy, _)| raster_bytes(copy)) + self.made.bytes()
     }
+
+    /// For a raster of the whole content at a lower resolution, whether it draws in frame `f`,
+    /// whose own raster of the content would be made at scale `k`, `w` × `h` pixels, with its
+    /// top-left at (`x0`, `y0`) device pixels, and drawn with smooth edges when `smooth`, under the
+    /// rules of [`Self::pan`]. Fractional pans require no effect in the current chain (`grid`) or
+    /// on the content's objects, appearance items or opacity-mask art
+    /// ([`super::entries::Reads::grid`]) to depend on a document or image grid, and require no
+    /// hard boundaries or plug-in effects, whose output can carry grid-dependent effects. All
+    /// offscreen input frames refuse fractional reuse throughout their descendants. The frame's
+    /// own raster must also require a lower resolution.
+    pub(super) fn draws_after_pan(&self, f: &Frame, k: f64, (w, h): (f64, f64), (x0, y0): (f64, f64), smooth: bool, grid: bool) -> bool {
+        let (view, output) = (f.view, f.output);
+        let Some((pan, output_pan, output_linear)) = self.pan else { return false };
+        if output_linear != linear_key(output) {
+            return false;
+        }
+        if !on_grid(pan, output_pan, view, output) {
+            // A screen view resamples the raster at the pan's offset when the output moved with the
+            // view and a fresh raster still requires a lower resolution. Region output, previews
+            // and offscreen input require exact pans. Hard edges, type, images taking their nearest
+            // pixels and grid-dependent effects depend on the grid a fresh render draws on.
+            let reads = self.inputs.reads;
+            return k < 1.0
+                && f.opts.image_mips
+                && !f.opts.precise
+                && !f.opts.skip_templates
+                && !f.exact_pans
+                && smooth
+                && !grid
+                && !reads.text
+                && !reads.grid
+                && !reads.plugins
+                && !reads.images
+                && panned_together(pan, output_pan, view, output);
+        }
+        let p = view * self.anchor;
+        self.k.to_bits() == k.to_bits()
+            && f64::from(self.image.width()) == w
+            && f64::from(self.image.height()) == h
+            && (p.x + self.rel.0).round() == x0
+            && (p.y + self.rel.1).round() == y0
+    }
+
+    /// The device position of its top-left in a frame through `view` onto `output` that draws
+    /// it: on the nearest whole pixel, except for a raster of the whole content at a lower
+    /// resolution after a pan by part of a pixel ([`on_grid`]).
+    pub(super) fn top_left(&self, view: Affine, output: Affine) -> (f64, f64) {
+        let p = view * self.anchor;
+        let (x, y) = (p.x + self.rel.0, p.y + self.rel.1);
+        if self.pan.is_none_or(|(pan, output_pan, _)| on_grid(pan, output_pan, view, output)) { (x.round(), y.round()) } else { (x, y) }
+    }
+}
+
+/// Have `view` and `output` both panned by whole device pixels from a view whose pan was `pan` and
+/// an output whose pan was `output_pan` ([`panned_exactly_whole`])?
+fn on_grid(pan: Vec2, output_pan: Vec2, view: Affine, output: Affine) -> bool {
+    panned_exactly_whole(pan, view) && panned_exactly_whole(output_pan, output)
 }
 
 /// Is `view` panned by whole device pixels from a view whose pan was `pan`?
@@ -159,6 +370,14 @@ pub(super) fn panned_exactly_whole(pan: Vec2, view: Affine) -> bool {
     panned_whole(pan, view) && whole(pan.x, at.x) && whole(pan.y, at.y)
 }
 
+/// Have `view` and `output` moved by the same document offset from a view whose pan was `pan`
+/// and an output whose pan was `output_pan`, each with the zoom and rotation it has now?
+fn panned_together(pan: Vec2, output_pan: Vec2, view: Affine, output: Affine) -> bool {
+    let then = output.with_translation(output_pan) * view.with_translation(pan).inverse();
+    let now = output * view.inverse();
+    (then.translation() - now.translation()).hypot() < 1e-6
+}
+
 /// The four linear coefficients of `view` (zoom and rotation, not the pan), as cache keys.
 pub(crate) fn linear_key(view: Affine) -> [u64; 4] {
     let c = view.as_coeffs();
@@ -167,27 +386,51 @@ pub(crate) fn linear_key(view: Affine) -> [u64; 4] {
 
 /// The pan of the view a raster was cropped for, or made at a lower resolution than the view's, and
 /// the device-pixel rect it was made for in that view: the frame's, or around it the margin of
-/// [`pan_margin`] ([`PixelEntry::view`], [`ShadowEntry::view`]).
+/// [`pan_margin`] ([`PixelEntry::view`], [`ShadowEntry::view`]). Resampled view copies also record
+/// the subpixel phase of the source placement.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ViewCrop {
     pan: Vec2,
     screen: Rect,
+    phase: Option<(f64, f64)>,
 }
 
 impl ViewCrop {
     pub(super) fn of(view: Affine, screen: Rect) -> Self {
-        Self { pan: view.translation(), screen }
+        Self { pan: view.translation(), screen, phase: None }
+    }
+
+    /// The view crop of a copy sampled with its source placed at `at` device pixels.
+    pub(super) fn sampled(view: Affine, screen: Rect, at: (f64, f64)) -> Self {
+        Self { phase: Some((at.0.rem_euclid(1.0), at.1.rem_euclid(1.0))), ..Self::of(view, screen) }
+    }
+
+    /// Whether the crop serves this frame and its source has the same subpixel placement.
+    pub(super) fn serves_sampled(&self, view: Affine, screen: Rect, at: (f64, f64)) -> bool {
+        self.serves(view, screen) && self.phase == Some((at.0.rem_euclid(1.0), at.1.rem_euclid(1.0)))
+    }
+
+    /// Whether an exact-pan frame can draw this crop: an unsampled crop or a copy sampled with
+    /// its source on whole pixels, including copies kept alone after trimming.
+    pub(super) fn allows_exact_pans(&self) -> bool {
+        self.phase.is_none_or(|phase| phase == (0.0, 0.0))
     }
 
     /// Does the raster draw in a frame through `view` (of the same zoom and rotation) onto
     /// `screen`? When the view is panned by whole pixels and the frame's rect, panned back, lies
     /// within the one the raster was made for: the same pixels in the same places, as when a frame
-    /// is drawn again only in a part of it.
+    /// is drawn again only in a part of it. Resampled copies require an exact whole-pixel delta
+    /// so the rounding tolerance cannot move their sampling phase after cache trimming.
     pub(super) fn serves(&self, view: Affine, screen: Rect) -> bool {
         let d = view.translation() - self.pan;
         let whole = Vec2::new(d.x.round(), d.y.round());
         let s = screen - whole;
-        panned_whole(self.pan, view) && s.x0 >= self.screen.x0 && s.y0 >= self.screen.y0 && s.x1 <= self.screen.x1 && s.y1 <= self.screen.y1
+        (self.phase.is_none() || d == whole)
+            && panned_whole(self.pan, view)
+            && s.x0 >= self.screen.x0
+            && s.y0 >= self.screen.y0
+            && s.x1 <= self.screen.x1
+            && s.y1 <= self.screen.y1
     }
 
     /// The rect the raster was made for, in the device pixels of a frame through `view` that it
