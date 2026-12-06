@@ -87,10 +87,11 @@ pages describe it.
   are all opaque in Normal blending draws one image with its shadows. When any solid is see-through or blended, each
   solid draws an image of its own, in the order of the fills and strokes, lit and shadowed as in the one image, and
   with Shadows on the shadow plane draws first, in an image for each run of solids in the same opacity and blending
-  mode, as the shaded faces draw the shadow. An effect on one fill or stroke with Shadows on always draws the shadow
-  plane in images of its own, behind every fill and stroke of the object unless the background is white. A solid at 0% opacity draws nothing, casts
-  no shadow, and is left out of the image's mesh budget, size and choice between one image and several. These images share
-  the 16,777,216-pixel limit, and past 16 images (VectorCraft's own value) the effect draws its shaded faces. With
+  mode, as the shaded faces draw the shadow. An effect on one fill or stroke with Shadows and Shading on, and a light that
+  casts a shadow, draws the shadow plane in images of its own, behind every fill and stroke of the object unless the background is white. A solid at 0% opacity draws nothing, casts
+  no shadow, and is left out of the image's mesh budget, size and choice between one image and several. The images of one
+  effect share the 16,777,216-pixel limit, and past 16 images (VectorCraft's own value) that effect draws its shaded
+  faces. An effect on each fill or stroke counts its own images and limits. With
   `background: white` and more than one image, one white rectangle goes behind them all. On one fill or stroke,
   the rectangle stays at that paint's position, followed by the plane images and solids' images. Revolve on a group draws
   every visible member's surface in one image, and draws the shaded faces when a visible member's surface is below 100% opacity or in
