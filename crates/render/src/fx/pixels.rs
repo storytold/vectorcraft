@@ -660,7 +660,7 @@ impl Renderer {
             (doc.images, self.dim_images.map(f32::to_bits), o.smooth_images, o.image_mips, o.trace_views, o.progressive_placed).hash(&mut h);
             self.shows_outline_images(f).hash(&mut h);
             o.trace_source.as_deref().hash(&mut h);
-            o.mark_undecoded_images.hash(&mut h);
+            (o.mark_undecoded_images, o.hard_image_masks).hash(&mut h);
             // With only kept pixels drawn, a raster is made again once the store holds more pixels
             // or notes an image as undecodable.
             o.kept_images_only.then(|| crate::images::store().added()).hash(&mut h);
