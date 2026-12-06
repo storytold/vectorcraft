@@ -325,8 +325,14 @@ impl VectorcraftApp {
                     self.update_replace_font_status(&params, v);
                 }
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
-                // status bar, as a tool preview's does.
-                if let Some(w) = v.get("warning").and_then(Value::as_str) {
+                // status bar, as a tool preview's does. Batches and panel events return their
+                // commands' warnings in the step results; show the first when the reply has none.
+                let warning = if matches!(id, "command.batch" | "plugin.panelEvent") {
+                    panels::command_warning(v)
+                } else {
+                    v.get("warning").and_then(Value::as_str)
+                };
+                if let Some(w) = warning {
                     self.set_command_warning(id, w);
                 }
             }
