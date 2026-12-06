@@ -261,6 +261,24 @@ fn web_offers_gujarati_with_the_served_gujarati_face() {
     assert!(!has_gujarati_face_in(&web_embedded, std::iter::empty()), "without it, nothing draws Gujarati on the web");
 }
 
+/// Persian is offered in the picker by its own name, on the desktop and on the web, a saved `fa`
+/// preference restores it, and the system locales of Iran and Afghanistan select it.
+#[test]
+fn persian_is_offered_and_a_saved_preference_restores_it() {
+    let fa = lang("fa");
+    assert_eq!(fa.name(), "فارسی");
+    assert!(Lang::for_picker().contains(&fa));
+    assert!(offered_codes(true, false).contains(&"fa") && offered_codes(false, false).contains(&"fa"));
+    let saved: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::json!({ "interfaceLanguage": "fa" })).unwrap();
+    let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs = saved;
+    assert_eq!(app.ui_language(), fa);
+    assert_eq!(tr(fa, "Layers"), "لایه‌ها");
+    for tag in ["fa", "FA", "fa-IR", "fa_IR.UTF-8", "fa-AF"] {
+        assert_eq!(shared().match_tag(tag), Some(fa), "{tag}");
+    }
+}
+
 /// A numbered built-in name shows its name before the number translated and the number as it
 /// is; a name with a row of its own uses that row, and any other name comes back unchanged.
 #[test]
@@ -2152,7 +2170,7 @@ fn command_ids(s: &str) -> Vec<&str> {
 /// the messages each one lacks.
 const COMPLETE_MESSAGES: &[&str] = &[
     "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
-    "nl", "da", "id", "bg", "gu",
+    "nl", "da", "id", "bg", "gu", "fa",
 ];
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the
