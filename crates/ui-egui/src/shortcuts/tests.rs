@@ -639,6 +639,58 @@ fn chords_run_their_commands() {
     }
 }
 
+/// Zoom In and Zoom Out bring the selected object to the middle, through the keyboard as through the menu.
+#[test]
+fn zoom_to_selection_centres_the_selection_from_the_keyboard() {
+    let mut app = app_with_a_selected_rectangle();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let selected = app.selection_box().unwrap().center();
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd()));
+    assert_eq!(app.view().unwrap().center, selected, "Ctrl+= brings the selection to the middle");
+}
+
+/// Cmd+- zooms out and brings the selected object to the middle, with the canvas focused.
+#[test]
+fn zoom_out_centres_the_selection_from_the_keyboard() {
+    let mut app = app_with_a_selected_rectangle();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let selected = app.selection_box().unwrap().center();
+    key_frame(&mut app, &ctx, tap(Key::Minus, cmd()));
+    assert_eq!(app.view().unwrap().center, selected, "Ctrl+- brings the selection to the middle");
+}
+
+/// Cmd+Shift+= brings the selected object to the middle too, with the canvas focused.
+#[test]
+fn zoom_to_selection_centres_the_selection_from_the_shifted_plus() {
+    let mut app = app_with_a_selected_rectangle();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let selected = app.selection_box().unwrap().center();
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd() | Modifiers::SHIFT));
+    assert_eq!(app.view().unwrap().center, selected, "Ctrl+Shift+= brings the selection to the middle");
+}
+
+/// Cmd+Shift+= is Superscript while type is selected, not Zoom In.
+#[test]
+fn ctrl_shift_equals_superscripts_selected_type() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let before = app.view().unwrap().center;
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd() | Modifiers::SHIFT));
+    {
+        let st = app.session.active().unwrap();
+        let node = st.doc.node(NodeId(id)).unwrap();
+        let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("the text object") };
+        assert!(matches!(text.runs[0].style.position, vectorcraft_doc::CharPosition::Superscript(_)), "Ctrl+Shift+= superscripts selected type");
+    }
+    assert_eq!(app.view().unwrap().center, before, "and does not zoom");
+}
+
 /// `+` zooms in however it is typed, and `-` zooms out.
 #[test]
 fn plus_typed_any_way_zooms_in() {

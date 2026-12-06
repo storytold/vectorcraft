@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use craft::keymap::{Binding, CommandDef, CommandRef, Mods, Scope, TypingRule};
+use craft::keymap::{Binding, Chord, CommandDef, CommandRef, Key, ModalRule, Mods, Scope, TypingRule};
 use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, layout};
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
@@ -313,10 +313,16 @@ fn role(title: &str) -> MenuRole {
 /// tool rows' icons come from. The rows the scripts and the fonts add are compared as rows ([`CatalogInputs`]) and
 /// hashed into the catalog's generation as rows ([`rows_generation`]), so a new listing or font scan that leaves them
 /// as they were keeps the catalog and the window's keymap.
-fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_keys: &[(&str, Vec<Binding>)], tools: ToolIcons) -> u64 {
+fn generation(
+    listed: &Listed,
+    plays: &[(String, craft::keymap::Chord)],
+    type_keys: &[(&str, Vec<Binding>)],
+    tools: ToolIcons,
+    type_style: bool,
+) -> u64 {
     let mut h = DefaultHasher::new();
     (crate::i18n::current().code(), plugin_revision()).hash(&mut h);
-    (listed, plays, type_keys, tools).hash(&mut h);
+    (listed, plays, type_keys, tools, type_style).hash(&mut h);
     h.finish()
 }
 
@@ -391,13 +397,14 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
         refs,
         overrides: app.shortcut_overrides.clone(),
         tools: ToolIcons::of(&app.session.prefs),
-        generation: generation(&listed, &[], &[], ToolIcons::of(&app.session.prefs)),
+        type_style: crate::panels::character::text_style(app).is_some(),
+        generation: generation(&listed, &[], &[], ToolIcons::of(&app.session.prefs), crate::panels::character::text_style(app).is_some()),
     };
     let rows = match app.menus.rows.take().filter(|rows| rows.accepted && rows.inputs == inputs) {
         Some(rows) => rows,
         None => {
             let (defs, known) = catalog_defs(&inputs);
-            let catalog = build_catalog(app, &listed, &inputs.plays, defs.clone());
+            let catalog = build_catalog(app, &listed, &inputs.plays, defs.clone(), inputs.type_style);
             let accepted = catalog.is_some();
             if catalog.is_some() {
                 app.menus.catalog = catalog;
@@ -424,6 +431,8 @@ struct CatalogInputs {
     refs: Vec<(CommandRef, String, bool)>,
     overrides: std::sync::Arc<craft::keymap::Overrides>,
     tools: ToolIcons,
+    /// Whether type is selected, so Cmd+Shift+= is Superscript rather than Zoom In.
+    type_style: bool,
     generation: u64,
 }
 
@@ -431,7 +440,7 @@ impl PartialEq for CatalogInputs {
     fn eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.snapshot, &other.snapshot)
             && std::sync::Arc::ptr_eq(&self.overrides, &other.overrides)
-            && (self.platform, self.tools, self.generation) == (other.platform, other.tools, other.generation)
+            && (self.platform, self.tools, self.type_style, self.generation) == (other.platform, other.tools, other.type_style, other.generation)
             && self.plays == other.plays
             && self.refs == other.refs
     }
@@ -486,10 +495,33 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
 }
 
 /// The catalog made from `defs`, or `None` when it refuses them.
-fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft::keymap::Chord)], defs: Vec<CommandDef>) -> Option<AppCatalog> {
+fn build_catalog(
+    app: &VectorcraftApp,
+    listed: &Listed,
+    plays: &[(String, craft::keymap::Chord)],
+    defs: Vec<CommandDef>,
+    type_style: bool,
+) -> Option<AppCatalog> {
     let type_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
+    let mut defs = defs;
+    // Zoom In and Zoom Out fire while a dialog holds the canvas open, as the canvas's own commands did.
+    for id in ["view.zoomIn", "view.zoomOut"] {
+        if let Some(def) = defs.iter_mut().find(|d| d.command.id == id) {
+            def.modal = ModalRule::InDialogs;
+        }
+    }
+    if !type_style {
+        // Cmd+Shift+= is Superscript with type selected and Zoom In otherwise: the canvas's Zoom In used to take it.
+        let shifted = Binding::new(Chord::new(Mods { cmd: true, ctrl: false, alt: false, shift: true }, Key::Equals));
+        if let Some(def) = defs.iter_mut().find(|d| d.command.id == "view.zoomIn") {
+            def.defaults.push(shifted);
+        }
+        if let Some(def) = defs.iter_mut().find(|d| d.command.id == "type.superscript") {
+            def.defaults.clear();
+        }
+    }
     let (defs, linked_keys) = without_linked(defs);
-    let generation = rows_generation(generation(listed, plays, &type_keys, ToolIcons::of(&app.session.prefs)), &defs);
+    let generation = rows_generation(generation(listed, plays, &type_keys, ToolIcons::of(&app.session.prefs), type_style), &defs);
     match AppCatalog::new(defs, generation) {
         Ok(catalog) => {
             // While a text field has the keys no shortcut runs, as in production; the text-editing chords still edit it,
@@ -498,6 +530,11 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
             // Leave that chord to VectorCraft's Fit Artboard in Window.
             let fit_on_screen = CommandRef::from(craft::ui::canvas::ViewCommands::FitOnScreen);
             let catalog = catalog.typing_rule(TypingRule::AllWait).replace_defaults(fit_on_screen.id, Vec::new());
+            // The canvas's own Zoom In and Zoom Out zoom about its centre. VectorCraft's commands bring the selection
+            // to the middle (Selection & Anchor Display › Zoom to Selection), so they own Cmd+=, Cmd+- and Cmd+Shift+=.
+            let canvas_zoom =
+                [craft::ui::canvas::ViewCommands::ZoomIn, craft::ui::canvas::ViewCommands::ZoomOut].map(|command| CommandRef::from(command).id);
+            let catalog = canvas_zoom.into_iter().fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()));
             let catalog = linked_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys));
             let catalog = UNROUTED.iter().fold(catalog, |catalog, id| catalog.replace_defaults(id.as_str(), Vec::new()));
             Some(type_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys)))
