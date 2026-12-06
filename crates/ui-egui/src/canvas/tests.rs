@@ -473,7 +473,8 @@ fn a_marquee_activates_the_artboard_of_the_art_it_selects() {
 
 /// Selecting pasteboard-only art whose combined center happens to fall on an empty artboard, or
 /// releasing a selection press after switching to another document, leaves the active artboard
-/// unchanged (#10842).
+/// unchanged; a selection of art on an artboard and on the pasteboard activates an artboard that
+/// holds selected art, not the one its center falls on (#10842).
 #[test]
 fn marquee_preserves_artboard_for_pasteboard_art_and_document_switch() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -495,6 +496,21 @@ fn marquee_preserves_artboard_for_pasteboard_art_and_document_switch() {
     dispatch(&mut app, &event(PointerKind::Up, to), view);
     assert_eq!(app.session.active().unwrap().selection.objects.len(), 2);
     assert_eq!(app.view().unwrap().artboard, 1, "pasteboard-only selection must not activate an empty board");
+
+    // Art on board 0 and art on the pasteboard past board 1, their combined center on board 1: a Shift-click
+    // adding the pasteboard art activates board 0, the only one holding selected art.
+    let (a, c1) = (boards[0].center(), boards[1].center());
+    let b = Point::new(2.0 * c1.x - a.x, 2.0 * c1.y - a.y);
+    let square = |c: Point| json!({"x": c.x - 5.0, "y": c.y - 5.0, "width": 10, "height": 10});
+    let on_board = app.session.execute("shape.rectangle", &square(a)).unwrap()["id"].clone();
+    app.session.execute("shape.rectangle", &square(b)).unwrap();
+    app.session.execute("select.set", &json!({"ids": [on_board]})).unwrap();
+    app.views[0].artboard = 1;
+    let shift = |kind| PointerEvent { mods: Mods { shift: true, ..Default::default() }, ..event(kind, b) };
+    dispatch(&mut app, &shift(PointerKind::Down), view);
+    dispatch(&mut app, &shift(PointerKind::Up), view);
+    assert_eq!(app.session.active().unwrap().selection.objects.len(), 2);
+    assert_eq!(app.view().unwrap().artboard, 0, "a mixed selection activates a board that holds selected art");
 
     // Second document has selected art on board 0 while board 1 is active.
     app.session.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();

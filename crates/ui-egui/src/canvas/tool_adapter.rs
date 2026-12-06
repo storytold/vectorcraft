@@ -885,16 +885,16 @@ fn released_with(app: &mut VectorcraftApp) {
     }
     let symbols = d.doc.symbol_boxes();
     let mut combined = None;
-    let mut any_on_board = false;
+    let mut boards = vec![];
     for id in &d.selection.objects {
         let Some(b) = d.doc.node(*id).and_then(|n| n.geometric_bounds_with(&symbols)) else { continue };
         combined = vectorcraft_geom::union_opt(combined, Some(b));
-        any_on_board |= d.doc.artboard_for_bounds(b).is_some();
+        boards.extend(d.doc.artboard_for_bounds(b));
     }
-    if !any_on_board {
-        return;
-    }
-    let Some(board) = combined.and_then(|b| d.doc.artboard_at(b.center())) else { return };
+    // Only an artboard that holds selected art: the one at the selection's center, else the first selected
+    // object's.
+    let Some(&first) = boards.first() else { return };
+    let board = combined.and_then(|b| d.doc.artboard_at(b.center())).filter(|b| boards.contains(b)).unwrap_or(first);
     if let Some(v) = app.view_mut() {
         v.artboard = board;
     }
