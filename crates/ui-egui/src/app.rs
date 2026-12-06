@@ -273,6 +273,7 @@ impl VectorcraftApp {
             three_d_dialog: None,
             three_d: Default::default(),
             export_dialogs: Default::default(),
+            cut_dialog: None,
             package_document: None,
             web_export: Default::default(),
             flattener_preview: Default::default(),
