@@ -8780,6 +8780,7 @@ name = "vectorcraft-doc"
 version = "0.25.1"
 dependencies = [
  "chrono",
+ "craft-i18n",
  "craft-image-codecs",
  "craft-stream-codecs",
  "flate2",

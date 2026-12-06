@@ -92,6 +92,21 @@ fn settings_report_change_in_one_step_and_reject_junk() {
 }
 
 #[test]
+fn a_resolution_given_as_text_reads_digits_of_other_scripts() {
+    let mut s = session();
+    let r = s.execute(C, &json!({"resolution": "३०० ppi"})).unwrap();
+    assert_eq!(r["resolution"].as_f64(), Some(300.0));
+    assert_eq!(s.doc().unwrap().doc.raster_effects_ppi, 300.0);
+    // One digit set per number, exponent included, and the same 1 to 2400 ppi range as ASCII digits.
+    for bad in ["1५0", "५०००", "१e2", "1e२", "१e+2"] {
+        assert!(s.execute(C, &json!({"resolution": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), 1);
+    let r = s.execute(C, &json!({"resolution": "१e२"})).unwrap();
+    assert_eq!(r["resolution"].as_f64(), Some(100.0));
+}
+
+#[test]
 fn a_white_background_makes_effect_images_opaque() {
     let mut s = session();
     shadowed(&mut s);
