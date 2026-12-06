@@ -167,3 +167,49 @@ fn a_path_inside_a_hidden_group_is_not_cut() {
     assert!(point(&out["paths"][0][0]).1.abs() < 1e-3, "{out}");
     assert!(s.execute("cut.preview", &json!({"ids": [hidden]})).is_err());
 }
+
+#[test]
+fn a_machine_sets_the_language_and_media_and_checks_the_tool() {
+    let mut s = session();
+    let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
+    let listed = s.execute("cut.machines", &json!({})).unwrap();
+    let cameo = listed["machines"].as_array().unwrap().iter().find(|m| m["id"] == "silhouette-cameo-4").unwrap().clone();
+    assert_eq!(cameo["verified"], false);
+    let out = s.execute("cut.preview", &json!({"ids": [l], "machine": "silhouette-cameo-4"})).unwrap();
+    // The machine's first language and its media size, from the list.
+    assert_eq!(out["language"], cameo["languages"][0]);
+    assert_eq!(out["mediaWidth"], cameo["mediaWidth"]);
+    assert_eq!(out["mediaLength"], cameo["mediaLength"]);
+    // The media paths are the document paths in media millimeters.
+    assert_eq!(out["mediaPaths"][0], json!([[0.0, 0.0], [25.4, 0.0]]));
+    // A machine id, a tool it does not hold and a speed past its range are refused.
+    for bad in [
+        json!({"machine": "plotter"}),
+        json!({"machine": "silhouette-cameo", "tool": "punch"}),
+        json!({"machine": "silhouette-cameo-4", "toolSpeed": 31}),
+    ] {
+        let mut p = bad.clone();
+        p["ids"] = json!([l]);
+        assert!(s.execute("cut.preview", &p).is_err(), "{p}");
+    }
+}
+
+#[test]
+fn dry_run_gives_the_program_cut_export_writes_as_text_and_writes_nothing() {
+    let mut s = session();
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0), (82.0, 82.0)]);
+    let undo = s.doc().unwrap().history.undo.len();
+    let params = json!({"ids": [l], "machine": "silhouette-cameo-4", "toolForce": 10, "toolSpeed": 5});
+    let dry = s.execute("cut.dryRun", &params).unwrap();
+    let out = s.execute("cut.export", &params).unwrap();
+    let bytes = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+    // Each line is one command of the file, which ends every command with ETX.
+    let commands: Vec<String> = bytes.split(|&b| b == 0x03).filter(|c| !c.is_empty()).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+    let transcript: Vec<String> = dry["transcript"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(transcript, commands);
+    assert_eq!(dry["lines"], transcript.len());
+    assert_eq!(dry["bytes"], out["bytes"]);
+    assert!(transcript.contains(&"FX10,1".to_string()), "{transcript:?}");
+    assert_eq!(dry["language"], "silhouetteCameo4");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
