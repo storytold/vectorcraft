@@ -8904,7 +8904,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "vectorcraft-doc",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom",
 ]
 
 [[package]]
