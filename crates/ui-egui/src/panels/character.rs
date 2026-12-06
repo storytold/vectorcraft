@@ -1428,11 +1428,66 @@ fn unapplied_typing(app: &VectorcraftApp, st: &DocState) -> bool {
 }
 
 /// The document's uid, revert, history restore and rollback counts, the Type tool's offsets during
-/// unapplied typing in threaded text or when its preview cannot be read, the text hash, and the
-/// paragraphs a change goes to ([`paragraph_target`]). The hash covers the story's text from its
-/// start through the last targeted paragraph, read across frame breaks, or all of the story's text
-/// when the change goes to the whole story. It is 0 when no frame is edited.
-pub(crate) type ParagraphTarget = (u64, u64, u64, u64, Option<(usize, usize)>, u64, FormatTarget);
+/// unapplied typing in threaded text or when its preview cannot be read, the text hash, the count
+/// of story edits ([`story_edits`]), and the paragraphs a change goes to ([`paragraph_target`]).
+/// The hash covers the story's text from its start through the last targeted paragraph, read
+/// across frame breaks, or all of the story's text when the change goes to the whole story. The
+/// hash and the count are 0 when no frame is edited.
+pub(crate) type ParagraphTarget = (u64, u64, u64, u64, Option<(usize, usize)>, u64, u64, FormatTarget);
+
+/// The story text that [`paragraph_target`] last read, for the document uid and first frame in
+/// `key`, with the story byte its targeted paragraphs end at and its count of edits. `doc` is the
+/// document it was read from when no typing preview was read, and the held `Weak` keeps that
+/// allocation from being reused.
+struct StoryEdits {
+    key: (u64, NodeId),
+    doc: Option<Weak<vectorcraft_doc::Document>>,
+    text: Vec<u8>,
+    through: usize,
+    edits: u64,
+}
+
+thread_local! {
+    static STORY_EDITS: RefCell<Option<StoryEdits>> = const { RefCell::new(None) };
+}
+
+/// How many edits to the story's text before byte `through` (`usize::MAX` for all of it) this
+/// thread has seen for the story `key`, with `parts` giving its text now. An edit counts when the
+/// text differs from the last read and the changed bytes can start before the last read's
+/// `through`. The changed bytes are placed as early as the common end of the two texts allows, so
+/// deleting or inserting text that repeats the text next to it counts, also where the edit was
+/// after `through`. The count starts at 0 for another story or document. With `doc` set (no
+/// typing preview is read) and the same as the last read's, the text is not read again.
+fn story_edits<'a>(key: (u64, NodeId), doc: Option<&Arc<vectorcraft_doc::Document>>, parts: impl FnOnce() -> Vec<&'a [u8]>, through: usize) -> u64 {
+    STORY_EDITS.with_borrow_mut(|kept| {
+        if let Some(k) = kept.as_mut().filter(|k| k.key == key)
+            && let (Some(was), Some(doc)) = (&k.doc, doc)
+            && std::ptr::eq(was.as_ptr(), Arc::as_ptr(doc))
+        {
+            k.through = through;
+            return k.edits;
+        }
+        let parts = parts();
+        let len: usize = parts.iter().map(|part| part.len()).sum();
+        let edits = match kept.as_mut() {
+            Some(k) if k.key == key => {
+                let same = k.text.len() == len && parts.iter().flat_map(|part| part.iter()).eq(k.text.iter());
+                if same {
+                    k.through = through;
+                    k.doc = doc.map(Arc::downgrade);
+                    return k.edits;
+                }
+                let new = parts.iter().flat_map(|part| part.iter());
+                let suffix = k.text.iter().rev().zip(new.rev()).take_while(|(x, y)| x == y).count();
+                let removed = k.text.len().saturating_sub(len);
+                k.edits + u64::from(k.text.len().saturating_sub(suffix).saturating_sub(removed) < k.through)
+            }
+            _ => 0,
+        };
+        *kept = Some(StoryEdits { key, doc: doc.map(Arc::downgrade), text: parts.concat(), through, edits });
+        edits
+    })
+}
 
 /// What the Paragraph panel's number fields edit, as their edit target: the document, counts of
 /// File › Revert, Undo or Redo and other rollbacks (`DocState::rollbacks`) that replace its
@@ -1449,6 +1504,10 @@ pub(crate) type ParagraphTarget = (u64, u64, u64, u64, Option<(usize, usize)>, u
 /// changes the target and moving unchanged text between the story's frames does not. Text after
 /// the last targeted paragraph does not change the hash otherwise. It is 0 when no frame is
 /// edited. It stays the same when unthreaded typing is applied.
+/// The count of edits to the story's text before the end of the targeted paragraphs
+/// ([`story_edits`]) is part of the target too, so deleting or inserting text before them changes
+/// it even when the hashed text reads the same afterward. The targeted paragraphs are named by the
+/// story's first frame, so reflow that moves them to another frame keeps the target.
 /// During unapplied typing in a frame of threaded text, whose text can reflow to other frames when
 /// the typing is applied, the Type tool's offsets are part of the target as well. When the preview
 /// cannot be read, the stored text is read, and the offsets are also part of the target.
@@ -1460,6 +1519,7 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
     let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
     let mut unread = None;
     let mut text_hash = 0;
+    let mut story_edit_count = 0;
     // The change goes to the whole story ([`format_target`]).
     let whole_story = text_story(app).is_some();
     let editing = text_editing(app).and_then(|(id, a, b)| {
@@ -1495,10 +1555,15 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
         // The story's text from its start through the last targeted paragraph's terminating `\n`,
         // or all of it when the change goes to the whole story. Later frames are read only as far
         // as needed.
-        let later = story.iter().skip_while(|&&frame| frame != id).skip(1).flat_map(frame_parts);
+        let later = || story.iter().skip_while(|&&frame| frame != id).skip(1).flat_map(frame_parts);
+        let all = || head.iter().copied().chain(later()).collect::<Vec<&[u8]>>();
         let mut hasher = DefaultHasher::new();
         let mut paragraph = 0;
-        for part in head.into_iter().chain(later) {
+        // The story byte just after the last targeted paragraph's terminating `\n`, if it has one
+        // and the change does not go to the whole story.
+        let mut through = None;
+        let mut at = 0;
+        for part in head.iter().copied().chain(later()) {
             let mut end = part.len();
             if !whole_story {
                 for (i, &byte) in part.iter().enumerate() {
@@ -1506,21 +1571,29 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
                         paragraph += 1;
                         if paragraph > last {
                             end = i + 1;
+                            through = Some(at + end);
                             break;
                         }
                     }
                 }
             }
             hasher.write(&part[..end]);
-            if !whole_story && paragraph > last {
+            at += end;
+            if through.is_some() {
                 break;
             }
         }
         text_hash = hasher.finish();
-        Some((id, first, last))
+        // Paragraphs are keyed by the story rather than the frame, so reflow that moves them to
+        // another frame of the story keeps the target.
+        let first_frame = story.first().copied().unwrap_or(id);
+        // Without a typing preview, the story's text changes only with the document.
+        let doc = (!typing).then_some(&st.doc);
+        story_edit_count = story_edits((st.uid, first_frame), doc, all, through.unwrap_or(usize::MAX));
+        Some((first_frame, first, last))
     });
     let target = format_target(app, editing);
-    Some((st.uid, st.reverts, st.history_restores, st.rollbacks, unread, text_hash, target))
+    Some((st.uid, st.reverts, st.history_restores, st.rollbacks, unread, text_hash, story_edit_count, target))
 }
 
 /// The Font Size field of the bars, named `name`: typed, stepped, scrubbed or picked from the
