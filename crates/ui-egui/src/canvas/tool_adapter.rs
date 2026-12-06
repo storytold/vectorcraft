@@ -859,12 +859,34 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
     if ev.kind == PointerKind::Down && !app.session.press_lends_tool(ev, view) {
         crate::shortcuts::note_tool_use(app);
     }
+    let before = (ev.kind == PointerKind::Down).then(|| app.session.active().map(|d| d.selection.objects.clone())).flatten();
     let r = app.session.pointer(ev, view);
     sync_artboard(app);
-    if ev.kind == PointerKind::Down {
-        pressed_with(app, app.session.active_index(), ev.pos, app.session.tool_id());
+    match ev.kind {
+        PointerKind::Down => {
+            pressed_with(app, app.session.active_index(), ev.pos, app.session.tool_id());
+            app.canvas.press_selection = before.filter(|_| vectorcraft_tools::catalog::is_selection_tool(app.session.tool_id()));
+        }
+        PointerKind::Up => released_with(app),
+        _ => {}
     }
     apply_requests(app, r);
+}
+
+/// The release of a selection tool's gesture that changed the selection, a marquee from off the artboards included,
+/// makes the artboard the selected art lies on the active one, as a press on the art does: Copy then measures Paste
+/// in Place from the art's artboard, not the one active before (#10842). A selection cleared or off every artboard
+/// leaves the active artboard.
+fn released_with(app: &mut VectorcraftApp) {
+    let Some(before) = app.canvas.press_selection.take() else { return };
+    let Some(d) = app.session.active() else { return };
+    if d.selection.objects.is_empty() || d.selection.objects == before {
+        return;
+    }
+    let Some(board) = d.doc.bounds_of(&d.selection.objects, false).and_then(|b| d.doc.artboard_at(b.center())) else { return };
+    if let Some(v) = app.view_mut() {
+        v.artboard = board;
+    }
 }
 
 /// A press at `pos` in document `index` with tool `tool` (a selection tool) inside an artboard makes it that

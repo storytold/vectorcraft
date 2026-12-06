@@ -170,6 +170,7 @@ impl VectorcraftApp {
                 carry_target: None,
                 last_drag: None,
                 escaped_press: false,
+                press_selection: None,
                 pressed_at: None,
                 keys_at: None,
                 host_caps_lock: None,
