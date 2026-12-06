@@ -60,9 +60,21 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let chips = chips(app);
     // Each chip is keyed by its document and the paint it sends, so a swatch that moves in the list between a press
-    // and its release keeps its control, and a release in another document reaches none of this one's chips.
+    // and its release keeps its control, and a release in another document reaches none of this one's chips. Chips
+    // that send the same paint (two swatches with one name, which an opened file can hold) are numbered in list order,
+    // so each keeps a control of its own.
     let uid = app.session.active().map_or(0, |st| st.uid);
-    let keys: Vec<String> = chips.iter().map(|c| format!("{uid}:{}", c.params)).collect();
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    let keys: Vec<String> = chips
+        .iter()
+        .map(|c| {
+            let paint = c.params.to_string();
+            let n = seen.entry(paint.clone()).or_default();
+            let key = format!("{uid}:{paint}:{n}");
+            *n += 1;
+            key
+        })
+        .collect();
     let mut picked = None;
     // A secondary-button release in this frame: the chips' context requests then come from the pointer, which the
     // press tracking below handles, rather than from Shift+F10, the Menu key or a screen reader.
@@ -412,6 +424,16 @@ mod tests {
         let panel = Panel::new(app(), show);
         assert!(panel.shows("Strip Red"), "a color swatch has a chip");
         assert!(!panel.shows("Strip Ramp"), "a gradient swatch has none");
+    }
+
+    #[test]
+    fn two_swatches_with_one_name_keep_a_chip_each() {
+        let mut app = app();
+        let st = app.session.doc_mut().expect("a document");
+        let green = std::sync::Arc::make_mut(&mut st.doc).swatch_mut("Strip Green").expect("the green swatch");
+        green.name = "Strip Red".to_owned();
+        let panel = Panel::new(app, show);
+        assert_eq!(panel.count_named("Strip Red"), 2, "each of the two swatches named Strip Red has a control of its own");
     }
 
     #[test]

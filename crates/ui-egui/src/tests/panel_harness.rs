@@ -406,6 +406,11 @@ impl Panel {
         self.fixture.advance(seconds);
     }
 
+    /// How many nodes the latest frame shows named `name`.
+    pub(crate) fn count_named(&self, name: &str) -> usize {
+        self.names().iter().filter(|n| *n == name).count()
+    }
+
     /// Whether the latest frame shows a control named `name`.
     pub(crate) fn shows(&self, name: &str) -> bool {
         self.fixture.by_label(name).is_some()
