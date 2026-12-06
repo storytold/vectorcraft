@@ -46,9 +46,10 @@ impl ScreenSize {
     /// `2x` (or `2`), `100w`, `100h` or `72ppi`, in any case; positive numbers only.
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim().to_ascii_lowercase();
-        // Digits and `.` only: `str::parse` would also take `+2`, `1e2`, `inf` and `nan`.
+        // Digits and `.` only: `str::parse` would also take `+2`, `1e2`, `inf` and `nan`. Digits of
+        // other scripts read as ASCII digits do (`"२x"` is `2x`), as number fields read them.
         let num = |t: &str| {
-            let t = t.trim();
+            let t = vectorcraft_doc::ascii_digits(t.trim())?;
             if !t.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
                 return None;
             }
@@ -196,7 +197,7 @@ pub(super) fn name_without_device(name: &str) -> String {
 pub(crate) const ROW_KEYS: [&str; 7] = ["format", "scale", "ppi", "width", "height", "suffix", "folder"];
 
 /// The writable formats a format row can't name.
-pub(crate) const UNWRITTEN_FORMATS: [&str; 8] = ["template", "txt", "dxf", "emf", "wmf", "hpgl", "cmx", "dwg"];
+pub(crate) const UNWRITTEN_FORMATS: [&str; 9] = ["template", "txt", "dxf", "emf", "wmf", "hpgl", "cmx", "dwg", "pict"];
 
 /// One format row: what to write, at which size, with which suffix, into which sub-folder.
 struct Row {

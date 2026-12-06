@@ -63,6 +63,7 @@ pub(crate) fn silent(s: &mut Session, f: impl FnOnce(&mut PerspectiveGrid)) -> R
     store_grid(Arc::make_mut(&mut st.doc), &g);
     if let Some(it) = &mut st.interaction {
         store_grid(Arc::make_mut(&mut it.doc), &g);
+        it.revision = st.revision + 1;
     }
     st.revision += 1;
     Ok(g)
@@ -745,6 +746,7 @@ pub(crate) fn finish_edit_text(st: &mut crate::DocState, id: NodeId) {
     }
     if let Some(it) = &mut st.interaction {
         clear(&mut it.doc);
+        it.revision = st.revision + 1;
     }
     st.revision += 1;
 }
