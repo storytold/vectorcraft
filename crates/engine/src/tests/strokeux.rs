@@ -157,3 +157,20 @@ fn stroke_weight_up_with_nothing_selected_sets_up_new_art() {
     assert_eq!(crate::cmd::find_command("stroke.weightUp").unwrap().shortcut, Some("Cmd+Alt+."));
     assert_eq!(crate::cmd::find_command("stroke.weightDown").unwrap().shortcut, Some("Cmd+Alt+,"));
 }
+
+/// A weight that Align to Pixel Grid rounds is answered with a warning, so the Stroke panel can say why a typed
+/// 0.1 mm shows 1 pt; a weight it keeps, or an object off the grid, gets none (#10784).
+#[test]
+fn stroke_set_warns_when_the_pixel_grid_rounds_the_weight() {
+    let thin = 0.1 * 72.0 / 25.4;
+    for (align, weight, warns) in [(true, thin, true), (true, 2.0, false), (false, thin, false)] {
+        let mut s = session();
+        run(&mut s, "document.setup", json!({"alignNewObjectsToPixelGrid": align}));
+        let r = rect(&mut s, 10.0);
+        select(&mut s, &[r]);
+        let answer = run(&mut s, "stroke.set", json!({"weight": weight}));
+        let w = s.doc().unwrap().doc.node(r).unwrap().appearance.stroke_width();
+        assert_eq!(w != weight, warns, "align {align}, weight {weight}: drawn at {w}");
+        assert_eq!(answer.get("warning").is_some(), warns, "align {align}, weight {weight}: {answer}");
+    }
+}
