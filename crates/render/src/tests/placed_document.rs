@@ -955,7 +955,8 @@ fn a_bitmap_out_of_date_when_made_and_asked_for_meanwhile_is_made_again() {
     assert_eq!(made_generation, generation.wrapping_add(2), "the stale bitmap is made again before the job finishes");
     assert_eq!(scheduled, 0, "the pending request and the current bitmap queue no job");
     assert!(!pending, "both makes finish before the job stops being pending");
-    assert!(kept.iter().zip([0, 0, 255]).all(|(a, b)| a.abs_diff(b) <= 24), "the kept bitmap draws the installed triangle: {kept:?}");
+    let near = |a: u8, b: u8| a.abs_diff(b) <= 24;
+    assert!(near(kept[0], 0) && near(kept[1], 0) && near(kept[2], 255), "the kept bitmap draws the installed triangle: {kept:?}");
 }
 
 #[test]
