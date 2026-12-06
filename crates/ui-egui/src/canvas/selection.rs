@@ -682,6 +682,29 @@ struct MeshKey {
     pixels_per_point: f32,
     options: egui::epaint::TessellationOptions,
     look: MarkLook,
+    /// [`Joins`] of the paint, or none under a fade.
+    joins: Option<Joins>,
+}
+
+/// When a mark's fill and its edge are one shape, as `BezierOverlay`'s kept mesh joins them: the edge is opaque and
+/// wider than `thin_line`, the widest stroke egui tessellates as a translucent ridge (0.9 of the feathering, in points).
+/// Under a fade (a painter opacity below 1) the overlay keeps them two shapes, so the fill shows through the edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Joins {
+    thin_line: f32,
+}
+
+impl Joins {
+    /// The joins of a painter at `opacity` with `options` at `pixels_per_point`.
+    fn of(opacity: f32, options: &egui::epaint::TessellationOptions, pixels_per_point: f32) -> Option<Self> {
+        let thin_line = if options.feathering { 0.9 * (options.feathering_size_in_pixels * (1.0 / pixels_per_point)) } else { 0.0 };
+        (opacity >= 1.0).then_some(Self { thin_line })
+    }
+
+    /// Whether a fill and then `edge` around the same square or circle are one shape.
+    fn join(joins: Option<Self>, edge: Stroke) -> bool {
+        joins.is_some_and(|joins| edge.color.is_opaque() && edge.width > joins.thin_line)
+    }
 }
 
 /// The anchor marks tessellated as one mesh, and what they were tessellated from.
@@ -865,19 +888,21 @@ impl Component for AnchorMarks<'_> {
             reach: style.reach,
         };
         let painter = ui.content_painter(cx);
+        let (pixels_per_point, options) = (painter.pixels_per_point(), painter.painter.ctx().tessellation_options(|options| *options));
         let key = MeshKey {
             marks: self.key,
             view: space.view,
             rect: cx.rect,
             clip: painter.painter.clip_rect(),
-            pixels_per_point: painter.pixels_per_point(),
-            options: painter.painter.ctx().tessellation_options(|options| *options),
+            pixels_per_point,
+            options,
             look,
+            joins: Joins::of(painter.painter.opacity(), &options, pixels_per_point),
         };
         let shapes = || {
             let mut shapes = Vec::new();
             for set in mark_sets(self.anchors) {
-                mark_shapes(&mut shapes, &set, &space.view, cx.rect, &look);
+                mark_shapes(&mut shapes, &set, &space.view, cx.rect, &look, key.joins);
             }
             shapes
         };
@@ -955,8 +980,9 @@ fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
 }
 
 /// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order: every outline, the
-/// selected segment, then the anchors and handles near `rect`, then the handles of the other paths' selected anchors.
-fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect: Rect, look: &MarkLook) {
+/// selected segment, then the anchors and handles near `rect`, then the handles of the other paths' selected anchors
+/// that reach near `rect`. An anchor's or a handle end's fill and edge are one shape under `joins`.
+fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect: Rect, look: &MarkLook, joins: Option<Joins>) {
     let options = set.options;
     let option_color = options.color.map(|[r, g, b]| Color32::from(Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0)));
     let path_color = |path: &EditPath| path.color.map(Color32::from);
@@ -1006,14 +1032,18 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             MarkFill::Path => color.unwrap_or(look.line),
         };
         let edge = Stroke::new(look.thin, color.unwrap_or(look.edge));
-        if circle {
-            let radius = side / 2.0;
-            out.push(Shape::Circle(egui::epaint::CircleShape { center: at, radius, fill, stroke: Stroke::NONE }));
-            out.push(Shape::Circle(egui::epaint::CircleShape { center: at, radius, fill: Color32::TRANSPARENT, stroke: edge }));
+        let shape = |fill: Color32, stroke: Stroke| {
+            if circle {
+                Shape::Circle(egui::epaint::CircleShape { center: at, radius: side / 2.0, fill, stroke })
+            } else {
+                Shape::Rect(egui::epaint::RectShape::new(Rect::from_center_size(at, egui::Vec2::splat(side)), 0.0, fill, stroke, StrokeKind::Inside))
+            }
+        };
+        if Joins::join(joins, edge) {
+            out.push(shape(fill, edge));
         } else {
-            let square = Rect::from_center_size(at, egui::Vec2::splat(side));
-            out.push(Shape::Rect(egui::epaint::RectShape::new(square, 0.0, fill, Stroke::NONE, StrokeKind::Inside)));
-            out.push(Shape::Rect(egui::epaint::RectShape::new(square, 0.0, Color32::TRANSPARENT, edge, StrokeKind::Inside)));
+            out.push(shape(fill, Stroke::NONE));
+            out.push(shape(Color32::TRANSPARENT, edge));
         }
     };
     // A direction handle: its line from the anchor, then its end.
@@ -1046,7 +1076,10 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     if circles || set.handles == HandlesShown::All {
         return;
     }
-    // The handles of anchors selected in paths other than the edited one.
+    // The handles of anchors selected in paths other than the edited one whose end is near `rect`, or whose line from
+    // the anchor may cross it. Near is the reach, or the half side and edge of the largest handle end and one point for
+    // its feathered edge when that is further.
+    let near = rect.expand(look.reach.max(look.anchor.max(look.large) / 2.0 + look.thin + 1.0));
     let edited = set.selection.path.map_or(0, |_| set.selection.anchors.len());
     for path in set.paths {
         if set.selection.path == Some(path.key) || !selected.listed.contains(&path.key) {
@@ -1055,7 +1088,10 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
         let own = PathSelection::new(Some(path.key), Vec::new(), None);
         let listed = |key: u64, knot: KnotRef| selected.others.contains(&(key, knot));
         for (_, knot, end) in handles_of(std::slice::from_ref(path), &own, listed, selected.others_len + edited, set.handles, view) {
-            handle(out, path, knot, end);
+            let reaches = near.contains(end) || path.knot(knot).is_some_and(|k| Rect::from_two_pos(view.to_screen(k.anchor), end).intersects(near));
+            if reaches {
+                handle(out, path, knot, end);
+            }
         }
     }
 }

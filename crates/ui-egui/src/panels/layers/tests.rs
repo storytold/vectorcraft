@@ -1578,13 +1578,14 @@ fn layers_and_swatches(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     crate::panels::swatches::show(app, ui);
 }
 
-/// The texture of the icon drawn inside `rect`.
-fn icon_texture(shapes: &[egui::Shape], rect: egui::Rect) -> egui::TextureId {
+/// The texture of the icon drawn inside `rect`, and the part of it the icon shows: icons share packed atlas pages.
+fn icon_texture(shapes: &[egui::Shape], rect: egui::Rect) -> (egui::TextureId, egui::Rect) {
     shapes
         .iter()
         .find_map(|shape| match shape {
             egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && rect.contains_rect(mesh.calc_bounds()) => {
-                Some(mesh.texture_id)
+                let uv: Vec<egui::Pos2> = mesh.vertices.iter().map(|v| v.uv).collect();
+                Some((mesh.texture_id, egui::Rect::from_points(&uv)))
             }
             _ => None,
         })

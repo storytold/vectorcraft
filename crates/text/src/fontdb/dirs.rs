@@ -91,11 +91,88 @@ pub(crate) fn uses_font_service() -> bool {
 
 /// The catalog of [`FontDb::global`]: the platform's font folders, the platform's font service
 /// ([`uses_font_service`]), the font store, VectorCraft's own folders ([`app_dirs`]) and the files
-/// [`set_platform_font_files`] lists.
-pub(super) fn system_catalog() -> Catalog {
-    let catalog = Catalog::new(FontEnv::from_process()).with_font_service(uses_font_service()).with_lister(Arc::new(platform_font_files));
+/// [`set_platform_font_files`] lists, with the registry's fonts its own change check leaves out.
+pub(super) fn system_catalog() -> (Catalog, Option<Arc<RegisteredFonts>>) {
+    system_catalog_with(uses_font_service(), platform_font_files)
+}
+
+/// [`system_catalog`], asking the platform's font service when `service` and reading the files
+/// `platform` lists. Without the service the catalog neither reads nor compares the fonts the
+/// Windows registry lists, so its lister adds them to the scan and the database compares them
+/// ([`RegisteredFonts`]).
+pub(super) fn system_catalog_with(service: bool, platform: fn() -> Vec<PathBuf>) -> (Catalog, Option<Arc<RegisteredFonts>>) {
+    let registered = (!service).then(|| Arc::new(RegisteredFonts::default()));
+    let seen = registered.clone();
+    let lister = move || {
+        let mut files = platform();
+        if let Some(seen) = &seen {
+            files.extend(seen.record());
+        }
+        files
+    };
+    let catalog = Catalog::new(FontEnv::from_process()).with_font_service(service).with_lister(Arc::new(lister));
     catalog.set_app_dirs(app_dirs());
-    catalog
+    (catalog, registered)
+}
+
+/// The font files the Windows registry lists by full path, as the last scan of a catalog whose
+/// font service is off read them. That catalog does not compare them, so without this a font
+/// registered from a folder no scan has read waits for a manual rescan. Remove it once the pinned
+/// font catalog has `Catalog::with_registry` (storytold/craft-libs#5676) and [`system_catalog_with`]
+/// turns that on.
+#[derive(Default)]
+pub(super) struct RegisteredFonts(super::Mutex<Option<Vec<PathBuf>>>);
+
+impl RegisteredFonts {
+    /// Note the registry's list for the scan that is starting, and return it for the scan to read.
+    fn record(&self) -> Vec<PathBuf> {
+        let now = registered_font_files();
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now.clone());
+        now
+    }
+
+    /// Whether the registry's list changed since the last scan noted it: `false` before one. The
+    /// registry is read before the lock is taken, so a scan's [`RegisteredFonts::record`] does not
+    /// wait for the read.
+    pub(super) fn changed(&self) -> bool {
+        let now = registered_font_files();
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|seen| *seen != now)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`registered_font_files`] gives on this thread in tests, in place of the registry.
+    pub(crate) static REGISTERED_IN_TESTS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The full paths the registry lists for the machine's and the current user's fonts, sorted and
+/// each once, as the font catalog reads them. Bare file names (files in the Windows font folder)
+/// are left out: the scan reads that folder. Empty elsewhere than on Windows.
+fn registered_font_files() -> Vec<PathBuf> {
+    #[cfg(test)]
+    if let Some(files) = REGISTERED_IN_TESTS.with_borrow(Clone::clone) {
+        return files;
+    }
+    #[cfg(windows)]
+    {
+        const MAX_REGISTERED: usize = 1 << 16;
+        const KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts";
+        use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+        let mut files: Vec<PathBuf> = [LOCAL_MACHINE, CURRENT_USER]
+            .into_iter()
+            .filter_map(|root| root.open(KEY).ok())
+            .flat_map(|key| key.values().map(|vs| vs.filter_map(|(_, v)| String::try_from(v).ok()).collect::<Vec<_>>()).unwrap_or_default())
+            .take(MAX_REGISTERED)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+    #[cfg(not(windows))]
+    Vec::new()
 }
 
 /// The folders VectorCraft adds to the platform's: its own Fonts folder ([`set_app_font_dir`]),
