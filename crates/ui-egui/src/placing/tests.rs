@@ -2152,6 +2152,59 @@ fn a_restored_selection_gives_new_art_its_appearance_with_basic_appearance_off()
     assert_eq!(app.session.paint, red, "new art takes the restored object's appearance again");
 }
 
+#[test]
+fn a_restore_after_a_defaults_only_paint_gives_new_art_the_restored_appearance() {
+    let mut app = app(false);
+    app.session.prefs.new_art_basic = false;
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("paint.setFill", json!({"ids": [mine.0], "color": "#ff0000"})).unwrap();
+    app.run("paint.setFill", json!({"ids": [other.0], "color": "#0000ff"})).unwrap();
+    app.run("select.set", json!({"ids": [mine.0, other.0]})).unwrap();
+    let back = swapped_out(&mut app, mine);
+    let red = app.session.paint.clone();
+    app.run("paint.setFill", json!({"color": "#00ff00", "defaultsOnly": true})).unwrap();
+    assert_ne!(app.session.paint, red, "the defaults-only paint changes the defaults");
+    let from = app.session.journal.len();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.paint, red, "new art takes the restored selection's appearance");
+    // Replayed after the same defaults-only paint, the journal leaves the same defaults.
+    let steps: Vec<(String, serde_json::Value)> = app.session.journal.since(from).to_vec();
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#00ff00", "defaultsOnly": true})).unwrap();
+    for (id, p) in steps {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.paint, red, "the replay gives new art the same appearance");
+}
+
+#[test]
+fn a_restored_symbol_part_leaves_the_paints_as_its_replay_does() {
+    let mut app = app(false);
+    let rect = |app: &mut VectorcraftApp, x: i32, color: &str| {
+        let id = app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
+        id
+    };
+    let (left, right) = (rect(&mut app, 10, "#ff0000"), rect(&mut app, 40, "#00ff00"));
+    let other = NodeId(rect(&mut app, 120, "#0000ff"));
+    let instance = app.run("symbol.new", json!({"type": "dynamic", "ids": [left, right]})).unwrap()["id"].as_u64().unwrap();
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    let back = swapped_out(&mut app, other);
+    let blue = app.session.paint.clone();
+    let from = app.session.journal.len();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.symbol_part.as_ref().map(|p| p.path.clone()), Some(vec![0]));
+    // `symbol.instance.selectPart` keeps the paints for new art, and so does the restore.
+    assert_eq!(app.session.paint, blue, "the restored part keeps the paints for new art");
+    let steps: Vec<(String, serde_json::Value)> = app.session.journal.since(from).to_vec();
+    assert!(steps.iter().any(|(id, _)| id == "symbol.instance.selectPart"), "{steps:?}");
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    for (id, p) in steps {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.paint, blue, "the replay leaves the same paints");
+}
+
 /// The objects selected before the swap, with two rectangles drawn: the user's and the swapped one.
 fn two_rectangles(app: &mut VectorcraftApp) -> (NodeId, NodeId) {
     let mut rect = |x| NodeId(app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());

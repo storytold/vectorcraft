@@ -269,7 +269,8 @@ impl Session {
     /// artboard that is not new art are left out. In the active document, outside a command and an
     /// interaction, the journal records the selection that comes back, with the current layer kept,
     /// in the open undo groups too, and the paints for new art load from it as `select.set` loads
-    /// them, so a recorded action replays as it ran.
+    /// them (with New Art Has Basic Appearance on, a symbol part does not load its paints, as
+    /// `symbol.instance.selectPart` does not), so a recorded action replays as it ran.
     pub fn restore_selection(&mut self, uid: u64, selection: Selection) -> Result<()> {
         let active = self.active().is_some_and(|st| st.uid == uid && st.interaction.is_none()) && self.depth == 0;
         let st = self.document_mut(uid).ok_or(EngineError::NoDocument)?;
@@ -285,14 +286,20 @@ impl Session {
             return Ok(());
         }
         let steps = selection_steps(&st.selection, &made, &st.doc, layer, &st.highlighted_rows());
+        // A symbol part comes back through `symbol.instance.selectPart`, which loads no paints.
+        let part = st.selection.symbol_part.is_some();
         let (from, grouped) = (self.journal.len(), self.undo_group_docs());
         for step in steps {
             self.journal.push(step);
         }
         self.journal_in_undo_groups(Some(uid), &grouped, from);
-        // As `Session::execute` does after a selection command.
+        // As `Session::execute` does after a selection command, which starts without the marker
+        // of a defaults-only paint that ran before it.
+        self.defaults_only_ran = None;
         self.inherit_new_art();
-        self.load_selection_paints();
+        if !part {
+            self.load_selection_paints();
+        }
         Ok(())
     }
 
