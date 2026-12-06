@@ -655,6 +655,7 @@ impl Renderer {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&m.1));
             (m.1, m.2)
         });
+        let stills = crate::pattern::stills_in_draft();
         let art = match measured {
             Some((art, was)) => {
                 let now = match &found {
@@ -665,7 +666,9 @@ impl Renderer {
             }
             None => self.make_fx_art(symbols, a),
         };
-        if cache {
+        // Art made around a pattern tile kept at stored quality, or grey, in a draft (Vector
+        // Halftone's dots) is not what later drafts make: it is not kept.
+        if cache && crate::pattern::stills_in_draft() == stills {
             let bytes = crate::lru::node_bytes(&art);
             self.fx_arts.insert(key, (a.clone(), art.clone(), found), bytes, self.stamp);
         }
@@ -693,14 +696,16 @@ impl Renderer {
         {
             return art.clone();
         }
+        let stills = crate::pattern::stills_in_draft();
         let art = self.make_fx_art(symbols, a);
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&old.1));
         }
         let bytes = crate::lru::node_bytes(&art);
-        // Within a budget: past it, what is measured is made again to draw it.
-        if self.measured_bytes + bytes <= self.measured_budget {
+        // Within a budget: past it, what is measured is made again to draw it. Art made around a
+        // pattern tile kept at stored quality in a draft is made again too ([`Self::fx_art`]).
+        if self.measured_bytes + bytes <= self.measured_budget && crate::pattern::stills_in_draft() == stills {
             self.measured_bytes += bytes;
             self.measured.insert(key, (a.clone(), art.clone(), now));
         }

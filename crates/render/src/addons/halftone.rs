@@ -80,7 +80,13 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     }
     // Sampling draws other objects that may have the effect: not under the lock.
     drop(cache);
+    let stills = crate::pattern::stills_in_draft();
     let art = make(doc, n, &ht, draft);
+    // Dots sampled around a pattern tile kept at stored quality, or grey, are not what later
+    // drafts sample: they are not kept.
+    if crate::pattern::stills_in_draft() != stills {
+        return art;
+    }
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     cache.insert(0, (n.clone(), found, draft, art.clone()));
     cache.truncate(KEPT);

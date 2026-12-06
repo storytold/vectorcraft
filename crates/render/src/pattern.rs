@@ -175,7 +175,7 @@ fn same_art(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
 /// name a pattern), shows a symbol, a brush, placed document art or inline graphics, has an opacity
 /// mask whose art can change, or is filled or stroked (characters included) with a pattern that
 /// can change, or one nested deeper than tiles are drawn.
-fn draft_can_change(doc: &Document, art: &[Arc<Node>]) -> bool {
+pub(crate) fn draft_can_change(doc: &Document, art: &[Arc<Node>]) -> bool {
     draft_can_change_in(doc, art, 0, &mut std::collections::HashMap::new())
 }
 

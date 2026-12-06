@@ -409,6 +409,7 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     };
     let read = full.and_then(|bytes| vectorcraft_doc::placed_document::read(object, &bytes));
     let Some(e) = read else { return crate::paint::decode_pixmap_fit(&preview?, w, h) };
+    draft_sensitive(&object.key, &e);
     let f = e.frame;
     let (sx, sy) = (w as f64 / f.width(), h as f64 / f.height());
     let view = Affine::scale_non_uniform(sx, sy) * Affine::translate((-f.x0, -f.y0));
@@ -555,6 +556,34 @@ pub(crate) fn progressive_bitmaps(f: &Frame) -> bool {
     f.opts.progressive_placed && f.ink == Ink::Display && !f.opts.outline && f.opts.proof.is_none() && !f.opts.overprint_preview
 }
 
+/// Whether frame `f` is a draft ([`crate::RenderOptions::three_d_draft`]) that can draw placed
+/// document `p` differently from its bitmaps, which are made at the 3D effects' own quality: `p`
+/// is then drawn exactly.
+fn draft_changes(f: &Frame, p: &PlacedDocument) -> bool {
+    if !f.opts.three_d_draft {
+        return false;
+    }
+    if let Some(&known) = lock(&DRAFT_SENSITIVE).get(&p.key) {
+        return known;
+    }
+    f.doc.images.get(&p.key).and_then(|blob| read_placed(p, blob)).is_some_and(|e| draft_sensitive(&p.key, &e))
+}
+
+/// Whether drafts can change placed documents' art, by key: found once, when a bitmap or a draft
+/// first reads a file, so that later drafts do not walk or read it again.
+static DRAFT_SENSITIVE: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
+
+/// Whether a draft can change the art `e` read for the file under `key`, kept for [`draft_changes`].
+fn draft_sensitive(key: &str, e: &vectorcraft_doc::placed_document::ReadDocument) -> bool {
+    let can = crate::pattern::draft_can_change(&e.doc, std::slice::from_ref(&e.art));
+    let mut known = lock(&DRAFT_SENSITIVE);
+    if known.len() >= 1024 {
+        known.clear();
+    }
+    known.insert(key.to_string(), can);
+    can
+}
+
 impl Renderer {
     /// Draw placed document `p` in frame `f`: from a cached bitmap on screen, else exactly; in
     /// Outline mode without Document Setup → Show Images in Outline Mode, its box crossed from
@@ -563,7 +592,7 @@ impl Renderer {
         if self.crosses_placed(f) {
             return self.draw_crossed_placed(ctx, f, p);
         }
-        if progressive_bitmaps(f) && depth() == 0 && self.draw_placed_bitmap(ctx, f, p) {
+        if progressive_bitmaps(f) && depth() == 0 && !draft_changes(f, p) && self.draw_placed_bitmap(ctx, f, p) {
             return;
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };

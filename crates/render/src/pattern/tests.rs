@@ -487,6 +487,53 @@ fn draft_transform_copies_share_fallback_pixels_without_caching_them_for_later_f
     }
 }
 
+/// A transform copy that reuses a Rasterize grid holding draft fallback pixels counts that grid's
+/// fallback again, as the copy that made it did.
+#[test]
+fn a_reused_rasterize_grid_counts_its_draft_fallback() {
+    let effects = |copies: u32| {
+        vec![
+            vectorcraft_doc::Effect {
+                id: "rasterize".into(),
+                params: serde_json::json!({"useDocumentResolution": false, "resolution": 72}),
+                visible: true,
+            },
+            vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20, "copies": copies}), visible: true },
+        ]
+    };
+    loop {
+        let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+        let alone = filtered_nested_too_deep_frames(effects(0), &super::stills_in_draft);
+        let copied = filtered_nested_too_deep_frames(effects(1), &super::stills_in_draft);
+        if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+            assert!(alone[0].0 > 0, "the first draft shows a kept tile");
+            assert!(copied[0].0 > alone[0].0, "the copy that reuses the grid counts its fallback too");
+            break;
+        }
+    }
+}
+
+/// Vector Halftone art sampled from a draft that shows the kept tile of a pattern nested too deep
+/// is not kept: the next draft samples the object again around the draft tiles.
+#[test]
+fn a_draft_keeps_no_halftone_art_sampled_around_the_kept_tile_of_a_pattern_nested_too_deep() {
+    let sampled = || crate::addons::halftone::SAMPLED.with(std::cell::Cell::get) as u64;
+    loop {
+        let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+        let effects = vec![vectorcraft_doc::Effect {
+            id: vectorcraft_effects::addons::halftone::HALFTONE.into(),
+            params: serde_json::json!({"frequency": 18}),
+            visible: true,
+        }];
+        let counts = filtered_nested_too_deep_frames(effects, &sampled);
+        if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+            assert_eq!(counts[1].0, 1, "the next draft samples the object again");
+            assert_eq!(counts[2], (0, 0), "the draft after that draws what it kept");
+            break;
+        }
+    }
+}
+
 /// Count content draws and pattern tiles for each of three drafts of an object with `effects`.
 fn filtered_nested_too_deep_frames(effects: Vec<vectorcraft_doc::Effect>, count: &dyn Fn() -> u64) -> [(u64, u64); 3] {
     let mut d = Document::new(200.0, 200.0);
