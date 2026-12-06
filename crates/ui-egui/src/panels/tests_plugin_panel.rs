@@ -11,7 +11,7 @@ use super::*;
 use crate::tests::panel_harness::Panel;
 
 /// The commands the test panels' `commandAllowlist` names.
-const ALLOWLIST: &str = r#"["shape.rectangle","select.all"]"#;
+const ALLOWLIST: &str = r#"["shape.rectangle","select.all","select.allOnArtboard"]"#;
 
 /// Installs panel `src` (WAT), granting what test panels ask for.
 fn put(app: &mut VectorcraftApp, src: String) {
@@ -403,6 +403,20 @@ fn the_events_of_one_pass_are_all_sent_in_order() {
     let before = app.run_count;
     plugin_panel::send_all(&mut app, NUMBER, events);
     assert_eq!(app.run_count - before, 1, "the failed change stops the click");
+}
+
+/// A panel's commands that act on the active artboard act on the view's, as they do from a menu.
+#[test]
+fn a_panel_answer_acts_on_the_active_artboard() {
+    let mut app = app_with_rect();
+    app.run("artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 350, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
+    crate::panels::artboards::select(&mut app, 1);
+    let panel = "test.ui.artboard";
+    install(&mut app, panel, &json!({"panel": {}, "commands": [{"command": "select.allOnArtboard"}]}));
+    plugin_panel::send_all(&mut app, panel, vec![json!({"type": "click", "target": "go"})]);
+    let selected: Vec<u64> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+    assert_eq!(selected, [id.as_u64().unwrap()], "the art on the second artboard, not the first");
 }
 
 const SELECTION: &str = "test.ui.selection";

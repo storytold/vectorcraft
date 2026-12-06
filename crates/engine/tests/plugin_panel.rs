@@ -13,8 +13,7 @@ use vectorcraft_plugins::panel::MAX_FILE;
 use vectorcraft_plugins::wat::{self as tpl, Given};
 
 /// The commands the test panels' `commandAllowlist` names.
-const ALLOWLIST: &str =
-    r#"["shape.rectangle","text.create","variable.define","variable.bind","dataset.new","dataset.next","dataset.select","select.all"]"#;
+const ALLOWLIST: &str = r#"["shape.rectangle","text.create","variable.define","variable.bind","dataset.new","dataset.next","dataset.select","select.all","select.allOnArtboard"]"#;
 
 /// A document with one rectangle, selected, in a session that takes `grant` from requests.
 fn session() -> Session {
@@ -388,6 +387,23 @@ fn a_panel_reads_no_file() {
     let r = s.execute("dataset.select", &json!({"name": "Other"})).unwrap();
     assert_eq!((&r["applied"], &r["skipped"]), (&json!(1), &json!(0)), "{r}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The active artboard an event names reaches the answer's commands that act on it, and the
+/// journaled batch keeps it; an artboard that is no index is refused.
+#[test]
+fn a_panel_answer_acts_on_the_artboard_the_event_names() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 400, "y": 0, "width": 200, "height": 200})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 450, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
+    answering(&mut s, "test.artboard", &json!({"panel": {}, "commands": [{"command": "select.allOnArtboard"}]}));
+    let go = json!({"type": "click", "target": "go"});
+    s.execute("plugin.panelEvent", &json!({"id": "test.artboard", "event": go, "artboard": 1})).unwrap();
+    let selected: Vec<u64> = s.doc().unwrap().selection.objects.iter().map(|id| id.0).collect();
+    assert_eq!(selected, [id.as_u64().unwrap()], "the art on the second artboard, not the first");
+    assert_eq!(s.journal.iter().last().unwrap().1["artboard"], json!(1));
+    let e = s.execute("plugin.panelEvent", &json!({"id": "test.artboard", "event": go, "artboard": -1})).unwrap_err();
+    assert!(matches!(e, EngineError::BadParams { .. }), "{e}");
 }
 
 /// A command that fails rolls back the ones before it, and the panel keeps what it kept.

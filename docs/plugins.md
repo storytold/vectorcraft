@@ -341,7 +341,8 @@ own.
   answer whose commands include one its list doesn't name, or whose arguments name a file, a folder or a plug-in, runs
   none of them. The commands run as one `command.batch` with `fileAccess: false`: one undo step, and when one fails
   all of them are rolled back and the panel keeps what it kept. The batch is journaled, not the event, so replaying the
-  journal needs no plug-in, and its entry keeps `fileAccess: false`, so the replay reads no file either. A command can't refer to the results of the ones before it; those that make art select
+  journal needs no plug-in, and its entry keeps `fileAccess: false`, so the replay reads no file either. The app passes the view's active artboard with each event, so a command that
+  acts on the active artboard (`select.allOnArtboard`, for one) acts on that artboard. A command can't refer to the results of the ones before it; those that make art select
   it, so the next one acts on it. `plugin.panelEvent` runs on its own: as a step of a `command.batch` or an action it
   is refused, and so is an answer with commands while a filter's run holds the documents.
 - **Window › Plug-ins** lists the installed panels as panel `plugin:<id>`. Its items work as the Window menu's other
