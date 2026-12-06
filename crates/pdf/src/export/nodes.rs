@@ -476,7 +476,9 @@ impl Exporter<'_> {
                 (_, im) => {
                     // A piece of a distorted image draws the image its mask was written into.
                     let alpha = alpha.or_else(|| self.piece_image.as_ref().filter(|(key, _)| *key == im.key).map(|(_, i)| i.clone()));
-                    self.image(s, &im, alpha, n.extras().pixelated)
+                    if alpha.is_some() || !self.psd_plates(s, &im, n.extras().pixelated) {
+                        self.image(s, &im, alpha, n.extras().pixelated);
+                    }
                 }
             },
             NodeKind::SymbolInstance { symbol, xf } => {

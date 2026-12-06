@@ -355,14 +355,27 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
                 return Err(bad(cmd, "layers: a linked PSD file is placed as its flat image; leave link out or give link: false"));
             }
             embed = true;
+            match fileio::psd_spot_image(&src.bytes, fileio::ppi::resolution(&src.bytes)) {
+                Ok(Some(img)) => {
+                    let (sx, sy) = pt_per_px(img.ppi);
+                    let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
+                    let mut warnings = vec![fileio::PSD_KEEP_SPOTS.into()];
+                    *slices_out = psd_slices(slices_from, natural, &mut warnings);
+                    let clip = img.clip.clone().map(|(p, _)| p);
+                    return Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link: None, board: None });
+                }
+                Ok(None) => {}
+                Err(note) => unread.push(note),
+            }
             match fileio::psd_layers(&src.bytes, opts.hidden_layers) {
                 Ok(Some((doc, mut warnings))) => match psd_groups(doc) {
                     Some((art, natural)) => {
+                        warnings.append(&mut unread);
                         *slices_out = psd_slices(slices_from, natural, &mut warnings);
                         return Ok(Loaded { name, format, art, natural, warnings, link: None, board: None });
                     }
                     // No layer has art: the merged image, embedded.
-                    None => unread = warnings,
+                    None => unread.extend(warnings),
                 },
                 // No layers: the merged image, embedded.
                 Ok(None) => {}
@@ -375,7 +388,10 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
         let (sx, sy) = pt_per_px(img.ppi);
         let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
         let link = src.path.filter(|_| !embed).map(|path| super::links::link_info(path, &src.bytes));
-        let mut warnings: Vec<String> = unread.into_iter().chain(img.note.clone()).chain(fileio::size_note(&img.blob.bytes)).collect();
+        if let Some(note) = img.note.as_ref().filter(|note| !unread.contains(note)) {
+            unread.push(note.clone());
+        }
+        let mut warnings: Vec<String> = unread.into_iter().chain(fileio::size_note(&img.blob.bytes)).collect();
         *slices_out = psd_slices(slices_from, natural, &mut warnings);
         let clip = img.clip.clone().map(|(path, _)| path);
         return Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link, board: None });
@@ -632,6 +648,7 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     let mut node = match l.art {
         Art::Image(img, clip) => {
             let (sx, sy) = pt_per_px(img.ppi);
+            dcs::add_spot_swatches(d, &img.blob.spot_plates());
             super::links::store_image(d, &img.key, img.blob, link.is_some());
             let im = ImageObject {
                 key: img.key,
@@ -728,7 +745,7 @@ fn replace_measured<'a>(d: &Document, old: &'a Node, new_image: bool) -> &'a Nod
     match &old.kind {
         NodeKind::Group { children, clip: true } if new_image => match &children[..] {
             [path, image] if matches!(path.kind, NodeKind::Path { clipping: true, .. }) => match &image.kind {
-                NodeKind::Image(im) if d.images.get(&im.key).is_none_or(|b| b.separated().is_none()) => image,
+                NodeKind::Image(im) if d.images.get(&im.key).is_none_or(|b| !b.is_separated() || b.is_psd_separated()) => image,
                 _ => old,
             },
             _ => old,
@@ -1103,6 +1120,9 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     let file_clipped = matches!(&loaded.art, Art::Dcs(a) if a.clip.is_some()) || matches!(&loaded.art, Art::Image(_, Some(_)));
     if let Art::Dcs(a) = &loaded.art {
         warnings.extend(dcs::swatch_notes(&st.doc, &a.spots));
+    }
+    if let Art::Image(img, _) = &loaded.art {
+        warnings.extend(dcs::swatch_notes(&st.doc, &img.blob.spot_plates()));
     }
     // A PSD file's slices move and scale with its art, through a distorted image's corners when
     // it takes them; one that would leave the canvas is left out.

@@ -12,6 +12,9 @@ use super::{Format, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, ps
 use crate::cmd::links::Resolved;
 use crate::{EngineError, Prefs};
 
+const PSD_SPOTS_LEFT_OUT: &str = "PSD spot channels were left out";
+pub(crate) const PSD_KEEP_SPOTS: &str = "PSD layers were merged to keep the spot channels";
+
 /// A file read into a document, with its format and non-fatal import notes.
 pub struct Loaded {
     pub doc: Document,
@@ -607,11 +610,39 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         // A PSD or PSB file's layers become layers (`layers`, default on); without layers, or with
         // `layers: false`, its merged image opens. Layers that can't be read leave the merged image.
-        "psd" | "psb" if opts.layers => match super::psdlayers::import_active(bytes, opts.hidden_layers) {
-            Ok(Some((doc, warnings))) => (doc, warnings, false),
-            Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
-            Err(e) => (raster_doc(&title, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], false),
-        },
+        "psd" | "psb" => {
+            let ppi = super::ppi::resolution(bytes);
+            let spot_image = psd_spot_image(bytes, ppi);
+            let mut notes = vec![];
+            let spot_image = match spot_image {
+                Ok(image) => image,
+                Err(e) => {
+                    notes.push(e);
+                    None
+                }
+            };
+            let doc = if let Some(img) = spot_image {
+                if opts.layers && super::psd_info(bytes).is_ok_and(|info| info.layers > 0) {
+                    notes.push(PSD_KEEP_SPOTS.into());
+                }
+                image_doc(&title, img)?
+            } else if opts.layers {
+                match super::psdlayers::import_active(bytes, opts.hidden_layers) {
+                    Ok(Some((doc, warnings))) => {
+                        notes.extend(warnings);
+                        doc
+                    }
+                    Ok(None) => image_doc(&title, psd_composite(bytes, ppi)?)?,
+                    Err(e) => {
+                        notes.push(format!("the layers can't be read ({e}): the file opened as its merged image"));
+                        image_doc(&title, psd_composite(bytes, ppi)?)?
+                    }
+                }
+            } else {
+                image_doc(&title, psd_composite(bytes, ppi)?)?
+            };
+            (doc, notes, false)
+        }
         // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
         // with a note that says so.
         "pcraft" => {
@@ -1243,22 +1274,14 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
     }
     if psdread::is_psd(bytes) {
-        if let Some(mut native) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
-            native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
-            let clip = psdread::clipping_path(bytes).and_then(|path| {
-                let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
-                native.meta.text.push(("Description".into(), format!("{CLIP_KEYWORD}\n{json}")));
-                Some((path, vectorcraft_geom::FillRule::EvenOdd))
-            });
-            let data =
-                craft_image_codecs::encode(&native, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default()).map_err(err)?;
-            let mut img = stored(data, "image/tiff", native.dimensions(), ppi)?;
-            img.clip = clip;
-            return Ok(img);
-        }
-        let cms = vectorcraft_color::cms::active();
-        let img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
-        return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
+        return match psd_spot_image(bytes, ppi) {
+            Ok(Some(img)) => Ok(img),
+            Ok(None) => psd_composite(bytes, ppi),
+            Err(note) => psd_composite(bytes, ppi).map(|mut img| {
+                img.note = Some(note);
+                img
+            }),
+        };
     }
     if jxlread::is_jxl(bytes) {
         let (img, icc, orientation) = jxlread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
@@ -1479,6 +1502,9 @@ pub(crate) fn image_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData>
     if blob.mime == "image/png" {
         return png_clip(&blob.bytes);
     }
+    if blob.is_psd_separated() {
+        return blob.separated_clip();
+    }
     if blob.mime != "image/tiff" {
         return None;
     }
@@ -1497,6 +1523,45 @@ pub(crate) fn image_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData>
         return None;
     }
     vectorcraft_geom::path::with_anchor_budget(vectorcraft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
+}
+
+/// A PSD's merged image with its named printing channels.
+pub(crate) fn psd_spot_image(bytes: &[u8], ppi: Option<(f64, f64)>) -> std::result::Result<Option<RasterImage>, String> {
+    let Some(plates) = psdread::decode_spots(bytes, MAX_RASTER_ALLOC).map_err(|e| format!("{PSD_SPOTS_LEFT_OUT}: {e}"))? else {
+        return Ok(None);
+    };
+    let path = psdread::clipping_path(bytes);
+    let blob =
+        ImageBlob::psd_separated_tiff(&plates, ppi, path.as_ref()).ok_or_else(|| format!("{PSD_SPOTS_LEFT_OUT}: the plates couldn't be stored"))?;
+    Ok(Some(RasterImage {
+        key: blob.content_key(),
+        blob,
+        width: plates.width,
+        height: plates.height,
+        ppi,
+        clip: path.map(|p| (p, vectorcraft_geom::FillRule::EvenOdd)),
+        note: None,
+    }))
+}
+
+/// A PSD's merged process or RGB image without extra channels.
+fn psd_composite(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+    if let Some(mut native) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
+        native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
+        let clip = psdread::clipping_path(bytes).and_then(|path| {
+            let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
+            native.meta.text.push(("Description".into(), format!("{CLIP_KEYWORD}\n{json}")));
+            Some((path, vectorcraft_geom::FillRule::EvenOdd))
+        });
+        let data =
+            craft_image_codecs::encode(&native, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default()).map_err(err)?;
+        let mut img = stored(data, "image/tiff", native.dimensions(), ppi)?;
+        img.clip = clip;
+        return Ok(img);
+    }
+    let cms = vectorcraft_color::cms::active();
+    let img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
+    Ok(png_with_clip(img, psdread::clipping_path(bytes)))
 }
 
 /// `blob` with its preview keeping the clipping path its PNG or TIFF keeps ([`image_clip`]), in a
@@ -1524,6 +1589,7 @@ fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
     let RasterImage { key, blob, width, height, ppi, clip, note: _ } = img;
     let (sx, sy) = crate::cmd::place::pt_per_px(ppi);
     let mut d = Document::new(width as f64 * sx, height as f64 * sy);
+    crate::cmd::place::dcs::add_spot_swatches(&mut d, &blob.spot_plates());
     let layer = d.layers[0].id;
     let id = d.alloc_id();
     let xf = Affine::scale_non_uniform(sx, sy);
@@ -1555,7 +1621,7 @@ pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<vectorcra
 
 /// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_eps::is_loss(note)
+    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || note == PSD_KEEP_SPOTS || note.starts_with(PSD_SPOTS_LEFT_OUT) || vectorcraft_eps::is_loss(note)
 }
 
 /// Writing the file `target` for document `st`: not over the file `st` was read from when reading

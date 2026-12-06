@@ -114,6 +114,90 @@ fn cmyk_psd_place_keeps_the_native_ink_samples() {
     assert_eq!(blob.cmyk().unwrap().data, [64, 128, 192, 32, 0, 255, 128, 255]);
 }
 
+/// Synthetic RGB PSD with two spot inks and a saved selection between them.
+fn spot_psd(blue: [u8; 2]) -> Vec<u8> {
+    let mut display = 1u32.to_be_bytes().to_vec();
+    for (rgb, kind) in [([65535u16, 65535, 65535], 2), ([65535, 0, 0], 1), ([0, 0, 65535], 2)] {
+        display.extend([0, 0]);
+        display.extend(rgb.into_iter().flat_map(u16::to_be_bytes));
+        display.extend([0, 0, 0, 100, kind]);
+    }
+    let resources = [resource(1077, b"", &display), resource(1006, b"", b"\x0dTestUnderbase\x09Selection\x08TestBlue")].concat();
+    psd(1, 6, (2, 1), 8, 3, &[], &resources, &[], &raw(&[&[255; 2], &[255; 2], &[255; 2], &[0, 64], &[255, 0], &blue]))
+}
+
+#[test]
+fn psd_spot_plate_samples_survive_open_place_relink_and_update() {
+    use vectorcraft_pdf::{PrintOptions, PrintSettings, plan, print_inks};
+    let dir = vectorcraft_testkit::TempDir::new("psd-spot-links");
+    let input = write_file(&dir, "spot.psd", &spot_psd([127, 255]));
+    let replacement = write_file(&dir, "replacement.psd", &spot_psd([64, 0]));
+    let mut s = Session::new();
+    let check = |s: &Session, blue: [u8; 2]| {
+        let d = &s.doc().unwrap().doc;
+        let settings: PrintSettings = serde_json::from_value(json!({"output":{"mode":"separations"}})).unwrap();
+        let names = print_inks(d, &settings).0.into_iter().map(|i| i.name).collect::<Vec<_>>();
+        let output = plan(d, &PrintOptions { settings, ..Default::default() }).unwrap();
+        assert_eq!(output.plates.len(), 6, "one print plate per process or spot ink");
+        for (plate, name) in output.plates.iter().zip(names) {
+            let expected = match name.as_str() {
+                "TestUnderbase" => [255, 191],
+                "TestBlue" => blue,
+                "Cyan" | "Magenta" | "Yellow" | "Black" => [0, 0],
+                _ => panic!("unexpected print ink {name}"),
+            };
+            let mut samples = Vec::new();
+            plate.visit_images(|_, im| samples.push(plate.image_blob(im).unwrap().coverage().unwrap().2));
+            assert_eq!(samples, [expected], "{name}");
+        }
+    };
+    s.execute("document.open", &json!({"path":input})).unwrap();
+    check(&s, [128, 0]);
+    let check_pdf = |s: &mut Session| {
+        let pdf = exported(s, json!({"format":"pdf","preserveEditing":false}));
+        let roundtrip = vectorcraft_pdf::import(&pdf).unwrap();
+        let mut images = Vec::new();
+        roundtrip.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                let paint = n.extras().colorize.as_deref().unwrap();
+                let vectorcraft_color::Paint::Solid { swatch: Some(ink), .. } = paint else {
+                    panic!("an image colored by a named spot ink");
+                };
+                assert!(n.colorize_overprints(), "{ink} overprints");
+                images.push((ink.clone(), roundtrip.image_blob(im).unwrap().coverage().unwrap().2));
+            }
+        });
+        images.sort();
+        assert_eq!(images, [("TestBlue".to_string(), vec![128, 0]), ("TestUnderbase".to_string(), vec![255, 191])]);
+    };
+    check_pdf(&mut s);
+    s.execute("file.new", &json!({"width":2, "height":1})).unwrap();
+    let placed = s.execute("file.place", &json!({"path":input, "link":true})).unwrap();
+    assert_eq!(placed["linked"], true);
+    let id = placed["ids"][0].as_u64().unwrap();
+    check(&s, [128, 0]);
+    check_pdf(&mut s);
+    s.execute("links.relink", &json!({"ids":[id], "path":replacement})).unwrap();
+    check(&s, [191, 255]);
+    std::fs::write(&replacement, spot_psd([0, 255])).unwrap();
+    s.execute("links.update", &json!({"ids":[id]})).unwrap();
+    check(&s, [255, 0]);
+}
+
+#[test]
+fn psd_spot_channels_warn_when_only_the_composite_can_be_opened() {
+    let mut bytes = spot_psd([127, 255]);
+    // The two complete spot records remain, but the record length no longer matches the file.
+    let name = bytes.windows(b"TestBlue".len()).position(|s| s == b"TestBlue").unwrap();
+    bytes[name - 1] = 255;
+    let mut s = Session::new();
+    for command in ["document.open", "file.place"] {
+        let result = s.execute(command, &json!({"name":"damaged.psd", "dataBase64":vectorcraft_format::base64_encode(&bytes)})).unwrap();
+        let warnings = result["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("PSD spot channels were left out")), "{result}");
+    }
+}
+
 #[test]
 fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
     let bytes = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));
