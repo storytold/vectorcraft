@@ -1532,13 +1532,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // Preferences takes a request that names it, or the top dialog while no hosted dialog is open
             // over it.
             let top = p.get("dialog").is_none_or(|d| d.is_null() || d == "top");
-            // A hosted dialog whose accepted OK closes it at the next pass does not count as open.
-            let hosted_open = dialogs.with(|host| !craft::automation::dialogs::open_ids(host).is_empty());
-            if crate::prefs_dialog::is_open(app) && (p["dialog"] == "preferences" || (top && !hosted_open)) {
+            if crate::prefs_dialog::is_open(app)
+                && (p["dialog"] == "preferences" || (top && dialogs.with(|host| craft::automation::dialogs::open_ids(host).is_empty())))
+            {
                 return wrap(preferences_method(app, method, p));
             }
             // The Simplify and Smooth sliders are the app's own strip over the canvas, not hosted dialogs: they take a
             // request that names them, or the top dialog while no hosted dialog is open.
+            let hosted_open = dialogs.with(|host| !craft::automation::dialogs::open_ids(host).is_empty());
             if let Some(r) = crate::dialogs::simplify_slider::dialog_method(app, method, p, hosted_open) {
                 return wrap(r);
             }
@@ -1583,12 +1584,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 // "top" is the top dialog automation reaches, which leaves out a dialog whose accepted OK closes it.
                 if answer.is_some()
                     && params["dialog"] == "top"
-                    && let Ok(top) = craft::automation::dialogs::dialog_id(host, &params)
+                    && let Some(top) = craft::automation::dialogs::open_ids(host).last()
                 {
                     params["dialog"] = json!(top.value().to_string());
                 }
-                // An answer the framework would refuse, because a dialog over this one closes with an accepted OK,
-                // is refused before any field is set.
+                // The framework refuses that answer while a dialog over it closes with the app's accepted answer, so
+                // the fields stay as they are too.
                 if answer.is_some()
                     && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
                     && craft::automation::dialogs::closing_over(host, id)
