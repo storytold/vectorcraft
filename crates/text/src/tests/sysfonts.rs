@@ -787,7 +787,7 @@ fn fonts_the_platform_lists_outside_the_font_folders_are_cataloged() {
 
 /// With a complete platform lister the catalog does not compare the fonts the Windows registry
 /// lists, so the database does: a font registered from a folder no scan has read is a change, and
-/// the scan that follows notes it.
+/// the scan that follows catalogs it and notes it.
 #[test]
 fn a_font_registered_since_the_scan_is_a_change_with_a_complete_lister() {
     use crate::fontdb::REGISTERED_IN_TESTS;
@@ -797,11 +797,15 @@ fn a_font_registered_since_the_scan_is_a_change_with_a_complete_lister() {
     db.load_system_fonts();
     assert!(!db.installed_fonts_changed());
     let registered = std::env::temp_dir().join(format!("vc-sysfonts-{}-registered", std::process::id())).join("Registered.ttf");
-    REGISTERED_IN_TESTS.set(Some(vec![registered]));
+    std::fs::create_dir_all(registered.parent().unwrap()).unwrap();
+    std::fs::write(&registered, renamed_to("SourceSans3-Regular.ttf", "Registry Sans")).unwrap();
+    REGISTERED_IN_TESTS.set(Some(vec![registered.clone()]));
     assert!(db.installed_fonts_changed(), "a font registered since the scan");
     db.load_system_fonts();
+    assert_eq!(db.styles("Registry Sans"), ["Regular"], "the scan reads the font the registry lists");
     assert!(!db.installed_fonts_changed(), "the scan noted the registered font");
     REGISTERED_IN_TESTS.set(None);
+    let _ = std::fs::remove_dir_all(registered.parent().unwrap());
 }
 
 /// Each look of the font watch (`FontDb::watch`) uses the database's check, so a font registered

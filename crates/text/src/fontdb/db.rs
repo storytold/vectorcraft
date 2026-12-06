@@ -50,9 +50,10 @@ impl FontDb {
 
     /// [`FontDb::for_system_scan_test`] as with a complete platform lister
     /// ([`super::set_platform_font_files_complete`]): the scan does not ask the platform's font service.
+    /// Its lister lists no platform files, so another test's process-wide lister does not change what it scans.
     #[cfg(test)]
     pub(crate) fn for_complete_lister_scan_test() -> Self {
-        Self::new(super::dirs::system_catalog_with(false))
+        Self::new(super::dirs::system_catalog_with(false, Vec::new))
     }
 
     fn new((catalog, registered): (Catalog, Option<Arc<RegisteredFonts>>)) -> Self {

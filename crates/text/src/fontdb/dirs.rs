@@ -93,20 +93,22 @@ pub(crate) fn uses_font_service() -> bool {
 /// ([`uses_font_service`]), the font store, VectorCraft's own folders ([`app_dirs`]) and the files
 /// [`set_platform_font_files`] lists, with the registry's fonts its own change check leaves out.
 pub(super) fn system_catalog() -> (Catalog, Option<Arc<RegisteredFonts>>) {
-    system_catalog_with(uses_font_service())
+    system_catalog_with(uses_font_service(), platform_font_files)
 }
 
-/// [`system_catalog`], asking the platform's font service when `service`. Without it the catalog
-/// neither reads nor compares the fonts the Windows registry lists, so the database compares them
+/// [`system_catalog`], asking the platform's font service when `service` and reading the files
+/// `platform` lists. Without the service the catalog neither reads nor compares the fonts the
+/// Windows registry lists, so its lister adds them to the scan and the database compares them
 /// ([`RegisteredFonts`]).
-pub(super) fn system_catalog_with(service: bool) -> (Catalog, Option<Arc<RegisteredFonts>>) {
+pub(super) fn system_catalog_with(service: bool, platform: fn() -> Vec<PathBuf>) -> (Catalog, Option<Arc<RegisteredFonts>>) {
     let registered = (!service).then(|| Arc::new(RegisteredFonts::default()));
     let seen = registered.clone();
     let lister = move || {
+        let mut files = platform();
         if let Some(seen) = &seen {
-            seen.record();
+            files.extend(seen.record());
         }
-        platform_font_files()
+        files
     };
     let catalog = Catalog::new(FontEnv::from_process()).with_font_service(service).with_lister(Arc::new(lister));
     catalog.set_app_dirs(app_dirs());
@@ -122,15 +124,19 @@ pub(super) fn system_catalog_with(service: bool) -> (Catalog, Option<Arc<Registe
 pub(super) struct RegisteredFonts(super::Mutex<Option<Vec<PathBuf>>>);
 
 impl RegisteredFonts {
-    /// Note the registry's list for the scan that is starting.
-    fn record(&self) {
+    /// Note the registry's list for the scan that is starting, and return it for the scan to read.
+    fn record(&self) -> Vec<PathBuf> {
         let now = registered_font_files();
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now.clone());
+        now
     }
 
-    /// Whether the registry's list changed since the last scan noted it: `false` before one.
+    /// Whether the registry's list changed since the last scan noted it: `false` before one. The
+    /// registry is read before the lock is taken, so a scan's [`RegisteredFonts::record`] does not
+    /// wait for the read.
     pub(super) fn changed(&self) -> bool {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|seen| *seen != registered_font_files())
+        let now = registered_font_files();
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|seen| *seen != now)
     }
 }
 
