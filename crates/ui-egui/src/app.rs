@@ -498,7 +498,8 @@ impl VectorcraftApp {
     /// the interface language.
     pub fn frame_input(&mut self, out: FrameOutput) -> FrameInput {
         // Paste's state for the first frame's paste events, which come before the tick first reads the clipboard.
-        if self.system_paste_at == f64::NEG_INFINITY && self.services.clipboard_probe.is_none() {
+        // While the probe thread answers, the tick never sets `system_paste_at`, so a running probe skips this too.
+        if self.system_paste_at == f64::NEG_INFINITY && self.services.clipboard_probe.is_none() && self.clipboard_probe.is_none() {
             self.system_paste = self.session.clipboard.is_empty() && self.session.active().is_some() && self.system_clipboard_pasteable();
         }
         // The output collects every pass of the last frame, so each fired command runs once here
@@ -787,6 +788,7 @@ impl VectorcraftApp {
             self.perf.early_events_ms = 0.0;
         }
         self.adopt_context(&ctx);
+        updates_ui::frame_drawn(self, &ctx);
         self.note_confined_drop(&ctx);
         let confined = self.automation_scope(&ctx);
         if let Err(msg) = file_access::confine(confined.as_ref(), || {

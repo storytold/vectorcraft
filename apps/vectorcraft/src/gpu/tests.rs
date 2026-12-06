@@ -4,6 +4,21 @@ fn gpu(name: &str, backend: Backend, device_type: DeviceType) -> Candidate {
     Candidate { key: format!("{backend:?}:{name}"), name: name.into(), backend, device_type, pci: (0, 0), presents: true }
 }
 
+/// #11042: `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` keeps the renderer it names on a start the app
+/// made on the fallback renderer.
+#[test]
+fn an_explicit_graphics_choice_keeps_its_renderer_on_a_fallback_start() {
+    assert!(uses_fallback(true, false));
+    assert!(!uses_fallback(true, true));
+    assert!(!uses_fallback(false, false));
+    assert!(!uses_fallback(false, true));
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(renderer(uses_fallback(true, false)), eframe::Renderer::Glow);
+        assert_eq!(renderer(uses_fallback(true, true)), eframe::Renderer::Wgpu);
+    }
+}
+
 /// #1459: a 9048 px wide window (two display scales' ratio past 8192) fits an adapter that
 /// takes 16384 px textures.
 #[test]
@@ -573,12 +588,23 @@ fn panics_in_wgpu_egui_wgpu_and_naga_are_graphics_failures() {
         r"C:\Users\u\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-core-30.0.1\src\device\mod.rs",
         "/rustc/deps/wgpu-hal-30.0.1/src/vulkan/adapter.rs",
         "naga-30.0.0/src/back/spv/writer.rs",
+        // The egui fork's git checkout, whose crate folders carry no version.
+        "/home/u/.cargo/git/checkouts/egui-057e9a0485eda407/399fc6e/crates/egui-wgpu/src/winit.rs",
+        // The OpenGL renderer macOS starts on when Metal lists no adapter (#11042).
+        "/Users/u/.cargo/git/checkouts/egui-057e9a0485eda407/399fc6e/crates/egui_glow/src/painter.rs",
+        "/Users/u/.cargo/git/checkouts/egui-057e9a0485eda407/399fc6e/crates/eframe/src/native/glow_integration.rs",
+        "/Users/u/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/glutin-0.32.3/src/api/cgl/context.rs",
     ] {
         assert!(in_graphics_stack(file), "{file}");
     }
-    for file in
-        ["apps/vectorcraft/src/main.rs", "/home/wgpu/vectorcraft/crates/ui-egui/src/lib.rs", "egui-0.36.2/src/context.rs", "winit-0.30.12/src/x.rs"]
-    {
+    for file in [
+        "apps/vectorcraft/src/main.rs",
+        "/home/wgpu/vectorcraft/crates/ui-egui/src/lib.rs",
+        "egui-0.36.2/src/context.rs",
+        "winit-0.30.12/src/x.rs",
+        "/home/u/.cargo/git/checkouts/egui-057e9a0485eda407/399fc6e/crates/eframe/src/native/run.rs",
+        "/home/u/.cargo/git/checkouts/egui-057e9a0485eda407/399fc6e/crates/egui/src/context.rs",
+    ] {
         assert!(!in_graphics_stack(file), "{file}");
     }
 }
@@ -639,14 +665,68 @@ fn a_start_no_adapter_can_show_tries_the_software_renderer_once() {
         panic!("a start already on the software renderer starts again")
     };
     assert!(tried.starts_with(surface), "{tried}");
-    assert!(tried.contains("not even Mesa's software renderer") && tried.contains(NEEDS) && tried.contains(HELP), "{tried}");
-    // Windows, macOS or a backend the user chose: no software renderer to start on.
+    assert!(tried.contains(&format!("not even {FALLBACK}")) && tried.contains(NEEDS) && tried.contains(HELP), "{tried}");
+    // Windows or a backend the user chose: no software renderer to start on.
     let Next::Stop(unavailable) = next(Some(surface.into()), true, 0, None, skip, Software::Unavailable) else {
         panic!("a start without the software renderer starts again")
     };
     assert!(unavailable.contains(NEEDS) && unavailable.contains(HELP) && !unavailable.contains("Mesa"), "{unavailable}");
     // A failure outside the graphics never starts again.
     assert_eq!(next(Some("a bug".into()), false, 0, None, vec![], Software::Possible), Next::Stop("a bug".into()));
+}
+
+/// The fallback start is tried on every platform but Windows, once, and never when the user names
+/// the backend or the adapter.
+#[test]
+fn the_fallback_renderer_is_tried_once_and_not_on_windows_or_an_explicit_choice() {
+    assert_eq!(Software::decide(false, false, false), Software::Possible);
+    assert_eq!(Software::decide(false, false, true), Software::Tried);
+    assert_eq!(Software::decide(true, false, false), Software::Unavailable);
+    assert_eq!(Software::decide(false, true, false), Software::Unavailable);
+    // The error an adapter selector returns is wgpu's, so it can start again; the app's own is not.
+    let none = egui_wgpu_error("no graphics adapter can show the window (power preference LowPower, 0 adapters)");
+    assert!(graphics_error(&none));
+    assert!(!graphics_error(&eframe::Error::AppCreation("a bug".into())));
+}
+
+fn egui_wgpu_error(message: &str) -> eframe::Error {
+    eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::CustomNativeAdapterSelectionError(message.into()))
+}
+
+/// Linux and the BSDs start again on Mesa's software renderer through wgpu's OpenGL backend.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn linux_starts_again_on_mesa_through_wgpu() {
+    assert_eq!(renderer(true), eframe::Renderer::Wgpu);
+    assert!(fallback_env().contains(&("LIBGL_ALWAYS_SOFTWARE", "1")));
+    assert!(fallback_env().contains(&(SOFTWARE_ENV, "1")));
+}
+
+/// #11042: on an iMac whose AMD Radeon HD 6770M has no Metal support, Metal listed no adapter
+/// ("power preference LowPower, 0 adapters") and the app ended without a window. Such a start now
+/// starts again with eframe's OpenGL renderer, and only when that fails too does the app end,
+/// saying the window needs Metal or OpenGL.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_without_a_metal_adapter_starts_again_with_opengl() {
+    // A launch with `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` or the fallback's own variable set decides
+    // otherwise, by design.
+    if explicit_choice() || software_start() {
+        return;
+    }
+    let why = egui_wgpu_error("no graphics adapter can show the window (power preference LowPower, 0 adapters)").to_string();
+    assert_eq!(next(Some(why), true, 0, None, vec![], Software::from_env()), Next::Restart { skip: vec![], software: true });
+    assert_eq!(renderer(true), eframe::Renderer::Glow);
+    assert_eq!(renderer(false), eframe::Renderer::Wgpu);
+    // The system's OpenGL draws the window: Mesa's variable has no place on a Mac.
+    assert_eq!(fallback_env(), [(SOFTWARE_ENV, "1")]);
+    // The OpenGL renderer failing too ends the app with what the window needs.
+    let gl = eframe::Error::OpenGL(eframe::egui_glow::PainterError::from("no GL context".to_string()));
+    assert!(graphics_error(&gl));
+    let Next::Stop(stopped) = next(Some(gl.to_string()), true, 0, None, vec![], Software::Tried) else {
+        panic!("a start already on OpenGL starts again")
+    };
+    assert!(stopped.contains("not even the OpenGL renderer") && stopped.contains("Metal or OpenGL"), "{stopped}");
 }
 
 /// A log folder of its own for each test.
