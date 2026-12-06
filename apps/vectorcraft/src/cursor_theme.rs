@@ -112,7 +112,18 @@ pub fn theme_usable(
 /// sets a pointer, and a hidden system pointer does not come back (#2450).
 pub fn theme_missing() -> bool {
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
-    !theme_usable(|n| std::env::var_os(n), home.as_deref(), |p| std::fs::read_to_string(p).ok(), |p| p.exists())
+    !theme_usable(
+        |n| std::env::var_os(n),
+        home.as_deref(),
+        |p| match std::fs::read_to_string(p) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                log::debug!("cursor theme file {}: {e}", p.display());
+                None
+            }
+        },
+        |p| p.exists(),
+    )
 }
 
 /// The shell's capabilities `caps`, without [`Caps::SYSTEM_CURSOR`] when the window opens on
