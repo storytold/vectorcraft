@@ -209,6 +209,31 @@ fn set_bounds_with_type_areas_reshapes_area_type_beside_a_pixel_aligned_path() {
     }
 }
 
+/// A path of a pixel-aligned compound path given a width on its own (Group Selection) snaps with
+/// the compound path, and `object.setBounds` measures it after that snap: 3 pt asked for 5.67 pt
+/// comes out 6 pt wide, not the 5 pt that snapping each edge gives.
+#[test]
+fn set_bounds_gives_a_path_of_an_aligned_compound_path_the_nearest_whole_size() {
+    let mut s = new_doc();
+    let a = path(&mut s, "M100 100 L103 100 L103 120 L100 120 Z", 2.0);
+    let b = path(&mut s, "M200 100 L210 100 L210 110 L200 110 Z", 2.0);
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [c]})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    // The 3 pt wide path: about its center at 101.5, 5.67 pt spans 98.67 to 104.33, which snaps to 99 to 104.
+    let n = s.doc().unwrap().doc.node(NodeId(c)).unwrap().clone();
+    let Some(member) = n.children().unwrap().iter().find(|m| m.geometric_bounds().is_some_and(|b| (b.width() - 3.0).abs() < 1e-9)).map(|m| m.id.0)
+    else {
+        panic!("no 3 pt path in the compound path");
+    };
+    s.execute("select.set", &json!({"ids": [member]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 5.669_291, "reference": 4, "strokes": false})).unwrap();
+    let r = s.transform_box(&[NodeId(member)]).unwrap().rect;
+    assert!((r.width() - 6.0).abs() < 1e-9, "{r:?}");
+    assert!(whole(&compound_points(&s, c)), "{:?}", compound_points(&s, c));
+}
+
 /// Art moved with its artboard stays on the pixel grid.
 #[test]
 fn it_stays_aligned_when_its_artboard_moves() {

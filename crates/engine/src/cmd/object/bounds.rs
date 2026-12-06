@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::pixelgrid::{in_aligned_compound, keep_compound_aligned_at};
 use super::spans::Spans;
 use super::transform::{TRANSFORM_SWITCHES, about, apply_transform, resize_type_area, scaling_options, transform_node, transforms_objects};
 use super::{
@@ -77,12 +78,16 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     }
     let d = &s.doc()?.doc;
     let no_symbols = HashMap::new();
-    if !transforms_objects(p) || !ids.iter().filter_map(|id| d.node(*id)).any(|n| snaps_after_edit(n, &no_symbols)) {
+    let paths = d.index_paths(ids.iter().copied());
+    // A path of a pixel-aligned compound path snaps with the compound path ([`keep_compound_aligned_at`]).
+    let snaps =
+        |id: &NodeId| d.node(*id).is_some_and(|n| snaps_after_edit(n, &no_symbols)) || paths.get(id).is_some_and(|q| in_aligned_compound(d, q));
+    if !transforms_objects(p) || !ids.iter().any(snaps) {
         return Ok(first);
     }
     let Some(frame) = effects::preview::oriented_bounds_with(d, ids, s.bounds_measure()) else { return Ok(first) };
     let (w, h) = wanted_size(p, frame.rect);
-    let snapped = |xf: Affine| snapped_box(s, p, d, ids, xf, &frame);
+    let snapped = |xf: Affine| snapped_box(s, p, d, ids, &paths, xf, &frame);
     let Some(b) = snapped(*xf) else { return Ok(first) };
     // A side that the snap leaves within half a point of the size asked for is as near as whole sizes go.
     // A side not given keeps its size.
@@ -126,21 +131,39 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     }
 }
 
-/// The box of objects `ids` as `object.setBounds` measures it, square to `frame`, after `xf` and
-/// the snap to the pixel grid that follows it ([`transform_node`]). With `typeAreas`, area type
-/// is measured with its frame reshaped, as [`apply_transform`] applies it ([`resize_type_area`]).
-fn snapped_box(s: &Session, p: &Value, d: &Document, ids: &[NodeId], xf: Affine, frame: &OrientedBox) -> Option<Rect> {
+/// The box of objects `ids`, found at `paths` in `d`'s tree, as `object.setBounds` measures it,
+/// square to `frame`, after `xf` and the snap to the pixel grid that follows it ([`transform_node`]),
+/// the snap of a pixel-aligned compound path whose path is among them included
+/// ([`keep_compound_aligned_at`]). With `typeAreas`, area type is measured with its frame reshaped,
+/// as [`apply_transform`] applies it ([`resize_type_area`]).
+fn snapped_box(
+    s: &Session,
+    p: &Value,
+    d: &Document,
+    ids: &[NodeId],
+    paths: &HashMap<NodeId, Vec<usize>>,
+    xf: Affine,
+    frame: &OrientedBox,
+) -> Option<Rect> {
     let symbols = d.symbol_boxes();
     let to_local = frame.to_doc().inverse();
     let sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
     let areas = bool_or(p, "typeAreas", false);
-    ids.iter().filter_map(|id| d.node(*id)).fold(None, |acc, n| {
-        let mut n = n.clone();
-        if !(areas && resize_type_area(&mut n, xf)) {
-            transform_node(&mut n, xf, sc, true);
+    let at: Vec<&[usize]> = ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice).collect();
+    let mut after = d.clone();
+    for q in &at {
+        if let Some(n) = after.node_mut_at(q)
+            && !(areas && resize_type_area(n, xf))
+        {
+            transform_node(n, xf, sc, true);
         }
-        vectorcraft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, &n, to_local, s.bounds_measure()))
-    })
+    }
+    for q in &at {
+        keep_compound_aligned_at(&mut after, q, sc);
+    }
+    at.iter()
+        .filter_map(|q| after.node_at(q))
+        .fold(None, |acc, n| vectorcraft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, n, to_local, s.bounds_measure())))
 }
 
 /// [`bounds_transform`] for the width and height `size` in place of those `p` asks for.
