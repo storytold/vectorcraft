@@ -1527,12 +1527,14 @@ pub(crate) fn image_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData>
 
 /// A PSD's merged image with its named printing channels.
 pub(crate) fn psd_spot_image(bytes: &[u8], ppi: Option<(f64, f64)>) -> std::result::Result<Option<RasterImage>, String> {
-    let Some(plates) = psdread::decode_spots(bytes, MAX_RASTER_ALLOC).map_err(|e| format!("{PSD_SPOTS_LEFT_OUT}: {e}"))? else {
+    let Some(psdread::SpotImage { plates, icc }) =
+        psdread::decode_spots(bytes, MAX_RASTER_ALLOC).map_err(|e| format!("{PSD_SPOTS_LEFT_OUT}: {e}"))?
+    else {
         return Ok(None);
     };
     let path = psdread::clipping_path(bytes);
-    let blob =
-        ImageBlob::psd_separated_tiff(&plates, ppi, path.as_ref()).ok_or_else(|| format!("{PSD_SPOTS_LEFT_OUT}: the plates couldn't be stored"))?;
+    let blob = ImageBlob::psd_separated_tiff(&plates, ppi, path.as_ref(), icc)
+        .ok_or_else(|| format!("{PSD_SPOTS_LEFT_OUT}: the plates couldn't be stored"))?;
     Ok(Some(RasterImage {
         key: blob.content_key(),
         blob,
@@ -1589,7 +1591,18 @@ fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
     let RasterImage { key, blob, width, height, ppi, clip, note: _ } = img;
     let (sx, sy) = crate::cmd::place::pt_per_px(ppi);
     let mut d = Document::new(width as f64 * sx, height as f64 * sy);
-    crate::cmd::place::dcs::add_spot_swatches(&mut d, &blob.spot_plates());
+    let spots = blob.spot_plates();
+    // A freshly opened PSD has no art using the default swatches.
+    if blob.is_psd_separated() {
+        for (name, [c, m, y, k]) in &spots {
+            if let Some(swatch) = d.swatch_mut(name) {
+                swatch.paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(*c, *m, *y, *k));
+                swatch.spot = true;
+                swatch.global = true;
+            }
+        }
+    }
+    crate::cmd::place::dcs::add_spot_swatches(&mut d, &spots);
     let layer = d.layers[0].id;
     let id = d.alloc_id();
     let xf = Affine::scale_non_uniform(sx, sy);

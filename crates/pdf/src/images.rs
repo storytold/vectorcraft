@@ -170,7 +170,7 @@ fn neutral(rgba: &[u8]) -> bool {
 
 /// Colour `samples` (grey, RGB, or CMYK ink amounts, as `space` says) with an optional `alpha`
 /// channel, written losslessly, tagged with ICC profile `icc` when given.
-fn lossless(
+pub(crate) fn lossless(
     samples: Vec<u8>,
     alpha: Option<Vec<u8>>,
     space: ImageColorspace,

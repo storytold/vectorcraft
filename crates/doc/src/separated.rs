@@ -259,15 +259,22 @@ impl ImageBlob {
     /// [`Self::separated_tiff`], noting `clip` too, the clipping path its file draws it through, in
     /// its pixel space ([`Self::separated_clip`]).
     pub fn separated_tiff_clipped(s: &Separated, ppi: Option<(f64, f64)>, files: &[PlateFile], clip: Option<&PathData>) -> Option<Self> {
-        Self::write_separated_tiff(s, ppi, files, clip, false)
+        Self::write_separated_tiff(s, ppi, files, clip, false, None)
     }
 
     /// A separated image read from a PSD, which can be embedded and whose clip uses even-odd fill.
-    pub fn psd_separated_tiff(s: &Separated, ppi: Option<(f64, f64)>, clip: Option<&PathData>) -> Option<Self> {
-        Self::write_separated_tiff(s, ppi, &[], clip, true)
+    pub fn psd_separated_tiff(s: &Separated, ppi: Option<(f64, f64)>, clip: Option<&PathData>, icc: Option<&[u8]>) -> Option<Self> {
+        Self::write_separated_tiff(s, ppi, &[], clip, true, icc)
     }
 
-    fn write_separated_tiff(s: &Separated, ppi: Option<(f64, f64)>, files: &[PlateFile], clip: Option<&PathData>, psd: bool) -> Option<Self> {
+    fn write_separated_tiff(
+        s: &Separated,
+        ppi: Option<(f64, f64)>,
+        files: &[PlateFile],
+        clip: Option<&PathData>,
+        psd: bool,
+        icc: Option<&[u8]>,
+    ) -> Option<Self> {
         use tiff::encoder::{Compression, Rational, TiffEncoder, colortype, compression::DeflateLevel};
         use tiff::tags::{ResolutionUnit, Tag};
         let ppi = ppi.filter(|(x, y)| [x, y].iter().all(|v| v.is_finite() && **v > 0.0));
@@ -276,6 +283,9 @@ impl ImageBlob {
         let mut out = Cursor::new(Vec::new());
         let mut enc = TiffEncoder::new(&mut out).ok()?.with_compression(Compression::Deflate(DeflateLevel::Balanced));
         let mut img = enc.new_image::<colortype::CMYK8>(s.width, s.height).ok()?;
+        if let Some(icc) = icc {
+            img.encoder().write_tag(Tag::IccProfile, icc).ok()?;
+        }
         if let Some((x, y)) = ppi {
             img.encoder().write_tag(Tag::XResolution, r(x)).ok()?;
             img.encoder().write_tag(Tag::YResolution, r(y)).ok()?;

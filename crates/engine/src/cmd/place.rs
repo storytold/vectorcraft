@@ -359,7 +359,10 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
                 Ok(Some(img)) => {
                     let (sx, sy) = pt_per_px(img.ppi);
                     let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
-                    let mut warnings = vec![fileio::PSD_KEEP_SPOTS.into()];
+                    let mut warnings = vec![];
+                    if fileio::psd_info(&src.bytes).is_ok_and(|info| info.layers > 0) {
+                        warnings.push(fileio::PSD_KEEP_SPOTS.into());
+                    }
                     *slices_out = psd_slices(slices_from, natural, &mut warnings);
                     let clip = img.clip.clone().map(|(p, _)| p);
                     return Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link: None, board: None });
