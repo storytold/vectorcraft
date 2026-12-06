@@ -556,8 +556,12 @@ impl<'a> Scene<'a> {
     /// has none or can't be decoded.
     fn decoded(&mut self, im: &ImageObject) -> Option<Arc<Image>> {
         let key = im.key.as_str();
-        if let Some(i) = self.images.get(key) {
-            return i.clone();
+        if let Some(i) = self.images.get(key).cloned() {
+            // A discarded tile walk can drop the warning while the failure stays cached.
+            if i.is_none() {
+                self.warn(UNDECODED);
+            }
+            return i;
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob
