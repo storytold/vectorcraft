@@ -1,6 +1,7 @@
-//! Gradient panel: the gradient thumbnail (its menu lists the document's gradient swatches and
-//! Save to Swatches), type buttons, the Fill/Stroke proxy, angle and aspect ratio fields with
-//! preset menus, Reverse, the gradient slider and the selected stop's fields.
+//! Gradient panel: the gradient thumbnail (drag it onto art or the Swatches panel; its menu lists
+//! the document's gradient swatches and Save to Swatches), type buttons, the Fill/Stroke proxy,
+//! angle and aspect ratio fields with preset menus, Reverse, the gradient slider and the selected
+//! stop's fields.
 //!
 //! The slider is the framework's gradient editor: click below the ramp to add a stop, drag a stop
 //! to move it (Alt drags a copy; Alt-dropping it on another stop swaps their colours), drag it off
@@ -1010,10 +1011,15 @@ fn srgba(c: &Color, opacity: f32) -> Srgba {
 }
 
 /// The Gradient Fill box (click: apply a gradient; Cmd/Ctrl-click: reset to the linear White,
-/// Black gradient) and, beside it, the menu of gradient swatches with Save to Swatches.
+/// Black gradient; drag: the gradient onto art or the Swatches panel, without its placement) and,
+/// beside it, the menu of gradient swatches with Save to Swatches.
 fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: bool) {
     let first = g.gradient.stops.first().map_or(Srgba::BLACK, |s| srgba(&s.color, s.opacity));
-    let thumb = Swatch::new(tl!("Gradient Fill"), first).face(paint_face(g)).tooltip(tl!("Gradient Fill: click to apply")).show(ui);
+    let thumb = Swatch::new(tl!("Gradient Fill"), first)
+        .face(paint_face(g))
+        .tooltip(tl!("Gradient Fill: click to apply, drag onto art"))
+        .drag(Some(PanelDrag::paint(Paint::Gradient(Box::new(g.clone())))))
+        .show(ui);
     if thumb.clicked {
         if thumb.activation.is_some_and(|a| a.mods.cmd) {
             reset_to_linear_white_black(app);
